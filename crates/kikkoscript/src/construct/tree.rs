@@ -190,12 +190,6 @@ pub enum Pattern<S> {
     As(Spanned<S>, Box<Spanned<Self>>),
 }
 
-impl<S> Pattern<S> {
-    pub fn label(name: String, pattern: Spanned<Self>) -> Self {
-        Pattern::Label(name, Box::new(pattern))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm<T, S> {
     pub pattern: Spanned<Pattern<S>>,
@@ -492,10 +486,6 @@ pub enum Sugar<T> {
 }
 
 impl<T> Sugar<T> {
-    pub fn group(tree: T) -> Self {
-        Sugar::Group(Box::new(tree))
-    }
-
     pub fn is(expr: T, ty: T) -> Self {
         Sugar::Is(Box::new(expr), Box::new(ty))
     }
@@ -529,7 +519,9 @@ pub enum AST {
 }
 
 impl Pattern<SharedSymbol> {
-    /// Converts a spanned [`AST`] expression into a spanned [`Pattern`].
+    /// Converts a spanned [`AST`] expression into a spanned [`Pattern`],
+    /// using `resolve_name` to support shorthand record-pattern punning
+    /// (`{ target, amount }` -> `{ target: target, amount: amount }`).
     ///
     /// Patterns mirror the expressions that construct values:
     /// - `_` becomes [`Pattern::Wildcard`].
@@ -538,15 +530,6 @@ impl Pattern<SharedSymbol> {
     ///   `Data::Label(name, inner)` and recursively match `inner`.
     /// - Negative numeric literals like `-1` or `-2.5` fold directly into
     ///   [`Pattern::Lit`] so they can appear in `match` arms.
-    pub fn try_from_spanned(
-        ast: Spanned<AST>,
-    ) -> Result<Spanned<Pattern<SharedSymbol>>, (String, Span)> {
-        Self::try_from_spanned_with(ast, &|_| None)
-    }
-
-    /// Converts an expression [`AST`] in pattern position into a [`Pattern`],
-    /// using `resolve_name` to support shorthand record-pattern punning
-    /// (`{ target, amount }` -> `{ target: target, amount: amount }`).
     pub fn try_from_spanned_with<'a>(
         ast: Spanned<AST>,
         resolve_name: &dyn Fn(SharedSymbol) -> Option<&'a str>,

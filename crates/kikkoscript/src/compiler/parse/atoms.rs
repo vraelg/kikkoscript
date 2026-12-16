@@ -30,6 +30,25 @@ impl Parser {
     /// Interns a symbol in the parser,
     /// so that future symbols with the same name can be
     /// replaced consistently.
+    /// Interns a user-supplied source identifier, rejecting compiler-reserved
+    /// internal prefixes (`__kikko_*`, `__repl_env`).
+    pub(super) fn intern_user_symbol(
+        &mut self,
+        name: &str,
+        span: &Span,
+    ) -> Result<SharedSymbol, Syntax> {
+        if crate::compiler::interface::is_reserved_compiler_ident(name) {
+            return Err(Syntax::error(
+                &format!(
+                    "Identifier `{}` uses a compiler-reserved internal prefix",
+                    name
+                ),
+                span,
+            ));
+        }
+        Ok(self.intern_symbol(name))
+    }
+
     pub(super) fn intern_symbol(&mut self, name: &str) -> SharedSymbol {
         if let Some(symbol) = self.symbols.get(name) {
             *symbol
@@ -76,15 +95,6 @@ impl Parser {
                     tree.span.clone(),
                 ));
             }
-            if crate::compiler::interface::is_reserved_compiler_ident(iden) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Identifier `{}` uses a compiler-reserved internal prefix",
-                        iden
-                    ),
-                    &tree.span,
-                ));
-            }
             if let Some(keyword) = ResIden::try_new(iden) {
                 // TODO: if there is a keyword left in the tree
                 // during desugaring, that is an error
@@ -94,7 +104,7 @@ impl Parser {
                 ));
             }
 
-            self.intern_symbol(iden)
+            self.intern_user_symbol(iden, &tree.span)?
         } else {
             return Err(Syntax::error(
                 &format!("Expected an identifier, found {}", tree.item),

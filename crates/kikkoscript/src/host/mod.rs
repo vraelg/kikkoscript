@@ -48,10 +48,14 @@ use crate::{
 };
 
 #[cfg(feature = "std")]
-pub use crate::host_os::{
-    current_os_all_uids, current_os_uid, current_os_umask, read_os_csprng_bytes, JailedDirCap,
-    MAX_CSPRNG_BYTES,
-};
+pub use crate::host_os::{JailedDirCap, MAX_CSPRNG_BYTES};
+
+/// Queries the current process real/effective/saved/fs UIDs, returning a typed
+/// [`KernelError`](crate::KernelError) on failure.
+#[cfg(feature = "std")]
+pub fn current_os_all_uids() -> Result<[i64; 4], crate::KernelError> {
+    crate::host_os::current_os_all_uids().map_err(crate::KernelError::new)
+}
 
 #[cfg(feature = "std")]
 mod dir;
@@ -307,6 +311,8 @@ impl<'a> Host<'a> {
             out.insert("Show".to_string());
             out.insert("Write".to_string());
             out.insert("Flush".to_string());
+        }
+        if self.caps.exit {
             out.insert("Exit".to_string());
         }
         if self.caps.stderr {

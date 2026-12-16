@@ -23,8 +23,19 @@ impl Fiber {
                 let exact_ints = builtin == Builtin::JsonParseExact;
                 let s = expect_str_ref(span, &arg, op)?;
                 let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                match super::super::json::parse_json(s, exact_ints, super::super::json::MAX_JSON_DEPTH, max_bytes)
-                {
+                let (has_step_budget, init_budget) = self.take_op_step_budget(usize::MAX);
+                let max_steps = if has_step_budget {
+                    init_budget.saturating_mul(64)
+                } else {
+                    usize::MAX
+                };
+                match super::super::json::parse_json(
+                    s,
+                    exact_ints,
+                    super::super::json::MAX_JSON_DEPTH,
+                    max_bytes,
+                    max_steps,
+                ) {
                     Ok((val, steps, used_bytes)) => {
                         self.charge_work_steps(steps)?;
                         self.charge_bytes(used_bytes)?;
@@ -34,6 +45,14 @@ impl Fiber {
                         self.charge_work_steps(s.len())?;
                         self.charge_bytes(msg.len())?;
                         Ok(Data::label("Err", Data::string(*msg)))
+                    }
+                    Err(super::super::json::JsonError::StepBudget) => {
+                        self.commit_op_step_budget(init_budget, 0);
+                        Err(Trace::error(
+                            "Budget",
+                            &format!("`{}` exceeded Fiber step budget", op),
+                            vec![span.clone()],
+                        ))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
                         if let Some(budget) = self.budgets.memory_budget {
@@ -55,11 +74,25 @@ impl Fiber {
                 let op = builtin.name();
                 let pretty = builtin == Builtin::JsonStringifyPretty;
                 let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
-                match super::super::json::stringify_json(&arg, pretty, max_bytes) {
+                let (has_step_budget, init_budget) = self.take_op_step_budget(usize::MAX);
+                let max_steps = if has_step_budget {
+                    init_budget.saturating_mul(64)
+                } else {
+                    usize::MAX
+                };
+                match super::super::json::stringify_json(&arg, pretty, max_bytes, max_steps) {
                     Ok((rendered, steps)) => {
                         self.charge_work_steps(steps)?;
                         self.charge_bytes(rendered.len())?;
                         Ok(Data::string(rendered))
+                    }
+                    Err(super::super::json::JsonError::StepBudget) => {
+                        self.commit_op_step_budget(init_budget, 0);
+                        Err(Trace::error(
+                            "Budget",
+                            &format!("`{}` exceeded Fiber step budget", op),
+                            vec![span.clone()],
+                        ))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
                         if let Some(budget) = self.budgets.memory_budget {

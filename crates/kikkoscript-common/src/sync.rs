@@ -5,11 +5,31 @@
 //! Exposes a uniform API across `std` and `no_std` so enabling the `std`
 //! feature is strictly additive.
 
-#[cfg(feature = "std")]
-pub type LockGuard<'a, T> = std::sync::MutexGuard<'a, T>;
+/// Opaque lock guard implementing strictly `Deref`, `DerefMut`, and `Debug`
+/// identically across `std` and `no_std`, ensuring feature additivity.
+#[derive(Debug)]
+pub struct LockGuard<'a, T> {
+    #[cfg(feature = "std")]
+    inner: std::sync::MutexGuard<'a, T>,
+    #[cfg(not(feature = "std"))]
+    inner: core::cell::RefMut<'a, T>,
+}
 
-#[cfg(not(feature = "std"))]
-pub type LockGuard<'a, T> = core::cell::RefMut<'a, T>;
+impl<T> core::ops::Deref for LockGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> core::ops::DerefMut for LockGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
 
 /// Opaque interior-mutability lock with uniform methods across `std` and `no_std`.
 #[derive(Debug, Default)]
@@ -43,11 +63,15 @@ impl<T> Lock<T> {
     pub fn lock_unpoisoned(&self) -> LockGuard<'_, T> {
         #[cfg(feature = "std")]
         {
-            self.inner.lock().unwrap_or_else(|e| e.into_inner())
+            LockGuard {
+                inner: self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            }
         }
         #[cfg(not(feature = "std"))]
         {
-            self.inner.borrow_mut()
+            LockGuard {
+                inner: self.inner.borrow_mut(),
+            }
         }
     }
 }

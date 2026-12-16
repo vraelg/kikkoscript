@@ -163,3 +163,24 @@ fn effect_derive_enum_tags_renames_and_where_clauses() {
         Inject::deserialize(Data::label("Unit-Var", Data::Unit)).expect("kebab tag");
     assert_eq!(from_kebab, RichAction::UnitVar);
 }
+
+#[derive(Debug, PartialEq, Inject)]
+#[inject(crate = "::kikkoscript_common")]
+struct WithFnBound<F, T>
+where
+    F: Fn(i64) -> i64,
+{
+    val: T,
+    _fn_marker: core::marker::PhantomData<F>,
+}
+
+#[test]
+fn generics_and_where_clause_ignore_fn_return_arrows() {
+    let item: WithFnBound<fn(i64) -> i64, i64> = WithFnBound {
+        val: 99,
+        _fn_marker: core::marker::PhantomData,
+    };
+    let back: WithFnBound<fn(i64) -> i64, i64> =
+        Inject::deserialize(Inject::serialize(item)).expect("roundtrip WithFnBound");
+    assert_eq!(back.val, 99);
+}

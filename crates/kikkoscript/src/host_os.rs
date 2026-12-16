@@ -1034,29 +1034,15 @@ pub(crate) fn symlink_jailed(
     if is_root {
         return Err("Access denied: cannot create symlink at directory capability root".to_string());
     }
-    // Verify lexically that resolving `target` relative to the link's parent
-    // directory stays strictly within the jailed root (no `..` escape).
-    let link_normal_count = Path::new(link_rel)
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    let mut depth = link_normal_count.saturating_sub(1);
+    // Reject `..`, root, and prefix components outright so chained relative
+    // symlinks (`d0 -> "."`, `d1 -> "d0/.."`) and `dir-rename` depth promotion
+    // (`a/esc -> ".."`, rename to `esc`) can never plant an out-of-jail target.
     for comp in target_path.components() {
         match comp {
-            Component::CurDir => {}
-            Component::Normal(_) => depth = depth.saturating_add(1),
-            Component::ParentDir => {
-                if depth == 0 {
-                    return Err(format!(
-                        "Access denied: symlink target '{}' escapes directory capability root",
-                        target
-                    ));
-                }
-                depth -= 1;
-            }
-            Component::RootDir | Component::Prefix(_) => {
+            Component::CurDir | Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!(
-                    "Access denied: symlink target '{}' escapes directory capability root",
+                    "Access denied: symlink target '{}' escapes directory capability root (relative targets without `..` only)",
                     target
                 ));
             }

@@ -600,7 +600,7 @@ impl Parser {
         };
 
         if let Some((gname, gspan)) = binding_name {
-            let sym = self.intern_symbol(&gname);
+            let sym = self.intern_user_symbol(&gname, &gspan)?;
             let pat = Spanned::new(Pattern::Symbol(sym), gspan);
             Ok(Spanned::new(
                 AST::Base(Base::assign(pat, grammar_expr)),
@@ -1201,7 +1201,7 @@ impl Parser {
                         Span::combine(&kw_span, &rhs_span),
                     ));
                 }
-                let sym = self.intern_symbol(&name);
+                let sym = self.intern_user_symbol(&name, &label_span)?;
                 Ok(Spanned::new(
                     AST::Base(Base::Effect(sym, name)),
                     Span::combine(&kw_span, &label_span),
@@ -1391,7 +1391,7 @@ impl Parser {
                 ))
             }
         };
-        let root_sym = self.intern_symbol(&root_name);
+        let root_sym = self.intern_user_symbol(&root_name, &root_tok.span)?;
         let root = Spanned::new(root_sym, root_tok.span.clone());
         let mut last_span = root_tok.span.clone();
         cur.idx += 1;
@@ -1463,7 +1463,7 @@ impl Parser {
             };
             last_span = alias_tok.span.clone();
             cur.idx += 1;
-            let alias_sym = self.intern_symbol(&alias_name);
+            let alias_sym = self.intern_user_symbol(&alias_name, &alias_tok.span)?;
             Some(Spanned::new(alias_sym, alias_tok.span.clone()))
         } else {
             None
@@ -1474,7 +1474,7 @@ impl Parser {
         } else if let Some(leaf) = path.pop() {
             let local_sym = match trailing_alias {
                 Some(alias) => alias,
-                None => Spanned::new(self.intern_symbol(&leaf.item), leaf.span),
+                None => Spanned::new(self.intern_user_symbol(&leaf.item, &leaf.span)?, leaf.span),
             };
             UseItems::Named(vec![(leaf.item, local_sym)])
         } else {
@@ -1546,7 +1546,7 @@ impl Parser {
                             ))
                         }
                     };
-                    let sym = self.intern_symbol(&name);
+                    let sym = self.intern_user_symbol(&name, &tok.span)?;
                     named.push((name, Spanned::new(sym, tok.span.clone())));
                 }
                 [src_tok, as_tok, alias_tok]
@@ -1570,7 +1570,7 @@ impl Parser {
                             ))
                         }
                     };
-                    let alias_sym = self.intern_symbol(&alias_name);
+                    let alias_sym = self.intern_user_symbol(&alias_name, &alias_tok.span)?;
                     named.push((src_name, Spanned::new(alias_sym, alias_tok.span.clone())));
                 }
                 _ => {

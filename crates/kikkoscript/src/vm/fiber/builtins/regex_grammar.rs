@@ -455,6 +455,44 @@ fn grammar_fatal_err_to_outcome(
 }
 
 
+/// Incrementally converts grammar [`TraceEvent`]s into a KikkoScript `List` of
+/// event records, aborting with a `Resource` trace before exceeding `max_bytes`.
+fn trace_events_to_data(
+    events: Vec<TraceEvent>,
+    max_bytes: usize,
+    op: &str,
+    span: &Span,
+) -> Result<Data, Trace> {
+    let mut used = 0usize;
+    let mut list = Vec::with_capacity(events.len().min(4096));
+    for ev in events {
+        let cap_bytes = ev.captures.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(v.len())
+                .saturating_add(64)
+        });
+        let est = ev
+            .rule
+            .len()
+            .saturating_add(ev.detail.len())
+            .saturating_add(cap_bytes)
+            .saturating_add(192);
+        used = used.saturating_add(est);
+        if used > max_bytes {
+            return Err(Trace::error(
+                "Resource",
+                &format!(
+                    "`{}` output exceeded memory budget limit ({} bytes)",
+                    op, max_bytes
+                ),
+                vec![span.clone()],
+            ));
+        }
+        list.push(trace_event_to_data(ev));
+    }
+    Ok(Data::list(list))
+}
+
 impl Fiber {
     /// Extracts a grammar record and caches its static left-recursion check
     /// keyed by the live immutable `Weak<RecordData>` pointer (zero ABA, zero
@@ -920,9 +958,9 @@ impl Fiber {
                         let summary =
                             span_node_to_summary_data(&n, text, max_out, "grammar-trace", span)?;
                         let node_val = Data::label("Some", summary);
-                        let ev_list: Vec<Data> =
-                            events.into_iter().map(trace_event_to_data).collect();
-                        let out = Data::tuple(vec![node_val, Data::list(ev_list)]);
+                        let ev_list =
+                            trace_events_to_data(events, max_out, "grammar-trace", span)?;
+                        let out = Data::tuple(vec![node_val, ev_list]);
                         self.charge_host_value(&out)?;
                         Ok(BuiltinOutcome::Value(out))
                     }
@@ -932,12 +970,10 @@ impl Fiber {
                         {
                             res
                         } else {
-                            let ev_list: Vec<Data> =
-                                events.into_iter().map(trace_event_to_data).collect();
-                            let out = Data::tuple(vec![
-                                Data::label("None", Data::Unit),
-                                Data::list(ev_list),
-                            ]);
+                            let ev_list =
+                                trace_events_to_data(events, max_out, "grammar-trace", span)?;
+                            let out =
+                                Data::tuple(vec![Data::label("None", Data::Unit), ev_list]);
                             self.charge_host_value(&out)?;
                             Ok(BuiltinOutcome::Value(out))
                         }

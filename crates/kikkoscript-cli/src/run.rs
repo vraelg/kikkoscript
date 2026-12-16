@@ -141,7 +141,7 @@ pub fn run_with_streams<'a>(
     stdin_reader: Option<&'a mut dyn io::BufRead>,
 ) -> Result<RunOutcome, String> {
     if opts.forbid_root {
-        enforce_forbid_root(current_os_all_uids())?;
+        enforce_forbid_root(current_os_all_uids().map_err(|e| e.to_string()))?;
     }
 
     let mut host = if opts.sandbox {

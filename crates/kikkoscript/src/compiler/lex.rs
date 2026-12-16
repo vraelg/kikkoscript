@@ -823,9 +823,9 @@ impl Lexer {
 
         let raw_body = &self.source.contents[start + 1..body_end];
         let (adverbs_str, pattern_slice) = split_inline_regex_adverbs(raw_body);
-        let flags = RegexFlags::parse_adverbs(adverbs_str).map_err(|msg| {
+        let flags = RegexFlags::parse_adverbs(adverbs_str).map_err(|err| {
             Syntax::error(
-                &msg,
+                err.message(),
                 &Span::new(&self.source, start, close_end - start),
             )
         })?;
@@ -909,8 +909,8 @@ impl Lexer {
             pos = j;
         }
         let extra_flags = RegexFlags::parse_adverbs(&self.source.contents[adv_start..pos])
-            .map_err(|msg| {
-                Syntax::error(&msg, &Span::new(&self.source, start, pos - start))
+            .map_err(|err| {
+                Syntax::error(err.message(), &Span::new(&self.source, start, pos - start))
             })?;
         let flags = RegexFlags {
             ignore_case: base_flags.ignore_case || extra_flags.ignore_case,

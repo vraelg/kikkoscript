@@ -230,13 +230,10 @@ impl Span {
         let lines: Vec<_> = full_source.split('\n').collect();
         let start_line = self.line(self.offset);
         let end_line = self.line(self.end());
-        let slice = lines[start_line..=end_line]
+        lines[start_line..=end_line]
             .iter()
             .map(|s| s.to_string())
-            .collect();
-        // dbg!(start_line);
-        // dbg!(end_line);
-        slice
+            .collect()
     }
 
     pub fn path(&self) -> String {

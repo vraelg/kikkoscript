@@ -529,7 +529,7 @@ fn parse_grammar_spans_inner(
         start_rule,
     );
     if record_trace {
-        matcher.trace.push(TraceEvent {
+        if let Err(rt_err) = matcher.push_trace(TraceEvent {
             kind: TraceEventKind::Enter,
             rule: start_rule.to_string(),
             depth: 0,
@@ -537,7 +537,10 @@ fn parse_grammar_spans_inner(
             end: 0,
             detail: root_prog.source.clone(),
             captures: BTreeMap::new(),
-        });
+        }) {
+            let err = runtime_err_to_parse_error(&rt_err, start_rule, input, 0);
+            return (Err(err), matcher.trace);
+        }
     }
 
     let res = matcher.match_top(&root_prog.root, 0);
@@ -552,24 +555,23 @@ fn parse_grammar_spans_inner(
             let (m_start, m_end) = matcher.effective_match_bounds(0, end);
             let mut captures = BTreeMap::new();
             let mut captures_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-            for (k, s, e) in matcher.cap_trail {
+            for (k, s, e) in core::mem::take(&mut matcher.cap_trail) {
                 captures_all.entry(k.clone()).or_default().push((s, e));
                 captures.insert(k, (s, e));
             }
             if record_trace {
-                let mat_caps: BTreeMap<String, String> = captures
-                    .iter()
-                    .map(|(k, &(s, e))| (k.clone(), input[s..e].to_string()))
-                    .collect();
-                matcher.trace.push(TraceEvent {
-                    kind: TraceEventKind::Match,
-                    rule: start_rule.to_string(),
-                    depth: 0,
-                    offset: m_start,
-                    end: m_end,
-                    detail: input[m_start..m_end].to_string(),
-                    captures: mat_caps,
-                });
+                if let Err(rt_err) = matcher.push_trace_from_map(
+                    TraceEventKind::Match,
+                    start_rule,
+                    0,
+                    m_start,
+                    m_end,
+                    (m_start, m_end),
+                    &captures,
+                ) {
+                    let err = runtime_err_to_parse_error(&rt_err, start_rule, input, m_end);
+                    return (Err(err), matcher.trace);
+                }
             }
             let node = SpanNode {
                 rule: start_rule.to_string(),
@@ -585,7 +587,7 @@ fn parse_grammar_spans_inner(
         Ok(MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::CutRule) => {
             let err = matcher.build_parse_error(start_rule);
             if record_trace {
-                matcher.trace.push(TraceEvent {
+                if let Err(rt_err) = matcher.push_trace(TraceEvent {
                     kind: TraceEventKind::Fail,
                     rule: start_rule.to_string(),
                     depth: 0,
@@ -593,7 +595,11 @@ fn parse_grammar_spans_inner(
                     end: err.offset,
                     detail: err.message.clone(),
                     captures: BTreeMap::new(),
-                });
+                }) {
+                    let pos = matcher.furthest_pos;
+                    let rt = runtime_err_to_parse_error(&rt_err, start_rule, input, pos);
+                    return (Err(rt), matcher.trace);
+                }
             }
             (Err(err), matcher.trace)
         }

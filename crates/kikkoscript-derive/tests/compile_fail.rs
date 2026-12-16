@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-fn find_artifact(deps_dir: &Path, prefix: &str, exts: &[&str]) -> PathBuf {
+fn find_artifact(deps_dir: &Path, prefixes: &[&str], exts: &[&str]) -> PathBuf {
     let mut matches: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in fs::read_dir(deps_dir).expect("read target deps dir") {
         let entry = entry.expect("dir entry");
@@ -14,7 +14,7 @@ fn find_artifact(deps_dir: &Path, prefix: &str, exts: &[&str]) -> PathBuf {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !name.starts_with(prefix) {
+        if !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
             continue;
         }
         if exts.iter().any(|ext| name.ends_with(ext)) {
@@ -29,7 +29,7 @@ fn find_artifact(deps_dir: &Path, prefix: &str, exts: &[&str]) -> PathBuf {
     matches
         .pop()
         .map(|(_, p)| p)
-        .unwrap_or_else(|| panic!("could not locate {}* in {}", prefix, deps_dir.display()))
+        .unwrap_or_else(|| panic!("could not locate {:?}* in {}", prefixes, deps_dir.display()))
 }
 
 fn run_compile_fail(fixture_name: &str, expected_stderr: &str) {
@@ -39,8 +39,21 @@ fn run_compile_fail(fixture_name: &str, expected_stderr: &str) {
 
     let exe = env::current_exe().expect("current_exe");
     let deps_dir = exe.parent().expect("deps dir");
-    let derive_dylib = find_artifact(deps_dir, "libkikkoscript_derive", &[".so", ".dylib", ".dll"]);
-    let common_rlib = find_artifact(deps_dir, "libkikkoscript_common-", &[".rlib"]);
+    let derive_prefix = format!("{}kikkoscript_derive", env::consts::DLL_PREFIX);
+    let derive_dylib = find_artifact(
+        deps_dir,
+        &[
+            derive_prefix.as_str(),
+            "libkikkoscript_derive-",
+            "kikkoscript_derive-",
+        ],
+        &[env::consts::DLL_SUFFIX, ".so", ".dylib", ".dll"],
+    );
+    let common_rlib = find_artifact(
+        deps_dir,
+        &["libkikkoscript_common-", "kikkoscript_common-"],
+        &[".rlib"],
+    );
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")

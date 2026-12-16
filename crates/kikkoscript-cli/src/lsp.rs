@@ -18,7 +18,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -695,27 +695,55 @@ fn extract_text_doc_pos(params: Option<&Json>) -> Option<(String, usize, usize)>
 // LSP stdio framing
 // -----------------------------------------------------------------------------
 
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_LSP_HEADERS: usize = 64;
+
+fn read_lsp_header_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    let n = reader
+        .take((MAX_LSP_HEADER_LINE_BYTES + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|e| format!("Failed reading LSP header: {}", e))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > MAX_LSP_HEADER_LINE_BYTES
+        || (!line.ends_with('\n') && line.len() == MAX_LSP_HEADER_LINE_BYTES)
+    {
+        return Err(format!(
+            "LSP header line exceeds {} byte limit",
+            MAX_LSP_HEADER_LINE_BYTES
+        ));
+    }
+    Ok(Some(line))
+}
+
 fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Json>, String> {
     let mut content_length: Option<usize> = None;
-    let mut saw_any_header = false;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed reading LSP header: {}", e))?;
-        if n == 0 {
-            if !saw_any_header {
+        let Some(line) = read_lsp_header_line(reader)? else {
+            if header_count == 0 {
                 return Ok(None);
             }
             return Err("Unexpected EOF while reading LSP headers".to_string());
-        }
+        };
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             break;
         }
-        saw_any_header = true;
+        header_count += 1;
+        if header_count > MAX_LSP_HEADERS {
+            return Err(format!(
+                "LSP header count exceeds {} header limit",
+                MAX_LSP_HEADERS
+            ));
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("Content-Length") {
+                if content_length.is_some() {
+                    return Err("Duplicate Content-Length header in LSP message".to_string());
+                }
                 let len: usize = v
                     .trim()
                     .parse()
@@ -1425,5 +1453,34 @@ mod tests {
             .and_then(Json::as_str)
             .expect("definition uri");
         assert_eq!(def_uri, uri_math);
+    }
+
+    #[test]
+    fn lsp_framing_rejects_oversized_headers_excess_header_count_and_duplicate_content_length() {
+        // 1. Oversized single header line (no newline within MAX_LSP_HEADER_LINE_BYTES).
+        let huge_line = "X-Pad: ".to_string() + &"a".repeat(MAX_LSP_HEADER_LINE_BYTES + 64) + "\r\n\r\n";
+        let mut r1 = Cursor::new(huge_line.into_bytes());
+        let err1 = read_lsp_message(&mut r1).expect_err("oversized header line must fail");
+        assert!(err1.contains("header line exceeds"), "unexpected err: {}", err1);
+
+        // 2. Excess header count.
+        let mut many = String::new();
+        for i in 0..(MAX_LSP_HEADERS + 2) {
+            many.push_str(&format!("X-H-{}: v\r\n", i));
+        }
+        many.push_str("Content-Length: 2\r\n\r\n{}");
+        let mut r2 = Cursor::new(many.into_bytes());
+        let err2 = read_lsp_message(&mut r2).expect_err("excess header count must fail");
+        assert!(err2.contains("header count exceeds"), "unexpected err: {}", err2);
+
+        // 3. Duplicate Content-Length header.
+        let dup = "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let mut r3 = Cursor::new(dup.as_bytes());
+        let err3 = read_lsp_message(&mut r3).expect_err("duplicate Content-Length must fail");
+        assert!(
+            err3.contains("Duplicate Content-Length"),
+            "unexpected err: {}",
+            err3
+        );
     }
 }

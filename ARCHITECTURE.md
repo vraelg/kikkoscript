@@ -76,7 +76,7 @@ Every PR and release must preserve these compile-time and test-enforced invarian
 2. **Zero External Runtime Dependencies**: All four crates compile with zero third-party normal, build, or proc-macro dependencies (`proptest` is dev-only for offline fuzz/property tests).
 3. **Additive `#![no_std] + alloc` Features**: `kikkoscript-common` and `kikkoscript` compile and pass unit tests with `--no-default-features`. Public types and signatures never change representation across `std` and `no_std` (public maps/sets use `BTreeMap`/`BTreeSet`; `Source` stores uniform `String` paths with additive `as_path(&self)` under `std`; `kikkoscript-cli` uses additive `default = ["color"]`).
 4. **Compact Value, IR, and Error Layouts** (enforced by `const` assertions):
-   - `size_of::<KkStr>() == 16` (15-byte inline SSO + zero-copy sliced `Arc<str>` CoW)
+   - `size_of::<KkStr>() == 16` (14-byte inline SSO + zero-copy sliced `Arc<String>` CoW)
    - `size_of::<Data>() <= 24`
    - `size_of::<Slot>() <= 32`
    - `size_of::<SST>() <= 64`

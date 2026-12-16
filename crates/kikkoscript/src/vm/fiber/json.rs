@@ -15,6 +15,10 @@ use crate::{common::Data, compat::*};
 /// Maximum JSON container nesting depth permitted by [`parse_json`].
 pub const MAX_JSON_DEPTH: usize = 64;
 
+/// Hard stack-safe ceiling applied to caller-supplied `max_depth` in
+/// [`parse_value_with_limits`].
+const MAX_SAFE_JSON_DEPTH: usize = 256;
+
 /// Failure mode for native JSON parsing/serialization.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +27,8 @@ pub enum JsonError {
     Syntax(Box<String>),
     /// Fiber memory budget exceeded (surfaced as a fatal `Resource` trace).
     MemoryLimit(usize),
+    /// Fiber step budget exceeded (surfaced as a fatal `Budget` trace).
+    StepBudget,
     /// Invalid runtime value passed to `json-stringify` (not a `Json` ADT).
     Type(Box<String>),
 }
@@ -46,6 +52,7 @@ impl core::fmt::Display for JsonError {
             JsonError::MemoryLimit(limit) => {
                 write!(f, "JSON memory budget exceeded (limit {} bytes)", limit)
             }
+            JsonError::StepBudget => write!(f, "JSON step budget exceeded"),
             JsonError::Type(msg) => write!(f, "JSON type error: {}", msg),
         }
     }
@@ -59,21 +66,38 @@ struct JsonParser<'a> {
     exact_ints: bool,
     max_depth: usize,
     max_bytes: usize,
+    max_steps: usize,
     used_bytes: usize,
     steps: usize,
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(input: &'a str, exact_ints: bool, max_depth: usize, max_bytes: usize) -> Self {
+    fn new(
+        input: &'a str,
+        exact_ints: bool,
+        max_depth: usize,
+        max_bytes: usize,
+        max_steps: usize,
+    ) -> Self {
         Self {
             src: input.as_bytes(),
             pos: 0,
             exact_ints,
             max_depth,
             max_bytes,
+            max_steps,
             used_bytes: 0,
             steps: 0,
         }
+    }
+
+    #[inline]
+    fn charge_steps(&mut self, delta: usize) -> Result<(), JsonError> {
+        self.steps = self.steps.saturating_add(delta);
+        if self.steps > self.max_steps {
+            return Err(JsonError::StepBudget);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -101,7 +125,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Data, JsonError> {
-        self.steps = self.steps.saturating_add(1);
+        self.charge_steps(1)?;
         if depth > self.max_depth {
             return Err(JsonError::syntax(format!(
                 "JSON nesting depth limit ({}) exceeded",
@@ -478,8 +502,12 @@ pub(super) fn parse_json(
     exact_ints: bool,
     max_depth: usize,
     max_bytes: usize,
+    max_steps: usize,
 ) -> Result<(Data, usize, usize), JsonError> {
-    let mut parser = JsonParser::new(input, exact_ints, max_depth, max_bytes);
+    if input.len() > max_steps {
+        return Err(JsonError::StepBudget);
+    }
+    let mut parser = JsonParser::new(input, exact_ints, max_depth, max_bytes, max_steps);
     let val = parser.parse_value(0)?;
     parser.skip_ws();
     if parser.pos < parser.src.len() {
@@ -544,38 +572,107 @@ fn push_indent(out: &mut String, level: usize, max_bytes: usize) -> Result<(), J
 
 /// Iteratively serializes a KikkoScript `Json` ADT value into RFC 8259 JSON
 /// (compact or 2-space pretty-printed), returning `(json_string, steps)`.
+///
+/// Uses lazy slice/iterator cursor frames (`O(depth)` stack space, zero
+/// intermediate `Vec` materialization) and enforces both `max_bytes` and
+/// `max_steps` in-flight.
 pub(super) fn stringify_json(
     root: &Data,
     pretty: bool,
     max_bytes: usize,
+    max_steps: usize,
 ) -> Result<(String, usize), JsonError> {
     enum Task<'a> {
         Val(&'a Data, usize),
-        Literal(&'static str),
-        NewlineIndent(usize),
-        KeyPrefix(&'a str, usize),
+        ArrItems {
+            items: &'a [Data],
+            idx: usize,
+            level: usize,
+        },
+        ObjItems {
+            iter: alloc::collections::btree_map::Iter<'a, Data, Data>,
+            first: bool,
+            level: usize,
+        },
     }
 
+    let task_size = core::mem::size_of::<Task<'_>>().max(1);
+    let max_stack_frames = max_bytes.saturating_div(task_size).saturating_add(128);
     let mut out = String::new();
     let mut stack: Vec<Task<'_>> = vec![Task::Val(root, 0)];
     let mut steps: usize = 0;
 
     while let Some(task) = stack.pop() {
         steps = steps.saturating_add(1);
+        if steps > max_steps {
+            return Err(JsonError::StepBudget);
+        }
         match task {
-            Task::Literal(lit) => push_checked(&mut out, lit, max_bytes)?,
-            Task::NewlineIndent(level) => {
-                push_checked(&mut out, "\n", max_bytes)?;
-                push_indent(&mut out, level, max_bytes)?;
-            }
-            Task::KeyPrefix(key, level) => {
-                if pretty {
-                    push_indent(&mut out, level, max_bytes)?;
-                    push_escaped_json_str(&mut out, key, max_bytes)?;
-                    push_checked(&mut out, ": ", max_bytes)?;
+            Task::ArrItems { items, idx, level } => {
+                if idx == items.len() {
+                    if pretty {
+                        push_checked(&mut out, "\n", max_bytes)?;
+                        push_indent(&mut out, level, max_bytes)?;
+                    }
+                    push_checked(&mut out, "]", max_bytes)?;
                 } else {
-                    push_escaped_json_str(&mut out, key, max_bytes)?;
-                    push_checked(&mut out, ":", max_bytes)?;
+                    if idx > 0 {
+                        push_checked(&mut out, if pretty { ",\n" } else { "," }, max_bytes)?;
+                    }
+                    if pretty {
+                        push_indent(&mut out, level + 1, max_bytes)?;
+                    }
+                    let item = &items[idx];
+                    if stack.len().saturating_add(2) > max_stack_frames {
+                        return Err(JsonError::MemoryLimit(max_bytes));
+                    }
+                    stack.push(Task::ArrItems {
+                        items,
+                        idx: idx + 1,
+                        level,
+                    });
+                    stack.push(Task::Val(item, level + 1));
+                }
+            }
+            Task::ObjItems {
+                mut iter,
+                first,
+                level,
+            } => {
+                if let Some((k, v)) = iter.next() {
+                    let Data::String(ks) = k else {
+                        return Err(JsonError::type_error(format!(
+                            "`Json-Obj` expects String keys, found '{}'",
+                            k.format_preview(128)
+                        )));
+                    };
+                    if !first {
+                        push_checked(&mut out, if pretty { ",\n" } else { "," }, max_bytes)?;
+                    }
+                    if pretty {
+                        push_indent(&mut out, level + 1, max_bytes)?;
+                    }
+                    steps = steps.saturating_add(ks.len());
+                    if steps > max_steps {
+                        return Err(JsonError::StepBudget);
+                    }
+                    push_escaped_json_str(&mut out, ks.as_str(), max_bytes)?;
+                    push_checked(&mut out, if pretty { ": " } else { ":" }, max_bytes)?;
+                    if stack.len().saturating_add(2) > max_stack_frames {
+                        return Err(JsonError::MemoryLimit(max_bytes));
+                    }
+                    stack.push(Task::ObjItems {
+                        iter,
+                        first: false,
+                        level,
+                    });
+                    stack.push(Task::Val(v, level + 1));
+                } else {
+                    if pretty {
+                        push_checked(&mut out, "\n", max_bytes)?;
+                        push_indent(&mut out, level, max_bytes)?;
+                    }
+                    push_checked(&mut out, "}", max_bytes)?;
                 }
             }
             Task::Val(val, level) => {
@@ -637,6 +734,9 @@ pub(super) fn stringify_json(
                     "Json-Str" => match &lbl.1 {
                         Data::String(s) => {
                             steps = steps.saturating_add(s.len());
+                            if steps > max_steps {
+                                return Err(JsonError::StepBudget);
+                            }
                             push_escaped_json_str(&mut out, s.as_str(), max_bytes)?;
                         }
                         other => {
@@ -651,29 +751,19 @@ pub(super) fn stringify_json(
                             if xs.is_empty() {
                                 push_checked(&mut out, "[]", max_bytes)?;
                             } else {
-                                push_checked(&mut out, "[", max_bytes)?;
-                                if pretty {
-                                    push_checked(&mut out, "\n", max_bytes)?;
-                                    stack.push(Task::Literal("]"));
-                                    stack.push(Task::NewlineIndent(level));
-                                    for (idx, item) in xs.iter().enumerate().rev() {
-                                        stack.push(Task::Val(item, level + 1));
-                                        if idx > 0 {
-                                            stack.push(Task::NewlineIndent(level + 1));
-                                            stack.push(Task::Literal(","));
-                                        } else {
-                                            push_indent(&mut out, level + 1, max_bytes)?;
-                                        }
-                                    }
-                                } else {
-                                    stack.push(Task::Literal("]"));
-                                    for (idx, item) in xs.iter().enumerate().rev() {
-                                        stack.push(Task::Val(item, level + 1));
-                                        if idx > 0 {
-                                            stack.push(Task::Literal(","));
-                                        }
-                                    }
+                                push_checked(
+                                    &mut out,
+                                    if pretty { "[\n" } else { "[" },
+                                    max_bytes,
+                                )?;
+                                if stack.len().saturating_add(1) > max_stack_frames {
+                                    return Err(JsonError::MemoryLimit(max_bytes));
                                 }
+                                stack.push(Task::ArrItems {
+                                    items: xs.as_slice(),
+                                    idx: 0,
+                                    level,
+                                });
                             }
                         }
                         other => {
@@ -688,38 +778,19 @@ pub(super) fn stringify_json(
                             if m.is_empty() {
                                 push_checked(&mut out, "{}", max_bytes)?;
                             } else {
-                                push_checked(&mut out, "{", max_bytes)?;
-                                let entries: Vec<(&str, &Data)> = m
-                                    .iter()
-                                    .map(|(k, v)| match k {
-                                        Data::String(ks) => Ok((ks.as_str(), v)),
-                                        other => Err(JsonError::type_error(format!(
-                                            "`Json-Obj` expects String keys, found '{}'",
-                                            other.format_preview(128)
-                                        ))),
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                if pretty {
-                                    push_checked(&mut out, "\n", max_bytes)?;
-                                    stack.push(Task::Literal("}"));
-                                    stack.push(Task::NewlineIndent(level));
-                                    for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
-                                        stack.push(Task::Val(v, level + 1));
-                                        stack.push(Task::KeyPrefix(k, level + 1));
-                                        if idx > 0 {
-                                            stack.push(Task::Literal(",\n"));
-                                        }
-                                    }
-                                } else {
-                                    stack.push(Task::Literal("}"));
-                                    for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
-                                        stack.push(Task::Val(v, level + 1));
-                                        stack.push(Task::KeyPrefix(k, level + 1));
-                                        if idx > 0 {
-                                            stack.push(Task::Literal(","));
-                                        }
-                                    }
+                                push_checked(
+                                    &mut out,
+                                    if pretty { "{\n" } else { "{" },
+                                    max_bytes,
+                                )?;
+                                if stack.len().saturating_add(1) > max_stack_frames {
+                                    return Err(JsonError::MemoryLimit(max_bytes));
                                 }
+                                stack.push(Task::ObjItems {
+                                    iter: m.iter(),
+                                    first: true,
+                                    level,
+                                });
                             }
                         }
                         other => {
@@ -801,55 +872,126 @@ impl JsonValue {
     }
 }
 
-fn data_to_json_value(val: &Data) -> Result<JsonValue, JsonError> {
-    let Data::Label(lbl) = val else {
-        return Err(JsonError::type_error(
-            "Internal JSON AST expected a `Json` ADT value".into(),
-        ));
-    };
-    match lbl.0.as_str() {
-        "Json-Null" => Ok(JsonValue::Null),
-        "Json-Bool" => match lbl.1 {
-            Data::Boolean(b) => Ok(JsonValue::Bool(b)),
-            _ => Err(JsonError::type_error("Invalid `Json-Bool` payload".into())),
+fn data_to_json_value(root: &Data) -> Result<JsonValue, JsonError> {
+    enum BuildFrame<'a> {
+        Array {
+            items: &'a [Data],
+            idx: usize,
+            built: Vec<JsonValue>,
         },
-        "Json-Int" => match lbl.1 {
-            Data::Integer(n) => Ok(JsonValue::Int(n)),
-            _ => Err(JsonError::type_error("Invalid `Json-Int` payload".into())),
+        Object {
+            iter: alloc::collections::btree_map::Iter<'a, Data, Data>,
+            pending_key: Option<String>,
+            built: BTreeMap<String, JsonValue>,
         },
-        "Json-Num" => match lbl.1 {
-            Data::Float(f) => Ok(JsonValue::Float(f)),
-            Data::Integer(n) => Ok(JsonValue::Int(n)),
-            _ => Err(JsonError::type_error("Invalid `Json-Num` payload".into())),
-        },
-        "Json-Str" => match &lbl.1 {
-            Data::String(s) => Ok(JsonValue::Str(s.as_str().to_string())),
-            _ => Err(JsonError::type_error("Invalid `Json-Str` payload".into())),
-        },
-        "Json-Arr" => match &lbl.1 {
-            Data::List(xs) => {
-                let mut out = Vec::with_capacity(xs.len());
-                for item in xs.iter() {
-                    out.push(data_to_json_value(item)?);
-                }
-                Ok(JsonValue::Array(out))
+    }
+
+    let mut frames: Vec<BuildFrame<'_>> = Vec::new();
+    let mut cur: Option<&Data> = Some(root);
+    let mut produced: Option<JsonValue> = None;
+
+    loop {
+        if let Some(val) = cur.take() {
+            let Data::Label(lbl) = val else {
+                return Err(JsonError::type_error(
+                    "Internal JSON AST expected a `Json` ADT value".into(),
+                ));
+            };
+            match lbl.0.as_str() {
+                "Json-Null" => produced = Some(JsonValue::Null),
+                "Json-Bool" => match lbl.1 {
+                    Data::Boolean(b) => produced = Some(JsonValue::Bool(b)),
+                    _ => return Err(JsonError::type_error("Invalid `Json-Bool` payload".into())),
+                },
+                "Json-Int" => match lbl.1 {
+                    Data::Integer(n) => produced = Some(JsonValue::Int(n)),
+                    _ => return Err(JsonError::type_error("Invalid `Json-Int` payload".into())),
+                },
+                "Json-Num" => match lbl.1 {
+                    Data::Float(f) => produced = Some(JsonValue::Float(f)),
+                    Data::Integer(n) => produced = Some(JsonValue::Int(n)),
+                    _ => return Err(JsonError::type_error("Invalid `Json-Num` payload".into())),
+                },
+                "Json-Str" => match &lbl.1 {
+                    Data::String(s) => produced = Some(JsonValue::Str(s.as_str().to_string())),
+                    _ => return Err(JsonError::type_error("Invalid `Json-Str` payload".into())),
+                },
+                "Json-Arr" => match &lbl.1 {
+                    Data::List(xs) => {
+                        if xs.is_empty() {
+                            produced = Some(JsonValue::Array(Vec::new()));
+                        } else {
+                            frames.push(BuildFrame::Array {
+                                items: xs.as_slice(),
+                                idx: 1,
+                                built: Vec::with_capacity(xs.len()),
+                            });
+                            cur = Some(&xs[0]);
+                            continue;
+                        }
+                    }
+                    _ => return Err(JsonError::type_error("Invalid `Json-Arr` payload".into())),
+                },
+                "Json-Obj" => match &lbl.1 {
+                    Data::Map(m) => {
+                        let mut iter = m.iter();
+                        if let Some((k, v)) = iter.next() {
+                            let Data::String(ks) = k else {
+                                return Err(JsonError::type_error("Invalid `Json-Obj` key".into()));
+                            };
+                            frames.push(BuildFrame::Object {
+                                iter,
+                                pending_key: Some(ks.as_str().to_string()),
+                                built: BTreeMap::new(),
+                            });
+                            cur = Some(v);
+                            continue;
+                        } else {
+                            produced = Some(JsonValue::Object(BTreeMap::new()));
+                        }
+                    }
+                    _ => return Err(JsonError::type_error("Invalid `Json-Obj` payload".into())),
+                },
+                _ => return Err(JsonError::type_error("Unknown `Json` variant".into())),
             }
-            _ => Err(JsonError::type_error("Invalid `Json-Arr` payload".into())),
-        },
-        "Json-Obj" => match &lbl.1 {
-            Data::Map(m) => {
-                let mut out = BTreeMap::new();
-                for (k, v) in m.iter() {
+        }
+
+        let Some(val) = produced.take() else {
+            return Err(JsonError::type_error("Internal JSON conversion state error".into()));
+        };
+        let Some(top) = frames.last_mut() else {
+            return Ok(val);
+        };
+        match top {
+            BuildFrame::Array { items, idx, built } => {
+                built.push(val);
+                if *idx < items.len() {
+                    let next = &items[*idx];
+                    *idx += 1;
+                    cur = Some(next);
+                } else if let Some(BuildFrame::Array { built, .. }) = frames.pop() {
+                    produced = Some(JsonValue::Array(built));
+                }
+            }
+            BuildFrame::Object {
+                iter,
+                pending_key,
+                built,
+            } => {
+                if let Some(key) = pending_key.take() {
+                    built.insert(key, val);
+                }
+                if let Some((k, v)) = iter.next() {
                     let Data::String(ks) = k else {
                         return Err(JsonError::type_error("Invalid `Json-Obj` key".into()));
                     };
-                    out.insert(ks.as_str().to_string(), data_to_json_value(v)?);
+                    *pending_key = Some(ks.as_str().to_string());
+                    cur = Some(v);
+                } else if let Some(BuildFrame::Object { built, .. }) = frames.pop() {
+                    produced = Some(JsonValue::Object(built));
                 }
-                Ok(JsonValue::Object(out))
             }
-            _ => Err(JsonError::type_error("Invalid `Json-Obj` payload".into())),
-        },
-        _ => Err(JsonError::type_error("Unknown `Json` variant".into())),
+        }
     }
 }
 
@@ -860,13 +1002,14 @@ pub fn parse_value(input: &str) -> Result<JsonValue, JsonError> {
 }
 
 /// Parses an RFC 8259 JSON document into a [`JsonValue`] with explicit nesting
-/// depth and memory caps.
+/// depth (clamped to a stack-safe ceiling of 256) and memory caps.
 pub fn parse_value_with_limits(
     input: &str,
     max_depth: usize,
     max_bytes: usize,
 ) -> Result<JsonValue, JsonError> {
-    let (data, _, _) = parse_json(input, true, max_depth, max_bytes)?;
+    let capped_depth = max_depth.min(MAX_SAFE_JSON_DEPTH);
+    let (data, _, _) = parse_json(input, true, capped_depth, max_bytes, usize::MAX)?;
     data_to_json_value(&data)
 }
 
@@ -880,30 +1023,78 @@ pub fn escape_string(s: &str) -> String {
 fn stringify_value_inner(val: &JsonValue, pretty: bool) -> String {
     enum Task<'a> {
         Val(&'a JsonValue, usize),
-        Literal(&'static str),
-        NewlineIndent(usize),
-        KeyPrefix(&'a str, usize),
+        ArrItems {
+            items: &'a [JsonValue],
+            idx: usize,
+            level: usize,
+        },
+        ObjItems {
+            iter: alloc::collections::btree_map::Iter<'a, String, JsonValue>,
+            first: bool,
+            level: usize,
+        },
     }
+
+    let push_spaces = |out: &mut String, level: usize| {
+        for _ in 0..level {
+            out.push_str("  ");
+        }
+    };
 
     let mut out = String::new();
     let mut stack: Vec<Task<'_>> = vec![Task::Val(val, 0)];
     while let Some(task) = stack.pop() {
         match task {
-            Task::Literal(lit) => out.push_str(lit),
-            Task::NewlineIndent(level) => {
-                out.push('\n');
-                for _ in 0..level {
-                    out.push_str("  ");
+            Task::ArrItems { items, idx, level } => {
+                if idx == items.len() {
+                    if pretty {
+                        out.push('\n');
+                        push_spaces(&mut out, level);
+                    }
+                    out.push(']');
+                } else {
+                    if idx > 0 {
+                        out.push_str(if pretty { ",\n" } else { "," });
+                    }
+                    if pretty {
+                        push_spaces(&mut out, level + 1);
+                    }
+                    let item = &items[idx];
+                    stack.push(Task::ArrItems {
+                        items,
+                        idx: idx + 1,
+                        level,
+                    });
+                    stack.push(Task::Val(item, level + 1));
                 }
             }
-            Task::KeyPrefix(key, level) => {
-                if pretty {
-                    for _ in 0..level {
-                        out.push_str("  ");
+            Task::ObjItems {
+                mut iter,
+                first,
+                level,
+            } => {
+                if let Some((k, v)) = iter.next() {
+                    if !first {
+                        out.push_str(if pretty { ",\n" } else { "," });
                     }
+                    if pretty {
+                        push_spaces(&mut out, level + 1);
+                    }
+                    let _ = push_escaped_json_str(&mut out, k, usize::MAX);
+                    out.push_str(if pretty { ": " } else { ":" });
+                    stack.push(Task::ObjItems {
+                        iter,
+                        first: false,
+                        level,
+                    });
+                    stack.push(Task::Val(v, level + 1));
+                } else {
+                    if pretty {
+                        out.push('\n');
+                        push_spaces(&mut out, level);
+                    }
+                    out.push('}');
                 }
-                let _ = push_escaped_json_str(&mut out, key, usize::MAX);
-                out.push_str(if pretty { ": " } else { ":" });
             }
             Task::Val(node, level) => match node {
                 JsonValue::Null => out.push_str("null"),
@@ -925,58 +1116,25 @@ fn stringify_value_inner(val: &JsonValue, pretty: bool) -> String {
                 JsonValue::Array(xs) => {
                     if xs.is_empty() {
                         out.push_str("[]");
-                    } else if pretty {
-                        out.push_str("[\n");
-                        stack.push(Task::Literal("]"));
-                        stack.push(Task::NewlineIndent(level));
-                        for (idx, item) in xs.iter().enumerate().rev() {
-                            stack.push(Task::Val(item, level + 1));
-                            if idx > 0 {
-                                stack.push(Task::Literal(",\n"));
-                            }
-                            for _ in 0..=level {
-                                stack.push(Task::Literal("  "));
-                            }
-                        }
                     } else {
-                        out.push('[');
-                        stack.push(Task::Literal("]"));
-                        for (idx, item) in xs.iter().enumerate().rev() {
-                            stack.push(Task::Val(item, level + 1));
-                            if idx > 0 {
-                                stack.push(Task::Literal(","));
-                            }
-                        }
+                        out.push_str(if pretty { "[\n" } else { "[" });
+                        stack.push(Task::ArrItems {
+                            items: xs.as_slice(),
+                            idx: 0,
+                            level,
+                        });
                     }
                 }
                 JsonValue::Object(map) => {
                     if map.is_empty() {
                         out.push_str("{}");
-                    } else if pretty {
-                        out.push_str("{\n");
-                        stack.push(Task::Literal("}"));
-                        stack.push(Task::NewlineIndent(level));
-                        let entries: Vec<(&str, &JsonValue)> =
-                            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
-                            stack.push(Task::Val(v, level + 1));
-                            stack.push(Task::KeyPrefix(k, level + 1));
-                            if idx > 0 {
-                                stack.push(Task::Literal(",\n"));
-                            }
-                        }
                     } else {
-                        out.push('{');
-                        stack.push(Task::Literal("}"));
-                        let entries: Vec<(&str, &JsonValue)> =
-                            map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
-                            stack.push(Task::Val(v, level + 1));
-                            stack.push(Task::KeyPrefix(k, level + 1));
-                            if idx > 0 {
-                                stack.push(Task::Literal(","));
-                            }
-                        }
+                        out.push_str(if pretty { "{\n" } else { "{" });
+                        stack.push(Task::ObjItems {
+                            iter: map.iter(),
+                            first: true,
+                            level,
+                        });
                     }
                 }
             },

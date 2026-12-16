@@ -2136,6 +2136,19 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                     .collect();
                 Ty::Record(FieldRow::from_fields(mapped, t))
             }
+            Ty::Variant(row) => {
+                let (fs, t) = row.flatten();
+                let mapped: BTreeMap<String, Ty> = fs
+                    .into_iter()
+                    .map(|(k, v)| (k, shift_vars(&v, offset, limit)))
+                    .collect();
+                Ty::Variant(FieldRow::from_fields(mapped, t))
+            }
+            Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
+                tag: tag.clone(),
+                arg: Box::new(shift_vars(arg, offset, limit)),
+                ret: Box::new(shift_vars(ret, offset, limit)),
+            },
             Ty::Function { arg, ret, effect } => Ty::Function {
                 arg: Box::new(shift_vars(arg, offset, limit)),
                 ret: Box::new(shift_vars(ret, offset, limit)),
@@ -2166,8 +2179,10 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             Ty::List(e) | Ty::Set(e) => occurs(var, &e, subst),
             Ty::Map(k, v) => occurs(var, &k, subst) || occurs(var, &v, subst),
             Ty::Named(_, args) => args.iter().any(|x| occurs(var, x, subst)),
-            Ty::Record(r) => r.flatten().0.values().any(|v| occurs(var, v, subst)),
-            Ty::Function { arg, ret, .. } => occurs(var, &arg, subst) || occurs(var, &ret, subst),
+            Ty::Record(r) | Ty::Variant(r) => r.flatten().0.values().any(|v| occurs(var, v, subst)),
+            Ty::EffectHandle { arg, ret, .. } | Ty::Function { arg, ret, .. } => {
+                occurs(var, &arg, subst) || occurs(var, &ret, subst)
+            }
             _ => false,
         }
     }

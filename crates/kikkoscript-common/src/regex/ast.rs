@@ -7,6 +7,7 @@ use alloc::{
 use core::fmt;
 
 use super::unicode::{eq_char, is_unicode_blank, is_unicode_decimal_digit, is_unicode_punct};
+use crate::error::RegexCompileError;
 
 /// Adverbs controlling matching behavior (`rx:i:r:s:a{...}`, `rx:token:a{...}`, `rx:rule:a{...}`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -24,7 +25,7 @@ pub struct RegexFlags {
 }
 
 impl RegexFlags {
-    pub fn parse_adverbs(adverbs: &str) -> Result<Self, String> {
+    pub fn parse_adverbs(adverbs: &str) -> Result<Self, RegexCompileError> {
         let mut flags = RegexFlags::default();
         for part in adverbs.split(':').filter(|s| !s.is_empty()) {
             match part {
@@ -37,10 +38,10 @@ impl RegexFlags {
                 }
                 "a" | "ascii" => flags.ascii = true,
                 other => {
-                    return Err(format!(
+                    return Err(RegexCompileError::new(format!(
                         "Unknown regex adverb `:{}` (expected `:i`, `:r`, `:s`, `:a`, `:ascii`, `:token`, or `:rule`)",
                         other
-                    ))
+                    )))
                 }
             }
         }

@@ -2436,13 +2436,13 @@ fn apply_hygiene_seq(
                         TokenTree::Iden(format!("{}#m{}", name, expansion_id)),
                         item.span,
                     ));
-                } else if is_macro_origin
-                    && !prev_was_dot
-                    && !elem_in_pattern
-                    && qualify.is_some_and(|(_, exports)| exports.contains(&name))
-                {
-                    let (path, _) = qualify.unwrap();
-                    out.extend(build_qualified_tokens(path, name, false, &item.span));
+                } else if is_macro_origin && !prev_was_dot && !elem_in_pattern {
+                    if let Some((path, _)) = qualify.filter(|(_, exports)| exports.contains(&name))
+                    {
+                        out.extend(build_qualified_tokens(path, name, false, &item.span));
+                    } else {
+                        out.push(Spanned::new(TokenTree::Iden(name), item.span));
+                    }
                 } else {
                     out.push(Spanned::new(TokenTree::Iden(name), item.span));
                 }
@@ -2451,13 +2451,13 @@ fn apply_hygiene_seq(
                 name,
                 is_macro_origin,
             } => {
-                if is_macro_origin
-                    && !prev_was_dot
-                    && !elem_in_pattern
-                    && qualify.is_some_and(|(_, exports)| exports.contains(&name))
-                {
-                    let (path, _) = qualify.unwrap();
-                    out.extend(build_qualified_tokens(path, name, true, &item.span));
+                if is_macro_origin && !prev_was_dot && !elem_in_pattern {
+                    if let Some((path, _)) = qualify.filter(|(_, exports)| exports.contains(&name))
+                    {
+                        out.extend(build_qualified_tokens(path, name, true, &item.span));
+                    } else {
+                        out.push(Spanned::new(TokenTree::Label(name), item.span));
+                    }
                 } else {
                     out.push(Spanned::new(TokenTree::Label(name), item.span));
                 }

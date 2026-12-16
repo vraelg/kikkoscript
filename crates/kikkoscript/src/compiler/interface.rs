@@ -432,30 +432,30 @@ pub struct ModuleInterface {
     pub id: ModuleId,
     pub canonical_name: String,
     /// Ordered runtime argument dependencies expected by [`CompiledModule::init_lambda`].
-    pub dep_order: Vec<(String, ModuleId)>,
+    pub(crate) dep_order: Vec<(String, ModuleId)>,
     /// Exported compile-time hygienic macros.
-    pub macros: MacroModule,
+    pub(crate) macros: MacroModule,
     /// Export layout for `Hoister` wildcard and type-only `use` resolution.
-    pub shape: PortableModuleShape,
+    pub(crate) shape: PortableModuleShape,
     /// Standalone value/function schemes (quantified vars preserved with
     /// `trait_bounds`; unquantified free vars shared across this module's exports).
     pub value_schemes: BTreeMap<String, Scheme>,
     /// Constraint kinds (`Addable`, `Numeric`, `Fractional`) for any unquantified
     /// module-shared free type variables referenced in `value_schemes`.
-    pub free_var_kinds: BTreeMap<TyVarId, VarKind>,
+    pub(crate) free_var_kinds: BTreeMap<TyVarId, VarKind>,
     /// Homogeneity constraints for any unquantified module-shared free field row vars.
-    pub free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
+    pub(crate) free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
     /// Lacks constraints for any unquantified module-shared free field row vars.
-    pub free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
+    pub(crate) free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
     /// Exported top-level / `@pub` types (opaque types already `sealed: true`
     /// when compiled as a file/`@pub` module).
-    pub type_exports: BTreeMap<String, (PortableTypeDef, Vec<(String, String)>)>,
+    pub(crate) type_exports: BTreeMap<String, (PortableTypeDef, Vec<(String, String)>)>,
     /// Exported traits, method maps, contracts, and origin-tagged impls.
-    pub trait_exports: PortableTraitExports,
+    pub(crate) trait_exports: PortableTraitExports,
     /// Exported `effect` declarations with deterministic [`EffectTag`]s.
-    pub effect_exports: BTreeMap<String, PortableEffectExport>,
+    pub(crate) effect_exports: BTreeMap<String, PortableEffectExport>,
     /// Exported structural `effect Alias = (...)` definitions.
-    pub effect_aliases: BTreeMap<String, Vec<EffectTag>>,
+    pub(crate) effect_aliases: BTreeMap<String, Vec<EffectTag>>,
     /// Inline or directory submodules exported by this module.
     pub nested: BTreeMap<String, ModuleInterface>,
     /// `true` iff initializing this module has zero top-level `mut` bindings,

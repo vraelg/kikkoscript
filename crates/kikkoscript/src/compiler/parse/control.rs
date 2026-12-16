@@ -380,7 +380,7 @@ impl Parser {
                 ));
             }
             let cap_span = cur.trees[cur.idx].span.clone();
-            let cap_sym = self.intern_symbol(cap_name);
+            let cap_sym = self.intern_user_symbol(cap_name, &cap_span)?;
             cur.idx += 1;
             Some(Spanned::new(cap_sym, cap_span))
         } else {
@@ -907,7 +907,7 @@ impl Parser {
                 ));
             }
             let cap_span = cur.trees[cur.idx].span.clone();
-            let cap_sym = self.intern_symbol(cap_name);
+            let cap_sym = self.intern_user_symbol(cap_name, &cap_span)?;
             cur.idx += 1;
             Some(Spanned::new(cap_sym, cap_span))
         } else {

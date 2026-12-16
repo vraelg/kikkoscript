@@ -526,19 +526,15 @@ impl<'a> Matcher<'a> {
                     self.child_trail.drain(sub_mark.child_len..).collect();
 
                 if self.record_trace {
-                    let mat_caps: BTreeMap<String, String> = sub_caps
-                        .iter()
-                        .map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string()))
-                        .collect();
-                    self.push_trace(TraceEvent {
-                        kind: TraceEventKind::Match,
-                        rule: rule_name.to_string(),
-                        depth: depth + 1,
-                        offset: node_start,
-                        end: node_end,
-                        detail: self.input[node_start..node_end].to_string(),
-                        captures: mat_caps,
-                    })?;
+                    self.push_trace_from_map(
+                        TraceEventKind::Match,
+                        rule_name,
+                        depth + 1,
+                        node_start,
+                        node_end,
+                        (node_start, node_end),
+                        &sub_caps,
+                    )?;
                 }
                 self.push_cap(rule_name.to_string(), node_start, node_end)?;
                 self.push_child(SpanNode {
@@ -844,37 +840,33 @@ impl<'a> Matcher<'a> {
 
                 if self.record_trace && ranked.len() > 1 {
                     let (w_decl, w_lit, w_idx) = ranked[0];
-                    let caps = self.current_trace_captures();
-                    self.push_trace(TraceEvent {
-                        kind: TraceEventKind::Ltm,
-                        rule: "<ltm>".to_string(),
+                    self.push_trace_from_trail(
+                        TraceEventKind::Ltm,
+                        "<ltm>",
                         depth,
-                        offset: pos,
-                        end: pos + w_decl,
-                        detail: format!(
+                        pos,
+                        pos + w_decl,
+                        format!(
                             "branch #{} won (decl={}, lit={}) over {} alt(s)",
                             w_idx,
                             w_decl,
                             w_lit,
                             ranked.len() - 1
                         ),
-                        captures: caps,
-                    })?;
+                    )?;
                 }
 
                 let m = self.mark();
                 for (rank_pos, &(_, _, bi)) in ranked.iter().enumerate() {
                     if rank_pos > 0 && self.record_trace {
-                        let caps = self.current_trace_captures();
-                        self.push_trace(TraceEvent {
-                            kind: TraceEventKind::Backtrack,
-                            rule: "<ltm>".to_string(),
+                        self.push_trace_from_trail(
+                            TraceEventKind::Backtrack,
+                            "<ltm>",
                             depth,
-                            offset: pos,
-                            end: pos,
-                            detail: format!("try branch #{}", bi),
-                            captures: caps,
-                        })?;
+                            pos,
+                            pos,
+                            format!("try branch #{}", bi),
+                        )?;
                     }
                     let mut body_matched = false;
                     let sig = self.match_with_k(&branches[bi], pos, depth, &mut |eng, mid| {

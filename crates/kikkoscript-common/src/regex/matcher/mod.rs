@@ -9,7 +9,7 @@ use super::{
     ast::{describe_expected_atom, Anchor, BuiltinClass, RegexFlags, RegexProgram, RxNode},
     types::{
         format_found_at, line_col_at, ParseError, ParseErrorKind, RegexRuntimeError, SpanNode,
-        TraceEvent,
+        TraceEvent, TraceEventKind,
     },
     unicode::{eq_char, is_word_char, is_ws_char, push_unicode_casefold},
 };
@@ -182,14 +182,100 @@ impl<'a> Matcher<'a> {
 
     #[inline]
     pub(super) fn push_trace(&mut self, ev: TraceEvent) -> Result<(), RegexRuntimeError> {
+        let cap_bytes = ev.captures.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(v.len())
+                .saturating_add(48)
+        });
         let est = ev
             .rule
             .len()
             .saturating_add(ev.detail.len())
-            .saturating_add(ev.captures.len().saturating_mul(48))
+            .saturating_add(cap_bytes)
             .saturating_add(96);
         self.charge_alloc(est)?;
         self.trace.push(ev);
+        Ok(())
+    }
+
+    /// Charges `alloc_budget` upfront for `rule`, `detail`, and the current
+    /// `cap_trail` capture payloads before allocating any `String`s, then
+    /// records the [`TraceEvent`].
+    pub(super) fn push_trace_from_trail(
+        &mut self,
+        kind: TraceEventKind,
+        rule: &str,
+        depth: usize,
+        offset: usize,
+        end: usize,
+        detail: String,
+    ) -> Result<(), RegexRuntimeError> {
+        let cap_bytes = self.cap_trail.iter().fold(0usize, |acc, (k, s, e)| {
+            acc.saturating_add(k.len())
+                .saturating_add(e.saturating_sub(*s))
+                .saturating_add(48)
+        });
+        let est = rule
+            .len()
+            .saturating_add(detail.len())
+            .saturating_add(cap_bytes)
+            .saturating_add(96);
+        self.charge_alloc(est)?;
+        let mut captures = BTreeMap::new();
+        for (k, s, e) in &self.cap_trail {
+            captures.insert(k.clone(), self.input[*s..*e].to_string());
+        }
+        self.trace.push(TraceEvent {
+            kind,
+            rule: rule.to_string(),
+            depth,
+            offset,
+            end,
+            detail,
+            captures,
+        });
+        Ok(())
+    }
+
+    /// Charges `alloc_budget` upfront for `rule`, the matched slice
+    /// `detail_span`, and all captured slices in `sub_caps` before allocating
+    /// any `String`s, then records the [`TraceEvent`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_trace_from_map(
+        &mut self,
+        kind: TraceEventKind,
+        rule: &str,
+        depth: usize,
+        offset: usize,
+        end: usize,
+        detail_span: (usize, usize),
+        sub_caps: &BTreeMap<String, (usize, usize)>,
+    ) -> Result<(), RegexRuntimeError> {
+        let detail_len = detail_span.1.saturating_sub(detail_span.0);
+        let cap_bytes = sub_caps.iter().fold(0usize, |acc, (k, &(s, e))| {
+            acc.saturating_add(k.len())
+                .saturating_add(e.saturating_sub(s))
+                .saturating_add(48)
+        });
+        let est = rule
+            .len()
+            .saturating_add(detail_len)
+            .saturating_add(cap_bytes)
+            .saturating_add(96);
+        self.charge_alloc(est)?;
+        let captures: BTreeMap<String, String> = sub_caps
+            .iter()
+            .map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string()))
+            .collect();
+        self.trace.push(TraceEvent {
+            kind,
+            rule: rule.to_string(),
+            depth,
+            offset,
+            end,
+            detail: self.input[detail_span.0..detail_span.1].to_string(),
+            captures,
+        });
         Ok(())
     }
 
@@ -330,14 +416,6 @@ impl<'a> Matcher<'a> {
             committed,
             message,
         }
-    }
-
-    pub(super) fn current_trace_captures(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        for (k, s, e) in &self.cap_trail {
-            out.insert(k.clone(), self.input[*s..*e].to_string());
-        }
-        out
     }
 
     pub(super) fn match_top(

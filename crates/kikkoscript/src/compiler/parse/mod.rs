@@ -656,7 +656,7 @@ impl Parser {
             acc
         };
 
-        let fn_sym = self.intern_symbol(fn_name);
+        let fn_sym = self.intern_user_symbol(fn_name, name_span)?;
         let base_pat = Spanned::new(Pattern::Symbol(fn_sym), name_span.clone());
         let lhs_pat = match ty_expr {
             Some(ty) => {
@@ -1004,7 +1004,7 @@ impl Parser {
                     TokenTree::Iden(s) => s.clone(),
                     _ => unreachable!(),
                 };
-                let sym = p.intern_symbol(&key);
+                let sym = p.intern_user_symbol(&key, &entry[0].span)?;
                 Ok((
                     key,
                     Spanned::new(AST::Base(Base::Symbol(sym)), entry[0].span.clone()),

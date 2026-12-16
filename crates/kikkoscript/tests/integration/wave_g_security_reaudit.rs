@@ -814,3 +814,169 @@ fn sec_19_formatter_shebang_bomb_is_non_recursive() {
     // Must not stack-overflow (either errors cleanly on `#!` comments after line 1 or formats safely).
     let _ = format_source(&bomb);
 }
+
+#[test]
+fn reaudit_h01_grammar_trace_enforces_memory_budget_on_capture_amplification() {
+    // Craft a ~16 KiB string captured into multiple named captures across
+    // backtracking LTM alternatives under a strict 512 KiB sandbox memory cap.
+    // `grammar-trace` must charge capture payload bytes upfront and halt with
+    // a `Resource` error well before exhausting host memory.
+    let src = r#"
+s0 = "aaaaaaaaaaaaaaaa"
+s1 = s0 + s0 + s0 + s0
+s2 = s1 + s1 + s1 + s1
+s3 = s2 + s2 + s2 + s2
+s4 = s3 + s3 + s3 + s3
+s5 = s4 + s4 + s4 + s4
+text = s5 + "Z"
+g = grammar do
+    regex top { $<a1>=( 'a'+ ) $<a2>=( '' ) $<a3>=( '' ) ( 'x' | 'y' | 'z' | 'q' | 'w' | 'e' | 'r' | 't' ) }
+end
+grammar-trace g "top" text
+"#;
+    let mut host = Host::sandbox(200_000).with_memory_budget(512 * 1024);
+    match host.eval_str(src) {
+        Err(HostError::Runtime(trace)) => {
+            assert!(
+                matches!(trace.kind(), "Resource" | "Budget"),
+                "expected Resource or Budget error under 512 KiB cap, got {}: {}",
+                trace.kind(),
+                trace
+            );
+        }
+        other => panic!(
+            "expected grammar-trace capture amplification to halt with Resource/Budget error, got {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn reaudit_m01_parser_blocks_all_reserved_compiler_ident_bypasses() {
+    let cases = [
+        "({ __kikko_dep_prelude }).__kikko_dep_prelude",
+        "use __kikko_dep_prelude as p\np",
+        "use __kikko_dep_prelude.{ map }\nmap",
+        "use std.io as __kikko_alias\n1",
+        "use std.io.{ show as __kikko_show }\n1",
+        "__kikko_fn x = x\n__kikko_fn 1",
+        "handle 1 with __kikko_k do\n    | raise x -> x\nend",
+        "effect __kikko_eff\n1",
+        "grammar __kikko_g do\n    top = rx{ 'a' }\nend\n1",
+    ];
+    for code in cases {
+        let mut host = Host::new();
+        assert!(
+            host.eval_str(code).is_err(),
+            "reserved compiler identifier syntax must be rejected: {}",
+            code
+        );
+    }
+}
+
+#[test]
+fn reaudit_m02_exec_allowlist_revokes_prior_shell_exec_interactive_and_exit_gate() {
+    let mut host = Host::new().with_shell().with_exec_allowlist(["echo"]);
+    let reg = host.registered_effect_names();
+    assert!(
+        !reg.contains("Exec-Interactive"),
+        "with_exec_allowlist must revoke Exec-Interactive from a prior with_shell"
+    );
+    assert!(
+        !reg.contains("Exit"),
+        "Exit must not appear in registered_effect_names without explicit with_exit()"
+    );
+    let err = host
+        .eval_str(
+            r#"
+use std.os.{ exec-interactive, default-interactive-proc }
+exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = ["echo", "hi"] })
+"#,
+        )
+        .expect_err("Exec-Interactive must fail after with_shell().with_exec_allowlist(...)");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Exec-Interactive") || msg.contains("Unhandled"),
+        "unexpected error: {}",
+        msg
+    );
+}
+
+#[test]
+fn reaudit_m03_symlink_jailed_rejects_chained_parent_and_rename_escape() {
+    let root = std::env::temp_dir().join(format!(
+        "kikko_reaudit_m03_sym_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("inside.txt"), "ok").unwrap();
+    let src = r#"
+use std.os.{ dir-mkdir-all, dir-symlink }
+_ = dir-mkdir-all 448 rw "a"
+ok-self = is-ok (dir-symlink rw "inside.txt" "good-link")
+ok-dot = is-ok (dir-symlink rw "." "d0")
+deny-chain = is-err (dir-symlink rw "d0/.." "d1")
+deny-sub-parent = is-err (dir-symlink rw ".." "a/esc")
+(ok-self, ok-dot, deny-chain, deny-sub-parent)
+"#;
+    let mut host = Host::new().with_rw_dir("rw", &root);
+    let val = host.eval_str(src).expect("m03 symlink checks");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reaudit_m04_json_stringify_budgets_pretty_arrays_and_safe_depth_clamp() {
+    // 1. Shared-DAG `Json-Arr` under a tight step budget (default memory cap)
+    //    must halt cleanly in-flight with `Budget` rather than allocating 64 MiB.
+    let dag_src = r#"
+use std.json.{ stringify }
+a0 = Json-Arr [Json-Int 1, Json-Int 2]
+a1 = Json-Arr [a0, a0, a0, a0]
+a2 = Json-Arr [a1, a1, a1, a1]
+a3 = Json-Arr [a2, a2, a2, a2]
+a4 = Json-Arr [a3, a3, a3, a3]
+a5 = Json-Arr [a4, a4, a4, a4]
+a6 = Json-Arr [a5, a5, a5, a5]
+a7 = Json-Arr [a6, a6, a6, a6]
+a8 = Json-Arr [a7, a7, a7, a7]
+stringify a8
+"#;
+    let mut host = Host::sandbox(2_000);
+    match host.eval_str(dag_src) {
+        Err(HostError::Runtime(trace)) => assert_eq!(
+            trace.kind(),
+            "Budget",
+            "expected Budget trace on shared-DAG json-stringify, got {}: {}",
+            trace.kind(),
+            trace
+        ),
+        other => panic!(
+            "expected Budget error on shared-DAG json-stringify, got {:?}",
+            other
+        ),
+    }
+
+    // 2. Pretty-printing multi-element nested arrays via `kikkoscript::json`.
+    let parsed = kikkoscript::json::parse("[1, 2, [3, 4]]").expect("parse array");
+    assert_eq!(
+        kikkoscript::json::stringify_pretty(&parsed),
+        "[\n  1,\n  2,\n  [\n    3,\n    4\n  ]\n]"
+    );
+
+    // 3. Caller-supplied `usize::MAX` depth cap is clamped to stack-safe ceiling.
+    let deep = format!("{}{}", "[".repeat(1024), "]".repeat(1024));
+    assert!(
+        kikkoscript::json::parse_with_limits(&deep, usize::MAX, 64 * 1024 * 1024).is_err(),
+        "parse_with_limits must clamp excessive max_depth to prevent native stack overflow"
+    );
+}

@@ -4,7 +4,7 @@
 //! Unlike naive source-replay REPLs, [`Session`] evaluates each definition
 //! **once**, persists its resulting [`Data`] values, mutable binding flags,
 //! algebraic effect handles (preserving generative [`EffectId`](crate::common::effect::EffectId)s),
-//! and compiled compile-time macros ([`MacroModule`]) across prompts, and
+//! and compiled compile-time macros across prompts, and
 //! supports Lisp-style interactive condition & restart recovery via
 //! [`ResumeSignal`].
 
@@ -493,11 +493,6 @@ impl Session {
     /// binding.
     pub fn is_mutable(&self, name: &str) -> bool {
         self.mutable_names.contains(name)
-    }
-
-    /// Returns the persisted compile-time macros and module macro exports.
-    pub fn macros(&self) -> &MacroModule {
-        &self.macros
     }
 
     /// Purely evaluates a snippet string, persisting any top-level bindings and

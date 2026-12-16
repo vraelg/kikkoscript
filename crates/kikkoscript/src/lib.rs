@@ -154,7 +154,7 @@ pub use prelude::{
 pub use session::{is_balanced_input, Session, SessionError};
 pub use vm::{
     fiber::{json::JsonError, Fiber, ResumeSignal, Step},
-    trace::Trace,
+    trace::{Trace, TraceKind},
 };
 
 /// Size in bytes of an internal VM stack slot (guaranteed `<= 32` bytes).

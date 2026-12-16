@@ -252,9 +252,9 @@ struct ParallelBudget {
 /// so more than one can be spawned—and moved safely across Rust threads (`Send`)—if needed.
 #[derive(Debug)]
 pub struct Fiber {
-    pub closure: Closure,
-    pub stack: Stack,
-    pub ip: usize,
+    pub(crate) closure: Closure,
+    pub(crate) stack: Stack,
+    pub(crate) ip: usize,
     awaiting_effect: bool,
     prompts: Vec<Prompt>,
     frame_exits: Vec<FrameExit>,

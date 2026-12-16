@@ -245,7 +245,6 @@ pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
 }
 
 // TODO: convert symbols to type alias somewhere
-#[inline(always)]
 pub fn compile_cst(
     cst: Spanned<CST>,
     symbols: HashMap<String, SharedSymbol>,
@@ -265,7 +264,6 @@ pub fn compile_cst(
     }
 }
 
-#[inline(always)]
 pub fn compile_ast(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
@@ -609,20 +607,17 @@ pub fn compile_module_tree_checked(
     compile_ast_checked(ast, symbols)
 }
 
-#[inline(always)]
 pub fn compile_token_tree(token_tree: Spanned<TokenTree>) -> Result<Arc<Lambda>, Syntax> {
     let (ast, symbols) = Parser::parse(token_tree)?;
     compile_ast(ast, symbols)
 }
 
-#[inline(always)]
 pub fn compile_tokens(tokens: Spanned<Tokens>) -> Result<Arc<Lambda>, Syntax> {
     let token_tree = Reader::read(tokens)?;
     let expanded = Expander::expand(token_tree)?;
     compile_token_tree(expanded)
 }
 
-#[inline(always)]
 pub fn compile_source(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
     let tokens = Lexer::lex(source)?;
     compile_tokens(tokens)

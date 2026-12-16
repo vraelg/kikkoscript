@@ -733,13 +733,19 @@ fn parse_generics(cur: &mut Cursor) -> Result<ParsedGenerics, MacroError> {
     let mut current: Vec<TokenTree> = Vec::new();
     let mut depth = 1usize;
 
+    let mut prev_was_dash = false;
     while let Some(tok) = cur.next() {
+        let is_arrow = prev_was_dash && matches!(&tok, TokenTree::Punct(p) if p.as_char() == '>');
+        prev_was_dash = matches!(
+            &tok,
+            TokenTree::Punct(p) if p.as_char() == '-' && p.spacing() == Spacing::Joint
+        );
         match &tok {
             TokenTree::Punct(p) if p.as_char() == '<' => {
                 depth += 1;
                 current.push(tok);
             }
-            TokenTree::Punct(p) if p.as_char() == '>' => {
+            TokenTree::Punct(p) if p.as_char() == '>' && !is_arrow => {
                 depth -= 1;
                 if depth == 0 {
                     if !current.is_empty() {
@@ -815,13 +821,19 @@ fn parse_generics(cur: &mut Cursor) -> Result<ParsedGenerics, MacroError> {
 fn strip_generic_default(tokens: &[TokenTree]) -> Vec<TokenTree> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut angle_depth = 0usize;
+    let mut prev_was_dash = false;
     for tok in tokens {
+        let is_arrow = prev_was_dash && matches!(tok, TokenTree::Punct(p) if p.as_char() == '>');
+        prev_was_dash = matches!(
+            tok,
+            TokenTree::Punct(p) if p.as_char() == '-' && p.spacing() == Spacing::Joint
+        );
         match tok {
             TokenTree::Punct(p) if p.as_char() == '<' => {
                 angle_depth += 1;
                 out.push(tok.clone());
             }
-            TokenTree::Punct(p) if p.as_char() == '>' => {
+            TokenTree::Punct(p) if p.as_char() == '>' && !is_arrow => {
                 angle_depth = angle_depth.saturating_sub(1);
                 out.push(tok.clone());
             }
@@ -838,6 +850,7 @@ fn parse_where_clause(cur: &mut Cursor) -> Result<Vec<TokenTree>, MacroError> {
     let _ = cur.next(); // consume `where`
     let mut out = Vec::new();
     let mut angle_depth = 0usize;
+    let mut prev_was_dash = false;
     while let Some(tok) = cur.peek() {
         if angle_depth == 0 {
             if matches!(tok, TokenTree::Punct(p) if p.as_char() == ';') {
@@ -848,9 +861,14 @@ fn parse_where_clause(cur: &mut Cursor) -> Result<Vec<TokenTree>, MacroError> {
             }
         }
         let tok = cur.next().unwrap();
+        let is_arrow = prev_was_dash && matches!(&tok, TokenTree::Punct(p) if p.as_char() == '>');
+        prev_was_dash = matches!(
+            &tok,
+            TokenTree::Punct(p) if p.as_char() == '-' && p.spacing() == Spacing::Joint
+        );
         match &tok {
             TokenTree::Punct(p) if p.as_char() == '<' => angle_depth += 1,
-            TokenTree::Punct(p) if p.as_char() == '>' => {
+            TokenTree::Punct(p) if p.as_char() == '>' && !is_arrow => {
                 angle_depth = angle_depth.saturating_sub(1);
             }
             _ => {}

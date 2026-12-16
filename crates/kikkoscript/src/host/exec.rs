@@ -601,9 +601,13 @@ impl<'a> Host<'a> {
         self.with_exec_allowlist_set(allow)
     }
 
-    fn with_exec_allowlist_set(self, allow: BTreeSet<String>) -> Self {
+    fn with_exec_allowlist_set(mut self, allow: BTreeSet<String>) -> Self {
         use std::process::Command;
 
+        // Revoke any unrestricted `Exec-Interactive` handler installed by a
+        // prior `with_shell()` so interactive execution always requires
+        // explicit opt-in via `with_exec_interactive_allowlist`.
+        self.handlers.named.remove("Exec-Interactive");
         let allow_proc = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);

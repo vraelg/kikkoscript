@@ -1,13 +1,13 @@
 use alloc::{
     format,
-    string::{String, ToString},
+    string::String,
     vec,
     vec::Vec,
 };
 use super::{Mark, MatchSignal, Matcher, MAX_CPS_DEPTH};
 use crate::regex::{
     ast::{node_has_internal_backtracking, QuantMode, RxNode},
-    types::{RegexRuntimeError, TraceEvent, TraceEventKind},
+    types::{RegexRuntimeError, TraceEventKind},
 };
 
 impl<'a> Matcher<'a> {
@@ -306,16 +306,14 @@ impl<'a> Matcher<'a> {
                 let (cp_pos, cp_mark) = checkpoints[idx];
                 self.rewind(cp_mark);
                 if idx < checkpoints.len() - 1 && self.record_trace {
-                    let caps = self.current_trace_captures();
-                    self.push_trace(TraceEvent {
-                        kind: TraceEventKind::Backtrack,
-                        rule: "<quant>".to_string(),
+                    self.push_trace_from_trail(
+                        TraceEventKind::Backtrack,
+                        "<quant>",
                         depth,
-                        offset: cp_pos,
-                        end: cp_pos,
-                        detail: format!("count={}", idx),
-                        captures: caps,
-                    })?;
+                        cp_pos,
+                        cp_pos,
+                        format!("count={}", idx),
+                    )?;
                 }
                 match self.match_quant_finish_k(cp_pos, idx, sep, trailing_sep, depth, k)? {
                     MatchSignal::Matched(end) => return Ok(MatchSignal::Matched(end)),

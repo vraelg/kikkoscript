@@ -745,17 +745,39 @@ pub fn escape_kk_string(s: &str) -> String {
     kikkoscript::escape_kk_string(s)
 }
 
+const MAX_DEBUG_GRAMMAR_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_utf8<R: io::Read>(
+    reader: R,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read {}: {}", label, e))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum size limit ({} bytes)",
+            label, max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{} contains invalid UTF-8", label))
+}
+
 fn load_input_text(opts: &DebugGrammarOpts) -> Result<String, String> {
     if let Some(ref path) = opts.input_file {
         if path == Path::new("-") {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("Could not read stdin: {}", e))?;
-            Ok(buf)
+            read_bounded_utf8(io::stdin(), MAX_DEBUG_GRAMMAR_BYTES, "stdin")
         } else {
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("Could not read input file '{}': {}", path.display(), e))
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("Could not read input file '{}': {}", path.display(), e))?;
+            read_bounded_utf8(
+                file,
+                MAX_DEBUG_GRAMMAR_BYTES,
+                &format!("input file '{}'", path.display()),
+            )
         }
     } else {
         opts.input
@@ -813,8 +835,13 @@ fn trace_grammar_data(
 /// non-interactive report modes (`--json`, `--why`, `--profile`, `--trace`) or
 /// the interactive `@jnthn`-style TUI step debugger.
 pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
-    let file_src = std::fs::read_to_string(&opts.path)
+    let grammar_file = std::fs::File::open(&opts.path)
         .map_err(|e| format!("Could not read '{}': {}", opts.path.display(), e))?;
+    let file_src = read_bounded_utf8(
+        grammar_file,
+        MAX_DEBUG_GRAMMAR_BYTES,
+        &format!("'{}'", opts.path.display()),
+    )?;
     let input = load_input_text(&opts)?;
     let driver = format!("{}\n({})\n", file_src, opts.grammar_expr);
 
