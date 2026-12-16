@@ -854,7 +854,7 @@ grammar-trace g "top" text
 #[test]
 fn reaudit_m01_parser_blocks_all_reserved_compiler_ident_bypasses() {
     let cases = [
-        "({ __kikko_dep_prelude }).__kikko_dep_prelude",
+        "record R = { __kikko_dep_prelude :: Int }\nR { __kikko_dep_prelude }",
         "use __kikko_dep_prelude as p\np",
         "use __kikko_dep_prelude.{ map }\nmap",
         "use std.io as __kikko_alias\n1",
@@ -862,7 +862,9 @@ fn reaudit_m01_parser_blocks_all_reserved_compiler_ident_bypasses() {
         "__kikko_fn x = x\n__kikko_fn 1",
         "handle 1 with __kikko_k do\n    | raise x -> x\nend",
         "effect __kikko_eff\n1",
-        "grammar __kikko_g do\n    top = rx{ 'a' }\nend\n1",
+        "grammar __kikko_g do\n    regex top { 'a' }\nend\n1",
+        "trait T a = do\n    __kikko_dep_std :: a -> Int\nend\n1",
+        "m = mod do\n    x = 1\n    @pub { x as __kikko_dep_std }\nend\n1",
     ];
     for code in cases {
         let mut host = Host::new();

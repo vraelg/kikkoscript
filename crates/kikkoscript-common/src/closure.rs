@@ -19,6 +19,7 @@ static NEXT_REC_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct UpvalueCell {
     id: u64,
+    #[doc(hidden)]
     pub slot: Lock<Option<Data>>,
 }
 
@@ -48,6 +49,7 @@ impl UpvalueCell {
 #[derive(Debug)]
 pub struct RecGroup {
     id: u64,
+    #[doc(hidden)]
     pub slots: Lock<Vec<Option<Data>>>,
 }
 

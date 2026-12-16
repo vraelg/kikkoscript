@@ -339,7 +339,7 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                 }
             }
             Data::PartialBuiltin(pb) => {
-                for arg in &pb.0.args {
+                for arg in pb.args() {
                     if !is_primitive_scalar(arg) {
                         work.push(WorkItem::Owned(arg.clone()));
                     }
@@ -458,7 +458,7 @@ fn charge_shared_data_bytes(
                 }
             }
             Data::PartialBuiltin(pb) => {
-                for arg in &pb.0.args {
+                for arg in pb.args() {
                     stack.push(Work::Owned(arg.clone()));
                 }
             }

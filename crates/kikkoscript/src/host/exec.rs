@@ -608,6 +608,7 @@ impl<'a> Host<'a> {
         // prior `with_shell()` so interactive execution always requires
         // explicit opt-in via `with_exec_interactive_allowlist`.
         self.handlers.named.remove("Exec-Interactive");
+        self.effect_sigs.remove("Exec-Interactive");
         let allow_proc = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);

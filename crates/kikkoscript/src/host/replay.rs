@@ -206,7 +206,7 @@ pub(super) fn data_has_strong_upvalue(root: &Data) -> bool {
                 }
             }
             Data::PartialBuiltin(pb) => {
-                for x in &pb.0.args {
+                for x in pb.args() {
                     if !is_primitive_scalar(x) {
                         stack.push(x.clone());
                     }
@@ -366,8 +366,8 @@ pub(super) fn freeze_replay_data(root: &Data) -> Data {
                 Data::label(l.0.clone(), freeze_inner(&l.1, cells, groups, depth + 1))
             }
             Data::PartialBuiltin(pb) => Data::partial_builtin(
-                pb.0.builtin,
-                pb.0.args
+                pb.builtin(),
+                pb.args()
                     .iter()
                     .map(|x| freeze_inner(x, cells, groups, depth + 1))
                     .collect(),
@@ -644,10 +644,10 @@ fn replay_data_eq_budgeted(
                 stack.push((la.1.clone(), lb.1.clone()));
             }
             (Data::PartialBuiltin(pa), Data::PartialBuiltin(pb)) => {
-                if pa.0.builtin != pb.0.builtin || pa.0.args.len() != pb.0.args.len() {
+                if pa.builtin() != pb.builtin() || pa.args().len() != pb.args().len() {
                     return false;
                 }
-                for (xa, xb) in pa.0.args.iter().zip(pb.0.args.iter()) {
+                for (xa, xb) in pa.args().iter().zip(pb.args().iter()) {
                     stack.push((xa.clone(), xb.clone()));
                 }
             }

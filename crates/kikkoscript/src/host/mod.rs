@@ -312,9 +312,6 @@ impl<'a> Host<'a> {
             out.insert("Write".to_string());
             out.insert("Flush".to_string());
         }
-        if self.caps.exit {
-            out.insert("Exit".to_string());
-        }
         if self.caps.stderr {
             out.insert("Write-Err".to_string());
             out.insert("Flush".to_string());

@@ -70,7 +70,7 @@ impl Parser {
                             &cur.trees[cur.idx].span,
                         ));
                     }
-                    params.push(self.intern_symbol(param_name));
+                    params.push(self.intern_user_symbol(param_name, &cur.trees[cur.idx].span)?);
                     cur.idx += 1;
                 }
                 other => {
@@ -265,7 +265,7 @@ impl Parser {
                             &cur.trees[cur.idx].span,
                         ));
                     }
-                    params.push(self.intern_symbol(param_name));
+                    params.push(self.intern_user_symbol(param_name, &cur.trees[cur.idx].span)?);
                     cur.idx += 1;
                 }
                 other => {
@@ -639,7 +639,10 @@ impl Parser {
                 ))
             }
         };
-        let trait_sym = Spanned::new(self.intern_symbol(&name), name_tok.span.clone());
+        let trait_sym = Spanned::new(
+            self.intern_user_symbol(&name, &name_tok.span)?,
+            name_tok.span.clone(),
+        );
         cur.idx += 1;
 
         if cur.idx >= cur.trees.len() {
@@ -662,7 +665,7 @@ impl Parser {
                             &cur.trees[cur.idx].span,
                         ));
                     }
-                    let sym = self.intern_symbol(p);
+                    let sym = self.intern_user_symbol(p, &cur.trees[cur.idx].span)?;
                     let pname = p.clone();
                     cur.idx += 1;
                     params.push((sym, pname));
@@ -693,8 +696,8 @@ impl Parser {
             let can_span = cur.trees[cur.idx].span.clone();
             cur.idx += 1;
             match cur.trees.get(cur.idx).map(|t| (&t.item, &t.span)) {
-                Some((TokenTree::Iden(ep), _)) if ResIden::try_new(ep).is_none() => {
-                    let sym = self.intern_symbol(ep);
+                Some((TokenTree::Iden(ep), sp)) if ResIden::try_new(ep).is_none() => {
+                    let sym = self.intern_user_symbol(ep, sp)?;
                     let ep_name = ep.clone();
                     cur.idx += 1;
                     Some((sym, ep_name))
@@ -805,7 +808,10 @@ impl Parser {
                 }
                 let ty_expr = TypeExpr::try_from_ast(ty_ast)
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-                let method_sym = Spanned::new(self.intern_symbol(&method_name), entry[0].span.clone());
+                let method_sym = Spanned::new(
+                    self.intern_user_symbol(&method_name, &entry[0].span)?,
+                    entry[0].span.clone(),
+                );
                 methods.push(TraitMethodSig {
                     name: method_name,
                     sym: method_sym,
@@ -1029,6 +1035,15 @@ impl Parser {
                         ))
                     }
                 };
+                if crate::compiler::interface::is_reserved_compiler_ident(&method_name) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Identifier `{}` uses a compiler-reserved internal prefix",
+                            method_name
+                        ),
+                        &entry[0].span,
+                    ));
+                }
                 if !seen.insert(method_name.clone()) {
                     return Err(Syntax::error(
                         &format!(
@@ -1317,6 +1332,15 @@ impl Parser {
                             ))
                         }
                     };
+                    if crate::compiler::interface::is_reserved_compiler_ident(&name) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Identifier `{}` uses a compiler-reserved internal prefix",
+                                name
+                            ),
+                            &tok.span,
+                        ));
+                    }
                     out.push((
                         Spanned::new(name.clone(), tok.span.clone()),
                         Spanned::new(name, tok.span.clone()),
@@ -1343,6 +1367,24 @@ impl Parser {
                             ))
                         }
                     };
+                    if crate::compiler::interface::is_reserved_compiler_ident(&local_name) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Identifier `{}` uses a compiler-reserved internal prefix",
+                                local_name
+                            ),
+                            &local_tok.span,
+                        ));
+                    }
+                    if crate::compiler::interface::is_reserved_compiler_ident(&exp_name) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Identifier `{}` uses a compiler-reserved internal prefix",
+                                exp_name
+                            ),
+                            &exp_tok.span,
+                        ));
+                    }
                     out.push((
                         Spanned::new(local_name, local_tok.span.clone()),
                         Spanned::new(exp_name, exp_tok.span.clone()),

@@ -41,19 +41,39 @@ pub use crate::builtins::Builtin;
 
 /// Inner storage for a partially applied curried [`Builtin`] (`map-assoc 'k'`).
 #[derive(Clone, Debug)]
-pub struct PartialBuiltinInner {
-    pub builtin: Builtin,
-    pub args: Vec<Data>,
+pub(crate) struct PartialBuiltinInner {
+    pub(crate) builtin: Builtin,
+    pub(crate) args: Vec<Data>,
 }
 
 /// Compact `Arc`-wrapped partial application of a multi-argument curried
 /// [`Builtin`] (occupies 8 bytes inside [`Data`], keeping `Data` at 24 bytes).
 #[derive(Clone, Debug)]
-pub struct PartialBuiltin(pub Arc<PartialBuiltinInner>);
+pub struct PartialBuiltin(pub(crate) Arc<PartialBuiltinInner>);
 
 impl PartialBuiltin {
     pub fn new(builtin: Builtin, args: Vec<Data>) -> Self {
         PartialBuiltin(Arc::new(PartialBuiltinInner { builtin, args }))
+    }
+
+    #[inline]
+    pub fn builtin(&self) -> Builtin {
+        self.0.builtin
+    }
+
+    #[inline]
+    pub fn args(&self) -> &[Data] {
+        &self.0.args
+    }
+
+    #[inline]
+    pub fn backing_ptr(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 
     #[inline]
@@ -165,7 +185,7 @@ impl PartialOrd for ContinuationHandle {
 
 /// Inner storage for [`UserDataHandle`], boxed behind a thin `Arc` pointer so
 /// [`Data::UserData`] occupies only 8 bytes inside [`Data`].
-pub struct UserDataInner {
+pub(crate) struct UserDataInner {
     id: u64,
     type_name: &'static str,
     value: Box<dyn Any + Send + Sync>,
@@ -184,7 +204,7 @@ impl Debug for UserDataInner {
 /// `Regex`, `HttpClient`, etc.) passed into and returned from KikkoScript
 /// scripts without serialization or `unsafe` code.
 #[derive(Clone)]
-pub struct UserDataHandle(pub Arc<UserDataInner>);
+pub struct UserDataHandle(Arc<UserDataInner>);
 
 impl UserDataHandle {
     /// Wraps any `Send + Sync + 'static` Rust value into an opaque handle.
@@ -241,7 +261,7 @@ impl PartialOrd for UserDataHandle {
 
 /// Inner storage for [`HostFnHandle`], boxed behind a thin `Arc` pointer so
 /// [`Data::HostFn`] occupies only 8 bytes inside [`Data`].
-pub struct HostFnInner {
+pub(crate) struct HostFnInner {
     id: u64,
     name: String,
     is_pure: bool,
@@ -261,7 +281,7 @@ impl Debug for HostFnInner {
 /// First-class native Rust function callable directly inline from KikkoScript
 /// (`Fiber::call`) with zero effect-suspension overhead.
 #[derive(Clone)]
-pub struct HostFnHandle(pub Arc<HostFnInner>);
+pub struct HostFnHandle(Arc<HostFnInner>);
 
 impl HostFnHandle {
     /// Wraps a pure deterministic `Send + Sync + 'static` Rust callback into a

@@ -731,12 +731,12 @@ impl Fiber {
                 }
                 Data::PartialBuiltin(pb) => {
                     bytes = bytes.saturating_add(
-                        pb.0.args
+                        pb.args()
                             .len()
                             .saturating_add(2)
                             .saturating_mul(core::mem::size_of::<Data>()),
                     );
-                    for item in &pb.0.args {
+                    for item in pb.args() {
                         stack.push(Work::Owned(item.clone()));
                     }
                 }
@@ -2187,8 +2187,8 @@ impl Drop for Fiber {
                         }
                     }
                     Data::PartialBuiltin(pb) => {
-                        let key = ContainerKey(6, Arc::as_ptr(&pb.0) as usize);
-                        let sc = Arc::strong_count(&pb.0);
+                        let key = ContainerKey(6, pb.backing_ptr());
+                        let sc = pb.strong_count();
                         match owner {
                             Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
                             Owner::Container(p) => {
@@ -2210,7 +2210,7 @@ impl Drop for Fiber {
                                     force_live: false,
                                 },
                             );
-                            for item in &pb.0.args {
+                            for item in pb.args() {
                                 work.push((Owner::Container(key), item));
                             }
                         }

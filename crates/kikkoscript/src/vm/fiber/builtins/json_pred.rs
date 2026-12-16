@@ -37,11 +37,13 @@ impl Fiber {
                     max_steps,
                 ) {
                     Ok((val, steps, used_bytes)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
                         self.charge_work_steps(steps)?;
                         self.charge_bytes(used_bytes)?;
                         Ok(Data::label("Ok", val))
                     }
                     Err(super::super::json::JsonError::Syntax(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
                         self.charge_work_steps(s.len())?;
                         self.charge_bytes(msg.len())?;
                         Ok(Data::label("Err", Data::string(*msg)))
@@ -55,6 +57,7 @@ impl Fiber {
                         ))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
                         if let Some(budget) = self.budgets.memory_budget {
                             self.charge_bytes(budget.saturating_add(1))?;
                         }
@@ -67,7 +70,10 @@ impl Fiber {
                             vec![span.clone()],
                         ))
                     }
-                    Err(super::super::json::JsonError::Type(msg)) => Err(type_err(span, &msg)),
+                    Err(super::super::json::JsonError::Type(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        Err(type_err(span, &msg))
+                    }
                 }
             }
             Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
@@ -82,6 +88,7 @@ impl Fiber {
                 };
                 match super::super::json::stringify_json(&arg, pretty, max_bytes, max_steps) {
                     Ok((rendered, steps)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
                         self.charge_work_steps(steps)?;
                         self.charge_bytes(rendered.len())?;
                         Ok(Data::string(rendered))
@@ -95,6 +102,7 @@ impl Fiber {
                         ))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
                         if let Some(budget) = self.budgets.memory_budget {
                             self.charge_bytes(budget.saturating_add(1))?;
                         }
@@ -107,8 +115,14 @@ impl Fiber {
                             vec![span.clone()],
                         ))
                     }
-                    Err(super::super::json::JsonError::Type(msg)) => Err(type_err(span, &msg)),
-                    Err(super::super::json::JsonError::Syntax(msg)) => Err(type_err(span, &msg)),
+                    Err(super::super::json::JsonError::Type(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        Err(type_err(span, &msg))
+                    }
+                    Err(super::super::json::JsonError::Syntax(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        Err(type_err(span, &msg))
+                    }
                 }
             }
             Builtin::IsUnit => Ok(Data::Boolean(matches!(arg, Data::Unit))),

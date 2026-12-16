@@ -1928,7 +1928,7 @@ impl Parser {
                             &var_span,
                         ));
                     }
-                    let sym = self.intern_symbol(var);
+                    let sym = self.intern_user_symbol(var, &var_span)?;
                     cur.idx += 1;
                     Ok((
                         TypeEffectRow {
@@ -1983,7 +1983,7 @@ impl Parser {
                         &start_span,
                     ));
                 }
-                let sym = self.intern_symbol(var);
+                let sym = self.intern_user_symbol(var, &start_span)?;
                 cur.idx += 1;
                 Ok((
                     TypeEffectRow {
@@ -2032,7 +2032,7 @@ impl Parser {
                                         &items[i].span,
                                     ));
                                 }
-                                let sym = self.intern_symbol(var);
+                                let sym = self.intern_user_symbol(var, &items[i].span)?;
                                 tail = TypeEffectTail::OpenVar(sym);
                                 i += 1;
                             } else {
@@ -2058,7 +2058,7 @@ impl Parser {
                                     ));
                                 }
                                 Some(TokenTree::Iden(var)) => {
-                                    let sym = self.intern_symbol(var);
+                                    let sym = self.intern_user_symbol(var, &items[i].span)?;
                                     tail = TypeEffectTail::OpenVar(sym);
                                     i += 1;
                                 }
@@ -2102,7 +2102,7 @@ impl Parser {
                                     &items[i].span,
                                 ));
                             }
-                            let sym = self.intern_symbol(var);
+                            let sym = self.intern_user_symbol(var, &items[i].span)?;
                             tail = TypeEffectTail::OpenVar(sym);
                             i += 1;
                         }

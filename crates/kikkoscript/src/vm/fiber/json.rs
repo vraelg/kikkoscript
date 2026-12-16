@@ -559,8 +559,18 @@ fn push_escaped_json_str(out: &mut String, s: &str, max_bytes: usize) -> Result<
     push_checked(out, "\"", max_bytes)
 }
 
-fn push_indent(out: &mut String, level: usize, max_bytes: usize) -> Result<(), JsonError> {
+fn push_indent(
+    out: &mut String,
+    level: usize,
+    max_bytes: usize,
+    steps: &mut usize,
+    max_steps: usize,
+) -> Result<(), JsonError> {
     let spaces = level.saturating_mul(2);
+    *steps = steps.saturating_add(spaces);
+    if *steps > max_steps {
+        return Err(JsonError::StepBudget);
+    }
     if out.len().saturating_add(spaces) > max_bytes {
         return Err(JsonError::MemoryLimit(max_bytes));
     }
@@ -612,7 +622,7 @@ pub(super) fn stringify_json(
                 if idx == items.len() {
                     if pretty {
                         push_checked(&mut out, "\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes)?;
+                        push_indent(&mut out, level, max_bytes, &mut steps, max_steps)?;
                     }
                     push_checked(&mut out, "]", max_bytes)?;
                 } else {
@@ -620,7 +630,7 @@ pub(super) fn stringify_json(
                         push_checked(&mut out, if pretty { ",\n" } else { "," }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes)?;
+                        push_indent(&mut out, level + 1, max_bytes, &mut steps, max_steps)?;
                     }
                     let item = &items[idx];
                     if stack.len().saturating_add(2) > max_stack_frames {
@@ -650,7 +660,7 @@ pub(super) fn stringify_json(
                         push_checked(&mut out, if pretty { ",\n" } else { "," }, max_bytes)?;
                     }
                     if pretty {
-                        push_indent(&mut out, level + 1, max_bytes)?;
+                        push_indent(&mut out, level + 1, max_bytes, &mut steps, max_steps)?;
                     }
                     steps = steps.saturating_add(ks.len());
                     if steps > max_steps {
@@ -670,7 +680,7 @@ pub(super) fn stringify_json(
                 } else {
                     if pretty {
                         push_checked(&mut out, "\n", max_bytes)?;
-                        push_indent(&mut out, level, max_bytes)?;
+                        push_indent(&mut out, level, max_bytes, &mut steps, max_steps)?;
                     }
                     push_checked(&mut out, "}", max_bytes)?;
                 }

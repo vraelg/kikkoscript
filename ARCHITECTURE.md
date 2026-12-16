@@ -64,7 +64,7 @@ Separate compilation (`compiler/interface.rs` and `compiler/separate.rs`) caches
   - `vm/fiber/mod.rs`: `Fiber` separates local `SandboxBudgets` from optional `Option<Box<ParallelBudget>>` (8 bytes when single-threaded), executes an iterative single-stack loop with segmented one-shot continuation prompts and LIFO `defer` queues, and breaks isolated `mut` upvalue cycles on `Drop` without ever holding two `Lock`s simultaneously.
   - `vm/fiber/json.rs`: Single `#![no_std]` RFC 8259 JSON parser/serializer backing both `std.json` and the public `kikkoscript::json` module used by `kk lsp` and `kk debug-grammar`.
 - `host/`: Capability-based embedding host (`Host`, reusable `Send + Sync` `CompileConfig` and `SandboxConfig`, `HostModule`, `HostBytecode`, `HostError`, `par`, `exec`, `dir`, `net`, `streams`, `replay`, `runtime`).
-- `prelude.rs` + `stdlib/*.kk`: Embedded standard prelude and lazy `std.*` modules (`std.io`, `std.map`, `std.fmt`, `std.pred`, `std.json`, `std.grammar`, `std.stream`, `std.ord`, `std.path`, `std.os`, `std.cli`, `std.term`, `std.net`, `std.par`, `std.concurrency`, `std.supervisor`).
+- `prelude.rs` + `src/{prelude,std_*}.kk`: Embedded standard prelude and lazy `std.*` modules (`std.io`, `std.map`, `std.fmt`, `std.pred`, `std.json`, `std.grammar`, `std.stream`, `std.ord`, `std.path`, `std.os`, `std.cli`, `std.term`, `std.net`, `std.par`, `std.concurrency`, `std.supervisor`).
 - `inspect/`: Pure `#![no_std]` IDE/LSP analysis engine (hover, go-to-definition, signature help, document symbols, completions, lint diagnostics, macro provenance traces).
 - `session.rs`, `format.rs`, `docgen.rs`, `doctest.rs`, `kernel/`, `host_os.rs`, `host_term.rs`.
 

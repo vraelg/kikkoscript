@@ -1300,6 +1300,9 @@ impl Hoister {
 
                 let mut record_pats = Vec::with_capacity(shape.exports.len());
                 for (field_name, _orig_shared, sub) in shape.exports {
+                    if crate::compiler::interface::is_reserved_compiler_ident(&field_name) {
+                        continue;
+                    }
                     let shared = self.intern_shared_name(&field_name);
                     let unique = self.resolve_bind(shared, false, false);
                     self.use_import_syms.insert(unique);
