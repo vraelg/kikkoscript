@@ -1398,7 +1398,7 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
         if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
             return Some(Err(KernelError::new("Exec argv contains NUL byte")));
         }
-        let mut c = Command::new(prog);
+        let mut c = Command::new(crate::host::resolve_exec_program(prog));
         c.args(args);
         c.env_clear();
         return Some(
@@ -1425,7 +1425,7 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelErro
                     "Exec-Proc argv cannot be empty or contain NUL bytes".to_string(),
                 ));
             }
-            let mut c = Command::new(prog);
+            let mut c = Command::new(crate::host::resolve_exec_program(prog));
             c.args(args);
             if let Some(ref cwd) = req.cwd {
                 if cwd.bytes().any(|b| b == 0) {

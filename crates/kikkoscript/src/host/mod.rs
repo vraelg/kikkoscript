@@ -62,7 +62,7 @@ mod dir;
 #[cfg(feature = "std")]
 mod exec;
 #[cfg(feature = "std")]
-pub(crate) use exec::is_forbidden_exec_env_key;
+pub(crate) use exec::{is_forbidden_exec_env_key, resolve_exec_program};
 mod module;
 #[cfg(feature = "std")]
 mod net;

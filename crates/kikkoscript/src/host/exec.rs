@@ -118,7 +118,7 @@ fn apply_exec_env(
 /// sandboxes (where binaries live outside `/usr/bin`) without leaking the
 /// host `PATH` into the child or allowing guest `env` overrides to hijack
 /// binary lookup.
-fn resolve_exec_program(prog: &str) -> PathBuf {
+pub(crate) fn resolve_exec_program(prog: &str) -> PathBuf {
     if !prog.contains('/') && !prog.contains('\\') {
         if let Some(resolved) = crate::host_os::os_which(prog) {
             return PathBuf::from(resolved);
