@@ -1,0 +1,1067 @@
+//! Bridge between [`Unifier`] and portable [`ModuleInterface`]s for separate
+//! compilation, pre-compiled prelude/stdlib snapshots, and diamond dependency
+//! coherence.
+
+use crate::{
+    common::{
+        span::{Span, Spanned},
+        ty::{EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId},
+    },
+    compat::*,
+    compiler::{
+        expand::MacroModule,
+        hoist::HoistMeta,
+        interface::{
+            ModuleId, ModuleInterface, PortableAdtDef, PortableEffectExport, PortableImplDef,
+            PortableModuleShape, PortableRecordDef, PortableTraitDef, PortableTraitExports,
+            PortableTypeDef,
+        },
+        syntax::Syntax,
+    },
+    construct::{
+        symbol::UniqueSymbol,
+        tree::{Base, SST},
+    },
+};
+
+use super::{
+    collect_wrapper_param_syms,
+    traits::{impl_targets_overlap, ImplDef, ModuleTraitExports, TraitDef},
+    AdtDef, DictAccess, ModuleExports, ModuleImportCtx, RecordDef, RowVarState, TraitPlan,
+    TyVarState, TypeDef, TypedSideTable, Unifier,
+};
+
+/// A pre-compiled dependency module bound in the synthetic outer wrapper of a
+/// separately compiled unit.
+pub(crate) struct ExternalDep<'a> {
+    /// Synthetic wrapper parameter name (`__kikko_dep_prelude`,
+    /// `__kikko_dep_std`, `foo#mod`, etc.).
+    pub param_name: String,
+    /// Portable interface produced when the dependency was compiled.
+    pub interface: &'a ModuleInterface,
+    /// If `true`, open this interface's types, effects, effect aliases, traits,
+    /// and impls directly into the consumer's root lexical scope.
+    pub open_top_level: bool,
+    /// If `true`, this dependency is the authenticated built-in `std` root.
+    pub is_std_root: bool,
+}
+
+/// Metadata required to extract a [`ModuleInterface`] when type-checking a
+/// standalone module unit (`prelude.kk`, `std_*.kk`, or a file module).
+pub(crate) struct ExtractModuleSpec {
+    pub id: ModuleId,
+    pub canonical_name: String,
+    pub dep_order: Vec<(String, ModuleId)>,
+    pub macros: MacroModule,
+    pub shape: PortableModuleShape,
+    pub is_builtin_std: bool,
+    pub deps_all_pure: bool,
+}
+
+/// Configuration for [`Unifier::check_with_external_deps`].
+pub(crate) struct ExternalCheckOptions<'a> {
+    pub module_id: Option<ModuleId>,
+    pub global_tys: &'a BTreeMap<String, Ty>,
+    pub host_effect_sigs: &'a BTreeMap<String, (Ty, Ty)>,
+    pub external_deps: &'a [ExternalDep<'a>],
+    pub enable_side_table: bool,
+    pub extract_module: Option<ExtractModuleSpec>,
+}
+
+/// Output of [`Unifier::check_with_external_deps`].
+pub(crate) struct ExternalCheckOutput {
+    pub inferred: InferredType,
+    pub float_spans: HashSet<(usize, usize, usize)>,
+    pub trait_plan: TraitPlan,
+    pub next_synthetic_sym: usize,
+    pub module_interface: Option<ModuleInterface>,
+    pub env_schemes: Option<HashMap<UniqueSymbol, Scheme>>,
+    pub side_table: Option<TypedSideTable>,
+}
+
+impl TypeDef {
+    fn to_portable(&self) -> PortableTypeDef {
+        match self {
+            TypeDef::Adt(adt) => PortableTypeDef::Adt(PortableAdtDef {
+                name: adt.name.clone(),
+                param_count: adt.param_count,
+                constructors: adt.constructors.clone(),
+                ctor_order: adt.ctor_order.clone(),
+                is_opaque: adt.is_opaque,
+                sealed: adt.sealed,
+            }),
+            TypeDef::Record(rec) => PortableTypeDef::Record(PortableRecordDef {
+                name: rec.name.clone(),
+                param_count: rec.param_count,
+                fields: rec.fields.clone(),
+                is_opaque: rec.is_opaque,
+                sealed: rec.sealed,
+                contract_field_name: rec.contract.as_ref().map(|(_, f)| f.clone()),
+            }),
+            TypeDef::Alias {
+                param_count,
+                target,
+                is_opaque,
+                sealed,
+            } => PortableTypeDef::Alias {
+                param_count: *param_count,
+                target: target.clone(),
+                is_opaque: *is_opaque,
+                sealed: *sealed,
+            },
+            TypeDef::Contract {
+                param_count,
+                base,
+                is_opaque,
+                sealed,
+                check_field_name,
+                kind,
+                ..
+            } => PortableTypeDef::Contract {
+                param_count: *param_count,
+                base: base.clone(),
+                is_opaque: *is_opaque,
+                sealed: *sealed,
+                check_field_name: check_field_name.clone(),
+                kind: *kind,
+            },
+        }
+    }
+
+    fn from_portable(
+        p: &PortableTypeDef,
+        root_sym: Option<UniqueSymbol>,
+        path: &[String],
+    ) -> TypeDef {
+        let make_access = |field: &str| match root_sym {
+            Some(sym) => DictAccess::with_prefix(sym, path, field.to_string()),
+            None => DictAccess::Local(UniqueSymbol(0)),
+        };
+        match p {
+            PortableTypeDef::Adt(adt) => TypeDef::Adt(AdtDef {
+                name: adt.name.clone(),
+                param_count: adt.param_count,
+                constructors: adt.constructors.clone(),
+                ctor_order: adt.ctor_order.clone(),
+                is_opaque: adt.is_opaque,
+                sealed: adt.sealed,
+            }),
+            PortableTypeDef::Record(rec) => TypeDef::Record(RecordDef {
+                name: rec.name.clone(),
+                param_count: rec.param_count,
+                fields: rec.fields.clone(),
+                is_opaque: rec.is_opaque,
+                sealed: rec.sealed,
+                contract: rec
+                    .contract_field_name
+                    .as_ref()
+                    .map(|f| (make_access(f), f.clone())),
+            }),
+            PortableTypeDef::Alias {
+                param_count,
+                target,
+                is_opaque,
+                sealed,
+            } => TypeDef::Alias {
+                param_count: *param_count,
+                target: target.clone(),
+                is_opaque: *is_opaque,
+                sealed: *sealed,
+            },
+            PortableTypeDef::Contract {
+                param_count,
+                base,
+                is_opaque,
+                sealed,
+                check_field_name,
+                kind,
+            } => TypeDef::Contract {
+                param_count: *param_count,
+                base: base.clone(),
+                is_opaque: *is_opaque,
+                sealed: *sealed,
+                check_access: make_access(check_field_name),
+                check_field_name: check_field_name.clone(),
+                kind: *kind,
+            },
+        }
+    }
+}
+
+impl TraitDef {
+    fn to_portable(&self) -> PortableTraitDef {
+        PortableTraitDef {
+            name: self.name.clone(),
+            param_count: self.param_count,
+            has_effect_param: self.has_effect_param,
+            methods: self.methods.clone(),
+        }
+    }
+
+    fn from_portable(p: &PortableTraitDef) -> TraitDef {
+        TraitDef {
+            name: p.name.clone(),
+            param_count: p.param_count,
+            has_effect_param: p.has_effect_param,
+            methods: p.methods.clone(),
+        }
+    }
+}
+
+impl ImplDef {
+    fn to_portable(&self, fallback_mod_id: ModuleId) -> PortableImplDef {
+        let origin = if self.origin.0 == ModuleId::LOCAL && fallback_mod_id != ModuleId::LOCAL {
+            (fallback_mod_id, self.dict_field_name.clone())
+        } else {
+            self.origin.clone()
+        };
+        PortableImplDef {
+            trait_name: self.trait_name.clone(),
+            param_count: self.param_count,
+            target_template: self.target_template.clone(),
+            effect_tags: self.effect_tags.clone(),
+            effect_param_count: self.effect_param_count,
+            effect_tail_var: self.effect_tail_var,
+            constraints: self.constraints.clone(),
+            dict_field_name: self.dict_field_name.clone(),
+            origin,
+        }
+    }
+
+    fn from_portable(
+        p: &PortableImplDef,
+        root_sym: Option<UniqueSymbol>,
+        path: &[String],
+    ) -> ImplDef {
+        let access = match root_sym {
+            Some(sym) => DictAccess::with_prefix(sym, path, p.dict_field_name.clone()),
+            None => DictAccess::Local(UniqueSymbol(0)),
+        };
+        ImplDef {
+            trait_name: p.trait_name.clone(),
+            param_count: p.param_count,
+            target_template: p.target_template.clone(),
+            effect_tags: p.effect_tags.clone(),
+            effect_param_count: p.effect_param_count,
+            effect_tail_var: p.effect_tail_var,
+            constraints: p.constraints.clone(),
+            access,
+            dict_field_name: p.dict_field_name.clone(),
+            origin: p.origin.clone(),
+        }
+    }
+}
+
+impl Unifier {
+    /// Type-checks a hoisted [`SST`] against pre-compiled external
+    /// [`ModuleInterface`] dependencies and optional host globals/effects,
+    /// optionally extracting a portable [`ModuleInterface`] or [`TypedSideTable`].
+    #[inline(never)]
+    pub(crate) fn check_with_external_deps(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        opts: ExternalCheckOptions<'_>,
+    ) -> Result<ExternalCheckOutput, Syntax> {
+        let (res, env_opt, side_opt) = Self::check_with_external_deps_inner(sst, meta, opts);
+        let mut out = res?;
+        out.env_schemes = env_opt;
+        out.side_table = side_opt;
+        Ok(out)
+    }
+
+    /// Like [`Unifier::check_with_external_deps`], but preserves partial
+    /// `env_schemes` and [`TypedSideTable`] even when type-checking fails
+    /// (used by IDE/LSP inspection).
+    #[inline(never)]
+    pub(crate) fn check_for_inspect_with_external_deps(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        external_deps: &[ExternalDep<'_>],
+    ) -> (
+        Result<InferredType, Syntax>,
+        HashMap<UniqueSymbol, Scheme>,
+        TypedSideTable,
+    ) {
+        let opts = ExternalCheckOptions {
+            module_id: None,
+            global_tys: &BTreeMap::new(),
+            host_effect_sigs: &BTreeMap::new(),
+            external_deps,
+            enable_side_table: true,
+            extract_module: None,
+        };
+        let (res, env_opt, side_opt) = Self::check_with_external_deps_inner(sst, meta, opts);
+        (
+            res.map(|o| o.inferred),
+            env_opt.unwrap_or_default(),
+            side_opt.unwrap_or_default(),
+        )
+    }
+
+    #[inline(never)]
+    fn check_with_external_deps_inner(
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        opts: ExternalCheckOptions<'_>,
+    ) -> (
+        Result<ExternalCheckOutput, Syntax>,
+        Option<HashMap<UniqueSymbol, Scheme>>,
+        Option<TypedSideTable>,
+    ) {
+        let mut unifier = Unifier::new(meta);
+        unifier.module_id = opts.module_id;
+        if opts.enable_side_table {
+            unifier.enable_side_table();
+        }
+        let res = unifier.run_external_check(sst, meta, &opts);
+        let env_opt = opts.enable_side_table.then(|| unifier.resolved_env());
+        let side_opt = opts.enable_side_table.then(|| unifier.finish_side_table());
+        (res, env_opt, side_opt)
+    }
+
+    #[inline(never)]
+    fn run_external_check(
+        &mut self,
+        sst: &Spanned<SST>,
+        meta: &HoistMeta,
+        opts: &ExternalCheckOptions<'_>,
+    ) -> Result<ExternalCheckOutput, Syntax> {
+        let root_eff = self.fresh_effect_row();
+        let fallback_span = sst.span.clone();
+
+        // Enter top-level inference level BEFORE importing external module
+        // interfaces so unquantified module-shared free variables (e.g.
+        // `State-Get`/`State-Put` state parameter) live at level 1 — shared
+        // across the script, NOT over-generalized inside inner `let`s, and
+        // still generalizable when inspecting a top-level value like `run-state`.
+        self.level += 1;
+
+        let mut dep_by_param: HashMap<&str, &ExternalDep<'_>> = HashMap::new();
+        for dep in opts.external_deps {
+            dep_by_param.insert(dep.param_name.as_str(), dep);
+        }
+        let mut bound_dep_params: HashSet<String> = HashSet::new();
+
+        let has_wrapper = !opts.global_tys.is_empty()
+            || !opts.external_deps.is_empty()
+            || opts.extract_module.is_some();
+        let target = if has_wrapper {
+            if let SST::ScopedLambda(outer) = &sst.item {
+                let mut param_syms = Vec::new();
+                collect_wrapper_param_syms(&outer.arg.item, &mut param_syms);
+                let is_zero_dep_module_wrapper = opts.extract_module.is_some()
+                    && param_syms.is_empty()
+                    && matches!(outer.arg.item, crate::construct::tree::Pattern::Wildcard);
+                let is_synth_outer = is_zero_dep_module_wrapper
+                    || (!param_syms.is_empty()
+                        && param_syms.iter().all(|sym| {
+                            meta.symbol_names.get(sym).is_some_and(|name| {
+                                dep_by_param.contains_key(name.as_str())
+                                    || name.starts_with(crate::prelude::HOST_GLOBAL_PARAM_PREFIX)
+                                    || opts.global_tys.contains_key(name.as_str())
+                            })
+                        }));
+                if is_synth_outer {
+                    for sym in param_syms {
+                        if let Some(name) = meta.symbol_names.get(&sym) {
+                            if let Some(&dep) = dep_by_param.get(name.as_str()) {
+                                bound_dep_params.insert(name.clone());
+                                let exports = self.import_external_module_param(
+                                    dep.interface,
+                                    sym,
+                                    dep.is_std_root,
+                                    &fallback_span,
+                                );
+                                if dep.open_top_level {
+                                    self.open_interface_top_level(
+                                        dep.interface,
+                                        Some(sym),
+                                        &exports,
+                                        &fallback_span,
+                                    )?;
+                                }
+                                self.modules.insert(sym, exports);
+                                // Also bind `sym` in `self.env` to a closed record type of its
+                                // exported fields so direct value passes (e.g. `m = foo#mod`) work.
+                                let mod_ty = self.module_record_ty_for_sym(sym, &fallback_span)?;
+                                self.env.insert(sym, Scheme::mono(mod_ty));
+                                continue;
+                            }
+                            let lookup_name = name
+                                .strip_prefix(crate::prelude::HOST_GLOBAL_PARAM_PREFIX)
+                                .unwrap_or(name.as_str());
+                            if let Some(template_ty) = opts.global_tys.get(lookup_name) {
+                                if let Ty::Record(row) = template_ty {
+                                    let (fields, tail) = row.flatten();
+                                    if tail.is_none() {
+                                        let mut field_schemes = HashMap::new();
+                                        for (fname, fty) in &fields {
+                                            let sch = self.template_ty_to_scheme(fty);
+                                            field_schemes.insert(fname.clone(), sch);
+                                        }
+                                        self.modules.insert(
+                                            sym,
+                                            ModuleExports {
+                                                schemes: field_schemes,
+                                                ..ModuleExports::default()
+                                            },
+                                        );
+                                    }
+                                }
+                                let scheme = self.template_ty_to_scheme(template_ty);
+                                self.env.insert(sym, scheme);
+                            }
+                        }
+                    }
+                    outer.body.as_ref()
+                } else {
+                    sst
+                }
+            } else {
+                sst
+            }
+        } else {
+            sst
+        };
+
+        // Open compile-time-only metadata (types, ADT ctors, effects, aliases,
+        // traits) for any `open_top_level` dependency whose runtime parameter
+        // was elided because zero runtime bindings were referenced.
+        for dep in opts.external_deps {
+            if dep.open_top_level && !bound_dep_params.contains(&dep.param_name) {
+                let mut ctx = Self::new_import_ctx(dep.interface);
+                let exports = self.import_module_interface_exports(
+                    dep.interface,
+                    None,
+                    &[],
+                    &mut ctx,
+                );
+                self.open_interface_top_level(dep.interface, None, &exports, &fallback_span)?;
+            }
+        }
+
+        let prev_aliases = self.effect_aliases.clone();
+        let (ty, extracted_mod_exports, body_non_expansive) =
+            if opts.extract_module.is_some() {
+                // When compiling a standalone module unit, the target is either
+                // directly `SST::ScopedModule(sm)` or a block of synthetic dep
+                // rebinds ending in `SST::ScopedModule(sm)`.
+                match &target.item {
+                    SST::ScopedModule(sm) => {
+                        let non_exp = super::decls::is_non_expansive(&sm.body, &self.mutable_symbols);
+                        let (mty, exports) = self.infer_module_detailed(sm, &root_eff)?;
+                        (mty, Some(exports), non_exp)
+                    }
+                    SST::Base(Base::Block(stmts)) if !stmts.is_empty() => {
+                        let last_idx = stmts.len() - 1;
+                        if let SST::ScopedModule(sm) = &stmts[last_idx].item {
+                            for stmt in &stmts[..last_idx] {
+                                let _ = self.infer(stmt, &root_eff)?;
+                            }
+                            let non_exp =
+                                super::decls::is_non_expansive(&sm.body, &self.mutable_symbols);
+                            let (mty, exports) = self.infer_module_detailed(sm, &root_eff)?;
+                            (mty, Some(exports), non_exp)
+                        } else {
+                            let ty = self.infer(target, &root_eff)?;
+                            (ty, None, false)
+                        }
+                    }
+                    _ => {
+                        let ty = self.infer(target, &root_eff)?;
+                        (ty, None, false)
+                    }
+                }
+            } else {
+                let ty = self.infer(target, &root_eff)?;
+                (ty, None, false)
+            };
+
+        self.level -= 1;
+
+        if !opts.host_effect_sigs.is_empty() {
+            let residual_eff = self.resolve_effect_row(&root_eff);
+            let (residual_tags, _) = residual_eff.flatten();
+            for tag in residual_tags {
+                if let Some((exp_arg, exp_ret)) = opts.host_effect_sigs.get(&tag.name) {
+                    if let Some((act_arg, act_ret, decl_span)) =
+                        self.effect_tag_handles.get(&tag).cloned()
+                    {
+                        self.verify_host_effect_signature(
+                            &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let scheme = self.generalize_checked(&ty, &target.span)?;
+        self.default_fractional_vars_above(0);
+        let top_wanted = self.wanted_stack.pop().unwrap_or_default();
+        let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
+        for (&sym, sch) in &self.env {
+            if !sch.trait_bounds.is_empty() {
+                self.trait_plan.constrained_syms.insert(sym);
+            }
+        }
+        let float_spans = self.collect_decimal_float_spans();
+        self.trait_plan.field_slots = self.collect_field_slots();
+        let resolved_eff = self.resolve_effect_row(&root_eff);
+        let (effects, _) = resolved_eff.flatten();
+
+        let module_interface = match (&opts.extract_module, extracted_mod_exports) {
+            (Some(spec), Some(exports)) => {
+                let is_pure_init =
+                    spec.deps_all_pure && body_non_expansive && effects.is_empty();
+                let mut new_aliases = BTreeMap::new();
+                for (name, tags) in &self.effect_aliases {
+                    if !prev_aliases.contains_key(name) {
+                        new_aliases.insert(name.clone(), tags.clone());
+                    }
+                }
+                Some(self.build_module_interface(
+                    &exports,
+                    spec,
+                    new_aliases,
+                    is_pure_init,
+                ))
+            }
+            _ => None,
+        };
+
+        Ok(ExternalCheckOutput {
+            inferred: InferredType { scheme, effects },
+            float_spans,
+            trait_plan: self.trait_plan.clone(),
+            next_synthetic_sym: self.next_synthetic_sym,
+            module_interface,
+            env_schemes: None,
+            side_table: None,
+        })
+    }
+
+    fn new_import_ctx(iface: &ModuleInterface) -> ModuleImportCtx {
+        ModuleImportCtx {
+            free_ty: HashMap::new(),
+            free_field_row: HashMap::new(),
+            free_eff_row: HashMap::new(),
+            free_var_kinds: iface.free_var_kinds.clone(),
+            free_homogeneous_rows: iface.free_homogeneous_rows.clone(),
+            free_lacks_rows: iface.free_lacks_rows.clone(),
+        }
+    }
+
+    fn import_external_module_param(
+        &mut self,
+        iface: &ModuleInterface,
+        sym: UniqueSymbol,
+        is_std_root: bool,
+        fallback_span: &Span,
+    ) -> ModuleExports {
+        if is_std_root {
+            self.std_root_sym = Some(sym);
+        }
+        let mut ctx = Self::new_import_ctx(iface);
+        let exports = self.import_module_interface_exports(iface, Some(sym), &[], &mut ctx);
+        self.register_interface_effects_recursive(iface, &exports, fallback_span);
+        exports
+    }
+
+    fn register_interface_effects_recursive(
+        &mut self,
+        iface: &ModuleInterface,
+        exports: &ModuleExports,
+        fallback_span: &Span,
+    ) {
+        for (name, eff_exp) in &iface.effect_exports {
+            if eff_exp.is_poly {
+                if let Some(imported_sch) = exports.schemes.get(name) {
+                    self.poly_effect_schemes
+                        .insert(eff_exp.tag.clone(), imported_sch.clone());
+                }
+            } else if !eff_exp.is_builtin_std {
+                if let Some(imported_sch) = exports.schemes.get(name) {
+                    if let Ty::EffectHandle { ref arg, ref ret, .. } = imported_sch.ty {
+                        self.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
+                            ((**arg).clone(), (**ret).clone(), fallback_span.clone())
+                        });
+                    }
+                }
+            }
+        }
+        for (sub_name, sub_iface) in &iface.nested {
+            if let Some(sub_exports) = exports.nested.get(sub_name) {
+                self.register_interface_effects_recursive(sub_iface, sub_exports, fallback_span);
+            }
+        }
+    }
+
+    fn module_record_ty_for_sym(
+        &mut self,
+        sym: UniqueSymbol,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let Some(exports) = self.modules.get(&sym).cloned() else {
+            return Ok(Ty::Record(FieldRow::Empty));
+        };
+        let mut fields = BTreeMap::new();
+        for (name, scheme) in &exports.schemes {
+            let fty = self.instantiate(scheme, span)?;
+            fields.insert(name.clone(), fty);
+        }
+        Ok(Ty::Record(FieldRow::from_fields(fields, None)))
+    }
+
+    fn import_module_interface_exports(
+        &mut self,
+        iface: &ModuleInterface,
+        root_sym: Option<UniqueSymbol>,
+        path: &[String],
+        ctx: &mut ModuleImportCtx,
+    ) -> ModuleExports {
+        let mut schemes = HashMap::new();
+        for (name, ext_sch) in &iface.value_schemes {
+            let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+            schemes.insert(name.clone(), imported);
+        }
+
+        let mut traits = ModuleTraitExports::default();
+        for (tname, ptdef) in &iface.trait_exports.traits {
+            traits
+                .traits
+                .insert(tname.clone(), TraitDef::from_portable(ptdef));
+        }
+        for (mname, pair) in &iface.trait_exports.method_to_trait {
+            traits.method_to_trait.insert(mname.clone(), pair.clone());
+        }
+        for pimp in &iface.trait_exports.impls {
+            traits
+                .impls
+                .push(ImplDef::from_portable(pimp, root_sym, path));
+        }
+        for (cname, cinfo) in &iface.trait_exports.contracts {
+            traits.contracts.insert(cname.clone(), cinfo.clone());
+        }
+        for (tname, (ptdef, ctors)) in &iface.trait_exports.types {
+            traits.types.insert(
+                tname.clone(),
+                (TypeDef::from_portable(ptdef, root_sym, path), ctors.clone()),
+            );
+        }
+        // Also ensure top-level `type_exports` are present on `traits.types`.
+        for (tname, (ptdef, ctors)) in &iface.type_exports {
+            traits.types.entry(tname.clone()).or_insert_with(|| {
+                (TypeDef::from_portable(ptdef, root_sym, path), ctors.clone())
+            });
+        }
+
+        let mut nested = HashMap::new();
+        for (sub_name, sub_iface) in &iface.nested {
+            let mut sub_path = path.to_vec();
+            sub_path.push(sub_name.clone());
+            let sub_exports = if sub_iface.id == iface.id {
+                self.import_module_interface_exports(sub_iface, root_sym, &sub_path, ctx)
+            } else {
+                let mut sub_ctx = Self::new_import_ctx(sub_iface);
+                self.import_module_interface_exports(sub_iface, root_sym, &sub_path, &mut sub_ctx)
+            };
+            nested.insert(sub_name.clone(), sub_exports);
+        }
+
+        ModuleExports {
+            schemes,
+            traits,
+            nested,
+        }
+    }
+
+    fn open_interface_top_level(
+        &mut self,
+        iface: &ModuleInterface,
+        root_sym: Option<UniqueSymbol>,
+        exports: &ModuleExports,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        for (tname, (ptdef, ctors)) in &iface.type_exports {
+            let tdef = TypeDef::from_portable(ptdef, root_sym, &[]);
+            self.type_defs.insert(tname.clone(), tdef);
+            for (ctor, adt) in ctors {
+                self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+            }
+        }
+        self.open_interface_effects_recursive(iface, exports, span, true);
+        for (aname, tags) in &iface.effect_aliases {
+            self.effect_aliases.insert(aname.clone(), tags.clone());
+        }
+        for (tname, tdef) in &exports.traits.traits {
+            self.trait_defs.insert(tname.clone(), tdef.clone());
+        }
+        for imp in &exports.traits.impls {
+            let same_origin = self.impl_defs.iter().any(|e| {
+                e.trait_name == imp.trait_name
+                    && if imp.origin.0 != ModuleId::LOCAL {
+                        e.origin == imp.origin
+                    } else {
+                        e.origin.0 == ModuleId::LOCAL
+                            && e.dict_field_name == imp.dict_field_name
+                            && e.target_template == imp.target_template
+                    }
+            });
+            if same_origin {
+                continue;
+            }
+            for existing in &self.impl_defs {
+                if existing.trait_name == imp.trait_name
+                    && impl_targets_overlap(
+                        &existing.target_template,
+                        existing.param_count,
+                        &imp.target_template,
+                        imp.param_count,
+                    )
+                {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Conflicting `impl` of trait `{}` for `{}`",
+                            imp.trait_name, imp.target_template
+                        ),
+                        span,
+                    ));
+                }
+            }
+            self.impl_defs.push(imp.clone());
+        }
+        Ok(())
+    }
+
+    fn open_interface_effects_recursive(
+        &mut self,
+        iface: &ModuleInterface,
+        exports: &ModuleExports,
+        span: &Span,
+        is_root: bool,
+    ) {
+        for (name, eff_exp) in &iface.effect_exports {
+            self.effect_tags_by_name
+                .entry(name.clone())
+                .or_insert_with(|| eff_exp.tag.clone());
+            if eff_exp.is_poly {
+                if let Some(imported_sch) = exports.schemes.get(name) {
+                    self.poly_effect_schemes
+                        .insert(eff_exp.tag.clone(), imported_sch.clone());
+                } else {
+                    let mut ctx = Self::new_import_ctx(iface);
+                    let imported_sch = self.import_scheme_with_ctx(&eff_exp.scheme, &mut ctx);
+                    self.poly_effect_schemes
+                        .insert(eff_exp.tag.clone(), imported_sch);
+                }
+            } else if !eff_exp.is_builtin_std {
+                if let Some(imported_sch) = exports.schemes.get(name) {
+                    if let Ty::EffectHandle { ref arg, ref ret, .. } = imported_sch.ty {
+                        self.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
+                            ((**arg).clone(), (**ret).clone(), span.clone())
+                        });
+                    }
+                }
+            }
+        }
+        // For built-in `std.*` modules (such as `std.net` declaring `Tcp-Open`
+        // inside `net = mod do ... end`), expose nested effect tag names so
+        // `can Tcp-Open` resolves identically to monolithic compilation.
+        if is_root && iface.is_builtin_std {
+            for (sub_name, sub_iface) in &iface.nested {
+                if let Some(sub_exports) = exports.nested.get(sub_name) {
+                    self.open_interface_effects_recursive(sub_iface, sub_exports, span, true);
+                }
+            }
+        }
+    }
+
+    fn build_module_interface(
+        &self,
+        exports: &ModuleExports,
+        spec: &ExtractModuleSpec,
+        effect_aliases: BTreeMap<String, Vec<EffectTag>>,
+        is_pure_init: bool,
+    ) -> ModuleInterface {
+        let mut free_var_kinds = BTreeMap::new();
+        let mut free_homogeneous_rows = BTreeMap::new();
+        let mut free_lacks_rows = BTreeMap::new();
+        let mut iface = self.extract_exports_recursive(
+            exports,
+            spec.id,
+            spec.canonical_name.clone(),
+            spec.is_builtin_std,
+            &mut free_var_kinds,
+            &mut free_homogeneous_rows,
+            &mut free_lacks_rows,
+        );
+        iface.dep_order = spec.dep_order.clone();
+        iface.macros = spec.macros.clone();
+        iface.shape = spec.shape.clone();
+        iface.effect_aliases = effect_aliases;
+        iface.is_pure_init = is_pure_init;
+        iface.free_var_kinds = free_var_kinds;
+        iface.free_homogeneous_rows = free_homogeneous_rows;
+        iface.free_lacks_rows = free_lacks_rows;
+        iface
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_exports_recursive(
+        &self,
+        exports: &ModuleExports,
+        id: ModuleId,
+        canonical_name: String,
+        is_builtin_std: bool,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
+        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
+    ) -> ModuleInterface {
+        let mut value_schemes = BTreeMap::new();
+        let mut effect_exports = BTreeMap::new();
+        for (name, sch) in &exports.schemes {
+            let resolved = self.resolve_scheme(sch);
+            self.collect_scheme_free_constraints(
+                &resolved,
+                free_var_kinds,
+                free_homogeneous_rows,
+                free_lacks_rows,
+            );
+            if let Ty::EffectHandle { ref tag, .. } = resolved.ty {
+                let is_poly = self.poly_effect_schemes.contains_key(tag);
+                effect_exports.insert(
+                    name.clone(),
+                    PortableEffectExport {
+                        tag: tag.clone(),
+                        scheme: resolved.clone(),
+                        is_poly,
+                        is_builtin_std,
+                    },
+                );
+            }
+            value_schemes.insert(name.clone(), resolved);
+        }
+
+        let mut trait_exports = PortableTraitExports::default();
+        for (tname, tdef) in &exports.traits.traits {
+            trait_exports
+                .traits
+                .insert(tname.clone(), tdef.to_portable());
+        }
+        for (mname, pair) in &exports.traits.method_to_trait {
+            trait_exports
+                .method_to_trait
+                .insert(mname.clone(), pair.clone());
+        }
+        for imp in &exports.traits.impls {
+            trait_exports.impls.push(imp.to_portable(id));
+        }
+        for (cname, cinfo) in &exports.traits.contracts {
+            trait_exports.contracts.insert(cname.clone(), cinfo.clone());
+        }
+        let mut type_exports = BTreeMap::new();
+        for (tname, (tdef, ctors)) in &exports.traits.types {
+            let portable = tdef.to_portable();
+            trait_exports
+                .types
+                .insert(tname.clone(), (portable.clone(), ctors.clone()));
+            type_exports.insert(tname.clone(), (portable, ctors.clone()));
+        }
+
+        let mut nested = BTreeMap::new();
+        for (sub_name, sub_exports) in &exports.nested {
+            let sub_iface = self.extract_exports_recursive(
+                sub_exports,
+                id,
+                format!("{}.{}", canonical_name, sub_name),
+                is_builtin_std,
+                free_var_kinds,
+                free_homogeneous_rows,
+                free_lacks_rows,
+            );
+            nested.insert(sub_name.clone(), sub_iface);
+        }
+
+        ModuleInterface {
+            id,
+            canonical_name,
+            dep_order: Vec::new(),
+            macros: MacroModule::default(),
+            shape: PortableModuleShape::default(),
+            value_schemes,
+            free_var_kinds: BTreeMap::new(),
+            free_homogeneous_rows: BTreeMap::new(),
+            free_lacks_rows: BTreeMap::new(),
+            type_exports,
+            trait_exports,
+            effect_exports,
+            effect_aliases: BTreeMap::new(),
+            nested,
+            is_pure_init: true,
+            is_builtin_std,
+        }
+    }
+
+    fn collect_scheme_free_constraints(
+        &self,
+        scheme: &Scheme,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
+        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
+    ) {
+        let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|(id, _)| *id).collect();
+        let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
+        self.collect_free_vars_in_ty(
+            &scheme.ty,
+            &bound_ty,
+            &bound_row,
+            free_var_kinds,
+            free_homogeneous_rows,
+            free_lacks_rows,
+        );
+    }
+
+    fn collect_free_vars_in_ty(
+        &self,
+        ty: &Ty,
+        bound_ty: &HashSet<TyVarId>,
+        bound_row: &HashSet<RowVarId>,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
+        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
+    ) {
+        match ty {
+            Ty::Var(id) if !bound_ty.contains(id) => {
+                if let Some(TyVarState::Unbound { kind, .. }) = self.ty_vars.get(id.0) {
+                    free_var_kinds.insert(*id, *kind);
+                }
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                for x in xs {
+                    self.collect_free_vars_in_ty(
+                        x,
+                        bound_ty,
+                        bound_row,
+                        free_var_kinds,
+                        free_homogeneous_rows,
+                        free_lacks_rows,
+                    );
+                }
+            }
+            Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => self.collect_free_vars_in_ty(
+                e,
+                bound_ty,
+                bound_row,
+                free_var_kinds,
+                free_homogeneous_rows,
+                free_lacks_rows,
+            ),
+            Ty::Map(k, v) => {
+                self.collect_free_vars_in_ty(
+                    k,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+                self.collect_free_vars_in_ty(
+                    v,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.collect_free_vars_in_ty(
+                    arg,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+                self.collect_free_vars_in_ty(
+                    ret,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                self.collect_free_vars_in_field_row(
+                    row,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_free_vars_in_field_row(
+        &self,
+        row: &FieldRow,
+        bound_ty: &HashSet<TyVarId>,
+        bound_row: &HashSet<RowVarId>,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
+        free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
+    ) {
+        match row {
+            FieldRow::Empty => {}
+            FieldRow::Var(rv) if !bound_row.contains(rv) => {
+                if let Some(RowVarState::UnboundField {
+                    homogeneous, lacks, ..
+                }) = self.row_vars.get(rv.0)
+                {
+                    if let Some(hom) = homogeneous {
+                        let resolved_hom = self.resolve_ty(hom);
+                        if free_homogeneous_rows
+                            .insert(*rv, resolved_hom.clone())
+                            .is_none()
+                        {
+                            self.collect_free_vars_in_ty(
+                                &resolved_hom,
+                                bound_ty,
+                                bound_row,
+                                free_var_kinds,
+                                free_homogeneous_rows,
+                                free_lacks_rows,
+                            );
+                        }
+                    }
+                    if !lacks.is_empty() {
+                        free_lacks_rows.insert(*rv, lacks.clone());
+                    }
+                }
+            }
+            FieldRow::Var(_) => {}
+            FieldRow::Extend { ty, tail, .. } => {
+                self.collect_free_vars_in_ty(
+                    ty,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+                self.collect_free_vars_in_field_row(
+                    tail,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+            }
+        }
+    }
+}

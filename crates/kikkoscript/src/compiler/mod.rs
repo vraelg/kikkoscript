@@ -24,6 +24,8 @@ pub mod hoist;
 pub use hoist::{HoistMeta, Hoister};
 
 pub mod exhaust;
+pub mod interface;
+pub(crate) mod separate;
 pub mod unify;
 pub use unify::Unifier;
 

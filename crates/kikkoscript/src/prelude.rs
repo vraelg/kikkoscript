@@ -6,19 +6,23 @@
 //! `collect-warnings`), algebraic `State` helpers (`run-state`), and standard
 //! hygienic macros (`when`, `unless`, `and`, `or`).
 
-#[cfg(feature = "std")]
-use crate::common::ty::EffectRow;
 use crate::{
     common::{
         closure::Closure,
         lambda::Lambda,
-        ty::InferredType,
+        ty::{InferredType, Ty},
         Module, Source, Spanned,
     },
     compat::*,
     compiler::{
-        build_module_block_with_options, compile_ast, compile_ast_checked, typecheck_ast, Desugarer,
-        Expander, Hoister, Lexer, MacroModule, Parser, Reader, Syntax, Unifier,
+        build_module_block_with_options,
+        interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface, PortableModuleShape, DEP_PARAM_PREFIX},
+        separate::{
+            build_dep_inputs, compile_module_tree_separate, compile_module_unit,
+            compile_unit_with_deps, inspect_unit_with_deps, typecheck_unit_with_deps,
+            DepBindingKind, DepInput, LinkGraphBuilder, LinkNode,
+        },
+        Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
     construct::{
         symbol::SharedSymbol,
@@ -193,6 +197,151 @@ pub fn std_pred_source() -> Arc<Source> {
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
+}
+
+/// Individual built-in `std.*` modules, each compiled independently once and
+/// cached in its own slot (16 modules total instead of up to `2^16` combined
+/// source strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub(crate) enum StdMod {
+    Concurrency = 0,
+    Json = 1,
+    Par = 2,
+    Os = 3,
+    Stream = 4,
+    Ord = 5,
+    Net = 6,
+    Grammar = 7,
+    Map = 8,
+    Supervisor = 9,
+    Io = 10,
+    Cli = 11,
+    Term = 12,
+    Path = 13,
+    Fmt = 14,
+    Pred = 15,
+}
+
+impl StdMod {
+    pub(crate) fn submod_name(self) -> &'static str {
+        match self {
+            StdMod::Concurrency => "concurrency",
+            StdMod::Json => "json",
+            StdMod::Par => "par",
+            StdMod::Os => "os",
+            StdMod::Stream => "stream",
+            StdMod::Ord => "ord",
+            StdMod::Net => "net",
+            StdMod::Grammar => "grammar",
+            StdMod::Map => "map",
+            StdMod::Supervisor => "supervisor",
+            StdMod::Io => "io",
+            StdMod::Cli => "cli",
+            StdMod::Term => "term",
+            StdMod::Path => "path",
+            StdMod::Fmt => "fmt",
+            StdMod::Pred => "pred",
+        }
+    }
+
+    pub(crate) fn canonical_name(self) -> &'static str {
+        match self {
+            StdMod::Concurrency => "std.concurrency",
+            StdMod::Json => "std.json",
+            StdMod::Par => "std.par",
+            StdMod::Os => "std.os",
+            StdMod::Stream => "std.stream",
+            StdMod::Ord => "std.ord",
+            StdMod::Net => "std.net",
+            StdMod::Grammar => "std.grammar",
+            StdMod::Map => "std.map",
+            StdMod::Supervisor => "std.supervisor",
+            StdMod::Io => "std.io",
+            StdMod::Cli => "std.cli",
+            StdMod::Term => "std.term",
+            StdMod::Path => "std.path",
+            StdMod::Fmt => "std.fmt",
+            StdMod::Pred => "std.pred",
+        }
+    }
+
+    pub(crate) fn source(self) -> Arc<Source> {
+        match self {
+            StdMod::Concurrency => std_concurrency_source(),
+            StdMod::Json => std_json_source(),
+            StdMod::Par => std_par_source(),
+            StdMod::Os => std_os_source(),
+            StdMod::Stream => std_stream_source(),
+            StdMod::Ord => std_ord_source(),
+            StdMod::Net => std_net_source(),
+            StdMod::Grammar => std_grammar_source(),
+            StdMod::Map => std_map_source(),
+            StdMod::Supervisor => std_supervisor_source(),
+            StdMod::Io => std_io_source(),
+            StdMod::Cli => std_cli_source(),
+            StdMod::Term => std_term_source(),
+            StdMod::Path => std_path_source(),
+            StdMod::Fmt => std_fmt_source(),
+            StdMod::Pred => std_pred_source(),
+        }
+    }
+
+    /// Returns the requested `std.*` modules in deterministic topological order
+    /// (`Concurrency` before `Supervisor`, `Os` before `Cli`).
+    pub(crate) fn from_needs(needs: StdNeeds) -> Vec<StdMod> {
+        let needs = needs.with_transitive();
+        let mut out = Vec::new();
+        if needs.concurrency {
+            out.push(StdMod::Concurrency);
+        }
+        if needs.json {
+            out.push(StdMod::Json);
+        }
+        if needs.par {
+            out.push(StdMod::Par);
+        }
+        if needs.os {
+            out.push(StdMod::Os);
+        }
+        if needs.stream {
+            out.push(StdMod::Stream);
+        }
+        if needs.ord {
+            out.push(StdMod::Ord);
+        }
+        if needs.net {
+            out.push(StdMod::Net);
+        }
+        if needs.grammar {
+            out.push(StdMod::Grammar);
+        }
+        if needs.map {
+            out.push(StdMod::Map);
+        }
+        if needs.supervisor {
+            out.push(StdMod::Supervisor);
+        }
+        if needs.io {
+            out.push(StdMod::Io);
+        }
+        if needs.cli {
+            out.push(StdMod::Cli);
+        }
+        if needs.term {
+            out.push(StdMod::Term);
+        }
+        if needs.path {
+            out.push(StdMod::Path);
+        }
+        if needs.fmt {
+            out.push(StdMod::Fmt);
+        }
+        if needs.pred {
+            out.push(StdMod::Pred);
+        }
+        out
+    }
 }
 
 /// Lazily selected built-in `std.*` submodules referenced by a script or module.
@@ -831,60 +980,6 @@ fn parse_prelude_uncached(
     Ok((stmts, macros))
 }
 
-/// Builds the combined AST for `source` with optional standard prelude,
-/// user-macro policy, and top-level host global bindings (`Host::with_fn`,
-/// `Host::with_value`, `Host::with_module`).
-pub(crate) fn build_source_ast_with_options(
-    source: Arc<Source>,
-    use_prelude: bool,
-    global_names: &[String],
-) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    build_source_ast_with_full_options(source, use_prelude, true, global_names)
-}
-
-pub(crate) fn build_source_ast_with_full_options(
-    source: Arc<Source>,
-    use_prelude: bool,
-    allow_user_macros: bool,
-    global_names: &[String],
-) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    let user_tokens = Lexer::lex(source)?;
-    let std_needs = if use_prelude {
-        tokens_std_needs(&user_tokens)
-    } else {
-        StdNeeds::default()
-    };
-
-    let mut symbols = HashMap::new();
-    let (mut stmts, inherited_macros) = if use_prelude {
-        parse_prelude_with_std(std_needs, &mut symbols)?
-    } else {
-        (Vec::new(), MacroModule::default())
-    };
-
-    let user_tree = Reader::read(user_tokens)?;
-    let (user_expanded, _) =
-        Expander::expand_with_options(user_tree, &inherited_macros, false, allow_user_macros)?;
-    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-    let user_span = user_ast.span.clone();
-
-    let combined = if use_prelude {
-        append_host_global_rebinds(&mut stmts, global_names, &mut symbols, &user_span);
-        match user_ast.item {
-            AST::Base(Base::Block(mut user_stmts)) => stmts.append(&mut user_stmts),
-            other => stmts.push(Spanned::new(other, user_ast.span)),
-        }
-        Spanned::new(AST::Base(Base::Block(stmts)), user_span)
-    } else {
-        user_ast
-    };
-
-    Ok((
-        wrap_ast_with_globals(combined, global_names, use_prelude, &mut symbols),
-        symbols,
-    ))
-}
-
 /// Builds the combined AST for a multi-file [`Module`] tree with optional
 /// standard prelude, user-macro policy, and top-level host global bindings.
 pub(crate) fn build_module_ast_with_options(
@@ -999,133 +1094,412 @@ fn wrap_ast_with_globals(
     Spanned::new(AST::Lambda(AstLambda::new(pat, body)), span)
 }
 
-/// Builds the combined AST for `source` prefixed by the standard prelude while
-/// preserving exact user [`Span`](crate::common::Span)s.
-fn build_source_with_prelude_ast(
-    source: Arc<Source>,
-) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    build_source_ast_with_options(source, true, &[])
+/// Compiles `prelude.kk` into a standalone [`CompiledModule`] (`PreludeSnapshot`).
+#[inline(never)]
+fn build_prelude_module() -> CompiledModule {
+    compile_module_unit(
+        prelude_source(),
+        "<prelude>",
+        false,
+        true,
+        true,
+        &MacroModule::default(),
+        &[],
+        None,
+    )
+    .expect("built-in prelude.kk must always compile and type-check cleanly")
 }
 
-fn build_module_with_prelude_ast(
+/// Returns the pre-compiled [`CompiledModule`] snapshot of `prelude.kk`.
+///
+/// Under `feature = "std"`, compiled once per process inside a
+/// [`std::sync::OnceLock`].
+pub(crate) fn cached_prelude_module() -> Arc<CompiledModule> {
+    #[cfg(feature = "std")]
+    {
+        use std::sync::OnceLock;
+        static PRELUDE_SNAPSHOT: OnceLock<Arc<CompiledModule>> = OnceLock::new();
+        Arc::clone(PRELUDE_SNAPSHOT.get_or_init(|| Arc::new(build_prelude_module())))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Arc::new(build_prelude_module())
+    }
+}
+
+/// Compiles a single built-in `std.*` module independently against the
+/// pre-compiled `prelude` snapshot (and any intra-std dependency such as
+/// `std.concurrency` for `std.supervisor` or `std.os` for `std.cli`).
+#[inline(never)]
+fn build_std_module(which: StdMod) -> CompiledModule {
+    let prelude = cached_prelude_module();
+    let mut deps: Vec<DepInput<'_>> = vec![DepInput {
+        param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+        interface: &prelude.interface,
+        kind: DepBindingKind::OpenTopLevel {
+            span_source: prelude_source(),
+            only_fields: None,
+        },
+    }];
+
+    // Intra-std dependencies compiled independently (never string-concatenated).
+    let extra_dep: Option<Arc<CompiledModule>> = match which {
+        StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
+        StdMod::Cli => Some(cached_std_module(StdMod::Os)),
+        _ => None,
+    };
+
+    if let Some(ref extra) = extra_dep {
+        match which {
+            StdMod::Supervisor => {
+                deps.push(DepInput {
+                    param_name: format!("{}std_concurrency", DEP_PARAM_PREFIX),
+                    interface: &extra.interface,
+                    kind: DepBindingKind::BindNestedAs {
+                        local_name: "concurrency".to_string(),
+                        field_path: vec!["std".to_string(), "concurrency".to_string()],
+                        span_source: std_concurrency_source(),
+                    },
+                });
+            }
+            StdMod::Cli => {
+                let os_top_fields: Vec<String> = extra
+                    .interface
+                    .value_schemes
+                    .keys()
+                    .filter(|k| k.as_str() != "std")
+                    .cloned()
+                    .collect();
+                deps.push(DepInput {
+                    param_name: format!("{}std_os", DEP_PARAM_PREFIX),
+                    interface: &extra.interface,
+                    kind: DepBindingKind::OpenTopLevel {
+                        span_source: std_os_source(),
+                        only_fields: Some(os_top_fields),
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    compile_module_unit(
+        which.source(),
+        which.canonical_name(),
+        false,
+        true,
+        true,
+        &prelude.interface.macros,
+        &deps,
+        None,
+    )
+    .expect("built-in std module must always compile and type-check cleanly")
+}
+
+/// Returns the individually cached [`CompiledModule`] for built-in `which`.
+///
+/// Under `feature = "std"`, each of the 16 `std.*` modules is compiled at most
+/// once per process inside its own [`std::sync::OnceLock`].
+pub(crate) fn cached_std_module(which: StdMod) -> Arc<CompiledModule> {
+    #[cfg(feature = "std")]
+    {
+        use std::sync::OnceLock;
+        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 16] = [const { OnceLock::new() }; 16];
+        Arc::clone(STD_CACHE[which as usize].get_or_init(|| Arc::new(build_std_module(which))))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Arc::new(build_std_module(which))
+    }
+}
+
+/// Returns the individually cached [`CompiledModule`]s for every `std.*`
+/// submodule requested by `needs` (expanding transitive dependencies).
+pub(crate) fn cached_std_modules(needs: StdNeeds) -> Vec<(StdMod, Arc<CompiledModule>)> {
+    StdMod::from_needs(needs)
+        .into_iter()
+        .map(|w| (w, cached_std_module(w)))
+        .collect()
+}
+
+/// Synthesizes a lightweight `std` root [`ModuleInterface`] combining only the
+/// requested individually cached `std.*` submodules.
+pub(crate) fn build_std_bundle_interface(
+    mods: &[(StdMod, Arc<CompiledModule>)],
+) -> ModuleInterface {
+    let dep_ids: Vec<(&str, ModuleId)> = mods
+        .iter()
+        .map(|(w, m)| (w.submod_name(), m.interface.id))
+        .collect();
+    let bundle_id = ModuleId::compute("<std>", b"<std-bundle>", &dep_ids, false, true, &[]);
+    let mut bundle = ModuleInterface::empty(bundle_id, "std", true);
+    let mut shape_exports = Vec::with_capacity(mods.len());
+    let mut all_pure = true;
+
+    for (which, compiled) in mods {
+        let sub_name = which.submod_name();
+        all_pure &= compiled.interface.is_pure_init;
+
+        if let Some(std_iface) = compiled.interface.nested.get("std") {
+            if let Some(sub_scheme) = std_iface.value_schemes.get(sub_name) {
+                bundle
+                    .value_schemes
+                    .insert(sub_name.to_string(), sub_scheme.clone());
+            }
+            if let Some(sub_iface) = std_iface.nested.get(sub_name) {
+                let mut detached = sub_iface.clone();
+                if detached.free_var_kinds.is_empty() {
+                    detached.free_var_kinds = compiled.interface.free_var_kinds.clone();
+                }
+                if detached.free_homogeneous_rows.is_empty() {
+                    detached.free_homogeneous_rows =
+                        compiled.interface.free_homogeneous_rows.clone();
+                }
+                if detached.free_lacks_rows.is_empty() {
+                    detached.free_lacks_rows = compiled.interface.free_lacks_rows.clone();
+                }
+                bundle.nested.insert(sub_name.to_string(), detached);
+            }
+        }
+        let sub_shape = compiled
+            .interface
+            .shape
+            .exports
+            .iter()
+            .find(|(n, _)| n == "std")
+            .and_then(|(_, s)| s.as_ref())
+            .and_then(|std_shape| {
+                std_shape
+                    .exports
+                    .iter()
+                    .find(|(n, _)| n == sub_name)
+                    .and_then(|(_, s)| s.clone())
+            });
+        shape_exports.push((sub_name.to_string(), sub_shape));
+    }
+
+    bundle.shape = PortableModuleShape {
+        exports: shape_exports,
+        type_exports: BTreeSet::new(),
+    };
+    bundle.is_pure_init = all_pure;
+    bundle
+}
+
+/// Compiles a single [`Source`] against pre-compiled prelude + individually
+/// cached `std.*` modules + optional host globals and type/effect checking.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_source_with_full_options(
+    source: Arc<Source>,
+    use_prelude: bool,
+    allow_user_macros: bool,
+    run_typecheck: bool,
+    global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
+    let user_tokens = Lexer::lex(source)?;
+    let std_needs = if use_prelude {
+        tokens_std_needs(&user_tokens)
+    } else {
+        StdNeeds::default()
+    };
+
+    let mut all_by_id: HashMap<ModuleId, Arc<CompiledModule>> = HashMap::new();
+    let prelude_mod = if use_prelude {
+        let p = cached_prelude_module();
+        all_by_id.insert(p.interface.id, Arc::clone(&p));
+        Some(p)
+    } else {
+        None
+    };
+    let std_mods = if use_prelude && std_needs.any() {
+        let list = cached_std_modules(std_needs);
+        for (_, m) in &list {
+            all_by_id.insert(m.interface.id, Arc::clone(m));
+        }
+        list
+    } else {
+        Vec::new()
+    };
+    let std_bundle_iface = if !std_mods.is_empty() {
+        Some(build_std_bundle_interface(&std_mods))
+    } else {
+        None
+    };
+
+    let inherited_macros = prelude_mod
+        .as_ref()
+        .map(|p| &p.interface.macros);
+    let empty_macros = MacroModule::default();
+    let user_tree = Reader::read(user_tokens)?;
+    let (user_expanded, _) = Expander::expand_with_options(
+        user_tree,
+        inherited_macros.unwrap_or(&empty_macros),
+        false,
+        allow_user_macros,
+    )?;
+    let mut symbols = HashMap::new();
+    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
+
+    let deps = build_dep_inputs(
+        prelude_mod.as_deref(),
+        &std_mods,
+        std_bundle_iface.as_ref(),
+        &[],
+    );
+    let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
+    let dep_link_builder = |active_indices: &[usize]| -> (Vec<LinkNode>, Vec<u16>) {
+        let mut builder = LinkGraphBuilder::default();
+        let mut entry_locals = Vec::with_capacity(active_indices.len());
+        for &idx in active_indices {
+            let dep_id = deps[idx].interface.id;
+            let slot = if std_bundle_id == Some(dep_id) {
+                builder.ensure_std_bundle(&std_mods, &all_by_id)
+            } else if let Some(cm) = all_by_id.get(&dep_id) {
+                builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)
+            } else {
+                0
+            };
+            entry_locals.push(slot);
+        }
+        (builder.finish(), entry_locals)
+    };
+
+    compile_unit_with_deps(
+        user_ast,
+        symbols,
+        &deps,
+        &dep_link_builder,
+        global_names,
+        global_tys,
+        host_effect_sigs,
+        run_typecheck,
+    )
+}
+
+/// Statically type-checks a single [`Source`] against pre-compiled prelude +
+/// individually cached `std.*` modules + optional host globals/effect sigs.
+#[inline(never)]
+pub(crate) fn check_source_with_full_options(
+    source: Arc<Source>,
+    use_prelude: bool,
+    allow_user_macros: bool,
+    global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+    let user_tokens = Lexer::lex(source)?;
+    let std_needs = if use_prelude {
+        tokens_std_needs(&user_tokens)
+    } else {
+        StdNeeds::default()
+    };
+
+    let prelude_mod = if use_prelude {
+        Some(cached_prelude_module())
+    } else {
+        None
+    };
+    let std_mods = if use_prelude && std_needs.any() {
+        cached_std_modules(std_needs)
+    } else {
+        Vec::new()
+    };
+    let std_bundle_iface = if !std_mods.is_empty() {
+        Some(build_std_bundle_interface(&std_mods))
+    } else {
+        None
+    };
+
+    let empty_macros = MacroModule::default();
+    let inherited_macros = prelude_mod
+        .as_ref()
+        .map(|p| &p.interface.macros)
+        .unwrap_or(&empty_macros);
+    let user_tree = Reader::read(user_tokens)?;
+    let (user_expanded, _) =
+        Expander::expand_with_options(user_tree, inherited_macros, false, allow_user_macros)?;
+    let mut symbols = HashMap::new();
+    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
+
+    let deps = build_dep_inputs(
+        prelude_mod.as_deref(),
+        &std_mods,
+        std_bundle_iface.as_ref(),
+        &[],
+    );
+    typecheck_unit_with_deps(
+        user_ast,
+        symbols,
+        &deps,
+        global_names,
+        global_tys,
+        host_effect_sigs,
+    )
+}
+
+/// Compiles a multi-file [`Module`] tree using separate compilation against
+/// pre-compiled prelude + individually cached `std.*` modules + optional cache.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_with_full_options(
     module: &Module,
-) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
-    build_module_ast_with_options(module, true, &[])
+    use_prelude: bool,
+    allow_user_macros: bool,
+    run_typecheck: bool,
+    global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    cache: Option<&mut ModuleCache>,
+) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
+    compile_module_tree_separate(
+        module,
+        use_prelude,
+        allow_user_macros,
+        run_typecheck,
+        global_names,
+        global_tys,
+        host_effect_sigs,
+        cache,
+    )
 }
 
 /// Compiles a single [`Source`] with the standard prelude in scope (both
 /// runtime bindings and hygienic macros) while preserving exact user source
 /// [`Span`](crate::common::Span)s in diagnostics.
 pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
-    let (combined, symbols) = build_source_with_prelude_ast(source)?;
-    compile_ast(combined, symbols)
+    let (lambda, _) = compile_source_with_full_options(
+        source,
+        true,
+        true,
+        false,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
+    Ok(lambda)
 }
 
-#[cfg(feature = "std")]
-struct PreludeTypeBaseline {
-    hoister: Hoister,
-    unifier: Unifier,
-    root_eff: EffectRow,
-    symbols: HashMap<String, SharedSymbol>,
-    macros: MacroModule,
-}
-
-#[cfg(feature = "std")]
-#[inline(never)]
-fn build_prelude_type_baseline(needs: StdNeeds) -> Box<PreludeTypeBaseline> {
-    let mut symbols = HashMap::new();
-    let (stmts, macros) = parse_prelude_with_std(needs, &mut symbols)
-        .expect("built-in prelude + requested std modules must parse cleanly");
-    let span = stmts
-        .last()
-        .map(|s| s.span.clone())
-        .unwrap_or_else(|| crate::common::Span::point(&prelude_source(), 0));
-    let prelude_ast = Spanned::new(AST::Base(Base::Block(stmts)), span);
-    let prelude_cst = Desugarer::desugar(prelude_ast)
-        .expect("built-in prelude must desugar cleanly");
-    let (hoister, prelude_sst, meta) = Hoister::hoist_prefix(prelude_cst, symbols.clone())
-        .expect("built-in prelude must hoist cleanly");
-    let (unifier, root_eff) = Unifier::prelude_baseline(&prelude_sst, &meta)
-        .expect("built-in prelude must type-check cleanly");
-    Box::new(PreludeTypeBaseline {
-        hoister,
-        unifier,
-        root_eff,
-        symbols,
-        macros,
-    })
-}
-
-#[cfg(feature = "std")]
-fn cached_prelude_type_baseline(needs: StdNeeds) -> Arc<PreludeTypeBaseline> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHES: OnceLock<Mutex<BTreeMap<u32, Arc<PreludeTypeBaseline>>>> = OnceLock::new();
-    let cache = CACHES.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let key = needs.cache_key();
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Arc::clone(hit);
-    }
-    let built = Arc::new(*build_prelude_type_baseline(needs));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(guard.entry(key).or_insert(built))
-}
-
-/// Infers the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every
-/// top-level binding defined in `prelude.kk` for `Session` wrapper checking.
+/// Returns the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every
+/// top-level binding defined in `prelude.kk` for `Session` wrapper checking
+/// directly from the cached pre-compiled `prelude` snapshot.
 pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::ty::Scheme> {
-    let mut symbols = HashMap::new();
-    let (stmts, _) = parse_prelude(&mut symbols).expect("built-in prelude must parse cleanly");
-    let span = stmts
-        .last()
-        .map(|s| s.span.clone())
-        .unwrap_or_else(|| crate::common::Span::point(&prelude_source(), 0));
-    let prelude_ast = Spanned::new(AST::Base(Base::Block(stmts)), span);
-    let prelude_cst =
-        Desugarer::desugar(prelude_ast).expect("built-in prelude must desugar cleanly");
-    let (prelude_sst, _scope, meta) =
-        Hoister::hoist_with_meta(prelude_cst, symbols).expect("built-in prelude must hoist cleanly");
-    Unifier::check_with_bindings(&prelude_sst, &meta)
-        .map(|(_, bindings)| bindings)
-        .unwrap_or_default()
+    cached_prelude_module()
+        .interface
+        .value_schemes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Statically type-checks `source` against the standard prelude, returning both
 /// the inferred type and any `Lit::Decimal` span keys resolved to `Ty::Float`.
-///
-/// Under `feature = "std"`, clones a cached post-prelude [`Hoister`] and
-/// [`Unifier`] snapshot so checking hundreds of snippets avoids re-checking
-/// `prelude.kk` on every call.
 pub(crate) fn typecheck_with_prelude_and_floats(
     source: Arc<Source>,
 ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
-    #[cfg(feature = "std")]
-    {
-        let user_tokens = Lexer::lex(source)?;
-        let std_needs = tokens_std_needs(&user_tokens);
-        let base = cached_prelude_type_baseline(std_needs);
-
-        let user_tree = Reader::read(user_tokens)?;
-        let (user_expanded, _) = Expander::expand_with_env(user_tree, &base.macros)?;
-        let mut symbols = base.symbols.clone();
-        let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-        let user_cst = Desugarer::desugar(user_ast)?;
-
-        let mut hoister = base.hoister.clone();
-        let (user_sst, user_meta) = hoister.hoist_suffix(user_cst, symbols)?;
-
-        let mut unifier = base.unifier.clone();
-        return unifier.check_suffix(&user_sst, &user_meta, &base.root_eff);
-    }
-
-    #[cfg(not(feature = "std"))]
-    {
-        let (combined, symbols) = build_source_with_prelude_ast(source)?;
-        let cst = Desugarer::desugar(combined)?;
-        let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-        let (inferred, float_spans, _, _) =
-            Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new())?;
-        Ok((inferred, float_spans))
-    }
+    check_source_with_full_options(source, true, true, &[], &BTreeMap::new(), &BTreeMap::new())
 }
 
 /// Result of running the prelude-backed front-end pipeline for IDE/LSP
@@ -1140,61 +1514,42 @@ pub(crate) struct InspectPipelineOutput {
 }
 
 /// Runs macro expansion, parsing, desugaring, hoisting, and type-checking on
-/// already-read `user_tree` against the cached prelude baseline.
+/// already-read `user_tree` against the cached prelude and requested `std.*`
+/// module interfaces.
 pub(crate) fn inspect_user_tree_with_prelude(
     user_tree: Spanned<crate::construct::token::TokenTree>,
     std_needs: StdNeeds,
 ) -> Result<InspectPipelineOutput, Syntax> {
-    #[cfg(feature = "std")]
-    {
-        let base = cached_prelude_type_baseline(std_needs);
-        let (user_expanded, _) = Expander::expand_with_env(user_tree, &base.macros)?;
-        let mut symbols = base.symbols.clone();
-        let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-        let user_cst = Desugarer::desugar(user_ast)?;
+    let prelude_mod = cached_prelude_module();
+    let std_mods = if std_needs.any() {
+        cached_std_modules(std_needs)
+    } else {
+        Vec::new()
+    };
+    let std_bundle_iface = if !std_mods.is_empty() {
+        Some(build_std_bundle_interface(&std_mods))
+    } else {
+        None
+    };
 
-        let mut hoister = base.hoister.clone();
-        let (user_sst, user_meta) = hoister.hoist_suffix(user_cst, symbols)?;
+    let (user_expanded, _) = Expander::expand_with_env(user_tree, &prelude_mod.interface.macros)?;
+    let mut symbols = HashMap::new();
+    let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
 
-        let mut unifier = base.unifier.clone();
-        unifier.enable_side_table();
-        let res = unifier
-            .check_suffix(&user_sst, &user_meta, &base.root_eff)
-            .map(|(inferred, _)| inferred);
-        let env_schemes = unifier.resolved_env();
-        let side_table = unifier.finish_side_table();
-        Ok(InspectPipelineOutput {
-            sst: user_sst,
-            meta: user_meta,
-            env_schemes,
-            side_table,
-            result: res,
-        })
-    }
-
-    #[cfg(not(feature = "std"))]
-    {
-        let mut symbols = HashMap::new();
-        let (mut stmts, inherited_macros) = parse_prelude_with_std(std_needs, &mut symbols)?;
-        let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
-        let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
-        let user_span = user_ast.span.clone();
-        match user_ast.item {
-            AST::Base(Base::Block(mut user_stmts)) => stmts.append(&mut user_stmts),
-            other => stmts.push(Spanned::new(other, user_ast.span)),
-        }
-        let combined = Spanned::new(AST::Base(Base::Block(stmts)), user_span);
-        let cst = Desugarer::desugar(combined)?;
-        let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-        let (result, env_schemes, side_table) = Unifier::check_for_inspect(&sst, &meta);
-        Ok(InspectPipelineOutput {
-            sst,
-            meta,
-            env_schemes,
-            side_table,
-            result,
-        })
-    }
+    let deps = build_dep_inputs(
+        Some(prelude_mod.as_ref()),
+        &std_mods,
+        std_bundle_iface.as_ref(),
+        &[],
+    );
+    let out = inspect_unit_with_deps(user_ast, symbols, &deps)?;
+    Ok(InspectPipelineOutput {
+        sst: out.sst,
+        meta: out.meta,
+        env_schemes: out.env_schemes,
+        side_table: out.side_table,
+        result: out.result,
+    })
 }
 
 /// Statically type-checks `source` with the standard prelude in scope.
@@ -1206,22 +1561,47 @@ pub fn typecheck_with_prelude(source: Arc<Source>) -> Result<InferredType, Synta
 pub fn compile_with_prelude_checked(
     source: Arc<Source>,
 ) -> Result<(Closure, InferredType), Syntax> {
-    let (combined, symbols) = build_source_with_prelude_ast(source)?;
-    let (lambda, inferred) = compile_ast_checked(combined, symbols)?;
-    Ok((Closure::wrap(lambda), inferred))
+    let (lambda, inferred) = compile_source_with_full_options(
+        source,
+        true,
+        true,
+        true,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )?;
+    Ok((Closure::wrap(lambda), inferred.expect("typecheck enabled")))
 }
 
 /// Compiles a multi-file [`Module`] tree with the standard prelude in scope
 /// across the root module and every child `.kk` module.
 pub fn compile_module_tree_with_prelude(module: &Module) -> Result<Arc<Lambda>, Syntax> {
-    let (combined, symbols) = build_module_with_prelude_ast(module)?;
-    compile_ast(combined, symbols)
+    let (lambda, _) = compile_module_with_full_options(
+        module,
+        true,
+        true,
+        false,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    )?;
+    Ok(lambda)
 }
 
 /// Statically type-checks a multi-file [`Module`] tree with the standard prelude.
 pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Syntax> {
-    let (combined, symbols) = build_module_with_prelude_ast(module)?;
-    typecheck_ast(combined, symbols)
+    let (_, inferred) = compile_module_with_full_options(
+        module,
+        true,
+        true,
+        true,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    )?;
+    Ok(inferred.expect("typecheck enabled"))
 }
 
 /// Statically type-checks and compiles a multi-file [`Module`] tree with the
@@ -1229,9 +1609,37 @@ pub fn typecheck_module_with_prelude(module: &Module) -> Result<InferredType, Sy
 pub fn compile_module_with_prelude_checked(
     module: &Module,
 ) -> Result<(Closure, InferredType), Syntax> {
-    let (combined, symbols) = build_module_with_prelude_ast(module)?;
-    let (lambda, inferred) = compile_ast_checked(combined, symbols)?;
-    Ok((Closure::wrap(lambda), inferred))
+    let (lambda, inferred) = compile_module_with_full_options(
+        module,
+        true,
+        true,
+        true,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        None,
+    )?;
+    Ok((Closure::wrap(lambda), inferred.expect("typecheck enabled")))
+}
+
+/// Statically type-checks and compiles a multi-file [`Module`] tree with the
+/// standard prelude using an explicit content-addressed [`ModuleCache`] for
+/// incremental separate compilation across edits.
+pub fn compile_module_with_prelude_cache(
+    module: &Module,
+    cache: &mut ModuleCache,
+) -> Result<(Closure, InferredType), Syntax> {
+    let (lambda, inferred) = compile_module_with_full_options(
+        module,
+        true,
+        true,
+        true,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(cache),
+    )?;
+    Ok((Closure::wrap(lambda), inferred.expect("typecheck enabled")))
 }
 
 /// Compiles a [`Source`] with the standard prelude into an executable [`Closure`].

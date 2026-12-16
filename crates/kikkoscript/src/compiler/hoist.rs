@@ -4,7 +4,10 @@ use crate::{
         span::{Span, Spanned},
     },
     compat::*,
-    compiler::syntax::{Note, Syntax},
+    compiler::{
+        interface::{PortableModuleShape, DEP_PARAM_PREFIX},
+        syntax::{Note, Syntax},
+    },
     construct::{
         scope::Scope,
         symbol::{SharedSymbol, SymbolTable, UniqueSymbol},
@@ -43,6 +46,17 @@ impl ModuleShape {
 
     fn has_type_export(&self, name: &str) -> bool {
         self.type_exports.contains(name)
+    }
+
+    fn to_portable(&self) -> PortableModuleShape {
+        PortableModuleShape {
+            exports: self
+                .exports
+                .iter()
+                .map(|(name, _, sub)| (name.clone(), sub.as_ref().map(|s| s.to_portable())))
+                .collect(),
+            type_exports: self.type_exports.clone(),
+        }
     }
 }
 
@@ -146,8 +160,16 @@ pub struct Hoister {
     name_to_shared: HashMap<String, SharedSymbol>,
     /// Static export layouts of known module bindings (used for `use m.{..}`).
     module_shapes: HashMap<UniqueSymbol, ModuleShape>,
+    /// Pre-compiled external dependency module shapes keyed by synthetic wrapper
+    /// parameter name (`__kikko_dep_*` / `<name>#mod`).
+    external_shapes: HashMap<String, PortableModuleShape>,
     /// Active stack of module-level `@pub` contexts (root + nested modules).
     module_pub_stack: Vec<ModulePubContext>,
+    /// Root `@pub` summary captured from a synthetic top-level wrapper lambda
+    /// (`__kikko_dep_*` / `<name>#mod`) so `HoistMeta` preserves `@pub` lint
+    /// metadata after the wrapper scope exits.
+    wrapper_root_has_pub: bool,
+    wrapper_root_pub_locals: HashSet<String>,
     /// Bindings explicitly declared mutable via `mut pattern = expr`.
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Symbols introduced by `use` / `@pub use` bindings (used by `inspect`).
@@ -176,7 +198,10 @@ impl Hoister {
             shared_names,
             name_to_shared,
             module_shapes: HashMap::new(),
+            external_shapes: HashMap::new(),
             module_pub_stack: vec![root_pub],
+            wrapper_root_has_pub: false,
+            wrapper_root_pub_locals: HashSet::new(),
             mutable_symbols: HashSet::new(),
             use_import_syms: HashSet::new(),
             pub_use_import_syms: HashSet::new(),
@@ -204,7 +229,23 @@ impl Hoister {
         tree: Spanned<CST>,
         symbols: HashMap<String, SharedSymbol>,
     ) -> Result<(Spanned<SST>, Scope, HoistMeta), Syntax> {
+        let (sst, scope, meta, _) =
+            Hoister::hoist_with_external_shapes(tree, symbols, HashMap::new())?;
+        Ok((sst, scope, meta))
+    }
+
+    /// Hoists `tree` with pre-compiled external module shapes (for separate
+    /// compilation against cached [`ModuleInterface`](crate::compiler::interface::ModuleInterface)s),
+    /// also returning the portable [`PortableModuleShape`] when the root body is
+    /// a `ScopedModule`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn hoist_with_external_shapes(
+        tree: Spanned<CST>,
+        symbols: HashMap<String, SharedSymbol>,
+        external_shapes: HashMap<String, PortableModuleShape>,
+    ) -> Result<(Spanned<SST>, Scope, HoistMeta, Option<PortableModuleShape>), Syntax> {
         let mut hoister = Hoister::new(symbols);
+        hoister.external_shapes = external_shapes;
 
         let sst = hoister.walk(tree)?;
         let scope = hoister.scopes.pop().unwrap();
@@ -222,7 +263,6 @@ impl Hoister {
                 if num_unresolved == 1 { "" } else { "s" }
             ));
 
-            // TODO: sort by occurence, earliest first?
             for (symbol, spanned) in hoister.unresolved_hoists.iter() {
                 let note = match hoister.shared_names.get(symbol) {
                     Some(name) if name.contains('-') => {
@@ -242,130 +282,85 @@ impl Hoister {
 
             Err(error)
         } else {
+            let exported_shape = hoister.extract_root_module_shape(&sst);
             let mut symbol_names = HashMap::new();
             for (unique, shared) in hoister.symbol_table.iter() {
                 if let Some(name) = hoister.shared_names.get(shared) {
                     symbol_names.insert(unique, name.clone());
                 }
             }
-            let root_pub_locals: HashSet<String> = root_pub
+            let mut root_pub_locals: HashSet<String> = root_pub
                 .pub_entries
                 .into_iter()
                 .map(|(local, _)| local.item)
                 .collect();
+            let root_has_pub = root_pub.has_pub || hoister.wrapper_root_has_pub;
+            if hoister.wrapper_root_has_pub {
+                root_pub_locals.extend(hoister.wrapper_root_pub_locals);
+            }
             let meta = HoistMeta {
                 mutable_symbols: hoister.mutable_symbols,
                 symbol_names,
                 next_unique_id: hoister.symbol_table.len(),
                 use_import_syms: hoister.use_import_syms,
                 pub_use_import_syms: hoister.pub_use_import_syms,
-                root_has_pub: root_pub.has_pub,
+                root_has_pub,
                 root_pub_locals,
             };
-            Ok((sst, scope, meta))
+            Ok((sst, scope, meta, exported_shape))
         }
     }
 
-    /// Hoists a prefix block (such as `prelude.kk`) into a reusable root
-    /// [`Hoister`] snapshot without popping the root scope, enabling fast
-    /// incremental hoisting of user suffixes via [`Hoister::hoist_suffix`].
-    #[cfg(feature = "std")]
-    pub(crate) fn hoist_prefix(
-        tree: Spanned<CST>,
-        symbols: HashMap<String, SharedSymbol>,
-    ) -> Result<(Hoister, Spanned<SST>, HoistMeta), Syntax> {
-        let mut hoister = Hoister::new(symbols);
-        let sst = hoister.walk(tree)?;
-        hoister.check_unresolved()?;
-        let meta = hoister.snapshot_meta();
-        Ok((hoister, sst, meta))
-    }
-
-    /// Hoists a user `CST` suffix directly inside this cloned post-prelude
-    /// [`Hoister`], merging any newly interned user symbols and returning the
-    /// user `SST` and updated [`HoistMeta`].
-    #[cfg(feature = "std")]
-    pub(crate) fn hoist_suffix(
-        &mut self,
-        tree: Spanned<CST>,
-        symbols: HashMap<String, SharedSymbol>,
-    ) -> Result<(Spanned<SST>, HoistMeta), Syntax> {
-        for (name, shared) in symbols {
-            self.name_to_shared.entry(name.clone()).or_insert(shared);
-            self.shared_names.entry(shared).or_insert(name);
-        }
-        let sst = self.walk(tree)?;
-        if let Some(root_pub) = self.module_pub_stack.last() {
-            if root_pub.has_pub {
-                let scope = self.scopes.first().unwrap().clone();
-                let root_pub_clone = root_pub.clone();
-                self.validate_module_pub_entries(&scope, &root_pub_clone)?;
-            }
-        }
-        self.check_unresolved()?;
-        let meta = self.snapshot_meta();
-        Ok((sst, meta))
-    }
-
-    #[cfg(feature = "std")]
-    fn check_unresolved(&self) -> Result<(), Syntax> {
-        if self.unresolved_hoists.is_empty() {
-            return Ok(());
-        }
-        let num_unresolved = self.unresolved_hoists.len();
-        let mut error = Syntax::error_no_note(&format!(
-            "{} variable{} referenced before assignment",
-            num_unresolved,
-            if num_unresolved == 1 { "" } else { "s" }
-        ));
-        for (symbol, spanned) in self.unresolved_hoists.iter() {
-            let note = match self.shared_names.get(symbol) {
-                Some(name) if name.contains('-') => {
-                    let spaced = name.replace('-', " - ");
-                    Note::new_with_hint(
-                        &format!(
-                            "Identifiers support kebab-case (`{}`); put spaces around `-` for subtraction (`{}`)",
-                            name, spaced
-                        ),
-                        &spanned.span,
-                    )
-                }
-                _ => Note::new(spanned.span.clone()),
-            };
-            error = error.add_note(note);
-        }
-        Err(error)
-    }
-
-    #[cfg(feature = "std")]
-    fn snapshot_meta(&self) -> HoistMeta {
-        let mut symbol_names = HashMap::new();
-        for (unique, shared) in self.symbol_table.iter() {
-            if let Some(name) = self.shared_names.get(shared) {
-                symbol_names.insert(unique, name.clone());
-            }
-        }
-        let (root_has_pub, root_pub_locals) = self
-            .module_pub_stack
-            .first()
-            .map(|ctx| {
-                (
-                    ctx.has_pub,
-                    ctx.pub_entries
-                        .iter()
-                        .map(|(local, _)| local.item.clone())
-                        .collect(),
-                )
+    fn portable_to_shape(&mut self, p: &PortableModuleShape) -> ModuleShape {
+        let exports = p
+            .exports
+            .iter()
+            .map(|(name, sub)| {
+                let shared = self.intern_shared_name(name);
+                let sub_shape = sub.as_ref().map(|s| self.portable_to_shape(s));
+                (name.clone(), shared, sub_shape)
             })
-            .unwrap_or_default();
-        HoistMeta {
-            mutable_symbols: self.mutable_symbols.clone(),
-            symbol_names,
-            next_unique_id: self.symbol_table.len(),
-            use_import_syms: self.use_import_syms.clone(),
-            pub_use_import_syms: self.pub_use_import_syms.clone(),
-            root_has_pub,
-            root_pub_locals,
+            .collect();
+        ModuleShape {
+            exports,
+            type_exports: p.type_exports.clone(),
+        }
+    }
+
+    fn bind_external_wrapper_shapes(&mut self, pat: &Pattern<UniqueSymbol>) {
+        match pat {
+            Pattern::Symbol(unique) => {
+                let shared = self.symbol_table.name(unique);
+                let name = self.shared_names.get(&shared).cloned();
+                if let Some(name) = name {
+                    if let Some(p_shape) = self.external_shapes.get(&name).cloned() {
+                        let shape = self.portable_to_shape(&p_shape);
+                        self.module_shapes.insert(*unique, shape);
+                    }
+                }
+            }
+            Pattern::Tuple(elems) => {
+                for e in elems {
+                    self.bind_external_wrapper_shapes(&e.item);
+                }
+            }
+            Pattern::Typed(inner, _) => self.bind_external_wrapper_shapes(&inner.item),
+            Pattern::As(alias, inner) => {
+                self.bind_external_wrapper_shapes(&Pattern::Symbol(alias.item));
+                self.bind_external_wrapper_shapes(&inner.item);
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_root_module_shape(&self, sst: &Spanned<SST>) -> Option<PortableModuleShape> {
+        match &sst.item {
+            SST::ScopedModule(_) => self.shape_of_sst(&sst.item).map(|s| s.to_portable()),
+            SST::ScopedLambda(sl) => self.extract_root_module_shape(&sl.body),
+            SST::Base(Base::Block(stmts)) => stmts
+                .last()
+                .and_then(|last| self.extract_root_module_shape(last)),
+            _ => None,
         }
     }
 
@@ -703,11 +698,23 @@ impl Hoister {
     }
 
     #[inline(never)]
-    fn hoist_impl(&mut self, decl: ImplDecl<Spanned<CST>, SharedSymbol>) -> Result<SST, Syntax> {
+    fn hoist_impl(&mut self, mut decl: ImplDecl<Spanned<CST>, SharedSymbol>) -> Result<SST, Syntax> {
         let dict_unique = self.resolve_bind(decl.dict_sym, false, false);
         let depth = self.scopes.len();
         if let Some(ctx) = self.module_pub_stack.last_mut() {
             if depth == ctx.scope_depth {
+                if ctx.impl_dicts.iter().any(|(n, _)| n == &decl.dict_field_name) {
+                    let base = decl.dict_field_name.clone();
+                    let mut suffix = 1usize;
+                    while ctx
+                        .impl_dicts
+                        .iter()
+                        .any(|(n, _)| *n == format!("{}_{}", base, suffix))
+                    {
+                        suffix += 1;
+                    }
+                    decl.dict_field_name = format!("{}_{}", base, suffix);
+                }
                 ctx.impl_dicts
                     .push((decl.dict_field_name.clone(), dict_unique));
             }
@@ -1214,6 +1221,30 @@ impl Hoister {
                         }
                     }
                 }
+                if spec.is_pub {
+                    if let Some(ref shape) = target_shape {
+                        for (field_name, _, _) in &shape.exports {
+                            if (field_name.starts_with("__impl_")
+                                || field_name.starts_with("__contract_"))
+                                && !record_pats.iter().any(|(f, _)| f == field_name)
+                            {
+                                let shared = self.intern_shared_name(field_name);
+                                let unique = self.resolve_bind(shared, false, false);
+                                record_pats.push((
+                                    field_name.clone(),
+                                    Spanned::new(Pattern::Symbol(unique), span.clone()),
+                                ));
+                                if let Some(ctx) = self.module_pub_stack.last_mut() {
+                                    if depth == ctx.scope_depth
+                                        && !ctx.impl_dicts.iter().any(|(n, _)| n == field_name)
+                                    {
+                                        ctx.impl_dicts.push((field_name.clone(), unique));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if record_pats.is_empty() && !type_imports.is_empty() {
                     return Ok(SST::Base(Base::TypeUse(Box::new((target, type_imports)))));
                 }
@@ -1284,11 +1315,18 @@ impl Hoister {
                     if let Some(sub_shape) = sub {
                         self.module_shapes.insert(unique, sub_shape);
                     }
-                    if spec.is_pub
-                        && !field_name.starts_with("__impl_")
-                        && !field_name.starts_with("__contract_")
-                    {
-                        if let Some(ctx) = self.module_pub_stack.last_mut() {
+                    if spec.is_pub {
+                        if field_name.starts_with("__impl_")
+                            || field_name.starts_with("__contract_")
+                        {
+                            if let Some(ctx) = self.module_pub_stack.last_mut() {
+                                if depth == ctx.scope_depth
+                                    && !ctx.impl_dicts.iter().any(|(n, _)| n == &field_name)
+                                {
+                                    ctx.impl_dicts.push((field_name.clone(), unique));
+                                }
+                            }
+                        } else if let Some(ctx) = self.module_pub_stack.last_mut() {
                             ctx.pub_entries.push((
                                 Spanned::new(field_name.clone(), span.clone()),
                                 Spanned::new(field_name.clone(), span.clone()),
@@ -1798,6 +1836,8 @@ impl Hoister {
             self.shared_names.get(sym).is_some_and(|name| {
                 name == "__repl_env"
                     || name.starts_with(crate::prelude::HOST_GLOBAL_PARAM_PREFIX)
+                    || name.starts_with(DEP_PARAM_PREFIX)
+                    || name.ends_with("#mod")
             })
         };
         match pat {
@@ -1825,6 +1865,9 @@ impl Hoister {
             });
         }
         let arg = self.walk_pattern(pattern, false, true);
+        if is_top_wrapper && !self.external_shapes.is_empty() {
+            self.bind_external_wrapper_shapes(&arg.item);
+        }
         let walk_res = self.walk(expression);
         let pub_ctx = if is_top_wrapper {
             self.module_pub_stack.pop()
@@ -1836,6 +1879,10 @@ impl Hoister {
         if let Some(ctx) = pub_ctx {
             if ctx.has_pub {
                 self.validate_module_pub_entries(&scope, &ctx)?;
+                self.wrapper_root_has_pub = true;
+                for (local, _) in ctx.pub_entries {
+                    self.wrapper_root_pub_locals.insert(local.item);
+                }
             }
         }
 

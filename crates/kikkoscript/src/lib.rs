@@ -115,6 +115,7 @@ pub use compiler::{
     compile_module_tree_checked,
     compile_source,
     compile_source_checked,
+    interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface},
     syntax::Syntax,
     typecheck_module_tree,
     typecheck_source,
@@ -148,15 +149,15 @@ pub use inspect::{
 };
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
-    compile_module_with_prelude, compile_module_with_prelude_checked, compile_with_prelude,
-    compile_with_prelude_checked, prelude_source, std_cli_source, std_concurrency_source,
-    std_grammar_source, std_io_source, std_json_source, std_map_source, std_net_source,
-    std_ord_source, std_os_source, std_par_source, std_path_source, std_stream_source,
-    std_supervisor_source, std_term_source, typecheck_module_with_prelude,
-    typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
-    STD_GRAMMAR_SOURCE, STD_IO_SOURCE, STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE,
-    STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE, STD_PATH_SOURCE, STD_STREAM_SOURCE,
-    STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
+    compile_module_with_prelude, compile_module_with_prelude_cache,
+    compile_module_with_prelude_checked, compile_with_prelude, compile_with_prelude_checked,
+    prelude_source, std_cli_source, std_concurrency_source, std_fmt_source, std_grammar_source,
+    std_io_source, std_json_source, std_map_source, std_net_source, std_ord_source, std_os_source,
+    std_par_source, std_path_source, std_pred_source, std_stream_source, std_supervisor_source,
+    std_term_source, typecheck_module_with_prelude, typecheck_with_prelude, PRELUDE_SOURCE,
+    STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE, STD_FMT_SOURCE, STD_GRAMMAR_SOURCE, STD_IO_SOURCE,
+    STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
+    STD_PATH_SOURCE, STD_PRED_SOURCE, STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
 };
 pub use session::{Session, SessionError};
 pub use vm::{

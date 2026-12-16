@@ -11,10 +11,6 @@ use crate::{
             MAX_UNIFY_STEPS,
         },
     },
-    construct::{
-        symbol::SharedSymbol,
-        tree::TypeExpr,
-    },
 };
 
 use super::{TypePred, Variance};
@@ -624,22 +620,22 @@ impl Unifier {
         for (name, def) in &self.type_defs {
             match def {
                 TypeDef::Adt(adt) => {
-                    table.insert(name.clone(), vec![Variance::Bivariant; adt.params.len()]);
+                    table.insert(name.clone(), vec![Variance::Bivariant; adt.param_count]);
                 }
                 TypeDef::Alias {
-                    params,
+                    param_count,
                     is_opaque: true,
                     ..
                 }
                 | TypeDef::Contract {
-                    params,
+                    param_count,
                     is_opaque: true,
                     ..
                 } => {
-                    table.insert(name.clone(), vec![Variance::Bivariant; params.len()]);
+                    table.insert(name.clone(), vec![Variance::Bivariant; *param_count]);
                 }
                 TypeDef::Record(rec) if rec.is_opaque => {
-                    table.insert(name.clone(), vec![Variance::Bivariant; rec.params.len()]);
+                    table.insert(name.clone(), vec![Variance::Bivariant; rec.param_count]);
                 }
                 _ => {}
             }
@@ -650,18 +646,11 @@ impl Unifier {
             for (name, def) in &self.type_defs {
                 let next = match def {
                     TypeDef::Adt(adt) => {
-                        let mut v = vec![Variance::Bivariant; adt.params.len()];
-                        let param_map: HashMap<SharedSymbol, usize> = adt
-                            .params
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| (*s, i))
-                            .collect();
+                        let mut v = vec![Variance::Bivariant; adt.param_count];
                         for payload in adt.constructors.values().flatten() {
-                            self.collect_type_expr_variance(
-                                &payload.item,
+                            self.collect_portable_type_expr_variance(
+                                payload,
                                 Variance::Covariant,
-                                &param_map,
                                 &table,
                                 &mut v,
                                 0,
@@ -670,21 +659,15 @@ impl Unifier {
                         v
                     }
                     TypeDef::Alias {
-                        params,
+                        param_count,
                         target,
                         is_opaque: true,
                         ..
                     } => {
-                        let mut v = vec![Variance::Bivariant; params.len()];
-                        let param_map: HashMap<SharedSymbol, usize> = params
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| (*s, i))
-                            .collect();
-                        self.collect_type_expr_variance(
-                            &target.item,
+                        let mut v = vec![Variance::Bivariant; *param_count];
+                        self.collect_portable_type_expr_variance(
+                            target,
                             Variance::Covariant,
-                            &param_map,
                             &table,
                             &mut v,
                             0,
@@ -692,21 +675,15 @@ impl Unifier {
                         v
                     }
                     TypeDef::Contract {
-                        params,
+                        param_count,
                         base,
                         is_opaque: true,
                         ..
                     } => {
-                        let mut v = vec![Variance::Bivariant; params.len()];
-                        let param_map: HashMap<SharedSymbol, usize> = params
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| (*s, i))
-                            .collect();
-                        self.collect_type_expr_variance(
-                            &base.item,
+                        let mut v = vec![Variance::Bivariant; *param_count];
+                        self.collect_portable_type_expr_variance(
+                            base,
                             Variance::Covariant,
-                            &param_map,
                             &table,
                             &mut v,
                             0,
@@ -714,18 +691,11 @@ impl Unifier {
                         v
                     }
                     TypeDef::Record(rec) if rec.is_opaque => {
-                        let mut v = vec![Variance::Bivariant; rec.params.len()];
-                        let param_map: HashMap<SharedSymbol, usize> = rec
-                            .params
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| (*s, i))
-                            .collect();
+                        let mut v = vec![Variance::Bivariant; rec.param_count];
                         for (_, fte) in &rec.fields {
-                            self.collect_type_expr_variance(
-                                &fte.item,
+                            self.collect_portable_type_expr_variance(
+                                fte,
                                 Variance::Covariant,
-                                &param_map,
                                 &table,
                                 &mut v,
                                 0,
@@ -747,15 +717,15 @@ impl Unifier {
         table.remove(adt_name).unwrap_or_default()
     }
 
-    fn collect_type_expr_variance(
+    fn collect_portable_type_expr_variance(
         &self,
-        te: &TypeExpr,
+        te: &crate::compiler::interface::PortableTypeExpr,
         polarity: Variance,
-        param_map: &HashMap<SharedSymbol, usize>,
         table: &HashMap<String, Vec<Variance>>,
         out: &mut [Variance],
         depth: usize,
     ) {
+        use crate::compiler::interface::PortableTypeExpr;
         if depth > 32 {
             for slot in out.iter_mut() {
                 *slot = Variance::Invariant;
@@ -763,81 +733,60 @@ impl Unifier {
             return;
         }
         match te {
-            TypeExpr::Unit
-            | TypeExpr::Int
-            | TypeExpr::Float
-            | TypeExpr::Bool
-            | TypeExpr::String
-            | TypeExpr::Never
-            | TypeExpr::LitBool(_)
-            | TypeExpr::LitInt(_)
-            | TypeExpr::LitString(_)
-            | TypeExpr::LitKeyword(_)
-            | TypeExpr::Wildcard => {}
-            TypeExpr::Var(sym) => {
-                if let Some(&idx) = param_map.get(sym) {
-                    out[idx] = out[idx].join(polarity);
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_)
+            | PortableTypeExpr::Wildcard => {}
+            PortableTypeExpr::Var(idx) => {
+                if let Some(slot) = out.get_mut(*idx as usize) {
+                    *slot = slot.join(polarity);
                 }
             }
-            TypeExpr::Constrained { ty, .. } => {
-                self.collect_type_expr_variance(&ty.item, polarity, param_map, table, out, depth + 1);
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.collect_portable_type_expr_variance(ty, polarity, table, out, depth + 1);
             }
-            TypeExpr::Neg(inner) => {
-                self.collect_type_expr_variance(
-                    &inner.item,
+            PortableTypeExpr::Neg(inner) => {
+                self.collect_portable_type_expr_variance(
+                    inner,
                     polarity.flip(),
-                    param_map,
                     table,
                     out,
                     depth + 1,
                 );
             }
-            TypeExpr::Tuple(elems) | TypeExpr::Union(elems) | TypeExpr::Intersection(elems) => {
+            PortableTypeExpr::Tuple(elems)
+            | PortableTypeExpr::Union(elems)
+            | PortableTypeExpr::Intersection(elems) => {
                 for e in elems {
-                    self.collect_type_expr_variance(&e.item, polarity, param_map, table, out, depth + 1);
+                    self.collect_portable_type_expr_variance(e, polarity, table, out, depth + 1);
                 }
             }
-            TypeExpr::List(inner) => {
-                self.collect_type_expr_variance(
-                    &inner.item,
-                    polarity,
-                    param_map,
-                    table,
-                    out,
-                    depth + 1,
-                );
+            PortableTypeExpr::List(inner) => {
+                self.collect_portable_type_expr_variance(inner, polarity, table, out, depth + 1);
             }
-            TypeExpr::Record { fields, .. } => {
+            PortableTypeExpr::Record { fields, .. } => {
                 for (_, fty) in fields {
-                    self.collect_type_expr_variance(
-                        &fty.item,
-                        polarity,
-                        param_map,
-                        table,
-                        out,
-                        depth + 1,
-                    );
+                    self.collect_portable_type_expr_variance(fty, polarity, table, out, depth + 1);
                 }
             }
-            TypeExpr::Function { arg, ret, .. } => {
-                self.collect_type_expr_variance(
-                    &arg.item,
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                self.collect_portable_type_expr_variance(
+                    arg,
                     polarity.flip(),
-                    param_map,
                     table,
                     out,
                     depth + 1,
                 );
-                self.collect_type_expr_variance(
-                    &ret.item,
-                    polarity,
-                    param_map,
-                    table,
-                    out,
-                    depth + 1,
-                );
+                self.collect_portable_type_expr_variance(ret, polarity, table, out, depth + 1);
             }
-            TypeExpr::Named(name, args) => match self.type_defs.get(name) {
+            PortableTypeExpr::Named(name, args) => match self.type_defs.get(name) {
                 Some(TypeDef::Adt(_))
                 | Some(TypeDef::Alias { is_opaque: true, .. })
                 | Some(TypeDef::Contract { is_opaque: true, .. }) => {
@@ -845,10 +794,9 @@ impl Unifier {
                         for (arg, &v) in args.iter().zip(vars.iter()) {
                             let composed = Variance::compose(polarity, v);
                             if composed != Variance::Bivariant {
-                                self.collect_type_expr_variance(
-                                    &arg.item,
+                                self.collect_portable_type_expr_variance(
+                                    arg,
                                     composed,
-                                    param_map,
                                     table,
                                     out,
                                     depth + 1,
@@ -862,10 +810,9 @@ impl Unifier {
                         for (arg, &v) in args.iter().zip(vars.iter()) {
                             let composed = Variance::compose(polarity, v);
                             if composed != Variance::Bivariant {
-                                self.collect_type_expr_variance(
-                                    &arg.item,
+                                self.collect_portable_type_expr_variance(
+                                    arg,
                                     composed,
-                                    param_map,
                                     table,
                                     out,
                                     depth + 1,
@@ -875,18 +822,11 @@ impl Unifier {
                     }
                 }
                 Some(TypeDef::Record(rec)) => {
-                    let mut rec_vars = vec![Variance::Bivariant; rec.params.len()];
-                    let rec_map: HashMap<SharedSymbol, usize> = rec
-                        .params
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (*s, i))
-                        .collect();
+                    let mut rec_vars = vec![Variance::Bivariant; rec.param_count];
                     for (_, fte) in &rec.fields {
-                        self.collect_type_expr_variance(
-                            &fte.item,
+                        self.collect_portable_type_expr_variance(
+                            fte,
                             Variance::Covariant,
-                            &rec_map,
                             table,
                             &mut rec_vars,
                             depth + 1,
@@ -895,10 +835,9 @@ impl Unifier {
                     for (arg, v) in args.iter().zip(rec_vars.into_iter()) {
                         let composed = Variance::compose(polarity, v);
                         if composed != Variance::Bivariant {
-                            self.collect_type_expr_variance(
-                                &arg.item,
+                            self.collect_portable_type_expr_variance(
+                                arg,
                                 composed,
-                                param_map,
                                 table,
                                 out,
                                 depth + 1,
@@ -906,19 +845,20 @@ impl Unifier {
                         }
                     }
                 }
-                Some(TypeDef::Alias { params, target, .. })
+                Some(TypeDef::Alias {
+                    param_count,
+                    target,
+                    ..
+                })
                 | Some(TypeDef::Contract {
-                    params,
+                    param_count,
                     base: target,
                     ..
                 }) => {
-                    let mut alias_vars = vec![Variance::Bivariant; params.len()];
-                    let alias_map: HashMap<SharedSymbol, usize> =
-                        params.iter().enumerate().map(|(i, s)| (*s, i)).collect();
-                    self.collect_type_expr_variance(
-                        &target.item,
+                    let mut alias_vars = vec![Variance::Bivariant; *param_count];
+                    self.collect_portable_type_expr_variance(
+                        target,
                         Variance::Covariant,
-                        &alias_map,
                         table,
                         &mut alias_vars,
                         depth + 1,
@@ -926,10 +866,9 @@ impl Unifier {
                     for (arg, v) in args.iter().zip(alias_vars.into_iter()) {
                         let composed = Variance::compose(polarity, v);
                         if composed != Variance::Bivariant {
-                            self.collect_type_expr_variance(
-                                &arg.item,
+                            self.collect_portable_type_expr_variance(
+                                arg,
                                 composed,
-                                param_map,
                                 table,
                                 out,
                                 depth + 1,
@@ -940,10 +879,9 @@ impl Unifier {
                 None => {
                     // Built-in immutable containers (`Map`, `Set`, etc.) are covariant.
                     for arg in args {
-                        self.collect_type_expr_variance(
-                            &arg.item,
+                        self.collect_portable_type_expr_variance(
+                            arg,
                             polarity,
-                            param_map,
                             table,
                             out,
                             depth + 1,

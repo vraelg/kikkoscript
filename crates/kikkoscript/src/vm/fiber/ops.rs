@@ -11,9 +11,14 @@ impl Fiber {
     /// stack-safe, DAG-bomb resistant, and step-budget metered).
     #[inline]
     pub(super) fn eq_bounded(&mut self, lhs: &Data, rhs: &Data) -> Result<bool, Trace> {
+        // `Data::cmp_bounded_with_work` measures `work` in structural nodes /
+        // 32-byte leaf chunks, whereas `charge_work_steps` debits `units / 64`
+        // (1 step per 64 bytes). Scale `work` by 32 so unshared string/bytes
+        // equality charges the same 1 step per 64 bytes as `strings.rs`, and
+        // cap traversal directly at `2 * remaining_steps + 64` work units.
         let limit = self
             .remaining_step_budget()
-            .map(|b| b.saturating_mul(64).max(64))
+            .map(|b| b.saturating_mul(2).saturating_add(64))
             .unwrap_or(4_000_000);
         let (ord, work) = match Data::cmp_bounded_with_work(lhs, rhs, Some(limit)) {
             Ok(pair) => pair,
@@ -26,7 +31,7 @@ impl Fiber {
             }
         };
         if work > 1 {
-            self.charge_work_steps(work)?;
+            self.charge_work_steps(work.saturating_mul(32))?;
         }
         Ok(ord == core::cmp::Ordering::Equal)
     }

@@ -1,0 +1,1447 @@
+//! Separate module compilation, content-addressed [`ModuleCache`] execution,
+//! and verified O(modules) bytecode linking.
+//!
+//! Each compiled module (including `prelude.kk`, all 16 `std_*.kk` modules,
+//! and sibling `.kk` files in a multi-file [`Module`] tree) compiles
+//! independently against its dependencies' [`ModuleInterface`]s into a
+//! [`CompiledModule`] (`interface` + parameterized `init_lambda: Arc<Lambda>`).
+//!
+//! At link time, [`link_module_graph`] synthesizes a small, verified root
+//! [`Lambda`] that calls each required dependency's `init_lambda` once in
+//! topological order (sharing runtime `EffectId`s and top-level `mut` cells
+//! across diamond imports within a single execution, while isolating top-level
+//! `mut` cells freshly across runs) and passes the initialized export records
+//! into the consumer's compiled bytecode.
+
+use crate::{
+    common::{
+        data::Data,
+        lambda::Lambda,
+        opcode::Opcode,
+        ty::{InferredType, Ty},
+        Module, Source, Span, Spanned,
+    },
+    compat::*,
+    compiler::{
+        collect_top_level_uses_from_tree, compile_sst, elaborate, hidden_mod_name,
+        interface::{
+            CompiledModule, ModuleCache, ModuleId, ModuleInterface, PortableModuleShape,
+            DEP_PARAM_PREFIX,
+        },
+        sst_contains_decimal, sst_contains_trait_or_impl,
+        unify::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec, TypedSideTable},
+        Compiler, Desugarer, Expander, HoistMeta, Hoister, Lexer, MacroModule, Parser, Reader,
+        Syntax, Unifier,
+    },
+    construct::{
+        symbol::{SharedSymbol, UniqueSymbol},
+        token::TokenTree,
+        tree::{Base, Lambda as AstLambda, Pattern, AST, SST},
+    },
+    prelude::{prelude_source, tokens_std_needs, HOST_GLOBAL_PARAM_PREFIX},
+};
+
+/// Describes how a pre-compiled dependency module is exposed inside a consumer
+/// unit's lexical scope.
+pub(crate) enum DepBindingKind<'a> {
+    /// Open referenced top-level value/effect bindings directly into root scope
+    /// (`name = __kikko_dep_<tag>.<name>`) and import all types/effects/traits.
+    OpenTopLevel {
+        /// Span source attached to synthetic rebind statements (e.g. `<prelude>`
+        /// or `<std>` so `Source::is_builtin_std()` and `inspect` recognize them).
+        span_source: Arc<Source>,
+        /// Optional explicit field allowlist (`None` = all `value_schemes`).
+        only_fields: Option<Vec<String>>,
+    },
+    /// Bind a specific nested submodule field directly as a local name
+    /// (e.g. `concurrency = __kikko_dep_concurrency.std.concurrency` for
+    /// `std_supervisor.kk`).
+    BindNestedAs {
+        local_name: String,
+        field_path: Vec<String>,
+        span_source: Arc<Source>,
+    },
+    /// Bind the entire dependency module directly as the authenticated `std`
+    /// root variable (`std = __kikko_dep_std`).
+    StdRoot { span_source: Arc<Source> },
+    /// Bind a sibling file module under its hidden `#mod` name (`<name>#mod`)
+    /// so `use <name>.{...}` resolves identically to monolithic compilation.
+    SiblingMod { sibling_name: &'a str },
+}
+
+/// A pre-compiled dependency supplied to [`compile_module_unit`] or
+/// [`compile_user_with_deps`].
+pub(crate) struct DepInput<'a> {
+    pub param_name: String,
+    pub interface: &'a ModuleInterface,
+    pub kind: DepBindingKind<'a>,
+}
+
+/// A single initialization step in [`link_module_graph`].
+pub(crate) enum LinkNode {
+    /// Calls a cached `CompiledModule::init_lambda` with arguments loaded from
+    /// previously computed local slots (`0` -> `()`, `1` -> `local[0]`,
+    /// `N` -> `(local[0], ..., local[N-1])`).
+    InitModule {
+        lambda: Arc<Lambda>,
+        arg_locals: Vec<u16>,
+    },
+    /// Assembles a `Data::Record` from projections out of previously computed
+    /// local slots (used to construct the `std` root record from the exact set
+    /// of individually initialized `std.*` modules).
+    BuildRecord(Vec<(String, u16, Vec<String>)>),
+}
+
+/// Output of [`inspect_user_with_deps`] consumed by `inspect`.
+pub(crate) struct SeparateInspectOutput {
+    pub sst: Spanned<SST>,
+    pub meta: HoistMeta,
+    pub env_schemes: HashMap<UniqueSymbol, crate::common::ty::Scheme>,
+    pub side_table: TypedSideTable,
+    pub result: Result<InferredType, Syntax>,
+}
+
+fn intern_sym(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> SharedSymbol {
+    if let Some(&s) = symbols.get(name) {
+        s
+    } else {
+        let s = SharedSymbol(symbols.len());
+        symbols.insert(name.to_owned(), s);
+        s
+    }
+}
+
+fn make_tuple_or_single_pat(
+    syms: &[SharedSymbol],
+    span: &Span,
+) -> Spanned<Pattern<SharedSymbol>> {
+    match syms.len() {
+        0 => Spanned::new(Pattern::Wildcard, span.clone()),
+        1 => Spanned::new(Pattern::Symbol(syms[0]), span.clone()),
+        _ => Spanned::new(
+            Pattern::Tuple(
+                syms.iter()
+                    .map(|&s| Spanned::new(Pattern::Symbol(s), span.clone()))
+                    .collect(),
+            ),
+            span.clone(),
+        ),
+    }
+}
+
+/// Computes a deterministic fingerprint over host global names/types so cached
+/// module IDs vary whenever host bindings change.
+pub(crate) fn host_globals_fingerprint(
+    global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+) -> Vec<u8> {
+    if global_names.is_empty() && global_tys.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in global_names {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        if let Some(ty) = global_tys.get(name) {
+            let s = format!("{}", ty);
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        } else {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Builds the synthetic outer dependency + host-global wrapper around `body_ast`.
+///
+/// Returns:
+/// - the wrapped `AST`
+/// - indices into `deps` that were actually included as runtime parameters
+///   (in exact parameter order)
+/// - `external_shapes` for `Hoister`
+/// - `external_deps` for `Unifier`
+/// - `has_outer_lambda`: whether the returned AST is wrapped in `AST::Lambda`
+#[allow(clippy::type_complexity)]
+fn build_wrapped_ast<'a>(
+    body_ast: Spanned<AST>,
+    symbols: &mut HashMap<String, SharedSymbol>,
+    deps: &'a [DepInput<'a>],
+    host_global_names: &[String],
+    force_outer_lambda: bool,
+) -> (
+    Spanned<AST>,
+    Vec<usize>,
+    HashMap<String, PortableModuleShape>,
+    Vec<ExternalDep<'a>>,
+    bool,
+) {
+    let body_span = body_ast.span.clone();
+    let host_set: HashSet<&str> = host_global_names.iter().map(|s| s.as_str()).collect();
+
+    let mut rebind_stmts: Vec<Spanned<AST>> = Vec::new();
+    let mut active_dep_indices: Vec<usize> = Vec::new();
+    let mut active_dep_param_syms: Vec<SharedSymbol> = Vec::new();
+    let mut external_shapes: HashMap<String, PortableModuleShape> = HashMap::new();
+    let mut external_deps: Vec<ExternalDep<'a>> = Vec::new();
+
+    for (idx, dep) in deps.iter().enumerate() {
+        match &dep.kind {
+            DepBindingKind::OpenTopLevel {
+                span_source,
+                only_fields,
+            } => {
+                let synth_span = Span::point(span_source, 0);
+                let mut needed_fields: Vec<String> = Vec::new();
+                if let Some(allow) = only_fields {
+                    for f in allow {
+                        if !host_set.contains(f.as_str())
+                            && symbols.contains_key(f)
+                            && dep.interface.value_schemes.contains_key(f)
+                        {
+                            needed_fields.push(f.clone());
+                        }
+                    }
+                } else {
+                    for name in dep.interface.value_schemes.keys() {
+                        if !host_set.contains(name.as_str()) && symbols.contains_key(name) {
+                            needed_fields.push(name.clone());
+                        }
+                    }
+                }
+
+                // Always register compile-time open metadata (types, ADT ctors,
+                // effects, aliases, traits) even when zero runtime values are needed.
+                external_deps.push(ExternalDep {
+                    param_name: dep.param_name.clone(),
+                    interface: dep.interface,
+                    open_top_level: true,
+                    is_std_root: false,
+                });
+
+                // Also require runtime param if this dep exports impl dicts or
+                // boundary contracts that elaboration might project at runtime.
+                let needs_runtime = !needed_fields.is_empty()
+                    || !dep.interface.trait_exports.impls.is_empty()
+                    || !dep.interface.trait_exports.contracts.is_empty();
+                if needs_runtime {
+                    let param_sym = intern_sym(symbols, &dep.param_name);
+                    active_dep_indices.push(idx);
+                    active_dep_param_syms.push(param_sym);
+                    external_shapes.insert(dep.param_name.clone(), dep.interface.shape.clone());
+                    for field in needed_fields {
+                        let local_sym = intern_sym(symbols, &field);
+                        let proj = Spanned::new(
+                            AST::Base(Base::field(
+                                Spanned::new(AST::Base(Base::Symbol(param_sym)), synth_span.clone()),
+                                field,
+                            )),
+                            synth_span.clone(),
+                        );
+                        rebind_stmts.push(Spanned::new(
+                            AST::Base(Base::assign(
+                                Spanned::new(Pattern::Symbol(local_sym), synth_span.clone()),
+                                proj,
+                            )),
+                            synth_span.clone(),
+                        ));
+                    }
+                }
+            }
+            DepBindingKind::BindNestedAs {
+                local_name,
+                field_path,
+                span_source,
+            } => {
+                let synth_span = Span::point(span_source, 0);
+                external_deps.push(ExternalDep {
+                    param_name: dep.param_name.clone(),
+                    interface: dep.interface,
+                    open_top_level: true,
+                    is_std_root: false,
+                });
+                let param_sym = intern_sym(symbols, &dep.param_name);
+                active_dep_indices.push(idx);
+                active_dep_param_syms.push(param_sym);
+                external_shapes.insert(dep.param_name.clone(), dep.interface.shape.clone());
+                let local_sym = intern_sym(symbols, local_name);
+                let mut expr = Spanned::new(AST::Base(Base::Symbol(param_sym)), synth_span.clone());
+                for seg in field_path {
+                    expr = Spanned::new(
+                        AST::Base(Base::field(expr, seg.clone())),
+                        synth_span.clone(),
+                    );
+                }
+                rebind_stmts.push(Spanned::new(
+                    AST::Base(Base::assign(
+                        Spanned::new(Pattern::Symbol(local_sym), synth_span.clone()),
+                        expr,
+                    )),
+                    synth_span,
+                ));
+            }
+            DepBindingKind::StdRoot { span_source } => {
+                let synth_span = Span::point(span_source, 0);
+                external_deps.push(ExternalDep {
+                    param_name: dep.param_name.clone(),
+                    interface: dep.interface,
+                    open_top_level: true,
+                    is_std_root: true,
+                });
+                let needs_runtime = !host_set.contains("std") && symbols.contains_key("std");
+                if needs_runtime {
+                    let param_sym = intern_sym(symbols, &dep.param_name);
+                    active_dep_indices.push(idx);
+                    active_dep_param_syms.push(param_sym);
+                    external_shapes.insert(dep.param_name.clone(), dep.interface.shape.clone());
+                    let std_sym = intern_sym(symbols, "std");
+                    rebind_stmts.push(Spanned::new(
+                        AST::Base(Base::assign(
+                            Spanned::new(Pattern::Symbol(std_sym), synth_span.clone()),
+                            Spanned::new(AST::Base(Base::Symbol(param_sym)), synth_span.clone()),
+                        )),
+                        synth_span,
+                    ));
+                }
+            }
+            DepBindingKind::SiblingMod { sibling_name } => {
+                let hidden = hidden_mod_name(sibling_name);
+                let param_sym = intern_sym(symbols, &hidden);
+                active_dep_indices.push(idx);
+                active_dep_param_syms.push(param_sym);
+                external_shapes.insert(hidden.clone(), dep.interface.shape.clone());
+                external_deps.push(ExternalDep {
+                    param_name: hidden,
+                    interface: dep.interface,
+                    open_top_level: false,
+                    is_std_root: false,
+                });
+            }
+        }
+    }
+
+    // Rebind host globals AFTER prelude/std so host globals shadow prelude cleanly.
+    let mut host_param_syms: Vec<SharedSymbol> = Vec::with_capacity(host_global_names.len());
+    let has_any_dep_or_open = !deps.is_empty();
+    for gname in host_global_names {
+        let param_name = if has_any_dep_or_open {
+            format!("{}{}", HOST_GLOBAL_PARAM_PREFIX, gname)
+        } else {
+            gname.clone()
+        };
+        let param_sym = intern_sym(symbols, &param_name);
+        host_param_syms.push(param_sym);
+        if has_any_dep_or_open {
+            let user_sym = intern_sym(symbols, gname);
+            rebind_stmts.push(Spanned::new(
+                AST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(user_sym), body_span.clone()),
+                    Spanned::new(AST::Base(Base::Symbol(param_sym)), body_span.clone()),
+                )),
+                body_span.clone(),
+            ));
+        }
+    }
+
+    let combined_body = if rebind_stmts.is_empty() {
+        // Always wrap inside a `Block` when `force_outer_lambda` is true or
+        // external params exist so `uncurry.rs` never collapses our synthetic
+        // dependency parameter into a user lambda's argument list.
+        if force_outer_lambda || !active_dep_param_syms.is_empty() || !host_param_syms.is_empty() {
+            match body_ast.item {
+                AST::Base(Base::Block(_)) => body_ast,
+                other => Spanned::new(
+                    AST::Base(Base::Block(vec![Spanned::new(other, body_span.clone())])),
+                    body_span.clone(),
+                ),
+            }
+        } else {
+            body_ast
+        }
+    } else {
+        match body_ast.item {
+            AST::Base(Base::Block(mut user_stmts)) => rebind_stmts.append(&mut user_stmts),
+            other => rebind_stmts.push(Spanned::new(other, body_ast.span)),
+        }
+        Spanned::new(AST::Base(Base::Block(rebind_stmts)), body_span.clone())
+    };
+
+    let has_deps = !active_dep_param_syms.is_empty();
+    let has_globals = !host_param_syms.is_empty();
+    let (wrapped, has_outer_lambda) = match (has_deps, has_globals) {
+        (false, false) => {
+            if force_outer_lambda {
+                (
+                    Spanned::new(
+                        AST::Lambda(AstLambda::new(
+                            Spanned::new(Pattern::Wildcard, body_span.clone()),
+                            combined_body,
+                        )),
+                        body_span,
+                    ),
+                    true,
+                )
+            } else {
+                (combined_body, false)
+            }
+        }
+        (true, false) => {
+            let pat = make_tuple_or_single_pat(&active_dep_param_syms, &body_span);
+            (
+                Spanned::new(AST::Lambda(AstLambda::new(pat, combined_body)), body_span),
+                true,
+            )
+        }
+        (false, true) => {
+            let pat = make_tuple_or_single_pat(&host_param_syms, &body_span);
+            (
+                Spanned::new(AST::Lambda(AstLambda::new(pat, combined_body)), body_span),
+                true,
+            )
+        }
+        (true, true) => {
+            let deps_pat = make_tuple_or_single_pat(&active_dep_param_syms, &body_span);
+            let globals_pat = make_tuple_or_single_pat(&host_param_syms, &body_span);
+            let outer_pat = Spanned::new(Pattern::Tuple(vec![deps_pat, globals_pat]), body_span.clone());
+            (
+                Spanned::new(
+                    AST::Lambda(AstLambda::new(outer_pat, combined_body)),
+                    body_span,
+                ),
+                true,
+            )
+        }
+    };
+
+    (
+        wrapped,
+        active_dep_indices,
+        external_shapes,
+        external_deps,
+        has_outer_lambda,
+    )
+}
+
+/// Extracts the inner callable [`Lambda`] from a root wrapper compiled from
+/// `AST::Lambda(pat, body)` (whose root bytecode is `Con(0)` returning
+/// `Data::Lambda(inner)`).
+fn unwrap_compiled_closure_lambda(root: &Arc<Lambda>, span: &Span) -> Result<Arc<Lambda>, Syntax> {
+    if let Some(Data::Lambda(inner)) = root.constants.first() {
+        if inner.captures.is_empty() && inner.arity == 1 {
+            return Ok(Arc::clone(inner));
+        }
+    }
+    Err(Syntax::error(
+        "Internal compiler error: expected compiled wrapper closure lambda",
+        span,
+    ))
+}
+
+/// Compiles a standalone KikkoScript module (such as `prelude.kk`, an individual
+/// `std_*.kk`, or a sibling `.kk` file in a multi-file package) against its
+/// dependencies' [`ModuleInterface`]s into a self-contained [`CompiledModule`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_unit(
+    source: Arc<Source>,
+    canonical_name: &str,
+    as_file_module: bool,
+    allow_user_macros: bool,
+    is_builtin_std: bool,
+    inherited_macros: &MacroModule,
+    deps: &[DepInput<'_>],
+    pre_read_tree: Option<Spanned<TokenTree>>,
+) -> Result<CompiledModule, Syntax> {
+    let dep_ids: Vec<(&str, ModuleId)> = deps
+        .iter()
+        .map(|d| (d.param_name.as_str(), d.interface.id))
+        .collect();
+    let mod_id = ModuleId::compute(
+        canonical_name,
+        source.contents.as_bytes(),
+        &dep_ids,
+        as_file_module,
+        allow_user_macros,
+        &[],
+    );
+
+    let tree = match pre_read_tree {
+        Some(t) => t,
+        None => {
+            let tokens = Lexer::lex(Arc::clone(&source))?;
+            Reader::read(tokens)?
+        }
+    };
+    let (expanded, exported_macros) =
+        Expander::expand_with_options(tree, inherited_macros, as_file_module, allow_user_macros)?;
+
+    let mut symbols = HashMap::new();
+    let parsed = Parser::parse_with_symbols(expanded, &mut symbols)?;
+    let parsed_span = parsed.span.clone();
+
+    let module_ast = Spanned::new(
+        AST::Base(Base::Module(Box::new(parsed), as_file_module)),
+        parsed_span.clone(),
+    );
+
+    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, _has_outer) =
+        build_wrapped_ast(module_ast, &mut symbols, deps, &[], true);
+
+    let dep_order: Vec<(String, ModuleId)> = active_dep_indices
+        .iter()
+        .map(|&i| (deps[i].param_name.clone(), deps[i].interface.id))
+        .collect();
+    let deps_all_pure = active_dep_indices
+        .iter()
+        .all(|&i| deps[i].interface.is_pure_init);
+
+    let cst = Desugarer::desugar(wrapped_ast)?;
+    let (sst, scope, meta, shape_opt) =
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+    let shape = shape_opt.unwrap_or_default();
+
+    let check_out = Unifier::check_with_external_deps(
+        &sst,
+        &meta,
+        ExternalCheckOptions {
+            module_id: Some(mod_id),
+            global_tys: &BTreeMap::new(),
+            host_effect_sigs: &BTreeMap::new(),
+            external_deps: &external_deps,
+            enable_side_table: false,
+            extract_module: Some(ExtractModuleSpec {
+                id: mod_id,
+                canonical_name: canonical_name.to_string(),
+                dep_order,
+                macros: exported_macros,
+                shape,
+                is_builtin_std,
+                deps_all_pure,
+            }),
+        },
+    )?;
+
+    let field_slots = Arc::new(check_out.trait_plan.field_slots.clone());
+    let mut next_sym = check_out.next_synthetic_sym;
+    let (sst, scope) = if !check_out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
+        elaborate::elaborate_traits(sst, scope, &check_out.trait_plan, &mut next_sym)
+    } else {
+        (sst, scope)
+    };
+
+    let compiled_root = Compiler::compile_with_hints(
+        sst,
+        scope,
+        Arc::new(check_out.float_spans),
+        field_slots,
+    )?;
+    let init_lambda = unwrap_compiled_closure_lambda(&compiled_root, &parsed_span)?;
+    if let Err(msg) = init_lambda.verify_callable_detailed(0) {
+        return Err(Syntax::error(
+            &format!("Internal module verifier failure: {}", msg),
+            &parsed_span,
+        ));
+    }
+
+    let interface = check_out.module_interface.ok_or_else(|| {
+        Syntax::error(
+            "Internal compiler error: module unit did not produce a ModuleInterface",
+            &parsed_span,
+        )
+    })?;
+
+    Ok(CompiledModule {
+        interface,
+        init_lambda,
+    })
+}
+
+/// Synthesizes a verified executable [`Lambda`] that executes every [`LinkNode`]
+/// in topological order (initializing each required [`CompiledModule`] once),
+/// passes the requested dependency locals into `entry_lambda`, and returns its
+/// result.
+#[inline(never)]
+pub(crate) fn link_module_graph(
+    nodes: &[LinkNode],
+    entry_lambda: Arc<Lambda>,
+    entry_dep_locals: &[u16],
+    host_global_count: usize,
+    span: &Span,
+) -> Result<Arc<Lambda>, Syntax> {
+    if nodes.is_empty() && entry_dep_locals.is_empty() {
+        return Ok(entry_lambda);
+    }
+
+    let entry_inner = unwrap_compiled_closure_lambda(&entry_lambda, span)?;
+    let has_globals = host_global_count > 0;
+    let local_base: u16 = if has_globals { 1 } else { 0 };
+    let total_locals = (local_base as usize)
+        .checked_add(nodes.len())
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| Syntax::error("Linked module graph exceeds local slot limit", span))?;
+
+    let mut lam = Lambda::empty();
+    lam.arity = if has_globals { 1 } else { 0 };
+    lam.decls = total_locals as usize;
+    lam.emit_span(span);
+
+    if has_globals {
+        // Save `globals_arg` (pushed by `Host::build_fiber`) into local 0.
+        lam.emit(Opcode::Save);
+        lam.emit_u16(0);
+    }
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let dest_slot = local_base + idx as u16;
+        match node {
+            LinkNode::InitModule { lambda, arg_locals } => {
+                emit_arg_from_locals(&mut lam, arg_locals, local_base, span)?;
+                let fn_idx = intern_const_u16(&mut lam, Data::Lambda(Arc::clone(lambda)), span)?;
+                lam.emit(Opcode::Con);
+                lam.emit_u16(fn_idx);
+                lam.emit(Opcode::Call);
+            }
+            LinkNode::BuildRecord(entries) => {
+                let count = u16::try_from(entries.len()).map_err(|_| {
+                    Syntax::error("Linked record exceeds field limit", span)
+                })?;
+                for (key, src_local, path) in entries {
+                    let key_idx = intern_const_u16(&mut lam, Data::string(key.clone()), span)?;
+                    lam.emit(Opcode::Con);
+                    lam.emit_u16(key_idx);
+                    lam.emit(Opcode::Load);
+                    lam.emit_u16(local_base + *src_local);
+                    for seg in path {
+                        let seg_idx = intern_const_u16(&mut lam, Data::string(seg.clone()), span)?;
+                        lam.emit(Opcode::Con);
+                        lam.emit_u16(seg_idx);
+                        lam.emit(Opcode::Field);
+                    }
+                }
+                lam.emit(Opcode::Record);
+                lam.emit_u16(count);
+            }
+        }
+        lam.emit(Opcode::Save);
+        lam.emit_u16(dest_slot);
+    }
+
+    // Build argument for `entry_inner`:
+    // - No globals: `deps_val`
+    // - With globals: `(deps_val, globals_arg)` (matching `build_wrapped_ast`)
+    emit_arg_from_locals(&mut lam, entry_dep_locals, local_base, span)?;
+    if has_globals {
+        lam.emit(Opcode::Move);
+        lam.emit_u16(0);
+        lam.emit(Opcode::Tuple);
+        lam.emit_u16(2);
+    }
+    let entry_idx = intern_const_u16(&mut lam, Data::Lambda(entry_inner), span)?;
+    lam.emit(Opcode::Con);
+    lam.emit_u16(entry_idx);
+
+    if has_globals {
+        // Callable lambda taking `globals_arg`, tail-calling `entry_inner`
+        // followed by `Return(total_locals)` for synchronous callee fallback.
+        lam.emit(Opcode::TailCall);
+        lam.emit_u16(total_locals);
+        lam.emit(Opcode::Return);
+        lam.emit_u16(total_locals);
+        let linked_fn = Arc::new(lam);
+        if let Err(msg) = linked_fn.verify_callable_detailed(0) {
+            return Err(Syntax::error(
+                &format!("Internal linker verifier failure: {}", msg),
+                span,
+            ));
+        }
+        // Root boot lambda returning `Data::Lambda(linked_fn)` for `Host::build_fiber`.
+        let mut root = Lambda::empty();
+        root.arity = 0;
+        root.decls = 0;
+        root.emit_span(span);
+        let idx = intern_const_u16(&mut root, Data::Lambda(linked_fn), span)?;
+        root.emit(Opcode::Con);
+        root.emit_u16(idx);
+        let root_arc = Arc::new(root);
+        if let Err(msg) = root_arc.verify_detailed() {
+            return Err(Syntax::error(
+                &format!("Internal root linker verifier failure: {}", msg),
+                span,
+            ));
+        }
+        Ok(root_arc)
+    } else {
+        // Root lambda (no `Return` / `TailCall` permitted): `Call` + fall off EOF.
+        lam.emit(Opcode::Call);
+        let root_arc = Arc::new(lam);
+        if let Err(msg) = root_arc.verify_detailed() {
+            return Err(Syntax::error(
+                &format!("Internal root linker verifier failure: {}", msg),
+                span,
+            ));
+        }
+        Ok(root_arc)
+    }
+}
+
+fn emit_arg_from_locals(
+    lam: &mut Lambda,
+    arg_locals: &[u16],
+    local_base: u16,
+    span: &Span,
+) -> Result<(), Syntax> {
+    match arg_locals.len() {
+        0 => {
+            let unit_idx = intern_const_u16(lam, Data::Unit, span)?;
+            lam.emit(Opcode::Con);
+            lam.emit_u16(unit_idx);
+        }
+        1 => {
+            lam.emit(Opcode::Load);
+            lam.emit_u16(local_base + arg_locals[0]);
+        }
+        n => {
+            let count = u16::try_from(n)
+                .map_err(|_| Syntax::error("Module dependency count exceeds u16::MAX", span))?;
+            for &slot in arg_locals {
+                lam.emit(Opcode::Load);
+                lam.emit_u16(local_base + slot);
+            }
+            lam.emit(Opcode::Tuple);
+            lam.emit_u16(count);
+        }
+    }
+    Ok(())
+}
+
+fn intern_const_u16(lam: &mut Lambda, data: Data, span: &Span) -> Result<u16, Syntax> {
+    let idx = lam.index_data(data);
+    u16::try_from(idx)
+        .map_err(|_| Syntax::error("Linked lambda constant pool exceeds u16::MAX", span))
+}
+
+/// Compiles or type-checks a user `AST` against pre-compiled [`CompiledModule`]
+/// dependencies (`prelude`, requested `std.*`, optional sibling modules) and
+/// optional host globals.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_unit_with_deps<'a>(
+    user_ast: Spanned<AST>,
+    mut symbols: HashMap<String, SharedSymbol>,
+    deps: &'a [DepInput<'a>],
+    dep_link_builder: &dyn Fn(&[usize]) -> (Vec<LinkNode>, Vec<u16>),
+    host_global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    run_typecheck: bool,
+) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
+    let user_span = user_ast.span.clone();
+    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, _has_outer) =
+        build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
+
+    let cst = Desugarer::desugar(wrapped_ast)?;
+    let (sst, scope, meta, _) = Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+
+    let ext_has_traits = deps.iter().any(|d| d.interface.has_traits_or_contracts());
+
+    let (entry_lambda, inferred) = if run_typecheck {
+        let out = Unifier::check_with_external_deps(
+            &sst,
+            &meta,
+            ExternalCheckOptions {
+                module_id: None,
+                global_tys,
+                host_effect_sigs,
+                external_deps: &external_deps,
+                enable_side_table: false,
+                extract_module: None,
+            },
+        )?;
+        let field_slots = Arc::new(out.trait_plan.field_slots.clone());
+        let mut next_sym = out.next_synthetic_sym;
+        let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
+            elaborate::elaborate_traits(sst, scope, &out.trait_plan, &mut next_sym)
+        } else {
+            (sst, scope)
+        };
+        let lam =
+            Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
+        (lam, Some(out.inferred))
+    } else if sst_contains_trait_or_impl(&sst.item) || ext_has_traits {
+        let out = Unifier::check_with_external_deps(
+            &sst,
+            &meta,
+            ExternalCheckOptions {
+                module_id: None,
+                global_tys,
+                host_effect_sigs: &BTreeMap::new(),
+                external_deps: &external_deps,
+                enable_side_table: false,
+                extract_module: None,
+            },
+        )?;
+        let field_slots = Arc::new(out.trait_plan.field_slots.clone());
+        let mut next_sym = out.next_synthetic_sym;
+        let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
+            elaborate::elaborate_traits(sst, scope, &out.trait_plan, &mut next_sym)
+        } else {
+            (sst, scope)
+        };
+        let lam =
+            Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
+        (lam, None)
+    } else if sst_contains_decimal(&sst.item) {
+        let float_spans = Unifier::check_with_external_deps(
+            &sst,
+            &meta,
+            ExternalCheckOptions {
+                module_id: None,
+                global_tys,
+                host_effect_sigs: &BTreeMap::new(),
+                external_deps: &external_deps,
+                enable_side_table: false,
+                extract_module: None,
+            },
+        )
+        .map(|o| o.float_spans)
+        .unwrap_or_default();
+        let lam = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
+        (lam, None)
+    } else {
+        (compile_sst(sst, scope)?, None)
+    };
+
+    let (nodes, entry_dep_locals) = dep_link_builder(&active_dep_indices);
+    let linked = link_module_graph(
+        &nodes,
+        entry_lambda,
+        &entry_dep_locals,
+        host_global_names.len(),
+        &user_span,
+    )?;
+    Ok((linked, inferred))
+}
+
+/// Type-checks a user `AST` against pre-compiled external dependencies without
+/// compiling bytecode (used by `typecheck_with_prelude*` and `Host::check_source`).
+#[inline(never)]
+pub(crate) fn typecheck_unit_with_deps<'a>(
+    user_ast: Spanned<AST>,
+    mut symbols: HashMap<String, SharedSymbol>,
+    deps: &'a [DepInput<'a>],
+    host_global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+    let (wrapped_ast, _active, external_shapes, external_deps, _has_outer) =
+        build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
+    let cst = Desugarer::desugar(wrapped_ast)?;
+    let (sst, _scope, meta, _) =
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+    let out = Unifier::check_with_external_deps(
+        &sst,
+        &meta,
+        ExternalCheckOptions {
+            module_id: None,
+            global_tys,
+            host_effect_sigs,
+            external_deps: &external_deps,
+            enable_side_table: false,
+            extract_module: None,
+        },
+    )?;
+    Ok((out.inferred, out.float_spans))
+}
+
+/// Runs the front-end inspection pipeline on a user `TokenTree` against
+/// pre-compiled `prelude` + requested `std.*` interfaces, preserving partial
+/// `env_schemes` and [`TypedSideTable`] on errors.
+#[inline(never)]
+pub(crate) fn inspect_unit_with_deps<'a>(
+    user_ast: Spanned<AST>,
+    mut symbols: HashMap<String, SharedSymbol>,
+    deps: &'a [DepInput<'a>],
+) -> Result<SeparateInspectOutput, Syntax> {
+    let (wrapped_ast, _active, external_shapes, external_deps, has_outer) =
+        build_wrapped_ast(user_ast, &mut symbols, deps, &[], false);
+    let cst = Desugarer::desugar(wrapped_ast)?;
+    let (sst, _scope, meta, _) =
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+    let (result, env_schemes, side_table) =
+        Unifier::check_for_inspect_with_external_deps(&sst, &meta, &external_deps);
+    let user_sst = if has_outer {
+        match sst.item {
+            SST::ScopedLambda(sl) => *sl.body,
+            other => Spanned::new(other, sst.span),
+        }
+    } else {
+        sst
+    };
+    Ok(SeparateInspectOutput {
+        sst: user_sst,
+        meta,
+        env_schemes,
+        side_table,
+        result,
+    })
+}
+
+/// Pre-read representation of a multi-file [`Module`] tree so every `.kk` file
+/// is lexed and read **once** (eliminating double-lexing during topological sort).
+struct PreReadModule<'a> {
+    module: &'a Module,
+    tree: Spanned<TokenTree>,
+    children: Vec<(String, PreReadModule<'a>)>,
+    std_needs: crate::prelude::StdNeeds,
+}
+
+impl<'a> PreReadModule<'a> {
+    fn read_tree(module: &'a Module, detect_std: bool) -> Result<Self, Syntax> {
+        let tokens = Lexer::lex(Arc::clone(module.source()))?;
+        let std_needs = if detect_std {
+            tokens_std_needs(&tokens)
+        } else {
+            crate::prelude::StdNeeds::default()
+        };
+        let tree = Reader::read(tokens)?;
+        let mut seen = HashSet::new();
+        let mut children = Vec::with_capacity(module.children().len());
+        for child in module.children() {
+            let name = child.name().ok_or_else(|| {
+                Syntax::error_no_note(&format!(
+                    "Could not derive module name from path `{}`",
+                    child.source().path_display()
+                ))
+            })?;
+            if !seen.insert(name.clone()) {
+                return Err(Syntax::error_no_note(&format!(
+                    "Duplicate child module name `{}` (both `{}.kk` and `{}/main.kk` exist)",
+                    name, name, name
+                )));
+            }
+            children.push((name, Self::read_tree(child, detect_std)?));
+        }
+        Ok(PreReadModule {
+            module,
+            tree,
+            children,
+            std_needs,
+        })
+    }
+
+    fn collect_uses(&self, out: &mut Vec<(String, Span)>) {
+        out.extend(collect_top_level_uses_from_tree(&self.tree));
+        for (_, child) in &self.children {
+            child.collect_uses(out);
+        }
+    }
+
+    fn total_std_needs(&self) -> crate::prelude::StdNeeds {
+        let mut acc = self.std_needs;
+        for (_, child) in &self.children {
+            acc = acc.union(child.total_std_needs());
+        }
+        acc.with_transitive()
+    }
+
+    fn collect_all_idents(&self, out: &mut HashSet<String>) {
+        collect_tree_idents(&self.tree.item, out);
+        for (_, child) in &self.children {
+            child.collect_all_idents(out);
+        }
+    }
+}
+
+fn collect_tree_idents(tree: &TokenTree, out: &mut HashSet<String>) {
+    match tree {
+        TokenTree::Block(lines) | TokenTree::Brace(lines) => {
+            for line in lines {
+                for tok in &line.item {
+                    collect_tree_idents(&tok.item, out);
+                }
+            }
+        }
+        TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
+            for tok in items {
+                collect_tree_idents(&tok.item, out);
+            }
+        }
+        TokenTree::Iden(s) | TokenTree::Label(s) => {
+            out.insert(s.clone());
+        }
+        TokenTree::Op(_) | TokenTree::Lit(_) => {}
+    }
+}
+
+/// Topologically orders sibling modules using Kahn's algorithm with
+/// deterministic alphabetical tie-breaking, returning a clear circular-import
+/// diagnostic if a cycle exists.
+fn topo_sort_siblings(children: &[(String, PreReadModule<'_>)]) -> Result<Vec<usize>, Syntax> {
+    let name_to_idx: HashMap<&str, usize> = children
+        .iter()
+        .enumerate()
+        .map(|(i, (n, _))| (n.as_str(), i))
+        .collect();
+    let mut in_degree: Vec<usize> = vec![0; children.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
+    let mut use_spans: HashMap<usize, Span> = HashMap::new();
+
+    for (idx, (name, node)) in children.iter().enumerate() {
+        let mut all_uses = Vec::new();
+        node.collect_uses(&mut all_uses);
+        let mut seen_deps = BTreeSet::new();
+        for (dep, span) in all_uses {
+            if dep != *name {
+                if let Some(&dep_idx) = name_to_idx.get(dep.as_str()) {
+                    if seen_deps.insert(dep_idx) {
+                        in_degree[idx] += 1;
+                        dependents[dep_idx].push(idx);
+                        use_spans.entry(idx).or_insert(span);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<(String, usize)> = in_degree
+        .iter()
+        .enumerate()
+        .filter(|(_, &d)| d == 0)
+        .map(|(i, _)| (children[i].0.clone(), i))
+        .collect();
+    let mut ordered = Vec::with_capacity(children.len());
+
+    while let Some((_, next_idx)) = ready.iter().next().cloned() {
+        ready.remove(&(children[next_idx].0.clone(), next_idx));
+        ordered.push(next_idx);
+        for &dep_of in &dependents[next_idx] {
+            in_degree[dep_of] -= 1;
+            if in_degree[dep_of] == 0 {
+                ready.insert((children[dep_of].0.clone(), dep_of));
+            }
+        }
+    }
+
+    if ordered.len() != children.len() {
+        let mut cyclic: Vec<(String, usize)> = in_degree
+            .iter()
+            .enumerate()
+            .filter(|(_, &d)| d > 0)
+            .map(|(i, _)| (children[i].0.clone(), i))
+            .collect();
+        cyclic.sort_by(|a, b| a.0.cmp(&b.0));
+        let names: Vec<&str> = cyclic.iter().map(|(n, _)| n.as_str()).collect();
+        let message = format!(
+            "Circular top-level `use` import between modules: {}",
+            names.join(", ")
+        );
+        if let Some(span) = cyclic.first().and_then(|(_, idx)| use_spans.get(idx)) {
+            return Err(Syntax::error(&message, span));
+        }
+        return Err(Syntax::error_no_note(&message));
+    }
+
+    Ok(ordered)
+}
+
+/// Tracks initialized runtime modules inside a single [`link_module_graph`] plan
+/// so every [`ModuleId`] (prelude, each `std.*`, and each sibling `.kk` module
+/// across diamond imports) runs its `init_lambda` **at most once**.
+#[derive(Default)]
+pub(crate) struct LinkGraphBuilder {
+    nodes: Vec<LinkNode>,
+    module_slots: HashMap<ModuleId, u16>,
+    std_bundle_slot: Option<u16>,
+}
+
+impl LinkGraphBuilder {
+    pub(crate) fn ensure_module(
+        &mut self,
+        compiled: &CompiledModule,
+        all_by_id: &HashMap<ModuleId, Arc<CompiledModule>>,
+        std_bundle_modules: Option<&[(crate::prelude::StdMod, Arc<CompiledModule>)]>,
+        std_bundle_id: Option<ModuleId>,
+    ) -> u16 {
+        if let Some(&slot) = self.module_slots.get(&compiled.interface.id) {
+            return slot;
+        }
+        let mut arg_locals = Vec::with_capacity(compiled.interface.dep_order.len());
+        for (dep_name, dep_id) in &compiled.interface.dep_order {
+            let is_std_bundle = std_bundle_id == Some(*dep_id)
+                || dep_name.strip_prefix(DEP_PARAM_PREFIX) == Some("std");
+            let slot = if is_std_bundle {
+                self.ensure_std_bundle(
+                    std_bundle_modules.unwrap_or(&[]),
+                    all_by_id,
+                )
+            } else if let Some(dep_mod) = all_by_id.get(dep_id) {
+                self.ensure_module(dep_mod, all_by_id, std_bundle_modules, std_bundle_id)
+            } else {
+                0
+            };
+            arg_locals.push(slot);
+        }
+        let slot = self.nodes.len() as u16;
+        self.nodes.push(LinkNode::InitModule {
+            lambda: Arc::clone(&compiled.init_lambda),
+            arg_locals,
+        });
+        self.module_slots.insert(compiled.interface.id, slot);
+        slot
+    }
+
+    pub(crate) fn ensure_std_bundle(
+        &mut self,
+        std_mods: &[(crate::prelude::StdMod, Arc<CompiledModule>)],
+        all_by_id: &HashMap<ModuleId, Arc<CompiledModule>>,
+    ) -> u16 {
+        if let Some(slot) = self.std_bundle_slot {
+            return slot;
+        }
+        let mut entries = Vec::with_capacity(std_mods.len());
+        for (which, compiled) in std_mods {
+            let mod_slot = self.ensure_module(compiled, all_by_id, None, None);
+            let sub_name = which.submod_name().to_string();
+            entries.push((
+                sub_name.clone(),
+                mod_slot,
+                vec!["std".to_string(), sub_name],
+            ));
+        }
+        let slot = self.nodes.len() as u16;
+        self.nodes.push(LinkNode::BuildRecord(entries));
+        self.std_bundle_slot = Some(slot);
+        slot
+    }
+
+    pub(crate) fn finish(self) -> Vec<LinkNode> {
+        self.nodes
+    }
+}
+
+/// Compiles a multi-file [`Module`] tree using true separate module compilation
+/// backed by an optional [`ModuleCache`], pre-compiled `prelude`, and
+/// individually cached `std.*` modules.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_tree_separate(
+    module: &Module,
+    use_prelude: bool,
+    allow_user_macros: bool,
+    run_typecheck: bool,
+    host_global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    cache: Option<&mut ModuleCache>,
+) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
+    let mut local_cache = ModuleCache::new();
+    let cache = cache.unwrap_or(&mut local_cache);
+
+    let pre_read = PreReadModule::read_tree(module, use_prelude)?;
+    let total_std = pre_read.total_std_needs();
+    let extra_fp = host_globals_fingerprint(host_global_names, global_tys);
+    let _ = extra_fp;
+
+    let mut all_by_id: HashMap<ModuleId, Arc<CompiledModule>> = HashMap::new();
+    let prelude_mod = if use_prelude {
+        let p = crate::prelude::cached_prelude_module();
+        all_by_id.insert(p.interface.id, Arc::clone(&p));
+        Some(p)
+    } else {
+        None
+    };
+
+    let std_mods = if use_prelude && total_std.any() {
+        let list = crate::prelude::cached_std_modules(total_std);
+        for (_, m) in &list {
+            all_by_id.insert(m.interface.id, Arc::clone(m));
+        }
+        list
+    } else {
+        Vec::new()
+    };
+
+    let std_bundle_iface = if !std_mods.is_empty() {
+        Some(crate::prelude::build_std_bundle_interface(&std_mods))
+    } else {
+        None
+    };
+
+    let base_macros = prelude_mod
+        .as_ref()
+        .map(|p| p.interface.macros.clone())
+        .unwrap_or_default();
+
+    // Compile all child modules separately in topological order, caching each by
+    // content-addressed `ModuleId`.
+    let mut sibling_macros = base_macros.clone();
+    let mut compiled_siblings: Vec<(String, Arc<CompiledModule>)> = Vec::new();
+    compile_children_separate(
+        &pre_read.children,
+        "",
+        use_prelude,
+        allow_user_macros,
+        &prelude_mod,
+        &std_mods,
+        &std_bundle_iface,
+        &mut sibling_macros,
+        &mut compiled_siblings,
+        &mut all_by_id,
+        cache,
+    )?;
+
+    // Compile the root module against prelude + requested std.* + compiled siblings + host globals.
+    let (expanded_root, _) =
+        Expander::expand_with_options(pre_read.tree, &sibling_macros, false, allow_user_macros)?;
+    let mut root_symbols = HashMap::new();
+    let root_ast = Parser::parse_with_symbols(expanded_root, &mut root_symbols)?;
+
+    let deps = build_dep_inputs(
+        prelude_mod.as_deref(),
+        &std_mods,
+        std_bundle_iface.as_ref(),
+        &compiled_siblings,
+    );
+
+    let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
+    let dep_link_builder = |active_indices: &[usize]| -> (Vec<LinkNode>, Vec<u16>) {
+        let mut builder = LinkGraphBuilder::default();
+        let mut entry_locals = Vec::with_capacity(active_indices.len());
+        for &idx in active_indices {
+            let dep_id = deps[idx].interface.id;
+            let slot = if std_bundle_id == Some(dep_id) {
+                builder.ensure_std_bundle(&std_mods, &all_by_id)
+            } else if let Some(cm) = all_by_id.get(&dep_id) {
+                builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)
+            } else {
+                0
+            };
+            entry_locals.push(slot);
+        }
+        (builder.finish(), entry_locals)
+    };
+
+    compile_unit_with_deps(
+        root_ast,
+        root_symbols,
+        &deps,
+        &dep_link_builder,
+        host_global_names,
+        global_tys,
+        host_effect_sigs,
+        run_typecheck,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_children_separate(
+    children: &[(String, PreReadModule<'_>)],
+    path_prefix: &str,
+    use_prelude: bool,
+    allow_user_macros: bool,
+    prelude_mod: &Option<Arc<CompiledModule>>,
+    std_mods: &[(crate::prelude::StdMod, Arc<CompiledModule>)],
+    std_bundle_iface: &Option<ModuleInterface>,
+    inherited_macros: &mut MacroModule,
+    visible_siblings: &mut Vec<(String, Arc<CompiledModule>)>,
+    all_by_id: &mut HashMap<ModuleId, Arc<CompiledModule>>,
+    cache: &mut ModuleCache,
+) -> Result<(), Syntax> {
+    if children.is_empty() {
+        return Ok(());
+    }
+    let order = topo_sort_siblings(children)?;
+    for idx in order {
+        let (ref name, ref node) = children[idx];
+        let canonical = if path_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}.{}", path_prefix, name)
+        };
+
+        // Nested directory modules (`dir/main.kk` + `dir/sub.kk`): compile
+        // nested children first (they can see outer siblings already compiled),
+        // then compile `dir/main.kk` against both outer siblings and its own children.
+        let mut inner_macros = inherited_macros.clone();
+        let mut inner_siblings = visible_siblings.clone();
+        if !node.children.is_empty() {
+            compile_children_separate(
+                &node.children,
+                &canonical,
+                use_prelude,
+                allow_user_macros,
+                prelude_mod,
+                std_mods,
+                std_bundle_iface,
+                &mut inner_macros,
+                &mut inner_siblings,
+                all_by_id,
+                cache,
+            )?;
+        }
+
+        // Filter visible siblings and `std.*` modules down to only those
+        // potentially referenced by this module (plus transitive dependencies
+        // of referenced siblings) so unrelated sibling edits never invalidate
+        // this module's content-addressed `ModuleId`.
+        let mut node_idents = HashSet::new();
+        node.collect_all_idents(&mut node_idents);
+        let mut needed_sib_ids: HashSet<ModuleId> = HashSet::new();
+        for (sib_name, sib_mod) in &inner_siblings {
+            if node_idents.contains(sib_name) {
+                needed_sib_ids.insert(sib_mod.interface.id);
+                // Pull in transitive sibling dependencies (e.g. if a macro from
+                // `sib_mod` expands to references against its own dependencies).
+                let mut stack: Vec<ModuleId> = sib_mod
+                    .interface
+                    .dep_order
+                    .iter()
+                    .map(|(_, id)| *id)
+                    .collect();
+                while let Some(dep_id) = stack.pop() {
+                    if needed_sib_ids.insert(dep_id) {
+                        if let Some(dm) = all_by_id.get(&dep_id) {
+                            for (_, sub_id) in &dm.interface.dep_order {
+                                stack.push(*sub_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let filtered_siblings: Vec<(String, Arc<CompiledModule>)> = inner_siblings
+            .iter()
+            .filter(|(sib_name, sib_mod)| {
+                node_idents.contains(sib_name) || needed_sib_ids.contains(&sib_mod.interface.id)
+            })
+            .cloned()
+            .collect();
+
+        let node_std_needs = node.total_std_needs();
+        let filtered_std_mods: Vec<(crate::prelude::StdMod, Arc<CompiledModule>)> =
+            if use_prelude && node_std_needs.any() {
+                let wanted = crate::prelude::cached_std_modules(node_std_needs);
+                for (_, m) in &wanted {
+                    all_by_id
+                        .entry(m.interface.id)
+                        .or_insert_with(|| Arc::clone(m));
+                }
+                wanted
+            } else {
+                Vec::new()
+            };
+        let filtered_std_bundle = if !filtered_std_mods.is_empty() {
+            Some(crate::prelude::build_std_bundle_interface(
+                &filtered_std_mods,
+            ))
+        } else {
+            None
+        };
+
+        let deps = build_dep_inputs(
+            prelude_mod.as_deref(),
+            &filtered_std_mods,
+            filtered_std_bundle.as_ref(),
+            &filtered_siblings,
+        );
+        let dep_ids: Vec<(&str, ModuleId)> = deps
+            .iter()
+            .map(|d| (d.param_name.as_str(), d.interface.id))
+            .collect();
+        let mod_id = ModuleId::compute(
+            &canonical,
+            node.module.source().contents.as_bytes(),
+            &dep_ids,
+            true,
+            allow_user_macros,
+            &[],
+        );
+
+        let compiled = if let Some(hit) = cache.get(&mod_id) {
+            hit
+        } else {
+            let built = Arc::new(compile_module_unit(
+                Arc::clone(node.module.source()),
+                &canonical,
+                true,
+                allow_user_macros,
+                false,
+                &inner_macros,
+                &deps,
+                Some(node.tree.clone()),
+            )?);
+            cache.insert(Arc::clone(&built));
+            built
+        };
+
+        if !compiled.interface.macros.is_empty() {
+            inherited_macros
+                .hidden_submodules
+                .insert(name.clone(), compiled.interface.macros.clone());
+        }
+        all_by_id.insert(compiled.interface.id, Arc::clone(&compiled));
+        visible_siblings.push((name.clone(), compiled));
+    }
+    Ok(())
+}
+
+/// Builds the ordered [`DepInput`] slice for a consumer unit given optional
+/// prelude, individually loaded `std.*` modules, synthetic `std` bundle, and
+/// visible sibling modules.
+pub(crate) fn build_dep_inputs<'a>(
+    prelude_mod: Option<&'a CompiledModule>,
+    std_mods: &'a [(crate::prelude::StdMod, Arc<CompiledModule>)],
+    std_bundle_iface: Option<&'a ModuleInterface>,
+    siblings: &'a [(String, Arc<CompiledModule>)],
+) -> Vec<DepInput<'a>> {
+    let mut deps = Vec::new();
+    if let Some(p) = prelude_mod {
+        deps.push(DepInput {
+            param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+            interface: &p.interface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: prelude_source(),
+                only_fields: None,
+            },
+        });
+    }
+    for (which, m) in std_mods {
+        // Expose top-level types and top-level effects (e.g. `Write`, `Exit`,
+        // `Par-Map`, `Os-Args`, `Exec-Proc`, `Term-Enter-Raw`) directly into
+        // root scope without rebinding `std` itself (handled by `StdRoot`).
+        let top_non_std_fields: Vec<String> = m
+            .interface
+            .value_schemes
+            .keys()
+            .filter(|k| k.as_str() != "std")
+            .cloned()
+            .collect();
+        deps.push(DepInput {
+            param_name: format!("{}std_{}", DEP_PARAM_PREFIX, which.submod_name()),
+            interface: &m.interface,
+            kind: DepBindingKind::OpenTopLevel {
+                span_source: which.source(),
+                only_fields: Some(top_non_std_fields),
+            },
+        });
+    }
+    if let Some(bundle) = std_bundle_iface {
+        deps.push(DepInput {
+            param_name: format!("{}std", DEP_PARAM_PREFIX),
+            interface: bundle,
+            kind: DepBindingKind::StdRoot {
+                span_source: Source::builtin_std("", "<std>"),
+            },
+        });
+    }
+    for (sib_name, sib_mod) in siblings {
+        deps.push(DepInput {
+            param_name: hidden_mod_name(sib_name),
+            interface: &sib_mod.interface,
+            kind: DepBindingKind::SiblingMod {
+                sibling_name: sib_name.as_str(),
+            },
+        });
+    }
+    deps
+}

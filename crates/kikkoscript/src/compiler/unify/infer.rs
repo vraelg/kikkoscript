@@ -80,7 +80,8 @@ impl Unifier {
                         } else {
                             let fn_eff = self.fresh_effect_row();
                             if let Some(payload_te) = self.adt_ctor_payload_type_expr(name) {
-                                let checks = self.contract_chain_for_type_expr(&payload_te.item, true);
+                                let checks =
+                                    self.contract_chain_for_portable_type_expr(&payload_te, true);
                                 if !checks.is_empty() {
                                     self.add_effect_tag(&fn_eff, EffectTag::condition(), span)?;
                                     self.trait_plan
@@ -602,41 +603,26 @@ impl Unifier {
         module_expr: &Spanned<SST>,
         imports: &[(String, String)],
     ) -> Result<Ty, Syntax> {
+        let mod_path = Self::extract_module_path(&module_expr.item);
         if let Some(mt) = self.lookup_module_traits(module_expr) {
             for (orig_name, local_name) in imports {
                 if let Some((tdef, ctors)) = mt.types.get(orig_name) {
                     let mut imported_def = tdef.clone();
-                    if let Some((field_name, _kind)) = mt.contracts.get(orig_name) {
-                        let access = match &module_expr.item {
-                            SST::Base(Base::Symbol(mod_sym)) => Some(super::DictAccess::ModuleField(
-                                *mod_sym,
-                                field_name.clone(),
-                            )),
-                            SST::Base(Base::Field(outer, seg)) => {
-                                if let SST::Base(Base::Symbol(outer_sym)) = &outer.item {
-                                    Some(super::DictAccess::NestedModuleField(
-                                        *outer_sym,
-                                        seg.clone(),
-                                        field_name.clone(),
-                                    ))
-                                } else {
-                                    None
-                                }
+                    if let (Some((field_name, _kind)), Some((root_sym, ref segs))) =
+                        (mt.contracts.get(orig_name), &mod_path)
+                    {
+                        let acc =
+                            super::DictAccess::with_prefix(*root_sym, segs, field_name.clone());
+                        match &mut imported_def {
+                            super::TypeDef::Contract { check_access, .. } => {
+                                *check_access = acc;
                             }
-                            _ => None,
-                        };
-                        if let Some(acc) = access {
-                            match &mut imported_def {
-                                super::TypeDef::Contract { check_access, .. } => {
+                            super::TypeDef::Record(rec) => {
+                                if let Some((ref mut check_access, _)) = rec.contract {
                                     *check_access = acc;
                                 }
-                                super::TypeDef::Record(rec) => {
-                                    if let Some((ref mut check_access, _)) = rec.contract {
-                                        *check_access = acc;
-                                    }
-                                }
-                                _ => {}
                             }
+                            _ => {}
                         }
                     }
                     self.type_defs.insert(local_name.clone(), imported_def);
@@ -649,44 +635,44 @@ impl Unifier {
         Ok(Ty::Unit)
     }
 
+    /// Extracts `(root_sym, path_segments)` from an arbitrary-depth module
+    /// projection chain (`m`, `a.b`, `a.b.c`, ...).
+    pub(super) fn extract_module_path(expr: &SST) -> Option<(UniqueSymbol, Vec<String>)> {
+        let mut rev_segs = Vec::new();
+        let mut cur = expr;
+        loop {
+            match cur {
+                SST::Base(Base::Symbol(sym)) => {
+                    rev_segs.reverse();
+                    return Some((*sym, rev_segs));
+                }
+                SST::Base(Base::Field(outer, seg)) => {
+                    rev_segs.push(seg.clone());
+                    cur = &outer.item;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    pub(super) fn lookup_module_exports(&self, rec: &Spanned<SST>) -> Option<&super::ModuleExports> {
+        let (root_sym, segs) = Self::extract_module_path(&rec.item)?;
+        let mut cur = self.modules.get(&root_sym)?;
+        for seg in &segs {
+            cur = cur.nested.get(seg)?;
+        }
+        Some(cur)
+    }
+
     pub(super) fn lookup_module_traits(
         &self,
         rec: &Spanned<SST>,
     ) -> Option<super::ModuleTraitExports> {
-        match &rec.item {
-            SST::Base(Base::Symbol(sym)) => self.module_traits.get(sym).cloned(),
-            SST::Base(Base::Field(outer, seg)) => {
-                if let SST::Base(Base::Symbol(sym)) = &outer.item {
-                    self.nested_module_traits
-                        .get(sym)?
-                        .get(seg)
-                        .cloned()
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        Some(self.lookup_module_exports(rec)?.traits.clone())
     }
 
     pub(super) fn lookup_module_field_scheme(&self, rec: &Spanned<SST>, field: &str) -> Option<Scheme> {
-        match &rec.item {
-            SST::Base(Base::Symbol(sym)) => {
-                self.module_schemes.get(sym)?.get(field).cloned()
-            }
-            SST::Base(Base::Field(outer, seg)) => {
-                if let SST::Base(Base::Symbol(sym)) = &outer.item {
-                    self.nested_module_schemes
-                        .get(sym)?
-                        .get(seg)?
-                        .get(field)
-                        .cloned()
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        self.lookup_module_exports(rec)?.schemes.get(field).cloned()
     }
 
     pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str, span: &Span) {
@@ -947,39 +933,32 @@ impl Unifier {
             fields: ref field_pats,
         } = pat.item
         {
-            let mod_map = match &expr.item {
-                SST::Base(Base::Symbol(sym)) => self.module_schemes.get(sym).cloned(),
-                SST::Base(Base::Field(outer, seg)) => {
-                    if let SST::Base(Base::Symbol(sym)) = &outer.item {
-                        self.nested_module_schemes
-                            .get(sym)
-                            .and_then(|m| m.get(seg))
-                            .cloned()
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some(schemes) = mod_map {
+            if let Some(mod_exports) = self.lookup_module_exports(expr).cloned() {
                 let mut all_symbol_pats = true;
                 for (field, sub_pat) in field_pats {
-                    if !matches!(sub_pat.item, Pattern::Symbol(_)) || !schemes.contains_key(field) {
+                    if !matches!(sub_pat.item, Pattern::Symbol(_))
+                        || !mod_exports.schemes.contains_key(field)
+                    {
                         all_symbol_pats = false;
                         break;
                     }
                 }
                 if all_symbol_pats {
-                    let mod_traits_opt = self.lookup_module_traits(expr);
+                    let mod_path = Self::extract_module_path(&expr.item);
+                    let mt = &mod_exports.traits;
                     let mut imported_trait_names: HashSet<String> = HashSet::new();
                     for (field, sub_pat) in field_pats {
                         if let Pattern::Symbol(local_sym) = sub_pat.item {
-                            let scheme = schemes[field].clone();
+                            let scheme = mod_exports.schemes[field].clone();
                             let bound_trait_names: Vec<String> = scheme
                                 .trait_bounds
                                 .iter()
                                 .map(|b| b.trait_name.clone())
                                 .collect();
+                            if let Ty::EffectHandle { ref tag, .. } = scheme.ty {
+                                self.effect_tags_by_name
+                                    .insert(field.clone(), tag.clone());
+                            }
                             self.env.insert(local_sym, scheme);
                             if self.is_std_map_module_expr(expr) {
                                 match field.as_str() {
@@ -995,113 +974,103 @@ impl Unifier {
                                     _ => {}
                                 }
                             }
-                            if let Some(ref mt) = mod_traits_opt {
-                                if let Some(tdef) = mt.traits.get(field) {
-                                    self.trait_defs.insert(tdef.name.clone(), tdef.clone());
-                                    imported_trait_names.insert(tdef.name.clone());
-                                }
-                                if let Some((tname, mname)) = mt.method_to_trait.get(field) {
-                                    if let Some(tdef) = mt.traits.get(tname) {
-                                        self.trait_defs.insert(tdef.name.clone(), tdef.clone());
-                                    }
-                                    self.trait_method_syms
-                                        .insert(local_sym, (tname.clone(), mname.clone()));
-                                    imported_trait_names.insert(tname.clone());
-                                }
-                                // When importing a constrained function (e.g. `use std.fmt.{ fmt-kv }`
-                                // or `use std.pred.{ matches }`), bring the module's impls for its
-                                // bound traits into scope so callers can use it without extra boilerplate.
-                                for bname in &bound_trait_names {
-                                    if let Some(tdef) = mt.traits.get(bname) {
-                                        self.trait_defs.insert(tdef.name.clone(), tdef.clone());
-                                    }
-                                    imported_trait_names.insert(bname.clone());
-                                }
-                                // Also bring `Accepts` impls exported by the imported module into scope
-                                // so `val ~~ pat` works immediately after `use std.pred.{ in-range }`.
-                                if mt.impls.iter().any(|i| i.trait_name == "Accepts") {
-                                    imported_trait_names.insert("Accepts".to_string());
-                                }
+                            if let Some(tdef) = mt.traits.get(field) {
+                                self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                imported_trait_names.insert(tdef.name.clone());
                             }
-                            // Also propagate nested submodule exports if imported.
-                            if let SST::Base(Base::Symbol(parent_sym)) = &expr.item {
-                                if let Some(sub_mod) = self
-                                    .nested_module_schemes
-                                    .get(parent_sym)
-                                    .and_then(|m| m.get(field))
-                                    .cloned()
-                                {
-                                    self.module_schemes.insert(local_sym, sub_mod);
+                            if let Some((tname, mname)) = mt.method_to_trait.get(field) {
+                                if let Some(tdef) = mt.traits.get(tname) {
+                                    self.trait_defs.insert(tdef.name.clone(), tdef.clone());
                                 }
-                                if let Some(sub_tr) = self
-                                    .nested_module_traits
-                                    .get(parent_sym)
-                                    .and_then(|m| m.get(field))
-                                    .cloned()
-                                {
-                                    self.module_traits.insert(local_sym, sub_tr);
+                                self.trait_method_syms
+                                    .insert(local_sym, (tname.clone(), mname.clone()));
+                                imported_trait_names.insert(tname.clone());
+                            }
+                            // When importing a constrained function (e.g. `use std.fmt.{ fmt-kv }`
+                            // or `use std.pred.{ matches }`), bring the module's impls for its
+                            // bound traits into scope so callers can use it without extra boilerplate.
+                            for bname in &bound_trait_names {
+                                if let Some(tdef) = mt.traits.get(bname) {
+                                    self.trait_defs.insert(tdef.name.clone(), tdef.clone());
                                 }
+                                imported_trait_names.insert(bname.clone());
+                            }
+                            // Also bring `Accepts` impls exported by the imported module into scope
+                            // so `val ~~ pat` works immediately after `use std.pred.{ in-range }`.
+                            if mt.impls.iter().any(|i| i.trait_name == "Accepts") {
+                                imported_trait_names.insert("Accepts".to_string());
+                            }
+                            // Propagate arbitrary-depth nested submodule exports if imported.
+                            if let Some(sub_mod) = mod_exports.nested.get(field) {
+                                self.modules.insert(local_sym, sub_mod.clone());
                             }
                         }
                     }
-                    // Import lexical `impl` dictionaries exported by the module.
-                    if let Some(mt) = mod_traits_opt {
-                        for imp in mt.impls {
-                            if imported_trait_names.contains(&imp.trait_name)
-                                || self.trait_defs.contains_key(&imp.trait_name)
-                            {
-                                let access = match &expr.item {
-                                    SST::Base(Base::Symbol(mod_sym)) => {
-                                        super::DictAccess::ModuleField(
-                                            *mod_sym,
-                                            imp.dict_field_name.clone(),
-                                        )
+                    // Import lexical `impl` dictionaries exported by the module,
+                    // deduplicating identical `(ModuleId, dict_field)` diamond origins
+                    // while rejecting genuinely overlapping impls from distinct modules.
+                    for imp in &mt.impls {
+                        if imported_trait_names.contains(&imp.trait_name)
+                            || self.trait_defs.contains_key(&imp.trait_name)
+                        {
+                            let access = if let Some((root_sym, ref segs)) = mod_path {
+                                super::DictAccess::with_prefix(
+                                    root_sym,
+                                    segs,
+                                    imp.dict_field_name.clone(),
+                                )
+                            } else {
+                                imp.access.clone()
+                            };
+                            let imported_imp = super::ImplDef {
+                                access,
+                                ..imp.clone()
+                            };
+                            let same_origin = self.impl_defs.iter().any(|e| {
+                                e.trait_name == imported_imp.trait_name
+                                    && if imported_imp.origin.0
+                                        != crate::compiler::interface::ModuleId::LOCAL
+                                    {
+                                        e.origin == imported_imp.origin
+                                    } else {
+                                        e.origin.0 == crate::compiler::interface::ModuleId::LOCAL
+                                            && e.dict_field_name == imported_imp.dict_field_name
+                                            && e.target_template == imported_imp.target_template
                                     }
-                                    SST::Base(Base::Field(outer, seg)) => {
-                                        if let SST::Base(Base::Symbol(outer_sym)) = &outer.item {
-                                            super::DictAccess::NestedModuleField(
-                                                *outer_sym,
-                                                seg.clone(),
-                                                imp.dict_field_name.clone(),
-                                            )
-                                        } else {
-                                            imp.access.clone()
-                                        }
-                                    }
-                                    _ => imp.access.clone(),
-                                };
-                                let imported_imp = super::ImplDef {
-                                    access,
-                                    ..imp
-                                };
-                                let already = self.impl_defs.iter().any(|e| {
-                                    e.trait_name == imported_imp.trait_name
-                                        && e.dict_field_name == imported_imp.dict_field_name
-                                });
-                                if !already {
-                                    self.impl_defs.push(imported_imp);
+                            });
+                            if same_origin {
+                                continue;
+                            }
+                            for existing in &self.impl_defs {
+                                if existing.trait_name == imported_imp.trait_name
+                                    && super::traits::impl_targets_overlap(
+                                        &existing.target_template,
+                                        existing.param_count,
+                                        &imported_imp.target_template,
+                                        imported_imp.param_count,
+                                    )
+                                {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Conflicting `impl` of trait `{}` for `{}` imported from distinct modules",
+                                            imported_imp.trait_name,
+                                            imported_imp.target_template
+                                        ),
+                                        &pat.span,
+                                    ));
                                 }
                             }
+                            self.impl_defs.push(imported_imp);
                         }
-                        // Also propagate module-exported boundary contract access paths.
+                    }
+                    // Propagate module-exported boundary contract access paths.
+                    if let Some((root_sym, ref segs)) = mod_path {
                         for (cname, (field_name, _kind)) in &mt.contracts {
-                            let access = match &expr.item {
-                                SST::Base(Base::Symbol(mod_sym)) => {
-                                    super::DictAccess::ModuleField(*mod_sym, field_name.clone())
-                                }
-                                SST::Base(Base::Field(outer, seg)) => {
-                                    if let SST::Base(Base::Symbol(outer_sym)) = &outer.item {
-                                        super::DictAccess::NestedModuleField(
-                                            *outer_sym,
-                                            seg.clone(),
-                                            field_name.clone(),
-                                        )
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                _ => continue,
-                            };
+                            let access = super::DictAccess::with_prefix(
+                                root_sym,
+                                segs,
+                                field_name.clone(),
+                            );
                             match self.type_defs.get_mut(cname) {
                                 Some(super::TypeDef::Contract { check_access, .. }) => {
                                     *check_access = access;
@@ -1170,13 +1139,38 @@ impl Unifier {
 
             let is_mut = self.mutable_symbols.contains(&sym);
             // Preserve polymorphic schemes when re-binding a statically known
-            // module field (`f = m.id`, or REPL wrapper `assert-eq = __repl_env.assert-eq`).
+            // module field (`f = m.id`, synthetic prelude/dep rebinds, or REPL
+            // wrapper `assert-eq = __repl_env.assert-eq`).
             if !is_mut && ty_ann.is_none() {
                 if let SST::Base(Base::Field(rec, field)) = &expr.item {
-                    if let Some(field_scheme) = self.lookup_module_field_scheme(rec, field) {
-                        if field_scheme.trait_bounds.is_empty() {
-                            self.env.insert(sym, field_scheme);
-                            return Ok(());
+                    if let Some(mod_exports) = self.lookup_module_exports(rec).cloned() {
+                        if let Some(field_scheme) = mod_exports.schemes.get(field).cloned() {
+                            if field_scheme.trait_bounds.is_empty()
+                                || pat.span.source().is_builtin_std()
+                            {
+                                if pat.span.source().is_builtin_std() {
+                                    if let Some(name) =
+                                        self.symbol_names.get(&sym).map(|s| s.as_str())
+                                    {
+                                        if name == "not" {
+                                            self.prelude_not_sym = Some(sym);
+                                        } else if name == "std" {
+                                            self.std_root_sym = Some(sym);
+                                        }
+                                    }
+                                }
+                                if let Some((tname, mname)) =
+                                    mod_exports.traits.method_to_trait.get(field)
+                                {
+                                    self.trait_method_syms
+                                        .insert(sym, (tname.clone(), mname.clone()));
+                                }
+                                if let Some(sub) = mod_exports.nested.get(field) {
+                                    self.modules.insert(sym, sub.clone());
+                                }
+                                self.env.insert(sym, field_scheme);
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -1215,7 +1209,7 @@ impl Unifier {
                 } else if self
                     .trait_defs
                     .get(&bound.trait_name)
-                    .is_some_and(|td| td.effect_param.is_some())
+                    .is_some_and(|td| td.has_effect_param)
                 {
                     Some(EffectRow::Empty)
                 } else {
@@ -1254,68 +1248,46 @@ impl Unifier {
             });
 
             // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
-            let infer_rhs_res: Result<_, Syntax> = if bidirectional_union {
-                let target_ann = ann_ty.clone().unwrap();
-                let prev_spans = self.pending_inter_arm_spans.take();
-                if let Some(ann) = ty_ann {
-                    if let TypeExpr::Intersection(arm_exprs) = &ann.item {
-                        self.pending_inter_arm_spans =
-                            Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
+            let infer_rhs_res: Result<(Ty, Option<super::ModuleExports>), Syntax> =
+                if bidirectional_union {
+                    let target_ann = ann_ty.clone().unwrap();
+                    let prev_spans = self.pending_inter_arm_spans.take();
+                    if let Some(ann) = ty_ann {
+                        if let TypeExpr::Intersection(arm_exprs) = &ann.item {
+                            self.pending_inter_arm_spans =
+                                Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
+                        }
                     }
-                }
-                let res = self
-                    .check_expr(expr, &target_ann, eff)
-                    .map(|()| (target_ann, None, None, None, None));
-                self.pending_inter_arm_spans = prev_spans;
-                res
-            } else {
-                match &expr.item {
-                    SST::ScopedModule(sm) => self
-                        .infer_module_detailed(sm, eff)
-                        .map(|(ty, exports, nested, mod_tr, nested_tr)| {
-                            (ty, Some(exports), Some(nested), Some(mod_tr), Some(nested_tr))
-                        }),
-                    SST::Base(Base::Symbol(other)) => self.infer(expr, eff).map(|ty| {
-                        let ex = self.module_schemes.get(other).cloned();
-                        let nx = self.nested_module_schemes.get(other).cloned();
-                        let mt = self.module_traits.get(other).cloned();
-                        let nt = self.nested_module_traits.get(other).cloned();
-                        (ty, ex, nx, mt, nt)
-                    }),
-                    SST::Base(Base::Field(outer, seg)) => self.infer(expr, eff).map(|ty| {
-                        if let SST::Base(Base::Symbol(other)) = &outer.item {
-                            let ex = self
-                                .nested_module_schemes
-                                .get(other)
-                                .and_then(|m| m.get(seg))
-                                .cloned();
-                            let mt = self
-                                .nested_module_traits
-                                .get(other)
-                                .and_then(|m| m.get(seg))
-                                .cloned();
-                            (ty, ex, None, mt, None)
-                        } else {
-                            (ty, None, None, None, None)
+                    let res = self
+                        .check_expr(expr, &target_ann, eff)
+                        .map(|()| (target_ann, None));
+                    self.pending_inter_arm_spans = prev_spans;
+                    res
+                } else {
+                    match &expr.item {
+                        SST::ScopedModule(sm) => self
+                            .infer_module_detailed(sm, eff)
+                            .map(|(ty, exports)| (ty, Some(exports))),
+                        SST::Base(Base::Symbol(_)) | SST::Base(Base::Field(_, _)) => {
+                            let existing_mod = self.lookup_module_exports(expr).cloned();
+                            self.infer(expr, eff).map(|ty| (ty, existing_mod))
                         }
-                    }),
-                    _ => self.infer(expr, eff).map(|ty| (ty, None, None, None, None)),
-                }
-            };
-            self.pop_ann_scope();
-
-            let (rhs_ty, mod_exports, nested_exports, mod_traits_out, nested_traits_out) =
-                match infer_rhs_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.given_dicts.truncate(prev_givens_len);
-                        self.wanted_stack.pop();
-                        if non_exp {
-                            self.level -= 1;
-                        }
-                        return Err(err);
+                        _ => self.infer(expr, eff).map(|ty| (ty, None)),
                     }
                 };
+            self.pop_ann_scope();
+
+            let (rhs_ty, mod_exports_out) = match infer_rhs_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.given_dicts.truncate(prev_givens_len);
+                    self.wanted_stack.pop();
+                    if non_exp {
+                        self.level -= 1;
+                    }
+                    return Err(err);
+                }
+            };
             let rhs_wanted = self.wanted_stack.pop().unwrap_or_default();
 
             let unify_res: Result<Ty, Syntax> = (|| {
@@ -1419,55 +1391,9 @@ impl Unifier {
             if self.is_std_map_module_expr(expr) {
                 self.std_map_mod_syms.insert(sym);
             }
-            if let Some(exports) = mod_exports {
-                self.module_schemes.insert(sym, exports);
-            }
-            if let Some(nested) = nested_exports {
-                if !nested.is_empty() {
-                    self.nested_module_schemes.insert(sym, nested);
-                }
-            }
-            if let Some(mt) = mod_traits_out {
-                for (cname, (field_name, _kind)) in &mt.contracts {
-                    let access = super::DictAccess::ModuleField(sym, field_name.clone());
-                    match self.type_defs.get_mut(cname) {
-                        Some(super::TypeDef::Contract { check_access, .. }) => {
-                            *check_access = access;
-                        }
-                        Some(super::TypeDef::Record(rec)) => {
-                            if let Some((ref mut check_access, _)) = rec.contract {
-                                *check_access = access;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                self.module_traits.insert(sym, mt);
-            }
-            if let Some(nt) = nested_traits_out {
-                for (sub_name, sub_mt) in &nt {
-                    for (cname, (field_name, _kind)) in &sub_mt.contracts {
-                        let access = super::DictAccess::NestedModuleField(
-                            sym,
-                            sub_name.clone(),
-                            field_name.clone(),
-                        );
-                        match self.type_defs.get_mut(cname) {
-                            Some(super::TypeDef::Contract { check_access, .. }) => {
-                                *check_access = access;
-                            }
-                            Some(super::TypeDef::Record(rec)) => {
-                                if let Some((ref mut check_access, _)) = rec.contract {
-                                    *check_access = access;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !nt.is_empty() {
-                    self.nested_module_traits.insert(sym, nt);
-                }
+            if let Some(exports) = mod_exports_out {
+                self.rebind_module_contracts_recursive(sym, &[], &exports);
+                self.modules.insert(sym, exports);
             }
             return Ok(());
         }
@@ -1565,31 +1491,48 @@ impl Unifier {
 
 
 
+    fn rebind_module_contracts_recursive(
+        &mut self,
+        root_sym: UniqueSymbol,
+        prefix: &[String],
+        exports: &super::ModuleExports,
+    ) {
+        for (cname, (field_name, _kind)) in &exports.traits.contracts {
+            let access = super::DictAccess::with_prefix(root_sym, prefix, field_name.clone());
+            match self.type_defs.get_mut(cname) {
+                Some(super::TypeDef::Contract { check_access, .. }) => {
+                    *check_access = access;
+                }
+                Some(super::TypeDef::Record(rec)) => {
+                    if let Some((ref mut check_access, _)) = rec.contract {
+                        *check_access = access;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (sub_name, sub_exports) in &exports.nested {
+            let mut sub_prefix = prefix.to_vec();
+            sub_prefix.push(sub_name.clone());
+            self.rebind_module_contracts_recursive(root_sym, &sub_prefix, sub_exports);
+        }
+    }
+
     pub(super) fn infer_module(
         &mut self,
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let (ty, _, _, _, _) = self.infer_module_detailed(sm, eff)?;
+        let (ty, _) = self.infer_module_detailed(sm, eff)?;
         Ok(ty)
     }
 
     #[inline(never)]
-    #[allow(clippy::type_complexity)]
     pub(super) fn infer_module_detailed(
         &mut self,
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
-    ) -> Result<
-        (
-            Ty,
-            HashMap<String, Scheme>,
-            HashMap<String, HashMap<String, Scheme>>,
-            super::ModuleTraitExports,
-            HashMap<String, super::ModuleTraitExports>,
-        ),
-        Syntax,
-    > {
+    ) -> Result<(Ty, super::ModuleExports), Syntax> {
         let prev_traits = self.trait_defs.clone();
         let prev_impls_len = self.impl_defs.len();
         let prev_type_defs = self.type_defs.clone();
@@ -1620,7 +1563,13 @@ impl Unifier {
                 mod_traits.traits.insert(tname.clone(), tdef.clone());
             }
         }
-        mod_traits.impls = self.impl_defs.split_off(prev_impls_len);
+        let exported_name_set: HashSet<&str> = sm.exports.iter().map(|(n, _)| n.as_str()).collect();
+        mod_traits.impls = self
+            .impl_defs
+            .split_off(prev_impls_len)
+            .into_iter()
+            .filter(|imp| exported_name_set.contains(imp.dict_field_name.as_str()))
+            .collect();
         self.trait_defs = prev_traits;
 
         // Seal any `opaque type` declared inside this module and export boundary
@@ -1672,8 +1621,7 @@ impl Unifier {
 
         let mut record_fields = BTreeMap::new();
         let mut export_schemes = HashMap::new();
-        let mut nested_schemes = HashMap::new();
-        let mut nested_traits = HashMap::new();
+        let mut nested_modules = HashMap::new();
 
         for (name, unique) in &sm.exports {
             let scheme = self
@@ -1689,26 +1637,21 @@ impl Unifier {
                     .method_to_trait
                     .insert(name.clone(), (tname.clone(), mname.clone()));
             }
-            if let Some(sub) = self.module_schemes.get(unique) {
-                nested_schemes.insert(name.clone(), sub.clone());
-            }
-            if let Some(sub_tr) = self.module_traits.get(unique) {
-                nested_traits.insert(name.clone(), sub_tr.clone());
+            if let Some(sub) = self.modules.get(unique) {
+                nested_modules.insert(name.clone(), sub.clone());
             }
         }
 
         if let Some(ref type_exports) = sm.type_exports {
             // Filter exported traits to those explicitly exported via `@pub`
             // (either by trait name or via an exported trait method).
-            let exported_names: HashSet<&str> =
-                sm.exports.iter().map(|(n, _)| n.as_str()).collect();
             let exported_method_traits: HashSet<String> = mod_traits
                 .method_to_trait
                 .values()
                 .map(|(t, _)| t.clone())
                 .collect();
             mod_traits.traits.retain(|tname, _| {
-                exported_names.contains(tname.as_str()) || exported_method_traits.contains(tname)
+                exported_name_set.contains(tname.as_str()) || exported_method_traits.contains(tname)
             });
 
             // Collect `@pub`-exported nominal types, records, opaque types, and contracts.
@@ -1766,10 +1709,11 @@ impl Unifier {
 
         Ok((
             Ty::Record(FieldRow::from_fields(record_fields, None)),
-            export_schemes,
-            nested_schemes,
-            mod_traits,
-            nested_traits,
+            super::ModuleExports {
+                schemes: export_schemes,
+                traits: mod_traits,
+                nested: nested_modules,
+            },
         ))
     }
 
@@ -2175,7 +2119,8 @@ impl Unifier {
             if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(tag, span)? {
                 if !is_nullary {
                     if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
-                        let checks = self.contract_chain_for_type_expr(&payload_te.item, true);
+                        let checks =
+                            self.contract_chain_for_portable_type_expr(&payload_te, true);
                         if !checks.is_empty() {
                             self.add_effect_tag(eff, EffectTag::condition(), &arg.span)?;
                             self.trait_plan

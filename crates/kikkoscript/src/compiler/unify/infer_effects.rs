@@ -366,7 +366,7 @@ impl Unifier {
                 saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
             }
 
-            let mut saved_cap_schemes: Option<(UniqueSymbol, Option<HashMap<String, Scheme>>)> = None;
+            let mut saved_cap_schemes: Option<(UniqueSymbol, Option<super::ModuleExports>)> = None;
             if let Some(cap_sym) = sh.cap_sym {
                 let mut cap_fields = BTreeMap::new();
                 let mut cap_schemes = HashMap::new();
@@ -480,7 +480,16 @@ impl Unifier {
                 );
                 let cap_record = Ty::Record(FieldRow::from_fields(cap_fields, None));
                 saved.push((cap_sym, self.env.insert(cap_sym, Scheme::mono(cap_record))));
-                saved_cap_schemes = Some((cap_sym, self.module_schemes.insert(cap_sym, cap_schemes)));
+                saved_cap_schemes = Some((
+                    cap_sym,
+                    self.modules.insert(
+                        cap_sym,
+                        super::ModuleExports {
+                            schemes: cap_schemes,
+                            ..super::ModuleExports::default()
+                        },
+                    ),
+                ));
             }
 
             let arm_res = (|| -> Result<(), Syntax> {
@@ -506,10 +515,10 @@ impl Unifier {
             if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
                 match prev_schemes {
                     Some(old) => {
-                        self.module_schemes.insert(cap_sym, old);
+                        self.modules.insert(cap_sym, old);
                     }
                     None => {
-                        self.module_schemes.remove(&cap_sym);
+                        self.modules.remove(&cap_sym);
                     }
                 }
             }

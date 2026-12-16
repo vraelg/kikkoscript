@@ -11,7 +11,10 @@ use crate::{
         ty::{EffectRow, EffectTag, FieldRow, RowVarId, Scheme, TraitBound, Ty, TyVarId, VarKind},
     },
     compat::*,
-    compiler::syntax::Syntax,
+    compiler::{
+        interface::{ModuleId, PortableTypeExpr},
+        syntax::Syntax,
+    },
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
         tree::{ImplDecl, TraitDecl, TypeEffectTail, TypeExpr, SST},
@@ -22,15 +25,30 @@ use super::Unifier;
 
 const MAX_IMPL_SEARCH_DEPTH: usize = 16;
 
-/// How a resolved `impl` dictionary is accessed in lexical scope at runtime.
+/// How a resolved `impl` dictionary or boundary contract checker is accessed in
+/// lexical scope at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DictAccess {
     /// Local or top-level `impl` dictionary symbol (`__impl_Describe_0`).
     Local(UniqueSymbol),
-    /// Dictionary exported inside a module record (`mod_sym.__impl_Describe_0`).
-    ModuleField(UniqueSymbol, String),
-    /// Dictionary exported inside a nested submodule (`outer_sym.sub.__impl_Describe_0`).
-    NestedModuleField(UniqueSymbol, String, String),
+    /// Exported dictionary or contract checker accessed through an arbitrary-
+    /// depth module projection path (`root.seg_0.seg_1...field`).
+    ModulePath(UniqueSymbol, Vec<String>),
+}
+
+impl DictAccess {
+    /// Convenience constructor for a direct single-segment module export.
+    pub fn module_field(mod_sym: UniqueSymbol, field: String) -> Self {
+        DictAccess::ModulePath(mod_sym, vec![field])
+    }
+
+    /// Constructs an access path under `(root, prefix_segs)` ending at `field`.
+    pub fn with_prefix(root: UniqueSymbol, prefix_segs: &[String], field: String) -> Self {
+        let mut path = Vec::with_capacity(prefix_segs.len() + 1);
+        path.extend(prefix_segs.iter().cloned());
+        path.push(field);
+        DictAccess::ModulePath(root, path)
+    }
 }
 
 /// Compile-time recipe for constructing a trait dictionary record at runtime.
@@ -165,17 +183,20 @@ impl TraitPlan {
 /// Static definition of a declared single- or multi-parameter trait, optionally
 /// parameterized by an effect row variable (`trait Render a can e = do ... end`
 /// or `trait Accepts pat val can e = do ... end`).
+///
+/// Stored using [`PortableTypeExpr`] (free of parser-local [`SharedSymbol`]s)
+/// so definitions travel across separately compiled [`ModuleInterface`](crate::compiler::interface::ModuleInterface)s.
 #[derive(Debug, Clone)]
 pub(super) struct TraitDef {
     pub name: String,
-    pub params: Vec<SharedSymbol>,
-    pub effect_param: Option<SharedSymbol>,
-    pub methods: Vec<(String, Spanned<TypeExpr>)>,
+    pub param_count: usize,
+    pub has_effect_param: bool,
+    pub methods: Vec<(String, PortableTypeExpr)>,
 }
 
 /// How an `impl`'s sub-constraint (`where Render a can e`) specifies its effect row.
 #[derive(Debug, Clone)]
-pub(super) enum ConstraintEffect {
+pub enum ConstraintEffect {
     /// Non-effect-parameterized trait (`Describe a`).
     None,
     /// Effect-parameterized trait constrained to strictly pure impls (`Render a`).
@@ -206,6 +227,9 @@ pub(super) struct ImplDef {
     pub access: DictAccess,
     /// Stable export field name (`__impl_<Trait>_<n>`) for module re-exporting.
     pub dict_field_name: String,
+    /// Canonical defining origin `(ModuleId, dict_field_name)` used for diamond
+    /// re-export deduplication vs conflicting cross-module coherence rejection.
+    pub origin: (ModuleId, String),
 }
 
 /// Local given dictionary available inside a constrained `impl` or explicitly
@@ -358,16 +382,20 @@ impl Unifier {
                     eff_var: eff_var_id,
                 });
             }
+            let param_syms: Vec<SharedSymbol> = decl.params.iter().map(|(s, _)| *s).collect();
+            let eff_sym = decl.effect_param.as_ref().map(|(s, _)| *s);
+            let portable_sig =
+                PortableTypeExpr::from_type_expr(&m.ty.item, &param_syms, eff_sym);
             bound_schemes.push((m.sym.item, m.name.clone(), scheme));
-            method_defs.push((m.name.clone(), m.ty.clone()));
+            method_defs.push((m.name.clone(), portable_sig));
         }
 
         self.trait_defs.insert(
             decl.name.clone(),
             TraitDef {
                 name: decl.name.clone(),
-                params: decl.params.iter().map(|(s, _)| *s).collect(),
-                effect_param: decl.effect_param.as_ref().map(|(s, _)| *s),
+                param_count: decl.params.len(),
+                has_effect_param: decl.effect_param.is_some(),
                 methods: method_defs,
             },
         );
@@ -404,7 +432,7 @@ impl Unifier {
         })?;
 
         // Validate method names match the trait definition 1-to-1.
-        let sig_map: HashMap<&str, &Spanned<TypeExpr>> = trait_def
+        let sig_map: HashMap<&str, &PortableTypeExpr> = trait_def
             .methods
             .iter()
             .map(|(n, te)| (n.as_str(), te))
@@ -432,9 +460,9 @@ impl Unifier {
         }
 
         // Reject bare type-variable target (`impl Describe a`) which would overlap everything.
-        if trait_def.params.len() > 1 {
+        if trait_def.param_count > 1 {
             match &decl.target.item {
-                TypeExpr::Tuple(elems) if elems.len() == trait_def.params.len() => {
+                TypeExpr::Tuple(elems) if elems.len() == trait_def.param_count => {
                     if elems
                         .iter()
                         .all(|e| matches!(e.item, TypeExpr::Var(_) | TypeExpr::Wildcard))
@@ -474,7 +502,7 @@ impl Unifier {
                         &format!(
                             "Trait `{}` takes {} type parameters; write `impl {} for (T1, T2, ...)`",
                             decl.trait_name,
-                            trait_def.params.len(),
+                            trait_def.param_count,
                             decl.trait_name
                         ),
                         &decl.target.span,
@@ -517,8 +545,8 @@ impl Unifier {
             Vec<EffectTag>,
             Vec<SharedSymbol>,
             Option<usize>,
-        ) = match (&trait_def.effect_param, &decl.effect) {
-            (None, Some(_)) => {
+        ) = match (trait_def.has_effect_param, &decl.effect) {
+            (false, Some(_)) => {
                 return Err(Syntax::error(
                     &format!(
                         "Trait `{}` is not effect-parameterized; remove `can ...` from `impl` or declare `trait {} a can e`",
@@ -527,8 +555,8 @@ impl Unifier {
                     &decl.target.span,
                 ));
             }
-            (None, None) | (Some(_), None) => (Vec::new(), Vec::new(), None),
-            (Some(_), Some(eff_row)) => {
+            (false, None) | (true, None) => (Vec::new(), Vec::new(), None),
+            (true, Some(eff_row)) => {
                 let tags: Vec<EffectTag> = self
                     .resolve_effect_tag_names(&eff_row.tags, &decl.target.span)?
                     .into_iter()
@@ -554,12 +582,12 @@ impl Unifier {
                     &c.span,
                 ));
             };
-            if c.type_vars.len() != c_trait_def.params.len() {
+            if c.type_vars.len() != c_trait_def.param_count {
                 return Err(Syntax::error(
                     &format!(
                         "Trait `{}` in `impl` constraint takes {} type parameter(s), found {}",
                         c.trait_name,
-                        c_trait_def.params.len(),
+                        c_trait_def.param_count,
                         c.type_vars.len()
                     ),
                     &c.span,
@@ -578,8 +606,8 @@ impl Unifier {
                 };
                 p_idxs.push(p_idx);
             }
-            let c_eff = match (&c_trait_def.effect_param, &c.effect) {
-                (None, Some(_)) => {
+            let c_eff = match (c_trait_def.has_effect_param, &c.effect) {
+                (false, Some(_)) => {
                     return Err(Syntax::error(
                         &format!(
                             "Trait `{}` in `impl` constraint is not effect-parameterized",
@@ -588,9 +616,9 @@ impl Unifier {
                         &c.span,
                     ));
                 }
-                (None, None) => ConstraintEffect::None,
-                (Some(_), None) => ConstraintEffect::Pure,
-                (Some(_), Some(eff_row)) => match eff_row.tail {
+                (false, None) => ConstraintEffect::None,
+                (true, None) => ConstraintEffect::Pure,
+                (true, Some(eff_row)) => match eff_row.tail {
                     TypeEffectTail::Closed => {
                         let tags: Vec<EffectTag> = self
                             .resolve_effect_tag_names(&eff_row.tags, &c.span)?
@@ -738,7 +766,7 @@ impl Unifier {
             method_syms_map.insert(m_name.clone(), sym);
         }
 
-        let impl_skolem_eff: Option<EffectRow> = trait_def.effect_param.map(|_| {
+        let impl_skolem_eff: Option<EffectRow> = trait_def.has_effect_param.then(|| {
             let mut all_tags: BTreeSet<EffectTag> = impl_eff_tags.iter().cloned().collect();
             if let Some(e_idx) = effect_tail_var {
                 all_tags.insert(skolem_eff_tags[e_idx].clone());
@@ -748,6 +776,7 @@ impl Unifier {
 
         // Register the new `ImplDef` BEFORE checking bodies (enabling polymorphic
         // recursion on nested types like `Tree (Tree a)`).
+        let origin_mod = self.module_id.unwrap_or(ModuleId::LOCAL);
         let new_impl = ImplDef {
             trait_name: decl.trait_name.clone(),
             param_count: param_syms.len(),
@@ -758,6 +787,7 @@ impl Unifier {
             constraints: template_constraints.clone(),
             access: DictAccess::Local(decl.dict_sym),
             dict_field_name: decl.dict_field_name.clone(),
+            origin: (origin_mod, decl.dict_field_name.clone()),
         };
         self.impl_defs.push(new_impl);
 
@@ -797,30 +827,25 @@ impl Unifier {
         self.wanted_stack.push(Vec::new());
 
         let check_res: Result<(), Syntax> = (|| {
-            for (m_name, _m_span, m_expr) in &decl.methods {
-                let sig_te = sig_map[m_name.as_str()];
-                let mut m_scope = HashMap::new();
-                if trait_def.params.len() == 1 {
-                    m_scope.insert(trait_def.params[0], skolem_target.clone());
+            for (m_name, m_span, m_expr) in &decl.methods {
+                let sig_pte = sig_map[m_name.as_str()];
+                let param_tys: Vec<Ty> = if trait_def.param_count == 1 {
+                    vec![skolem_target.clone()]
                 } else if let Ty::Tuple(ref elems) = skolem_target {
-                    for (&psym, elem_ty) in trait_def.params.iter().zip(elems.iter()) {
-                        m_scope.insert(psym, elem_ty.clone());
-                    }
-                }
-                self.push_ann_scope(m_scope);
-                if let (Some(eff_sym), Some(sk_eff)) = (trait_def.effect_param, &impl_skolem_eff) {
+                    elems.clone()
+                } else {
+                    Vec::new()
+                };
+                let eff_rv = impl_skolem_eff.as_ref().map(|sk_eff| {
                     let bound_eff_rv = self.fresh_effect_row_var();
                     self.set_row_var(
                         bound_eff_rv,
                         super::RowVarState::LinkEffect(sk_eff.clone()),
                     );
-                    if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
-                        eff_scope.insert(eff_sym, bound_eff_rv);
-                    }
-                }
-                let expected_ty = self.resolve_type_expr(sig_te);
-                self.pop_ann_scope();
-                let expected_ty = expected_ty?;
+                    bound_eff_rv
+                });
+                let expected_ty =
+                    self.resolve_portable_type_expr(sig_pte, &param_tys, eff_rv, m_span)?;
 
                 if self.ty_needs_bidirectional(&expected_ty) {
                     self.check_expr(m_expr, &expected_ty, eff)?;
@@ -1102,7 +1127,7 @@ impl Unifier {
                     && self
                         .trait_defs
                         .get(trait_name)
-                        .is_some_and(|td| td.params.len() == elems.len())
+                        .is_some_and(|td| td.param_count == elems.len())
                     && elems
                         .iter()
                         .all(|e| matches!(e, Ty::Var(v_id) if gen_set.contains(v_id))) =>
@@ -1379,7 +1404,7 @@ impl Unifier {
     ) -> Result<bool, Syntax> {
         let accepts_def = self.trait_defs.get("Accepts").cloned();
         if let Some(ref td) = accepts_def {
-            if td.params.len() != 2 {
+            if td.param_count != 2 {
                 return Ok(false);
             }
         } else if !self.impl_defs.iter().any(|i| i.trait_name == "Accepts")
@@ -1389,7 +1414,7 @@ impl Unifier {
         }
         let accepts_has_eff = accepts_def
             .as_ref()
-            .map(|td| td.effect_param.is_some())
+            .map(|td| td.has_effect_param)
             .unwrap_or(true);
 
         let pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
@@ -1625,7 +1650,7 @@ impl Unifier {
         } else if self
             .trait_defs
             .get(&bound.trait_name)
-            .is_some_and(|td| td.effect_param.is_some())
+            .is_some_and(|td| td.has_effect_param)
         {
             Some(EffectRow::Empty)
         } else {
@@ -1650,12 +1675,12 @@ impl Unifier {
                             &c.span,
                         ));
                     };
-                    if c.type_vars.len() != tdef.params.len() {
+                    if c.type_vars.len() != tdef.param_count {
                         return Err(Syntax::error(
                             &format!(
                                 "Trait `{}` takes {} type parameter(s), found {}",
                                 c.trait_name,
-                                tdef.params.len(),
+                                tdef.param_count,
                                 c.type_vars.len()
                             ),
                             &c.span,
@@ -1675,8 +1700,8 @@ impl Unifier {
                         };
                         v_ids.push(v_id);
                     }
-                    let eff_var = match (&tdef.effect_param, &c.effect) {
-                        (None, Some(_)) => {
+                    let eff_var = match (tdef.has_effect_param, &c.effect) {
+                        (false, Some(_)) => {
                             return Err(Syntax::error(
                                 &format!(
                                     "Trait `{}` in type constraint is not effect-parameterized",
@@ -1685,8 +1710,8 @@ impl Unifier {
                                 &c.span,
                             ));
                         }
-                        (None, None) | (Some(_), None) => None,
-                        (Some(_), Some(eff_row)) => match eff_row.tail {
+                        (false, None) | (true, None) => None,
+                        (true, Some(eff_row)) => match eff_row.tail {
                             TypeEffectTail::OpenVar(ev_sym) if eff_row.tags.is_empty() => {
                                 let rv = if let Some(existing) = self
                                     .ann_eff_scopes
@@ -2090,7 +2115,7 @@ fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<
 /// Coherence overlap check: returns `true` if there exists ANY substitution of
 /// `a`'s parameters (`0..a_params`) and `b`'s parameters (`0..b_params`) that
 /// makes `a` and `b` equal (e.g. `Int` & `Int`, `[a]` & `[Int]`, `Tree a` & `Tree b`).
-fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: usize) -> bool {
+pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: usize) -> bool {
     let total = a_params + b_params;
     let mut subst: Vec<Option<Ty>> = vec![None; total];
 

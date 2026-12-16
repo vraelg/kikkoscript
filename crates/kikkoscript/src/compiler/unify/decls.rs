@@ -1,10 +1,13 @@
 use crate::{
     common::{
         span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, Scheme, Ty, VarKind},
+        ty::{EffectRow, EffectTag, FieldRow, RowVarId, Scheme, Ty, VarKind},
     },
     compat::*,
-    compiler::syntax::Syntax,
+    compiler::{
+        interface::{PortableEffectTail, PortableTypeExpr},
+        syntax::Syntax,
+    },
     construct::{
         symbol::UniqueSymbol,
         tree::{Base, HandleArmMatch, Pattern, TypeDecl, TypeDeclBody, TypeEffectTail, TypeExpr, SST},
@@ -142,12 +145,12 @@ impl Unifier {
                 })?;
                 match def {
                     TypeDef::Adt(adt) => {
-                        if args.len() != adt.params.len() {
+                        if args.len() != adt.param_count {
                             return Err(Syntax::error(
                                 &format!(
                                     "Type `{}` expects {} type argument(s), found {}",
                                     name,
-                                    adt.params.len(),
+                                    adt.param_count,
                                     args.len()
                                 ),
                                 &te.span,
@@ -160,12 +163,12 @@ impl Unifier {
                         Ok(Ty::Named(name.clone(), resolved))
                     }
                     TypeDef::Record(rec) => {
-                        if args.len() != rec.params.len() {
+                        if args.len() != rec.param_count {
                             return Err(Syntax::error(
                                 &format!(
                                     "Record `{}` expects {} type argument(s), found {}",
                                     name,
-                                    rec.params.len(),
+                                    rec.param_count,
                                     args.len()
                                 ),
                                 &te.span,
@@ -187,35 +190,32 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
-                        let mut scope = HashMap::new();
-                        for (param, ty) in rec.params.iter().zip(resolved.into_iter()) {
-                            scope.insert(*param, ty);
-                        }
                         self.alias_depth += 1;
-                        self.push_ann_scope(scope);
                         let res = (|| -> Result<Ty, Syntax> {
                             let mut map = BTreeMap::new();
                             for (fname, fte) in &rec.fields {
-                                map.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                                map.insert(
+                                    fname.clone(),
+                                    self.resolve_portable_type_expr(fte, &resolved, None, &te.span)?,
+                                );
                             }
                             Ok(Ty::Record(FieldRow::from_fields(map, None)))
                         })();
-                        self.pop_ann_scope();
                         self.alias_depth -= 1;
                         res
                     }
                     TypeDef::Alias {
-                        params,
+                        param_count,
                         target,
                         is_opaque,
                         ..
                     } => {
-                        if args.len() != params.len() {
+                        if args.len() != param_count {
                             return Err(Syntax::error(
                                 &format!(
                                     "Type alias `{}` expects {} type argument(s), found {}",
                                     name,
-                                    params.len(),
+                                    param_count,
                                     args.len()
                                 ),
                                 &te.span,
@@ -237,29 +237,24 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
-                        let mut scope = HashMap::new();
-                        for (param, ty) in params.iter().zip(resolved.into_iter()) {
-                            scope.insert(*param, ty);
-                        }
                         self.alias_depth += 1;
-                        self.push_ann_scope(scope);
-                        let res = self.resolve_type_expr(&target);
-                        self.pop_ann_scope();
+                        let res =
+                            self.resolve_portable_type_expr(&target, &resolved, None, &te.span);
                         self.alias_depth -= 1;
                         res
                     }
                     TypeDef::Contract {
-                        params,
+                        param_count,
                         base,
                         is_opaque,
                         ..
                     } => {
-                        if args.len() != params.len() {
+                        if args.len() != param_count {
                             return Err(Syntax::error(
                                 &format!(
                                     "Contract type `{}` expects {} type argument(s), found {}",
                                     name,
-                                    params.len(),
+                                    param_count,
                                     args.len()
                                 ),
                                 &te.span,
@@ -278,14 +273,9 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
-                        let mut scope = HashMap::new();
-                        for (param, ty) in params.iter().zip(resolved.into_iter()) {
-                            scope.insert(*param, ty);
-                        }
                         self.alias_depth += 1;
-                        self.push_ann_scope(scope);
-                        let res = self.resolve_type_expr(&base);
-                        self.pop_ann_scope();
+                        let res =
+                            self.resolve_portable_type_expr(&base, &resolved, None, &te.span);
                         self.alias_depth -= 1;
                         res
                     }
@@ -313,12 +303,12 @@ impl Unifier {
                             &c.span,
                         ));
                     };
-                    if c.type_vars.len() != tdef.params.len() {
+                    if c.type_vars.len() != tdef.param_count {
                         return Err(Syntax::error(
                             &format!(
                                 "Trait `{}` takes {} type parameter(s), found {}",
                                 c.trait_name,
-                                tdef.params.len(),
+                                tdef.param_count,
                                 c.type_vars.len()
                             ),
                             &c.span,
@@ -336,63 +326,412 @@ impl Unifier {
         }
     }
 
+    /// Lowers a [`SharedSymbol`]-free [`PortableTypeExpr`] (stored inside
+    /// [`TypeDef`] / [`TraitDef`] / [`ModuleInterface`](crate::compiler::interface::ModuleInterface))
+    /// into a unification [`Ty`], substituting `param_tys[i]` for `Var(i)` and
+    /// `eff_rv` for `OpenVar(0)`.
+    pub(super) fn resolve_portable_type_expr(
+        &mut self,
+        te: &PortableTypeExpr,
+        param_tys: &[Ty],
+        eff_rv: Option<RowVarId>,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let mut extra_vars: HashMap<u32, Ty> = HashMap::new();
+        let mut extra_effs: HashMap<u32, RowVarId> = HashMap::new();
+        if let Some(rv) = eff_rv {
+            extra_effs.insert(0, rv);
+        }
+        self.resolve_portable_type_expr_inner(
+            te,
+            param_tys,
+            &mut extra_vars,
+            &mut extra_effs,
+            span,
+        )
+    }
+
+    fn resolve_portable_type_expr_inner(
+        &mut self,
+        te: &PortableTypeExpr,
+        param_tys: &[Ty],
+        extra_vars: &mut HashMap<u32, Ty>,
+        extra_effs: &mut HashMap<u32, RowVarId>,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        if self.resolve_type_budget == 0 {
+            return Err(Syntax::error(
+                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                span,
+            ));
+        }
+        self.resolve_type_budget -= 1;
+        match te {
+            PortableTypeExpr::Unit => Ok(Ty::Unit),
+            PortableTypeExpr::Int => Ok(Ty::Int),
+            PortableTypeExpr::Float => Ok(Ty::Float),
+            PortableTypeExpr::Bool => Ok(Ty::Bool),
+            PortableTypeExpr::String => Ok(Ty::String),
+            PortableTypeExpr::Never => Ok(Ty::Never),
+            PortableTypeExpr::LitBool(b) => Ok(Ty::singleton_bool(*b)),
+            PortableTypeExpr::LitInt(n) => Ok(Ty::singleton_int(*n)),
+            PortableTypeExpr::LitString(s) => Ok(Ty::singleton_str(s.clone())),
+            PortableTypeExpr::LitKeyword(k) => Ok(Ty::singleton_keyword(k.clone())),
+            PortableTypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_portable_type_expr_inner(
+                inner, param_tys, extra_vars, extra_effs, span,
+            )?)),
+            PortableTypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
+            PortableTypeExpr::Var(idx) => {
+                if let Some(ty) = param_tys.get(*idx as usize) {
+                    return Ok(ty.clone());
+                }
+                Ok(extra_vars
+                    .entry(*idx)
+                    .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
+                    .clone())
+            }
+            PortableTypeExpr::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(self.resolve_portable_type_expr_inner(
+                        elem, param_tys, extra_vars, extra_effs, span,
+                    )?);
+                }
+                Ok(Ty::Tuple(out))
+            }
+            PortableTypeExpr::List(inner) => Ok(Ty::List(Box::new(
+                self.resolve_portable_type_expr_inner(
+                    inner, param_tys, extra_vars, extra_effs, span,
+                )?,
+            ))),
+            PortableTypeExpr::Record { fields, open } => {
+                let mut map = BTreeMap::new();
+                for (name, fty) in fields {
+                    map.insert(
+                        name.clone(),
+                        self.resolve_portable_type_expr_inner(
+                            fty, param_tys, extra_vars, extra_effs, span,
+                        )?,
+                    );
+                }
+                let tail = if *open {
+                    Some(self.fresh_field_row_var())
+                } else {
+                    None
+                };
+                Ok(Ty::Record(FieldRow::from_fields(map, tail)))
+            }
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                let arg_ty = self.resolve_portable_type_expr_inner(
+                    arg, param_tys, extra_vars, extra_effs, span,
+                )?;
+                let ret_ty = self.resolve_portable_type_expr_inner(
+                    ret, param_tys, extra_vars, extra_effs, span,
+                )?;
+                let eff_row = match effects {
+                    None => EffectRow::Empty,
+                    Some(eff_spec) => {
+                        let tags = self.resolve_effect_tag_names(&eff_spec.tags, span)?;
+                        let tail = match eff_spec.tail {
+                            PortableEffectTail::Closed => None,
+                            PortableEffectTail::OpenVar(eidx) => {
+                                let rv = *extra_effs
+                                    .entry(eidx)
+                                    .or_insert_with(|| self.fresh_effect_row_var());
+                                Some(rv)
+                            }
+                        };
+                        EffectRow::from_tags(tags, tail)
+                    }
+                };
+                Ok(Ty::Function {
+                    arg: Box::new(arg_ty),
+                    ret: Box::new(ret_ty),
+                    effect: eff_row,
+                })
+            }
+            PortableTypeExpr::Named(name, args)
+                if crate::common::ty::builtin_type_arity(name).is_some() =>
+            {
+                let expected = crate::common::ty::builtin_type_arity(name).unwrap_or(0);
+                if args.len() != expected {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Built-in type `{}` expects {} type argument(s), found {}",
+                            name,
+                            expected,
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_portable_type_expr_inner(
+                        a, param_tys, extra_vars, extra_effs, span,
+                    )?);
+                }
+                crate::common::ty::builtin_type_from_name(name, resolved).ok_or_else(|| {
+                    Syntax::error(&format!("Unknown built-in type `{}`", name), span)
+                })
+            }
+            PortableTypeExpr::Named(name, args) => {
+                let def = self.type_defs.get(name).cloned().ok_or_else(|| {
+                    Syntax::error(
+                        &format!(
+                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                            name, name, name
+                        ),
+                        span,
+                    )
+                })?;
+                match def {
+                    TypeDef::Adt(adt) => {
+                        if args.len() != adt.param_count {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    adt.param_count,
+                                    args.len()
+                                ),
+                                span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_portable_type_expr_inner(
+                                arg, param_tys, extra_vars, extra_effs, span,
+                            )?);
+                        }
+                        Ok(Ty::Named(name.clone(), resolved))
+                    }
+                    TypeDef::Record(rec) => {
+                        if args.len() != rec.param_count {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Record `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    rec.param_count,
+                                    args.len()
+                                ),
+                                span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_portable_type_expr_inner(
+                                arg, param_tys, extra_vars, extra_effs, span,
+                            )?);
+                        }
+                        if rec.is_opaque {
+                            return Ok(Ty::Named(name.clone(), resolved));
+                        }
+                        if self.alias_depth >= 32 {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                                    name, name
+                                ),
+                                span,
+                            ));
+                        }
+                        self.alias_depth += 1;
+                        let res = (|| -> Result<Ty, Syntax> {
+                            let mut map = BTreeMap::new();
+                            for (fname, fte) in &rec.fields {
+                                map.insert(
+                                    fname.clone(),
+                                    self.resolve_portable_type_expr(fte, &resolved, None, span)?,
+                                );
+                            }
+                            Ok(Ty::Record(FieldRow::from_fields(map, None)))
+                        })();
+                        self.alias_depth -= 1;
+                        res
+                    }
+                    TypeDef::Alias {
+                        param_count,
+                        target,
+                        is_opaque,
+                        ..
+                    } => {
+                        if args.len() != param_count {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type alias `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    param_count,
+                                    args.len()
+                                ),
+                                span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_portable_type_expr_inner(
+                                arg, param_tys, extra_vars, extra_effs, span,
+                            )?);
+                        }
+                        if is_opaque {
+                            return Ok(Ty::Named(name.clone(), resolved));
+                        }
+                        if self.alias_depth >= 32 {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                                    name, name
+                                ),
+                                span,
+                            ));
+                        }
+                        self.alias_depth += 1;
+                        let res = self.resolve_portable_type_expr(&target, &resolved, None, span);
+                        self.alias_depth -= 1;
+                        res
+                    }
+                    TypeDef::Contract {
+                        param_count,
+                        base,
+                        is_opaque,
+                        ..
+                    } => {
+                        if args.len() != param_count {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Contract type `{}` expects {} type argument(s), found {}",
+                                    name,
+                                    param_count,
+                                    args.len()
+                                ),
+                                span,
+                            ));
+                        }
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in args {
+                            resolved.push(self.resolve_portable_type_expr_inner(
+                                arg, param_tys, extra_vars, extra_effs, span,
+                            )?);
+                        }
+                        if is_opaque {
+                            return Ok(Ty::Named(name.clone(), resolved));
+                        }
+                        if self.alias_depth >= 32 {
+                            return Err(Syntax::error(
+                                &format!("Cyclic contract type `{}` detected", name),
+                                span,
+                            ));
+                        }
+                        self.alias_depth += 1;
+                        let res = self.resolve_portable_type_expr(&base, &resolved, None, span);
+                        self.alias_depth -= 1;
+                        res
+                    }
+                }
+            }
+            PortableTypeExpr::Union(members) => {
+                let mut resolved = Vec::with_capacity(members.len());
+                for m in members {
+                    resolved.push(self.resolve_portable_type_expr_inner(
+                        m, param_tys, extra_vars, extra_effs, span,
+                    )?);
+                }
+                Ok(Ty::union(resolved))
+            }
+            PortableTypeExpr::Intersection(members) => {
+                let mut resolved = Vec::with_capacity(members.len());
+                for m in members {
+                    resolved.push(self.resolve_portable_type_expr_inner(
+                        m, param_tys, extra_vars, extra_effs, span,
+                    )?);
+                }
+                Ok(Ty::intersection(resolved))
+            }
+            PortableTypeExpr::Constrained { constraints, ty } => {
+                for c in constraints {
+                    let Some(tdef) = self.trait_defs.get(&c.trait_name).cloned() else {
+                        return Err(Syntax::error(
+                            &format!("Unknown trait `{}` in type constraint", c.trait_name),
+                            span,
+                        ));
+                    };
+                    if c.type_vars.len() != tdef.param_count {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Trait `{}` takes {} type parameter(s), found {}",
+                                c.trait_name,
+                                tdef.param_count,
+                                c.type_vars.len()
+                            ),
+                            span,
+                        ));
+                    }
+                    for &tv in &c.type_vars {
+                        let _ = self.resolve_portable_type_expr_inner(
+                            &PortableTypeExpr::Var(tv),
+                            param_tys,
+                            extra_vars,
+                            extra_effs,
+                            span,
+                        )?;
+                    }
+                }
+                self.resolve_portable_type_expr_inner(ty, param_tys, extra_vars, extra_effs, span)
+            }
+        }
+    }
+
     /// If `name` is an unsealed `opaque type` alias or contract (i.e. we are
     /// currently inside its defining module), resolves and returns its
     /// underlying representation type. Returns `None` once sealed outside `mod`.
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
         let def = self.type_defs.get(name)?.clone();
+        let dummy_span = Span::point(&crate::common::Source::source(""), 0);
         match def {
             TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
-                if rec.params.len() != args.len() || self.alias_depth >= 32 {
+                if rec.param_count != args.len() || self.alias_depth >= 32 {
                     return None;
                 }
-                let mut scope = HashMap::new();
-                for (p, a) in rec.params.iter().zip(args.iter()) {
-                    scope.insert(*p, a.clone());
-                }
                 self.alias_depth += 1;
-                self.push_ann_scope(scope);
                 let res = (|| -> Result<Ty, Syntax> {
                     let mut map = BTreeMap::new();
                     for (fname, fte) in &rec.fields {
-                        map.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                        map.insert(
+                            fname.clone(),
+                            self.resolve_portable_type_expr(fte, args, None, &dummy_span)?,
+                        );
                     }
                     Ok(Ty::Record(FieldRow::from_fields(map, None)))
                 })()
                 .ok();
-                self.pop_ann_scope();
                 self.alias_depth -= 1;
                 return res;
             }
             _ => {}
         }
-        let (params, target) = match def {
+        let (param_count, target) = match def {
             TypeDef::Alias {
-                params,
+                param_count,
                 target,
                 is_opaque: true,
                 sealed: false,
-            } => (params, target),
+            } => (param_count, target),
             TypeDef::Contract {
-                params,
+                param_count,
                 base,
                 is_opaque: true,
                 sealed: false,
                 ..
-            } => (params, base),
+            } => (param_count, base),
             _ => return None,
         };
-        if params.len() != args.len() || self.alias_depth >= 32 {
+        if param_count != args.len() || self.alias_depth >= 32 {
             return None;
         }
-        let mut scope = HashMap::new();
-        for (p, a) in params.iter().zip(args.iter()) {
-            scope.insert(*p, a.clone());
-        }
         self.alias_depth += 1;
-        self.push_ann_scope(scope);
-        let res = self.resolve_type_expr(&target).ok();
-        self.pop_ann_scope();
+        let res = self
+            .resolve_portable_type_expr(&target, args, None, &dummy_span)
+            .ok();
         self.alias_depth -= 1;
         res
     }
@@ -400,30 +739,30 @@ impl Unifier {
     /// Returns `true` if `name` is an unsealed opaque alias/contract whose
     /// underlying type expression contains a union or closed effect row.
     pub(super) fn is_unsealed_bidirectional_opaque(&self, name: &str) -> bool {
-        fn te_needs_bidir(te: &TypeExpr) -> bool {
+        fn pte_needs_bidir(te: &PortableTypeExpr) -> bool {
             match te {
-                TypeExpr::Union(_)
-                | TypeExpr::Intersection(_)
-                | TypeExpr::Neg(_)
-                | TypeExpr::Never
-                | TypeExpr::LitBool(_)
-                | TypeExpr::LitInt(_)
-                | TypeExpr::LitString(_)
-                | TypeExpr::LitKeyword(_) => true,
-                TypeExpr::Function { arg, ret, effects } => {
+                PortableTypeExpr::Union(_)
+                | PortableTypeExpr::Intersection(_)
+                | PortableTypeExpr::Neg(_)
+                | PortableTypeExpr::Never
+                | PortableTypeExpr::LitBool(_)
+                | PortableTypeExpr::LitInt(_)
+                | PortableTypeExpr::LitString(_)
+                | PortableTypeExpr::LitKeyword(_) => true,
+                PortableTypeExpr::Function { arg, ret, effects } => {
                     matches!(
                         effects,
-                        Some(spec) if matches!(spec.tail, TypeEffectTail::Closed)
-                    ) || te_needs_bidir(&arg.item)
-                        || te_needs_bidir(&ret.item)
+                        Some(spec) if matches!(spec.tail, PortableEffectTail::Closed)
+                    ) || pte_needs_bidir(arg)
+                        || pte_needs_bidir(ret)
                 }
-                TypeExpr::Tuple(xs) => xs.iter().any(|x| te_needs_bidir(&x.item)),
-                TypeExpr::List(inner) => te_needs_bidir(&inner.item),
-                TypeExpr::Record { fields, .. } => {
-                    fields.iter().any(|(_, f)| te_needs_bidir(&f.item))
+                PortableTypeExpr::Tuple(xs) => xs.iter().any(pte_needs_bidir),
+                PortableTypeExpr::List(inner) => pte_needs_bidir(inner),
+                PortableTypeExpr::Record { fields, .. } => {
+                    fields.iter().any(|(_, f)| pte_needs_bidir(f))
                 }
-                TypeExpr::Named(_, args) => args.iter().any(|a| te_needs_bidir(&a.item)),
-                TypeExpr::Constrained { ty, .. } => te_needs_bidir(&ty.item),
+                PortableTypeExpr::Named(_, args) => args.iter().any(pte_needs_bidir),
+                PortableTypeExpr::Constrained { ty, .. } => pte_needs_bidir(ty),
                 _ => false,
             }
         }
@@ -433,15 +772,15 @@ impl Unifier {
                 is_opaque: true,
                 sealed: false,
                 ..
-            }) => te_needs_bidir(&target.item),
+            }) => pte_needs_bidir(target),
             Some(TypeDef::Contract {
                 base,
                 is_opaque: true,
                 sealed: false,
                 ..
-            }) => te_needs_bidir(&base.item),
+            }) => pte_needs_bidir(base),
             Some(TypeDef::Record(rec)) if rec.is_opaque && !rec.sealed => {
-                rec.fields.iter().any(|(_, f)| te_needs_bidir(&f.item))
+                rec.fields.iter().any(|(_, f)| pte_needs_bidir(f))
             }
             _ => false,
         }
@@ -449,73 +788,104 @@ impl Unifier {
 
     /// Collects the ordered boundary contract chain (outermost-base first) for
     /// a surface [`TypeExpr`], chasing transparent aliases and chained contracts.
-    ///
-    /// When `check_opaque` is `true` (value introduction: ascription, binding,
-    /// return, or ADT constructor), unsealed `opaque` contracts inside their
-    /// defining module are enforced. When `check_opaque` is `false` (parameter
-    /// consumption), `opaque` contracts are skipped so consumers of already-
-    /// validated opaque types remain pure `/ {}`.
     pub(super) fn contract_chain_for_type_expr(
         &self,
         te: &TypeExpr,
         check_opaque: bool,
     ) -> Vec<(String, DictAccess)> {
-        fn go(
-            u: &Unifier,
-            te: &TypeExpr,
-            check_opaque: bool,
-            depth: usize,
-            out: &mut Vec<(String, DictAccess)>,
-        ) {
-            if depth >= 8 {
-                return;
-            }
-            match te {
-                TypeExpr::Constrained { ty, .. } => go(u, &ty.item, check_opaque, depth + 1, out),
-                TypeExpr::Named(name, _) => match u.type_defs.get(name) {
-                    Some(TypeDef::Alias {
-                        is_opaque: false,
-                        target,
-                        ..
-                    }) => go(u, &target.item, check_opaque, depth + 1, out),
-                    Some(TypeDef::Contract {
-                        base,
-                        is_opaque,
-                        sealed,
-                        check_access,
-                        ..
-                    }) => {
-                        if *is_opaque && (!check_opaque || *sealed) {
-                            return;
-                        }
-                        go(u, &base.item, check_opaque, depth + 1, out);
-                        if !out.iter().any(|(n, _)| n == name) {
-                            out.push((name.clone(), check_access.clone()));
-                        }
-                    }
-                    Some(TypeDef::Record(rec)) => {
-                        if let Some((ref check_access, _)) = rec.contract {
-                            if rec.is_opaque && (!check_opaque || rec.sealed) {
-                                return;
-                            }
-                            if !out.iter().any(|(n, _)| n == name) {
-                                out.push((name.clone(), check_access.clone()));
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
         let mut out = Vec::new();
-        go(self, te, check_opaque, 0, &mut out);
+        match te {
+            TypeExpr::Constrained { ty, .. } => {
+                return self.contract_chain_for_type_expr(&ty.item, check_opaque);
+            }
+            TypeExpr::Named(name, _) => {
+                self.collect_contract_chain_by_name(name, check_opaque, 0, &mut out);
+            }
+            _ => {}
+        }
         out
     }
 
-    /// Returns the raw payload [`TypeExpr`] of a declared ADT constructor, if
-    /// `tag` belongs to an in-scope ADT and takes a payload.
-    pub(super) fn adt_ctor_payload_type_expr(&self, tag: &str) -> Option<Spanned<TypeExpr>> {
+    /// Collects the ordered boundary contract chain for a [`PortableTypeExpr`].
+    pub(super) fn contract_chain_for_portable_type_expr(
+        &self,
+        te: &PortableTypeExpr,
+        check_opaque: bool,
+    ) -> Vec<(String, DictAccess)> {
+        let mut out = Vec::new();
+        self.collect_contract_chain_portable(te, check_opaque, 0, &mut out);
+        out
+    }
+
+    fn collect_contract_chain_portable(
+        &self,
+        te: &PortableTypeExpr,
+        check_opaque: bool,
+        depth: usize,
+        out: &mut Vec<(String, DictAccess)>,
+    ) {
+        if depth >= 8 {
+            return;
+        }
+        match te {
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.collect_contract_chain_portable(ty, check_opaque, depth + 1, out);
+            }
+            PortableTypeExpr::Named(name, _) => {
+                self.collect_contract_chain_by_name(name, check_opaque, depth, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_contract_chain_by_name(
+        &self,
+        name: &str,
+        check_opaque: bool,
+        depth: usize,
+        out: &mut Vec<(String, DictAccess)>,
+    ) {
+        if depth >= 8 {
+            return;
+        }
+        match self.type_defs.get(name) {
+            Some(TypeDef::Alias {
+                is_opaque: false,
+                target,
+                ..
+            }) => self.collect_contract_chain_portable(target, check_opaque, depth + 1, out),
+            Some(TypeDef::Contract {
+                base,
+                is_opaque,
+                sealed,
+                check_access,
+                ..
+            }) => {
+                if *is_opaque && (!check_opaque || *sealed) {
+                    return;
+                }
+                self.collect_contract_chain_portable(base, check_opaque, depth + 1, out);
+                if !out.iter().any(|(n, _)| n == name) {
+                    out.push((name.to_string(), check_access.clone()));
+                }
+            }
+            Some(TypeDef::Record(rec)) => {
+                if let Some((ref check_access, _)) = rec.contract {
+                    if rec.is_opaque && (!check_opaque || rec.sealed) {
+                        return;
+                    }
+                    if !out.iter().any(|(n, _)| n == name) {
+                        out.push((name.to_string(), check_access.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the portable payload [`PortableTypeExpr`] of a declared ADT
+    /// constructor, if `tag` belongs to an in-scope ADT and takes a payload.
+    pub(super) fn adt_ctor_payload_type_expr(&self, tag: &str) -> Option<PortableTypeExpr> {
         let adt_name = self.ctor_to_adt.get(tag)?;
         match self.type_defs.get(adt_name) {
             Some(TypeDef::Adt(adt)) => adt.constructors.get(tag).cloned().flatten(),
@@ -539,7 +909,11 @@ impl Unifier {
                 let mut constructors = BTreeMap::new();
                 let mut ctor_order = Vec::with_capacity(variants.len());
                 for v in variants {
-                    constructors.insert(v.name.clone(), v.payload.clone());
+                    let portable = v
+                        .payload
+                        .as_ref()
+                        .map(|p| PortableTypeExpr::from_spanned(p, &td.params));
+                    constructors.insert(v.name.clone(), portable);
                     ctor_order.push(v.name.clone());
                     self.ctor_to_adt.insert(v.name.clone(), td.name.clone());
                 }
@@ -547,7 +921,7 @@ impl Unifier {
                     td.name.clone(),
                     TypeDef::Adt(AdtDef {
                         name: td.name.clone(),
-                        params: td.params.clone(),
+                        param_count: td.params.len(),
                         constructors,
                         ctor_order,
                         is_opaque: td.is_opaque,
@@ -559,8 +933,8 @@ impl Unifier {
                 self.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Alias {
-                        params: td.params.clone(),
-                        target: target.clone(),
+                        param_count: td.params.len(),
+                        target: PortableTypeExpr::from_spanned(target, &td.params),
                         is_opaque: td.is_opaque,
                         sealed: false,
                     },
@@ -575,8 +949,8 @@ impl Unifier {
                 self.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Contract {
-                        params: td.params.clone(),
-                        base: base.clone(),
+                        param_count: td.params.len(),
+                        base: PortableTypeExpr::from_spanned(base, &td.params),
                         is_opaque: td.is_opaque,
                         sealed: false,
                         check_access: DictAccess::Local(*check_sym),
@@ -586,12 +960,16 @@ impl Unifier {
                 );
             }
             TypeDeclBody::Record { fields, contract } => {
+                let portable_fields = fields
+                    .iter()
+                    .map(|(k, fte)| (k.clone(), PortableTypeExpr::from_spanned(fte, &td.params)))
+                    .collect();
                 self.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Record(super::RecordDef {
                         name: td.name.clone(),
-                        params: td.params.clone(),
-                        fields: fields.clone(),
+                        param_count: td.params.len(),
+                        fields: portable_fields,
                         is_opaque: td.is_opaque,
                         sealed: false,
                         contract: contract.as_ref().map(|c| {
@@ -940,23 +1318,17 @@ impl Unifier {
                 span,
             ));
         }
-        let mut fresh_args = Vec::with_capacity(rec.params.len());
-        let mut scope = HashMap::new();
-        for &param in &rec.params {
-            let v = self.fresh_ty_var(VarKind::Any);
-            fresh_args.push(v.clone());
-            scope.insert(param, v);
+        let mut fresh_args = Vec::with_capacity(rec.param_count);
+        for _ in 0..rec.param_count {
+            fresh_args.push(self.fresh_ty_var(VarKind::Any));
         }
-        self.push_ann_scope(scope);
         let mut field_map = BTreeMap::new();
-        let res = (|| -> Result<(), Syntax> {
-            for (fname, fte) in &rec.fields {
-                field_map.insert(fname.clone(), self.resolve_type_expr(fte)?);
-            }
-            Ok(())
-        })();
-        self.pop_ann_scope();
-        res?;
+        for (fname, fte) in &rec.fields {
+            field_map.insert(
+                fname.clone(),
+                self.resolve_portable_type_expr(fte, &fresh_args, None, span)?,
+            );
+        }
         let struct_ty = Ty::Record(FieldRow::from_fields(field_map.clone(), None));
         let result_ty = if rec.is_opaque {
             Ty::Named(rec.name.clone(), fresh_args)
@@ -996,22 +1368,16 @@ impl Unifier {
                 span,
             ));
         }
-        let mut param_tys = Vec::with_capacity(adt.params.len());
-        let mut scope = HashMap::new();
-        for &p in &adt.params {
-            let fresh = self.fresh_ty_var(VarKind::Any);
-            scope.insert(p, fresh.clone());
-            param_tys.push(fresh);
+        let mut param_tys = Vec::with_capacity(adt.param_count);
+        for _ in 0..adt.param_count {
+            param_tys.push(self.fresh_ty_var(VarKind::Any));
         }
         let payload_opt = adt.constructors.get(tag).cloned().flatten();
         let is_nullary = payload_opt.is_none();
-        self.push_ann_scope(scope);
         let payload_ty = match payload_opt {
-            Some(te) => self.resolve_type_expr(&te),
-            None => Ok(Ty::Unit),
+            Some(te) => self.resolve_portable_type_expr(&te, &param_tys, None, span)?,
+            None => Ty::Unit,
         };
-        self.pop_ann_scope();
-        let payload_ty = payload_ty?;
         Ok(Some((
             payload_ty,
             Ty::Named(adt.name, param_tys),
@@ -1035,31 +1401,24 @@ impl Unifier {
         if adt.is_opaque && adt.sealed {
             return None;
         }
-        if adt.params.len() != type_args.len() {
+        if adt.param_count != type_args.len() {
             return None;
         }
-        let mut scope = HashMap::new();
-        for (&p, ty) in adt.params.iter().zip(type_args.iter()) {
-            scope.insert(p, ty.clone());
-        }
-        self.push_ann_scope(scope);
+        let dummy_span = Span::point(&crate::common::Source::source(""), 0);
         let mut out = Vec::with_capacity(adt.ctor_order.len());
         for ctor_name in &adt.ctor_order {
             let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
             let is_nullary = payload_opt.is_none();
             let payload_ty = match payload_opt {
-                Some(te) => match self.resolve_type_expr(&te) {
+                Some(te) => match self.resolve_portable_type_expr(&te, type_args, None, &dummy_span)
+                {
                     Ok(t) => self.resolve_ty(&t),
-                    Err(_) => {
-                        self.pop_ann_scope();
-                        return None;
-                    }
+                    Err(_) => return None,
                 },
                 None => Ty::Unit,
             };
             out.push((ctor_name.clone(), payload_ty, is_nullary));
         }
-        self.pop_ann_scope();
         Some(out)
     }
 
@@ -1082,7 +1441,9 @@ pub(super) fn is_non_expansive(
             | Base::Label(_, _)
             | Base::EffectAlias(_, _)
             | Base::Builtin(_)
-            | Base::Trait(_) => true,
+            | Base::Trait(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => true,
             Base::Effect(_, _) | Base::DeclareMut(_, _) | Base::MutAssign(_, _) => false,
             Base::Impl(decl) => decl
                 .methods

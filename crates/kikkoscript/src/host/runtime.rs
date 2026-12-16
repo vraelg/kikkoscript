@@ -13,9 +13,11 @@ use crate::{
         span::Span,
     },
     compat::*,
-    compiler::{compile_ast, compile_ast_checked_with_globals_and_effects},
     kernel::Exit,
-    prelude::{build_module_ast_with_full_options, build_source_ast_with_full_options},
+    prelude::{
+        check_source_with_full_options, compile_module_with_full_options,
+        compile_source_with_full_options,
+    },
     vm::{
         fiber::{Fiber, ResumeSignal, Step},
         trace::Trace,
@@ -79,24 +81,18 @@ impl<'a> Host<'a> {
     /// repeatedly via [`Host::run_bytecode`].
     pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<HostBytecode, HostError> {
         let names = self.global_names();
-        let (ast, symbols) = build_source_ast_with_full_options(
+        let (lambda, inferred) = compile_source_with_full_options(
             Arc::clone(&source),
             self.use_prelude,
             self.allow_macros,
+            self.typecheck,
             &names,
+            &self.global_tys,
+            &self.effect_sigs,
         )?;
-        let lambda = if self.typecheck {
-            let (lam, inferred) = compile_ast_checked_with_globals_and_effects(
-                ast,
-                symbols,
-                &self.global_tys,
-                &self.effect_sigs,
-            )?;
+        if let Some(inferred) = inferred {
             self.verify_strict_effects(&inferred, &source)?;
-            lam
-        } else {
-            compile_ast(ast, symbols)?
-        };
+        }
         Ok(HostBytecode {
             lambda,
             expected_globals: names,
@@ -110,15 +106,11 @@ impl<'a> Host<'a> {
         source: Arc<Source>,
     ) -> Result<crate::common::ty::InferredType, HostError> {
         let names = self.global_names();
-        let (ast, symbols) = build_source_ast_with_full_options(
+        let (inferred, _) = check_source_with_full_options(
             Arc::clone(&source),
             self.use_prelude,
             self.allow_macros,
             &names,
-        )?;
-        let (_, inferred) = compile_ast_checked_with_globals_and_effects(
-            ast,
-            symbols,
             &self.global_tys,
             &self.effect_sigs,
         )?;
@@ -143,20 +135,19 @@ impl<'a> Host<'a> {
     /// registered global bindings.
     pub fn compile_module_bytecode(&self, module: &Module) -> Result<HostBytecode, HostError> {
         let names = self.global_names();
-        let (ast, symbols) =
-            build_module_ast_with_full_options(module, self.use_prelude, self.allow_macros, &names)?;
-        let lambda = if self.typecheck {
-            let (lam, inferred) = compile_ast_checked_with_globals_and_effects(
-                ast,
-                symbols,
-                &self.global_tys,
-                &self.effect_sigs,
-            )?;
+        let (lambda, inferred) = compile_module_with_full_options(
+            module,
+            self.use_prelude,
+            self.allow_macros,
+            self.typecheck,
+            &names,
+            &self.global_tys,
+            &self.effect_sigs,
+            None,
+        )?;
+        if let Some(inferred) = inferred {
             self.verify_strict_effects(&inferred, module.source())?;
-            lam
-        } else {
-            compile_ast(ast, symbols)?
-        };
+        }
         Ok(HostBytecode {
             lambda,
             expected_globals: names,

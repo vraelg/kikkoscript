@@ -694,10 +694,15 @@ fn needs_space_between(
         return true;
     }
 
-    // Tight unary `-` (`-1`, `-x`, `(-42)`), except before `:keyword` because
-    // `-:` would re-lex as a merged operator token.
+    // Tight unary `-` (`-1`, `-x`, `(-42)`), except before `:keyword`, `/regex/`,
+    // or `#{set}` where `-:`, `-/`, or `-#` would re-lex as a merged operator.
     if prev_was_unary_minus
-        && !matches!(&curr.token, Token::Lit(crate::common::lit::Lit::Keyword(_)))
+        && !matches!(
+            &curr.token,
+            Token::Lit(
+                crate::common::lit::Lit::Keyword(_) | crate::common::lit::Lit::Regex(_)
+            ) | Token::Open(Delim::Set)
+        )
     {
         return false;
     }

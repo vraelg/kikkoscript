@@ -30,10 +30,14 @@ use crate::{
         ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind},
     },
     compat::*,
-    compiler::{hoist::HoistMeta, syntax::Syntax},
+    compiler::{
+        hoist::HoistMeta,
+        interface::{ModuleId, PortableTypeExpr},
+        syntax::Syntax,
+    },
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
-        tree::{Base, TypeExpr, SST},
+        tree::{Base, SST},
     },
 };
 
@@ -42,10 +46,12 @@ mod decls;
 mod hybrid;
 mod infer;
 mod infer_effects;
+mod interface_bridge;
 mod solve;
 mod traits;
 
-pub use traits::{ContractKind, DictAccess, DictExpr, ImplElabInfo, TraitPlan};
+pub(crate) use interface_bridge::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec};
+pub use traits::{ConstraintEffect, ContractKind, DictAccess, DictExpr, ImplElabInfo, TraitPlan};
 
 use decls::collect_bound_schemes;
 use traits::{ActiveSelfImpl, GivenDict, ImplDef, ModuleTraitExports, TraitDef, WantedConstraint};
@@ -69,11 +75,92 @@ fn collect_wrapper_param_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueS
     }
 }
 
+fn collect_scheme_row_var_kinds(
+    ty: &Ty,
+    field_rvs: &mut HashSet<RowVarId>,
+    eff_rvs: &mut HashSet<RowVarId>,
+) {
+    fn walk_field(
+        row: &FieldRow,
+        field_rvs: &mut HashSet<RowVarId>,
+        eff_rvs: &mut HashSet<RowVarId>,
+    ) {
+        match row {
+            FieldRow::Empty => {}
+            FieldRow::Var(rv) => {
+                field_rvs.insert(*rv);
+            }
+            FieldRow::Extend { ty, tail, .. } => {
+                collect_scheme_row_var_kinds(ty, field_rvs, eff_rvs);
+                walk_field(tail, field_rvs, eff_rvs);
+            }
+        }
+    }
+    fn walk_eff(row: &EffectRow, eff_rvs: &mut HashSet<RowVarId>) {
+        match row {
+            EffectRow::Empty => {}
+            EffectRow::Var(rv) => {
+                eff_rvs.insert(*rv);
+            }
+            EffectRow::Extend { tail, .. } => walk_eff(tail, eff_rvs),
+        }
+    }
+    match ty {
+        Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+            for x in xs {
+                collect_scheme_row_var_kinds(x, field_rvs, eff_rvs);
+            }
+        }
+        Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => {
+            collect_scheme_row_var_kinds(e, field_rvs, eff_rvs);
+        }
+        Ty::Map(k, v) => {
+            collect_scheme_row_var_kinds(k, field_rvs, eff_rvs);
+            collect_scheme_row_var_kinds(v, field_rvs, eff_rvs);
+        }
+        Ty::Function { arg, ret, effect } => {
+            collect_scheme_row_var_kinds(arg, field_rvs, eff_rvs);
+            collect_scheme_row_var_kinds(ret, field_rvs, eff_rvs);
+            walk_eff(effect, eff_rvs);
+        }
+        Ty::EffectHandle { arg, ret, .. } => {
+            collect_scheme_row_var_kinds(arg, field_rvs, eff_rvs);
+            collect_scheme_row_var_kinds(ret, field_rvs, eff_rvs);
+        }
+        Ty::Record(row) | Ty::Variant(row) => walk_field(row, field_rvs, eff_rvs),
+        _ => {}
+    }
+}
+
+/// Arbitrary-depth static export table for a statically known module binding
+/// (inline `mod do ... end`, file module, `HostModule`, or separately compiled
+/// [`ModuleInterface`](crate::compiler::interface::ModuleInterface)).
+#[derive(Debug, Clone, Default)]
+struct ModuleExports {
+    pub schemes: HashMap<String, Scheme>,
+    pub traits: ModuleTraitExports,
+    pub nested: HashMap<String, ModuleExports>,
+}
+
+/// Per-imported-module substitution context preserving sharing of unquantified
+/// module-level free variables (e.g. `prelude`'s `State-Get`/`State-Put` state
+/// parameter or a module's top-level `mut` cell) across all exports of that
+/// module instance while still refreshing quantified variables per scheme.
+#[derive(Debug, Default)]
+struct ModuleImportCtx {
+    pub free_ty: HashMap<TyVarId, Ty>,
+    pub free_field_row: HashMap<RowVarId, RowVarId>,
+    pub free_eff_row: HashMap<RowVarId, RowVarId>,
+    pub free_var_kinds: BTreeMap<TyVarId, VarKind>,
+    pub free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
+    pub free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
+}
+
 #[derive(Debug, Clone)]
 struct AdtDef {
     name: String,
-    params: Vec<SharedSymbol>,
-    constructors: BTreeMap<String, Option<Spanned<TypeExpr>>>,
+    param_count: usize,
+    constructors: BTreeMap<String, Option<PortableTypeExpr>>,
     ctor_order: Vec<String>,
     is_opaque: bool,
     sealed: bool,
@@ -82,8 +169,8 @@ struct AdtDef {
 #[derive(Debug, Clone)]
 struct RecordDef {
     name: String,
-    params: Vec<SharedSymbol>,
-    fields: Vec<(String, Spanned<TypeExpr>)>,
+    param_count: usize,
+    fields: Vec<(String, PortableTypeExpr)>,
     is_opaque: bool,
     sealed: bool,
     contract: Option<(DictAccess, String)>,
@@ -94,14 +181,14 @@ enum TypeDef {
     Adt(AdtDef),
     Record(RecordDef),
     Alias {
-        params: Vec<SharedSymbol>,
-        target: Spanned<TypeExpr>,
+        param_count: usize,
+        target: PortableTypeExpr,
         is_opaque: bool,
         sealed: bool,
     },
     Contract {
-        params: Vec<SharedSymbol>,
-        base: Spanned<TypeExpr>,
+        param_count: usize,
+        base: PortableTypeExpr,
         is_opaque: bool,
         sealed: bool,
         check_access: DictAccess,
@@ -180,14 +267,19 @@ pub struct Unifier {
     hybrid_check_depth: usize,
     level: usize,
     next_effect_id: u64,
+    /// When compiling a standalone module unit, its content-addressed [`ModuleId`]
+    /// used to derive deterministic cross-module `EffectTag` IDs (`>= 1u64 << 63`)
+    /// and tag exported `impl` origins for diamond deduplication.
+    module_id: Option<ModuleId>,
+    /// Monotonic per-module effect declaration index mixed with `module_id`.
+    local_effect_counter: u64,
     next_skolem_id: u64,
     unify_steps: usize,
     /// Lexical type environment mapping hoisted `UniqueSymbol`s to polymorphic schemes.
     env: HashMap<UniqueSymbol, Scheme>,
-    /// Polymorphic export schemes for statically known `mod { ... }` bindings.
-    module_schemes: HashMap<UniqueSymbol, HashMap<String, Scheme>>,
-    /// Nested submodule export schemes (`outer.inner`).
-    nested_module_schemes: HashMap<UniqueSymbol, HashMap<String, HashMap<String, Scheme>>>,
+    /// Arbitrary-depth static export tables (schemes, traits, impls, types,
+    /// contracts, and nested submodules) for statically known module bindings.
+    modules: HashMap<UniqueSymbol, ModuleExports>,
     /// `std.map` nested-path combinator symbols (`1 = map-get-in`, `2 = map-assoc-in`,
     /// `3 = map-update-in`) for sound static nested-map peeling in `infer_call`.
     std_map_path_fns: HashMap<UniqueSymbol, u8>,
@@ -257,10 +349,6 @@ pub struct Unifier {
     next_synthetic_sym: usize,
     /// Output compile-time dictionary elaboration plan consumed by `elaborate.rs`.
     trait_plan: TraitPlan,
-    /// Trait and impl exports for statically known `mod { ... }` bindings.
-    module_traits: HashMap<UniqueSymbol, ModuleTraitExports>,
-    /// Nested submodule trait and impl exports (`outer.inner`).
-    nested_module_traits: HashMap<UniqueSymbol, HashMap<String, ModuleTraitExports>>,
     /// Tracks `(span_key, ty_var)` for bare `Lit::Decimal` literals so
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
@@ -343,11 +431,12 @@ impl Unifier {
             hybrid_check_depth: 0,
             level: 0,
             next_effect_id: 100,
+            module_id: None,
+            local_effect_counter: 0,
             next_skolem_id: 1,
             unify_steps: 0,
             env: HashMap::new(),
-            module_schemes: HashMap::new(),
-            nested_module_schemes: HashMap::new(),
+            modules: HashMap::new(),
             std_map_path_fns: HashMap::new(),
             prelude_not_sym: None,
             std_root_sym: None,
@@ -377,8 +466,6 @@ impl Unifier {
             next_constraint_id: 0,
             next_synthetic_sym: meta.next_unique_id + 1,
             trait_plan: TraitPlan::default(),
-            module_traits: HashMap::new(),
-            nested_module_traits: HashMap::new(),
             decimal_lit_vars: Vec::new(),
             field_access_sites: Vec::new(),
             mut_sym_contracts: HashMap::new(),
@@ -548,7 +635,13 @@ impl Unifier {
                                         let sch = unifier.template_ty_to_scheme(fty);
                                         field_schemes.insert(fname.clone(), sch);
                                     }
-                                    unifier.module_schemes.insert(sym, field_schemes);
+                                    unifier.modules.insert(
+                                        sym,
+                                        ModuleExports {
+                                            schemes: field_schemes,
+                                            ..ModuleExports::default()
+                                        },
+                                    );
                                 }
                             }
                             let scheme = unifier.template_ty_to_scheme(template_ty);
@@ -556,13 +649,22 @@ impl Unifier {
                         }
                         if let Some((env_param_name, scheme_map)) = env_schemes {
                             if name == env_param_name && !scheme_map.is_empty() {
+                                let mut import_ctx = ModuleImportCtx::default();
                                 let imported: Vec<(String, Scheme)> = scheme_map
                                     .iter()
                                     .map(|(fname, ext_sch)| {
-                                        (fname.clone(), unifier.import_scheme(ext_sch))
+                                        (
+                                            fname.clone(),
+                                            unifier.import_scheme_with_ctx(ext_sch, &mut import_ctx),
+                                        )
                                     })
                                     .collect();
-                                unifier.module_schemes.entry(sym).or_default().extend(imported);
+                                unifier
+                                    .modules
+                                    .entry(sym)
+                                    .or_default()
+                                    .schemes
+                                    .extend(imported);
                             }
                         }
                     }
@@ -632,67 +734,6 @@ impl Unifier {
         unifier.collect_decimal_float_spans()
     }
 
-    /// Builds a reusable post-prelude [`Unifier`] baseline so repeated
-    /// type-checks (such as `kk test` / doctests) only check the user snippet
-    /// instead of re-checking all of `prelude.kk` on every invocation.
-    #[cfg(feature = "std")]
-    pub(crate) fn prelude_baseline(
-        prelude_sst: &Spanned<SST>,
-        meta: &HoistMeta,
-    ) -> Result<(Unifier, EffectRow), Syntax> {
-        let mut unifier = Unifier::new(meta);
-        let root_eff = unifier.fresh_effect_row();
-        unifier.level += 1;
-        let _ = unifier.infer(prelude_sst, &root_eff)?;
-        unifier.level -= 1;
-        unifier.default_fractional_vars_above(0);
-        let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
-        let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
-        unifier.wanted_stack.push(Vec::new());
-        // Reset per-run counters and decimal tracking so each user suffix
-        // starts with a full step budget and clean span set.
-        unifier.unify_steps = 0;
-        unifier.decimal_lit_vars.clear();
-        unifier.field_access_sites.clear();
-        unifier.in_root_block = true;
-        Ok((unifier, root_eff))
-    }
-
-    /// Incrementally type-checks a user `SST` suffix against a cloned
-    /// post-prelude [`Unifier`] baseline, returning both the inferred type and
-    /// any `Lit::Decimal` span keys resolved to `Ty::Float`.
-    #[cfg(feature = "std")]
-    pub(crate) fn check_suffix(
-        &mut self,
-        user_sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        root_eff: &EffectRow,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
-        for &m in &meta.mutable_symbols {
-            self.mutable_symbols.insert(m);
-        }
-        for (&sym, name) in &meta.symbol_names {
-            self.symbol_names.entry(sym).or_insert_with(|| name.clone());
-        }
-        if meta.next_unique_id + 1 > self.next_synthetic_sym {
-            self.next_synthetic_sym = meta.next_unique_id + 1;
-        }
-        self.in_root_block = true;
-        self.level += 1;
-        let ty = self.infer(user_sst, root_eff)?;
-        self.level -= 1;
-
-        let scheme = self.generalize_checked(&ty, &user_sst.span)?;
-        self.default_fractional_vars_above(0);
-        let top_wanted = self.wanted_stack.pop().unwrap_or_default();
-        let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
-        let float_spans = self.collect_decimal_float_spans();
-        let resolved_eff = self.resolve_effect_row(root_eff);
-        let (effects, _) = resolved_eff.flatten();
-
-        Ok((InferredType { scheme, effects }, float_spans))
-    }
-
     /// Resolves every binding currently in `self.env` to a clean, display-ready
     /// [`Scheme`] for editor hover and symbol inspection.
     pub(crate) fn resolved_env(&self) -> HashMap<UniqueSymbol, Scheme> {
@@ -733,10 +774,17 @@ impl Unifier {
         (inferred, env, side_table)
     }
 
-    /// Imports a standalone [`Scheme`] created by another [`Unifier`] instance,
-    /// allocating fresh local type/row variables (preserving [`VarKind`] and
-    /// homogeneous row constraints) and re-generalizing cleanly.
-    fn import_scheme(&mut self, ext: &Scheme) -> Scheme {
+    /// Imports a standalone [`Scheme`] created by another [`Unifier`] instance
+    /// using a shared per-module [`ModuleImportCtx`] so quantified variables in
+    /// `ext.ty_vars`/`ext.row_vars` stay polymorphic (with `trait_bounds`,
+    /// `VarKind`, `homogeneous_rows`, and `lacks_rows` preserved), while any
+    /// unquantified module-shared free variables stay monomorphic and linked
+    /// across every export of the same module instance.
+    fn import_scheme_with_ctx(
+        &mut self,
+        ext: &Scheme,
+        ctx: &mut ModuleImportCtx,
+    ) -> Scheme {
         self.level += 1;
         let mut ty_map: HashMap<TyVarId, Ty> = HashMap::new();
         for &(id, kind) in &ext.ty_vars {
@@ -744,15 +792,50 @@ impl Unifier {
         }
         let mut field_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
         let mut eff_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
+        let mut bound_eff_vars: HashSet<RowVarId> = HashSet::new();
+        for b in &ext.trait_bounds {
+            if let Some(ev) = b.eff_var {
+                bound_eff_vars.insert(ev);
+            }
+        }
+        let mut ext_field_rvs: HashSet<RowVarId> = HashSet::new();
+        let mut ext_eff_rvs: HashSet<RowVarId> = HashSet::new();
+        collect_scheme_row_var_kinds(&ext.ty, &mut ext_field_rvs, &mut ext_eff_rvs);
+        for (rv, _) in &ext.homogeneous_rows {
+            ext_field_rvs.insert(*rv);
+        }
+        for (rv, _) in &ext.lacks_rows {
+            ext_field_rvs.insert(*rv);
+        }
+        for &rv in &ext.row_vars {
+            if ext_field_rvs.contains(&rv) {
+                field_row_map.entry(rv).or_insert_with(|| self.fresh_field_row_var());
+            } else if ext_eff_rvs.contains(&rv) || bound_eff_vars.contains(&rv) {
+                eff_row_map.entry(rv).or_insert_with(|| self.fresh_effect_row_var());
+            }
+        }
         for (rv, elem_ty) in &ext.homogeneous_rows {
-            let refreshed_elem = self.refresh_template_ty(
+            let refreshed_elem = self.refresh_scheme_ty(
                 elem_ty,
                 &mut ty_map,
                 &mut field_row_map,
                 &mut eff_row_map,
+                ctx,
             );
-            let fresh_rv = self.fresh_homogeneous_field_row_var(refreshed_elem);
-            field_row_map.insert(*rv, fresh_rv);
+            let fresh_rv = *field_row_map
+                .entry(*rv)
+                .or_insert_with(|| self.fresh_field_row_var());
+            if let RowVarState::UnboundField { level, lacks, .. } = self.row_vars[fresh_rv.0].clone()
+            {
+                self.set_row_var(
+                    fresh_rv,
+                    RowVarState::UnboundField {
+                        level,
+                        homogeneous: Some(refreshed_elem),
+                        lacks,
+                    },
+                );
+            }
         }
         for (rv, lacks) in &ext.lacks_rows {
             let fresh_rv = *field_row_map
@@ -776,11 +859,12 @@ impl Unifier {
                 );
             }
         }
-        let instantiated = self.refresh_template_ty(
+        let instantiated = self.refresh_scheme_ty(
             &ext.ty,
             &mut ty_map,
             &mut field_row_map,
             &mut eff_row_map,
+            ctx,
         );
         let imported_bounds: Vec<crate::common::ty::TraitBound> = ext
             .trait_bounds
@@ -793,9 +877,11 @@ impl Unifier {
                     };
                     remapped_vars.push(fresh_v);
                 }
-                let remapped_eff = bound
-                    .eff_var
-                    .map(|ev| *eff_row_map.entry(ev).or_insert_with(|| self.fresh_effect_row_var()));
+                let remapped_eff = bound.eff_var.map(|ev| {
+                    *eff_row_map
+                        .entry(ev)
+                        .or_insert_with(|| self.fresh_effect_row_var())
+                });
                 Some(crate::common::ty::TraitBound {
                     trait_name: bound.trait_name.clone(),
                     ty_vars: remapped_vars,
@@ -814,6 +900,232 @@ impl Unifier {
         }
         scheme.trait_bounds = imported_bounds;
         scheme
+    }
+
+    fn alloc_free_ty_var(&mut self, id: TyVarId, ctx: &mut ModuleImportCtx) -> Ty {
+        if let Some(existing) = ctx.free_ty.get(&id) {
+            return existing.clone();
+        }
+        let kind = ctx.free_var_kinds.get(&id).copied().unwrap_or(VarKind::Any);
+        let outer_level = self.level.saturating_sub(1);
+        let fresh_id = TyVarId(self.ty_vars.len());
+        self.ty_vars.push(TyVarState::Unbound {
+            level: outer_level,
+            kind,
+        });
+        let ty = Ty::Var(fresh_id);
+        ctx.free_ty.insert(id, ty.clone());
+        ty
+    }
+
+    fn alloc_free_field_row_var(
+        &mut self,
+        id: RowVarId,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+        ctx: &mut ModuleImportCtx,
+    ) -> RowVarId {
+        if let Some(&existing) = ctx.free_field_row.get(&id) {
+            return existing;
+        }
+        let outer_level = self.level.saturating_sub(1);
+        let lacks = ctx.free_lacks_rows.get(&id).cloned().unwrap_or_default();
+        let fresh_id = RowVarId(self.row_vars.len());
+        self.row_vars.push(RowVarState::UnboundField {
+            level: outer_level,
+            homogeneous: None,
+            lacks: lacks.clone(),
+        });
+        ctx.free_field_row.insert(id, fresh_id);
+        if let Some(elem_ty) = ctx.free_homogeneous_rows.get(&id).cloned() {
+            let refreshed =
+                self.refresh_scheme_ty(&elem_ty, ty_map, field_row_map, eff_row_map, ctx);
+            self.set_row_var(
+                fresh_id,
+                RowVarState::UnboundField {
+                    level: outer_level,
+                    homogeneous: Some(refreshed),
+                    lacks,
+                },
+            );
+        }
+        fresh_id
+    }
+
+    fn alloc_free_eff_row_var(&mut self, id: RowVarId, ctx: &mut ModuleImportCtx) -> RowVarId {
+        if let Some(&existing) = ctx.free_eff_row.get(&id) {
+            return existing;
+        }
+        let outer_level = self.level.saturating_sub(1);
+        let fresh_id = RowVarId(self.row_vars.len());
+        self.row_vars.push(RowVarState::UnboundEffect { level: outer_level });
+        ctx.free_eff_row.insert(id, fresh_id);
+        fresh_id
+    }
+
+    fn refresh_scheme_ty(
+        &mut self,
+        ty: &Ty,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+        ctx: &mut ModuleImportCtx,
+    ) -> Ty {
+        match ty {
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Skolem(_, _)
+            | Ty::Never
+            | Ty::Singleton(_) => ty.clone(),
+            Ty::Var(id) => {
+                if let Some(mapped) = ty_map.get(id) {
+                    mapped.clone()
+                } else {
+                    self.alloc_free_ty_var(*id, ctx)
+                }
+            }
+            Ty::Tuple(elems) => Ty::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.refresh_scheme_ty(e, ty_map, field_row_map, eff_row_map, ctx))
+                    .collect(),
+            ),
+            Ty::List(elem) => Ty::List(Box::new(self.refresh_scheme_ty(
+                elem,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+                ctx,
+            ))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.refresh_scheme_ty(k, ty_map, field_row_map, eff_row_map, ctx)),
+                Box::new(self.refresh_scheme_ty(v, ty_map, field_row_map, eff_row_map, ctx)),
+            ),
+            Ty::Set(elem) => Ty::Set(Box::new(self.refresh_scheme_ty(
+                elem,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+                ctx,
+            ))),
+            Ty::Function { arg, ret, effect } => Ty::Function {
+                arg: Box::new(self.refresh_scheme_ty(arg, ty_map, field_row_map, eff_row_map, ctx)),
+                ret: Box::new(self.refresh_scheme_ty(ret, ty_map, field_row_map, eff_row_map, ctx)),
+                effect: self.refresh_scheme_effect_row(effect, eff_row_map, ctx),
+            },
+            Ty::Record(row) => Ty::Record(self.refresh_scheme_field_row(
+                row,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+                ctx,
+            )),
+            Ty::Variant(row) => Ty::Variant(self.refresh_scheme_field_row(
+                row,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+                ctx,
+            )),
+            Ty::Named(name, args) => Ty::Named(
+                name.clone(),
+                args.iter()
+                    .map(|a| self.refresh_scheme_ty(a, ty_map, field_row_map, eff_row_map, ctx))
+                    .collect(),
+            ),
+            Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
+                tag: tag.clone(),
+                arg: Box::new(self.refresh_scheme_ty(arg, ty_map, field_row_map, eff_row_map, ctx)),
+                ret: Box::new(self.refresh_scheme_ty(ret, ty_map, field_row_map, eff_row_map, ctx)),
+            },
+            Ty::Union(members) => Ty::union(
+                members
+                    .iter()
+                    .map(|m| self.refresh_scheme_ty(m, ty_map, field_row_map, eff_row_map, ctx))
+                    .collect(),
+            ),
+            Ty::Intersection(members) => Ty::intersection(
+                members
+                    .iter()
+                    .map(|m| self.refresh_scheme_ty(m, ty_map, field_row_map, eff_row_map, ctx))
+                    .collect(),
+            ),
+            Ty::Neg(inner) => Ty::neg(self.refresh_scheme_ty(
+                inner,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+                ctx,
+            )),
+        }
+    }
+
+    fn refresh_scheme_field_row(
+        &mut self,
+        row: &FieldRow,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+        ctx: &mut ModuleImportCtx,
+    ) -> FieldRow {
+        match row {
+            FieldRow::Empty => FieldRow::Empty,
+            FieldRow::Var(id) => {
+                if let Some(&mapped) = field_row_map.get(id) {
+                    FieldRow::Var(mapped)
+                } else {
+                    FieldRow::Var(self.alloc_free_field_row_var(
+                        *id,
+                        ty_map,
+                        field_row_map,
+                        eff_row_map,
+                        ctx,
+                    ))
+                }
+            }
+            FieldRow::Extend { label, ty, tail } => FieldRow::Extend {
+                label: label.clone(),
+                ty: Box::new(self.refresh_scheme_ty(ty, ty_map, field_row_map, eff_row_map, ctx)),
+                tail: Box::new(self.refresh_scheme_field_row(
+                    tail,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                    ctx,
+                )),
+            },
+        }
+    }
+
+    fn refresh_scheme_effect_row(
+        &mut self,
+        row: &EffectRow,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+        ctx: &mut ModuleImportCtx,
+    ) -> EffectRow {
+        match row {
+            EffectRow::Empty => EffectRow::Empty,
+            EffectRow::Var(id) => {
+                if let Some(&mapped) = eff_row_map.get(id) {
+                    EffectRow::Var(mapped)
+                } else {
+                    EffectRow::Var(self.alloc_free_eff_row_var(*id, ctx))
+                }
+            }
+            EffectRow::Extend { tag, tail } => EffectRow::Extend {
+                tag: tag.clone(),
+                tail: Box::new(self.refresh_scheme_effect_row(tail, eff_row_map, ctx)),
+            },
+        }
     }
 
     /// Converts a template [`Ty`] produced by [`Inject::ty`](crate::common::Inject::ty)
@@ -1106,19 +1418,15 @@ impl Unifier {
                 }
                 Ty::Named(ref rname, ref rargs) => {
                     if let Some(TypeDef::Record(rdef)) = self.type_defs.get(rname).cloned() {
-                        if rdef.params.len() == rargs.len() {
-                            let mut map = HashMap::new();
-                            for (p, a) in rdef.params.iter().zip(rargs.iter()) {
-                                map.insert(*p, a.clone());
-                            }
-                            self.push_ann_scope(map);
+                        if rdef.param_count == rargs.len() {
                             let mut rec_fields = BTreeMap::new();
                             for (fname, fte) in &rdef.fields {
-                                if let Ok(ft) = self.resolve_type_expr(fte) {
+                                if let Ok(ft) =
+                                    self.resolve_portable_type_expr(fte, rargs, None, span)
+                                {
                                     rec_fields.insert(fname.clone(), ft);
                                 }
                             }
-                            self.pop_ann_scope();
                             let expanded = Ty::Record(FieldRow::from_fields(rec_fields, None));
                             return self.unify(&expanded, &refreshed_arg, span);
                         }
@@ -1300,8 +1608,16 @@ impl Unifier {
     }
 
     fn fresh_effect_tag(&mut self, name: impl Into<String>) -> EffectTag {
-        let id = self.next_effect_id;
-        self.next_effect_id += 1;
+        let name = name.into();
+        let id = if let Some(mod_id) = self.module_id {
+            let local_idx = self.local_effect_counter;
+            self.local_effect_counter += 1;
+            mod_id.deterministic_effect_tag_id(local_idx, &name)
+        } else {
+            let id = self.next_effect_id;
+            self.next_effect_id += 1;
+            id
+        };
         EffectTag::user(id, name)
     }
 

@@ -51,14 +51,12 @@ fn alloc_sym(next_sym: &mut usize) -> UniqueSymbol {
 fn build_access_sst(access: &DictAccess, span: &Span) -> Spanned<SST> {
     match access {
         DictAccess::Local(sym) => Spanned::new(SST::Base(Base::Symbol(*sym)), span.clone()),
-        DictAccess::ModuleField(mod_sym, field) => {
-            let base = Spanned::new(SST::Base(Base::Symbol(*mod_sym)), span.clone());
-            Spanned::new(SST::Base(Base::field(base, field.clone())), span.clone())
-        }
-        DictAccess::NestedModuleField(outer_sym, sub, field) => {
-            let outer = Spanned::new(SST::Base(Base::Symbol(*outer_sym)), span.clone());
-            let inner = Spanned::new(SST::Base(Base::field(outer, sub.clone())), span.clone());
-            Spanned::new(SST::Base(Base::field(inner, field.clone())), span.clone())
+        DictAccess::ModulePath(root, path) => {
+            let mut acc = Spanned::new(SST::Base(Base::Symbol(*root)), span.clone());
+            for seg in path {
+                acc = Spanned::new(SST::Base(Base::field(acc, seg.clone())), span.clone());
+            }
+            acc
         }
     }
 }

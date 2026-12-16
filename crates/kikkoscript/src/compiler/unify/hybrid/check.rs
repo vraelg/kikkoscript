@@ -594,7 +594,7 @@ impl Unifier {
                     self.adt_ctor_payload_ty(adt_name, args, tag, &expr.span)?
                 {
                     if let Some(payload_te) = self.adt_ctor_payload_type_expr(tag) {
-                        let checks = self.contract_chain_for_type_expr(&payload_te.item, true);
+                        let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
                         if !checks.is_empty() {
                             self.add_effect_tag(
                                 eff,
@@ -1113,19 +1113,13 @@ impl Unifier {
         let Some(payload_opt) = def.constructors.get(ctor) else {
             return Ok(None);
         };
-        if def.params.len() != args.len() {
+        if def.param_count != args.len() {
             return Ok(None);
         }
         let Some(payload_expr) = payload_opt else {
             return Ok(Some(Ty::Unit));
         };
-        let mut scope = HashMap::new();
-        for (p, a) in def.params.iter().zip(args.iter()) {
-            scope.insert(*p, a.clone());
-        }
-        self.push_ann_scope(scope);
-        let res = self.resolve_type_expr(payload_expr);
-        self.pop_ann_scope();
-        res.map(Some)
+        self.resolve_portable_type_expr(payload_expr, args, None, span)
+            .map(Some)
     }
 }
