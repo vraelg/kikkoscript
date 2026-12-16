@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
-//! Contains datastructures and utility functions
+//! Contains data structures and utility functions
 //! common to both the `compiler` and `vm`.
 //!
-//! - Core data-strucutres.
+//! - Core data structures.
 //! - Opcodes and number splicing.
 //! - Source code representation and span annotations.
 
@@ -13,6 +13,19 @@ extern crate alloc;
 #[doc(hidden)]
 pub mod alloc_export {
     pub use alloc::{collections::BTreeMap, string::String, vec};
+}
+
+/// Internal proc-macro support module used by `kikkoscript-derive`.
+/// Not part of the public SemVer-covered API.
+#[doc(hidden)]
+pub mod __private {
+    pub use alloc::{collections::BTreeMap, string::String, vec::Vec};
+    pub use crate::{
+        data::Data,
+        effect::EffectType,
+        inject::{Inject, MAX_INJECT_DEPTH},
+        ty::{FieldRow, RowVarId, Ty},
+    };
 }
 
 pub mod builtins;

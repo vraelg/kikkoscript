@@ -8,12 +8,13 @@ authors.workspace = true
 description = "A small, extensible functional scripting language embedded in Rust."
 
 [features]
-default = ["std"]
+default = ["std", "derive"]
 std = ["kikkoscript-common/std"]
+derive = ["dep:kikkoscript-derive"]
 
 [dependencies]
 kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common", default-features = false }
-kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive" }
+kikkoscript-derive = { version = "0.1.0", path = "../kikkoscript-derive", optional = true }
 
 [dev-dependencies]
 kikkoscript-common = { version = "0.1.0", path = "../kikkoscript-common", features = ["proptest"] }

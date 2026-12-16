@@ -5,8 +5,6 @@ use kikkoscript::*;
 
 #[test]
 fn custom_host_effect_derive_and_unhandled_effect_error() {
-    use kikkoscript::common as kikkoscript_common;
-
     #[derive(Effect, Debug, PartialEq)]
     struct AddSecret(i64);
 
@@ -656,7 +654,6 @@ fn platinum_host_ffi_native_fns_userdata_derive_inject_call_fn_bytecode_and_asyn
         sync::atomic::{AtomicI64, Ordering},
         task::{Context, Poll, Wake, Waker},
     };
-    use kikkoscript::common as kikkoscript_common;
 
     // 1. Plain Rust struct AND rich Rust enum with `#[derive(Inject)]`
     #[derive(kikkoscript::Inject, Debug, Clone, PartialEq)]

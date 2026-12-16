@@ -506,6 +506,23 @@ impl<A: Inject, B: Inject, C: Inject, D: Inject> Inject for (A, B, C, D) {
     }
 }
 
+impl<T: ?Sized> Inject for core::marker::PhantomData<T> {
+    fn serialize(_: Self) -> Data {
+        Data::Unit
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        match data {
+            Data::Unit => Some(core::marker::PhantomData),
+            _ => None,
+        }
+    }
+
+    fn ty() -> Ty {
+        Ty::Unit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

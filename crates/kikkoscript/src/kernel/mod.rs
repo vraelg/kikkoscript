@@ -1,123 +1,236 @@
 //! Core algebraic effects and reusable host handlers for KikkoScript.
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec, vec::Vec};
 #[cfg(feature = "std")]
 use alloc::format;
 #[cfg(feature = "std")]
 use std::io;
 
-use kikkoscript_derive::{Effect, Inject};
-
-use crate::common::data::{Bytes, Data, UserDataHandle};
+use crate::common::{
+    data::{Bytes, Data, UserDataHandle},
+    effect::EffectType,
+    inject::{Inject, MAX_INJECT_DEPTH},
+    ty::{FieldRow, RowVarId, Ty},
+};
 #[cfg(feature = "std")]
 use crate::common::effect::Effect as RaisedEffect;
 
-#[derive(Effect, Debug, Clone, PartialEq)]
+macro_rules! impl_newtype_effect {
+    ($ty:ident, $name:literal, $inner:ty) => {
+        impl Inject for $ty {
+            fn serialize(param: Self) -> Data {
+                <$inner as Inject>::serialize(param.0)
+            }
+            fn deserialize(param: Data) -> Option<Self> {
+                Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+            }
+            fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+                if depth == 0 {
+                    return None;
+                }
+                <$inner as Inject>::deserialize_bounded(param, depth - 1).map(Self)
+            }
+            fn ty() -> Ty {
+                <$inner as Inject>::ty()
+            }
+        }
+        impl EffectType for $ty {
+            const NAME: &'static str = $name;
+        }
+    };
+}
+
+macro_rules! impl_record_inject {
+    ($ty:ident, { $( $field:ident : $fty:ty => $kebab:literal ),+ $(,)? }) => {
+        impl Inject for $ty {
+            fn serialize(param: Self) -> Data {
+                let mut fields = BTreeMap::new();
+                $(
+                    fields.insert(String::from($kebab), <$fty as Inject>::serialize(param.$field));
+                )+
+                Data::record(fields)
+            }
+            fn deserialize(param: Data) -> Option<Self> {
+                Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+            }
+            fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+                if depth == 0 {
+                    return None;
+                }
+                const NUM_FIELDS: usize = 0 $( + { let _ = stringify!($field); 1 } )+;
+                match param {
+                    Data::Record(map) => Some(Self {
+                        $(
+                            $field: {
+                                let raw = map
+                                    .get($kebab)
+                                    .or_else(|| map.get(stringify!($field)))?
+                                    .clone();
+                                <$fty as Inject>::deserialize_bounded(raw, depth - 1)?
+                            },
+                        )+
+                    }),
+                    Data::Tuple(elems) => {
+                        if elems.len() != NUM_FIELDS {
+                            return None;
+                        }
+                        let mut it = elems.into_vec().into_iter();
+                        Some(Self {
+                            $(
+                                $field: <$fty as Inject>::deserialize_bounded(it.next()?, depth - 1)?,
+                            )+
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            fn ty() -> Ty {
+                let mut fields = BTreeMap::new();
+                $(
+                    fields.insert(String::from($kebab), <$fty as Inject>::ty());
+                )+
+                Ty::Record(FieldRow::from_fields(fields, None))
+            }
+        }
+    };
+}
+
+macro_rules! impl_record_effect {
+    ($ty:ident, $name:literal, { $( $field:ident : $fty:ty => $kebab:literal ),+ $(,)? }) => {
+        impl_record_inject!($ty, { $( $field : $fty => $kebab ),+ });
+        impl EffectType for $ty {
+            const NAME: &'static str = $name;
+        }
+    };
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Write(pub Data);
+impl_newtype_effect!(Write, "Write", Data);
 
-#[derive(Effect, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Show(pub Data);
+impl_newtype_effect!(Show, "Show", Data);
 
-#[derive(Effect, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
     pub cond: bool,
     pub then: Data,
     pub other: Data,
 }
+impl_record_effect!(Choice, "Choice", {
+    cond: bool => "cond",
+    then: Data => "then",
+    other: Data => "other",
+});
 
 /// Structured logging host capability (`effect Log`; accepts either
 /// `Log { level: "info", message: "..." }` or `Log ("info", "...")`).
-#[derive(Effect, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Log {
     pub level: String,
     pub message: String,
 }
+impl_record_effect!(Log, "Log", {
+    level: String => "level",
+    message: String => "message",
+});
 
 /// Sandboxed environment lookup host capability (`effect Read-Env`).
 /// Hosts explicitly decide which keys (if any) are visible; the VM itself
 /// never reads ambient process environment variables.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Read-Env")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadEnv(pub String);
+impl_newtype_effect!(ReadEnv, "Read-Env", String);
 
 /// Sandboxed file read host capability (`effect Read-File`).
 /// Hosts explicitly enforce path allowlists / root jails; the VM itself has
 /// zero direct filesystem access.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Read-File")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadFile(pub String);
+impl_newtype_effect!(ReadFile, "Read-File", String);
 
 /// Deterministic, non-cryptographic seedable PRNG host capability (`effect Random`;
 /// invoked as `Random ()` -> `Int`). Configured via `Host::with_seed` (SplitMix64;
 /// never use for secrets, tokens, or nonces).
-#[derive(Effect, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Random(pub ());
+impl_newtype_effect!(Random, "Random", ());
 
 /// Capability-gated wall-clock epoch time effect (`effect Clock-Now`; invoked as
 /// `Clock-Now ()` -> `Int` milliseconds since Unix epoch). Configured via
 /// `Host::with_clock` or deterministic `Host::with_fixed_clock`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Clock-Now")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClockNow(pub ());
+impl_newtype_effect!(ClockNow, "Clock-Now", ());
 
 /// Capability-gated monotonic elapsed clock effect (`effect Clock-Monotonic`;
 /// invoked as `Clock-Monotonic ()` -> `Int` monotonic milliseconds since host
 /// clock initialization). Configured via `Host::with_clock` or
 /// `Host::with_fixed_clock`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Clock-Monotonic")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClockMonotonic(pub ());
+impl_newtype_effect!(ClockMonotonic, "Clock-Monotonic", ());
 
 /// Capability-gated non-blocking TCP connect effect (`effect Tcp-Open`).
 /// Configured via `Host::with_tcp_allowlist`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Tcp-Open")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TcpOpen {
     pub host: String,
     pub port: i64,
 }
+impl_record_effect!(TcpOpen, "Tcp-Open", {
+    host: String => "host",
+    port: i64 => "port",
+});
 
 /// Capability-gated non-blocking TCP write effect (`effect Tcp-Write`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Tcp-Write")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TcpWrite {
     pub handle: UserDataHandle,
     pub data: String,
 }
+impl_record_effect!(TcpWrite, "Tcp-Write", {
+    handle: UserDataHandle => "handle",
+    data: String => "data",
+});
 
 /// Capability-gated non-blocking TCP read effect (`effect Tcp-Try-Read`).
 /// Returns `Tcp-Would-Block ()`, `Tcp-Data String`, `Tcp-Eof ()`, or `Tcp-Err String`
 /// so cooperative tasks inside `std.concurrency.scope` can `yield s` on `WouldBlock`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Tcp-Try-Read")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TcpTryRead {
     pub handle: UserDataHandle,
     pub max_bytes: i64,
 }
+impl_record_effect!(TcpTryRead, "Tcp-Try-Read", {
+    handle: UserDataHandle => "handle",
+    max_bytes: i64 => "max-bytes",
+});
 
 /// Capability-gated TCP socket close effect (`effect Tcp-Close`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Tcp-Close")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TcpClose(pub UserDataHandle);
+impl_newtype_effect!(TcpClose, "Tcp-Close", UserDataHandle);
 
 /// Capability-gated shell command effect (`effect Exec-Shell`), invoked
 /// explicitly via `std.os.exec-shell` (shell-free backticks target `Exec-Proc`).
 /// Core KikkoScript stays `#![no_std]` and zero-ambient-capability; hosts
 /// explicitly opt in via `Host::with_shell()` or mock via `handle`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Exec-Shell")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExecShell(pub String);
+impl_newtype_effect!(ExecShell, "Exec-Shell", String);
 
 /// Capability-gated structured argv subprocess effect (`effect Exec`; takes
 /// `[program, arg1, arg2, ...]`, bypassing `/bin/sh` completely).
-#[derive(Effect, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Exec(pub Vec<String>);
+impl_newtype_effect!(Exec, "Exec", Vec<String>);
 
 /// Structured shell-free subprocess invocation (`effect Exec-Proc`; bypasses
 /// `/bin/sh -c` completely with explicit `argv`, optional `cwd`, raw `Bytes`
 /// `stdin`, and explicit clean `env`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Exec-Proc")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExecProc {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
@@ -125,61 +238,175 @@ pub struct ExecProc {
     pub env: Option<BTreeMap<String, String>>,
     pub timeout_ms: Option<i64>,
 }
+impl_record_effect!(ExecProc, "Exec-Proc", {
+    argv: Vec<String> => "argv",
+    cwd: Option<String> => "cwd",
+    stdin: Bytes => "stdin",
+    env: Option<BTreeMap<String, String>> => "env",
+    timeout_ms: Option<i64> => "timeout-ms",
+});
 
 /// Captured structured output returned as `Ok Proc-Output` by `Exec-Proc`
 /// (including non-zero exit codes so callers can inspect `exit-code` directly).
-#[derive(Inject, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcOutput {
     pub stdout: Bytes,
     pub stderr: Bytes,
     pub exit_code: i64,
 }
+impl_record_inject!(ProcOutput, {
+    stdout: Bytes => "stdout",
+    stderr: Bytes => "stderr",
+    exit_code: i64 => "exit-code",
+});
 
 /// Structured failure ADT returned as `Err Proc-Error` by `Exec-Proc`.
-#[derive(Inject, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProcError {
-    #[inject(name = "Proc-Denied")]
     Denied(String),
-    #[inject(name = "Proc-Spawn-Failed")]
     SpawnFailed(String),
-    #[inject(name = "Proc-Timeout")]
     Timeout(String),
-    #[inject(name = "Proc-Output-Limit")]
     OutputLimit(String),
-    #[inject(name = "Proc-Io-Error")]
     IoError(String),
+}
+
+impl Inject for ProcError {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Denied(s) => Data::label("Proc-Denied", String::serialize(s)),
+            Self::SpawnFailed(s) => Data::label("Proc-Spawn-Failed", String::serialize(s)),
+            Self::Timeout(s) => Data::label("Proc-Timeout", String::serialize(s)),
+            Self::OutputLimit(s) => Data::label("Proc-Output-Limit", String::serialize(s)),
+            Self::IoError(s) => Data::label("Proc-Io-Error", String::serialize(s)),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Proc-Denied" => String::deserialize_bounded(inner, depth - 1).map(Self::Denied),
+                    "Proc-Spawn-Failed" => {
+                        String::deserialize_bounded(inner, depth - 1).map(Self::SpawnFailed)
+                    }
+                    "Proc-Timeout" => {
+                        String::deserialize_bounded(inner, depth - 1).map(Self::Timeout)
+                    }
+                    "Proc-Output-Limit" => {
+                        String::deserialize_bounded(inner, depth - 1).map(Self::OutputLimit)
+                    }
+                    "Proc-Io-Error" => {
+                        String::deserialize_bounded(inner, depth - 1).map(Self::IoError)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        let mut variants = BTreeMap::new();
+        for tag in [
+            "Proc-Denied",
+            "Proc-Spawn-Failed",
+            "Proc-Timeout",
+            "Proc-Output-Limit",
+            "Proc-Io-Error",
+        ] {
+            variants.insert(String::from(tag), String::ty());
+        }
+        Ty::Variant(FieldRow::from_fields(variants, Some(RowVarId(0))))
+    }
 }
 
 /// Sandboxed raw binary file read capability (`effect Read-Bytes`; returns
 /// `Result Bytes String` without rejecting non-UTF-8 files).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Read-Bytes")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadBytes(pub String);
+impl_newtype_effect!(ReadBytes, "Read-Bytes", String);
 
 /// Exact POSIX filesystem entry kind returned by `Fs-Lstat` and `Dir-Lstat`
 /// without following symlinks.
-#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsEntryKind {
-    #[inject(name = "Fs-File")]
     File,
-    #[inject(name = "Fs-Dir")]
     Dir,
-    #[inject(name = "Fs-Symlink")]
     Symlink,
-    #[inject(name = "Fs-Fifo")]
     Fifo,
-    #[inject(name = "Fs-Socket")]
     Socket,
-    #[inject(name = "Fs-Char-Dev")]
     CharDev,
-    #[inject(name = "Fs-Block-Dev")]
     BlockDev,
-    #[inject(name = "Fs-Other")]
     Other,
 }
 
+impl Inject for FsEntryKind {
+    fn serialize(param: Self) -> Data {
+        let tag = match param {
+            Self::File => "Fs-File",
+            Self::Dir => "Fs-Dir",
+            Self::Symlink => "Fs-Symlink",
+            Self::Fifo => "Fs-Fifo",
+            Self::Socket => "Fs-Socket",
+            Self::CharDev => "Fs-Char-Dev",
+            Self::BlockDev => "Fs-Block-Dev",
+            Self::Other => "Fs-Other",
+        };
+        Data::label(tag, Data::Unit)
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                if inner != Data::Unit {
+                    return None;
+                }
+                match tag.as_str() {
+                    "Fs-File" => Some(Self::File),
+                    "Fs-Dir" => Some(Self::Dir),
+                    "Fs-Symlink" => Some(Self::Symlink),
+                    "Fs-Fifo" => Some(Self::Fifo),
+                    "Fs-Socket" => Some(Self::Socket),
+                    "Fs-Char-Dev" => Some(Self::CharDev),
+                    "Fs-Block-Dev" => Some(Self::BlockDev),
+                    "Fs-Other" => Some(Self::Other),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        let mut variants = BTreeMap::new();
+        for tag in [
+            "Fs-File",
+            "Fs-Dir",
+            "Fs-Symlink",
+            "Fs-Fifo",
+            "Fs-Socket",
+            "Fs-Char-Dev",
+            "Fs-Block-Dev",
+            "Fs-Other",
+        ] {
+            variants.insert(String::from(tag), Ty::Unit);
+        }
+        Ty::Variant(FieldRow::from_fields(variants, Some(RowVarId(0))))
+    }
+}
+
 /// Metadata record returned by `Fs-Lstat` and `Dir-Lstat` without following symlinks.
-#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsStat {
     pub kind: FsEntryKind,
     pub mode: i64,
@@ -187,336 +414,519 @@ pub struct FsStat {
     pub uid: i64,
     pub gid: i64,
 }
+impl_record_inject!(FsStat, {
+    kind: FsEntryKind => "kind",
+    mode: i64 => "mode",
+    size: i64 => "size",
+    uid: i64 => "uid",
+    gid: i64 => "gid",
+});
 
 /// Sandboxed `lstat` capability (`effect Fs-Lstat`; inspects entry type and
 /// mode bits inside a jailed read root without following the final symlink).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Fs-Lstat")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FsLstat(pub String);
+impl_newtype_effect!(FsLstat, "Fs-Lstat", String);
 
 /// Cryptographically secure OS random bytes capability (`effect Csprng-Bytes`;
 /// `Int -> Result Bytes String`, strictly separate from SplitMix64 `Random`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Csprng-Bytes")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CsprngBytes(pub i64);
+impl_newtype_effect!(CsprngBytes, "Csprng-Bytes", i64);
 
 /// Real and effective POSIX user IDs returned by `Os-Uid`.
-#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsUidInfo {
     pub uid: i64,
     pub euid: i64,
 }
+impl_record_inject!(OsUidInfo, {
+    uid: i64 => "uid",
+    euid: i64 => "euid",
+});
 
 /// Fork-free process user ID inspection capability (`effect Os-Uid`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Os-Uid")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsUid(pub ());
+impl_newtype_effect!(OsUid, "Os-Uid", ());
 
 /// Fork-free process umask inspection capability (`effect Os-Umask`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Os-Umask")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsUmask(pub ());
+impl_newtype_effect!(OsUmask, "Os-Umask", ());
 
 /// Atomic `0o700` temporary directory creation capability (`effect Fs-Mktemp-Dir`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Fs-Mktemp-Dir")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FsMktempDir(pub String);
+impl_newtype_effect!(FsMktempDir, "Fs-Mktemp-Dir", String);
 
 /// Return payload of `Fs-Mktemp-Dir`: created absolute path paired with a
 /// jailed read-write `Dir-Cap` handle.
-#[derive(Inject, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MktempDirResult {
     pub path: String,
     pub dir: UserDataHandle,
 }
+impl_record_inject!(MktempDirResult, {
+    path: String => "path",
+    dir: UserDataHandle => "dir",
+});
 
 /// Jailed directory capability (`Dir-Cap`): read UTF-8 file inside `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Read-File")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirReadFile {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirReadFile, "Dir-Read-File", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): read raw `Bytes` file inside `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Read-Bytes")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirReadBytes {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirReadBytes, "Dir-Read-Bytes", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): atomically write `Bytes` inside writable `dir`
 /// with optional explicit POSIX mode (`None` defaults to `0o600`; `Some m` accepts `0..=0o777`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Write-Bytes")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirWriteBytes {
     pub dir: UserDataHandle,
     pub path: String,
     pub data: Bytes,
     pub mode: Option<i64>,
 }
+impl_record_effect!(DirWriteBytes, "Dir-Write-Bytes", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+    data: Bytes => "data",
+    mode: Option<i64> => "mode",
+});
 
 /// Jailed directory capability (`Dir-Cap`): `lstat` entry inside `dir` without following symlinks.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Lstat")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirLstat {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirLstat, "Dir-Lstat", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): sorted directory listing inside `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-List")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirList {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirList, "Dir-List", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): atomic-mode `mkdir` inside writable `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Mkdir")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirMkdir {
     pub dir: UserDataHandle,
     pub path: String,
     pub mode: i64,
 }
+impl_record_effect!(DirMkdir, "Dir-Mkdir", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+    mode: i64 => "mode",
+});
 
 /// Jailed directory capability (`Dir-Cap`): `chmod` non-symlink entry inside writable `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Chmod")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirChmod {
     pub dir: UserDataHandle,
     pub path: String,
     pub mode: i64,
 }
+impl_record_effect!(DirChmod, "Dir-Chmod", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+    mode: i64 => "mode",
+});
 
 /// Jailed directory capability (`Dir-Cap`): remove a single file, symlink, or empty dir inside writable `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Remove")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirRemove {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirRemove, "Dir-Remove", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): returns the canonical root path string of `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Path-Query")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirPathQuery(pub UserDataHandle);
+impl_newtype_effect!(DirPathQuery, "Dir-Path-Query", UserDataHandle);
 
 /// Jailed directory capability (`Dir-Cap`): recursively creates directories inside writable `dir`
 /// with an atomic POSIX mode (`0..=0o777`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Mkdir-All")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirMkdirAll {
     pub dir: UserDataHandle,
     pub path: String,
     pub mode: i64,
 }
+impl_record_effect!(DirMkdirAll, "Dir-Mkdir-All", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+    mode: i64 => "mode",
+});
 
 /// Jailed directory capability (`Dir-Cap`): recursively removes an entry inside writable `dir`
 /// without following symlinks (never removes capability root).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Remove-All")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirRemoveAll {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirRemoveAll, "Dir-Remove-All", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): creates a symlink inside writable `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Symlink")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirSymlink {
     pub dir: UserDataHandle,
     pub target: String,
     pub link_path: String,
 }
+impl_record_effect!(DirSymlink, "Dir-Symlink", {
+    dir: UserDataHandle => "dir",
+    target: String => "target",
+    link_path: String => "link-path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): reads the raw symlink target inside `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Readlink")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirReadlink {
     pub dir: UserDataHandle,
     pub path: String,
 }
+impl_record_effect!(DirReadlink, "Dir-Readlink", {
+    dir: UserDataHandle => "dir",
+    path: String => "path",
+});
 
 /// Jailed directory capability (`Dir-Cap`): atomically renames `from` to `to` within the same writable `dir`.
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Dir-Rename")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirRename {
     pub dir: UserDataHandle,
     pub from: String,
     pub to: String,
 }
+impl_record_effect!(DirRename, "Dir-Rename", {
+    dir: UserDataHandle => "dir",
+    from: String => "from",
+    to: String => "to",
+});
 
 /// Process argument vector capability (`effect Os-Args`; `() -> [String]`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Os-Args")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsArgs(pub ());
+impl_newtype_effect!(OsArgs, "Os-Args", ());
 
 /// Capability-gated bounded wall-clock sleep (`effect Clock-Sleep`; `Int -> ()` milliseconds).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Clock-Sleep")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClockSleep(pub i64);
+impl_newtype_effect!(ClockSleep, "Clock-Sleep", i64);
 
 /// Current process ID inspection capability (`effect Os-Pid`; `() -> Int`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Os-Pid")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsPid(pub ());
+impl_newtype_effect!(OsPid, "Os-Pid", ());
 
 /// Current working directory query capability (`effect Os-Cwd`; `() -> Result String String`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Os-Cwd")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsCwd(pub ());
+impl_newtype_effect!(OsCwd, "Os-Cwd", ());
 
 /// Executable `PATH` lookup capability (`effect Os-Which`; `String -> Option String`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Os-Which")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OsWhich(pub String);
+impl_newtype_effect!(OsWhich, "Os-Which", String);
 
 /// Interactive stdio-inheriting shell-free subprocess execution (`effect Exec-Interactive`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Exec-Interactive")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExecInteractive {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub env: Option<BTreeMap<String, String>>,
 }
+impl_record_effect!(ExecInteractive, "Exec-Interactive", {
+    argv: Vec<String> => "argv",
+    cwd: Option<String> => "cwd",
+    env: Option<BTreeMap<String, String>> => "env",
+});
 
 /// Standard error write effect (`effect Write-Err`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Write-Err")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WriteErr(pub Data);
+impl_newtype_effect!(WriteErr, "Write-Err", Data);
 
 /// Flush stdout/stderr streams (`effect Flush`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Flush")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Flush(pub ());
+impl_newtype_effect!(Flush, "Flush", ());
 
 /// Read a single UTF-8 line from stdin (`effect Read-Line`; `() -> Option String`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Read-Line")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadLine(pub ());
+impl_newtype_effect!(ReadLine, "Read-Line", ());
 
 /// Read entire UTF-8 stdin up to configured byte limit (`effect Read-Stdin`; `() -> Result String String`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Read-Stdin")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadStdin(pub ());
+impl_newtype_effect!(ReadStdin, "Read-Stdin", ());
 
 /// Read entire raw stdin bytes up to configured byte limit (`effect Read-Stdin-Bytes`; `() -> Result Bytes String`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Read-Stdin-Bytes")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadStdinBytes(pub ());
+impl_newtype_effect!(ReadStdinBytes, "Read-Stdin-Bytes", ());
 
 /// Inspect whether `:stdin`, `:stdout`, or `:stderr` is attached to a TTY (`effect Is-Tty`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Is-Tty")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IsTty(pub Data);
+impl_newtype_effect!(IsTty, "Is-Tty", Data);
 
 /// Clean process termination effect unwinding all active `defer` blocks LIFO (`effect Exit`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Exit")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Exit(pub i64);
+impl_newtype_effect!(Exit, "Exit", i64);
 
 /// Terminal raw-mode enter effect (`effect Term-Enter-Raw`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Enter-Raw")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermEnterRaw(pub ());
+impl_newtype_effect!(TermEnterRaw, "Term-Enter-Raw", ());
 
 /// Terminal raw-mode exit effect (`effect Term-Exit-Raw`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Exit-Raw")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermExitRaw(pub ());
+impl_newtype_effect!(TermExitRaw, "Term-Exit-Raw", ());
 
 /// Terminal alternate-screen enter effect (`effect Term-Enter-Alt`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Enter-Alt")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermEnterAlt(pub ());
+impl_newtype_effect!(TermEnterAlt, "Term-Enter-Alt", ());
 
 /// Terminal alternate-screen exit effect (`effect Term-Exit-Alt`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Exit-Alt")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermExitAlt(pub ());
+impl_newtype_effect!(TermExitAlt, "Term-Exit-Alt", ());
 
 /// Hide terminal cursor (`effect Term-Hide-Cursor`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Hide-Cursor")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermHideCursor(pub ());
+impl_newtype_effect!(TermHideCursor, "Term-Hide-Cursor", ());
 
 /// Show terminal cursor (`effect Term-Show-Cursor`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Show-Cursor")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermShowCursor(pub ());
+impl_newtype_effect!(TermShowCursor, "Term-Show-Cursor", ());
 
 /// Query terminal dimensions `(cols, rows)` (`effect Term-Size`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Size")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermSize(pub ());
+impl_newtype_effect!(TermSize, "Term-Size", ());
 
 /// Write raw ANSI frame buffer to terminal and flush (`effect Term-Write`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Write")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermWrite(pub String);
+impl_newtype_effect!(TermWrite, "Term-Write", String);
 
 /// Read next terminal event with millisecond timeout (`effect Term-Read-Event`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Term-Read-Event")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TermReadEvent(pub i64);
+impl_newtype_effect!(TermReadEvent, "Term-Read-Event", i64);
 
 /// Decoded terminal keyboard input key matching `std.term.Term-Key`.
-#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermKey {
-    #[inject(name = "Key-Char")]
     Char(String),
-    #[inject(name = "Key-Enter")]
     Enter,
-    #[inject(name = "Key-Esc")]
     Esc,
-    #[inject(name = "Key-Tab")]
     Tab,
-    #[inject(name = "Key-Backtab")]
     Backtab,
-    #[inject(name = "Key-Backspace")]
     Backspace,
-    #[inject(name = "Key-Delete")]
     Delete,
-    #[inject(name = "Key-Up")]
     Up,
-    #[inject(name = "Key-Down")]
     Down,
-    #[inject(name = "Key-Left")]
     Left,
-    #[inject(name = "Key-Right")]
     Right,
-    #[inject(name = "Key-Home")]
     Home,
-    #[inject(name = "Key-End")]
     End,
-    #[inject(name = "Key-Page-Up")]
     PageUp,
-    #[inject(name = "Key-Page-Down")]
     PageDown,
-    #[inject(name = "Key-Ctrl")]
     Ctrl(String),
-    #[inject(name = "Key-Alt")]
     Alt(String),
-    #[inject(name = "Key-F")]
     F(i64),
-    #[inject(name = "Key-Unknown")]
     Unknown(String),
 }
 
+impl Inject for TermKey {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Char(s) => Data::label("Key-Char", String::serialize(s)),
+            Self::Enter => Data::label("Key-Enter", Data::Unit),
+            Self::Esc => Data::label("Key-Esc", Data::Unit),
+            Self::Tab => Data::label("Key-Tab", Data::Unit),
+            Self::Backtab => Data::label("Key-Backtab", Data::Unit),
+            Self::Backspace => Data::label("Key-Backspace", Data::Unit),
+            Self::Delete => Data::label("Key-Delete", Data::Unit),
+            Self::Up => Data::label("Key-Up", Data::Unit),
+            Self::Down => Data::label("Key-Down", Data::Unit),
+            Self::Left => Data::label("Key-Left", Data::Unit),
+            Self::Right => Data::label("Key-Right", Data::Unit),
+            Self::Home => Data::label("Key-Home", Data::Unit),
+            Self::End => Data::label("Key-End", Data::Unit),
+            Self::PageUp => Data::label("Key-Page-Up", Data::Unit),
+            Self::PageDown => Data::label("Key-Page-Down", Data::Unit),
+            Self::Ctrl(s) => Data::label("Key-Ctrl", String::serialize(s)),
+            Self::Alt(s) => Data::label("Key-Alt", String::serialize(s)),
+            Self::F(n) => Data::label("Key-F", i64::serialize(n)),
+            Self::Unknown(s) => Data::label("Key-Unknown", String::serialize(s)),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Key-Char" => String::deserialize_bounded(inner, depth - 1).map(Self::Char),
+                    "Key-Enter" if inner == Data::Unit => Some(Self::Enter),
+                    "Key-Esc" if inner == Data::Unit => Some(Self::Esc),
+                    "Key-Tab" if inner == Data::Unit => Some(Self::Tab),
+                    "Key-Backtab" if inner == Data::Unit => Some(Self::Backtab),
+                    "Key-Backspace" if inner == Data::Unit => Some(Self::Backspace),
+                    "Key-Delete" if inner == Data::Unit => Some(Self::Delete),
+                    "Key-Up" if inner == Data::Unit => Some(Self::Up),
+                    "Key-Down" if inner == Data::Unit => Some(Self::Down),
+                    "Key-Left" if inner == Data::Unit => Some(Self::Left),
+                    "Key-Right" if inner == Data::Unit => Some(Self::Right),
+                    "Key-Home" if inner == Data::Unit => Some(Self::Home),
+                    "Key-End" if inner == Data::Unit => Some(Self::End),
+                    "Key-Page-Up" if inner == Data::Unit => Some(Self::PageUp),
+                    "Key-Page-Down" if inner == Data::Unit => Some(Self::PageDown),
+                    "Key-Ctrl" => String::deserialize_bounded(inner, depth - 1).map(Self::Ctrl),
+                    "Key-Alt" => String::deserialize_bounded(inner, depth - 1).map(Self::Alt),
+                    "Key-F" => i64::deserialize_bounded(inner, depth - 1).map(Self::F),
+                    "Key-Unknown" => {
+                        String::deserialize_bounded(inner, depth - 1).map(Self::Unknown)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        let mut variants = BTreeMap::new();
+        variants.insert(String::from("Key-Char"), String::ty());
+        for tag in [
+            "Key-Enter",
+            "Key-Esc",
+            "Key-Tab",
+            "Key-Backtab",
+            "Key-Backspace",
+            "Key-Delete",
+            "Key-Up",
+            "Key-Down",
+            "Key-Left",
+            "Key-Right",
+            "Key-Home",
+            "Key-End",
+            "Key-Page-Up",
+            "Key-Page-Down",
+        ] {
+            variants.insert(String::from(tag), Ty::Unit);
+        }
+        variants.insert(String::from("Key-Ctrl"), String::ty());
+        variants.insert(String::from("Key-Alt"), String::ty());
+        variants.insert(String::from("Key-F"), i64::ty());
+        variants.insert(String::from("Key-Unknown"), String::ty());
+        Ty::Variant(FieldRow::from_fields(variants, Some(RowVarId(0))))
+    }
+}
+
 /// Decoded terminal event matching `std.term.Term-Event`.
-#[derive(Inject, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermEvent {
-    #[inject(name = "Ev-Key")]
     Key(TermKey),
-    #[inject(name = "Ev-Resize")]
     Resize(i64, i64),
-    #[inject(name = "Ev-Timeout")]
     Timeout,
-    #[inject(name = "Ev-Eof")]
     Eof,
+}
+
+impl Inject for TermEvent {
+    fn serialize(param: Self) -> Data {
+        match param {
+            Self::Key(k) => Data::label("Ev-Key", TermKey::serialize(k)),
+            Self::Resize(cols, rows) => {
+                Data::label("Ev-Resize", Data::tuple(vec![i64::serialize(cols), i64::serialize(rows)]))
+            }
+            Self::Timeout => Data::label("Ev-Timeout", Data::Unit),
+            Self::Eof => Data::label("Ev-Eof", Data::Unit),
+        }
+    }
+    fn deserialize(param: Data) -> Option<Self> {
+        Self::deserialize_bounded(param, MAX_INJECT_DEPTH)
+    }
+    fn deserialize_bounded(param: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match param {
+            Data::Label(lbl) => {
+                let (tag, inner) = lbl.into_parts();
+                match tag.as_str() {
+                    "Ev-Key" => TermKey::deserialize_bounded(inner, depth - 1).map(Self::Key),
+                    "Ev-Resize" => match inner {
+                        Data::Tuple(elems) if elems.len() == 2 => {
+                            let mut it = elems.into_vec().into_iter();
+                            let c = i64::deserialize_bounded(it.next()?, depth - 1)?;
+                            let r = i64::deserialize_bounded(it.next()?, depth - 1)?;
+                            Some(Self::Resize(c, r))
+                        }
+                        _ => None,
+                    },
+                    "Ev-Timeout" if inner == Data::Unit => Some(Self::Timeout),
+                    "Ev-Eof" if inner == Data::Unit => Some(Self::Eof),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn ty() -> Ty {
+        let mut variants = BTreeMap::new();
+        variants.insert(String::from("Ev-Key"), TermKey::ty());
+        variants.insert(String::from("Ev-Resize"), Ty::Tuple(vec![i64::ty(), i64::ty()]));
+        variants.insert(String::from("Ev-Timeout"), Ty::Unit);
+        variants.insert(String::from("Ev-Eof"), Ty::Unit);
+        Ty::Variant(FieldRow::from_fields(variants, Some(RowVarId(0))))
+    }
 }
 
 /// Capability-gated host-backed data-parallel map effect (`effect Par-Map`),
@@ -525,9 +935,9 @@ pub enum TermEvent {
 /// Sealed by default in `Host::sandbox` and `Host::new`; hosts opt in via
 /// `Host::with_par()` (and optionally cap worker threads via
 /// `Host::with_max_parallel_threads(n)`).
-#[derive(Effect, Debug, Clone, PartialEq)]
-#[effect(name = "Par-Map")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParMap(pub (Data, alloc::vec::Vec<Data>));
+impl_newtype_effect!(ParMap, "Par-Map", (Data, Vec<Data>));
 
 /// Maximum stdout/stderr bytes buffered from a subprocess before aborting
 /// cleanly to prevent host OOM on runaway commands.

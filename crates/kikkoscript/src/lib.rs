@@ -78,6 +78,8 @@
 extern crate alloc;
 
 pub use kikkoscript_common as common;
+#[doc(hidden)]
+pub use kikkoscript_common::__private;
 pub(crate) mod compat;
 pub mod compiler;
 pub mod construct;
@@ -147,6 +149,7 @@ pub use inspect::{
     DiagnosticInfo, DocumentAnalysis, DocumentSymbolInfo, DocumentSymbolKind, HoverEntry,
     MacroTraceFrame, SignatureEntry, SignatureHelpResult, TextRange,
 };
+#[cfg(feature = "derive")]
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_cache,
