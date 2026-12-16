@@ -6,30 +6,53 @@ use std::{
     process::Command,
 };
 
-fn find_artifact(deps_dir: &Path, prefixes: &[&str], exts: &[&str]) -> PathBuf {
+fn find_artifact(search_dirs: &[PathBuf], prefixes: &[&str], exts: &[&str]) -> PathBuf {
     let mut matches: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(deps_dir).expect("read target deps dir") {
-        let entry = entry.expect("dir entry");
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+    for dir in search_dirs {
+        let Ok(read_dir) = fs::read_dir(dir) else {
             continue;
         };
-        if !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
-            continue;
-        }
-        if exts.iter().any(|ext| name.ends_with(ext)) {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            matches.push((mtime, path));
+        for entry in read_dir {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                continue;
+            }
+            if exts.iter().any(|ext| name.ends_with(ext)) {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                matches.push((mtime, path));
+            }
         }
     }
     matches.sort_by_key(|(t, _)| *t);
     matches
         .pop()
         .map(|(_, p)| p)
-        .unwrap_or_else(|| panic!("could not locate {:?}* in {}", prefixes, deps_dir.display()))
+        .unwrap_or_else(|| panic!("could not locate {:?}* in {:?}", prefixes, search_dirs))
+}
+
+fn candidate_deps_dirs(deps_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![deps_dir.to_path_buf()];
+    // When built with `--target <triple>` (e.g. Nix `buildRustPackage`), test
+    // binaries live under `target/<triple>/<profile>/deps`, whereas proc-macro
+    // dynamic libraries are built for the host in `target/<profile>/deps`.
+    if let Some(profile_dir) = deps_dir.parent() {
+        if let Some(profile_name) = profile_dir.file_name() {
+            if let Some(target_root) = profile_dir.parent().and_then(Path::parent) {
+                let host_deps = target_root.join(profile_name).join("deps");
+                if host_deps != deps_dir && host_deps.is_dir() {
+                    dirs.push(host_deps);
+                }
+            }
+        }
+    }
+    dirs
 }
 
 fn run_compile_fail(fixture_name: &str, expected_stderr: &str) {
@@ -39,9 +62,10 @@ fn run_compile_fail(fixture_name: &str, expected_stderr: &str) {
 
     let exe = env::current_exe().expect("current_exe");
     let deps_dir = exe.parent().expect("deps dir");
+    let search_dirs = candidate_deps_dirs(deps_dir);
     let derive_prefix = format!("{}kikkoscript_derive", env::consts::DLL_PREFIX);
     let derive_dylib = find_artifact(
-        deps_dir,
+        &search_dirs,
         &[
             derive_prefix.as_str(),
             "libkikkoscript_derive-",
@@ -50,7 +74,7 @@ fn run_compile_fail(fixture_name: &str, expected_stderr: &str) {
         &[env::consts::DLL_SUFFIX, ".so", ".dylib", ".dll"],
     );
     let common_rlib = find_artifact(
-        deps_dir,
+        &search_dirs,
         &["libkikkoscript_common-", "kikkoscript_common-"],
         &[".rlib"],
     );
@@ -67,13 +91,15 @@ fn run_compile_fail(fixture_name: &str, expected_stderr: &str) {
     let _ = fs::create_dir_all(&out_dir);
 
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc)
-        .arg("--crate-type=lib")
+    let mut cmd = Command::new(rustc);
+    cmd.arg("--crate-type=lib")
         .arg("--edition=2021")
         .arg("--out-dir")
-        .arg(&out_dir)
-        .arg("-L")
-        .arg(format!("dependency={}", deps_dir.display()))
+        .arg(&out_dir);
+    for dir in &search_dirs {
+        cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+    }
+    let output = cmd
         .arg("--extern")
         .arg(format!("kikkoscript_derive={}", derive_dylib.display()))
         .arg("--extern")
