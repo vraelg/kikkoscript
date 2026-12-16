@@ -93,6 +93,15 @@ pub const STD_TERM_SOURCE: &str = include_str!("std_term.kk");
 /// module (`std.path`), lazily loaded when a script references `std.path`.
 pub const STD_PATH_SOURCE: &str = include_str!("std_path.kk");
 
+/// Source code of KikkoScript's built-in pure-KikkoScript formatting and static
+/// `Show` trait module (`std.fmt`), lazily loaded when a script references `std.fmt`.
+pub const STD_FMT_SOURCE: &str = include_str!("std_fmt.kk");
+
+/// Source code of KikkoScript's built-in pure-KikkoScript trait-extensible
+/// smartmatch and predicate combinator module (`std.pred`), lazily loaded when
+/// a script references `std.pred` or `Int-Range`.
+pub const STD_PRED_SOURCE: &str = include_str!("std_pred.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::builtin_std(PRELUDE_SOURCE, "<prelude>")
@@ -171,6 +180,16 @@ pub fn std_path_source() -> Arc<Source> {
     Source::builtin_std(STD_PATH_SOURCE, "<std.path>")
 }
 
+/// Returns a [`Source`] pointing to `<std.fmt>` containing [`STD_FMT_SOURCE`].
+pub fn std_fmt_source() -> Arc<Source> {
+    Source::builtin_std(STD_FMT_SOURCE, "<std.fmt>")
+}
+
+/// Returns a [`Source`] pointing to `<std.pred>` containing [`STD_PRED_SOURCE`].
+pub fn std_pred_source() -> Arc<Source> {
+    Source::builtin_std(STD_PRED_SOURCE, "<std.pred>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
@@ -193,6 +212,8 @@ pub(crate) struct StdNeeds {
     pub cli: bool,
     pub term: bool,
     pub path: bool,
+    pub fmt: bool,
+    pub pred: bool,
 }
 
 impl StdNeeds {
@@ -224,6 +245,8 @@ impl StdNeeds {
             || self.cli
             || self.term
             || self.path
+            || self.fmt
+            || self.pred
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -242,6 +265,8 @@ impl StdNeeds {
             cli: self.cli && !loaded.cli,
             term: self.term && !loaded.term,
             path: self.path && !loaded.path,
+            fmt: self.fmt && !loaded.fmt,
+            pred: self.pred && !loaded.pred,
         }
     }
 
@@ -261,10 +286,12 @@ impl StdNeeds {
             cli: self.cli || other.cli,
             term: self.term || other.term,
             path: self.path || other.path,
+            fmt: self.fmt || other.fmt,
+            pred: self.pred || other.pred,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 14] {
+    pub(crate) fn singles(self) -> [(bool, Self); 16] {
         [
             (self.concurrency, Self { concurrency: true, ..Self::default() }),
             (self.json, Self { json: true, ..Self::default() }),
@@ -294,6 +321,8 @@ impl StdNeeds {
             ),
             (self.term, Self { term: true, ..Self::default() }),
             (self.path, Self { path: true, ..Self::default() }),
+            (self.fmt, Self { fmt: true, ..Self::default() }),
+            (self.pred, Self { pred: true, ..Self::default() }),
         ]
     }
 
@@ -313,6 +342,8 @@ impl StdNeeds {
             | (u32::from(self.cli) << 11)
             | (u32::from(self.term) << 12)
             | (u32::from(self.path) << 13)
+            | (u32::from(self.fmt) << 14)
+            | (u32::from(self.pred) << 15)
     }
 }
 
@@ -508,6 +539,10 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                 )
         )
     });
+    let uses_pred_type = tokens
+        .item
+        .iter()
+        .any(|t| matches!(&t.item, Token::Label(l) if l == "Int-Range"));
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
@@ -523,6 +558,8 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         cli: tokens_reference_std_submod(tokens, "cli") || uses_cli_type,
         term: tokens_reference_std_submod(tokens, "term") || uses_term_type,
         path: tokens_reference_std_submod(tokens, "path"),
+        fmt: tokens_reference_std_submod(tokens, "fmt"),
+        pred: tokens_reference_std_submod(tokens, "pred") || uses_pred_type,
     }
     .with_transitive()
 }
@@ -596,6 +633,12 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.path {
         sources.push(STD_PATH_SOURCE);
     }
+    if needs.fmt {
+        sources.push(STD_FMT_SOURCE);
+    }
+    if needs.pred {
+        sources.push(STD_PRED_SOURCE);
+    }
     // Emit `std.map` last so `map = mod do ... end` inside the combined
     // `std = mod do ... end` block never shadows the prelude's list `map`
     // function for sibling stdlib modules compiled in the same block.
@@ -642,7 +685,13 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.term {
             return std_term_source();
         }
-        return std_path_source();
+        if needs.path {
+            return std_path_source();
+        }
+        if needs.fmt {
+            return std_fmt_source();
+        }
+        return std_pred_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();

@@ -53,7 +53,7 @@ std = mod do
             segs = collapse-segments (abs, str-split "/" p)
             joined = str-join "/" segs
             if abs then
-                "/" ~ joined
+                "/" + joined
             else if str-is-empty joined then
                 "."
             else
@@ -74,7 +74,7 @@ std = mod do
         else if str-is-empty b then
             normalize a
         else
-            normalize (a ~ "/" ~ b)
+            normalize (a + "/" + b)
 
         ;;; Alias for `join`.
         path-join :: String -> String -> String
@@ -209,14 +209,14 @@ std = mod do
             else if str-starts-with "." new-ext then
                 new-ext
             else
-                "." ~ new-ext
-            file = base-stem ~ suffix
+                "." + new-ext
+            file = base-stem + suffix
             if d == "." and not (str-starts-with "./" p) then
                 file
             else if d == "/" then
-                "/" ~ file
+                "/" + file
             else
-                d ~ "/" ~ file
+                d + "/" + file
         end
 
         ;;; Alias for `with-ext`.

@@ -202,7 +202,7 @@ pub enum Builtin {
     StrWords,
     IntToHex,
     ParseIntRadix,
-    /// Raku-inspired coercing string concatenation (`a ~ b` / `str-concat a b`).
+    /// Strict single-pass concatenation of a list of UTF-8 strings (`[String] -> String`).
     StrConcat,
     /// Internal target for Raku-inspired typed smartmatch (`lhs ~~ rhs`).
     SmartMatch,
@@ -644,7 +644,6 @@ impl Builtin {
             | Builtin::StrIndexOf
             | Builtin::StrRepeat
             | Builtin::ParseIntRadix
-            | Builtin::StrConcat
             | Builtin::Min
             | Builtin::Max
             | Builtin::BitAnd
@@ -749,6 +748,7 @@ impl Builtin {
             | Builtin::F64Sum
             | Builtin::ListReverse
             | Builtin::ListLen
+            | Builtin::StrConcat
             | Builtin::JsonParse
             | Builtin::JsonParseExact
             | Builtin::JsonStringify

@@ -111,6 +111,9 @@ pub struct TraitPlan {
     pub contract_return_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
     /// Maps a bound parameter or pattern `UniqueSymbol` to its entry boundary checks.
     pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+    /// Maps `span.key()` of a `lhs ~~ rhs` smartmatch expression dispatched through
+    /// the static `Accepts` trait to its resolved dictionary expression.
+    pub smartmatch_sites: HashMap<(usize, usize, usize), DictExpr>,
 }
 
 impl TraitPlan {
@@ -129,6 +132,7 @@ impl TraitPlan {
             && self.contract_ctor_fn_sites.is_empty()
             && self.contract_return_sites.is_empty()
             && self.contract_param_checks.is_empty()
+            && self.smartmatch_sites.is_empty()
     }
 
     /// Recursively chases `DictExpr::Deferred` indirections into a concrete
@@ -154,12 +158,13 @@ impl TraitPlan {
     }
 }
 
-/// Static definition of a declared single-parameter trait, optionally
-/// parameterized by an effect row variable (`trait Render a can e { ... }`).
+/// Static definition of a declared single- or multi-parameter trait, optionally
+/// parameterized by an effect row variable (`trait Render a can e = do ... end`
+/// or `trait Accepts pat val can e = do ... end`).
 #[derive(Debug, Clone)]
 pub(super) struct TraitDef {
     pub name: String,
-    pub param: SharedSymbol,
+    pub params: Vec<SharedSymbol>,
     pub effect_param: Option<SharedSymbol>,
     pub methods: Vec<(String, Spanned<TypeExpr>)>,
 }
@@ -191,8 +196,8 @@ pub(super) struct ImplDef {
     pub effect_param_count: usize,
     /// Optional index (`0..effect_param_count`) of the open effect tail on this `impl`.
     pub effect_tail_var: Option<usize>,
-    /// Required sub-constraints `(required_trait_name, ty_param_index, effect_spec)`.
-    pub constraints: Vec<(String, usize, ConstraintEffect)>,
+    /// Required sub-constraints `(required_trait_name, ty_param_indices, effect_spec)`.
+    pub constraints: Vec<(String, Vec<usize>, ConstraintEffect)>,
     /// Runtime lexical dictionary access path.
     pub access: DictAccess,
     /// Stable export field name (`__impl_<Trait>_<n>`) for module re-exporting.
@@ -294,14 +299,18 @@ impl Unifier {
 
         for m in &decl.methods {
             self.level += 1;
-            let param_var = self.fresh_ty_var(VarKind::Any);
-            let param_var_id = match param_var {
-                Ty::Var(id) => id,
-                _ => unreachable!(),
-            };
-            let eff_var_id = decl.effect_param.as_ref().map(|_| self.fresh_effect_row_var());
+            let mut param_var_ids = Vec::with_capacity(decl.params.len());
             let mut scope = HashMap::new();
-            scope.insert(decl.param, param_var);
+            for (p_sym, _) in &decl.params {
+                let param_var = self.fresh_ty_var(VarKind::Any);
+                let param_var_id = match param_var {
+                    Ty::Var(id) => id,
+                    _ => unreachable!(),
+                };
+                scope.insert(*p_sym, param_var);
+                param_var_ids.push(param_var_id);
+            }
+            let eff_var_id = decl.effect_param.as_ref().map(|_| self.fresh_effect_row_var());
             self.push_ann_scope(scope);
             if let (Some((eff_sym, _)), Some(ev)) = (&decl.effect_param, eff_var_id) {
                 if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
@@ -319,14 +328,16 @@ impl Unifier {
             };
             self.level -= 1;
 
-            if !self.ty_mentions_var(&resolved, param_var_id) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Trait method `{}.{}` must reference trait type parameter `{}`",
-                        decl.name, m.name, decl.param_name
-                    ),
-                    &m.ty.span,
-                ));
+            for ((_, pname), &pvid) in decl.params.iter().zip(param_var_ids.iter()) {
+                if !self.ty_mentions_var(&resolved, pvid) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Trait method `{}.{}` must reference trait type parameter `{}`",
+                            decl.name, m.name, pname
+                        ),
+                        &m.ty.span,
+                    ));
+                }
             }
 
             let mut scheme = self.generalize_checked(&resolved, &m.ty.span)?;
@@ -338,11 +349,11 @@ impl Unifier {
             if !scheme
                 .trait_bounds
                 .iter()
-                .any(|b| b.trait_name == decl.name && b.ty_var == param_var_id)
+                .any(|b| b.trait_name == decl.name && b.ty_vars == param_var_ids)
             {
                 scheme.trait_bounds.push(TraitBound {
                     trait_name: decl.name.clone(),
-                    ty_var: param_var_id,
+                    ty_vars: param_var_ids,
                     eff_var: eff_var_id,
                 });
             }
@@ -354,7 +365,7 @@ impl Unifier {
             decl.name.clone(),
             TraitDef {
                 name: decl.name.clone(),
-                param: decl.param,
+                params: decl.params.iter().map(|(s, _)| *s).collect(),
                 effect_param: decl.effect_param.as_ref().map(|(s, _)| *s),
                 methods: method_defs,
             },
@@ -420,33 +431,84 @@ impl Unifier {
         }
 
         // Reject bare type-variable target (`impl Describe a`) which would overlap everything.
-        if matches!(decl.target.item, TypeExpr::Var(_) | TypeExpr::Wildcard) {
-            return Err(Syntax::error(
-                &format!(
-                    "Blanket `impl {}` over an unconstrained type variable is not permitted; implement for a concrete or parametric type (e.g. `Int`, `[a]`, `Tree a`)",
-                    decl.trait_name
-                ),
-                &decl.target.span,
-            ));
-        }
-        if matches!(
-            decl.target.item,
-            TypeExpr::Union(_)
-                | TypeExpr::Intersection(_)
-                | TypeExpr::Neg(_)
-                | TypeExpr::Never
-                | TypeExpr::LitBool(_)
-                | TypeExpr::LitInt(_)
-                | TypeExpr::LitString(_)
-                | TypeExpr::LitKeyword(_)
-        ) {
-            return Err(Syntax::error(
-                &format!(
-                    "Cannot implement trait `{}` directly for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
-                    decl.trait_name, decl.trait_name
-                ),
-                &decl.target.span,
-            ));
+        if trait_def.params.len() > 1 {
+            match &decl.target.item {
+                TypeExpr::Tuple(elems) if elems.len() == trait_def.params.len() => {
+                    if elems
+                        .iter()
+                        .all(|e| matches!(e.item, TypeExpr::Var(_) | TypeExpr::Wildcard))
+                    {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Blanket `impl {}` over unconstrained type variables is not permitted; specify at least one concrete or parametric target type",
+                                decl.trait_name
+                            ),
+                            &decl.target.span,
+                        ));
+                    }
+                    for elem in elems {
+                        if matches!(
+                            elem.item,
+                            TypeExpr::Union(_)
+                                | TypeExpr::Intersection(_)
+                                | TypeExpr::Neg(_)
+                                | TypeExpr::Never
+                                | TypeExpr::LitBool(_)
+                                | TypeExpr::LitInt(_)
+                                | TypeExpr::LitString(_)
+                                | TypeExpr::LitKeyword(_)
+                        ) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot implement trait `{}` directly for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
+                                    decl.trait_name, decl.trait_name
+                                ),
+                                &elem.span,
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Trait `{}` takes {} type parameters; write `impl {} for (T1, T2, ...)`",
+                            decl.trait_name,
+                            trait_def.params.len(),
+                            decl.trait_name
+                        ),
+                        &decl.target.span,
+                    ));
+                }
+            }
+        } else {
+            if matches!(decl.target.item, TypeExpr::Var(_) | TypeExpr::Wildcard) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Blanket `impl {}` over an unconstrained type variable is not permitted; implement for a concrete or parametric type (e.g. `Int`, `[a]`, `Tree a`)",
+                        decl.trait_name
+                    ),
+                    &decl.target.span,
+                ));
+            }
+            if matches!(
+                decl.target.item,
+                TypeExpr::Union(_)
+                    | TypeExpr::Intersection(_)
+                    | TypeExpr::Neg(_)
+                    | TypeExpr::Never
+                    | TypeExpr::LitBool(_)
+                    | TypeExpr::LitInt(_)
+                    | TypeExpr::LitString(_)
+                    | TypeExpr::LitKeyword(_)
+            ) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot implement trait `{}` directly for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
+                        decl.trait_name, decl.trait_name
+                    ),
+                    &decl.target.span,
+                ));
+            }
         }
 
         // Validate optional `can ...` effect clause on `impl` header against trait definition.
@@ -481,8 +543,8 @@ impl Unifier {
         let mut param_syms: Vec<SharedSymbol> = Vec::new();
         collect_type_expr_vars(&decl.target.item, &mut param_syms);
 
-        // Validate every `impl` constraint (`TraitC v [can ...]`).
-        let mut template_constraints: Vec<(String, usize, ConstraintEffect)> =
+        // Validate every `impl` constraint (`TraitC v1 [v2 ...] [can ...]`).
+        let mut template_constraints: Vec<(String, Vec<usize>, ConstraintEffect)> =
             Vec::with_capacity(decl.constraints.len());
         for c in &decl.constraints {
             let Some(c_trait_def) = self.trait_defs.get(&c.trait_name).cloned() else {
@@ -491,15 +553,30 @@ impl Unifier {
                     &c.span,
                 ));
             };
-            let Some(p_idx) = param_syms.iter().position(|&s| s == c.type_var) else {
+            if c.type_vars.len() != c_trait_def.params.len() {
                 return Err(Syntax::error(
                     &format!(
-                        "Constraint `{}` references a type variable not present in the `impl` target type",
-                        c.trait_name
+                        "Trait `{}` in `impl` constraint takes {} type parameter(s), found {}",
+                        c.trait_name,
+                        c_trait_def.params.len(),
+                        c.type_vars.len()
                     ),
                     &c.span,
                 ));
-            };
+            }
+            let mut p_idxs = Vec::with_capacity(c.type_vars.len());
+            for &tv in &c.type_vars {
+                let Some(p_idx) = param_syms.iter().position(|&s| s == tv) else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Constraint `{}` references a type variable not present in the `impl` target type",
+                            c.trait_name
+                        ),
+                        &c.span,
+                    ));
+                };
+                p_idxs.push(p_idx);
+            }
             let c_eff = match (&c_trait_def.effect_param, &c.effect) {
                 (None, Some(_)) => {
                     return Err(Syntax::error(
@@ -547,18 +624,28 @@ impl Unifier {
                     }
                 },
             };
-            template_constraints.push((c.trait_name.clone(), p_idx, c_eff));
+            template_constraints.push((c.trait_name.clone(), p_idxs, c_eff));
         }
 
-        // Build normalized template target type (with `Ty::Var(TyVarId(i))` for each param).
+        // Build normalized template target type (with `Ty::Var(TyVarId(i))` for each param
+        // and `RowVarId(j)` for each `impl` effect parameter referenced in function targets).
         let mut tmpl_scope = HashMap::new();
         for (idx, &p_sym) in param_syms.iter().enumerate() {
             tmpl_scope.insert(p_sym, Ty::Var(TyVarId(idx)));
         }
+        let mut tmpl_eff_rv_to_idx: HashMap<RowVarId, usize> = HashMap::new();
         self.push_ann_scope(tmpl_scope);
+        for (idx, &ev_sym) in eff_param_syms.iter().enumerate() {
+            let rv = self.fresh_effect_row_var();
+            tmpl_eff_rv_to_idx.insert(rv, idx);
+            if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+                eff_scope.insert(ev_sym, rv);
+            }
+        }
         let target_template_raw = self.resolve_type_expr(&decl.target);
         self.pop_ann_scope();
-        let target_template = self.normalize_template_ty(&target_template_raw?, param_syms.len());
+        let target_template =
+            self.normalize_template_ty(&target_template_raw?, param_syms.len(), &tmpl_eff_rv_to_idx);
 
         // Static coherence check: reject duplicate or overlapping impls in scope.
         for existing in &self.impl_defs {
@@ -581,6 +668,20 @@ impl Unifier {
             }
         }
 
+        // Create rigid Skolem effect tags for any quantified effect parameter in the
+        // `impl` header BEFORE resolving `skolem_target` so function-typed targets
+        // referencing `can e` share the exact same rigid Skolem effect row.
+        let mut skolem_eff_rows: Vec<EffectRow> = Vec::with_capacity(eff_param_syms.len());
+        let mut skolem_eff_tags: Vec<EffectTag> = Vec::with_capacity(eff_param_syms.len());
+        for idx in 0..eff_param_syms.len() {
+            let sk_tag = self.fresh_effect_tag(format!("e{}", idx));
+            skolem_eff_rows.push(EffectRow::from_tags(
+                core::iter::once(sk_tag.clone()).collect(),
+                None,
+            ));
+            skolem_eff_tags.push(sk_tag);
+        }
+
         // Create rigid Skolems for every generic parameter in the target type so
         // method bodies cannot unsoundly assume `a = Int` or arbitrary fields.
         let mut skolem_scope = HashMap::new();
@@ -591,6 +692,16 @@ impl Unifier {
             skolem_tys.push(sk);
         }
         self.push_ann_scope(skolem_scope);
+        for (idx, &ev_sym) in eff_param_syms.iter().enumerate() {
+            let bound_rv = self.fresh_effect_row_var();
+            self.set_row_var(
+                bound_rv,
+                super::RowVarState::LinkEffect(skolem_eff_rows[idx].clone()),
+            );
+            if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+                eff_scope.insert(ev_sym, bound_rv);
+            }
+        }
         let skolem_target_res = self.resolve_type_expr(&decl.target);
         self.pop_ann_scope();
         let skolem_target_raw = self.resolve_ty(&skolem_target_res?);
@@ -626,18 +737,6 @@ impl Unifier {
             method_syms_map.insert(m_name.clone(), sym);
         }
 
-        // Create rigid Skolem effect tags for any quantified effect parameter in the
-        // `impl` header so method bodies cannot smuggle undeclared effects into `e`.
-        let mut skolem_eff_rows: Vec<EffectRow> = Vec::with_capacity(eff_param_syms.len());
-        let mut skolem_eff_tags: Vec<EffectTag> = Vec::with_capacity(eff_param_syms.len());
-        for idx in 0..eff_param_syms.len() {
-            let sk_tag = self.fresh_effect_tag(format!("e{}", idx));
-            skolem_eff_rows.push(EffectRow::from_tags(
-                core::iter::once(sk_tag.clone()).collect(),
-                None,
-            ));
-            skolem_eff_tags.push(sk_tag);
-        }
         let impl_skolem_eff: Option<EffectRow> = trait_def.effect_param.map(|_| {
             let mut all_tags: BTreeSet<EffectTag> = impl_eff_tags.iter().cloned().collect();
             if let Some(e_idx) = effect_tail_var {
@@ -664,7 +763,7 @@ impl Unifier {
         // Push local given dictionaries (for each `impl` constraint) and active self-impl.
         let mut impl_param_syms = Vec::with_capacity(template_constraints.len());
         let prev_givens_len = self.given_dicts.len();
-        for (c_trait, p_idx, c_eff) in &template_constraints {
+        for (c_trait, p_idxs, c_eff) in &template_constraints {
             let p_sym = UniqueSymbol(self.next_synthetic_sym);
             self.next_synthetic_sym += 1;
             impl_param_syms.push(p_sym);
@@ -676,9 +775,14 @@ impl Unifier {
                     Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
                 }
             };
+            let target_ty = if p_idxs.len() == 1 {
+                skolem_tys[p_idxs[0]].clone()
+            } else {
+                Ty::Tuple(p_idxs.iter().map(|&i| skolem_tys[i].clone()).collect())
+            };
             self.given_dicts.push(GivenDict {
                 trait_name: c_trait.clone(),
-                target_ty: skolem_tys[*p_idx].clone(),
+                target_ty,
                 effect: given_eff,
                 expr: DictExpr::LocalParam(p_sym),
             });
@@ -695,7 +799,13 @@ impl Unifier {
             for (m_name, _m_span, m_expr) in &decl.methods {
                 let sig_te = sig_map[m_name.as_str()];
                 let mut m_scope = HashMap::new();
-                m_scope.insert(trait_def.param, skolem_target.clone());
+                if trait_def.params.len() == 1 {
+                    m_scope.insert(trait_def.params[0], skolem_target.clone());
+                } else if let Ty::Tuple(ref elems) = skolem_target {
+                    for (&psym, elem_ty) in trait_def.params.iter().zip(elems.iter()) {
+                        m_scope.insert(psym, elem_ty.clone());
+                    }
+                }
                 self.push_ann_scope(m_scope);
                 if let (Some(eff_sym), Some(sk_eff)) = (trait_def.effect_param, &impl_skolem_eff) {
                     let bound_eff_rv = self.fresh_effect_row_var();
@@ -802,21 +912,24 @@ impl Unifier {
         let mut abstracted: Vec<(TraitBound, UniqueSymbol)> = Vec::new();
         if let Some(explicit) = explicit_bounds {
             for (bound, psym) in explicit {
-                let resolved_id = match self.prune_ty(&Ty::Var(bound.ty_var)) {
-                    Ty::Var(id) if gen_set.contains(&id) => id,
-                    other => {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Constrained type variable in `{}` was specialized to `{}`",
-                                bound.trait_name, other
-                            ),
-                            &wanted
-                                .first()
-                                .map(|w| w.span.clone())
-                                .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0)),
-                        ));
+                let mut resolved_ids = Vec::with_capacity(bound.ty_vars.len());
+                for &tv in &bound.ty_vars {
+                    match self.prune_ty(&Ty::Var(tv)) {
+                        Ty::Var(id) if gen_set.contains(&id) => resolved_ids.push(id),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Constrained type variable in `{}` was specialized to `{}`",
+                                    bound.trait_name, other
+                                ),
+                                &wanted
+                                    .first()
+                                    .map(|w| w.span.clone())
+                                    .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0)),
+                            ));
+                        }
                     }
-                };
+                }
                 let resolved_eff = if let Some(ev) = bound.eff_var {
                     let (tags, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
                     match tail {
@@ -840,7 +953,7 @@ impl Unifier {
                 abstracted.push((
                     TraitBound {
                         trait_name: bound.trait_name.clone(),
-                        ty_var: resolved_id,
+                        ty_vars: resolved_ids,
                         eff_var: resolved_eff,
                     },
                     *psym,
@@ -870,16 +983,21 @@ impl Unifier {
             }
 
             if !is_top_level && explicit_bounds.is_some() {
-                if let Ty::Var(v_id) = target {
-                    if gen_set.contains(&v_id) {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Missing trait constraint `{}` in explicit type annotation",
-                                wc.trait_name
-                            ),
-                            &wc.span,
-                        ));
-                    }
+                let all_gen_vars = match &target {
+                    Ty::Var(v_id) => gen_set.contains(v_id),
+                    Ty::Tuple(elems) if elems.len() > 1 => elems
+                        .iter()
+                        .all(|e| matches!(e, Ty::Var(v_id) if gen_set.contains(v_id))),
+                    _ => false,
+                };
+                if all_gen_vars {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Missing trait constraint `{}` in explicit type annotation",
+                            wc.trait_name
+                        ),
+                        &wc.span,
+                    ));
                 }
             }
 
@@ -975,12 +1093,36 @@ impl Unifier {
             return Ok(Some(expr));
         }
 
-        // 3. Bare generalized type variable: reuse or abstract into a dictionary param.
-        if let Ty::Var(v_id) = target {
-            if allow_existing_abstract && gen_set.contains(&v_id) {
+        // 3. Bare generalized type variable(s): reuse or abstract into a dictionary param.
+        let abstractable_vars: Option<Vec<TyVarId>> = match &target {
+            Ty::Var(v_id) if gen_set.contains(v_id) => Some(vec![*v_id]),
+            Ty::Tuple(elems)
+                if elems.len() > 1
+                    && self
+                        .trait_defs
+                        .get(trait_name)
+                        .is_some_and(|td| td.params.len() == elems.len())
+                    && elems
+                        .iter()
+                        .all(|e| matches!(e, Ty::Var(v_id) if gen_set.contains(v_id))) =>
+            {
+                Some(
+                    elems
+                        .iter()
+                        .map(|e| match e {
+                            Ty::Var(v) => *v,
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        if let Some(v_ids) = abstractable_vars {
+            if allow_existing_abstract {
                 if let Some((bound, p_sym)) = abstracted
                     .iter()
-                    .find(|(b, _)| b.trait_name == trait_name && b.ty_var == v_id)
+                    .find(|(b, _)| b.trait_name == trait_name && b.ty_vars == v_ids)
                     .cloned()
                 {
                     if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
@@ -1000,7 +1142,7 @@ impl Unifier {
                     abstracted.push((
                         TraitBound {
                             trait_name: trait_name.to_string(),
-                            ty_var: v_id,
+                            ty_vars: v_ids,
                             eff_var,
                         },
                         p_sym,
@@ -1020,35 +1162,41 @@ impl Unifier {
             let matched = match_impl_target(
                 &self.impl_defs[idx].target_template,
                 self.impl_defs[idx].param_count,
+                self.impl_defs[idx].effect_param_count,
                 &target,
             );
-            if let Some(bindings) = matched {
+            if let Some((bindings, matched_effs)) = matched {
                 let access = self.impl_defs[idx].access.clone();
                 let constraints = self.impl_defs[idx].constraints.clone();
                 let eff_tags = self.impl_defs[idx].effect_tags.clone();
                 let eff_param_count = self.impl_defs[idx].effect_param_count;
                 let eff_tail_var = self.impl_defs[idx].effect_tail_var;
 
-                let mut eff_bindings = Vec::with_capacity(eff_param_count);
-                for _ in 0..eff_param_count {
-                    eff_bindings.push(self.fresh_effect_row_var());
+                let mut eff_rows = Vec::with_capacity(eff_param_count);
+                for slot in matched_effs {
+                    eff_rows.push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
                 }
 
                 let saved_abs_len = abstracted.len();
                 let mut sub_dicts = Vec::with_capacity(constraints.len());
                 let mut all_ok = true;
-                for (sub_trait, p_idx, sub_eff_spec) in &constraints {
+                for (sub_trait, p_idxs, sub_eff_spec) in &constraints {
                     let sub_eff = match sub_eff_spec {
                         ConstraintEffect::None => None,
                         ConstraintEffect::Pure => Some(EffectRow::Empty),
-                        ConstraintEffect::Param(e_idx) => Some(EffectRow::Var(eff_bindings[*e_idx])),
+                        ConstraintEffect::Param(e_idx) => Some(eff_rows[*e_idx].clone()),
                         ConstraintEffect::Concrete(tags) => {
                             Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
                         }
                     };
+                    let sub_target = if p_idxs.len() == 1 {
+                        bindings[p_idxs[0]].clone()
+                    } else {
+                        Ty::Tuple(p_idxs.iter().map(|&i| bindings[i].clone()).collect())
+                    };
                     if let Some(sub_dict) = self.solve_constraint_reducing(
                         sub_trait,
-                        &bindings[*p_idx],
+                        &sub_target,
                         sub_eff.as_ref(),
                         None,
                         gen_set,
@@ -1067,9 +1215,10 @@ impl Unifier {
                 }
                 if all_ok {
                     if let Some(w_eff) = wanted_eff {
-                        let impl_eff = EffectRow::from_tags(
-                            eff_tags.into_iter().collect(),
-                            eff_tail_var.map(|i| eff_bindings[i]),
+                        let impl_eff = combine_impl_effect_row(
+                            eff_tags,
+                            eff_tail_var.map(|i| &eff_rows[i]),
+                            self,
                         );
                         self.check_effect_subtype(&impl_eff, w_eff, span)?;
                     }
@@ -1147,9 +1296,10 @@ impl Unifier {
             if self.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
-            if let Some(bindings) = match_impl_target(
+            if let Some((bindings, matched_effs)) = match_impl_target(
                 &self.impl_defs[idx].target_template,
                 self.impl_defs[idx].param_count,
+                self.impl_defs[idx].effect_param_count,
                 &target,
             ) {
                 let access = self.impl_defs[idx].access.clone();
@@ -1158,25 +1308,30 @@ impl Unifier {
                 let eff_param_count = self.impl_defs[idx].effect_param_count;
                 let eff_tail_var = self.impl_defs[idx].effect_tail_var;
 
-                let mut eff_bindings = Vec::with_capacity(eff_param_count);
-                for _ in 0..eff_param_count {
-                    eff_bindings.push(self.fresh_effect_row_var());
+                let mut eff_rows = Vec::with_capacity(eff_param_count);
+                for slot in matched_effs {
+                    eff_rows.push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
                 }
 
                 let mut sub_dicts = Vec::with_capacity(constraints.len());
                 let mut all_ok = true;
-                for (sub_trait, p_idx, sub_eff_spec) in &constraints {
+                for (sub_trait, p_idxs, sub_eff_spec) in &constraints {
                     let sub_eff = match sub_eff_spec {
                         ConstraintEffect::None => None,
                         ConstraintEffect::Pure => Some(EffectRow::Empty),
-                        ConstraintEffect::Param(e_idx) => Some(EffectRow::Var(eff_bindings[*e_idx])),
+                        ConstraintEffect::Param(e_idx) => Some(eff_rows[*e_idx].clone()),
                         ConstraintEffect::Concrete(tags) => {
                             Some(EffectRow::from_tags(tags.iter().cloned().collect(), None))
                         }
                     };
+                    let sub_target = if p_idxs.len() == 1 {
+                        bindings[p_idxs[0]].clone()
+                    } else {
+                        Ty::Tuple(p_idxs.iter().map(|&i| bindings[i].clone()).collect())
+                    };
                     if let Some(sub_dict) = self.solve_constraint(
                         sub_trait,
-                        &bindings[*p_idx],
+                        &sub_target,
                         sub_eff.as_ref(),
                         None,
                         span,
@@ -1190,9 +1345,10 @@ impl Unifier {
                 }
                 if all_ok {
                     if let Some(w_eff) = wanted_eff {
-                        let impl_eff = EffectRow::from_tags(
-                            eff_tags.into_iter().collect(),
-                            eff_tail_var.map(|i| eff_bindings[i]),
+                        let impl_eff = combine_impl_effect_row(
+                            eff_tags,
+                            eff_tail_var.map(|i| &eff_rows[i]),
+                            self,
                         );
                         self.check_effect_subtype(&impl_eff, w_eff, span)?;
                     }
@@ -1206,6 +1362,135 @@ impl Unifier {
         }
 
         Ok(None)
+    }
+
+    /// Attempts to resolve a `lhs ~~ rhs` smartmatch expression via an in-scope
+    /// static `Accepts pat val [can e]` trait `impl` or local given dictionary.
+    /// Performs unique-candidate improvement when `pat` is concrete and `val` is
+    /// still an unbound type variable.
+    pub(super) fn try_resolve_smartmatch_accepts(
+        &mut self,
+        lhs_ty: &Ty,
+        rhs_ty: &Ty,
+        eff: &EffectRow,
+        lhs_span: &Span,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        let accepts_def = self.trait_defs.get("Accepts").cloned();
+        if let Some(ref td) = accepts_def {
+            if td.params.len() != 2 {
+                return Ok(false);
+            }
+        } else if !self.impl_defs.iter().any(|i| i.trait_name == "Accepts")
+            && !self.given_dicts.iter().any(|g| g.trait_name == "Accepts")
+        {
+            return Ok(false);
+        }
+        let accepts_has_eff = accepts_def
+            .as_ref()
+            .map(|td| td.effect_param.is_some())
+            .unwrap_or(true);
+
+        let pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
+        let mut val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
+
+        // 1. Check local `GivenDict`s (`Accepts p v => ...`) first.
+        let has_given = self.given_dicts.iter().any(|g| {
+            if g.trait_name != "Accepts" {
+                return false;
+            }
+            if let Ty::Tuple(elems) = self.resolve_ty(&g.target_ty) {
+                elems.len() == 2 && elems[0] == pat && elems[1] == val
+            } else {
+                false
+            }
+        });
+        if has_given {
+            let wanted_eff = accepts_has_eff.then(|| eff.clone());
+            let cid = self.push_wanted_constraint(
+                "Accepts".to_string(),
+                Ty::Tuple(vec![pat, val]),
+                wanted_eff,
+                span.clone(),
+                Some("accepts".to_string()),
+            );
+            self.trait_plan
+                .smartmatch_sites
+                .insert(span.key(), DictExpr::Deferred(cid));
+            return Ok(true);
+        }
+
+        // 2. If `pat` is concrete and `val` is an unbound `Ty::Var`, check for a
+        //    unique matching `impl Accepts for (PatTmpl, ValTmpl)` and improve `val`.
+        if !matches!(pat, Ty::Var(_)) && matches!(val, Ty::Var(_)) {
+            let mut candidates: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
+            for (idx, imp) in self.impl_defs.iter().enumerate() {
+                if imp.trait_name != "Accepts" {
+                    continue;
+                }
+                let Ty::Tuple(ref tmpl_elems) = imp.target_template else {
+                    continue;
+                };
+                if tmpl_elems.len() != 2 {
+                    continue;
+                }
+                if let Some(partial_binds) =
+                    match_impl_partial(&tmpl_elems[0], imp.param_count, &pat)
+                {
+                    candidates.push((idx, partial_binds));
+                }
+            }
+            if candidates.len() == 1 {
+                let (idx, partial_binds) = candidates.pop().unwrap();
+                let val_tmpl = match &self.impl_defs[idx].target_template {
+                    Ty::Tuple(elems) => elems[1].clone(),
+                    _ => unreachable!(),
+                };
+                let mut subst: HashMap<TyVarId, Ty> = HashMap::new();
+                for (i, b) in partial_binds.into_iter().enumerate() {
+                    subst.insert(
+                        TyVarId(i),
+                        b.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)),
+                    );
+                }
+                let mut budget = super::MAX_RESOLVE_NODES;
+                if let Ok(expected_val) =
+                    self.apply_subst(&val_tmpl, &subst, &HashMap::new(), &mut budget)
+                {
+                    self.unify(lhs_ty, &expected_val, lhs_span)?;
+                    val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
+                }
+            }
+        }
+
+        // 3. Check whether any in-scope `impl Accepts` matches `(pat, val)`.
+        let target_tuple = Ty::Tuple(vec![pat.clone(), val.clone()]);
+        let matches_any_impl = self.impl_defs.iter().any(|imp| {
+            imp.trait_name == "Accepts"
+                && match_impl_target(
+                    &imp.target_template,
+                    imp.param_count,
+                    imp.effect_param_count,
+                    &target_tuple,
+                )
+                .is_some()
+        });
+        if !matches_any_impl {
+            return Ok(false);
+        }
+
+        let wanted_eff = accepts_has_eff.then(|| eff.clone());
+        let cid = self.push_wanted_constraint(
+            "Accepts".to_string(),
+            target_tuple,
+            wanted_eff,
+            span.clone(),
+            Some("accepts".to_string()),
+        );
+        self.trait_plan
+            .smartmatch_sites
+            .insert(span.key(), DictExpr::Deferred(cid));
+        Ok(true)
     }
 
     /// Instantiates a polymorphic [`Scheme`] at a concrete expression site,
@@ -1295,10 +1580,7 @@ impl Unifier {
             let site_key = (span.key(), sym);
             if let Some((trait_name, method_name)) = self.trait_method_syms.get(&sym).cloned() {
                 let bound = &scheme.trait_bounds[0];
-                let inst_bound_ty = ty_subst
-                    .get(&bound.ty_var)
-                    .cloned()
-                    .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                let inst_bound_ty = instantiate_bound_target(bound, &ty_subst);
                 let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                 let cid = self.push_wanted_constraint(
                     trait_name,
@@ -1313,10 +1595,7 @@ impl Unifier {
             } else {
                 let mut args = Vec::with_capacity(scheme.trait_bounds.len());
                 for bound in &scheme.trait_bounds {
-                    let inst_bound_ty = ty_subst
-                        .get(&bound.ty_var)
-                        .cloned()
-                        .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                    let inst_bound_ty = instantiate_bound_target(bound, &ty_subst);
                     let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                     let cid = self.push_wanted_constraint(
                         bound.trait_name.clone(),
@@ -1370,16 +1649,31 @@ impl Unifier {
                             &c.span,
                         ));
                     };
-                    let var_ty = self.resolve_type_expr(&Spanned::new(
-                        TypeExpr::Var(c.type_var),
-                        c.span.clone(),
-                    ))?;
-                    let Ty::Var(v_id) = self.prune_ty(&var_ty) else {
+                    if c.type_vars.len() != tdef.params.len() {
                         return Err(Syntax::error(
-                            "Trait constraint argument must be a type variable",
+                            &format!(
+                                "Trait `{}` takes {} type parameter(s), found {}",
+                                c.trait_name,
+                                tdef.params.len(),
+                                c.type_vars.len()
+                            ),
                             &c.span,
                         ));
-                    };
+                    }
+                    let mut v_ids = Vec::with_capacity(c.type_vars.len());
+                    for &tv in &c.type_vars {
+                        let var_ty = self.resolve_type_expr(&Spanned::new(
+                            TypeExpr::Var(tv),
+                            c.span.clone(),
+                        ))?;
+                        let Ty::Var(v_id) = self.prune_ty(&var_ty) else {
+                            return Err(Syntax::error(
+                                "Trait constraint argument must be a type variable",
+                                &c.span,
+                            ));
+                        };
+                        v_ids.push(v_id);
+                    }
                     let eff_var = match (&tdef.effect_param, &c.effect) {
                         (None, Some(_)) => {
                             return Err(Syntax::error(
@@ -1422,7 +1716,7 @@ impl Unifier {
                     };
                     bounds.push(TraitBound {
                         trait_name: c.trait_name.clone(),
-                        ty_var: v_id,
+                        ty_vars: v_ids,
                         eff_var,
                     });
                 }
@@ -1476,41 +1770,63 @@ impl Unifier {
     }
 
     /// Normalizes a resolved template type while preserving placeholder
-    /// `TyVarId(0..param_count)` slots untouched.
-    fn normalize_template_ty(&self, ty: &Ty, param_count: usize) -> Ty {
+    /// `TyVarId(0..param_count)` and `RowVarId(0..eff_param_count)` slots.
+    fn normalize_template_ty(
+        &self,
+        ty: &Ty,
+        param_count: usize,
+        eff_rv_to_idx: &HashMap<RowVarId, usize>,
+    ) -> Ty {
         match ty {
             Ty::Var(id) if id.0 < param_count => Ty::Var(*id),
             Ty::Var(_) => self.resolve_ty(ty),
             Ty::Tuple(xs) => Ty::Tuple(
                 xs.iter()
-                    .map(|x| self.normalize_template_ty(x, param_count))
+                    .map(|x| self.normalize_template_ty(x, param_count, eff_rv_to_idx))
                     .collect(),
             ),
-            Ty::List(e) => Ty::List(Box::new(self.normalize_template_ty(e, param_count))),
-            Ty::Set(e) => Ty::Set(Box::new(self.normalize_template_ty(e, param_count))),
+            Ty::List(e) => Ty::List(Box::new(self.normalize_template_ty(
+                e,
+                param_count,
+                eff_rv_to_idx,
+            ))),
+            Ty::Set(e) => Ty::Set(Box::new(self.normalize_template_ty(
+                e,
+                param_count,
+                eff_rv_to_idx,
+            ))),
             Ty::Map(k, v) => Ty::Map(
-                Box::new(self.normalize_template_ty(k, param_count)),
-                Box::new(self.normalize_template_ty(v, param_count)),
+                Box::new(self.normalize_template_ty(k, param_count, eff_rv_to_idx)),
+                Box::new(self.normalize_template_ty(v, param_count, eff_rv_to_idx)),
             ),
             Ty::Named(n, args) => Ty::Named(
                 n.clone(),
                 args.iter()
-                    .map(|a| self.normalize_template_ty(a, param_count))
+                    .map(|a| self.normalize_template_ty(a, param_count, eff_rv_to_idx))
                     .collect(),
             ),
             Ty::Record(row) => {
                 let (fields, tail) = self.flatten_field_row(row);
                 let norm: BTreeMap<String, Ty> = fields
                     .into_iter()
-                    .map(|(k, v)| (k, self.normalize_template_ty(&v, param_count)))
+                    .map(|(k, v)| (k, self.normalize_template_ty(&v, param_count, eff_rv_to_idx)))
                     .collect();
                 Ty::Record(FieldRow::from_fields(norm, tail))
             }
-            Ty::Function { arg, ret, effect } => Ty::Function {
-                arg: Box::new(self.normalize_template_ty(arg, param_count)),
-                ret: Box::new(self.normalize_template_ty(ret, param_count)),
-                effect: self.resolve_effect_row(effect),
-            },
+            Ty::Function { arg, ret, effect } => {
+                let (tags, tail) = self.flatten_effect_row(effect);
+                let norm_tail = tail.map(|rv| {
+                    eff_rv_to_idx
+                        .get(&rv)
+                        .map(|&idx| RowVarId(idx))
+                        .unwrap_or(rv)
+                });
+                Ty::Function {
+                    arg: Box::new(self.normalize_template_ty(arg, param_count, eff_rv_to_idx)),
+                    ret: Box::new(self.normalize_template_ty(ret, param_count, eff_rv_to_idx)),
+                    effect: EffectRow::from_tags(tags, norm_tail),
+                }
+            }
             other => other.clone(),
         }
     }
@@ -1518,6 +1834,37 @@ impl Unifier {
     fn format_template_ty(&self, ty: &Ty) -> String {
         format!("{}", ty)
     }
+}
+
+pub(super) fn instantiate_bound_target(bound: &TraitBound, ty_subst: &HashMap<TyVarId, Ty>) -> Ty {
+    if bound.ty_vars.len() == 1 {
+        let tv = bound.ty_vars[0];
+        ty_subst.get(&tv).cloned().unwrap_or_else(|| Ty::Var(tv))
+    } else {
+        Ty::Tuple(
+            bound
+                .ty_vars
+                .iter()
+                .map(|&tv| ty_subst.get(&tv).cloned().unwrap_or_else(|| Ty::Var(tv)))
+                .collect(),
+        )
+    }
+}
+
+fn combine_impl_effect_row(
+    eff_tags: Vec<EffectTag>,
+    tail_row: Option<&EffectRow>,
+    unifier: &Unifier,
+) -> EffectRow {
+    let mut tags: BTreeSet<EffectTag> = eff_tags.into_iter().collect();
+    let tail = if let Some(row) = tail_row {
+        let (row_tags, row_tail) = unifier.flatten_effect_row(row);
+        tags.extend(row_tags);
+        row_tail
+    } else {
+        None
+    };
+    EffectRow::from_tags(tags, tail)
 }
 
 /// Collects every free lowercase type variable appearing inside a `TypeExpr` in
@@ -1566,10 +1913,22 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
 }
 
 /// Pure, side-effect-free pattern match of a concrete/Skolem `target` type
-/// against an `ImplDef`'s `template` (`TyVarId(0..param_count)`).
-fn match_impl_target(template: &Ty, param_count: usize, target: &Ty) -> Option<Vec<Ty>> {
+/// against an `ImplDef`'s `template` (`TyVarId(0..param_count)` and
+/// `RowVarId(0..eff_param_count)`).
+fn match_impl_target(
+    template: &Ty,
+    param_count: usize,
+    eff_param_count: usize,
+    target: &Ty,
+) -> Option<(Vec<Ty>, Vec<Option<EffectRow>>)> {
     let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
-    fn go(tmpl: &Ty, target: &Ty, bindings: &mut [Option<Ty>]) -> bool {
+    let mut eff_bindings: Vec<Option<EffectRow>> = vec![None; eff_param_count];
+    fn go(
+        tmpl: &Ty,
+        target: &Ty,
+        bindings: &mut [Option<Ty>],
+        eff_bindings: &mut [Option<EffectRow>],
+    ) -> bool {
         match (tmpl, target) {
             (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
                 Some(prev) => prev == actual,
@@ -1588,14 +1947,20 @@ fn match_impl_target(template: &Ty, param_count: usize, target: &Ty) -> Option<V
             | (Ty::Bytes, Ty::Bytes)
             | (Ty::FloatArray, Ty::FloatArray)
             | (Ty::Regex, Ty::Regex) => true,
-            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => go(a, b, bindings),
-            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => go(k1, k2, bindings) && go(v1, v2, bindings),
-            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-                xs.iter().zip(ys.iter()).all(|(x, y)| go(x, y, bindings))
+            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
+                go(a, b, bindings, eff_bindings)
             }
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
-                a1.iter().zip(a2.iter()).all(|(x, y)| go(x, y, bindings))
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                go(k1, k2, bindings, eff_bindings) && go(v1, v2, bindings, eff_bindings)
             }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                .iter()
+                .zip(ys.iter())
+                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
+                .iter()
+                .zip(a2.iter())
+                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
             (Ty::Record(r1), Ty::Record(r2)) => {
                 let (f1, t1) = r1.flatten();
                 let (f2, t2) = r2.flatten();
@@ -1606,7 +1971,102 @@ fn match_impl_target(template: &Ty, param_count: usize, target: &Ty) -> Option<V
                     let Some(v2) = f2.get(k) else {
                         return false;
                     };
-                    if !go(v1, v2, bindings) {
+                    if !go(v1, v2, bindings, eff_bindings) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (
+                Ty::Function {
+                    arg: a1,
+                    ret: r1,
+                    effect: e1,
+                },
+                Ty::Function {
+                    arg: a2,
+                    ret: r2,
+                    effect: e2,
+                },
+            ) => {
+                if !go(a1, a2, bindings, eff_bindings) || !go(r1, r2, bindings, eff_bindings) {
+                    return false;
+                }
+                if let EffectRow::Var(rv) = e1 {
+                    if rv.0 < eff_bindings.len() {
+                        match &eff_bindings[rv.0] {
+                            Some(prev) => return prev == e2,
+                            None => eff_bindings[rv.0] = Some(e2.clone()),
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    if !go(template, target, &mut bindings, &mut eff_bindings) {
+        return None;
+    }
+    let ty_vec: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<_>>>()?;
+    Some((ty_vec, eff_bindings))
+}
+
+/// Partial template match for one component of a multi-parameter `impl` target
+/// (allows unreferenced parameters from other components to stay `None`).
+fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<Vec<Option<Ty>>> {
+    let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
+    let mut dummy_effs: Vec<Option<EffectRow>> = Vec::new();
+    fn go(
+        tmpl: &Ty,
+        target: &Ty,
+        bindings: &mut [Option<Ty>],
+        eff_bindings: &mut [Option<EffectRow>],
+    ) -> bool {
+        match (tmpl, target) {
+            (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
+                Some(prev) => prev == actual,
+                None => {
+                    bindings[id.0] = Some(actual.clone());
+                    true
+                }
+            },
+            (Ty::Unit, Ty::Unit)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Rat, Ty::Rat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String)
+            | (Ty::Keyword, Ty::Keyword)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::FloatArray, Ty::FloatArray)
+            | (Ty::Regex, Ty::Regex) => true,
+            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
+                go(a, b, bindings, eff_bindings)
+            }
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                go(k1, k2, bindings, eff_bindings) && go(v1, v2, bindings, eff_bindings)
+            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                .iter()
+                .zip(ys.iter())
+                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
+                .iter()
+                .zip(a2.iter())
+                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
+            (Ty::Record(r1), Ty::Record(r2)) => {
+                let (f1, t1) = r1.flatten();
+                let (f2, t2) = r2.flatten();
+                if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
+                    return false;
+                }
+                for (k, v1) in &f1 {
+                    let Some(v2) = f2.get(k) else {
+                        return false;
+                    };
+                    if !go(v1, v2, bindings, eff_bindings) {
                         return false;
                     }
                 }
@@ -1619,15 +2079,11 @@ fn match_impl_target(template: &Ty, param_count: usize, target: &Ty) -> Option<V
                 Ty::Function {
                     arg: a2, ret: r2, ..
                 },
-            ) => go(a1, a2, bindings) && go(r1, r2, bindings),
+            ) => go(a1, a2, bindings, eff_bindings) && go(r1, r2, bindings, eff_bindings),
             _ => false,
         }
     }
-
-    if !go(template, target, &mut bindings) {
-        return None;
-    }
-    bindings.into_iter().collect()
+    go(template, target, &mut bindings, &mut dummy_effs).then_some(bindings)
 }
 
 /// Coherence overlap check: returns `true` if there exists ANY substitution of

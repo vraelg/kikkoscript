@@ -210,9 +210,9 @@ std = mod do
         sleep-ms = ms -> Clock-Sleep ms
 
         ; Pure Howard Hinnant civil-from-days UTC ISO-8601 formatter (zero `mut`).
-        pad2 = n -> if n < 10 then "0" ~ n else to-string n
-        pad3 = n -> if n < 10 then "00" ~ n else if n < 100 then "0" ~ n else to-string n
-        pad4 = n -> if n < 10 then "000" ~ n else if n < 100 then "00" ~ n else if n < 1000 then "0" ~ n else to-string n
+        pad2 = n -> if n < 10 then "0${n}" else to-string n
+        pad3 = n -> if n < 10 then "00${n}" else if n < 100 then "0${n}" else to-string n
+        pad4 = n -> if n < 10 then "000${n}" else if n < 100 then "00${n}" else if n < 1000 then "0${n}" else to-string n
 
         ;;; Formats Unix epoch milliseconds `epoch-ms` as a UTC RFC 3339 / ISO-8601
         ;;; timestamp (`"YYYY-MM-DDTHH:MM:SS.sssZ"`), purely with zero `mut`.
@@ -238,7 +238,7 @@ std = mod do
             day = doy - (((153 * mp) + 2) / 5) + 1
             month = if mp < 10 then mp + 3 else mp - 9
             year = if month <= 2 then y0 + 1 else y0
-            (pad4 year) ~ "-" ~ (pad2 month) ~ "-" ~ (pad2 day) ~ "T" ~ (pad2 hour) ~ ":" ~ (pad2 min) ~ ":" ~ (pad2 sec) ~ "." ~ (pad3 ms) ~ "Z"
+            str-concat [pad4 year, "-", pad2 month, "-", pad2 day, "T", pad2 hour, ":", pad2 min, ":", pad2 sec, ".", pad3 ms, "Z"]
         end
 
         ;;; Returns the script argument vector forwarded after `--` via `Os-Args`.

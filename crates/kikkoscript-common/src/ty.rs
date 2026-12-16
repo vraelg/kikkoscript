@@ -944,13 +944,26 @@ pub fn ty_canonical_cmp(a: &Ty, b: &Ty) -> core::cmp::Ordering {
     }
 }
 
-/// A static single-parameter trait bound in a polymorphic [`Scheme`],
-/// optionally parameterized by an effect row variable (`Render a can e => ...`).
+/// A static single- or multi-parameter trait bound in a polymorphic [`Scheme`],
+/// optionally parameterized by an effect row variable (`Render a can e => ...`
+/// or `Accepts pat val can e => ...`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraitBound {
     pub trait_name: String,
-    pub ty_var: TyVarId,
+    pub ty_vars: Vec<TyVarId>,
     pub eff_var: Option<RowVarId>,
+}
+
+impl TraitBound {
+    /// Returns the internal target type (`Ty::Var(v)` for 1-parameter traits,
+    /// `Ty::Tuple([Ty::Var(v0), ...])` for multi-parameter traits).
+    pub fn target_ty(&self) -> Ty {
+        if self.ty_vars.len() == 1 {
+            Ty::Var(self.ty_vars[0])
+        } else {
+            Ty::Tuple(self.ty_vars.iter().map(|&v| Ty::Var(v)).collect())
+        }
+    }
 }
 
 /// Polymorphic type scheme (`forall a b r e. (Trait a) => ty`).
@@ -1085,10 +1098,9 @@ impl PrettyPrinter {
                 self.ty_kinds.get(id),
                 Some(VarKind::Addable | VarKind::Numeric | VarKind::Fractional)
             )
-        }) || self
-            .trait_bounds
-            .iter()
-            .any(|b| self.ty_names.contains_key(&b.ty_var))
+        }) || self.trait_bounds.iter().any(|b| {
+            !b.ty_vars.is_empty() && b.ty_vars.iter().all(|v| self.ty_names.contains_key(v))
+        })
     }
 
     fn format_constraints(&mut self) -> String {
@@ -1106,12 +1118,20 @@ impl PrettyPrinter {
         }
         let bounds = self.trait_bounds.clone();
         for bound in &bounds {
-            if let Some(name) = self.ty_names.get(&bound.ty_var).cloned() {
+            if !bound.ty_vars.is_empty()
+                && bound.ty_vars.iter().all(|v| self.ty_names.contains_key(v))
+            {
+                let names: Vec<String> = bound
+                    .ty_vars
+                    .iter()
+                    .map(|v| self.ty_names[v].clone())
+                    .collect();
+                let args = names.join(" ");
                 if let Some(ev) = bound.eff_var {
                     let ename = self.name_eff_var(ev);
-                    parts.push(format!("{} {} can {}", bound.trait_name, name, ename));
+                    parts.push(format!("{} {} can {}", bound.trait_name, args, ename));
                 } else {
-                    parts.push(format!("{} {}", bound.trait_name, name));
+                    parts.push(format!("{} {}", bound.trait_name, args));
                 }
             }
         }

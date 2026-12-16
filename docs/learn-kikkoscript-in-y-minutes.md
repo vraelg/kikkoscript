@@ -1066,7 +1066,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `mod do ... end` for functors and single-file `opaque` vaults |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
-| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, Raku `~` / `~~` smartmatch, Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` + `grammar Name do ... end` |
+| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, strict `+` & `str-concat`, `std.fmt` (`Show`), trait-extensible `~~` & `std.match`, Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` + `grammar Name do ... end` |
 | **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, lazy `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` executables |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 

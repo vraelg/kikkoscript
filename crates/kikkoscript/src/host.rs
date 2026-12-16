@@ -1948,7 +1948,7 @@ impl<'a> Host<'a> {
         .with_dir_cap_handlers()
     }
 
-    /// Explicitly forbids `Exec-Shell` (`qx`/`qqx`), failing closed even if
+    /// Explicitly forbids `Exec-Shell`, failing closed even if
     /// another builder previously enabled shell execution.
     #[cfg(feature = "std")]
     pub fn with_forbid_shell(self) -> Self {
@@ -2315,8 +2315,8 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Grants subprocess shell (`Exec-Shell`, backing `qx{...}` / `qqx{...}`),
-    /// structured argv (`Exec`), and shell-free `Exec-Proc` execution
+    /// Grants subprocess shell (`Exec-Shell`),
+    /// structured argv (`Exec`), shell-free `Exec-Proc`, and `Exec-Interactive`
     /// capabilities on `std` hosts. Never enabled by default on `Host::new()`
     /// or `Host::sandbox()`.
     #[cfg(feature = "std")]

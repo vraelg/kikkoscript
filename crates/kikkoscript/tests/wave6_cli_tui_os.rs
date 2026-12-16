@@ -245,9 +245,9 @@ with-io-buffer ["alice", "bob"] (-> do
     b = option-or "" (read-line ())
     eof = read-line ()
     tty = is-tty :stdout
-    print ("hi " ~ a)
-    println (" & " ~ b)
-    eprintln ("tty=" ~ tty)
+    print ("hi " + a)
+    println (" & " + b)
+    eprintln "tty=${tty}"
     flush ()
     match eof do
         | None -> "eof-ok"
@@ -559,7 +559,7 @@ fn session_lazily_loads_path_io_cli_and_term_without_clobbering() {
 }
 
 #[test]
-fn all_fourteen_lazy_std_modules_compose_simultaneously() {
+fn all_sixteen_lazy_std_modules_compose_simultaneously() {
     let ok: bool = Host::sandbox(5_000_000)
         .with_memory_budget(32 * 1024 * 1024)
         .eval_str_as(
@@ -578,6 +578,8 @@ use std.io.{ with-io-buffer, println }
 use std.cli.{ default-cmd, format-help }
 use std.term.{ render-progress }
 use std.path.{ relative }
+use std.fmt.{ show, fmt-kv }
+use std.pred.{ in-range, matches }
 
 _ = (par-map, tcp-open, default-opts, default-supervisor-opts)
 c-ok = scope (_ -> 42) == 42
@@ -591,9 +593,11 @@ io-ok = out == "ok\n"
 cli-ok = str-contains "demo" (format-help (default-cmd "demo" "help"))
 term-ok = render-progress 2 2 2 == "[██] 100%"
 path-ok = relative "/a/b" "/a/c/d" == "../c/d"
-c-ok and j-ok and o-ok and s-ok and ord-ok and m-ok and io-ok and cli-ok and term-ok and path-ok
+fmt-ok = show [1, 2] == "[1, 2]" and fmt-kv "n" 7 == "n = 7"
+pred-ok = matches (in-range 1 10) 5 and (5 ~~ in-range 1 10)
+c-ok and j-ok and o-ok and s-ok and ord-ok and m-ok and io-ok and cli-ok and term-ok and path-ok and fmt-ok and pred-ok
 "#,
         )
-        .expect("loading all 14 lazy std modules simultaneously must typecheck and run cleanly");
+        .expect("loading all 16 lazy std modules simultaneously must typecheck and run cleanly");
     assert!(ok);
 }

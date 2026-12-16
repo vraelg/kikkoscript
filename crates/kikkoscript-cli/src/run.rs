@@ -545,7 +545,7 @@ defer (eprintln "cleanup-ran")
 line = option-or "" (read-line ())
 a = args ()
 ok = pid () > 0 and is-ok (cwd ()) and is-some (which "sh") and clock-now () > 1700000000000
-println (line ~ ":" ~ (str-join "," a) ~ ":" ~ ok)
+println "${line}:${str-join "," a}:${ok}"
 exit 42
 "#,
         )

@@ -117,9 +117,9 @@ std = mod do
         pad-col = width text -> do
             len = str-len text
             if len >= width then
-                text ~ "  "
+                text + "  "
             else
-                text ~ (str-repeat (width - len) " ")
+                text + (str-repeat (width - len) " ")
         end
 
         ;;; Renders clean, deterministic `--help` text for `spec`.
@@ -129,48 +129,48 @@ std = mod do
                 header = if str-is-empty info.about then
                     info.name
                 else
-                    info.name ~ " -- " ~ info.about
-                arg-usage = str-join " " (map (a -> if a.required then "<" ~ a.name ~ ">" else "[" ~ a.name ~ "]") info.args)
+                    info.name + " -- " + info.about
+                arg-usage = str-join " " (map (a -> if a.required then "<" + a.name + ">" else "[" + a.name + "]") info.args)
                 sub-usage = if is-empty info.subcommands then "" else "<SUBCOMMAND>"
                 usage-parts = filter (s -> not (str-is-empty s)) [info.name, "[OPTIONS]", sub-usage, arg-usage]
-                usage = "USAGE:\n    " ~ (str-join " " usage-parts)
+                usage = "USAGE:\n    " + (str-join " " usage-parts)
                 sub-sec = if is-empty info.subcommands then
                     ""
                 else do
                     rows = map (sub -> match sub do
-                        | Cmd-Spec s -> "    " ~ (pad-col 20 s.name) ~ s.about
+                        | Cmd-Spec s -> "    " + (pad-col 20 s.name) + s.about
                     end) info.subcommands
-                    "\n\nSUBCOMMANDS:\n" ~ (str-join "\n" rows)
+                    "\n\nSUBCOMMANDS:\n" + (str-join "\n" rows)
                 end
                 arg-sec = if is-empty info.args then
                     ""
                 else do
-                    rows = map (a -> "    " ~ (pad-col 20 a.name) ~ a.help) info.args
-                    "\n\nARGS:\n" ~ (str-join "\n" rows)
+                    rows = map (a -> "    " + (pad-col 20 a.name) + a.help) info.args
+                    "\n\nARGS:\n" + (str-join "\n" rows)
                 end
                 flag-rows = map (f -> do
                     lhs = match f.short do
-                        | Some sh -> "-" ~ sh ~ ", --" ~ f.name
-                        | None    -> "    --" ~ f.name
+                        | Some sh -> "-" + sh + ", --" + f.name
+                        | None    -> "    --" + f.name
                     end
-                    "    " ~ (pad-col 24 lhs) ~ f.help
+                    "    " + (pad-col 24 lhs) + f.help
                 end) info.flags
                 opt-rows = map (o -> do
                     lhs = match o.short do
-                        | Some sh -> "-" ~ sh ~ ", --" ~ o.name ~ " <" ~ o.value-name ~ ">"
-                        | None    -> "    --" ~ o.name ~ " <" ~ o.value-name ~ ">"
+                        | Some sh -> "-" + sh + ", --" + o.name + " <" + o.value-name + ">"
+                        | None    -> "    --" + o.name + " <" + o.value-name + ">"
                     end
                     req-note = if o.required then " (required)" else ""
-                    "    " ~ (pad-col 24 lhs) ~ o.help ~ req-note
+                    "    " + (pad-col 24 lhs) + o.help + req-note
                 end) info.opts
-                help-row = "    " ~ (pad-col 24 "-h, --help") ~ "Print help information"
+                help-row = "    " + (pad-col 24 "-h, --help") + "Print help information"
                 ver-rows = if str-is-empty info.version then
                     []
                 else
-                    ["    " ~ (pad-col 24 "-V, --version") ~ "Print version information"]
+                    ["    " + (pad-col 24 "-V, --version") + "Print version information"]
                 all-opt-rows = flag-rows + opt-rows + [help-row] + ver-rows
-                opt-sec = "\n\nOPTIONS:\n" ~ (str-join "\n" all-opt-rows)
-                header ~ "\n\n" ~ usage ~ sub-sec ~ arg-sec ~ opt-sec
+                opt-sec = "\n\nOPTIONS:\n" + (str-join "\n" all-opt-rows)
+                str-concat [header, "\n\n", usage, sub-sec, arg-sec, opt-sec]
             end
         end
 
@@ -196,7 +196,7 @@ std = mod do
                     | None -> match o.default do
                         | Some d -> check-opts (tail, map-assoc o.name [d] cur-opts)
                         | None -> if o.required then
-                            Err ("Missing required option `--" ~ o.name ~ "`")
+                            Err ("Missing required option `--" + o.name + "`")
                         else
                             check-opts (tail, cur-opts)
                     end
@@ -211,9 +211,9 @@ std = mod do
                             | Some a -> a.name
                             | None   -> "ARG"
                         end
-                        Cli-Err ("Missing required argument `<" ~ missing-name ~ ">`")
+                        Cli-Err ("Missing required argument `<" + missing-name + ">`")
                     end else if not (is-empty info.subcommands) and is-empty pos-args then
-                        Cli-Err ("Expected a subcommand for `" ~ info.name ~ "` (run with `--help` for usage)")
+                        Cli-Err ("Expected a subcommand for `" + info.name + "` (run with `--help` for usage)")
                     else
                         Cli-Ok (Parsed-Cli {
                             command = cmd-path,
@@ -234,9 +234,9 @@ std = mod do
                     | ["-h", .._] -> Cli-Help (format-help spec)
                     | ["--help", .._] -> Cli-Help (format-help spec)
                     | ["-V", .._] if not (str-is-empty info.version) ->
-                        Cli-Version (info.name ~ " " ~ info.version)
+                        Cli-Version (info.name + " " + info.version)
                     | ["--version", .._] if not (str-is-empty info.version) ->
-                        Cli-Version (info.name ~ " " ~ info.version)
+                        Cli-Version (info.name + " " + info.version)
                     | [tok, ..tail] if str-starts-with "--" tok -> do
                         raw = str-slice 2 (str-len tok) tok
                         match str-index-of "=" raw do
@@ -245,7 +245,7 @@ std = mod do
                                 val = str-slice (eq-idx + 1) (str-len raw) raw
                                 match find-opt-long (key, info.opts) do
                                     | Some o -> step (tail, flags-set, append-opt (o.name, val, opt-map), pos-args)
-                                    | None -> Cli-Err ("Unknown option `--" ~ key ~ "`")
+                                    | None -> Cli-Err ("Unknown option `--" + key + "`")
                                 end
                             end
                             | None -> match find-flag-long (raw, info.flags) do
@@ -253,9 +253,9 @@ std = mod do
                                 | None -> match find-opt-long (raw, info.opts) do
                                     | Some o -> match tail do
                                         | [val, ..tail2] -> step (tail2, flags-set, append-opt (o.name, val, opt-map), pos-args)
-                                        | [] -> Cli-Err ("Option `--" ~ o.name ~ "` requires a value")
+                                        | [] -> Cli-Err ("Option `--" + o.name + "` requires a value")
                                     end
-                                    | None -> Cli-Err ("Unknown flag `--" ~ raw ~ "`")
+                                    | None -> Cli-Err ("Unknown flag `--" + raw + "`")
                                 end
                             end
                         end
@@ -270,11 +270,11 @@ std = mod do
                                     | Some o -> if is-empty rest-cs then
                                         match rem-argv do
                                             | [val, ..tail2] -> step (tail2, fs, append-opt (o.name, val, om), pos-args)
-                                            | [] -> Cli-Err ("Option `-" ~ ch ~ "` requires a value")
+                                            | [] -> Cli-Err ("Option `-" + ch + "` requires a value")
                                         end
                                     else
                                         step (rem-argv, fs, append-opt (o.name, str-join "" rest-cs, om), pos-args)
-                                    | None -> Cli-Err ("Unknown short flag `-" ~ ch ~ "`")
+                                    | None -> Cli-Err ("Unknown short flag `-" + ch + "`")
                                 end
                             end
                         end
@@ -283,7 +283,7 @@ std = mod do
                     | [tok, ..tail] -> if is-empty pos-args and not (is-empty info.subcommands) then
                         match find-subcmd (tok, info.subcommands) do
                             | Some sub -> parse-with-path (sub, [..cmd-path, tok], tail)
-                            | None -> Cli-Err ("Unknown subcommand `" ~ tok ~ "`")
+                            | None -> Cli-Err ("Unknown subcommand `" + tok + "`")
                         end
                     else
                         step (tail, flags-set, opt-map, [..pos-args, tok])

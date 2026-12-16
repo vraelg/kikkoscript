@@ -620,8 +620,7 @@ impl Hoister {
         SST::Base(Base::Trait(Box::new(TraitDecl {
             name: decl.name,
             sym: Spanned::new(trait_unique, decl.sym.span),
-            param: decl.param,
-            param_name: decl.param_name,
+            params: decl.params,
             effect_param: decl.effect_param,
             methods,
         })))

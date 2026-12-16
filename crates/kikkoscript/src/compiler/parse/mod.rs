@@ -1753,9 +1753,6 @@ impl Parser {
                 GreaterEqual => self.binop(left, trees, trees_idx, true, GreaterEqual, |l, r| {
                     AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
                 }),
-                StrConcat => self.binop(left, trees, trees_idx, true, StrConcat, |l, r| {
-                    AST::Base(Base::binop(BinOp::StrConcat, l, r))
-                }),
                 SmartMatch => self.binop(left, trees, trees_idx, true, SmartMatch, |l, r| {
                     AST::Base(Base::binop(BinOp::SmartMatch, l, r))
                 }),
@@ -2166,7 +2163,7 @@ impl Parser {
             ResOp::Compose => Prec::Compose,
             ResOp::Is => Prec::Is,
 
-            ResOp::Add | ResOp::Sub | ResOp::StrConcat => Prec::AddSub,
+            ResOp::Add | ResOp::Sub => Prec::AddSub,
             ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
 
             ResOp::Equal

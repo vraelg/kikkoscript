@@ -2512,8 +2512,42 @@ impl Fiber {
                 }
             }
             Builtin::StrConcat => {
-                let (a, b) = expect_tuple2(arg, "str-concat")?;
-                self.str_concat_values(a, b, "str-concat")
+                let xs = match arg {
+                    Data::List(items) => items,
+                    other => {
+                        return Err(type_err(&format!(
+                            "`str-concat` expects a list of strings, found '{}'",
+                            other.kind_name()
+                        )));
+                    }
+                };
+                let slice = xs.as_slice();
+                self.charge_work_steps(slice.len())?;
+                let mut total_bytes: usize = 0;
+                for item in slice {
+                    let Data::String(s) = item else {
+                        return Err(type_err(&format!(
+                            "`str-concat` expects string elements, found '{}'",
+                            item.kind_name()
+                        )));
+                    };
+                    total_bytes = total_bytes.checked_add(s.len()).ok_or_else(|| {
+                        Trace::error(
+                            "Resource",
+                            "`str-concat` result length overflow",
+                            vec![span.clone()],
+                        )
+                    })?;
+                }
+                self.charge_work_steps(total_bytes)?;
+                self.charge_bytes(total_bytes)?;
+                let mut out = String::with_capacity(total_bytes);
+                for item in slice {
+                    if let Data::String(s) = item {
+                        out.push_str(s.as_str());
+                    }
+                }
+                Ok(Data::string(out))
             }
             Builtin::ToString => match arg {
                 Data::String(s) => Ok(Data::String(s)),

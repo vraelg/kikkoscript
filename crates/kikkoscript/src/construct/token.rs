@@ -159,7 +159,6 @@ pub enum ResOp {
     Mul,
     Div,
     Rem,
-    StrConcat,
     SmartMatch,
 }
 
@@ -186,7 +185,6 @@ impl ResOp {
             "*" => Mul,
             "/" => Div,
             "%" => Rem,
-            "~" => StrConcat,
             "~~" => SmartMatch,
             _ => {
                 return None;

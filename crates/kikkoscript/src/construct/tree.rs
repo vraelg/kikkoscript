@@ -99,10 +99,12 @@ pub enum TypeExpr {
 
 /// A single single-parameter trait constraint (`Describe a` or `Render a can e`)
 /// appearing in a constrained `impl` header (`where` / `=>`) or qualified type annotation.
+/// A single static trait constraint (`Describe a`, `Render a can e`,
+/// or multi-parameter `Accepts pat val can e`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitConstraint {
     pub trait_name: String,
-    pub type_var: SharedSymbol,
+    pub type_vars: Vec<SharedSymbol>,
     pub effect: Option<TypeEffectRow>,
     pub span: Span,
 }
@@ -239,14 +241,14 @@ pub struct TraitMethodSig<S> {
     pub ty: Spanned<TypeExpr>,
 }
 
-/// A static single-parameter trait declaration (`trait Describe a { ... }` or
-/// effect-parameterized `trait Render a can e { render: a -> String can e }`).
+/// A static single- or multi-parameter trait declaration
+/// (`trait Describe a = do ... end`, `trait Render a can e = do ... end`,
+/// or `trait Accepts pat val can e = do ... end`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDecl<S> {
     pub name: String,
     pub sym: Spanned<S>,
-    pub param: SharedSymbol,
-    pub param_name: String,
+    pub params: Vec<(SharedSymbol, String)>,
     pub effect_param: Option<(SharedSymbol, String)>,
     pub methods: Vec<TraitMethodSig<S>>,
 }
@@ -306,7 +308,6 @@ pub enum BinOp {
     Greater,
     LessEqual,
     GreaterEqual,
-    StrConcat,
     SmartMatch,
 }
 
@@ -1094,9 +1095,8 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 c.span = span;
                 Ok(c)
             }
-            AST::Sugar(Sugar::Form(mut items)) if items.len() == 2 => {
+            AST::Sugar(Sugar::Form(mut items)) if items.len() >= 2 => {
                 let head = items.remove(0);
-                let arg = items.remove(0);
                 let trait_name = match head.item {
                     AST::Base(Base::Label(_, name)) => name,
                     _ => {
@@ -1107,19 +1107,50 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                         ))
                     }
                 };
-                let type_var = match arg.item {
-                    AST::Base(Base::Symbol(sym)) => sym,
-                    _ => {
-                        return Err((
-                            "Trait constraint argument must be a lowercase type variable (e.g. `Describe a`)"
-                                .into(),
-                            arg.span,
-                        ))
+                let mut type_vars = Vec::with_capacity(items.len());
+                if items.len() == 1 {
+                    let arg = items.remove(0);
+                    match arg.item {
+                        AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
+                        AST::Base(Base::Tuple(elems)) if !elems.is_empty() => {
+                            for el in elems {
+                                match el.item {
+                                    AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
+                                    _ => {
+                                        return Err((
+                                            "Trait constraint arguments must be lowercase type variables (e.g. `Accepts pat val`)"
+                                                .into(),
+                                            el.span,
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err((
+                                "Trait constraint argument must be a lowercase type variable (e.g. `Describe a`)"
+                                    .into(),
+                                arg.span,
+                            ))
+                        }
                     }
-                };
+                } else {
+                    for arg in items {
+                        match arg.item {
+                            AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
+                            _ => {
+                                return Err((
+                                    "Trait constraint arguments must be lowercase type variables (e.g. `Accepts pat val`)"
+                                        .into(),
+                                    arg.span,
+                                ))
+                            }
+                        }
+                    }
+                }
                 Ok(TraitConstraint {
                     trait_name,
-                    type_var,
+                    type_vars,
                     effect: None,
                     span,
                 })

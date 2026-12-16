@@ -25,13 +25,13 @@ std = mod do
         print = val -> Write (to-string val)
 
         ;;; Writes a value to standard output followed by a newline.
-        println = val -> Write ((to-string val) ~ "\n")
+        println = val -> Write ((to-string val) + "\n")
 
         ;;; Writes a value to standard error without a trailing newline.
         eprint = val -> Write-Err (to-string val)
 
         ;;; Writes a value to standard error followed by a newline.
-        eprintln = val -> Write-Err ((to-string val) ~ "\n")
+        eprintln = val -> Write-Err ((to-string val) + "\n")
 
         ;;; Flushes standard output and standard error buffers.
         flush :: () -> () can Flush
@@ -65,11 +65,11 @@ std = mod do
                 on-effect k do
                     | Write s -> state -> do
                         (lines, out, err) = state
-                        (k.resume ()) (lines, out ~ (to-string s), err)
+                        (k.resume ()) (lines, out + (to-string s), err)
                     end
                     | Write-Err s -> state -> do
                         (lines, out, err) = state
-                        (k.resume ()) (lines, out, err ~ (to-string s))
+                        (k.resume ()) (lines, out, err + (to-string s))
                     end
                     | Flush () -> state -> (k.resume ()) state
                     | Read-Line () -> state -> do

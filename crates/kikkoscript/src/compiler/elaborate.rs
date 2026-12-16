@@ -834,6 +834,19 @@ fn rewrite_binop(
 ) -> Spanned<SST> {
     let lr = rewrite_sst(l, plan, next_sym);
     let rr = rewrite_sst(r, plan, next_sym);
+    if op == crate::construct::tree::BinOp::SmartMatch {
+        if let Some(dict_expr) = plan.smartmatch_sites.get(&span.key()) {
+            let resolved = plan.resolve_dict(dict_expr);
+            let accepts_fn = if let DictExpr::SelfImplMethod(local_sym) = resolved {
+                Spanned::new(SST::Base(Base::Symbol(local_sym)), span.clone())
+            } else {
+                let dict_sst = build_dict_sst(&resolved, plan, &span);
+                Spanned::new(SST::Base(Base::field(dict_sst, "accepts".to_string())), span.clone())
+            };
+            let partial = Spanned::new(SST::Base(Base::call(accepts_fn, rr)), span.clone());
+            return Spanned::new(SST::Base(Base::call(partial, lr)), span);
+        }
+    }
     Spanned::new(SST::Base(Base::binop(op, lr, rr)), span)
 }
 

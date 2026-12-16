@@ -833,7 +833,6 @@ impl Fiber {
             Opcode::Greater => self.greater().map(|()| Tick::Continue),
             Opcode::LessEqual => self.less_equal().map(|()| Tick::Continue),
             Opcode::GreaterEqual => self.greater_equal().map(|()| Tick::Continue),
-            Opcode::StrConcat => self.str_concat().map(|()| Tick::Continue),
             Opcode::Jump => self.jump().map(|()| Tick::Continue),
             Opcode::JumpIfFalse => self.jump_if_false().map(|()| Tick::Continue),
             Opcode::TryUnData => self.try_un_data().map(|()| Tick::Continue),

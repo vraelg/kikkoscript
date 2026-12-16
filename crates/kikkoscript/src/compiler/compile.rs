@@ -1238,7 +1238,6 @@ impl Compiler {
             BinOp::Greater => Opcode::Greater,
             BinOp::LessEqual => Opcode::LessEqual,
             BinOp::GreaterEqual => Opcode::GreaterEqual,
-            BinOp::StrConcat => Opcode::StrConcat,
             BinOp::SmartMatch => unreachable!(),
         };
         self.lambda.emit(opcode);

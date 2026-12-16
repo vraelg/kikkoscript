@@ -666,8 +666,38 @@ impl Unifier {
             &mut field_row_map,
             &mut eff_row_map,
         );
+        let imported_bounds: Vec<crate::common::ty::TraitBound> = ext
+            .trait_bounds
+            .iter()
+            .filter_map(|bound| {
+                let mut remapped_vars = Vec::with_capacity(bound.ty_vars.len());
+                for &v in &bound.ty_vars {
+                    let Ty::Var(fresh_v) = ty_map.get(&v).cloned()? else {
+                        return None;
+                    };
+                    remapped_vars.push(fresh_v);
+                }
+                let remapped_eff = bound
+                    .eff_var
+                    .map(|ev| *eff_row_map.entry(ev).or_insert_with(|| self.fresh_effect_row_var()));
+                Some(crate::common::ty::TraitBound {
+                    trait_name: bound.trait_name.clone(),
+                    ty_vars: remapped_vars,
+                    eff_var: remapped_eff,
+                })
+            })
+            .collect();
         self.level -= 1;
-        self.generalize_unbounded(&instantiated)
+        let mut scheme = self.generalize_unbounded(&instantiated);
+        for bound in &imported_bounds {
+            if let Some(ev) = bound.eff_var {
+                if !scheme.row_vars.contains(&ev) {
+                    scheme.row_vars.push(ev);
+                }
+            }
+        }
+        scheme.trait_bounds = imported_bounds;
+        scheme
     }
 
     /// Converts a template [`Ty`] produced by [`Inject::ty`](crate::common::Inject::ty)
@@ -1288,19 +1318,23 @@ impl Unifier {
         let trait_bounds = scheme
             .trait_bounds
             .iter()
-            .filter_map(|bound| match self.prune_ty(&Ty::Var(bound.ty_var)) {
-                Ty::Var(resolved_id) => {
-                    let eff_var = bound.eff_var.and_then(|ev| {
-                        let (_, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
-                        tail
-                    });
-                    Some(crate::common::ty::TraitBound {
-                        trait_name: bound.trait_name.clone(),
-                        ty_var: resolved_id,
-                        eff_var,
-                    })
+            .filter_map(|bound| {
+                let mut resolved_vars = Vec::with_capacity(bound.ty_vars.len());
+                for &tv in &bound.ty_vars {
+                    match self.prune_ty(&Ty::Var(tv)) {
+                        Ty::Var(resolved_id) => resolved_vars.push(resolved_id),
+                        _ => return None,
+                    }
                 }
-                _ => None,
+                let eff_var = bound.eff_var.and_then(|ev| {
+                    let (_, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
+                    tail
+                });
+                Some(crate::common::ty::TraitBound {
+                    trait_name: bound.trait_name.clone(),
+                    ty_vars: resolved_vars,
+                    eff_var,
+                })
             })
             .collect();
         Scheme {

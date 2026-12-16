@@ -321,16 +321,29 @@ impl Unifier {
             }
             TypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
-                    if !self.trait_defs.contains_key(&c.trait_name) {
+                    let Some(tdef) = self.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             &c.span,
                         ));
+                    };
+                    if c.type_vars.len() != tdef.params.len() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Trait `{}` takes {} type parameter(s), found {}",
+                                c.trait_name,
+                                tdef.params.len(),
+                                c.type_vars.len()
+                            ),
+                            &c.span,
+                        ));
                     }
-                    let _ = self.resolve_type_expr(&Spanned::new(
-                        TypeExpr::Var(c.type_var),
-                        c.span.clone(),
-                    ))?;
+                    for &tv in &c.type_vars {
+                        let _ = self.resolve_type_expr(&Spanned::new(
+                            TypeExpr::Var(tv),
+                            c.span.clone(),
+                        ))?;
+                    }
                 }
                 self.resolve_type_expr(ty)
             }

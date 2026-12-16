@@ -647,31 +647,47 @@ impl Parser {
         if *trees_idx >= trees.len() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected a single lowercase type parameter after `trait {}` (e.g. `trait {} a = {{ ... }}`)",
+                    "Expected at least one lowercase type parameter after `trait {}` (e.g. `trait {} a = do ... end`)",
                     name, name
                 ),
                 &name_tok.span,
             ));
         }
-        let (param, param_name) = match &trees[*trees_idx].item {
-            TokenTree::Iden(p) if ResIden::try_new(p).is_none() => {
-                let sym = self.intern_symbol(p);
-                let pname = p.clone();
-                *trees_idx += 1;
-                (sym, pname)
+        let mut params: Vec<(SharedSymbol, String)> = Vec::new();
+        while *trees_idx < trees.len() {
+            match &trees[*trees_idx].item {
+                TokenTree::Iden(kw) if kw == "can" => break,
+                TokenTree::Iden(p) if ResIden::try_new(p).is_none() => {
+                    if params.iter().any(|(_, existing)| existing == p) {
+                        return Err(Syntax::error(
+                            &format!("Duplicate type parameter `{}` in `trait {}`", p, name),
+                            &trees[*trees_idx].span,
+                        ));
+                    }
+                    let sym = self.intern_symbol(p);
+                    let pname = p.clone();
+                    *trees_idx += 1;
+                    params.push((sym, pname));
+                }
+                _ => break,
             }
-            other => {
-                return Err(Syntax::error(
-                    &format!(
-                        "Expected a single lowercase type parameter for `trait {}` (e.g. `a`), found {}",
-                        name, other
-                    ),
-                    &trees[*trees_idx].span,
-                ))
-            }
-        };
+        }
+        if params.is_empty() {
+            return Err(Syntax::error(
+                &format!(
+                    "Expected at least one lowercase type parameter for `trait {}` (e.g. `a`), found {}",
+                    name, trees[*trees_idx].item
+                ),
+                &trees[*trees_idx].span,
+            ));
+        }
+        let param_summary = params
+            .iter()
+            .map(|(_, p)| p.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
 
-        // Optional effect-row parameter: `trait Render a can e { ... }`.
+        // Optional effect-row parameter: `trait Render a can e = do ... end`.
         let effect_param = if matches!(
             trees.get(*trees_idx).map(|t| &t.item),
             Some(TokenTree::Iden(kw)) if kw == "can"
@@ -689,7 +705,7 @@ impl Parser {
                     return Err(Syntax::error(
                         &format!(
                             "Expected a lowercase effect variable after `can` in `trait {} {}` (e.g. `can e`), found {}",
-                            name, param_name, other
+                            name, param_summary, other
                         ),
                         sp,
                     ));
@@ -698,7 +714,7 @@ impl Parser {
                     return Err(Syntax::error(
                         &format!(
                             "Expected a lowercase effect variable after `can` in `trait {} {}` (e.g. `can e`)",
-                            name, param_name
+                            name, param_summary
                         ),
                         &can_span,
                     ));
@@ -708,7 +724,7 @@ impl Parser {
             None
         };
 
-        // Accept optional `=` (`trait Describe a = { ... }` or `trait Describe a { ... }`).
+        // Accept optional `=` (`trait Describe a = do ... end` or `trait Describe a do ... end`).
         if *trees_idx < trees.len()
             && matches!(&trees[*trees_idx].item, TokenTree::Op(op) if op == "=")
         {
@@ -718,8 +734,8 @@ impl Parser {
         if *trees_idx >= trees.len() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected `{{ method: Type, ... }}` body for `trait {} {}`",
-                    name, param_name
+                    "Expected `do method :: Type ... end` body for `trait {} {}`",
+                    name, param_summary
                 ),
                 &kw_span,
             ));
@@ -732,8 +748,8 @@ impl Parser {
             other => {
                 return Err(Syntax::error(
                     &format!(
-                        "Expected `{{ ... }}` method signature block for `trait {} {}`, found {}",
-                        name, param_name, other
+                        "Expected `do ... end` method signature block for `trait {} {}`, found {}",
+                        name, param_summary, other
                     ),
                     &block_span,
                 ))
@@ -811,8 +827,7 @@ impl Parser {
             AST::Base(Base::Trait(Box::new(TraitDecl {
                 name,
                 sym: trait_sym,
-                param,
-                param_name,
+                params,
                 effect_param,
                 methods,
             }))),

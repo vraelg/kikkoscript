@@ -1,5 +1,5 @@
 //! Comprehensive regression suite for Wave 5 Raku completeness:
-//! UTF-8/grapheme/Unicode builtins, `~` coercing concat, `~~` typed smartmatch,
+//! UTF-8/grapheme/Unicode builtins, strict `str-concat`, `~~` typed smartmatch,
 //! callable `Regex`, nested `where` contracts & `:use-value` chain re-verification,
 //! inline `where` guards & `==` match-guard narrowing, and Raku S05 regex/grammar
 //! features (`proto`/`multi :sym<...>`, lookbehind, inline adverbs, `<( ... )>`,
@@ -89,13 +89,13 @@ assert-eq (is-err parsed-bad) True
 }
 
 #[test]
-fn wave5_raku_tilde_concat_smartmatch_and_callable_regex() {
+fn wave5_raku_str_concat_smartmatch_and_callable_regex() {
     let out = eval(
         r#"
-; Coercing string concat `~` and curried `str-concat`
-msg = "count=" ~ (1 + 2) ~ " ok=" ~ True ~ " tag=" ~ :ready
+; Strict single-pass `str-concat :: [String] -> String` + string `+` + interpolation
+msg = str-concat ["count=", to-string (1 + 2), " ok=", to-string True, " tag=", to-string :ready]
 assert-eq msg "count=3 ok=True tag=:ready"
-assert-eq (str-concat "hi-" 42) "hi-42"
+assert-eq (str-concat ["hi-", "42"]) "hi-42"
 
 ; Smartmatch `~~` across Regex, Predicate (pure & effectful), Set, Map, and equality
 assert-eq ("hello-123" ~~ /<ident> '-' <digit>+/) True
@@ -113,7 +113,7 @@ assert-eq (:tls ~~ cfg) False
 
 assert-eq (42 ~~ 42) True
 assert-eq (42 ~~ 99) False
-assert-eq ("a" ~ "b" ~~ "ab") True
+assert-eq ("a" + "b" ~~ "ab") True
 
 ; Effectful predicate on RHS of `~~`
 effect Threshold
@@ -326,7 +326,7 @@ match grammar-parse-result Ext-Expr "top" "0xFF" do
         end
         | _ -> assert False "expected term child"
     end
-    | Err e -> assert False ("expected hex match, got: " ~ e.message)
+    | Err e -> assert False ("expected hex match, got: " + e.message)
 end
 
 ; `<sym>` captures the literal symbol text `"true"`
@@ -341,7 +341,7 @@ match grammar-parse-result Ext-Expr "top" "true" do
         end
         | _ -> assert False "expected term child"
     end
-    | Err e -> assert False ("expected true match, got: " ~ e.message)
+    | Err e -> assert False ("expected true match, got: " + e.message)
 end
 
 ; 2. `Span-Node.alias` / `Parse-Node.alias`, `captures-all`, `ctx.made` alias keys,
@@ -428,6 +428,94 @@ match grammar-parse-spans Nix-Str "top" "\"hello world\"" do
     | Ok _  -> :ok
     | Err _ -> :err
 end
+"#,
+    );
+    assert_eq!(out, Data::keyword("ok"));
+}
+
+#[test]
+fn wave_a_std_fmt_show_std_pred_accepts_and_no_infix_tilde() {
+    // 1. Infix `~` is removed and must not parse as a string concat operator.
+    assert!(
+        compile_with_prelude_checked(Source::source("\"a\" ~ \"b\"")).is_err(),
+        "infix `~` must be rejected after removal"
+    );
+    // 2. Strict `str-concat :: [String] -> String` rejects non-string elements statically.
+    assert!(
+        compile_with_prelude_checked(Source::source("str-concat [\"a\", 1]")).is_err(),
+        "str-concat must reject non-string list elements"
+    );
+
+    // 3. `std.fmt` (`Show` trait + user nominal record impl + formatting builders)
+    //    and `std.pred` (multi-parameter `Accepts`, trait-backed `~~`, and predicate combinators).
+    let out = eval(
+        r#"
+use std.fmt.{ Show, show, show-join, show-concat, fmt-concat, fmt-lines, fmt-bracket, fmt-kv, fmt-indent, fmt-pad-left, fmt-pad-right }
+use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, pred-and, pred-or, pred-not, pred-all, pred-any, by }
+
+; Custom nominal record implementing `Show`
+record Endpoint = { host :: String, port :: Int }
+impl Show for Endpoint do
+    show = ep -> str-concat [ep.host, ":", show ep.port]
+end
+
+ep = Endpoint { host = "api.local", port = 443 }
+assert-eq (show ep) "api.local:443"
+assert-eq (show [1, 2, 3]) "[1, 2, 3]"
+assert-eq (show (Some 42), show (Ok ep :: Result Endpoint String)) ("Some(42)", "Ok(api.local:443)")
+assert-eq (show-join ", " [ep, Endpoint { host = "db.local", port = 5432 }]) "api.local:443, db.local:5432"
+assert-eq (show-concat [1, 2, 3]) "123"
+assert-eq (fmt-kv "endpoint" ep) "endpoint = api.local:443"
+assert-eq (fmt-bracket "<" ">" "ok") "<ok>"
+assert-eq (fmt-indent 2 (fmt-lines ["a", "", "b"])) "  a\n\n  b"
+assert-eq (fmt-pad-left 4 "7", fmt-pad-right 4 "7") ("   7", "7   ")
+assert-eq (fmt-concat ["x", "y", "z"]) "xyz"
+
+; Built-in `Accepts` impls via `matches` and `~~`
+assert-eq (matches /^ 'api' / "api.local") True
+assert-eq (matches #{:prod, :staging} :prod) True
+assert-eq (matches { :host "a" } :host) True
+assert-eq (matches (in-range 80 443) 443) True
+assert-eq (443 ~~ (in-range 80 443)) True
+assert-eq (8080 ~~ (in-range 80 443)) False
+
+; Unique-candidate inference: `check-port` infers `Int -> Bool` from `in-range`
+check-port = p -> p ~~ (in-range 1 1024)
+assert-eq ([80, 443, 8080] |> filter check-port) [80, 443]
+
+; User-defined nominal pattern record implementing multi-parameter `Accepts`
+record Prefix-Pat = { prefix :: String }
+impl Accepts for (Prefix-Pat, String) do
+    accepts = pat s -> str-starts-with pat.prefix s
+end
+
+p-api = Prefix-Pat { prefix = "api." }
+assert-eq ("api.v1" ~~ p-api, "web.v1" ~~ p-api) (True, False)
+assert-eq (["api.a", "web.b", "api.c"] |> filter (matches p-api)) ["api.a", "api.c"]
+
+; Effectful custom `Accepts` implementation (`can Threshold`)
+effect Min-Port
+record Above-Min = { offset :: Int }
+impl Accepts for (Above-Min, Int) can Min-Port do
+    accepts = pat n -> n >= (Min-Port () + pat.offset)
+end
+eff-match = do
+    on-effect k do | Min-Port () -> k.resume 1000 end
+    (1050 ~~ Above-Min { offset = 20 }, 1010 ~~ Above-Min { offset = 20 })
+end
+assert-eq eff-match (True, False)
+
+; Composable predicate combinators (`by`, `pred-and`, `pred-or`, `pred-not`, `pred-all`, `pred-any`, `eq-to`, `not-eq`, `one-of`)
+is-prod-api = pred-and (by .host (matches p-api)) (by .port (matches (in-range 80 443)))
+eps = [
+    Endpoint { host = "api.edge", port = 443 },
+    Endpoint { host = "api.dev", port = 8080 },
+    Endpoint { host = "web.edge", port = 443 },
+]
+assert-eq (eps |> filter is-prod-api |> map .host) ["api.edge"]
+assert-eq (pred-or (eq-to 1) (eq-to 3) 3, pred-not (eq-to 2) 3, one-of [:a, :b] :b) (True, True, True)
+assert-eq (pred-all [not-eq 0, matches (in-range 1 10)] 5, pred-any [eq-to 9, eq-to 5] 5) (True, True)
+:ok
 "#,
     );
     assert_eq!(out, Data::keyword("ok"));

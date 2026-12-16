@@ -17,8 +17,8 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
   - Double-quoted strings `"hello ${name}"` support backslash escapes (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\$`, `\xHH`, `\u{...}`) and recursive `${expr}` or `${= expr =}` interpolation. Escape literal `${` as `\${`; bare `$5` stays literal.
   - Multi-quote interpolated strings `"""..."""`, `""""...""""` (`N >= 3`) auto-dedent lines by the closing delimiter's leading indentation and support escapes and `${expr}` interpolation.
   - Single-quoted strings `'raw text'` disable interpolation (`\'` and `\\` escapes only); multi-quote verbatim strings `'''...'''`, `''''...''''` (`N >= 3`) are strictly verbatim with zero escapes and auto-dedent by the closing delimiter's leading indentation.
-  - Ad-hoc Raku regex literals `/pattern/` (`/:i cat/`, `/^'/nix/store/' <[a..z0..9]>+/`) use Ruby-style whitespace disambiguation so `a / b` is division while `regex-match /pat/ s` is a regex. Regex values are also directly callable as predicates (`Regex <: String -> Bool`, e.g. `/:i cat/ 'CAT'` or `filter /^ 'foo' / xs`) and participate in Raku smartmatch (`'CAT' ~~ /:i cat/`).
-  - Raku string concatenation (`~`) coerces both operands via `to-string` and concatenates them (`"port=" ~ 443 == "port=443"`), while smartmatch (`~~`) matches a value against a `Regex`, `Set`, `Map` key, predicate function, or equality value.
+  - Ad-hoc Raku regex literals `/pattern/` (`/:i cat/`, `/^'/nix/store/' <[a..z0..9]>+/`) use Ruby-style whitespace disambiguation so `a / b` is division while `regex-match /pat/ s` is a regex. Regex values are also directly callable as predicates (`Regex <: String -> Bool`, e.g. `/:i cat/ 'CAT'` or `filter /^ 'foo' / xs`) and participate in smartmatch (`'CAT' ~~ /:i cat/`).
+  - Smartmatch (`~~`) matches a value against a `Regex`, `Set`, `Map` key, predicate function, user-defined `Accepts` trait implementation, or equality value. String concatenation uses strict infix `+` (`String -> String -> String`), single-pass `str-concat :: [String] -> String`, `"${expr}"` interpolation, and `std.fmt` (`Show` trait).
   - Shell-free backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { argv = ["rg", to-string pat, to-string file], cwd = None, stdin = bytes-empty (), env = None, timeout-ms = None })` with zero `/bin/sh -c` and 1 exact `argv` slot per `${expr}`.
 
 ```kk
@@ -26,7 +26,7 @@ assert-eq (0.1 + 0.2 == 0.3, is-rat 0.1, is-float 1.5e2) (True, True, True)
 assert-eq (is-keyword :dev, keyword-ns :dev, keyword-name :dev) (True, None, 'dev')
 assert-eq (keyword-ns :net.tls/verify, keyword-name :net.tls/verify) (Some 'net.tls', 'verify')
 assert-eq "val=${1 + 2} ($5)" "val=3 ($5)"
-assert-eq ("port=" ~ 443, 'CAT' ~~ /:i cat/, (/:i cat/ 'CAT')) ('port=443', True, True)
+assert-eq (str-concat ["port=", to-string 443], 'CAT' ~~ /:i cat/, (/:i cat/ 'CAT')) ('port=443', True, True)
 assert-eq 'literal ${1 + 2}' "literal \${1 + 2}"
 doc = """
     line-1 = ${1 + 1}
@@ -51,8 +51,8 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 4 | `and` | Left | Short-circuiting logical conjunction |
 | 5 | `\|>`, `=>` (types) | Left | Pipeline application (`x \|> f` desugars to `f x`; curried multi-arg stages like `xs \|> map inc \|> take 3` desugar to `take 3 (map inc xs)`); trait constraints (`Show a => ...`) |
 | 6 | `->` | Right | Function abstraction (`x -> body`) and parameterless thunk (`-> expr`) |
-| 7 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~` | Left | Comparisons (with chained relational support) and Raku `~~` smartmatch |
-| 8 | `+`, `-`, `~` | Left | Addition / string & list concatenation, subtraction, Raku `~` string coercion & concatenation |
+| 7 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~` | Left | Comparisons (with chained relational support) and trait-extensible `~~` smartmatch |
+| 8 | `+`, `-` | Left | Addition / string & list concatenation, subtraction |
 | 9 | `*`, `/`, `%`, `can` (types) | Left | Multiplication, division, remainder; effect-row clause (`A -> B can Eff`) |
 | 10 | `**` | Right | Exponentiation |
 | 11 | `::` | Right | Type ascription (`expr :: Type`) and binding annotations |
@@ -322,7 +322,7 @@ assert-eq encoded "{\"items\":[1,2,3],\"ok\":true}"
 assert-eq (std.path.join '/etc/kikko' '../kikko/config.kk') '/etc/kikko/config.kk'
 (io-res, io-out, io-err) = std.io.with-io-buffer ['hello'] (-> do
     line = std.io.read-line () |> option-or ''
-    std.io.println ("got:" ~ line)
+    std.io.println ("got:" + line)
     std.io.eprint 'warn'
     'done'
 end)

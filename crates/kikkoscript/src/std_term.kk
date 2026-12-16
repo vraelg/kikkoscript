@@ -111,7 +111,7 @@ std = mod do
         style-wrap = no-color code text -> if no-color then
             text
         else
-            "\x1B[" ~ code ~ "m" ~ text ~ "\x1B[0m"
+            "\x1B[${code}m${text}\x1B[0m"
 
         ;;; Applies ANSI bold styling unless `no-color` is `True`.
         style-bold :: Bool -> String -> String
@@ -170,7 +170,7 @@ std = mod do
 
         ;;; ANSI cursor movement escape sequence to 1-based `(row, col)`.
         move-to :: Int -> Int -> String
-        move-to = row col -> "\x1B[" ~ (max 1 row) ~ ";" ~ (max 1 col) ~ "H"
+        move-to = row col -> "\x1B[${max 1 row};${max 1 col}H"
 
         ;;; ANSI sequence clearing the entire screen and homing the cursor.
         clear-screen :: String
@@ -196,7 +196,7 @@ std = mod do
                     if used + gw > max-w then
                         acc
                     else
-                        go (tail, used + gw, acc ~ g)
+                        go (tail, used + gw, acc + g)
                 end
             end
             go (clusters, 0, "")
@@ -209,7 +209,7 @@ std = mod do
             if w >= width then
                 truncate-width width text
             else
-                text ~ (str-repeat (width - w) " ")
+                text + (str-repeat (width - w) " ")
         end
 
         ;;; Pads `text` on the left with spaces to terminal display width `width`.
@@ -219,7 +219,7 @@ std = mod do
             if w >= width then
                 truncate-width width text
             else
-                (str-repeat (width - w) " ") ~ text
+                (str-repeat (width - w) " ") + text
         end
 
         ;;; Draws a Unicode box (`┌─┐│└─┘`) of total width `width` around `lines`
@@ -228,14 +228,14 @@ std = mod do
         draw-box = width title lines -> do
             inner = max 2 (width - 2)
             top = if str-is-empty title then
-                "┌" ~ (str-repeat inner "─") ~ "┐"
+                "┌" + (str-repeat inner "─") + "┐"
             else do
-                label = " " ~ (truncate-width (max 1 (inner - 2)) title) ~ " "
+                label = " " + (truncate-width (max 1 (inner - 2)) title) + " "
                 rem = max 0 (inner - str-display-width label)
-                "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
+                "┌" + label + (str-repeat rem "─") + "┐"
             end
-            body = map (line -> "│" ~ (pad-right inner line) ~ "│") lines
-            bot = "└" ~ (str-repeat inner "─") ~ "┘"
+            body = map (line -> "│" + (pad-right inner line) + "│") lines
+            bot = "└" + (str-repeat inner "─") + "┘"
             str-join "\n" ([top] + body + [bot])
         end
 
@@ -247,7 +247,7 @@ std = mod do
                 | [item, ..tail] -> do
                     is-sel = idx == selected
                     prefix = if is-sel then "> " else "  "
-                    line = pad-right width (prefix ~ item)
+                    line = pad-right width (prefix + item)
                     styled = if is-sel then style-bold no-color (style-fg no-color :cyan line) else line
                     go (idx + 1, tail, [styled, ..acc])
                 end
@@ -276,7 +276,7 @@ std = mod do
             lw = str-display-width left
             rw = str-display-width right
             gap = max 1 (width - lw - rw)
-            line = truncate-width width (left ~ (str-repeat gap " ") ~ right)
+            line = truncate-width width (left + (str-repeat gap " ") + right)
             style-bold no-color (style-bg no-color :blue (style-fg no-color :white (pad-right width line)))
         end
 
@@ -287,7 +287,7 @@ std = mod do
             clamped = clamp 0 safe-total done
             filled = (clamped * bar-width) / safe-total
             pct = (clamped * 100) / safe-total
-            "[" ~ (str-repeat filled "█") ~ (str-repeat (max 0 (bar-width - filled)) "░") ~ "] " ~ pct ~ "%"
+            "[${str-repeat filled "█"}${str-repeat (max 0 (bar-width - filled)) "░"}] ${pct}%"
         end
 
         ;;; Pure Elm-architecture TUI event loop: renders `view state` via `Term-Write`,

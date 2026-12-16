@@ -277,6 +277,8 @@ impl Session {
                 cli: rec.contains_key("cli"),
                 term: rec.contains_key("term"),
                 path: rec.contains_key("path"),
+                fmt: rec.contains_key("fmt"),
+                pred: rec.contains_key("pred"),
             },
             _ => StdNeeds::default(),
         }

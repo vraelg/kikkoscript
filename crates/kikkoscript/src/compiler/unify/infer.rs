@@ -374,10 +374,8 @@ impl Unifier {
                         let field_key = span.key();
                         if let Some((trait_name, method_name)) = is_trait_method {
                             let bound = &scheme.trait_bounds[0];
-                            let inst_bound_ty = ty_subst
-                                .get(&bound.ty_var)
-                                .cloned()
-                                .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                            let inst_bound_ty =
+                                super::traits::instantiate_bound_target(bound, &ty_subst);
                             let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                             let cid = self.push_wanted_constraint(
                                 trait_name,
@@ -393,10 +391,8 @@ impl Unifier {
                         } else {
                             let mut args = Vec::with_capacity(scheme.trait_bounds.len());
                             for bound in &scheme.trait_bounds {
-                                let inst_bound_ty = ty_subst
-                                    .get(&bound.ty_var)
-                                    .cloned()
-                                    .unwrap_or_else(|| Ty::Var(bound.ty_var));
+                                let inst_bound_ty =
+                                    super::traits::instantiate_bound_target(bound, &ty_subst);
                                 let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
                                 let cid = self.push_wanted_constraint(
                                     bound.trait_name.clone(),
@@ -930,6 +926,11 @@ impl Unifier {
                     for (field, sub_pat) in field_pats {
                         if let Pattern::Symbol(local_sym) = sub_pat.item {
                             let scheme = schemes[field].clone();
+                            let bound_trait_names: Vec<String> = scheme
+                                .trait_bounds
+                                .iter()
+                                .map(|b| b.trait_name.clone())
+                                .collect();
                             self.env.insert(local_sym, scheme);
                             if self.is_std_map_module_expr(expr) {
                                 match field.as_str() {
@@ -957,6 +958,20 @@ impl Unifier {
                                     self.trait_method_syms
                                         .insert(local_sym, (tname.clone(), mname.clone()));
                                     imported_trait_names.insert(tname.clone());
+                                }
+                                // When importing a constrained function (e.g. `use std.fmt.{ fmt-kv }`
+                                // or `use std.pred.{ matches }`), bring the module's impls for its
+                                // bound traits into scope so callers can use it without extra boilerplate.
+                                for bname in &bound_trait_names {
+                                    if let Some(tdef) = mt.traits.get(bname) {
+                                        self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                    }
+                                    imported_trait_names.insert(bname.clone());
+                                }
+                                // Also bring `Accepts` impls exported by the imported module into scope
+                                // so `val ~~ pat` works immediately after `use std.pred.{ in-range }`.
+                                if mt.impls.iter().any(|i| i.trait_name == "Accepts") {
+                                    imported_trait_names.insert("Accepts".to_string());
                                 }
                             }
                             // Also propagate nested submodule exports if imported.
@@ -1160,7 +1175,7 @@ impl Unifier {
                 explicit_bounds_with_syms.push((bound.clone(), p_sym));
                 self.given_dicts.push(super::GivenDict {
                     trait_name: bound.trait_name.clone(),
-                    target_ty: Ty::Var(bound.ty_var),
+                    target_ty: bound.target_ty(),
                     effect: given_eff,
                     expr: super::DictExpr::LocalParam(p_sym),
                 });
@@ -1710,9 +1725,7 @@ impl Unifier {
                 curried_fn(self, vec![Ty::Int, Ty::String], res, None)
             }
             Builtin::StrConcat => {
-                let a = self.fresh_ty_var(VarKind::Any);
-                let b = self.fresh_ty_var(VarKind::Any);
-                curried_fn(self, vec![a, b], Ty::String, None)
+                pure_fn(self, Ty::List(Box::new(Ty::String)), Ty::String)
             }
             Builtin::SmartMatch => {
                 let a = self.fresh_ty_var(VarKind::Any);
@@ -3118,7 +3131,6 @@ impl Unifier {
                 self.unify(&w_lt, &w_rt, span)?;
                 Ok(Ty::Bool)
             }
-            BinOp::StrConcat => Ok(Ty::String),
             BinOp::SmartMatch => {
                 let pruned_rt = self.prune_ty(&rt);
                 match pruned_rt {
@@ -3151,9 +3163,11 @@ impl Unifier {
                         self.unify(&w_lt, &k, &left.span)?;
                     }
                     _ => {
-                        let w_lt = self.widen_singleton_or_refinement(&lt);
-                        let w_rt = self.widen_singleton_or_refinement(&rt);
-                        self.unify(&w_lt, &w_rt, span)?;
+                        if !self.try_resolve_smartmatch_accepts(&lt, &rt, eff, &left.span, span)? {
+                            let w_lt = self.widen_singleton_or_refinement(&lt);
+                            let w_rt = self.widen_singleton_or_refinement(&rt);
+                            self.unify(&w_lt, &w_rt, span)?;
+                        }
                     }
                 }
                 Ok(Ty::Bool)

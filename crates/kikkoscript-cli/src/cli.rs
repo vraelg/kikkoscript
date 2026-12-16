@@ -103,11 +103,11 @@ pub struct RunOpts {
     pub path: PathBuf,
     /// Run inside a resource-bounded sandbox (step/frame/memory caps, no shell, no user macros)
     pub sandbox: bool,
-    /// Explicitly grant `Exec-Shell` (`qx`/`qqx`), `Exec`, `Exec-Proc`, and `Exec-Interactive`
+    /// Explicitly grant `Exec-Shell`, `Exec`, `Exec-Proc`, and `Exec-Interactive`
     pub allow_shell: bool,
     /// Refuse to execute when running as UID 0 or EUID 0
     pub forbid_root: bool,
-    /// Explicitly forbid `Exec-Shell` (`qx`/`qqx`) even when other capabilities are granted
+    /// Explicitly forbid `Exec-Shell` even when other capabilities are granted
     pub forbid_shell: bool,
     /// Explicitly forbid TCP network effects and offline-lock package dependency resolution
     pub forbid_net: bool,
@@ -190,7 +190,7 @@ impl Default for RunOpts {
 pub struct ReplOpts {
     /// Run REPL expressions inside a strict sandbox (no shell)
     pub sandbox: bool,
-    /// Explicitly grant `Exec-Shell` (`qx`/`qqx`) and `Exec` subprocess execution
+    /// Explicitly grant `Exec-Shell`, `Exec`, `Exec-Proc`, and `Exec-Interactive` subprocess execution
     pub allow_shell: bool,
 }
 
@@ -249,9 +249,9 @@ SUBCOMMANDS:
 
 RUN OPTIONS (`kk run`):
     --sandbox                        Bounded steps/memory, no shell, no user macros
-    --allow-shell                    Grant `Exec-Shell` (`qx`/`qqx`), `Exec`, `Exec-Proc`, `Exec-Interactive`
+    --allow-shell                    Grant `Exec-Shell`, `Exec`, `Exec-Proc`, `Exec-Interactive`
     --forbid-root                    Refuse execution when real or effective UID is 0
-    --forbid-shell                   Explicitly forbid `Exec-Shell` (`qx`/`qqx`)
+    --forbid-shell                   Explicitly forbid `Exec-Shell`
     --forbid-net                     Explicitly forbid TCP network effects and git fetches
     --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec-Interactive`
     --ro-dir [NAME=]PATH             Bind jailed read-only `Dir-Cap` (default name: `ro-dir`)
