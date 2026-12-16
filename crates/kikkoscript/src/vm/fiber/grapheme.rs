@@ -917,6 +917,7 @@ impl<'a> Iterator for GraphemeIndices<'a> {
 }
 
 /// Splits `s` into UAX #29 Extended Grapheme Clusters.
+#[cfg(test)]
 pub(super) fn split_graphemes(s: &str) -> Vec<String> {
     GraphemeIndices::new(s).map(|(_, g)| g.to_string()).collect()
 }
@@ -926,15 +927,19 @@ pub(super) fn grapheme_len(s: &str) -> usize {
     GraphemeIndices::new(s).count()
 }
 
-/// Returns the `idx`-th UAX #29 Extended Grapheme Cluster in `s`.
-pub(super) fn grapheme_at(s: &str, idx: usize) -> Option<&str> {
-    GraphemeIndices::new(s).nth(idx).map(|(_, g)| g)
+/// Returns the byte range `(start, end)` of the `idx`-th UAX #29 Extended
+/// Grapheme Cluster in `s`.
+pub(super) fn grapheme_at_bytes(s: &str, idx: usize) -> Option<(usize, usize)> {
+    GraphemeIndices::new(s)
+        .nth(idx)
+        .map(|(off, g)| (off, off + g.len()))
 }
 
-/// Slices `s` by `[start..end)` UAX #29 Extended Grapheme Cluster indices.
-pub(super) fn grapheme_slice(s: &str, start: usize, end: usize) -> &str {
+/// Returns the byte range `(start, end)` covering `[start..end)` UAX #29
+/// Extended Grapheme Cluster indices in `s`.
+pub(super) fn grapheme_slice_bytes(s: &str, start: usize, end: usize) -> (usize, usize) {
     if start >= end {
-        return "";
+        return (0, 0);
     }
     let mut byte_start = s.len();
     let mut byte_end = s.len();
@@ -950,10 +955,23 @@ pub(super) fn grapheme_slice(s: &str, start: usize, end: usize) -> &str {
         }
     }
     if !found_start || byte_start >= byte_end {
-        ""
+        (0, 0)
     } else {
-        &s[byte_start..byte_end]
+        (byte_start, byte_end)
     }
+}
+
+/// Returns the `idx`-th UAX #29 Extended Grapheme Cluster in `s`.
+#[cfg(test)]
+pub(super) fn grapheme_at(s: &str, idx: usize) -> Option<&str> {
+    grapheme_at_bytes(s, idx).map(|(lo, hi)| &s[lo..hi])
+}
+
+/// Slices `s` by `[start..end)` UAX #29 Extended Grapheme Cluster indices.
+#[cfg(test)]
+pub(super) fn grapheme_slice(s: &str, start: usize, end: usize) -> &str {
+    let (lo, hi) = grapheme_slice_bytes(s, start, end);
+    &s[lo..hi]
 }
 
 /// East Asian Wide / Fullwidth Unicode ranges (UAX #11) for terminal cell width.

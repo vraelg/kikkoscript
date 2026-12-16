@@ -90,7 +90,7 @@ fn wrap_with_dict_params(
     for &p_sym in param_syms.iter().rev() {
         let arg = Spanned::new(Pattern::Symbol(p_sym), span.clone());
         body = Spanned::new(
-            SST::ScopedLambda(ScopedLambda::new(arg, body, Scope::new())),
+            SST::ScopedLambda(Box::new(ScopedLambda::new(arg, body, Scope::new()))),
             span.clone(),
         );
     }
@@ -269,7 +269,7 @@ fn build_contract_check_stmt(
     }
 
     let restart_expr = Spanned::new(
-        SST::ScopedRestart(ScopedRestart {
+        SST::ScopedRestart(Box::new(ScopedRestart {
             body: Box::new(raise_body),
             body_scope: Scope::new(),
             arms: vec![RestartArm {
@@ -280,7 +280,7 @@ fn build_contract_check_stmt(
             dispatch_scope: Scope::new(),
             name_sym,
             arg_sym,
-        }),
+        })),
         span.clone(),
     );
 
@@ -477,11 +477,11 @@ fn rewrite_type_decl(
                     span.clone(),
                 );
                 let checker_fn = Spanned::new(
-                    SST::ScopedLambda(ScopedLambda::new(
+                    SST::ScopedLambda(Box::new(ScopedLambda::new(
                         Spanned::new(Pattern::Symbol(s_sym), span.clone()),
                         match_expr,
                         Scope::new(),
-                    )),
+                    ))),
                     span.clone(),
                 );
                 Spanned::new(
@@ -628,11 +628,11 @@ fn rewrite_label(
             span.clone(),
         );
         Spanned::new(
-            SST::ScopedLambda(ScopedLambda::new(
+            SST::ScopedLambda(Box::new(ScopedLambda::new(
                 Spanned::new(Pattern::Symbol(arg_sym), span.clone()),
                 ctor_call,
                 Scope::new(),
-            )),
+            ))),
             span,
         )
     } else {
@@ -677,11 +677,11 @@ fn rewrite_lambda(
         Spanned::new(SST::Base(Base::Block(stmts)), span.clone())
     };
     Spanned::new(
-        SST::ScopedLambda(ScopedLambda {
+        SST::ScopedLambda(Box::new(ScopedLambda {
             arg: sl.arg,
             body: Box::new(final_body),
             scope: sl.scope,
-        }),
+        })),
         span,
     )
 }
@@ -983,7 +983,7 @@ fn rewrite_scoped_handle(
         });
     }
     Spanned::new(
-        SST::ScopedHandle(ScopedHandle {
+        SST::ScopedHandle(Box::new(ScopedHandle {
             body: Box::new(br),
             body_scope: sh.body_scope,
             arms: out,
@@ -992,7 +992,7 @@ fn rewrite_scoped_handle(
             payload_sym: sh.payload_sym,
             cap_sym: sh.cap_sym,
             decline_sym: sh.decline_sym,
-        }),
+        })),
         span,
     )
 }
@@ -1014,14 +1014,14 @@ fn rewrite_scoped_restart(
         });
     }
     Spanned::new(
-        SST::ScopedRestart(ScopedRestart {
+        SST::ScopedRestart(Box::new(ScopedRestart {
             body: Box::new(br),
             body_scope: sr.body_scope,
             arms: out,
             dispatch_scope: sr.dispatch_scope,
             name_sym: sr.name_sym,
             arg_sym: sr.arg_sym,
-        }),
+        })),
         span,
     )
 }
@@ -1127,30 +1127,30 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
             | Base::Pub(_)) => Spanned::new(SST::Base(other), span),
         },
 
-        SST::ScopedLambda(sl) => rewrite_lambda(sl, plan, next_sym, span),
+        SST::ScopedLambda(sl) => rewrite_lambda(*sl, plan, next_sym, span),
 
         SST::ScopedDefer(sd) => Spanned::new(
-            SST::ScopedDefer(ScopedLambda {
+            SST::ScopedDefer(Box::new(ScopedLambda {
                 arg: sd.arg,
                 body: Box::new(rewrite_sst(*sd.body, plan, next_sym)),
                 scope: sd.scope,
-            }),
+            })),
             span,
         ),
 
         SST::ScopedModule(sm) => Spanned::new(
-            SST::ScopedModule(ScopedModule {
+            SST::ScopedModule(Box::new(ScopedModule {
                 body: Box::new(rewrite_sst(*sm.body, plan, next_sym)),
                 scope: sm.scope,
                 exports: sm.exports,
                 type_exports: sm.type_exports,
-            }),
+            })),
             span,
         ),
 
-        SST::ScopedHandle(sh) => rewrite_scoped_handle(sh, plan, next_sym, span),
+        SST::ScopedHandle(sh) => rewrite_scoped_handle(*sh, plan, next_sym, span),
 
-        SST::ScopedRestart(sr) => rewrite_scoped_restart(sr, plan, next_sym, span),
+        SST::ScopedRestart(sr) => rewrite_scoped_restart(*sr, plan, next_sym, span),
     }
 }
 

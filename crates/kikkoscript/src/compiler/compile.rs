@@ -49,7 +49,7 @@ use crate::{
         symbol::UniqueSymbol,
         tree::{
             Base, BinOp, HandleArmMatch, MatchArm, Pattern, ScopedHandle, ScopedLambda,
-            ScopedModule, ScopedRestart, UnaryOp, SST,
+            ScopedRestart, UnaryOp, SST,
         },
     },
 };
@@ -264,15 +264,10 @@ impl Compiler {
             SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => {
                 unreachable!("mutable declarations and mutations are lowered to Assign during hoisting")
             }
-            SST::ScopedLambda(ScopedLambda { arg, body, scope }) => {
-                self.lambda(arg, body, scope.clone())
+            SST::ScopedLambda(sl) => self.lambda(&sl.arg, &sl.body, sl.scope.clone()),
+            SST::ScopedModule(sm) => {
+                self.module(&sm.body, sm.scope.clone(), &sm.exports, &sst.span)
             }
-            SST::ScopedModule(ScopedModule {
-                body,
-                scope,
-                exports,
-                ..
-            }) => self.module(body, scope.clone(), exports, &sst.span),
             SST::ScopedHandle(handle) => self.handle(handle, &sst.span),
             SST::ScopedRestart(restart) => self.restart(restart, &sst.span),
             SST::ScopedDefer(defer_thunk) => {
@@ -1140,7 +1135,8 @@ impl Compiler {
                 while let SST::Base(Base::TypeAscribe(inner, _)) = &unwrapped.item {
                     unwrapped = inner;
                 }
-                if let SST::ScopedLambda(ScopedLambda { arg, body, scope }) = &unwrapped.item {
+                if let SST::ScopedLambda(sl) = &unwrapped.item {
+                    let ScopedLambda { arg, body, scope } = &**sl;
                     // Tier 1 cycle elimination: drop self from captures and
                     // emit `Opcode::LoadSelf`/`CallSelf`/`TailCallSelf` inside the lambda body.
                     let mut trimmed_scope = scope.clone();

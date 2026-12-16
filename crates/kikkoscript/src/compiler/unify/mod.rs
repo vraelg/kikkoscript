@@ -274,13 +274,16 @@ pub struct Unifier {
     /// annotation, consumed when entering the annotated lambda so diagnostics
     /// can point directly at the violated signature arm.
     pending_inter_arm_spans: Option<Vec<crate::common::span::Span>>,
-    /// Opt-in flag enabled exclusively by editor/LSP inspection (`inspect`).
-    /// When `false` (all normal compilation), zero side-table entries are allocated.
-    pub(super) record_side_table: bool,
-    /// Unpruned expression types captured per span key while `record_side_table` is `true`.
-    pub(super) raw_expr_types: HashMap<(usize, usize, usize), Ty>,
-    /// Unpruned `Base::Field` resolutions captured per span key while `record_side_table` is `true`.
-    pub(super) raw_field_resolutions: HashMap<(usize, usize, usize), RawFieldResolution>,
+    /// Opt-in side-table collector enabled exclusively by editor/LSP inspection
+    /// (`inspect`). Stored behind `Option<Box<_>>` (8 bytes) so normal
+    /// compilation allocates zero side-table maps and stays stack-lean.
+    pub(super) side_table: Option<Box<RawSideTable>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RawSideTable {
+    pub(super) expr_types: HashMap<(usize, usize, usize), Ty>,
+    pub(super) field_resolutions: HashMap<(usize, usize, usize), RawFieldResolution>,
 }
 
 /// Resolution of a `Base::Field(recv, name)` expression recorded by [`Unifier`]
@@ -376,31 +379,29 @@ impl Unifier {
             mut_sym_contracts: HashMap::new(),
             intersection_arm_ctx: None,
             pending_inter_arm_spans: None,
-            record_side_table: false,
-            raw_expr_types: HashMap::new(),
-            raw_field_resolutions: HashMap::new(),
+            side_table: None,
         }
     }
 
     /// Enables opt-in side-table recording for editor/LSP inspection.
     pub(crate) fn enable_side_table(&mut self) {
-        self.record_side_table = true;
+        self.side_table = Some(Box::new(RawSideTable::default()));
     }
 
     /// Finalizes the opt-in [`TypedSideTable`] after type-checking by pruning
     /// all captured expression types and field projections against the final
     /// unification substitution.
     pub(crate) fn finish_side_table(&self) -> TypedSideTable {
-        if !self.record_side_table {
+        let Some(ref raw) = self.side_table else {
             return TypedSideTable::default();
-        }
-        let expr_types = self
-            .raw_expr_types
+        };
+        let expr_types = raw
+            .expr_types
             .iter()
             .map(|(&k, ty)| (k, self.resolve_ty(ty)))
             .collect();
-        let field_resolutions = self
-            .raw_field_resolutions
+        let field_resolutions = raw
+            .field_resolutions
             .iter()
             .map(|(&k, res)| {
                 let resolved = match res {

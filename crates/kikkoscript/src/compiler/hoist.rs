@@ -734,11 +734,11 @@ impl Hoister {
         self.enter_scope();
         let sst_body = self.walk(expr)?;
         let scope = self.exit_scope().unwrap();
-        Ok(SST::ScopedDefer(ScopedLambda::new(
+        Ok(SST::ScopedDefer(Box::new(ScopedLambda::new(
             Spanned::new(Pattern::Wildcard, body_span),
             sst_body,
             scope,
-        )))
+        ))))
     }
 
     /// Walks a binding pattern, allocating fresh local `UniqueSymbol`s in the
@@ -1433,12 +1433,12 @@ impl Hoister {
             (exports, None)
         };
 
-        Ok(SST::ScopedModule(ScopedModule {
+        Ok(SST::ScopedModule(Box::new(ScopedModule {
             body: Box::new(sst_body),
             scope,
             exports,
             type_exports,
-        }))
+        })))
     }
 
     fn match_expr(
@@ -1519,7 +1519,7 @@ impl Hoister {
         }
         let dispatch_scope = self.exit_scope().unwrap();
 
-        Ok(SST::ScopedHandle(ScopedHandle {
+        Ok(SST::ScopedHandle(Box::new(ScopedHandle {
             body: Box::new(sst_body),
             body_scope,
             arms: sst_arms,
@@ -1528,7 +1528,7 @@ impl Hoister {
             payload_sym,
             cap_sym,
             decline_sym,
-        }))
+        })))
     }
 
     /// Hoists `restart <body> { | <name> <pat> -> <recovery> }` into a
@@ -1563,14 +1563,14 @@ impl Hoister {
         }
         let dispatch_scope = self.exit_scope().unwrap();
 
-        Ok(SST::ScopedRestart(ScopedRestart {
+        Ok(SST::ScopedRestart(Box::new(ScopedRestart {
             body: Box::new(sst_body),
             body_scope,
             arms: sst_arms,
             dispatch_scope,
             name_sym,
             arg_sym,
-        }))
+        })))
     }
 
     /// Binds a non-arm local symbol in the innermost scope and indexes it for
@@ -1839,7 +1839,7 @@ impl Hoister {
             }
         }
 
-        return Ok(SST::ScopedLambda(ScopedLambda { arg, body, scope }));
+        return Ok(SST::ScopedLambda(Box::new(ScopedLambda { arg, body, scope })));
     }
 
     /// Walks a function call.

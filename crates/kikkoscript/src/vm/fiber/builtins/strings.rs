@@ -7,7 +7,7 @@ use crate::{
     vm::trace::Trace,
 };
 
-use super::helpers::{expect_int, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
+use super::helpers::{expect_int, expect_kk_str_ref, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
 use crate::vm::fiber::Fiber;
 
 impl Fiber {
@@ -26,25 +26,47 @@ impl Fiber {
             Builtin::StrSplit => {
                 let (delim_data, s_data) = expect_tuple2(span, arg, "str-split")?;
                 let delim = expect_str_ref(span, &delim_data, "str-split")?;
-                let s = expect_str_ref(span, &s_data, "str-split")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-split")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
-                let count = if delim.is_empty() {
-                    s.chars().count()
+                if delim.is_empty() {
+                    let count = s.chars().count();
+                    self.charge_bytes(count.saturating_mul(core::mem::size_of::<Data>()))?;
+                    let mut parts = Vec::with_capacity(count);
+                    for (bi, ch) in s.char_indices() {
+                        let (sl, alloc_b) = kk
+                            .slice_bytes_with_alloc(bi, bi + ch.len_utf8())
+                            .expect("valid char slice");
+                        if alloc_b > 0 {
+                            self.charge_bytes(alloc_b)?;
+                        }
+                        parts.push(Data::String(sl));
+                    }
+                    Ok(Data::list(parts))
                 } else {
-                    s.matches(delim).count() + 1
-                };
-                self.charge_bytes(
-                    s.len()
-                        .saturating_add(count.saturating_mul(core::mem::size_of::<Data>())),
-                )?;
-                let parts: Vec<Data> = if delim.is_empty() {
-                    s.chars().map(|c| Data::string(c.to_string())).collect()
-                } else {
-                    s.split(delim)
-                        .map(|part| Data::string(part))
-                        .collect()
-                };
-                Ok(Data::list(parts))
+                    let count = s.matches(delim).count() + 1;
+                    self.charge_bytes(count.saturating_mul(core::mem::size_of::<Data>()))?;
+                    let mut parts = Vec::with_capacity(count);
+                    let mut cursor = 0usize;
+                    for (pos, m) in s.match_indices(delim) {
+                        let (sl, alloc_b) = kk
+                            .slice_bytes_with_alloc(cursor, pos)
+                            .expect("valid split slice");
+                        if alloc_b > 0 {
+                            self.charge_bytes(alloc_b)?;
+                        }
+                        parts.push(Data::String(sl));
+                        cursor = pos + m.len();
+                    }
+                    let (tail, alloc_b) = kk
+                        .slice_bytes_with_alloc(cursor, s.len())
+                        .expect("valid split tail slice");
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    parts.push(Data::String(tail));
+                    Ok(Data::list(parts))
+                }
             }
             Builtin::StrJoin => {
                 let (sep_data, list_data) = expect_tuple2(span, arg, "str-join")?;
@@ -83,11 +105,22 @@ impl Fiber {
                 Ok(Data::string(parts.join(sep)))
             }
             Builtin::StrTrim => {
-                let s = expect_str_ref(span, &arg, "str-trim")?;
-                let trimmed = s.trim();
+                let kk = expect_kk_str_ref(span, &arg, "str-trim")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
-                self.charge_bytes(trimmed.len())?;
-                Ok(Data::string(trimmed))
+                let lo = s.len() - s.trim_start().len();
+                let hi = s.trim_end().len();
+                if lo >= hi {
+                    Ok(Data::string(""))
+                } else {
+                    let (sliced, alloc_b) = kk
+                        .slice_bytes_with_alloc(lo, hi)
+                        .expect("valid trim slice");
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    Ok(Data::String(sliced))
+                }
             }
             Builtin::StrContains => {
                 let (sub_data, s_data) = expect_tuple2(span, arg, "str-contains")?;
@@ -172,19 +205,25 @@ impl Fiber {
                 Ok(Data::list(bytes))
             }
             Builtin::StrGraphemes => {
-                let s = expect_str_ref(span, &arg, "str-graphemes")?;
+                let kk = expect_kk_str_ref(span, &arg, "str-graphemes")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
-                // Pre-charge input bytes before running UAX #29 segmentation.
-                self.charge_bytes(s.len())?;
-                let clusters = super::super::grapheme::split_graphemes(s);
-                self.charge_bytes(clusters.len().saturating_mul(core::mem::size_of::<Data>()))?;
-                Ok(Data::list(clusters.into_iter().map(Data::string).collect()))
+                let mut clusters = Vec::new();
+                for (off, g) in super::super::grapheme::GraphemeIndices::new(s) {
+                    let (sl, alloc_b) = kk
+                        .slice_bytes_with_alloc(off, off + g.len())
+                        .expect("valid grapheme slice");
+                    self.charge_bytes(core::mem::size_of::<Data>().saturating_add(alloc_b))?;
+                    clusters.push(Data::String(sl));
+                }
+                Ok(Data::list(clusters))
             }
             Builtin::StrSlice => {
                 let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-slice")?;
                 let start = expect_int(span, start_data, "str-slice")?;
                 let end = expect_int(span, end_data, "str-slice")?;
-                let s = expect_str_ref(span, &s_data, "str-slice")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-slice")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
@@ -208,9 +247,13 @@ impl Fiber {
                     if !found_lo || byte_lo >= byte_hi {
                         Ok(Data::string(""))
                     } else {
-                        let slice = &s[byte_lo..byte_hi];
-                        self.charge_bytes(slice.len())?;
-                        Ok(Data::string(slice))
+                        let (sliced, alloc_b) = kk
+                            .slice_bytes_with_alloc(byte_lo, byte_hi)
+                            .expect("valid char-boundary slice");
+                        if alloc_b > 0 {
+                            self.charge_bytes(alloc_b)?;
+                        }
+                        Ok(Data::String(sliced))
                     }
                 }
             }
@@ -218,15 +261,22 @@ impl Fiber {
                 let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-byte-slice")?;
                 let start = expect_int(span, start_data, "str-byte-slice")?;
                 let end = expect_int(span, end_data, "str-byte-slice")?;
-                let s = expect_str_ref(span, &s_data, "str-byte-slice")?;
-                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX).min(s.len());
-                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX).min(s.len());
-                if lo >= hi || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+                let kk = expect_kk_str_ref(span, &s_data, "str-byte-slice")?;
+                let lo = usize::try_from(start.max(0))
+                    .unwrap_or(usize::MAX)
+                    .min(kk.len());
+                let hi = usize::try_from(end.max(0))
+                    .unwrap_or(usize::MAX)
+                    .min(kk.len());
+                if lo >= hi {
                     Ok(Data::string(""))
+                } else if let Some((sliced, alloc_b)) = kk.slice_bytes_with_alloc(lo, hi) {
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    Ok(Data::String(sliced))
                 } else {
-                    let slice = &s[lo..hi];
-                    self.charge_bytes(slice.len())?;
-                    Ok(Data::string(slice))
+                    Ok(Data::string(""))
                 }
             }
             Builtin::StrByteLen => {
@@ -241,15 +291,21 @@ impl Fiber {
             Builtin::StrGraphemeAt => {
                 let (idx_data, s_data) = expect_tuple2(span, arg, "str-grapheme-at")?;
                 let idx = expect_int(span, idx_data, "str-grapheme-at")?;
-                let s = expect_str_ref(span, &s_data, "str-grapheme-at")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-grapheme-at")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
                 if idx < 0 {
                     Ok(Data::label("None", Data::Unit))
                 } else {
-                    match super::super::grapheme::grapheme_at(s, idx as usize) {
-                        Some(g) => {
-                            self.charge_bytes(g.len())?;
-                            Ok(Data::label("Some", Data::string(g)))
+                    match super::super::grapheme::grapheme_at_bytes(s, idx as usize) {
+                        Some((lo, hi)) => {
+                            let (sliced, alloc_b) = kk
+                                .slice_bytes_with_alloc(lo, hi)
+                                .expect("valid grapheme slice");
+                            if alloc_b > 0 {
+                                self.charge_bytes(alloc_b)?;
+                            }
+                            Ok(Data::label("Some", Data::String(sliced)))
                         }
                         None => Ok(Data::label("None", Data::Unit)),
                     }
@@ -259,13 +315,23 @@ impl Fiber {
                 let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-grapheme-slice")?;
                 let start = expect_int(span, start_data, "str-grapheme-slice")?;
                 let end = expect_int(span, end_data, "str-grapheme-slice")?;
-                let s = expect_str_ref(span, &s_data, "str-grapheme-slice")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-grapheme-slice")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
-                let slice = super::super::grapheme::grapheme_slice(s, lo, hi);
-                self.charge_bytes(slice.len())?;
-                Ok(Data::string(slice))
+                let (blo, bhi) = super::super::grapheme::grapheme_slice_bytes(s, lo, hi);
+                if blo >= bhi {
+                    Ok(Data::string(""))
+                } else {
+                    let (sliced, alloc_b) = kk
+                        .slice_bytes_with_alloc(blo, bhi)
+                        .expect("valid grapheme slice");
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    Ok(Data::String(sliced))
+                }
             }
             Builtin::StrDisplayWidth => {
                 let s = expect_str_ref(span, &arg, "str-display-width")?;
@@ -286,18 +352,30 @@ impl Fiber {
                 }
             }
             Builtin::StrTrimStart => {
-                let s = expect_str_ref(span, &arg, "str-trim-start")?;
-                let trimmed = s.trim_start();
+                let kk = expect_kk_str_ref(span, &arg, "str-trim-start")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
-                self.charge_bytes(trimmed.len())?;
-                Ok(Data::string(trimmed))
+                let lo = s.len() - s.trim_start().len();
+                let (sliced, alloc_b) = kk
+                    .slice_bytes_with_alloc(lo, s.len())
+                    .expect("valid trim-start slice");
+                if alloc_b > 0 {
+                    self.charge_bytes(alloc_b)?;
+                }
+                Ok(Data::String(sliced))
             }
             Builtin::StrTrimEnd => {
-                let s = expect_str_ref(span, &arg, "str-trim-end")?;
-                let trimmed = s.trim_end();
+                let kk = expect_kk_str_ref(span, &arg, "str-trim-end")?;
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
-                self.charge_bytes(trimmed.len())?;
-                Ok(Data::string(trimmed))
+                let hi = s.trim_end().len();
+                let (sliced, alloc_b) = kk
+                    .slice_bytes_with_alloc(0, hi)
+                    .expect("valid trim-end slice");
+                if alloc_b > 0 {
+                    self.charge_bytes(alloc_b)?;
+                }
+                Ok(Data::String(sliced))
             }
             Builtin::StrCodepoints => {
                 let s = expect_str_ref(span, &arg, "str-codepoints")?;

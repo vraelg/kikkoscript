@@ -151,13 +151,11 @@ impl Fiber {
                 })?)
             }
             (Data::String(mut l), Data::String(r)) => {
-                let needed = if l.strong_count() == 1 {
-                    r.len()
-                } else {
-                    l.len().saturating_add(r.len())
-                };
-                self.charge_bytes(needed)?;
-                l.make_mut().push_str(&r);
+                let needed = l.push_str_heap_delta(r.len());
+                if needed > 0 {
+                    self.charge_bytes(needed)?;
+                }
+                l.push_str(r.as_str());
                 Data::String(l)
             }
             (Data::Bytes(mut l), Data::Bytes(r)) => {

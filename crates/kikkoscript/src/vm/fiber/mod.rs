@@ -568,7 +568,7 @@ impl Fiber {
             }
             match node {
                 Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
-                    bytes = bytes.saturating_add(s.len())
+                    bytes = bytes.saturating_add(s.heap_backing_bytes())
                 }
                 Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
                 Data::FloatArray(v) => {

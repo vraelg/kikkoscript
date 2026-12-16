@@ -37,9 +37,9 @@ pub mod ty;
 pub use builtins::{Builtin, BuiltinSpec, BuiltinVisibility};
 pub use closure::Closure;
 pub use data::{
-    Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, LabelBox, ListSlice,
+    Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, KkStr, LabelBox, ListSlice,
     RecordData, SharedMap, SharedSet, SharedString, SharedTuple, UserDataHandle,
-    SMALL_RECORD_LIMIT,
+    KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use inject::Inject;

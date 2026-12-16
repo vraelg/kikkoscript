@@ -552,124 +552,503 @@ impl Drop for RecordData {
     }
 }
 
-/// Copy-on-write, O(1)-clonable UTF-8 string (`8` bytes inline, supporting
-/// in-place Vaporized `Arc::make_mut` appends when uniquely owned).
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SharedString(pub Arc<String>);
+/// Maximum UTF-8 byte length stored inline inside a 16-byte [`KkStr`] with
+/// zero heap allocation.
+pub const KKSTR_INLINE_CAP: usize = 14;
 
-impl SharedString {
+/// Maximum slice length encodable in the 24-bit inline `(len_hi, len_lo)` field
+/// of [`KkStrRepr::SliceSmall`] (16 MiB - 1).
+const KKSTR_SMALL_SLICE_MAX_LEN: usize = 0x00FF_FFFF;
+
+/// Retention-bomb threshold: slicing a tiny window (`len <= 256` bytes and
+/// `len * 16 <= backing.len()`) out of a large (`>= 64 KiB`) heap string
+/// materializes a fresh small allocation so a tiny slice never pins a huge file.
+const KKSTR_RETENTION_BACKING_THRESHOLD: usize = 64 * 1024;
+const KKSTR_RETENTION_MAX_COPY: usize = 256;
+
+#[derive(Clone)]
+struct LargeStrSlice {
+    backing: Arc<String>,
+    start: usize,
+    len: usize,
+}
+
+#[derive(Clone)]
+enum KkStrRepr {
+    /// 0..=14 UTF-8 bytes stored inline; unused tail `len..14` always zeroed.
+    /// Layout: tag(1B) + len(1B) + buf(14B) = 16 bytes, align 1.
+    Inline { len: u8, buf: [u8; KKSTR_INLINE_CAP] },
+    /// Whole owned shared string (`start == 0, len == backing.len()`).
+    /// Supports Vaporized in-place `push_str` via `Arc::make_mut` when unique.
+    /// Layout: tag(1B) + pad(7B) + Arc<String>(8B) = 16 bytes, align 8.
+    Owned(Arc<String>),
+    /// Zero-allocation O(1) UTF-8-boundary slice into a shared backing
+    /// (`start <= u32::MAX`, `len <= 0x00FF_FFFF`).
+    /// Layout: tag(1B) + len_hi(1B) + len_lo(2B) + start(4B) + Arc<String>(8B) = 16 bytes.
+    SliceSmall {
+        len_hi: u8,
+        len_lo: u16,
+        start: u32,
+        backing: Arc<String>,
+    },
+    /// Fallback for slices with `start > u32::MAX` or `len >= 16 MiB`.
+    /// Layout: tag(1B) + pad(7B) + Arc<LargeStrSlice>(8B) = 16 bytes, align 8.
+    SliceLarge(Arc<LargeStrSlice>),
+}
+
+/// 16-byte, `#![forbid(unsafe_code)]`, `#![no_std] + alloc` copy-on-write
+/// UTF-8 string with 14-byte inline SSO, Vaporized in-place append, and
+/// zero-allocation O(1) UTF-8 slicing.
+#[derive(Clone)]
+pub struct KkStr(KkStrRepr);
+
+/// Backward-compatible alias for [`KkStr`].
+pub type SharedString = KkStr;
+
+const _: () = assert!(core::mem::size_of::<KkStr>() == 16);
+
+impl KkStr {
+    /// Constructs a [`KkStr`] from an owned [`String`], storing `<= 14` UTF-8
+    /// bytes inline with zero heap retention.
     #[inline]
     pub fn new(s: String) -> Self {
-        SharedString(Arc::new(s))
+        if s.len() <= KKSTR_INLINE_CAP {
+            Self::from_inline_bytes(s.as_bytes())
+        } else {
+            KkStr(KkStrRepr::Owned(Arc::new(s)))
+        }
     }
 
+    /// Constructs a [`KkStr`] from a borrowed UTF-8 `&str`, avoiding any heap
+    /// allocation when `s.len() <= 14`.
+    #[inline]
+    pub fn from_str_slice(s: &str) -> Self {
+        if s.len() <= KKSTR_INLINE_CAP {
+            Self::from_inline_bytes(s.as_bytes())
+        } else {
+            KkStr(KkStrRepr::Owned(Arc::new(s.to_string())))
+        }
+    }
+
+    #[inline]
+    fn from_inline_bytes(bytes: &[u8]) -> Self {
+        debug_assert!(bytes.len() <= KKSTR_INLINE_CAP);
+        let mut buf = [0u8; KKSTR_INLINE_CAP];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        KkStr(KkStrRepr::Inline {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+
+    /// Returns `true` when this string is stored inline (0 heap bytes).
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self.0, KkStrRepr::Inline { .. })
+    }
+
+    /// Returns the UTF-8 byte length in O(1) time without UTF-8 validation.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            KkStrRepr::Inline { len, .. } => *len as usize,
+            KkStrRepr::Owned(s) => s.len(),
+            KkStrRepr::SliceSmall { len_hi, len_lo, .. } => {
+                ((*len_hi as usize) << 16) | (*len_lo as usize)
+            }
+            KkStrRepr::SliceLarge(sl) => sl.len,
+        }
+    }
+
+    /// Returns `true` if the string has byte length 0.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the raw UTF-8 bytes in O(1) time with zero validation overhead.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.0 {
+            KkStrRepr::Inline { len, buf } => &buf[..*len as usize],
+            KkStrRepr::Owned(s) => s.as_bytes(),
+            KkStrRepr::SliceSmall {
+                len_hi,
+                len_lo,
+                start,
+                backing,
+            } => {
+                let start = *start as usize;
+                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                &backing.as_bytes()[start..start + len]
+            }
+            KkStrRepr::SliceLarge(sl) => &sl.backing.as_bytes()[sl.start..sl.start + sl.len],
+        }
+    }
+
+    /// Returns a borrowed `&str` view of this string.
     #[inline]
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        match &self.0 {
+            KkStrRepr::Inline { len, buf } => {
+                core::str::from_utf8(&buf[..*len as usize]).expect("KkStr inline UTF-8 invariant")
+            }
+            KkStrRepr::Owned(s) => s.as_str(),
+            KkStrRepr::SliceSmall {
+                len_hi,
+                len_lo,
+                start,
+                backing,
+            } => {
+                let start = *start as usize;
+                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                &backing.as_str()[start..start + len]
+            }
+            KkStrRepr::SliceLarge(sl) => &sl.backing.as_str()[sl.start..sl.start + sl.len],
+        }
     }
 
+    /// Returns the strong reference count of the underlying heap allocation,
+    /// or `1` for inline strings.
     #[inline]
     pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.0)
+        match &self.0 {
+            KkStrRepr::Inline { .. } => 1,
+            KkStrRepr::Owned(s) => Arc::strong_count(s),
+            KkStrRepr::SliceSmall { backing, .. } => Arc::strong_count(backing),
+            KkStrRepr::SliceLarge(sl) => Arc::strong_count(&sl.backing),
+        }
     }
 
+    /// Fast O(1) identity equality check: returns `true` only when both values
+    /// are guaranteed equal (either identical inline bytes or identical slice
+    /// window `(backing, start, len)` into the same `Arc<String>`).
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (
+                KkStrRepr::Inline { len: l1, buf: b1 },
+                KkStrRepr::Inline { len: l2, buf: b2 },
+            ) => l1 == l2 && b1 == b2,
+            (KkStrRepr::Owned(a), KkStrRepr::Owned(b)) => Arc::ptr_eq(a, b),
+            (
+                KkStrRepr::SliceSmall {
+                    len_hi: h1,
+                    len_lo: l1,
+                    start: s1,
+                    backing: b1,
+                },
+                KkStrRepr::SliceSmall {
+                    len_hi: h2,
+                    len_lo: l2,
+                    start: s2,
+                    backing: b2,
+                },
+            ) => h1 == h2 && l1 == l2 && s1 == s2 && Arc::ptr_eq(b1, b2),
+            (KkStrRepr::SliceLarge(a), KkStrRepr::SliceLarge(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (Arc::ptr_eq(&a.backing, &b.backing) && a.start == b.start && a.len == b.len)
+            }
+            _ => false,
+        }
     }
 
+    /// Returns `(backing_arc_ptr, backing_len)` for heap-backed strings, or
+    /// `None` for inline SSO strings (which carry no heap allocation).
     #[inline]
-    pub fn make_mut(&mut self) -> &mut String {
-        Arc::make_mut(&mut self.0)
+    pub fn heap_identity(&self) -> Option<(usize, usize)> {
+        match &self.0 {
+            KkStrRepr::Inline { .. } => None,
+            KkStrRepr::Owned(b) | KkStrRepr::SliceSmall { backing: b, .. } => {
+                Some((Arc::as_ptr(b) as usize, b.len()))
+            }
+            KkStrRepr::SliceLarge(sl) => Some((Arc::as_ptr(&sl.backing) as usize, sl.backing.len())),
+        }
     }
 
+    /// Returns the heap backing byte footprint retained by this string (`0` for
+    /// inline SSO strings, `backing.len()` for owned or sliced heap strings).
+    #[inline]
+    pub fn heap_backing_bytes(&self) -> usize {
+        match &self.0 {
+            KkStrRepr::Inline { .. } => 0,
+            KkStrRepr::Owned(b) | KkStrRepr::SliceSmall { backing: b, .. } => b.len(),
+            KkStrRepr::SliceLarge(sl) => sl.backing.len(),
+        }
+    }
+
+    /// Exact heap allocation delta in bytes incurred by appending `extra_len`
+    /// UTF-8 bytes via [`KkStr::push_str`].
+    #[inline]
+    pub fn push_str_heap_delta(&self, extra_len: usize) -> usize {
+        match &self.0 {
+            KkStrRepr::Inline { len, .. } => {
+                let total = (*len as usize).saturating_add(extra_len);
+                if total <= KKSTR_INLINE_CAP {
+                    0
+                } else {
+                    total
+                }
+            }
+            KkStrRepr::Owned(s) if Arc::strong_count(s) == 1 => extra_len,
+            _ => self.len().saturating_add(extra_len),
+        }
+    }
+
+    /// Appends `rhs` to this string, staying inline when total length `<= 14`,
+    /// mutating in-place via `Arc::make_mut` when uniquely owned, and copying
+    /// only when shared or sliced.
+    #[inline]
+    pub fn push_str(&mut self, rhs: &str) {
+        if rhs.is_empty() {
+            return;
+        }
+        match &mut self.0 {
+            KkStrRepr::Inline { len, buf } => {
+                let cur = *len as usize;
+                let total = cur.saturating_add(rhs.len());
+                if total <= KKSTR_INLINE_CAP {
+                    buf[cur..total].copy_from_slice(rhs.as_bytes());
+                    *len = total as u8;
+                    return;
+                }
+                let mut owned = String::with_capacity(total);
+                let cur_str = core::str::from_utf8(&buf[..cur])
+                    .expect("KkStr inline UTF-8 invariant");
+                owned.push_str(cur_str);
+                owned.push_str(rhs);
+                self.0 = KkStrRepr::Owned(Arc::new(owned));
+            }
+            KkStrRepr::Owned(s) => {
+                Arc::make_mut(s).push_str(rhs);
+            }
+            KkStrRepr::SliceSmall { .. } | KkStrRepr::SliceLarge(_) => {
+                let mut owned = String::with_capacity(self.len().saturating_add(rhs.len()));
+                owned.push_str(self.as_str());
+                owned.push_str(rhs);
+                self.0 = KkStrRepr::Owned(Arc::new(owned));
+            }
+        }
+    }
+
+    /// Zero-allocation O(1) UTF-8-boundary-checked byte slice `[lo..hi)` with
+    /// retention-bomb protection:
+    /// - Slices of `<= 14` bytes materialize into `Inline` immediately (0 heap
+    ///   allocations and drops the parent `Arc`).
+    /// - Tiny windows (`<= 256` bytes and `<= 1/16` of a `>= 64 KiB` backing)
+    ///   materialize into a small owned copy so they never pin large buffers.
+    /// - All other valid slices share the parent `Arc<String>` in O(1) with
+    ///   zero heap allocation (`SliceSmall`) or a tiny fallback descriptor
+    ///   (`SliceLarge`).
+    ///
+    /// Returns `(sliced, newly_allocated_heap_bytes)` or `None` if `lo`/`hi`
+    /// are out of bounds or not valid UTF-8 char boundaries.
+    pub fn slice_bytes_with_alloc(&self, lo: usize, hi: usize) -> Option<(Self, usize)> {
+        let s = self.as_str();
+        if lo > hi || hi > s.len() || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+            return None;
+        }
+        let new_len = hi - lo;
+        if new_len <= KKSTR_INLINE_CAP {
+            return Some((Self::from_inline_bytes(&s.as_bytes()[lo..hi]), 0));
+        }
+        let (backing, base_start) = match &self.0 {
+            KkStrRepr::Inline { .. } => {
+                unreachable!("inline KkStr length cannot exceed KKSTR_INLINE_CAP")
+            }
+            KkStrRepr::Owned(b) => (b, 0usize),
+            KkStrRepr::SliceSmall { start, backing, .. } => (backing, *start as usize),
+            KkStrRepr::SliceLarge(sl) => (&sl.backing, sl.start),
+        };
+        if backing.len() >= KKSTR_RETENTION_BACKING_THRESHOLD
+            && new_len <= KKSTR_RETENTION_MAX_COPY
+            && new_len.saturating_mul(16) <= backing.len()
+        {
+            return Some((KkStr(KkStrRepr::Owned(Arc::new(s[lo..hi].to_string()))), new_len));
+        }
+        let abs_start = base_start + lo;
+        if abs_start == 0 && new_len == backing.len() {
+            return Some((KkStr(KkStrRepr::Owned(Arc::clone(backing))), 0));
+        }
+        if abs_start <= u32::MAX as usize && new_len <= KKSTR_SMALL_SLICE_MAX_LEN {
+            Some((
+                KkStr(KkStrRepr::SliceSmall {
+                    len_hi: (new_len >> 16) as u8,
+                    len_lo: (new_len & 0xFFFF) as u16,
+                    start: abs_start as u32,
+                    backing: Arc::clone(backing),
+                }),
+                0,
+            ))
+        } else {
+            Some((
+                KkStr(KkStrRepr::SliceLarge(Arc::new(LargeStrSlice {
+                    backing: Arc::clone(backing),
+                    start: abs_start,
+                    len: new_len,
+                }))),
+                core::mem::size_of::<LargeStrSlice>(),
+            ))
+        }
+    }
+
+    /// Convenience wrapper over [`KkStr::slice_bytes_with_alloc`] returning just
+    /// the sliced [`KkStr`].
+    #[inline]
+    pub fn slice_bytes(&self, lo: usize, hi: usize) -> Option<Self> {
+        self.slice_bytes_with_alloc(lo, hi).map(|(s, _)| s)
+    }
+
+    /// Ensures this string is backed by a uniquely owned [`String`] and returns
+    /// a mutable reference to it.
+    pub fn make_mut(&mut self) -> &mut String {
+        if !matches!(self.0, KkStrRepr::Owned(_)) {
+            let owned = self.as_str().to_string();
+            self.0 = KkStrRepr::Owned(Arc::new(owned));
+        }
+        match &mut self.0 {
+            KkStrRepr::Owned(s) => Arc::make_mut(s),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Consumes this [`KkStr`] into an owned [`String`], avoiding allocation
+    /// when uniquely owned on the heap.
     #[inline]
     pub fn into_string(self) -> String {
-        match Arc::try_unwrap(self.0) {
-            Ok(s) => s,
-            Err(shared) => (*shared).clone(),
+        match self.0 {
+            KkStrRepr::Owned(arc) => match Arc::try_unwrap(arc) {
+                Ok(s) => s,
+                Err(shared) => (*shared).clone(),
+            },
+            _ => self.as_str().to_string(),
         }
     }
 }
 
-impl Deref for SharedString {
+impl PartialEq for KkStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for KkStr {}
+
+impl Ord for KkStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.ptr_eq(other) {
+            Ordering::Equal
+        } else {
+            // UTF-8 byte order is identical to Unicode scalar value order.
+            self.as_bytes().cmp(other.as_bytes())
+        }
+    }
+}
+
+impl PartialOrd for KkStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for KkStr {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl core::borrow::Borrow<str> for KkStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Deref for KkStr {
     type Target = str;
     #[inline]
     fn deref(&self) -> &str {
-        self.0.as_str()
+        self.as_str()
     }
 }
 
-impl AsRef<str> for SharedString {
+impl AsRef<str> for KkStr {
     #[inline]
     fn as_ref(&self) -> &str {
-        self.0.as_str()
+        self.as_str()
     }
 }
 
-impl From<String> for SharedString {
+impl From<String> for KkStr {
     #[inline]
     fn from(s: String) -> Self {
-        SharedString(Arc::new(s))
+        KkStr::new(s)
     }
 }
 
-impl From<&str> for SharedString {
+impl From<&str> for KkStr {
     #[inline]
     fn from(s: &str) -> Self {
-        SharedString(Arc::new(s.to_string()))
+        KkStr::from_str_slice(s)
     }
 }
 
-impl From<SharedString> for String {
+impl From<KkStr> for String {
     #[inline]
-    fn from(s: SharedString) -> Self {
+    fn from(s: KkStr) -> Self {
         s.into_string()
     }
 }
 
-impl PartialEq<str> for SharedString {
+impl PartialEq<str> for KkStr {
     #[inline]
     fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
-impl PartialEq<&str> for SharedString {
+impl PartialEq<&str> for KkStr {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
-impl PartialEq<SharedString> for &str {
+impl PartialEq<KkStr> for &str {
     #[inline]
-    fn eq(&self, other: &SharedString) -> bool {
-        *self == other.as_str()
+    fn eq(&self, other: &KkStr) -> bool {
+        self.as_bytes() == other.as_bytes()
     }
 }
 
-impl PartialEq<String> for SharedString {
+impl PartialEq<String> for KkStr {
     #[inline]
     fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
-impl PartialEq<SharedString> for String {
+impl PartialEq<KkStr> for String {
     #[inline]
-    fn eq(&self, other: &SharedString) -> bool {
-        self.as_str() == other.as_str()
+    fn eq(&self, other: &KkStr) -> bool {
+        self.as_bytes() == other.as_bytes()
     }
 }
 
-impl Display for SharedString {
+impl Display for KkStr {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Display::fmt(self.as_str(), f)
     }
 }
 
-impl Debug for SharedString {
+impl Debug for KkStr {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Debug::fmt(self.as_str(), f)
     }
@@ -1737,7 +2116,7 @@ impl Data {
                                         return Err(());
                                     }
                                 }
-                                a.as_str().cmp(b.as_str())
+                                a.as_bytes().cmp(b.as_bytes())
                             }
                         }
                         (Data::Keyword(a), Data::Keyword(b)) => {
@@ -1750,7 +2129,7 @@ impl Data {
                                         return Err(());
                                     }
                                 }
-                                a.as_str().cmp(b.as_str())
+                                a.as_bytes().cmp(b.as_bytes())
                             }
                         }
                         (Data::Bytes(a), Data::Bytes(b)) => {
@@ -1960,8 +2339,9 @@ impl Data {
             Data::Map(m) => Some((5, Arc::as_ptr(&m.0) as usize, m.len())),
             Data::Set(s) => Some((6, Arc::as_ptr(&s.0) as usize, s.len())),
             Data::PartialBuiltin(pb) => Some((7, Arc::as_ptr(&pb.0) as usize, pb.0.args.len())),
-            Data::String(s) => Some((8, s.as_str().as_ptr() as usize, s.len())),
-            Data::Keyword(k) => Some((11, k.as_str().as_ptr() as usize, k.len())),
+            Data::String(s) => s.heap_identity().map(|(ptr, len)| (8, ptr, len)),
+            Data::Keyword(k) => k.heap_identity().map(|(ptr, len)| (11, ptr, len)),
+            Data::Kind(k) => k.heap_identity().map(|(ptr, len)| (12, ptr, len)),
             Data::Bytes(b) => Some((9, Arc::as_ptr(b) as usize, b.len())),
             Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
             _ => None,
@@ -2210,5 +2590,77 @@ mod tests {
         let nan_b = Data::Float(f64::NAN);
         assert_eq!(nan_a, nan_b);
         assert_eq!(nan_a.cmp(&nan_b), Ordering::Equal);
+    }
+
+    #[test]
+    fn kkstr_sso_cow_zero_alloc_slicing_and_retention_guard() {
+        assert_eq!(core::mem::size_of::<KkStr>(), 16);
+        assert!(core::mem::size_of::<Data>() <= 24);
+
+        // 0..=14 bytes stay inline with zero heap allocation and no heap_identity.
+        let mut s = KkStr::from("hello");
+        assert!(s.is_inline());
+        assert_eq!(s.heap_identity(), None);
+        assert_eq!(s.heap_backing_bytes(), 0);
+        assert_eq!(s.push_str_heap_delta(9), 0);
+        s.push_str("123456789");
+        assert_eq!(s.as_str(), "hello123456789");
+        assert_eq!(s.len(), KKSTR_INLINE_CAP);
+        assert!(s.is_inline());
+
+        // Pushing 1 more byte promotes cleanly to heap Owned and supports Vaporized CoW.
+        assert_eq!(s.push_str_heap_delta(1), 15);
+        s.push_str("X");
+        assert!(!s.is_inline());
+        assert_eq!(s.as_str(), "hello123456789X");
+        assert_eq!(s.strong_count(), 1);
+        assert_eq!(s.push_str_heap_delta(5), 5);
+        s.push_str("YYYYY");
+        assert_eq!(s.as_str(), "hello123456789XYYYYY");
+
+        // Zero-alloc O(1) slicing and nested slice rebasing.
+        let big = KkStr::from("abcdefghijklmnopqrstuvwxyz0123456789");
+        let (sl1, alloc1) = big.slice_bytes_with_alloc(2, 30).unwrap();
+        assert_eq!(alloc1, 0);
+        assert_eq!(sl1.as_str(), "cdefghijklmnopqrstuvwxyz0123");
+        assert_eq!(sl1.heap_identity(), big.heap_identity());
+        let (sl2, alloc2) = sl1.slice_bytes_with_alloc(3, 25).unwrap();
+        assert_eq!(alloc2, 0);
+        assert_eq!(sl2.as_str(), "fghijklmnopqrstuvwxyz0");
+        assert_eq!(sl2.heap_identity(), big.heap_identity());
+
+        // Distinct slices into the same backing are NOT ptr_eq or equal.
+        let sl_a = big.slice_bytes(0, 16).unwrap();
+        let sl_b = big.slice_bytes(1, 17).unwrap();
+        assert!(!sl_a.ptr_eq(&sl_b));
+        assert_ne!(sl_a, sl_b);
+        assert_eq!(sl_a.cmp(&sl_b), Ordering::Less);
+        assert!(sl_a.ptr_eq(&big.slice_bytes(0, 16).unwrap()));
+
+        // Short slice (<= 14B) from a large string drops the parent Arc via Inline SSO.
+        let huge = KkStr::new("a".repeat(128 * 1024));
+        let (tiny, tiny_alloc) = huge.slice_bytes_with_alloc(100, 110).unwrap();
+        assert_eq!(tiny_alloc, 0);
+        assert!(tiny.is_inline());
+        assert_eq!(tiny.heap_identity(), None);
+        assert_eq!(huge.strong_count(), 1);
+
+        // Medium small slice (<= 256B, <= 1/16 of >= 64 KiB backing) materializes to prevent retention bombs.
+        let (small_win, win_alloc) = huge.slice_bytes_with_alloc(100, 164).unwrap();
+        assert_eq!(win_alloc, 64);
+        assert_eq!(small_win.len(), 64);
+        assert_ne!(small_win.heap_identity(), huge.heap_identity());
+        assert_eq!(huge.strong_count(), 1);
+
+        // Large slice into >= 64 KiB backing stays zero-copy O(1).
+        let (half, half_alloc) = huge.slice_bytes_with_alloc(0, 64 * 1024).unwrap();
+        assert_eq!(half_alloc, 0);
+        assert_eq!(half.heap_identity(), huge.heap_identity());
+        assert_eq!(huge.strong_count(), 2);
+
+        // Invalid UTF-8 char boundary returns None.
+        let utf8 = KkStr::from("🦀hello_world_0123456789");
+        assert!(utf8.slice_bytes(1, 10).is_none());
+        assert_eq!(utf8.slice_bytes(0, 4).unwrap().as_str(), "🦀");
     }
 }

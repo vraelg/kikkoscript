@@ -45,10 +45,12 @@ impl Unifier {
         self.hybrid_check_depth += 1;
         let res = self.check_expr_inner(expr, expected, eff);
         self.hybrid_check_depth -= 1;
-        if res.is_ok() && self.record_side_table {
-            self.raw_expr_types
-                .entry(expr.span.key())
-                .or_insert_with(|| expected.clone());
+        if res.is_ok() {
+            if let Some(ref mut st) = self.side_table {
+                st.expr_types
+                    .entry(expr.span.key())
+                    .or_insert_with(|| expected.clone());
+            }
         }
         res
     }
@@ -142,13 +144,12 @@ impl Unifier {
                 let _ = self.infer_restart_with_expected(sr, Some(&exp), eff)?;
                 Ok(())
             }
-            (
-                SST::ScopedLambda(ScopedLambda { arg, body, .. }),
-                Ty::Intersection(arms),
-            ) if arms
-                .iter()
-                .all(|m| matches!(self.prune_ty(m), Ty::Function { .. })) =>
+            (SST::ScopedLambda(sl), Ty::Intersection(arms))
+                if arms
+                    .iter()
+                    .all(|m| matches!(self.prune_ty(m), Ty::Function { .. })) =>
             {
+                let ScopedLambda { arg, body, .. } = &**sl;
                 let param_name = match &arg.item {
                     Pattern::Symbol(sym) => self.symbol_names.get(sym).cloned(),
                     Pattern::Typed(inner, _) => match &inner.item {
@@ -241,13 +242,14 @@ impl Unifier {
                 }
             }
             (
-                SST::ScopedLambda(ScopedLambda { arg, body, .. }),
+                SST::ScopedLambda(sl),
                 Ty::Function {
                     arg: exp_arg,
                     ret: exp_ret,
                     effect: exp_eff,
                 },
             ) => {
+                let ScopedLambda { arg, body, .. } = &**sl;
                 self.push_ann_scope(HashMap::new());
                 let mut bound = Vec::new();
                 if let Err(err) = self.bind_pattern(arg, exp_arg, &mut bound, false) {

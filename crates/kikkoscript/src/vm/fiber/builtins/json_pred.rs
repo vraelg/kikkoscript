@@ -94,13 +94,17 @@ impl Fiber {
             Builtin::IsKeyword => Ok(Data::Boolean(matches!(arg, Data::Keyword(_)))),
             Builtin::KeywordName => match arg {
                 Data::Keyword(k) => {
-                    let local = k
-                        .as_str()
-                        .rsplit_once('/')
-                        .map(|(_, name)| name)
-                        .unwrap_or(k.as_str());
-                    self.charge_bytes(local.len())?;
-                    Ok(Data::string(local))
+                    let s = k.as_str();
+                    let (sliced, alloc_bytes) = match s.rfind('/') {
+                        Some(pos) => k
+                            .slice_bytes_with_alloc(pos + 1, s.len())
+                            .expect("valid UTF-8 slice after '/'"),
+                        None => (k, 0),
+                    };
+                    if alloc_bytes > 0 {
+                        self.charge_bytes(alloc_bytes)?;
+                    }
+                    Ok(Data::String(sliced))
                 }
                 other => Err(Trace::error(
                     "Type",
@@ -112,10 +116,15 @@ impl Fiber {
                 )),
             },
             Builtin::KeywordNs => match arg {
-                Data::Keyword(k) => match k.as_str().split_once('/') {
-                    Some((ns, _)) => {
-                        self.charge_bytes(ns.len())?;
-                        Ok(Data::label("Some", Data::string(ns)))
+                Data::Keyword(k) => match k.as_str().find('/') {
+                    Some(pos) => {
+                        let (sliced, alloc_bytes) = k
+                            .slice_bytes_with_alloc(0, pos)
+                            .expect("valid UTF-8 slice before '/'");
+                        if alloc_bytes > 0 {
+                            self.charge_bytes(alloc_bytes)?;
+                        }
+                        Ok(Data::label("Some", Data::String(sliced)))
                     }
                     None => Ok(Data::label("None", Data::Unit)),
                 },

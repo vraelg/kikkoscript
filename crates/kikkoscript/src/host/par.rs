@@ -386,12 +386,12 @@ fn charge_shared_data_bytes(
             )));
         }
         match d {
-            Data::String(s) => bytes = bytes.saturating_add(s.len()),
-            Data::Keyword(k) => bytes = bytes.saturating_add(k.len()),
+            Data::String(s) => bytes = bytes.saturating_add(s.heap_backing_bytes()),
+            Data::Keyword(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),
             Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
             Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
             Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
-            Data::Kind(k) => bytes = bytes.saturating_add(k.len()),
+            Data::Kind(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),
             Data::Rat(_) => {
                 bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>())
             }

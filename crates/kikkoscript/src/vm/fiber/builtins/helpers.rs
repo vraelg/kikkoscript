@@ -75,6 +75,24 @@ pub(super) fn expect_f64_arr(span: &Span, d: Data, op: &str) -> Result<Arc<Vec<f
     }
 }
 
+pub(super) fn expect_kk_str_ref<'a>(
+    span: &Span,
+    d: &'a Data,
+    op: &str,
+) -> Result<&'a crate::common::data::KkStr, Trace> {
+    match d {
+        Data::String(s) => Ok(s),
+        other => Err(type_err(
+            span,
+            &format!(
+                "`{}` expects a String, found '{}'",
+                op,
+                other.format_preview(256)
+            ),
+        )),
+    }
+}
+
 pub(super) fn expect_str_ref<'a>(span: &Span, d: &'a Data, op: &str) -> Result<&'a str, Trace> {
     match d {
         Data::String(s) => Ok(s.as_str()),

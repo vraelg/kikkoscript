@@ -25,16 +25,8 @@ impl Unifier {
     // -------------------------------------------------------------------------
 
     pub(super) fn infer(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
-        let ty = self.infer_inner(sst, eff)?;
-        if self.record_side_table {
-            self.raw_expr_types.insert(sst.span.key(), ty.clone());
-        }
-        Ok(ty)
-    }
-
-    fn infer_inner(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
         let span = &sst.span;
-        match &sst.item {
+        let res = match &sst.item {
             SST::Base(base) => match base {
                 Base::Wildcard => Err(Syntax::error(
                     "`_` is a wildcard pattern and cannot be used as a value",
@@ -160,62 +152,7 @@ impl Unifier {
                 }
 
                 Base::NominalRecord(rec_name, fields) => {
-                    let (expected_fields, _struct_ty, result_ty, checks) =
-                        self.instantiate_record_def(rec_name, span)?;
-                    let mut seen = HashSet::new();
-                    for (fname, val) in fields {
-                        if !seen.insert(fname.as_str()) {
-                            return Err(Syntax::error(
-                                &format!("Duplicate field `{}` in record `{}`", fname, rec_name),
-                                &val.span,
-                            ));
-                        }
-                        let Some(expected_fty) = expected_fields.get(fname) else {
-                            let declared: Vec<&str> =
-                                expected_fields.keys().map(|s| s.as_str()).collect();
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Unknown field `{}` in record `{}` (declared fields: {})",
-                                    fname,
-                                    rec_name,
-                                    declared.join(", ")
-                                ),
-                                &val.span,
-                            ));
-                        };
-                        if self.ty_needs_bidirectional(expected_fty) {
-                            self.check_expr(val, expected_fty, eff)?;
-                        } else {
-                            let val_ty = self.infer(val, eff)?;
-                            if self.ty_needs_bidirectional(&val_ty) {
-                                self.check_subtype(&val_ty, expected_fty, &val.span)?;
-                            } else {
-                                self.unify(&val_ty, expected_fty, &val.span)?;
-                            }
-                        }
-                    }
-                    let missing: Vec<&str> = expected_fields
-                        .keys()
-                        .filter(|k| !seen.contains(k.as_str()))
-                        .map(|s| s.as_str())
-                        .collect();
-                    if !missing.is_empty() {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Missing required field(s) `{}` in record `{}`",
-                                missing.join("`, `"),
-                                rec_name
-                            ),
-                            span,
-                        ));
-                    }
-                    if !checks.is_empty() {
-                        self.add_effect_tag(eff, EffectTag::condition(), span)?;
-                        self.trait_plan
-                            .contract_ascribe_sites
-                            .insert(span.key(), checks);
-                    }
-                    Ok(result_ty)
+                    self.infer_nominal_record(rec_name, fields, eff, span)
                 }
 
                 Base::RecordUpdate(base, fields) => {
@@ -242,206 +179,10 @@ impl Unifier {
                 }
 
                 Base::NominalRecordUpdate(rec_name, base, fields) => {
-                    let (expected_fields, _struct_ty, result_ty, checks) =
-                        self.instantiate_record_def(rec_name, span)?;
-                    if self.ty_needs_bidirectional(&result_ty) {
-                        self.check_expr(base, &result_ty, eff)?;
-                    } else {
-                        let base_ty = self.infer(base, eff)?;
-                        if self.ty_needs_bidirectional(&base_ty) {
-                            self.check_subtype(&base_ty, &result_ty, &base.span)?;
-                        } else {
-                            self.unify(&base_ty, &result_ty, &base.span)?;
-                        }
-                    }
-                    let mut seen = HashSet::new();
-                    for (fname, val) in fields {
-                        if !seen.insert(fname.as_str()) {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Duplicate field `{}` in update of record `{}`",
-                                    fname, rec_name
-                                ),
-                                &val.span,
-                            ));
-                        }
-                        let Some(expected_fty) = expected_fields.get(fname) else {
-                            let declared: Vec<&str> =
-                                expected_fields.keys().map(|s| s.as_str()).collect();
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Unknown field `{}` in record `{}` (declared fields: {})",
-                                    fname,
-                                    rec_name,
-                                    declared.join(", ")
-                                ),
-                                &val.span,
-                            ));
-                        };
-                        if self.ty_needs_bidirectional(expected_fty) {
-                            self.check_expr(val, expected_fty, eff)?;
-                        } else {
-                            let val_ty = self.infer(val, eff)?;
-                            if self.ty_needs_bidirectional(&val_ty) {
-                                self.check_subtype(&val_ty, expected_fty, &val.span)?;
-                            } else {
-                                self.unify(&val_ty, expected_fty, &val.span)?;
-                            }
-                        }
-                    }
-                    if !checks.is_empty() {
-                        self.add_effect_tag(eff, EffectTag::condition(), span)?;
-                        self.trait_plan
-                            .contract_ascribe_sites
-                            .insert(span.key(), checks);
-                    }
-                    Ok(result_ty)
+                    self.infer_nominal_record_update(rec_name, base, fields, eff, span)
                 }
 
-                Base::Field(rec, field) => {
-                    // Preserve polymorphic schemes (and trait constraints) when projecting
-                    // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
-                    if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
-                        if self.record_side_table {
-                            self.raw_field_resolutions.insert(
-                                span.key(),
-                                super::RawFieldResolution::ModuleExport {
-                                    field: field.clone(),
-                                    scheme: scheme.clone(),
-                                },
-                            );
-                        }
-                        if scheme.trait_bounds.is_empty() {
-                            return self.instantiate(&scheme, span);
-                        }
-                        let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
-                        for &(id, kind) in &scheme.ty_vars {
-                            ty_subst.insert(id, self.fresh_ty_var(kind));
-                        }
-                        let mut row_subst: HashMap<crate::common::ty::RowVarId, crate::common::ty::RowVarId> =
-                            HashMap::new();
-                        for &rv in &scheme.row_vars {
-                            let fresh = match self.row_vars[rv.0] {
-                                super::RowVarState::UnboundField { .. }
-                                | super::RowVarState::LinkField(_)
-                                | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
-                                super::RowVarState::UnboundEffect { .. }
-                                | super::RowVarState::LinkEffect(_) => self.fresh_effect_row_var(),
-                            };
-                            row_subst.insert(rv, fresh);
-                        }
-                        let mut budget = super::MAX_RESOLVE_NODES;
-                        for (rv, elem_ty) in &scheme.homogeneous_rows {
-                            if let Some(&fresh_rv) = row_subst.get(rv) {
-                                let inst_elem = self
-                                    .apply_subst(elem_ty, &ty_subst, &row_subst, &mut budget)
-                                    .map_err(|()| {
-                                        Syntax::error(
-                                            "Type inference exceeded complexity limit (instantiated type too large)",
-                                            span,
-                                        )
-                                    })?;
-                                if let super::RowVarState::UnboundField { level, lacks, .. } =
-                                    self.row_vars[fresh_rv.0].clone()
-                                {
-                                    self.set_row_var(
-                                        fresh_rv,
-                                        super::RowVarState::UnboundField {
-                                            level,
-                                            homogeneous: Some(inst_elem),
-                                            lacks,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        for (rv, lacks) in &scheme.lacks_rows {
-                            if let Some(&fresh_rv) = row_subst.get(rv) {
-                                if let super::RowVarState::UnboundField {
-                                    level,
-                                    homogeneous,
-                                    lacks: mut existing,
-                                } = self.row_vars[fresh_rv.0].clone()
-                                {
-                                    existing.extend(lacks.iter().cloned());
-                                    self.set_row_var(
-                                        fresh_rv,
-                                        super::RowVarState::UnboundField {
-                                            level,
-                                            homogeneous,
-                                            lacks: existing,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        let inst_ty = self
-                            .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
-                            .map_err(|()| {
-                                Syntax::error(
-                                    "Type inference exceeded complexity limit (instantiated type too large)",
-                                    span,
-                                )
-                            })?;
-                        let is_trait_method = self
-                            .lookup_module_traits(rec)
-                            .and_then(|mt| mt.method_to_trait.get(field).cloned());
-                        let field_key = span.key();
-                        if let Some((trait_name, method_name)) = is_trait_method {
-                            let bound = &scheme.trait_bounds[0];
-                            let inst_bound_ty =
-                                super::traits::instantiate_bound_target(bound, &ty_subst);
-                            let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
-                            let cid = self.push_wanted_constraint(
-                                trait_name,
-                                inst_bound_ty,
-                                inst_eff,
-                                span.clone(),
-                                Some(method_name.clone()),
-                            );
-                            self.trait_plan.field_method_sites.insert(
-                                field_key,
-                                (method_name, super::DictExpr::Deferred(cid)),
-                            );
-                        } else {
-                            let mut args = Vec::with_capacity(scheme.trait_bounds.len());
-                            for bound in &scheme.trait_bounds {
-                                let inst_bound_ty =
-                                    super::traits::instantiate_bound_target(bound, &ty_subst);
-                                let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
-                                let cid = self.push_wanted_constraint(
-                                    bound.trait_name.clone(),
-                                    inst_bound_ty,
-                                    inst_eff,
-                                    span.clone(),
-                                    None,
-                                );
-                                args.push(super::DictExpr::Deferred(cid));
-                            }
-                            self.trait_plan.field_call_sites.insert(field_key, args);
-                        }
-                        return Ok(inst_ty);
-                    }
-                    let rec_ty = self.infer(rec, eff)?;
-                    let field_ty = self.fresh_ty_var(VarKind::Any);
-                    let tail = self.fresh_field_row();
-                    let expected = Ty::Record(FieldRow::Extend {
-                        label: field.clone(),
-                        ty: Box::new(field_ty.clone()),
-                        tail: Box::new(tail),
-                    });
-                    self.unify(&rec_ty, &expected, span)?;
-                    if self.record_side_table {
-                        self.raw_field_resolutions.insert(
-                            span.key(),
-                            super::RawFieldResolution::RecordField {
-                                field: field.clone(),
-                                ty: field_ty.clone(),
-                            },
-                        );
-                    }
-                    Ok(field_ty)
-                }
+                Base::Field(rec, field) => self.infer_field(rec, field, eff, span),
 
                 Base::Block(stmts) => self.infer_block(stmts, eff, span),
 
@@ -568,7 +309,289 @@ impl Unifier {
                 let _ = self.infer(&sl.body, eff)?;
                 Ok(Ty::Unit)
             }
+        };
+        if let (Ok(ref ty), Some(ref mut st)) = (&res, &mut self.side_table) {
+            st.expr_types.insert(span.key(), ty.clone());
         }
+        res
+    }
+
+    #[inline(never)]
+    fn infer_nominal_record(
+        &mut self,
+        rec_name: &str,
+        fields: &[(String, Spanned<SST>)],
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let (expected_fields, _struct_ty, result_ty, checks) =
+            self.instantiate_record_def(rec_name, span)?;
+        let mut seen = HashSet::new();
+        for (fname, val) in fields {
+            if !seen.insert(fname.as_str()) {
+                return Err(Syntax::error(
+                    &format!("Duplicate field `{}` in record `{}`", fname, rec_name),
+                    &val.span,
+                ));
+            }
+            let Some(expected_fty) = expected_fields.get(fname) else {
+                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
+                return Err(Syntax::error(
+                    &format!(
+                        "Unknown field `{}` in record `{}` (declared fields: {})",
+                        fname,
+                        rec_name,
+                        declared.join(", ")
+                    ),
+                    &val.span,
+                ));
+            };
+            if self.ty_needs_bidirectional(expected_fty) {
+                self.check_expr(val, expected_fty, eff)?;
+            } else {
+                let val_ty = self.infer(val, eff)?;
+                if self.ty_needs_bidirectional(&val_ty) {
+                    self.check_subtype(&val_ty, expected_fty, &val.span)?;
+                } else {
+                    self.unify(&val_ty, expected_fty, &val.span)?;
+                }
+            }
+        }
+        let missing: Vec<&str> = expected_fields
+            .keys()
+            .filter(|k| !seen.contains(k.as_str()))
+            .map(|s| s.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(Syntax::error(
+                &format!(
+                    "Missing required field(s) `{}` in record `{}`",
+                    missing.join("`, `"),
+                    rec_name
+                ),
+                span,
+            ));
+        }
+        if !checks.is_empty() {
+            self.add_effect_tag(eff, EffectTag::condition(), span)?;
+            self.trait_plan
+                .contract_ascribe_sites
+                .insert(span.key(), checks);
+        }
+        Ok(result_ty)
+    }
+
+    #[inline(never)]
+    fn infer_nominal_record_update(
+        &mut self,
+        rec_name: &str,
+        base: &Spanned<SST>,
+        fields: &[(String, Spanned<SST>)],
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let (expected_fields, _struct_ty, result_ty, checks) =
+            self.instantiate_record_def(rec_name, span)?;
+        if self.ty_needs_bidirectional(&result_ty) {
+            self.check_expr(base, &result_ty, eff)?;
+        } else {
+            let base_ty = self.infer(base, eff)?;
+            if self.ty_needs_bidirectional(&base_ty) {
+                self.check_subtype(&base_ty, &result_ty, &base.span)?;
+            } else {
+                self.unify(&base_ty, &result_ty, &base.span)?;
+            }
+        }
+        let mut seen = HashSet::new();
+        for (fname, val) in fields {
+            if !seen.insert(fname.as_str()) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Duplicate field `{}` in update of record `{}`",
+                        fname, rec_name
+                    ),
+                    &val.span,
+                ));
+            }
+            let Some(expected_fty) = expected_fields.get(fname) else {
+                let declared: Vec<&str> = expected_fields.keys().map(|s| s.as_str()).collect();
+                return Err(Syntax::error(
+                    &format!(
+                        "Unknown field `{}` in record `{}` (declared fields: {})",
+                        fname,
+                        rec_name,
+                        declared.join(", ")
+                    ),
+                    &val.span,
+                ));
+            };
+            if self.ty_needs_bidirectional(expected_fty) {
+                self.check_expr(val, expected_fty, eff)?;
+            } else {
+                let val_ty = self.infer(val, eff)?;
+                if self.ty_needs_bidirectional(&val_ty) {
+                    self.check_subtype(&val_ty, expected_fty, &val.span)?;
+                } else {
+                    self.unify(&val_ty, expected_fty, &val.span)?;
+                }
+            }
+        }
+        if !checks.is_empty() {
+            self.add_effect_tag(eff, EffectTag::condition(), span)?;
+            self.trait_plan
+                .contract_ascribe_sites
+                .insert(span.key(), checks);
+        }
+        Ok(result_ty)
+    }
+
+    #[inline(never)]
+    fn infer_field(
+        &mut self,
+        rec: &Spanned<SST>,
+        field: &str,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        // Preserve polymorphic schemes (and trait constraints) when projecting
+        // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
+        if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
+            if let Some(ref mut st) = self.side_table {
+                st.field_resolutions.insert(
+                    span.key(),
+                    super::RawFieldResolution::ModuleExport {
+                        field: field.to_string(),
+                        scheme: scheme.clone(),
+                    },
+                );
+            }
+            if scheme.trait_bounds.is_empty() {
+                return self.instantiate(&scheme, span);
+            }
+            let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
+            for &(id, kind) in &scheme.ty_vars {
+                ty_subst.insert(id, self.fresh_ty_var(kind));
+            }
+            let mut row_subst: HashMap<crate::common::ty::RowVarId, crate::common::ty::RowVarId> =
+                HashMap::new();
+            for &rv in &scheme.row_vars {
+                let fresh = match self.row_vars[rv.0] {
+                    super::RowVarState::UnboundField { .. }
+                    | super::RowVarState::LinkField(_)
+                    | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
+                    super::RowVarState::UnboundEffect { .. }
+                    | super::RowVarState::LinkEffect(_) => self.fresh_effect_row_var(),
+                };
+                row_subst.insert(rv, fresh);
+            }
+            let mut budget = super::MAX_RESOLVE_NODES;
+            for (rv, elem_ty) in &scheme.homogeneous_rows {
+                if let Some(&fresh_rv) = row_subst.get(rv) {
+                    let inst_elem = self
+                        .apply_subst(elem_ty, &ty_subst, &row_subst, &mut budget)
+                        .map_err(|()| {
+                            Syntax::error(
+                                "Type inference exceeded complexity limit (instantiated type too large)",
+                                span,
+                            )
+                        })?;
+                    if let super::RowVarState::UnboundField { level, lacks, .. } =
+                        self.row_vars[fresh_rv.0].clone()
+                    {
+                        self.set_row_var(
+                            fresh_rv,
+                            super::RowVarState::UnboundField {
+                                level,
+                                homogeneous: Some(inst_elem),
+                                lacks,
+                            },
+                        );
+                    }
+                }
+            }
+            for (rv, lacks) in &scheme.lacks_rows {
+                if let Some(&fresh_rv) = row_subst.get(rv) {
+                    if let super::RowVarState::UnboundField {
+                        level,
+                        homogeneous,
+                        lacks: mut existing,
+                    } = self.row_vars[fresh_rv.0].clone()
+                    {
+                        existing.extend(lacks.iter().cloned());
+                        self.set_row_var(
+                            fresh_rv,
+                            super::RowVarState::UnboundField {
+                                level,
+                                homogeneous,
+                                lacks: existing,
+                            },
+                        );
+                    }
+                }
+            }
+            let inst_ty = self
+                .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
+                .map_err(|()| {
+                    Syntax::error(
+                        "Type inference exceeded complexity limit (instantiated type too large)",
+                        span,
+                    )
+                })?;
+            let is_trait_method = self
+                .lookup_module_traits(rec)
+                .and_then(|mt| mt.method_to_trait.get(field).cloned());
+            let field_key = span.key();
+            if let Some((trait_name, method_name)) = is_trait_method {
+                let bound = &scheme.trait_bounds[0];
+                let inst_bound_ty = super::traits::instantiate_bound_target(bound, &ty_subst);
+                let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                let cid = self.push_wanted_constraint(
+                    trait_name,
+                    inst_bound_ty,
+                    inst_eff,
+                    span.clone(),
+                    Some(method_name.clone()),
+                );
+                self.trait_plan
+                    .field_method_sites
+                    .insert(field_key, (method_name, super::DictExpr::Deferred(cid)));
+            } else {
+                let mut args = Vec::with_capacity(scheme.trait_bounds.len());
+                for bound in &scheme.trait_bounds {
+                    let inst_bound_ty = super::traits::instantiate_bound_target(bound, &ty_subst);
+                    let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
+                    let cid = self.push_wanted_constraint(
+                        bound.trait_name.clone(),
+                        inst_bound_ty,
+                        inst_eff,
+                        span.clone(),
+                        None,
+                    );
+                    args.push(super::DictExpr::Deferred(cid));
+                }
+                self.trait_plan.field_call_sites.insert(field_key, args);
+            }
+            return Ok(inst_ty);
+        }
+        let rec_ty = self.infer(rec, eff)?;
+        let field_ty = self.fresh_ty_var(VarKind::Any);
+        let tail = self.fresh_field_row();
+        let expected = Ty::Record(FieldRow::Extend {
+            label: field.to_string(),
+            ty: Box::new(field_ty.clone()),
+            tail: Box::new(tail),
+        });
+        self.unify(&rec_ty, &expected, span)?;
+        if let Some(ref mut st) = self.side_table {
+            st.field_resolutions.insert(
+                span.key(),
+                super::RawFieldResolution::RecordField {
+                    field: field.to_string(),
+                    ty: field_ty.clone(),
+                },
+            );
+        }
+        Ok(field_ty)
     }
 
     #[inline(never)]

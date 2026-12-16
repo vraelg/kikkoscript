@@ -1281,9 +1281,13 @@ pub struct ScopedRestart<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SST {
     Base(Base<Spanned<SST>, UniqueSymbol>),
-    ScopedLambda(ScopedLambda<Spanned<SST>>),
-    ScopedModule(ScopedModule<Spanned<SST>>),
-    ScopedHandle(ScopedHandle<Spanned<SST>>),
-    ScopedRestart(ScopedRestart<Spanned<SST>>),
-    ScopedDefer(ScopedLambda<Spanned<SST>>),
+    ScopedLambda(Box<ScopedLambda<Spanned<SST>>>),
+    ScopedModule(Box<ScopedModule<Spanned<SST>>>),
+    ScopedHandle(Box<ScopedHandle<Spanned<SST>>>),
+    ScopedRestart(Box<ScopedRestart<Spanned<SST>>>),
+    ScopedDefer(Box<ScopedLambda<Spanned<SST>>>),
 }
+
+// Keep `SST` compact so deep compiler walks stay well within default thread
+// stacks and fit cleanly in CPU cache (boxing the rare `Scope`-bearing forms).
+const _: () = assert!(core::mem::size_of::<SST>() <= 160);
