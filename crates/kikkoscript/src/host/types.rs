@@ -4,10 +4,10 @@ use std::io;
 
 use crate::{
     common::{
-        data::Data,
+        Data,
         effect::Effect as RaisedEffect,
-        error::BytecodeError,
-        inject::Inject,
+        BytecodeError,
+        Inject,
         lambda::Lambda,
     },
     compat::*,

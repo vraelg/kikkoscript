@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        data::{Builtin, Data, SharedMap},
-        span::Span,
+        Builtin, Data, SharedMap,
+        Span,
     },
     compat::*,
     vm::trace::Trace,

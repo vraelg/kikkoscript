@@ -1,5 +1,5 @@
 use crate::{
-    common::{data::Data, effect::Effect, rat::Rat},
+    common::{Data, effect::Effect, Rat},
     compat::*,
     vm::{math, slot::Slot, trace::Trace},
 };
@@ -873,7 +873,7 @@ impl Fiber {
         Ok(())
     }
 
-    fn missing_field_condition(key: crate::common::data::SharedString, record: Data) -> Effect {
+    fn missing_field_condition(key: crate::common::SharedString, record: Data) -> Effect {
         let message = format!("Record has no field `{}`", key);
         let mut fields = BTreeMap::new();
         fields.insert("field".into(), Data::String(key));

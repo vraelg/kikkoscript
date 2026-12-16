@@ -1118,6 +1118,8 @@ pub(super) fn scrub_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::{
         display_width, fold_case_unicode, grapheme_at, grapheme_len, grapheme_slice,
         is_extended_pictographic, scrub_ansi, split_graphemes,

@@ -13,7 +13,7 @@ use std::{
 };
 
 use kikkoscript::{
-    common::data::Data,
+    common::Data,
     host::Host,
     Source,
 };
@@ -211,7 +211,7 @@ fn example_3_kikko_privacy_policy_enforces_contracts_effects_bytecode_and_replay
 
     let bytecode = host.compile_bytecode(Source::source(src)).unwrap();
     let (rendered_data, trace) = host.run_closure_recorded(
-        kikkoscript::common::closure::Closure::wrap(Arc::clone(bytecode.lambda())),
+        kikkoscript::common::Closure::wrap(Arc::clone(bytecode.lambda())),
     ).unwrap();
     drop(host);
     let rendered = match &rendered_data {

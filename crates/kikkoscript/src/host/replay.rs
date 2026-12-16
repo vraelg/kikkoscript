@@ -1,8 +1,8 @@
 use crate::{
     common::{
-        closure::Closure,
-        data::Data,
-        source::Source,
+        Closure,
+        Data,
+        Source,
     },
     compat::*,
 };
@@ -119,7 +119,7 @@ impl<'a> Host<'a> {
 /// holding an `Upvalue::Strong` cell (used by `freeze_replay_data` so pure
 /// payloads incur zero deep-copy overhead during trace recording).
 pub(super) fn data_has_strong_upvalue(root: &Data) -> bool {
-    use crate::common::{closure::Upvalue, sync::lock_unpoisoned};
+    use crate::common::{Upvalue, sync::lock_unpoisoned};
     let mut visited: HashSet<(u8, usize, usize)> = HashSet::new();
     let mut visited_groups: HashSet<usize> = HashSet::new();
     let mut stack: Vec<Data> = vec![root.clone()];
@@ -248,21 +248,21 @@ pub(super) fn freeze_replay_data(root: &Data) -> Data {
         return root.clone();
     }
     use crate::common::{
-        closure::Upvalue,
+        Upvalue,
         sync::lock_unpoisoned,
     };
     fn freeze_rec_group(
-        grp: &Arc<crate::common::closure::RecGroup>,
-        cells: &mut HashMap<usize, Arc<crate::common::closure::UpvalueCell>>,
-        groups: &mut HashMap<usize, Arc<crate::common::closure::RecGroup>>,
+        grp: &Arc<crate::common::RecGroup>,
+        cells: &mut HashMap<usize, Arc<crate::common::UpvalueCell>>,
+        groups: &mut HashMap<usize, Arc<crate::common::RecGroup>>,
         depth: usize,
-    ) -> Arc<crate::common::closure::RecGroup> {
+    ) -> Arc<crate::common::RecGroup> {
         let ptr = Arc::as_ptr(grp) as usize;
         if let Some(existing) = groups.get(&ptr) {
             return Arc::clone(existing);
         }
         let slot_vals: Vec<Option<Data>> = lock_unpoisoned(&grp.slots).clone();
-        let frozen_grp = crate::common::closure::RecGroup::new(slot_vals.len());
+        let frozen_grp = crate::common::RecGroup::new(slot_vals.len());
         groups.insert(ptr, Arc::clone(&frozen_grp));
         let mut frozen_slots = Vec::with_capacity(slot_vals.len());
         for opt in slot_vals {
@@ -274,8 +274,8 @@ pub(super) fn freeze_replay_data(root: &Data) -> Data {
 
     fn freeze_inner(
         d: &Data,
-        cells: &mut HashMap<usize, Arc<crate::common::closure::UpvalueCell>>,
-        groups: &mut HashMap<usize, Arc<crate::common::closure::RecGroup>>,
+        cells: &mut HashMap<usize, Arc<crate::common::UpvalueCell>>,
+        groups: &mut HashMap<usize, Arc<crate::common::RecGroup>>,
         depth: usize,
     ) -> Data {
         if depth > 64 || is_primitive_scalar(d) {
@@ -291,7 +291,7 @@ pub(super) fn freeze_replay_data(root: &Data) -> Data {
                             if let Some(existing) = cells.get(&ptr) {
                                 new_caps.push(Upvalue::Strong(Arc::clone(existing)));
                             } else {
-                                let frozen_cell = crate::common::closure::UpvalueCell::new(None);
+                                let frozen_cell = crate::common::UpvalueCell::new(None);
                                 cells.insert(ptr, Arc::clone(&frozen_cell));
                                 let current = lock_unpoisoned(&cell.slot).clone();
                                 let snapped = current.map(|inner| {
@@ -399,7 +399,7 @@ fn replay_data_eq_budgeted(
     visits: &mut usize,
     fallback_depth: usize,
 ) -> bool {
-    use crate::common::{closure::Upvalue, sync::lock_unpoisoned};
+    use crate::common::{Upvalue, sync::lock_unpoisoned};
 
     const MAX_VISITS: usize = 500_000;
     const MAX_FALLBACK_DEPTH: usize = 16;

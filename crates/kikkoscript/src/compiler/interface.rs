@@ -13,8 +13,8 @@ use crate::{
     common::{
         lambda::Lambda,
         sha256::Sha256,
-        span::Spanned,
-        ty::{EffectTag, RowVarId, Scheme, Ty, TyVarId, VarKind},
+        Spanned,
+        EffectTag, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{

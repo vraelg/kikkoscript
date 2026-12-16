@@ -10,7 +10,7 @@
 
 use core::fmt::Write as _;
 
-use crate::{common::data::Data, compat::*};
+use crate::{common::Data, compat::*};
 
 /// Maximum JSON container nesting depth permitted by [`parse_json`].
 pub const MAX_JSON_DEPTH: usize = 64;

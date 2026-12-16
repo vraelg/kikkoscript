@@ -15,10 +15,10 @@
 
 use crate::{
     common::{
-        data::Data,
+        Data,
         lambda::Lambda,
         opcode::Opcode,
-        ty::{InferredType, Ty},
+        InferredType, Ty,
         Module, Source, Span, Spanned,
     },
     compat::*,
@@ -96,7 +96,7 @@ pub(crate) enum LinkNode {
 pub(crate) struct SeparateInspectOutput {
     pub sst: Spanned<SST>,
     pub meta: HoistMeta,
-    pub env_schemes: HashMap<UniqueSymbol, crate::common::ty::Scheme>,
+    pub env_schemes: HashMap<UniqueSymbol, crate::common::Scheme>,
     pub side_table: TypedSideTable,
     pub result: Result<InferredType, Syntax>,
 }
@@ -844,7 +844,7 @@ pub(crate) fn typecheck_unit_with_deps<'a>(
     host_global_names: &[String],
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
-) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>), Syntax> {
+) -> Result<(InferredType, HashSet<crate::common::SpanKey>), Syntax> {
     let (wrapped_ast, _active, external_shapes, external_deps, has_outer) =
         build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
     let cst = Desugarer::desugar(wrapped_ast)?;

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use kikkoscript::{
-    common::data::Data, format_source, Host, Session, STD_ORD_SOURCE, STD_STREAM_SOURCE,
+    common::Data, format_source, Host, Session, STD_ORD_SOURCE, STD_STREAM_SOURCE,
 };
 
 #[test]
@@ -141,7 +141,7 @@ transduced = transduce (filtering is-even) (acc n -> if acc + n > 10 then reduce
         g2[0],
         Data::tuple(vec![
             Data::tuple(vec![Data::Integer(12), Data::Integer(3)]),
-            Data::Rat(Box::new(kikkoscript::common::rat::Rat::new(4, 1).unwrap())),
+            Data::Rat(Box::new(kikkoscript::common::Rat::new(4, 1).unwrap())),
         ])
     );
     assert_eq!(

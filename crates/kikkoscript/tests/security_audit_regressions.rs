@@ -6,15 +6,12 @@ use std::sync::Arc;
 
 use kikkoscript::{
     common::{
-        closure::Closure,
-        data::Data,
         lambda::Lambda,
         opcode::Opcode,
         regex::RegexProgram,
-        source::Source,
-        ty::{SingletonTy, Ty},
+        Closure, Data, SingletonTy, Source, Ty,
     },
-    compiler,
+    compile_source,
     host::{Host, HostError},
     kernel, typecheck_with_prelude,
 };
@@ -417,13 +414,13 @@ fn h6_verifier_rejects_not_init_and_compiler_gen_handles_trait_impl() {
         other => panic!("expected Bytecode error, got: {:?}", other),
     }
 
-    // 2. compiler::gen must route through compile_cst so `trait`/`impl` never panics.
+    // 2. compile_source must route through compile_cst so `trait`/`impl` never panics.
     let trait_src = r#"
 trait Showable a = do show :: a -> String end
 impl Showable for Int do show = _ -> "int" end
 show 42
 "#;
-    let lambda = compiler::gen(Source::source(trait_src)).unwrap();
+    let lambda = compile_source(Source::source(trait_src)).unwrap();
     let val = Host::new().with_typecheck(false).run_closure(Closure::wrap(lambda)).unwrap();
     assert_eq!(val, Data::string("int"));
 }
@@ -1309,7 +1306,7 @@ par-map (_ -> spin 5000) [1, 2, 3, 4]
     // R3-3 (P1): Guest-controlled error text cannot spoof uncatchable Budget/Resource
     // via `__KK_BUDGET__:` / `__KK_RESOURCE__:` prefixes.
     struct GuestFail(String);
-    impl kikkoscript::common::inject::Inject for GuestFail {
+    impl kikkoscript::common::Inject for GuestFail {
         fn serialize(val: Self) -> Data {
             Data::string(val.0)
         }
@@ -1393,7 +1390,7 @@ res
     // R3-7 (P2): Replay succeeds when effect payload contains Data::Effect OR a
     // closure capturing a mut cell that is mutated AFTER the effect is raised.
     struct LogAny(Data);
-    impl kikkoscript::common::inject::Inject for LogAny {
+    impl kikkoscript::common::Inject for LogAny {
         fn serialize(val: Self) -> Data {
             val.0
         }
@@ -1401,7 +1398,7 @@ res
             Some(LogAny(data))
         }
         fn ty() -> Ty {
-            Ty::Var(kikkoscript::common::ty::TyVarId(0))
+            Ty::Var(kikkoscript::common::TyVarId(0))
         }
     }
     impl EffectType for LogAny {
@@ -1663,9 +1660,9 @@ x
 fn wave_1_security_and_type_soundness_audit_regressions() {
     use kikkoscript::{
         common::{
-            closure::Closure,
-            data::{HostFnHandle, UserDataHandle},
-            inject::Inject,
+            Closure,
+            HostFnHandle, UserDataHandle,
+            Inject,
             lambda::Lambda,
             opcode::Opcode,
         },

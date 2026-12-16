@@ -53,6 +53,7 @@ impl SymbolTable {
         self.interns.len()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.interns.is_empty()
     }

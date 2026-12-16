@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        data::{Builtin, Data},
-        span::Span,
+        Builtin, Data,
+        Span,
     },
     compat::*,
     vm::trace::Trace,
@@ -479,7 +479,7 @@ impl Fiber {
                             Ok(Data::string(s.repeat(count_usize)))
                         }
                         _ => {
-                            if let Some(limit) = self.memory_budget {
+                            if let Some(limit) = self.budgets.memory_budget {
                                 self.charge_bytes(limit.saturating_add(1))?;
                             }
                             Err(Trace::error(
@@ -585,7 +585,7 @@ impl Fiber {
                             Ok(Data::string(rendered))
                         }
                         Err(_) => {
-                            if let Some(limit) = self.memory_budget {
+                            if let Some(limit) = self.budgets.memory_budget {
                                 self.charge_bytes(limit.saturating_add(1))?;
                             }
                             Err(Trace::error(

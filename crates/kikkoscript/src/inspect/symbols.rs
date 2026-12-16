@@ -1,5 +1,5 @@
 use crate::{
-    common::{span::Span, ty::Scheme, Source, Spanned},
+    common::{Span, Scheme, Source, Spanned},
     compat::*,
     construct::{
         symbol::UniqueSymbol,

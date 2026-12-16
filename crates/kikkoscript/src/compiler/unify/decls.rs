@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, RowVarId, Scheme, Ty, VarKind},
+        Span, Spanned,
+        EffectRow, EffectTag, FieldRow, RowVarId, Scheme, Ty, VarKind,
     },
     compat::*,
     compiler::{
@@ -21,13 +21,13 @@ impl Unifier {
     /// sharing lowercase type variables (`a`, `b`) within the current lexical
     /// annotation scope.
     pub(super) fn resolve_type_expr(&mut self, te: &Spanned<TypeExpr>) -> Result<Ty, Syntax> {
-        if self.resolve_type_budget == 0 {
+        if self.limits.resolve_type_budget == 0 {
             return Err(Syntax::error(
                 "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
                 &te.span,
             ));
         }
-        self.resolve_type_budget -= 1;
+        self.limits.resolve_type_budget -= 1;
         match &te.item {
             TypeExpr::Unit => Ok(Ty::Unit),
             TypeExpr::Int => Ok(Ty::Int),
@@ -42,13 +42,13 @@ impl Unifier {
             TypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_type_expr(inner)?)),
             TypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             TypeExpr::Var(sym) => {
-                if let Some(scope) = self.ann_var_scopes.last() {
+                if let Some(scope) = self.scopes.ann_var_scopes.last() {
                     if let Some(ty) = scope.get(sym) {
                         return Ok(ty.clone());
                     }
                 }
                 let fresh = self.fresh_ty_var(VarKind::Any);
-                if let Some(scope) = self.ann_var_scopes.last_mut() {
+                if let Some(scope) = self.scopes.ann_var_scopes.last_mut() {
                     scope.insert(*sym, fresh.clone());
                 }
                 Ok(fresh)
@@ -87,6 +87,7 @@ impl Unifier {
                             TypeEffectTail::Closed => None,
                             TypeEffectTail::OpenVar(sym) => {
                                 if let Some(existing) = self
+                                    .scopes
                                     .ann_eff_scopes
                                     .last()
                                     .and_then(|scope| scope.get(&sym).copied())
@@ -94,7 +95,7 @@ impl Unifier {
                                     Some(existing)
                                 } else {
                                     let fresh = self.fresh_effect_row_var();
-                                    if let Some(scope) = self.ann_eff_scopes.last_mut() {
+                                    if let Some(scope) = self.scopes.ann_eff_scopes.last_mut() {
                                         scope.insert(sym, fresh);
                                     }
                                     Some(fresh)
@@ -111,9 +112,9 @@ impl Unifier {
                 })
             }
             TypeExpr::Named(name, args)
-                if crate::common::ty::builtin_type_arity(name).is_some() =>
+                if crate::common::builtin_type_arity(name).is_some() =>
             {
-                let expected = crate::common::ty::builtin_type_arity(name).unwrap_or(0);
+                let expected = crate::common::builtin_type_arity(name).unwrap_or(0);
                 if args.len() != expected {
                     return Err(Syntax::error(
                         &format!(
@@ -129,12 +130,12 @@ impl Unifier {
                 for a in args {
                     resolved.push(self.resolve_type_expr(a)?);
                 }
-                crate::common::ty::builtin_type_from_name(name, resolved).ok_or_else(|| {
+                crate::common::builtin_type_from_name(name, resolved).ok_or_else(|| {
                     Syntax::error(&format!("Unknown built-in type `{}`", name), &te.span)
                 })
             }
             TypeExpr::Named(name, args) => {
-                let def = self.type_defs.get(name).cloned().ok_or_else(|| {
+                let def = self.scopes.type_defs.get(name).cloned().ok_or_else(|| {
                     Syntax::error(
                         &format!(
                             "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
@@ -181,7 +182,7 @@ impl Unifier {
                         if rec.is_opaque {
                             return Ok(Ty::Named(name.clone(), resolved));
                         }
-                        if self.alias_depth >= 32 {
+                        if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
                                     "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
@@ -190,7 +191,7 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
-                        self.alias_depth += 1;
+                        self.limits.alias_depth += 1;
                         let res = (|| -> Result<Ty, Syntax> {
                             let mut map = BTreeMap::new();
                             for (fname, fte) in &rec.fields {
@@ -201,7 +202,7 @@ impl Unifier {
                             }
                             Ok(Ty::Record(FieldRow::from_fields(map, None)))
                         })();
-                        self.alias_depth -= 1;
+                        self.limits.alias_depth -= 1;
                         res
                     }
                     TypeDef::Alias {
@@ -228,7 +229,7 @@ impl Unifier {
                         if is_opaque {
                             return Ok(Ty::Named(name.clone(), resolved));
                         }
-                        if self.alias_depth >= 32 {
+                        if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
                                     "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
@@ -237,10 +238,10 @@ impl Unifier {
                                 &te.span,
                             ));
                         }
-                        self.alias_depth += 1;
+                        self.limits.alias_depth += 1;
                         let res =
                             self.resolve_portable_type_expr(&target, &resolved, None, &te.span);
-                        self.alias_depth -= 1;
+                        self.limits.alias_depth -= 1;
                         res
                     }
                     TypeDef::Contract {
@@ -267,16 +268,16 @@ impl Unifier {
                         if is_opaque {
                             return Ok(Ty::Named(name.clone(), resolved));
                         }
-                        if self.alias_depth >= 32 {
+                        if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!("Cyclic contract type `{}` detected", name),
                                 &te.span,
                             ));
                         }
-                        self.alias_depth += 1;
+                        self.limits.alias_depth += 1;
                         let res =
                             self.resolve_portable_type_expr(&base, &resolved, None, &te.span);
-                        self.alias_depth -= 1;
+                        self.limits.alias_depth -= 1;
                         res
                     }
                 }
@@ -297,7 +298,7 @@ impl Unifier {
             }
             TypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
-                    let Some(tdef) = self.trait_defs.get(&c.trait_name).cloned() else {
+                    let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             &c.span,
@@ -359,13 +360,13 @@ impl Unifier {
         extra_effs: &mut HashMap<u32, RowVarId>,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        if self.resolve_type_budget == 0 {
+        if self.limits.resolve_type_budget == 0 {
             return Err(Syntax::error(
                 "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
                 span,
             ));
         }
-        self.resolve_type_budget -= 1;
+        self.limits.resolve_type_budget -= 1;
         match te {
             PortableTypeExpr::Unit => Ok(Ty::Unit),
             PortableTypeExpr::Int => Ok(Ty::Int),
@@ -451,9 +452,9 @@ impl Unifier {
                 })
             }
             PortableTypeExpr::Named(name, args)
-                if crate::common::ty::builtin_type_arity(name).is_some() =>
+                if crate::common::builtin_type_arity(name).is_some() =>
             {
-                let expected = crate::common::ty::builtin_type_arity(name).unwrap_or(0);
+                let expected = crate::common::builtin_type_arity(name).unwrap_or(0);
                 if args.len() != expected {
                     return Err(Syntax::error(
                         &format!(
@@ -471,12 +472,12 @@ impl Unifier {
                         a, param_tys, extra_vars, extra_effs, span,
                     )?);
                 }
-                crate::common::ty::builtin_type_from_name(name, resolved).ok_or_else(|| {
+                crate::common::builtin_type_from_name(name, resolved).ok_or_else(|| {
                     Syntax::error(&format!("Unknown built-in type `{}`", name), span)
                 })
             }
             PortableTypeExpr::Named(name, args) => {
-                let def = self.type_defs.get(name).cloned().ok_or_else(|| {
+                let def = self.scopes.type_defs.get(name).cloned().ok_or_else(|| {
                     Syntax::error(
                         &format!(
                             "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
@@ -527,7 +528,7 @@ impl Unifier {
                         if rec.is_opaque {
                             return Ok(Ty::Named(name.clone(), resolved));
                         }
-                        if self.alias_depth >= 32 {
+                        if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
                                     "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
@@ -536,7 +537,7 @@ impl Unifier {
                                 span,
                             ));
                         }
-                        self.alias_depth += 1;
+                        self.limits.alias_depth += 1;
                         let res = (|| -> Result<Ty, Syntax> {
                             let mut map = BTreeMap::new();
                             for (fname, fte) in &rec.fields {
@@ -547,7 +548,7 @@ impl Unifier {
                             }
                             Ok(Ty::Record(FieldRow::from_fields(map, None)))
                         })();
-                        self.alias_depth -= 1;
+                        self.limits.alias_depth -= 1;
                         res
                     }
                     TypeDef::Alias {
@@ -576,7 +577,7 @@ impl Unifier {
                         if is_opaque {
                             return Ok(Ty::Named(name.clone(), resolved));
                         }
-                        if self.alias_depth >= 32 {
+                        if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
                                     "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
@@ -585,9 +586,9 @@ impl Unifier {
                                 span,
                             ));
                         }
-                        self.alias_depth += 1;
+                        self.limits.alias_depth += 1;
                         let res = self.resolve_portable_type_expr(&target, &resolved, None, span);
-                        self.alias_depth -= 1;
+                        self.limits.alias_depth -= 1;
                         res
                     }
                     TypeDef::Contract {
@@ -616,15 +617,15 @@ impl Unifier {
                         if is_opaque {
                             return Ok(Ty::Named(name.clone(), resolved));
                         }
-                        if self.alias_depth >= 32 {
+                        if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!("Cyclic contract type `{}` detected", name),
                                 span,
                             ));
                         }
-                        self.alias_depth += 1;
+                        self.limits.alias_depth += 1;
                         let res = self.resolve_portable_type_expr(&base, &resolved, None, span);
-                        self.alias_depth -= 1;
+                        self.limits.alias_depth -= 1;
                         res
                     }
                 }
@@ -649,7 +650,7 @@ impl Unifier {
             }
             PortableTypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
-                    let Some(tdef) = self.trait_defs.get(&c.trait_name).cloned() else {
+                    let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             span,
@@ -685,14 +686,14 @@ impl Unifier {
     /// currently inside its defining module), resolves and returns its
     /// underlying representation type. Returns `None` once sealed outside `mod`.
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
-        let def = self.type_defs.get(name)?.clone();
+        let def = self.scopes.type_defs.get(name)?.clone();
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
         match def {
             TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
-                if rec.param_count != args.len() || self.alias_depth >= 32 {
+                if rec.param_count != args.len() || self.limits.alias_depth >= 32 {
                     return None;
                 }
-                self.alias_depth += 1;
+                self.limits.alias_depth += 1;
                 let res = (|| -> Result<Ty, Syntax> {
                     let mut map = BTreeMap::new();
                     for (fname, fte) in &rec.fields {
@@ -704,7 +705,7 @@ impl Unifier {
                     Ok(Ty::Record(FieldRow::from_fields(map, None)))
                 })()
                 .ok();
-                self.alias_depth -= 1;
+                self.limits.alias_depth -= 1;
                 return res;
             }
             _ => {}
@@ -725,14 +726,14 @@ impl Unifier {
             } => (param_count, base),
             _ => return None,
         };
-        if param_count != args.len() || self.alias_depth >= 32 {
+        if param_count != args.len() || self.limits.alias_depth >= 32 {
             return None;
         }
-        self.alias_depth += 1;
+        self.limits.alias_depth += 1;
         let res = self
             .resolve_portable_type_expr(&target, args, None, &dummy_span)
             .ok();
-        self.alias_depth -= 1;
+        self.limits.alias_depth -= 1;
         res
     }
 
@@ -766,7 +767,7 @@ impl Unifier {
                 _ => false,
             }
         }
-        match self.type_defs.get(name) {
+        match self.scopes.type_defs.get(name) {
             Some(TypeDef::Alias {
                 target,
                 is_opaque: true,
@@ -848,7 +849,7 @@ impl Unifier {
         if depth >= 8 {
             return;
         }
-        match self.type_defs.get(name) {
+        match self.scopes.type_defs.get(name) {
             Some(TypeDef::Alias {
                 is_opaque: false,
                 target,
@@ -886,8 +887,8 @@ impl Unifier {
     /// Returns the portable payload [`PortableTypeExpr`] of a declared ADT
     /// constructor, if `tag` belongs to an in-scope ADT and takes a payload.
     pub(super) fn adt_ctor_payload_type_expr(&self, tag: &str) -> Option<PortableTypeExpr> {
-        let adt_name = self.ctor_to_adt.get(tag)?;
-        match self.type_defs.get(adt_name) {
+        let adt_name = self.scopes.ctor_to_adt.get(tag)?;
+        match self.scopes.type_defs.get(adt_name) {
             Some(TypeDef::Adt(adt)) => adt.constructors.get(tag).cloned().flatten(),
             _ => None,
         }
@@ -898,13 +899,13 @@ impl Unifier {
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if crate::common::ty::is_reserved_builtin_type_name(&td.name) {
+        if crate::common::is_reserved_builtin_type_name(&td.name) {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),
                 span,
             ));
         }
-        if let Some(frame) = self.local_declared_types_stack.last_mut() {
+        if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
             frame.insert(td.name.clone());
         }
         match &td.body {
@@ -918,9 +919,9 @@ impl Unifier {
                         .map(|p| PortableTypeExpr::from_spanned(p, &td.params));
                     constructors.insert(v.name.clone(), portable);
                     ctor_order.push(v.name.clone());
-                    self.ctor_to_adt.insert(v.name.clone(), td.name.clone());
+                    self.scopes.ctor_to_adt.insert(v.name.clone(), td.name.clone());
                 }
-                self.type_defs.insert(
+                self.scopes.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Adt(AdtDef {
                         name: td.name.clone(),
@@ -933,7 +934,7 @@ impl Unifier {
                 );
             }
             TypeDeclBody::Alias(target) => {
-                self.type_defs.insert(
+                self.scopes.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Alias {
                         param_count: td.params.len(),
@@ -949,7 +950,7 @@ impl Unifier {
                 check_field_name,
                 ..
             } => {
-                self.type_defs.insert(
+                self.scopes.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Contract {
                         param_count: td.params.len(),
@@ -967,7 +968,7 @@ impl Unifier {
                     .iter()
                     .map(|(k, fte)| (k.clone(), PortableTypeExpr::from_spanned(fte, &td.params)))
                     .collect();
-                self.type_defs.insert(
+                self.scopes.type_defs.insert(
                     td.name.clone(),
                     TypeDef::Record(super::RecordDef {
                         name: td.name.clone(),
@@ -1045,9 +1046,9 @@ impl Unifier {
                         tags.insert(EffectTag::warning());
                     }
                     other => {
-                        if let Some(tag) = self.effect_tags_by_name.get(other) {
+                        if let Some(tag) = self.effects.effect_tags_by_name.get(other) {
                             tags.insert(tag.clone());
-                        } else if let Some(expanded) = self.effect_aliases.get(other) {
+                        } else if let Some(expanded) = self.effects.effect_aliases.get(other) {
                             for t in expanded {
                                 tags.insert(t.clone());
                             }
@@ -1083,7 +1084,7 @@ impl Unifier {
             .resolve_effect_tag_names(&row.tags, span)?
             .into_iter()
             .collect();
-        self.effect_aliases.insert(name.to_string(), expanded);
+        self.effects.effect_aliases.insert(name.to_string(), expanded);
         Ok(())
     }
 
@@ -1116,7 +1117,7 @@ impl Unifier {
         );
         let mut dummy_handles: HashSet<u64> = HashSet::new();
         for sym in pre_mut_syms {
-            if let Some(sch) = self.env.get(sym) {
+            if let Some(sch) = self.scopes.env.get(sym) {
                 self.collect_effect_handles_and_fn_tags(
                     &sch.ty,
                     &mut dummy_handles,
@@ -1127,7 +1128,7 @@ impl Unifier {
         }
         for tag in local_tags {
             if returned_handles.contains(&tag.id) {
-                if let Some(parent) = self.effect_scope_stack.last_mut() {
+                if let Some(parent) = self.effects.effect_scope_stack.last_mut() {
                     parent.push(tag);
                 }
             } else if escaping_tags.iter().any(|t| t.id == tag.id) {
@@ -1225,8 +1226,8 @@ impl Unifier {
                 effect: allowed_eff,
             };
             self.check_subtype(&pred_ty, &expected_pred, &c.predicate.span)?;
-            self.trait_plan.contract_defs.insert(c.check_sym, ContractKind::Fn);
-            self.env.insert(c.check_sym, Scheme::mono(Ty::Unit));
+            self.traits.trait_plan.contract_defs.insert(c.check_sym, ContractKind::Fn);
+            self.scopes.env.insert(c.check_sym, Scheme::mono(Ty::Unit));
             return Ok(());
         }
         let TypeDeclBody::Contract {
@@ -1275,12 +1276,12 @@ impl Unifier {
             ContractKind::Fn
         };
 
-        self.trait_plan.contract_defs.insert(*check_sym, kind);
-        if let Some(TypeDef::Contract { kind: ref mut k, .. }) = self.type_defs.get_mut(&td.name) {
+        self.traits.trait_plan.contract_defs.insert(*check_sym, kind);
+        if let Some(TypeDef::Contract { kind: ref mut k, .. }) = self.scopes.type_defs.get_mut(&td.name) {
             *k = kind;
         }
         // Bind `check_sym` so module export records include `__contract_*` cleanly.
-        self.env.insert(*check_sym, Scheme::mono(Ty::Unit));
+        self.scopes.env.insert(*check_sym, Scheme::mono(Ty::Unit));
         Ok(())
     }
 
@@ -1291,10 +1292,10 @@ impl Unifier {
         name: &str,
         span: &Span,
     ) -> Result<(BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>), Syntax> {
-        let rec = match self.type_defs.get(name) {
+        let rec = match self.scopes.type_defs.get(name) {
             Some(TypeDef::Record(def)) => def.clone(),
             _ => {
-                if self.ctor_to_adt.contains_key(name) {
+                if self.scopes.ctor_to_adt.contains_key(name) {
                     return Err(Syntax::error(
                         &format!(
                             "`{}` is a variant constructor, not a declared `record`; wrap record payloads in parentheses or match `{} info`",
@@ -1354,11 +1355,11 @@ impl Unifier {
         tag: &str,
         span: &Span,
     ) -> Result<Option<(Ty, Ty, bool)>, Syntax> {
-        let adt_name = match self.ctor_to_adt.get(tag) {
+        let adt_name = match self.scopes.ctor_to_adt.get(tag) {
             Some(name) => name.clone(),
             None => return Ok(None),
         };
-        let adt = match self.type_defs.get(&adt_name) {
+        let adt = match self.scopes.type_defs.get(&adt_name) {
             Some(TypeDef::Adt(def)) => def.clone(),
             _ => return Ok(None),
         };
@@ -1397,7 +1398,7 @@ impl Unifier {
         adt_name: &str,
         type_args: &[Ty],
     ) -> Option<Vec<(String, Ty, bool)>> {
-        let adt = match self.type_defs.get(adt_name) {
+        let adt = match self.scopes.type_defs.get(adt_name) {
             Some(TypeDef::Adt(def)) => def.clone(),
             _ => return None,
         };
@@ -1505,51 +1506,6 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
             muts.contains(&alias.item) || pattern_has_mut(&inner.item, muts)
         }
         Pattern::Wildcard | Pattern::Lit(_) => false,
-    }
-}
-
-pub(super) fn collect_bound_schemes(
-    pat: &Spanned<Pattern<UniqueSymbol>>,
-    unifier: &Unifier,
-    out: &mut HashMap<String, Scheme>,
-) {
-    match &pat.item {
-        Pattern::Symbol(sym) => {
-            if let (Some(name), Some(scheme)) = (unifier.symbol_names.get(sym), unifier.env.get(sym))
-            {
-                out.insert(name.clone(), unifier.resolve_scheme(scheme));
-            }
-        }
-        Pattern::Label(_, inner) => collect_bound_schemes(inner, unifier, out),
-        Pattern::Tuple(xs) => {
-            for x in xs {
-                collect_bound_schemes(x, unifier, out);
-            }
-        }
-        Pattern::List { head, rest } => {
-            for x in head {
-                collect_bound_schemes(x, unifier, out);
-            }
-            if let Some(r) = rest {
-                collect_bound_schemes(r, unifier, out);
-            }
-        }
-        Pattern::Record { fields, .. } => {
-            for (_, p) in fields {
-                collect_bound_schemes(p, unifier, out);
-            }
-        }
-        Pattern::Typed(inner, _) => collect_bound_schemes(inner, unifier, out),
-        Pattern::As(alias, inner) => {
-            if let (Some(name), Some(scheme)) = (
-                unifier.symbol_names.get(&alias.item),
-                unifier.env.get(&alias.item),
-            ) {
-                out.insert(name.clone(), unifier.resolve_scheme(scheme));
-            }
-            collect_bound_schemes(inner, unifier, out);
-        }
-        Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
 

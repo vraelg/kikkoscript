@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        span::{Span, Spanned},
+        Span, Spanned,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -532,7 +532,7 @@ impl Parser {
                         ));
                     }
                     let rx_ast = match &toks[2].item {
-                        TokenTree::Lit(lit @ crate::common::lit::Lit::Regex(_)) => {
+                        TokenTree::Lit(lit @ crate::common::Lit::Regex(_)) => {
                             Spanned::new(AST::Base(Base::Lit(lit.clone())), toks[2].span.clone())
                         }
                         other => {
@@ -575,7 +575,7 @@ impl Parser {
             for next_inc in iter {
                 let sp = Span::combine(&acc.span, &next_inc.span);
                 let merge_fn = Spanned::new(
-                    AST::Base(Base::Builtin(crate::common::data::Builtin::RecordMerge)),
+                    AST::Base(Base::Builtin(crate::common::Builtin::RecordMerge)),
                     sp.clone(),
                 );
                 let partial = Spanned::new(
@@ -1195,7 +1195,7 @@ impl Parser {
                     let (row, rhs_span) =
                         self.parse_can_effect_spec(cur, &eq_span, false)?;
                     return Ok(Spanned::new(
-                        AST::Base(Base::EffectAlias(name, row)),
+                        AST::Base(Base::EffectAlias(name, Box::new(row))),
                         Span::combine(&kw_span, &rhs_span),
                     ));
                 }

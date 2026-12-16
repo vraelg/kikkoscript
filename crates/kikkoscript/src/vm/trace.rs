@@ -5,7 +5,7 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::common::span::Span;
+use crate::common::Span;
 
 /// Structured runtime error category carried by [`Trace`].
 ///

@@ -1,5 +1,5 @@
 use crate::{
-    common::{span::Span, ty::Scheme, Source, Spanned},
+    common::{Span, Scheme, Source, Spanned},
     compat::*,
     compiler::Unifier,
     construct::{
@@ -172,7 +172,7 @@ fn collect_pattern_hovers(
             );
             collect_type_expr_refs(ty_expr, user_source, index, hovers, definitions);
         }
-        Pattern::Lit(crate::common::lit::Lit::Keyword(kw)) => {
+        Pattern::Lit(crate::common::Lit::Keyword(kw)) => {
             if is_user_span(&pat.span, user_source) {
                 let full = format!(":{}", kw);
                 if let Some(doc) = builtin_condition_hover(&full) {
@@ -791,7 +791,7 @@ pub(super) fn collect_hovers_and_refs(
                     }
                 }
             }
-            Base::Lit(crate::common::lit::Lit::Keyword(kw)) => {
+            Base::Lit(crate::common::Lit::Keyword(kw)) => {
                 if is_user_span(&node.span, user_source) {
                     let full = format!(":{}", kw);
                     if let Some(doc) = builtin_condition_hover(&full) {

@@ -6,7 +6,7 @@
 //! spellings verbatim.
 
 use crate::{
-    common::source::Source,
+    common::Source,
     compat::*,
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
     construct::token::{Delim, Token},
@@ -140,7 +140,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
                 j += 1;
             }
             raw_tokens.push(RawToken {
-                token: Token::Lit(crate::common::lit::Lit::String(String::new())),
+                token: Token::Lit(crate::common::Lit::String(String::new())),
                 text: &body_str[open_start..close_end],
                 start: open_start,
                 end: close_end,
@@ -291,7 +291,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut prev_token_in_expr: Option<&RawToken<'_>> = None;
 
     for (idx, tok) in tokens.iter().enumerate() {
-        let mut gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
+        let gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
             parse_gap(&src[tokens[idx - 1].end..tok.start], true, true)
         } else {
             ParsedGap::default()
@@ -325,21 +325,26 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 prev_was_unary_minus = false;
 
                 // Strip leading blank lines right after an opening delimiter.
-                if delim_just_opened_on_prev_line
+                let start = if delim_just_opened_on_prev_line
                     && matches!(gap.events.first(), Some(GapEvent::BlankLine))
                 {
-                    gap.events.remove(0);
-                }
+                    1
+                } else {
+                    0
+                };
                 // Strip trailing blank lines right before a closing delimiter.
-                if (matches!(tok.token, Token::Close(_))
+                let end = if (matches!(tok.token, Token::Close(_))
                     || is_end_close_token(tokens, idx, &delim_stack))
+                    && gap.events.len() > start
                     && matches!(gap.events.last(), Some(GapEvent::BlankLine))
                 {
-                    gap.events.pop();
-                }
+                    gap.events.len() - 1
+                } else {
+                    gap.events.len()
+                };
 
                 let comment_indent = delim_stack.last().map_or(0, |d| d.inner_indent);
-                for ev in gap.events {
+                for ev in &gap.events[start..end] {
                     match ev {
                         GapEvent::BlankLine => {
                             out.push('\n');
@@ -474,7 +479,7 @@ fn is_do_open_token(
                         matches!(
                             n.token,
                             Token::Open(Delim::Curly)
-                                | Token::Lit(crate::common::lit::Lit::Regex(_))
+                                | Token::Lit(crate::common::Lit::Regex(_))
                         )
                     }) =>
             {
@@ -511,7 +516,7 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
                         matches!(
                             n.token,
                             Token::Open(Delim::Curly)
-                                | Token::Lit(crate::common::lit::Lit::Regex(_))
+                                | Token::Lit(crate::common::Lit::Regex(_))
                         )
                     }) =>
             {
@@ -705,7 +710,7 @@ fn needs_space_between(
         && !matches!(
             &curr.token,
             Token::Lit(
-                crate::common::lit::Lit::Keyword(_) | crate::common::lit::Lit::Regex(_)
+                crate::common::Lit::Keyword(_) | crate::common::Lit::Regex(_)
             ) | Token::Open(Delim::Set)
         )
     {
@@ -746,7 +751,7 @@ fn needs_space_between(
 
     // Grammar rule adverbs attach tightly when originally attached (`token:a`, `rule:i`).
     if matches!(&prev.token, Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex"))
-        && matches!(&curr.token, Token::Lit(crate::common::lit::Lit::Keyword(_)))
+        && matches!(&curr.token, Token::Lit(crate::common::Lit::Keyword(_)))
         && prev.end == curr.start
     {
         return false;

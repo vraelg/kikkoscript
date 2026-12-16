@@ -1,9 +1,9 @@
 use crate::{
     common::{
-        data::Builtin,
-        lit::Lit,
-        span::{Span, Spanned},
-        ty::{EffectRow, FieldRow, Scheme, SingletonTy, Ty},
+        Builtin,
+        Lit,
+        Span, Spanned,
+        EffectRow, FieldRow, Scheme, SingletonTy, Ty,
     },
     compat::*,
     compiler::{
@@ -29,24 +29,24 @@ impl Unifier {
         expected: &Ty,
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
-        self.unify_steps += 1;
-        if self.unify_steps > MAX_UNIFY_STEPS {
+        self.limits.unify_steps += 1;
+        if self.limits.unify_steps > MAX_UNIFY_STEPS {
             return Err(Syntax::error(
                 "Type inference exceeded complexity limit during bidirectional union checking",
                 &expr.span,
             ));
         }
-        if self.hybrid_check_depth >= MAX_HYBRID_CHECK_DEPTH {
+        if self.limits.hybrid_check_depth >= MAX_HYBRID_CHECK_DEPTH {
             return Err(Syntax::error(
                 "Bidirectional union checking exceeded maximum expression depth",
                 &expr.span,
             ));
         }
-        self.hybrid_check_depth += 1;
+        self.limits.hybrid_check_depth += 1;
         let res = self.check_expr_inner(expr, expected, eff);
-        self.hybrid_check_depth -= 1;
+        self.limits.hybrid_check_depth -= 1;
         if res.is_ok() {
-            if let Some(ref mut st) = self.side_table {
+            if let Some(ref mut st) = self.trackers.side_table {
                 st.expr_types
                     .entry(expr.span.key())
                     .or_insert_with(|| expected.clone());
@@ -68,7 +68,7 @@ impl Unifier {
             }
         }
         let allow_singleton_base_check = (matches!(exp, Ty::Int | Ty::Bool | Ty::String | Ty::Keyword)
-            || self.intersection_arm_ctx.is_some())
+            || self.trackers.intersection_arm_ctx.is_some())
             && matches!(
                 &expr.item,
                 SST::Base(Base::Block(_) | Base::If(..) | Base::Match(..) | Base::List(_))
@@ -85,18 +85,18 @@ impl Unifier {
                 if stmts.is_empty() {
                     return self.check_subtype(&Ty::Unit, &exp, &expr.span);
                 }
-                let is_root = core::mem::replace(&mut self.in_root_block, false);
-                let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.mutable_symbols.is_empty() {
-                    self.mutable_symbols
+                let is_root = core::mem::replace(&mut self.effects.in_root_block, false);
+                let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.scopes.mutable_symbols.is_empty() {
+                    self.scopes.mutable_symbols
                         .iter()
-                        .filter(|s| self.env.contains_key(s))
+                        .filter(|s| self.scopes.env.contains_key(s))
                         .copied()
                         .collect()
                 } else {
                     Vec::new()
                 };
                 if !is_root {
-                    self.effect_scope_stack.push(Vec::new());
+                    self.effects.effect_scope_stack.push(Vec::new());
                 }
                 let res = (|| {
                     let last_idx = stmts.len() - 1;
@@ -106,7 +106,7 @@ impl Unifier {
                     self.check_expr(&stmts[last_idx], &exp, eff)
                 })();
                 let local_tags = if !is_root {
-                    self.effect_scope_stack.pop().unwrap_or_default()
+                    self.effects.effect_scope_stack.pop().unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -151,14 +151,14 @@ impl Unifier {
             {
                 let ScopedLambda { arg, body, .. } = &**sl;
                 let param_name = match &arg.item {
-                    Pattern::Symbol(sym) => self.symbol_names.get(sym).cloned(),
+                    Pattern::Symbol(sym) => self.scopes.symbol_names.get(sym).cloned(),
                     Pattern::Typed(inner, _) => match &inner.item {
-                        Pattern::Symbol(sym) => self.symbol_names.get(sym).cloned(),
+                        Pattern::Symbol(sym) => self.scopes.symbol_names.get(sym).cloned(),
                         _ => None,
                     },
                     _ => None,
                 };
-                let arm_spans = self.pending_inter_arm_spans.take();
+                let arm_spans = self.trackers.pending_inter_arm_spans.take();
                 let total_arms = arms.len();
                 let mut failures: Vec<Syntax> = Vec::new();
                 for (idx, arm) in arms.iter().enumerate() {
@@ -172,7 +172,7 @@ impl Unifier {
                     };
                     let arm_sig = format!("{}", self.resolve_ty(arm));
                     let arm_span = arm_spans.as_ref().and_then(|v| v.get(idx)).cloned();
-                    let prev_ctx = self.intersection_arm_ctx.replace(IntersectionArmCtx {
+                    let prev_ctx = self.trackers.intersection_arm_ctx.replace(IntersectionArmCtx {
                         arm_index: idx + 1,
                         total_arms,
                         arm_sig: arm_sig.clone(),
@@ -182,22 +182,22 @@ impl Unifier {
                         catchall_pat_span: None,
                     });
                     let mark = self.begin_trail();
-                    let saved_env = self.env.clone();
-                    let saved_mut_contracts = self.mut_sym_contracts.clone();
+                    let saved_env = self.scopes.env.clone();
+                    let saved_mut_contracts = self.scopes.mut_sym_contracts.clone();
                     self.push_ann_scope(HashMap::new());
                     let arm_res = (|| -> Result<(), Syntax> {
                         let mut bound = Vec::new();
                         self.bind_pattern(arg, &exp_arg, &mut bound, false)?;
                         self.attach_pattern_typed_contracts(arg, &exp_eff)?;
                         for (sym, ty) in bound {
-                            self.env.insert(sym, Scheme::mono(ty));
+                            self.scopes.env.insert(sym, Scheme::mono(ty));
                         }
                         self.check_expr(body, &exp_ret, &exp_eff)
                     })();
-                    self.env = saved_env;
-                    self.mut_sym_contracts = saved_mut_contracts;
+                    self.scopes.env = saved_env;
+                    self.scopes.mut_sym_contracts = saved_mut_contracts;
                     self.pop_ann_scope();
-                    self.intersection_arm_ctx = prev_ctx;
+                    self.trackers.intersection_arm_ctx = prev_ctx;
                     match arm_res {
                         Ok(()) => self.commit_trail(mark),
                         Err(mut err) => {
@@ -267,16 +267,16 @@ impl Unifier {
                 }
                 let mut saved = Vec::with_capacity(bound.len());
                 for (sym, ty) in bound {
-                    saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                    saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
                 }
                 let res = self.check_expr(body, exp_ret, exp_eff);
                 for (sym, prev) in saved {
                     match prev {
                         Some(old) => {
-                            self.env.insert(sym, old);
+                            self.scopes.env.insert(sym, old);
                         }
                         None => {
-                            self.env.remove(&sym);
+                            self.scopes.env.remove(&sym);
                         }
                     }
                 }
@@ -381,10 +381,10 @@ impl Unifier {
                 if !checks.is_empty() {
                     self.add_effect_tag(
                         eff,
-                        crate::common::ty::EffectTag::condition(),
+                        crate::common::EffectTag::condition(),
                         &expr.span,
                     )?;
-                    self.trait_plan
+                    self.traits.trait_plan
                         .contract_ascribe_sites
                         .insert(expr.span.key(), checks);
                 }
@@ -434,10 +434,10 @@ impl Unifier {
                 if !checks.is_empty() {
                     self.add_effect_tag(
                         eff,
-                        crate::common::ty::EffectTag::condition(),
+                        crate::common::EffectTag::condition(),
                         &expr.span,
                     )?;
-                    self.trait_plan
+                    self.traits.trait_plan
                         .contract_ascribe_sites
                         .insert(expr.span.key(), checks);
                 }
@@ -603,10 +603,10 @@ impl Unifier {
                         if !checks.is_empty() {
                             self.add_effect_tag(
                                 eff,
-                                crate::common::ty::EffectTag::condition(),
+                                crate::common::EffectTag::condition(),
                                 &arg.span,
                             )?;
-                            self.trait_plan
+                            self.traits.trait_plan
                                 .contract_ctor_arg_sites
                                 .insert(expr.span.key(), checks);
                         }
@@ -807,20 +807,20 @@ impl Unifier {
                 if !checks.is_empty() {
                     self.add_effect_tag(
                         eff,
-                        crate::common::ty::EffectTag::condition(),
+                        crate::common::EffectTag::condition(),
                         &ty_expr.span,
                     )?;
-                    self.trait_plan
+                    self.traits.trait_plan
                         .contract_ascribe_sites
                         .insert(expr.span.key(), checks);
                 }
-                let prev_spans = self.pending_inter_arm_spans.take();
+                let prev_spans = self.trackers.pending_inter_arm_spans.take();
                 if let TypeExpr::Intersection(arm_exprs) = &ty_expr.item {
-                    self.pending_inter_arm_spans =
+                    self.trackers.pending_inter_arm_spans =
                         Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
                 }
                 let check_res = self.check_expr(inner, &ann_ty, eff);
-                self.pending_inter_arm_spans = prev_spans;
+                self.trackers.pending_inter_arm_spans = prev_spans;
                 check_res?;
                 self.check_subtype(&ann_ty, &exp, &ty_expr.span)
             }
@@ -841,13 +841,13 @@ impl Unifier {
                 | SST::ScopedLambda(_),
                 Ty::Union(members),
             ) => {
-                if self.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
+                if self.limits.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
                     return Err(Syntax::error(
                         "Union checking exceeded maximum backtracking depth",
                         &expr.span,
                     ));
                 }
-                self.hybrid_backtrack_depth += 1;
+                self.limits.hybrid_backtrack_depth += 1;
                 let mut matched = false;
                 let mut budget_err: Option<Syntax> = None;
                 for candidate in members {
@@ -867,7 +867,7 @@ impl Unifier {
                         }
                     }
                 }
-                self.hybrid_backtrack_depth -= 1;
+                self.limits.hybrid_backtrack_depth -= 1;
                 if let Some(err) = budget_err {
                     return Err(err);
                 }
@@ -930,7 +930,7 @@ impl Unifier {
                 Ok(Ty::Bool)
             }
             SST::Base(Base::Call(fun, arg))
-                if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.symbol_names.get(s).is_some_and(|n| n == "not")) =>
+                if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.scopes.symbol_names.get(s).is_some_and(|n| n == "not")) =>
             {
                 let arg_ty = self.refine_expr_ty_shallow(arg, eff)?;
                 let w_arg = self.widen_singleton_or_refinement(&arg_ty);
@@ -1102,7 +1102,7 @@ impl Unifier {
         ctor: &str,
         span: &Span,
     ) -> Result<Option<Ty>, Syntax> {
-        let def = match self.type_defs.get(adt_name).cloned() {
+        let def = match self.scopes.type_defs.get(adt_name).cloned() {
             Some(TypeDef::Adt(adt)) => adt,
             _ => return Ok(None),
         };

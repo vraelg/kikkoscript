@@ -1,5 +1,5 @@
 use crate::{
-    common::span::{Span, Spanned},
+    common::{Span, Spanned},
     compat::*,
     compiler::syntax::Syntax,
     construct::{

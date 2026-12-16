@@ -40,28 +40,22 @@
 //! which can be pretty-printed.
 //!
 //! The compiler pipeline flows strictly in order:
-//! 1. **Lexing** ([`Lexer::lex`](compiler::lex::Lexer::lex)): converts [`Source`]
-//!    into a flat stream of `Spanned<Token>`s (handling `q:to/END/` heredocs and
-//!    `#{expr}` string interpolation).
-//! 2. **Reading** ([`Reader::read`](compiler::read::Reader::read)): groups matched
-//!    delimiters into a [`TokenTree`](construct::token::TokenTree).
-//! 3. **Macro Expansion** ([`Expander::expand`](compiler::expand::Expander::expand)):
-//!    executes compile-time hygienic token-tree macros and lowers `quote { ... }`
-//!    quasiquotes before parsing.
-//! 4. **Parsing** ([`Parser::parse`](compiler::parse::Parser::parse)): Pratt parser
-//!    transforming the expanded token tree into an [`AST`](construct::tree::AST).
-//! 5. **Desugaring & Hoisting** ([`Desugarer`](compiler::desugar::Desugarer),
-//!    [`Hoister`](compiler::hoist::Hoister)): resolves lexical scopes, captures,
-//!    module exports, and produces a scoped syntax tree ([`SST`](construct::tree::SST)).
-//! 6. **Static Type Checking, Trait Elaboration & Exhaustiveness** ([`Unifier`](compiler::unify::Unifier),
-//!    [`elaborate`](compiler::elaborate)): checks Dotty-style Hybrid B types
-//!    (strict Hindley-Milner + Leijen Scoped Labels + explicit opt-in `A | B`
-//!    unions + flow-sensitive occurrence typing), closed/open Koka effect rows,
-//!    static single-parameter traits elaborated to pure records of functions,
-//!    and Maranget pattern exhaustiveness.
-//! 7. **Vaporization & Bytecode Generation** ([`Compiler`](compiler::compile::Compiler)):
-//!    performs backward last-use liveness analysis (`Opcode::Move`) and emits a
-//!    verified [`Lambda`].
+//! 1. **Lexing**: converts [`Source`] into a flat stream of `Spanned<Token>`s
+//!    (handling `'''` / `"""` strings, regex literals, and `${expr}` interpolation).
+//! 2. **Reading**: groups matched delimiters into a `TokenTree`.
+//! 3. **Macro Expansion**: executes compile-time hygienic token-tree macros and
+//!    lowers `quote do ... end` quasiquotes before parsing.
+//! 4. **Parsing**: Pratt parser transforming the expanded token tree into an `AST`.
+//! 5. **Desugaring & Hoisting**: resolves lexical scopes, captures, and module
+//!    exports into a scoped syntax tree (`SST`).
+//! 6. **Static Type Checking, Trait Elaboration & Exhaustiveness**: checks
+//!    Dotty-style Hybrid B types (strict Hindley-Milner + Leijen Scoped Labels +
+//!    explicit opt-in `A | B` unions + flow-sensitive occurrence typing),
+//!    closed/open Koka effect rows, static traits elaborated to pure records of
+//!    functions, and Maranget pattern exhaustiveness.
+//! 7. **Vaporization & Bytecode Generation**: performs backward last-use
+//!    liveness analysis (`Opcode::Move`), peephole superinstruction fusion, and
+//!    emits a verified [`Lambda`].
 //!
 //! ### Execution
 //! The VM can raise `Err(Trace)` if it encounters
@@ -81,8 +75,8 @@ pub use kikkoscript_common as common;
 #[doc(hidden)]
 pub use kikkoscript_common::__private;
 pub(crate) mod compat;
-pub mod compiler;
-pub mod construct;
+pub(crate) mod compiler;
+pub(crate) mod construct;
 pub mod docgen;
 pub mod doctest;
 pub mod format;
@@ -95,27 +89,18 @@ pub mod inspect;
 pub mod kernel;
 pub mod prelude;
 pub mod session;
-pub mod vm;
-
-// exported functions:
-// TODO: clean up exports
+pub(crate) mod vm;
 
 use alloc::sync::Arc;
 
 pub use common::{
-    closure::Closure,
-    data::{Bytes, FloatArray, HostFnHandle, RecordData, UserDataHandle},
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
-    error::{
-        BytecodeError, InvalidOpcodeError, ModuleLoadError, RegexCompileError, VerifyError,
-    },
     lambda::Lambda,
-    module::PackageEntry,
-    rat::Rat,
     regex::{ParseError, ParseErrorKind, RegexRuntimeError, TraceEvent, TraceEventKind},
-    span::{MacroOrigin, Span, SpanKey},
-    ty::{EffectRow, EffectTag, FieldRow, InferredType, Scheme, Ty, VarKind},
-    Data, EffectType, Inject, Module, Source,
+    BytecodeError, Bytes, Closure, Data, EffectRow, EffectTag, EffectType, FieldRow, FloatArray,
+    HostFnHandle, InferredType, Inject, InvalidOpcodeError, MacroOrigin, Module, ModuleLoadError,
+    PackageEntry, Rat, RecordData, RegexCompileError, Scheme, Source, Span, SpanKey, Ty,
+    UserDataHandle, VarKind, VerifyError,
 };
 pub use compiler::{
     compile_module_tree,
@@ -126,29 +111,19 @@ pub use compiler::{
     syntax::{Note, Syntax},
     typecheck_module_tree,
     typecheck_source,
-    Compiler,
-    Desugarer,
-    Expander,
-    HoistMeta,
-    Hoister,
-    Lexer,
-    MacroModule,
-    Parser,
-    Reader,
-    Unifier,
 };
 pub use format::{escape_kk_string, format_kk_string_literal, format_source};
 pub use host::{
-    Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, Host, HostBytecode,
-    HostError, HostModule, TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES,
-    SANDBOX_MEMORY_BUDGET,
+    CompileConfig, Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, Host,
+    HostBytecode, HostError, HostModule, SandboxConfig, TypeMismatchError, SANDBOX_MAX_FRAMES,
+    SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
 #[cfg(feature = "std")]
 pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver, TermError};
 pub use kernel::KernelError;
 pub use docgen::{
-    extract_module_doc, extract_module_doc_in_module, render_module_markdown,
-    render_package_markdown, ModuleDoc,
+    extract_module_doc, extract_module_doc_in_module, extract_referenced_modules,
+    render_module_markdown, render_package_markdown, ModuleDoc,
 };
 pub use inspect::{
     analyze_document, analyze_module_document, CompletionEntry, CompletionKind, DefinitionLink,
@@ -168,16 +143,57 @@ pub use prelude::{
     STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
     STD_PATH_SOURCE, STD_PRED_SOURCE, STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
 };
-pub use session::{Session, SessionError};
+pub use session::{is_balanced_input, Session, SessionError};
 pub use vm::{
     fiber::{json::JsonError, Fiber, ResumeSignal, Step},
     trace::Trace,
 };
 
+/// Size in bytes of an internal VM stack slot (guaranteed `<= 32` bytes).
+pub const VM_SLOT_SIZE: usize = core::mem::size_of::<vm::slot::Slot>();
+
 /// Compiles a [`Source`] to some bytecode.
 pub fn compile(source: Arc<Source>) -> Result<Closure, Syntax> {
     let bytecode = compile_source(source)?;
     return Ok(Closure::wrap(bytecode));
+}
+
+/// Lexes `source` and returns the number of emitted tokens without exposing
+/// internal token representations.
+pub fn check_lex(source: Arc<Source>) -> Result<usize, Syntax> {
+    Ok(compiler::lex(source)?.item.len())
+}
+
+/// Lexes and reads `source` into a balanced token tree without running macro
+/// expansion or parsing.
+pub fn check_read(source: Arc<Source>) -> Result<(), Syntax> {
+    let _ = compiler::read(source)?;
+    Ok(())
+}
+
+/// Lexes, reads, expands macros, and parses `source` into an AST without
+/// running hoisting, type-checking, or bytecode generation.
+pub fn parse_syntax(source: Arc<Source>) -> Result<(), Syntax> {
+    let _ = compiler::parse(source)?;
+    Ok(())
+}
+
+/// Renders a deterministic, one-token-per-line diagnostic dump of the lexer
+/// output for `source` (useful for golden snapshot tests and parser debugging).
+pub fn format_token_stream(source: Arc<Source>) -> Result<alloc::string::String, Syntax> {
+    use core::fmt::Write as _;
+    let tokens = compiler::lex(source)?;
+    let mut out = alloc::string::String::new();
+    for tok in &tokens.item {
+        let _ = writeln!(
+            out,
+            "{}..{}: {:?}",
+            tok.span.start(),
+            tok.span.end(),
+            tok.item
+        );
+    }
+    Ok(out)
 }
 
 /// Statically type-checks a [`Source`] without the standard prelude.
@@ -236,6 +252,8 @@ const _: () = {
     assert_send::<Fiber>();
     assert_send::<Session>();
     assert_send_sync::<HostBytecode>();
+    assert_send_sync::<CompileConfig>();
+    assert_send_sync::<SandboxConfig>();
     assert_send_sync::<Edition>();
     assert_send_sync::<ModuleInterface>();
     assert_send_sync::<CompiledModule>();

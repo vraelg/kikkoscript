@@ -2,9 +2,9 @@ use core::any::{type_name, Any};
 
 use crate::{
     common::{
-        data::Data,
-        inject::Inject,
-        ty::{EffectRow, FieldRow, RowVarId, Ty, TyVarId},
+        Data,
+        Inject,
+        EffectRow, FieldRow, RowVarId, Ty, TyVarId,
     },
     compat::*,
 };

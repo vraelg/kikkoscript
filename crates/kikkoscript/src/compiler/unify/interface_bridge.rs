@@ -4,8 +4,8 @@
 
 use crate::{
     common::{
-        span::{Span, Spanned},
-        ty::{EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId},
+        Span, Spanned,
+        EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId,
     },
     compat::*,
     compiler::{
@@ -72,7 +72,7 @@ pub(crate) struct ExternalCheckOptions<'a> {
 /// Output of [`Unifier::check_with_external_deps`].
 pub(crate) struct ExternalCheckOutput {
     pub inferred: InferredType,
-    pub float_spans: HashSet<crate::common::span::SpanKey>,
+    pub float_spans: HashSet<crate::common::SpanKey>,
     pub trait_plan: TraitPlan,
     pub next_synthetic_sym: usize,
     pub module_interface: Option<ModuleInterface>,
@@ -312,7 +312,7 @@ impl Unifier {
         Option<TypedSideTable>,
     ) {
         let mut unifier = Unifier::new(meta);
-        unifier.module_id = opts.module_id;
+        unifier.effects.module_id = opts.module_id;
         if opts.enable_side_table {
             unifier.enable_side_table();
         }
@@ -337,7 +337,7 @@ impl Unifier {
         // `State-Get`/`State-Put` state parameter) live at level 1 — shared
         // across the script, NOT over-generalized inside inner `let`s, and
         // still generalizable when inspecting a top-level value like `run-state`.
-        self.level += 1;
+        self.arena.level += 1;
 
         let mut dep_by_param: HashMap<&str, &ExternalDep<'_>> = HashMap::new();
         for dep in opts.external_deps {
@@ -380,11 +380,11 @@ impl Unifier {
                                         &fallback_span,
                                     )?;
                                 }
-                                self.modules.insert(sym, exports);
-                                // Also bind `sym` in `self.env` to a closed record type of its
+                                self.scopes.modules.insert(sym, exports);
+                                // Also bind `sym` in `self.scopes.env` to a closed record type of its
                                 // exported fields so direct value passes (e.g. `m = foo#mod`) work.
                                 let mod_ty = self.module_record_ty_for_sym(sym, &fallback_span)?;
-                                self.env.insert(sym, Scheme::mono(mod_ty));
+                                self.scopes.env.insert(sym, Scheme::mono(mod_ty));
                                 continue;
                             }
                             let lookup_name = name
@@ -399,7 +399,7 @@ impl Unifier {
                                             let sch = self.template_ty_to_scheme(fty);
                                             field_schemes.insert(fname.clone(), sch);
                                         }
-                                        self.modules.insert(
+                                        self.scopes.modules.insert(
                                             sym,
                                             ModuleExports {
                                                 schemes: field_schemes,
@@ -409,7 +409,7 @@ impl Unifier {
                                     }
                                 }
                                 let scheme = self.template_ty_to_scheme(template_ty);
-                                self.env.insert(sym, scheme);
+                                self.scopes.env.insert(sym, scheme);
                             }
                         }
                     }
@@ -440,7 +440,7 @@ impl Unifier {
             }
         }
 
-        let prev_aliases = self.effect_aliases.clone();
+        let prev_aliases = self.effects.effect_aliases.clone();
         let (ty, extracted_mod_exports, body_non_expansive) =
             if opts.extract_module.is_some() {
                 // When compiling a standalone module unit, the target is either
@@ -448,7 +448,7 @@ impl Unifier {
                 // rebinds ending in `SST::ScopedModule(sm)`.
                 match &target.item {
                     SST::ScopedModule(sm) => {
-                        let non_exp = super::decls::is_non_expansive(&sm.body, &self.mutable_symbols);
+                        let non_exp = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols);
                         let (mty, exports) = self.infer_module_detailed(sm, &root_eff)?;
                         (mty, Some(exports), non_exp)
                     }
@@ -459,7 +459,7 @@ impl Unifier {
                                 let _ = self.infer(stmt, &root_eff)?;
                             }
                             let non_exp =
-                                super::decls::is_non_expansive(&sm.body, &self.mutable_symbols);
+                                super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols);
                             let (mty, exports) = self.infer_module_detailed(sm, &root_eff)?;
                             (mty, Some(exports), non_exp)
                         } else {
@@ -477,7 +477,7 @@ impl Unifier {
                 (ty, None, false)
             };
 
-        self.level -= 1;
+        self.arena.level -= 1;
 
         if !opts.host_effect_sigs.is_empty() {
             let residual_eff = self.resolve_effect_row(&root_eff);
@@ -485,7 +485,7 @@ impl Unifier {
             for tag in residual_tags {
                 if let Some((exp_arg, exp_ret)) = opts.host_effect_sigs.get(&tag.name) {
                     if let Some((act_arg, act_ret, decl_span)) =
-                        self.effect_tag_handles.get(&tag).cloned()
+                        self.effects.effect_tag_handles.get(&tag).cloned()
                     {
                         self.verify_host_effect_signature(
                             &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
@@ -497,15 +497,15 @@ impl Unifier {
 
         let scheme = self.generalize_checked(&ty, &target.span)?;
         self.default_fractional_vars_above(0);
-        let top_wanted = self.wanted_stack.pop().unwrap_or_default();
+        let top_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
         let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
-        for (&sym, sch) in &self.env {
+        for (&sym, sch) in &self.scopes.env {
             if !sch.trait_bounds.is_empty() {
-                self.trait_plan.constrained_syms.insert(sym);
+                self.traits.trait_plan.constrained_syms.insert(sym);
             }
         }
         let float_spans = self.collect_decimal_float_spans();
-        self.trait_plan.field_slots = self.collect_field_slots();
+        self.traits.trait_plan.field_slots = self.collect_field_slots();
         let resolved_eff = self.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
@@ -514,7 +514,7 @@ impl Unifier {
                 let is_pure_init =
                     spec.deps_all_pure && body_non_expansive && effects.is_empty();
                 let mut new_aliases = BTreeMap::new();
-                for (name, tags) in &self.effect_aliases {
+                for (name, tags) in &self.effects.effect_aliases {
                     if !prev_aliases.contains_key(name) {
                         new_aliases.insert(name.clone(), tags.clone());
                     }
@@ -532,8 +532,8 @@ impl Unifier {
         Ok(ExternalCheckOutput {
             inferred: InferredType { scheme, effects },
             float_spans,
-            trait_plan: self.trait_plan.clone(),
-            next_synthetic_sym: self.next_synthetic_sym,
+            trait_plan: self.traits.trait_plan.clone(),
+            next_synthetic_sym: self.traits.next_synthetic_sym,
             module_interface,
             env_schemes: None,
             side_table: None,
@@ -559,7 +559,7 @@ impl Unifier {
         fallback_span: &Span,
     ) -> ModuleExports {
         if is_std_root {
-            self.std_root_sym = Some(sym);
+            self.scopes.std_root_sym = Some(sym);
         }
         let mut ctx = Self::new_import_ctx(iface);
         let exports = self.import_module_interface_exports(iface, Some(sym), &[], &mut ctx);
@@ -576,13 +576,13 @@ impl Unifier {
         for (name, eff_exp) in &iface.effect_exports {
             if eff_exp.is_poly {
                 if let Some(imported_sch) = exports.schemes.get(name) {
-                    self.poly_effect_schemes
+                    self.effects.poly_effect_schemes
                         .insert(eff_exp.tag.clone(), imported_sch.clone());
                 }
             } else if !eff_exp.is_builtin_std {
                 if let Some(imported_sch) = exports.schemes.get(name) {
                     if let Ty::EffectHandle { ref arg, ref ret, .. } = imported_sch.ty {
-                        self.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
+                        self.effects.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
                             ((**arg).clone(), (**ret).clone(), fallback_span.clone())
                         });
                     }
@@ -601,7 +601,7 @@ impl Unifier {
         sym: UniqueSymbol,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        let Some(exports) = self.modules.get(&sym).cloned() else {
+        let Some(exports) = self.scopes.modules.get(&sym).cloned() else {
             return Ok(Ty::Record(FieldRow::Empty));
         };
         let mut fields = BTreeMap::new();
@@ -703,17 +703,17 @@ impl Unifier {
                 ));
             }
             let tdef = TypeDef::from_portable(ptdef, root_sym, &[]);
-            self.type_defs.insert(tname.clone(), tdef);
+            self.scopes.type_defs.insert(tname.clone(), tdef);
             for (ctor, adt) in ctors {
-                self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
             }
         }
         self.open_interface_effects_recursive(iface, exports, span, true);
         for (aname, tags) in &iface.effect_aliases {
-            self.effect_aliases.insert(aname.clone(), tags.clone());
+            self.effects.effect_aliases.insert(aname.clone(), tags.clone());
         }
         for (tname, tdef) in &exports.traits.traits {
-            self.trait_defs.insert(tname.clone(), tdef.clone());
+            self.traits.trait_defs.insert(tname.clone(), tdef.clone());
         }
         if root_sym.is_none() && !exports.traits.impls.is_empty() {
             return Err(Syntax::error(
@@ -722,7 +722,7 @@ impl Unifier {
             ));
         }
         for imp in &exports.traits.impls {
-            let same_origin = self.impl_defs.iter().any(|e| {
+            let same_origin = self.traits.impl_defs.iter().any(|e| {
                 e.trait_name == imp.trait_name
                     && if imp.origin.0 != ModuleId::LOCAL {
                         e.origin == imp.origin
@@ -735,7 +735,7 @@ impl Unifier {
             if same_origin {
                 continue;
             }
-            for existing in &self.impl_defs {
+            for existing in &self.traits.impl_defs {
                 if existing.trait_name == imp.trait_name
                     && impl_targets_overlap(
                         &existing.target_template,
@@ -753,7 +753,7 @@ impl Unifier {
                     ));
                 }
             }
-            self.impl_defs.push(imp.clone());
+            self.traits.impl_defs.push(imp.clone());
         }
         Ok(())
     }
@@ -766,23 +766,23 @@ impl Unifier {
         is_root: bool,
     ) {
         for (name, eff_exp) in &iface.effect_exports {
-            self.effect_tags_by_name
+            self.effects.effect_tags_by_name
                 .entry(name.clone())
                 .or_insert_with(|| eff_exp.tag.clone());
             if eff_exp.is_poly {
                 if let Some(imported_sch) = exports.schemes.get(name) {
-                    self.poly_effect_schemes
+                    self.effects.poly_effect_schemes
                         .insert(eff_exp.tag.clone(), imported_sch.clone());
                 } else {
                     let mut ctx = Self::new_import_ctx(iface);
                     let imported_sch = self.import_scheme_with_ctx(&eff_exp.scheme, &mut ctx);
-                    self.poly_effect_schemes
+                    self.effects.poly_effect_schemes
                         .insert(eff_exp.tag.clone(), imported_sch);
                 }
             } else if !eff_exp.is_builtin_std {
                 if let Some(imported_sch) = exports.schemes.get(name) {
                     if let Ty::EffectHandle { ref arg, ref ret, .. } = imported_sch.ty {
-                        self.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
+                        self.effects.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
                             ((**arg).clone(), (**ret).clone(), span.clone())
                         });
                     }
@@ -838,7 +838,7 @@ impl Unifier {
         id: ModuleId,
         canonical_name: String,
         is_builtin_std: bool,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) -> ModuleInterface {
@@ -853,7 +853,7 @@ impl Unifier {
                 free_lacks_rows,
             );
             if let Ty::EffectHandle { ref tag, .. } = resolved.ty {
-                let is_poly = self.poly_effect_schemes.contains_key(tag);
+                let is_poly = self.effects.poly_effect_schemes.contains_key(tag);
                 effect_exports.insert(
                     name.clone(),
                     PortableEffectExport {
@@ -930,7 +930,7 @@ impl Unifier {
     fn collect_scheme_free_constraints(
         &self,
         scheme: &Scheme,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) {
@@ -951,13 +951,13 @@ impl Unifier {
         ty: &Ty,
         bound_ty: &HashSet<TyVarId>,
         bound_row: &HashSet<RowVarId>,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) {
         match ty {
             Ty::Var(id) if !bound_ty.contains(id) => {
-                if let Some(TyVarState::Unbound { kind, .. }) = self.ty_vars.get(id.0) {
+                if let Some(TyVarState::Unbound { kind, .. }) = self.arena.ty_vars.get(id.0) {
                     free_var_kinds.insert(*id, *kind);
                 }
             }
@@ -1036,7 +1036,7 @@ impl Unifier {
         row: &FieldRow,
         bound_ty: &HashSet<TyVarId>,
         bound_row: &HashSet<RowVarId>,
-        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::ty::VarKind>,
+        free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) {
@@ -1045,7 +1045,7 @@ impl Unifier {
             FieldRow::Var(rv) if !bound_row.contains(rv) => {
                 if let Some(RowVarState::UnboundField {
                     homogeneous, lacks, ..
-                }) = self.row_vars.get(rv.0)
+                }) = self.arena.row_vars.get(rv.0)
                 {
                     if let Some(hom) = homogeneous {
                         let resolved_hom = self.resolve_ty(hom);

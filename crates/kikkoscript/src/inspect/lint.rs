@@ -1,5 +1,5 @@
 use crate::{
-    common::{span::Span, Module, Source, Spanned},
+    common::{Span, Module, Source, Spanned},
     compat::*,
     compiler::{Desugarer, Hoister},
     construct::{

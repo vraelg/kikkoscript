@@ -4,16 +4,11 @@
 //! Contains data structures and utility functions
 //! common to both the `compiler` and `vm`.
 //!
-//! - Core data structures.
-//! - Opcodes and number splicing.
-//! - Source code representation and span annotations.
+//! - Core runtime value and type data structures.
+//! - Bytecode opcodes, `.kkb` v2 codec, and verification.
+//! - Source code representation, span annotations, and Raku regex/grammar engine.
 
 extern crate alloc;
-
-#[doc(hidden)]
-pub mod alloc_export {
-    pub use alloc::{collections::BTreeMap, string::String, vec};
-}
 
 /// Internal proc-macro support module used by `kikkoscript-derive`.
 /// Not part of the public SemVer-covered API.
@@ -28,48 +23,55 @@ pub mod __private {
     };
 }
 
-pub mod builtins;
+mod builtins;
 pub mod bytecode;
-pub mod closure;
-pub mod data;
+mod closure;
+mod data;
 pub mod effect;
-pub mod error;
-pub mod inject;
+mod error;
+mod inject;
 pub mod lambda;
-pub mod lit;
-pub mod module;
-pub mod number;
+mod lit;
+mod module;
 pub mod opcode;
-pub mod rat;
+mod rat;
 pub mod regex;
 pub mod sha256;
-pub mod source;
-pub mod span;
+mod source;
+mod span;
+#[doc(hidden)]
 pub mod sync;
-pub mod ty;
+mod ty;
 
 pub use builtins::{Builtin, BuiltinSpec, BuiltinVisibility};
-pub use closure::Closure;
+pub use closure::{Closure, RecGroup, Upvalue, UpvalueCell};
 pub use data::{
-    Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, KkStr, LabelBox, ListSlice,
-    RecordData, SharedMap, SharedSet, SharedString, SharedTuple, UserDataHandle,
-    KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
+    drain_drop_stack, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle, KkStr, LabelBox,
+    ListSlice, PartialBuiltin, RecordData, RecordIter, SharedMap, SharedSet, SharedString,
+    SharedTuple, UserDataHandle, KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use error::{
     BytecodeError, InvalidOpcodeError, ModuleLoadError, RegexCompileError, VerifyError,
 };
-pub use inject::Inject;
-pub use module::{Module, PackageEntry};
+pub use inject::{Inject, MAX_INJECT_DEPTH};
+pub use lit::Lit;
+pub use module::{
+    Module, PackageEntry, ENTRY_POINT, EXTENSION, LIB_ENTRY_POINT, MOD_ENTRY_POINT,
+};
 pub use rat::Rat;
 pub use regex::{
     ParseError, ParseErrorKind, ParseNode, RegexFlags, RegexMatch, RegexProgram,
     RegexRuntimeError, TraceEvent, TraceEventKind,
 };
 pub use source::Source;
-pub use span::{MacroOrigin, Span, SpanKey, Spanned};
+pub use span::{FormattedSpan, MacroOrigin, Span, SpanKey, Spanned};
 pub use sync::{lock_unpoisoned, Lock, LockGuard};
-pub use ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind};
+pub use ty::{
+    builtin_type_arity, builtin_type_from_name, is_reserved_builtin_type_name, EffectRow,
+    EffectTag, FieldRow, InferredType, RowVarId, Scheme, SingletonTy, TraitBound, Ty, TyVarId,
+    VarKind, BUILTIN_TYPE_NAMES,
+};
 
 #[cfg(feature = "std")]
 const _: () = {

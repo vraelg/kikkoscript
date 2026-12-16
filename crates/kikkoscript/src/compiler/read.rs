@@ -1,5 +1,5 @@
 use crate::{
-    common::span::{Span, Spanned},
+    common::{Span, Spanned},
     compat::*,
     compiler::syntax::{Note, Syntax},
     construct::token::{Delim, Token, TokenTree, TokenTrees, Tokens},
@@ -65,7 +65,7 @@ impl Reader {
                 && matches!(
                     self.peek_token(),
                     Some(Token::Open(Delim::Curly))
-                        | Some(Token::Lit(crate::common::lit::Lit::Regex(_)))
+                        | Some(Token::Lit(crate::common::Lit::Regex(_)))
                 )
             {
                 return false;
@@ -93,7 +93,7 @@ impl Reader {
                 && matches!(
                     self.peek_token(),
                     Some(Token::Open(Delim::Curly))
-                        | Some(Token::Lit(crate::common::lit::Lit::Regex(_)))
+                        | Some(Token::Lit(crate::common::Lit::Regex(_)))
                 )
             {
                 return false;
@@ -427,13 +427,16 @@ impl Reader {
 
 #[cfg(test)]
 mod test {
-    use std::fmt::Write;
+    #[cfg(feature = "std")]
+    use core::fmt::Write;
 
+    #[cfg(feature = "std")]
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{common::source::Source, compiler::lex::Lexer};
+    use crate::{common::Source, compiler::lex::Lexer};
 
+    #[cfg(feature = "std")]
     fn generate_minimal_source(tokens: &[Token]) -> String {
         let mut buffer = String::new();
         for token in tokens {
@@ -451,6 +454,7 @@ mod test {
         buffer
     }
 
+    #[cfg(feature = "std")]
     fn check_if_balanced(tokens: &[Token]) -> bool {
         let mut delims = 0;
 
@@ -469,6 +473,7 @@ mod test {
         delims == 0
     }
 
+    #[cfg(feature = "std")]
     proptest! {
         #[test]
         fn check_balance(tokens: Vec<Token>) {

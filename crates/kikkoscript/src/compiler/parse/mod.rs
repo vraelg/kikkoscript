@@ -4,8 +4,8 @@ mod decls;
 
 use crate::{
     common::{
-        lit::Lit,
-        span::{Span, Spanned},
+        Lit,
+        Span, Spanned,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -48,7 +48,7 @@ impl<'a> Cursor<'a> {
         self.trees
             .last()
             .map(|t| t.span.clone())
-            .unwrap_or_else(|| Span::point(&crate::common::source::Source::source(""), 0))
+            .unwrap_or_else(|| Span::point(&crate::common::Source::source(""), 0))
     }
 }
 
@@ -302,19 +302,22 @@ impl Parser {
                             AST::Base(Base::Assign(pat, rhs)) => {
                                 let pat_span = Span::combine(&line.item[0].span, &pat.span);
                                 let typed_pat = Spanned::new(
-                                    Pattern::Typed(Box::new(pat), ty_expr),
+                                    Pattern::Typed(pat, Box::new(ty_expr)),
                                     pat_span,
                                 );
-                                Spanned::new(AST::Base(Base::Assign(typed_pat, rhs)), combined_span)
+                                Spanned::new(
+                                    AST::Base(Base::Assign(Box::new(typed_pat), rhs)),
+                                    combined_span,
+                                )
                             }
                             AST::Base(Base::DeclareMut(pat, rhs)) => {
                                 let pat_span = Span::combine(&line.item[0].span, &pat.span);
                                 let typed_pat = Spanned::new(
-                                    Pattern::Typed(Box::new(pat), ty_expr),
+                                    Pattern::Typed(pat, Box::new(ty_expr)),
                                     pat_span,
                                 );
                                 Spanned::new(
-                                    AST::Base(Base::DeclareMut(typed_pat, rhs)),
+                                    AST::Base(Base::DeclareMut(Box::new(typed_pat), rhs)),
                                     combined_span,
                                 )
                             }
@@ -393,7 +396,7 @@ impl Parser {
                     AST::Base(Base::Handle {
                         body: Box::new(wrapped),
                         arms,
-                        cap_binding,
+                        cap_binding: cap_binding.map(Box::new),
                     }),
                     full_span,
                 ),
@@ -658,12 +661,12 @@ impl Parser {
         let lhs_pat = match ty_expr {
             Some(ty) => {
                 let pat_span = Span::combine(name_span, &ty.span);
-                Spanned::new(Pattern::Typed(Box::new(base_pat), ty), pat_span)
+                Spanned::new(Pattern::Typed(Box::new(base_pat), Box::new(ty)), pat_span)
             }
             None => base_pat,
         };
         Ok(Spanned::new(
-            AST::Base(Base::Assign(lhs_pat, Box::new(fn_body))),
+            AST::Base(Base::Assign(Box::new(lhs_pat), Box::new(fn_body))),
             full_span,
         ))
     }
@@ -768,7 +771,7 @@ impl Parser {
 
         if entries.is_empty() {
             let empty_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::MapEmpty)),
+                AST::Base(Base::Builtin(crate::common::Builtin::MapEmpty)),
                 span.clone(),
             );
             let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone());
@@ -831,7 +834,7 @@ impl Parser {
             }
             let list_ast = Spanned::new(AST::Base(Base::List(pairs)), span.clone());
             let from_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::MapFrom)),
+                AST::Base(Base::Builtin(crate::common::Builtin::MapFrom)),
                 span.clone(),
             );
             return Ok(Spanned::new(
@@ -854,7 +857,7 @@ impl Parser {
             let pairs = core::mem::take(pending);
             let list_ast = Spanned::new(AST::Base(Base::List(pairs)), span.clone());
             let from_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::MapFrom)),
+                AST::Base(Base::Builtin(crate::common::Builtin::MapFrom)),
                 span.clone(),
             );
             let chunk = Spanned::new(
@@ -865,7 +868,7 @@ impl Parser {
                 None => chunk,
                 Some(prev) => {
                     let merge_fn = Spanned::new(
-                        AST::Base(Base::Builtin(crate::common::data::Builtin::MapMerge)),
+                        AST::Base(Base::Builtin(crate::common::Builtin::MapMerge)),
                         span.clone(),
                     );
                     let partial = Spanned::new(
@@ -897,7 +900,7 @@ impl Parser {
                     None => mixin,
                     Some(prev) => {
                         let merge_fn = Spanned::new(
-                            AST::Base(Base::Builtin(crate::common::data::Builtin::MapMerge)),
+                            AST::Base(Base::Builtin(crate::common::Builtin::MapMerge)),
                             entry[0].span.clone(),
                         );
                         let partial = Spanned::new(
@@ -1169,7 +1172,7 @@ impl Parser {
         let slices = Self::split_top_level_commas(trees, false);
         if slices.is_empty() {
             let empty_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::SetEmpty)),
+                AST::Base(Base::Builtin(crate::common::Builtin::SetEmpty)),
                 span.clone(),
             );
             let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone());
@@ -1202,7 +1205,7 @@ impl Parser {
             }
             let list_ast = Spanned::new(AST::Base(Base::List(items)), span.clone());
             let from_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::SetFrom)),
+                AST::Base(Base::Builtin(crate::common::Builtin::SetFrom)),
                 span.clone(),
             );
             return Ok(Spanned::new(
@@ -1215,7 +1218,7 @@ impl Parser {
         let mut pending: Vec<Spanned<AST>> = Vec::new();
         let make_union = |lhs: Spanned<AST>, rhs: Spanned<AST>, sp: &Span| {
             let union_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::SetUnion)),
+                AST::Base(Base::Builtin(crate::common::Builtin::SetUnion)),
                 sp.clone(),
             );
             let partial = Spanned::new(
@@ -1234,7 +1237,7 @@ impl Parser {
             let items = core::mem::take(pending);
             let list_ast = Spanned::new(AST::Base(Base::List(items)), sp.clone());
             let from_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::SetFrom)),
+                AST::Base(Base::Builtin(crate::common::Builtin::SetFrom)),
                 sp.clone(),
             );
             let chunk = Spanned::new(
@@ -1291,7 +1294,7 @@ impl Parser {
         let result = acc.unwrap();
         if spread_count == 1 && !had_literals && matches!(&result.item, AST::Base(Base::Call(..))) == false {
             let empty_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::data::Builtin::SetEmpty)),
+                AST::Base(Base::Builtin(crate::common::Builtin::SetEmpty)),
                 span.clone(),
             );
             let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone());
@@ -2365,7 +2368,7 @@ fn is_prefix_dot(dot_span: &Span) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        common::source::Source,
+        common::Source,
         compiler::{lex::Lexer, read::Reader},
     };
 
@@ -2373,12 +2376,9 @@ mod tests {
         let tokens = Lexer::lex(Source::source(source)).unwrap();
         let token_tree = Reader::read(tokens).unwrap();
         let result = Parser::parse(token_tree);
-        dbg!(&result);
         if let Err(e) = result {
-            eprintln!("{}", e);
-            panic!();
+            panic!("parser unit test failed for `{}`:\n{}", source, e);
         }
-        // let (_ast, _symbols) = result.unwrap();
     }
 
     #[test]

@@ -42,10 +42,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     common::{
-        closure::Closure,
-        data::Data,
-        lit::Lit,
-        span::{MacroOrigin, Span},
+        Closure,
+        Data,
+        Lit,
+        MacroOrigin, Span,
         Spanned,
     },
     compat::*,

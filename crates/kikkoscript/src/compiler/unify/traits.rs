@@ -7,8 +7,8 @@
 
 use crate::{
     common::{
-        span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, RowVarId, Scheme, TraitBound, Ty, TyVarId, VarKind},
+        Span, Spanned,
+        EffectRow, EffectTag, FieldRow, RowVarId, Scheme, TraitBound, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -37,11 +37,6 @@ pub enum DictAccess {
 }
 
 impl DictAccess {
-    /// Convenience constructor for a direct single-segment module export.
-    pub fn module_field(mod_sym: UniqueSymbol, field: String) -> Self {
-        DictAccess::ModulePath(mod_sym, vec![field])
-    }
-
     /// Constructs an access path under `(root, prefix_segs)` ending at `field`.
     pub fn with_prefix(root: UniqueSymbol, prefix_segs: &[String], field: String) -> Self {
         let mut path = Vec::with_capacity(prefix_segs.len() + 1);
@@ -94,16 +89,16 @@ pub enum ContractKind {
 pub struct TraitPlan {
     /// Maps `(span.key(), sym)` of a trait method reference (e.g.
     /// `describe`) to `(method_name, dict_expr)`.
-    pub method_sites: HashMap<(crate::common::span::SpanKey, UniqueSymbol), (String, DictExpr)>,
+    pub method_sites: HashMap<(crate::common::SpanKey, UniqueSymbol), (String, DictExpr)>,
     /// Maps `span.key()` of a qualified module trait method access
     /// (`m.describe`) to `(method_name, dict_expr)`.
-    pub field_method_sites: HashMap<crate::common::span::SpanKey, (String, DictExpr)>,
+    pub field_method_sites: HashMap<crate::common::SpanKey, (String, DictExpr)>,
     /// Maps `(span.key(), sym)` of a constrained polymorphic binding
     /// reference (e.g. `shout`) to the dictionary arguments to pass at that site.
-    pub call_sites: HashMap<(crate::common::span::SpanKey, UniqueSymbol), Vec<DictExpr>>,
+    pub call_sites: HashMap<(crate::common::SpanKey, UniqueSymbol), Vec<DictExpr>>,
     /// Maps `span.key()` of a qualified module constrained function
     /// access (`m.shout`) to the dictionary arguments to pass at that site.
-    pub field_call_sites: HashMap<crate::common::span::SpanKey, Vec<DictExpr>>,
+    pub field_call_sites: HashMap<crate::common::SpanKey, Vec<DictExpr>>,
     /// Maps a constrained polymorphic binding's `UniqueSymbol` to its ordered
     /// synthetic dictionary parameter symbols.
     pub fn_dict_params: HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
@@ -118,24 +113,24 @@ pub struct TraitPlan {
     /// Maps a boundary contract declaration's `check_sym` to its [`ContractKind`].
     pub contract_defs: HashMap<UniqueSymbol, ContractKind>,
     /// Maps `span.key()` of a `Base::TypeAscribe` node to its boundary checks.
-    pub contract_ascribe_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ascribe_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps `pat.span.key()` of a `Base::Assign` node to RHS boundary checks.
-    pub contract_assign_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_assign_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps `span.key()` of a `Base::Call(Label, arg)` ADT constructor site to arg boundary checks.
-    pub contract_ctor_arg_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ctor_arg_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps `span.key()` of a first-class `Base::Label` ADT constructor value to arg boundary checks.
-    pub contract_ctor_fn_sites: HashMap<crate::common::span::SpanKey, (String, Vec<(String, DictAccess)>)>,
+    pub contract_ctor_fn_sites: HashMap<crate::common::SpanKey, (String, Vec<(String, DictAccess)>)>,
     /// Maps `span.key()` of an `SST::ScopedLambda` node to return-value boundary checks.
-    pub contract_return_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps a bound parameter or pattern `UniqueSymbol` to its entry boundary checks.
     pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
     /// Maps `span.key()` of a `lhs ~~ rhs` smartmatch expression dispatched through
     /// the static `Accepts` trait to its resolved dictionary expression.
-    pub smartmatch_sites: HashMap<crate::common::span::SpanKey, DictExpr>,
+    pub smartmatch_sites: HashMap<crate::common::SpanKey, DictExpr>,
     /// Statically verified alphabetical slot indices (`RecordData::Small`
     /// index) for closed/nominal record field accesses (`Base::Field`), used
     /// by `Compiler` to emit guarded `Opcode::FieldAt` / `Opcode::LoadFieldAt`.
-    pub field_slots: HashMap<crate::common::span::SpanKey, u16>,
+    pub field_slots: HashMap<crate::common::SpanKey, u16>,
 }
 
 impl TraitPlan {
@@ -279,8 +274,8 @@ pub(super) struct ModuleTraitExports {
 
 impl Unifier {
     pub(super) fn alloc_constraint_id(&mut self) -> usize {
-        let id = self.next_constraint_id;
-        self.next_constraint_id += 1;
+        let id = self.traits.next_constraint_id;
+        self.traits.next_constraint_id += 1;
         id
     }
 
@@ -301,10 +296,10 @@ impl Unifier {
             span,
             method_name,
         };
-        if let Some(frame) = self.wanted_stack.last_mut() {
+        if let Some(frame) = self.traits.wanted_stack.last_mut() {
             frame.push(wc);
         } else {
-            self.wanted_stack.push(vec![wc]);
+            self.traits.wanted_stack.push(vec![wc]);
         }
         id
     }
@@ -312,7 +307,7 @@ impl Unifier {
     /// Registers a static single-parameter trait (`trait Describe a { ... }` or
     /// effect-parameterized `trait Render a can e { ... }`).
     pub(super) fn infer_trait(&mut self, decl: &TraitDecl<UniqueSymbol>) -> Result<(), Syntax> {
-        if crate::common::ty::is_reserved_builtin_type_name(&decl.name) {
+        if crate::common::is_reserved_builtin_type_name(&decl.name) {
             return Err(Syntax::error(
                 &format!("Cannot name a trait after built-in type `{}`", decl.name),
                 &decl.sym.span,
@@ -323,7 +318,7 @@ impl Unifier {
         let mut bound_schemes = Vec::with_capacity(decl.methods.len());
 
         for m in &decl.methods {
-            self.level += 1;
+            self.arena.level += 1;
             let mut param_var_ids = Vec::with_capacity(decl.params.len());
             let mut scope = HashMap::new();
             for (p_sym, _) in &decl.params {
@@ -338,7 +333,7 @@ impl Unifier {
             let eff_var_id = decl.effect_param.as_ref().map(|_| self.fresh_effect_row_var());
             self.push_ann_scope(scope);
             if let (Some((eff_sym, _)), Some(ev)) = (&decl.effect_param, eff_var_id) {
-                if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+                if let Some(eff_scope) = self.scopes.ann_eff_scopes.last_mut() {
                     eff_scope.insert(*eff_sym, ev);
                 }
             }
@@ -347,11 +342,11 @@ impl Unifier {
             let resolved = match resolved {
                 Ok(ty) => ty,
                 Err(err) => {
-                    self.level -= 1;
+                    self.arena.level -= 1;
                     return Err(err);
                 }
             };
-            self.level -= 1;
+            self.arena.level -= 1;
 
             for ((_, pname), &pvid) in decl.params.iter().zip(param_var_ids.iter()) {
                 if !self.ty_mentions_var(&resolved, pvid) {
@@ -390,7 +385,7 @@ impl Unifier {
             method_defs.push((m.name.clone(), portable_sig));
         }
 
-        self.trait_defs.insert(
+        self.traits.trait_defs.insert(
             decl.name.clone(),
             TraitDef {
                 name: decl.name.clone(),
@@ -401,10 +396,10 @@ impl Unifier {
         );
         // Bind the trait name marker as `()` so `mod { trait Describe a = ... }`
         // exports `"Describe"` cleanly for `use m.{ Describe, describe }`.
-        self.env.insert(decl.sym.item, Scheme::mono(Ty::Unit));
+        self.scopes.env.insert(decl.sym.item, Scheme::mono(Ty::Unit));
         for (m_sym, m_name, scheme) in bound_schemes {
-            self.env.insert(m_sym, scheme);
-            self.trait_method_syms
+            self.scopes.env.insert(m_sym, scheme);
+            self.traits.trait_method_syms
                 .insert(m_sym, (decl.name.clone(), m_name));
         }
 
@@ -421,7 +416,7 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let trait_def = self.trait_defs.get(&decl.trait_name).cloned().ok_or_else(|| {
+        let trait_def = self.traits.trait_defs.get(&decl.trait_name).cloned().ok_or_else(|| {
             Syntax::error(
                 &format!(
                     "Unknown trait `{}` in `impl` (declare `trait {} a = {{ ... }}` or import it with `use` first)",
@@ -585,7 +580,7 @@ impl Unifier {
         let mut template_constraints: Vec<(String, Vec<usize>, ConstraintEffect)> =
             Vec::with_capacity(decl.constraints.len());
         for c in &decl.constraints {
-            let Some(c_trait_def) = self.trait_defs.get(&c.trait_name).cloned() else {
+            let Some(c_trait_def) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
                 return Err(Syntax::error(
                     &format!("Unknown trait `{}` in `impl` constraint", c.trait_name),
                     &c.span,
@@ -676,7 +671,7 @@ impl Unifier {
         for (idx, &ev_sym) in eff_param_syms.iter().enumerate() {
             let rv = self.fresh_effect_row_var();
             tmpl_eff_rv_to_idx.insert(rv, idx);
-            if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+            if let Some(eff_scope) = self.scopes.ann_eff_scopes.last_mut() {
                 eff_scope.insert(ev_sym, rv);
             }
         }
@@ -686,7 +681,7 @@ impl Unifier {
             self.normalize_template_ty(&target_template_raw?, param_syms.len(), &tmpl_eff_rv_to_idx);
 
         // Static coherence check: reject duplicate or overlapping impls in scope.
-        for existing in &self.impl_defs {
+        for existing in &self.traits.impl_defs {
             if existing.trait_name == decl.trait_name
                 && impl_targets_overlap(
                     &existing.target_template,
@@ -736,7 +731,7 @@ impl Unifier {
                 bound_rv,
                 super::RowVarState::LinkEffect(skolem_eff_rows[idx].clone()),
             );
-            if let Some(eff_scope) = self.ann_eff_scopes.last_mut() {
+            if let Some(eff_scope) = self.scopes.ann_eff_scopes.last_mut() {
                 eff_scope.insert(ev_sym, bound_rv);
             }
         }
@@ -769,8 +764,8 @@ impl Unifier {
         let mut method_syms_vec = Vec::with_capacity(decl.methods.len());
         let mut method_syms_map = HashMap::new();
         for (m_name, _, _) in &decl.methods {
-            let sym = UniqueSymbol(self.next_synthetic_sym);
-            self.next_synthetic_sym += 1;
+            let sym = UniqueSymbol(self.traits.next_synthetic_sym);
+            self.traits.next_synthetic_sym += 1;
             method_syms_vec.push((m_name.clone(), sym));
             method_syms_map.insert(m_name.clone(), sym);
         }
@@ -785,7 +780,7 @@ impl Unifier {
 
         // Register the new `ImplDef` BEFORE checking bodies (enabling polymorphic
         // recursion on nested types like `Tree (Tree a)`).
-        let origin_mod = self.module_id.unwrap_or(ModuleId::LOCAL);
+        let origin_mod = self.effects.module_id.unwrap_or(ModuleId::LOCAL);
         let new_impl = ImplDef {
             trait_name: decl.trait_name.clone(),
             param_count: param_syms.len(),
@@ -798,14 +793,14 @@ impl Unifier {
             dict_field_name: decl.dict_field_name.clone(),
             origin: (origin_mod, decl.dict_field_name.clone()),
         };
-        self.impl_defs.push(new_impl);
+        self.traits.impl_defs.push(new_impl);
 
         // Push local given dictionaries (for each `impl` constraint) and active self-impl.
         let mut impl_param_syms = Vec::with_capacity(template_constraints.len());
-        let prev_givens_len = self.given_dicts.len();
+        let prev_givens_len = self.traits.given_dicts.len();
         for (c_trait, p_idxs, c_eff) in &template_constraints {
-            let p_sym = UniqueSymbol(self.next_synthetic_sym);
-            self.next_synthetic_sym += 1;
+            let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
+            self.traits.next_synthetic_sym += 1;
             impl_param_syms.push(p_sym);
             let given_eff = match c_eff {
                 ConstraintEffect::None => None,
@@ -820,20 +815,20 @@ impl Unifier {
             } else {
                 Ty::Tuple(p_idxs.iter().map(|&i| skolem_tys[i].clone()).collect())
             };
-            self.given_dicts.push(GivenDict {
+            self.traits.given_dicts.push(GivenDict {
                 trait_name: c_trait.clone(),
                 target_ty,
                 effect: given_eff,
                 expr: DictExpr::LocalParam(p_sym),
             });
         }
-        self.active_self_impls.push(ActiveSelfImpl {
+        self.traits.active_self_impls.push(ActiveSelfImpl {
             trait_name: decl.trait_name.clone(),
             skolem_target: skolem_target.clone(),
             effect: impl_skolem_eff.clone(),
             method_syms: method_syms_map,
         });
-        self.wanted_stack.push(Vec::new());
+        self.traits.wanted_stack.push(Vec::new());
 
         let check_res: Result<(), Syntax> = (|| {
             for (m_name, m_span, m_expr) in &decl.methods {
@@ -869,8 +864,8 @@ impl Unifier {
             }
 
             // Solve every wanted constraint emitted inside the impl body.
-            let wanted = self.wanted_stack.pop().unwrap_or_default();
-            self.default_fractional_vars_above(self.level);
+            let wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+            self.default_fractional_vars_above(self.arena.level);
             for wc in wanted {
                 let target = self.resolve_ty(&wc.ty);
                 if let Some(dict) = self.solve_constraint(
@@ -881,10 +876,10 @@ impl Unifier {
                     &wc.span,
                     0,
                 )? {
-                    self.trait_plan.resolved_constraints.insert(wc.id, dict);
+                    self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
                 } else if self.ty_has_unbound_var(&target) {
                     // Defer constraints referencing outer-scope type variables upward.
-                    if let Some(parent) = self.wanted_stack.last_mut() {
+                    if let Some(parent) = self.traits.wanted_stack.last_mut() {
                         parent.push(wc);
                     } else {
                         return Err(Syntax::error(
@@ -908,18 +903,18 @@ impl Unifier {
             Ok(())
         })();
 
-        self.active_self_impls.pop();
-        self.given_dicts.truncate(prev_givens_len);
+        self.traits.active_self_impls.pop();
+        self.traits.given_dicts.truncate(prev_givens_len);
         if check_res.is_err() {
-            self.impl_defs.pop();
+            self.traits.impl_defs.pop();
             // Ensure wanted_stack is balanced on early error.
-            if self.wanted_stack.len() > 1 {
-                self.wanted_stack.pop();
+            if self.traits.wanted_stack.len() > 1 {
+                self.traits.wanted_stack.pop();
             }
             return check_res;
         }
 
-        self.trait_plan.impl_info.insert(
+        self.traits.trait_plan.impl_info.insert(
             decl.dict_sym,
             ImplElabInfo {
                 param_syms: impl_param_syms,
@@ -927,7 +922,7 @@ impl Unifier {
             },
         );
         // Bind `dict_sym` as a unit-typed internal marker so module records include it.
-        self.env.insert(decl.dict_sym, Scheme::mono(Ty::Unit));
+        self.scopes.env.insert(decl.dict_sym, Scheme::mono(Ty::Unit));
         Ok(())
     }
 
@@ -1013,7 +1008,7 @@ impl Unifier {
                 &wc.span,
                 0,
             )? {
-                self.trait_plan.resolved_constraints.insert(wc.id, dict);
+                self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
                 continue;
             }
 
@@ -1037,7 +1032,7 @@ impl Unifier {
             }
 
             if !is_top_level && self.ty_has_unbound_var(&target) {
-                if let Some(parent) = self.wanted_stack.last_mut() {
+                if let Some(parent) = self.traits.wanted_stack.last_mut() {
                     parent.push(wc);
                     continue;
                 }
@@ -1064,7 +1059,7 @@ impl Unifier {
         if let Some(sym) = binding_sym {
             if !abstracted.is_empty() {
                 let param_syms: Vec<UniqueSymbol> = abstracted.iter().map(|(_, s)| *s).collect();
-                self.trait_plan.fn_dict_params.insert(sym, param_syms);
+                self.traits.trait_plan.fn_dict_params.insert(sym, param_syms);
             }
         }
         Ok(abstracted.into_iter().map(|(b, _)| b).collect())
@@ -1097,7 +1092,7 @@ impl Unifier {
         // 1. Direct zero-allocation self-impl shortcut.
         if let Some(m_name) = method_name {
             let mut found = None;
-            for active in self.active_self_impls.iter().rev() {
+            for active in self.traits.active_self_impls.iter().rev() {
                 if active.trait_name == trait_name && active.skolem_target == target {
                     if let Some(&local_sym) = active.method_syms.get(m_name) {
                         found = Some((local_sym, active.effect.clone()));
@@ -1115,7 +1110,7 @@ impl Unifier {
 
         // 2. Local given dictionaries.
         let mut found_given = None;
-        for given in self.given_dicts.iter().rev() {
+        for given in self.traits.given_dicts.iter().rev() {
             if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
                 found_given = Some((given.expr.clone(), given.effect.clone()));
                 break;
@@ -1134,6 +1129,7 @@ impl Unifier {
             Ty::Tuple(elems)
                 if elems.len() > 1
                     && self
+                        .traits
                         .trait_defs
                         .get(trait_name)
                         .is_some_and(|td| td.param_count == elems.len())
@@ -1172,8 +1168,8 @@ impl Unifier {
                     } else {
                         None
                     };
-                    let p_sym = UniqueSymbol(self.next_synthetic_sym);
-                    self.next_synthetic_sym += 1;
+                    let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
+                    self.traits.next_synthetic_sym += 1;
                     abstracted.push((
                         TraitBound {
                             trait_name: trait_name.to_string(),
@@ -1189,23 +1185,23 @@ impl Unifier {
         }
 
         // 4. In-scope `impl` declarations (with recursive context reduction).
-        let impl_count = self.impl_defs.len();
+        let impl_count = self.traits.impl_defs.len();
         for idx in (0..impl_count).rev() {
-            if self.impl_defs[idx].trait_name != trait_name {
+            if self.traits.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
             let matched = match_impl_target(
-                &self.impl_defs[idx].target_template,
-                self.impl_defs[idx].param_count,
-                self.impl_defs[idx].effect_param_count,
+                &self.traits.impl_defs[idx].target_template,
+                self.traits.impl_defs[idx].param_count,
+                self.traits.impl_defs[idx].effect_param_count,
                 &target,
             );
             if let Some((bindings, matched_effs)) = matched {
-                let access = self.impl_defs[idx].access.clone();
-                let constraints = self.impl_defs[idx].constraints.clone();
-                let eff_tags = self.impl_defs[idx].effect_tags.clone();
-                let eff_param_count = self.impl_defs[idx].effect_param_count;
-                let eff_tail_var = self.impl_defs[idx].effect_tail_var;
+                let access = self.traits.impl_defs[idx].access.clone();
+                let constraints = self.traits.impl_defs[idx].constraints.clone();
+                let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
+                let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
+                let eff_tail_var = self.traits.impl_defs[idx].effect_tail_var;
 
                 let mut eff_rows = Vec::with_capacity(eff_param_count);
                 for slot in matched_effs {
@@ -1289,7 +1285,7 @@ impl Unifier {
         // 1. Direct zero-allocation self-impl shortcut (recursive / mutual methods).
         if let Some(m_name) = method_name {
             let mut found = None;
-            for active in self.active_self_impls.iter().rev() {
+            for active in self.traits.active_self_impls.iter().rev() {
                 if active.trait_name == trait_name && active.skolem_target == target {
                     if let Some(&local_sym) = active.method_syms.get(m_name) {
                         found = Some((local_sym, active.effect.clone()));
@@ -1307,7 +1303,7 @@ impl Unifier {
 
         // 2. Local given dictionaries (constrained `impl` or `Trait a => ...`).
         let mut found_given = None;
-        for given in self.given_dicts.iter().rev() {
+        for given in self.traits.given_dicts.iter().rev() {
             if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
                 found_given = Some((given.expr.clone(), given.effect.clone()));
                 break;
@@ -1326,22 +1322,22 @@ impl Unifier {
         }
 
         // 3. In-scope `impl` declarations (search most-recent lexical scope first).
-        let impl_count = self.impl_defs.len();
+        let impl_count = self.traits.impl_defs.len();
         for idx in (0..impl_count).rev() {
-            if self.impl_defs[idx].trait_name != trait_name {
+            if self.traits.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
             if let Some((bindings, matched_effs)) = match_impl_target(
-                &self.impl_defs[idx].target_template,
-                self.impl_defs[idx].param_count,
-                self.impl_defs[idx].effect_param_count,
+                &self.traits.impl_defs[idx].target_template,
+                self.traits.impl_defs[idx].param_count,
+                self.traits.impl_defs[idx].effect_param_count,
                 &target,
             ) {
-                let access = self.impl_defs[idx].access.clone();
-                let constraints = self.impl_defs[idx].constraints.clone();
-                let eff_tags = self.impl_defs[idx].effect_tags.clone();
-                let eff_param_count = self.impl_defs[idx].effect_param_count;
-                let eff_tail_var = self.impl_defs[idx].effect_tail_var;
+                let access = self.traits.impl_defs[idx].access.clone();
+                let constraints = self.traits.impl_defs[idx].constraints.clone();
+                let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
+                let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
+                let eff_tail_var = self.traits.impl_defs[idx].effect_tail_var;
 
                 let mut eff_rows = Vec::with_capacity(eff_param_count);
                 for slot in matched_effs {
@@ -1411,13 +1407,13 @@ impl Unifier {
         lhs_span: &Span,
         span: &Span,
     ) -> Result<bool, Syntax> {
-        let accepts_def = self.trait_defs.get("Accepts").cloned();
+        let accepts_def = self.traits.trait_defs.get("Accepts").cloned();
         if let Some(ref td) = accepts_def {
             if td.param_count != 2 {
                 return Ok(false);
             }
-        } else if !self.impl_defs.iter().any(|i| i.trait_name == "Accepts")
-            && !self.given_dicts.iter().any(|g| g.trait_name == "Accepts")
+        } else if !self.traits.impl_defs.iter().any(|i| i.trait_name == "Accepts")
+            && !self.traits.given_dicts.iter().any(|g| g.trait_name == "Accepts")
         {
             return Ok(false);
         }
@@ -1430,7 +1426,7 @@ impl Unifier {
         let mut val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
 
         // 1. Check local `GivenDict`s (`Accepts p v => ...`) first.
-        let has_given = self.given_dicts.iter().any(|g| {
+        let has_given = self.traits.given_dicts.iter().any(|g| {
             if g.trait_name != "Accepts" {
                 return false;
             }
@@ -1449,7 +1445,7 @@ impl Unifier {
                 span.clone(),
                 Some("accepts".to_string()),
             );
-            self.trait_plan
+            self.traits.trait_plan
                 .smartmatch_sites
                 .insert(span.key(), DictExpr::Deferred(cid));
             return Ok(true);
@@ -1459,7 +1455,7 @@ impl Unifier {
         //    unique matching `impl Accepts for (PatTmpl, ValTmpl)` and improve `val`.
         if !matches!(pat, Ty::Var(_)) && matches!(val, Ty::Var(_)) {
             let mut candidates: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
-            for (idx, imp) in self.impl_defs.iter().enumerate() {
+            for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
                 if imp.trait_name != "Accepts" {
                     continue;
                 }
@@ -1477,7 +1473,7 @@ impl Unifier {
             }
             if candidates.len() == 1 {
                 let (idx, partial_binds) = candidates.pop().unwrap();
-                let val_tmpl = match &self.impl_defs[idx].target_template {
+                let val_tmpl = match &self.traits.impl_defs[idx].target_template {
                     Ty::Tuple(elems) => elems[1].clone(),
                     _ => unreachable!(),
                 };
@@ -1500,7 +1496,7 @@ impl Unifier {
 
         // 3. Check whether any in-scope `impl Accepts` matches `(pat, val)`.
         let target_tuple = Ty::Tuple(vec![pat.clone(), val.clone()]);
-        let matches_any_impl = self.impl_defs.iter().any(|imp| {
+        let matches_any_impl = self.traits.impl_defs.iter().any(|imp| {
             imp.trait_name == "Accepts"
                 && match_impl_target(
                     &imp.target_template,
@@ -1522,7 +1518,7 @@ impl Unifier {
             span.clone(),
             Some("accepts".to_string()),
         );
-        self.trait_plan
+        self.traits.trait_plan
             .smartmatch_sites
             .insert(span.key(), DictExpr::Deferred(cid));
         Ok(true)
@@ -1544,10 +1540,10 @@ impl Unifier {
         for &(id, kind) in &scheme.ty_vars {
             ty_subst.insert(id, self.fresh_ty_var(kind));
         }
-        let mut row_subst: HashMap<crate::common::ty::RowVarId, crate::common::ty::RowVarId> =
+        let mut row_subst: HashMap<crate::common::RowVarId, crate::common::RowVarId> =
             HashMap::new();
         for &rv in &scheme.row_vars {
-            let fresh = match self.row_vars[rv.0] {
+            let fresh = match self.arena.row_vars[rv.0] {
                 super::RowVarState::UnboundField { .. }
                 | super::RowVarState::LinkField(_)
                 | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
@@ -1569,7 +1565,7 @@ impl Unifier {
                         )
                     })?;
                 if let super::RowVarState::UnboundField { level, lacks, .. } =
-                    self.row_vars[fresh_rv.0].clone()
+                    self.arena.row_vars[fresh_rv.0].clone()
                 {
                     self.set_row_var(
                         fresh_rv,
@@ -1588,7 +1584,7 @@ impl Unifier {
                     level,
                     homogeneous,
                     lacks: mut existing,
-                } = self.row_vars[fresh_rv.0].clone()
+                } = self.arena.row_vars[fresh_rv.0].clone()
                 {
                     existing.extend(lacks.iter().cloned());
                     self.set_row_var(
@@ -1613,7 +1609,7 @@ impl Unifier {
 
         if !scheme.trait_bounds.is_empty() {
             let site_key = (span.key(), sym);
-            if let Some((trait_name, method_name)) = self.trait_method_syms.get(&sym).cloned() {
+            if let Some((trait_name, method_name)) = self.traits.trait_method_syms.get(&sym).cloned() {
                 let bound = &scheme.trait_bounds[0];
                 let inst_bound_ty = instantiate_bound_target(bound, &ty_subst);
                 let inst_eff = self.instantiated_bound_effect(bound, &row_subst);
@@ -1624,7 +1620,7 @@ impl Unifier {
                     span.clone(),
                     Some(method_name.clone()),
                 );
-                self.trait_plan
+                self.traits.trait_plan
                     .method_sites
                     .insert(site_key, (method_name, DictExpr::Deferred(cid)));
             } else {
@@ -1641,7 +1637,7 @@ impl Unifier {
                     );
                     args.push(DictExpr::Deferred(cid));
                 }
-                self.trait_plan.call_sites.insert(site_key, args);
+                self.traits.trait_plan.call_sites.insert(site_key, args);
             }
         }
 
@@ -1657,6 +1653,7 @@ impl Unifier {
             let mapped = row_subst.get(&ev).copied().unwrap_or(ev);
             Some(EffectRow::Var(mapped))
         } else if self
+            .traits
             .trait_defs
             .get(&bound.trait_name)
             .is_some_and(|td| td.has_effect_param)
@@ -1678,7 +1675,7 @@ impl Unifier {
             TypeExpr::Constrained { constraints, ty } => {
                 let mut bounds = Vec::with_capacity(constraints.len());
                 for c in constraints {
-                    let Some(tdef) = self.trait_defs.get(&c.trait_name).cloned() else {
+                    let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             &c.span,
@@ -1723,6 +1720,7 @@ impl Unifier {
                         (true, Some(eff_row)) => match eff_row.tail {
                             TypeEffectTail::OpenVar(ev_sym) if eff_row.tags.is_empty() => {
                                 let rv = if let Some(existing) = self
+                                    .scopes
                                     .ann_eff_scopes
                                     .last()
                                     .and_then(|s| s.get(&ev_sym).copied())
@@ -1730,7 +1728,7 @@ impl Unifier {
                                     existing
                                 } else {
                                     let fresh = self.fresh_effect_row_var();
-                                    if let Some(scope) = self.ann_eff_scopes.last_mut() {
+                                    if let Some(scope) = self.scopes.ann_eff_scopes.last_mut() {
                                         scope.insert(ev_sym, fresh);
                                     }
                                     fresh

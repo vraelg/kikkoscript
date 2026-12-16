@@ -2,8 +2,8 @@ use core::mem;
 
 use crate::{
     common::{
-        closure::Closure,
-        data::{ContinuationHandle, Data},
+        Closure,
+        ContinuationHandle, Data,
         effect::{Effect, EffectId, CONDITION_EFFECT_ID},
         opcode::Opcode,
     },
@@ -70,7 +70,7 @@ impl Fiber {
     /// enforcing `self.max_frames`.
     fn splice_segment(&mut self, mut seg: StackSegment) -> Result<(), Trace> {
         let resulting_frames = self.stack.frame_depth().saturating_add(seg.frames.len());
-        if resulting_frames > self.max_frames {
+        if resulting_frames > self.budgets.max_frames {
             // Preserve all suspended `defer` cleanups inside `seg` before
             // returning StackOverflow so unwinding executes them in LIFO order.
             let mut seg_exec = Vec::new();
@@ -90,7 +90,7 @@ impl Fiber {
                 "StackOverflow",
                 &format!(
                     "Maximum call stack depth ({}) exceeded while resuming continuation",
-                    self.max_frames
+                    self.budgets.max_frames
                 ),
                 vec![self.current_span()],
             ));
@@ -238,7 +238,7 @@ impl Fiber {
                     cap_fields.insert(
                         "restart".into(),
                         Data::partial_builtin(
-                            crate::common::data::Builtin::InvokeRestart,
+                            crate::common::Builtin::InvokeRestart,
                             vec![Data::RestartInvoker(cont.clone())],
                         ),
                     );
@@ -247,7 +247,7 @@ impl Fiber {
                     cap_fields.insert(
                         "try-restart".into(),
                         Data::partial_builtin(
-                            crate::common::data::Builtin::TryRestart,
+                            crate::common::Builtin::TryRestart,
                             vec![
                                 Data::RestartInvoker(cont.clone()),
                                 Data::RestartChecker(restarts_arc),
@@ -551,12 +551,12 @@ impl Fiber {
             self.closure = fun;
             self.ip = 0;
         } else {
-            if self.stack.frame_depth() >= self.max_frames {
+            if self.stack.frame_depth() >= self.budgets.max_frames {
                 return Err(Trace::error(
                     "StackOverflow",
                     &format!(
                         "Maximum call stack depth ({}) exceeded",
-                        self.max_frames
+                        self.budgets.max_frames
                     ),
                     vec![self.current_span()],
                 ));
@@ -596,12 +596,12 @@ impl Fiber {
             self.closure = fun;
             self.ip = 0;
         } else {
-            if self.stack.frame_depth() >= self.max_frames {
+            if self.stack.frame_depth() >= self.budgets.max_frames {
                 return Err(Trace::error(
                     "StackOverflow",
                     &format!(
                         "Maximum call stack depth ({}) exceeded",
-                        self.max_frames
+                        self.budgets.max_frames
                     ),
                     vec![self.current_span()],
                 ));
@@ -677,12 +677,12 @@ impl Fiber {
     pub(super) fn call_self(&mut self) -> Result<Tick, Trace> {
         let arg = self.stack.pop_data();
         self.ip += 1;
-        if self.stack.frame_depth() >= self.max_frames {
+        if self.stack.frame_depth() >= self.budgets.max_frames {
             return Err(Trace::error(
                 "StackOverflow",
                 &format!(
                     "Maximum call stack depth ({}) exceeded",
-                    self.max_frames
+                    self.budgets.max_frames
                 ),
                 vec![self.current_span()],
             ));
@@ -728,12 +728,12 @@ impl Fiber {
         }
         let (mut inline, overflow) = self.pop_small_args(argc);
         self.ip += 2;
-        if self.stack.frame_depth() >= self.max_frames {
+        if self.stack.frame_depth() >= self.budgets.max_frames {
             return Err(Trace::error(
                 "StackOverflow",
                 &format!(
                     "Maximum call stack depth ({}) exceeded",
-                    self.max_frames
+                    self.budgets.max_frames
                 ),
                 vec![self.current_span()],
             ));
@@ -939,7 +939,7 @@ impl Fiber {
                     argc -= 1;
                 }
                 Data::Builtin(builtin)
-                    if builtin == crate::common::data::Builtin::SmartMatch =>
+                    if builtin == crate::common::Builtin::SmartMatch =>
                 {
                     let arg = self.stack.pop_data();
                     let (lhs, rhs) = match arg {
@@ -1153,7 +1153,7 @@ impl Fiber {
                     for _ in 0..need {
                         args.push(self.stack.pop_data());
                     }
-                    if builtin == crate::common::data::Builtin::InvokeRestart {
+                    if builtin == crate::common::Builtin::InvokeRestart {
                         let restart_arg = args.pop().unwrap();
                         let tag_arg = args.pop().unwrap();
                         let invoker = args.pop().unwrap();
@@ -1186,7 +1186,7 @@ impl Fiber {
                             static_tail_locals,
                         );
                     }
-                    if builtin == crate::common::data::Builtin::TryRestart {
+                    if builtin == crate::common::Builtin::TryRestart {
                         let fallback = args.pop().unwrap();
                         let restart_arg = args.pop().unwrap();
                         let tag_arg = args.pop().unwrap();
@@ -1599,7 +1599,7 @@ impl Fiber {
             }
         };
         self.validate_unary_closure(&closure, "defer cleanup")?;
-        self.charge_bytes(core::mem::size_of::<(Closure, crate::common::span::Span)>())?;
+        self.charge_bytes(core::mem::size_of::<(Closure, crate::common::Span)>())?;
         let span = self.current_span();
         self.frame_exit_for_current_mut()
             .defers
@@ -1682,7 +1682,7 @@ impl Fiber {
                     PromptKind::Cleanup { .. } => {}
                 }
                 let frame_depth = self.stack.frame_depth();
-                let max_frames = self.max_frames;
+                let max_frames = self.budgets.max_frames;
                 let span_closure = &self.closure;
                 let span_ip = self.ip;
                 let next_cleanup = {

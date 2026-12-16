@@ -22,7 +22,7 @@ use alloc::{
 use core::fmt::Write as _;
 
 use crate::{
-    common::{data::Data, effect::Effect as RaisedEffect, Source},
+    common::{Data, effect::Effect as RaisedEffect, Source},
     compat::HashSet,
     kernel::{Choice, Show, Write},
     prelude::{typecheck_with_prelude, typecheck_with_prelude_and_floats},
@@ -503,7 +503,7 @@ fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<
 
 fn check_doctest(
     source: alloc::sync::Arc<Source>,
-) -> Result<Option<HashSet<crate::common::span::SpanKey>>, String> {
+) -> Result<Option<HashSet<crate::common::SpanKey>>, String> {
     let (_, float_spans) =
         typecheck_with_prelude_and_floats(source).map_err(|e| e.to_string())?;
     Ok(Some(float_spans))
@@ -511,7 +511,7 @@ fn check_doctest(
 
 fn execute_doctest_source(
     source: alloc::sync::Arc<Source>,
-    float_spans: Option<HashSet<crate::common::span::SpanKey>>,
+    float_spans: Option<HashSet<crate::common::SpanKey>>,
 ) -> Result<Data, String> {
     let mut session = Session::with_prelude().map_err(|e| e.to_string())?;
     let mut captured = String::new();
@@ -655,6 +655,38 @@ pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
             run_doctest(label, dt, Some(source))
         })
         .collect()
+}
+
+/// Discovers sorted top-level `test-*` / `test_*` binding names declared in `source`.
+pub fn discover_test_functions(source: &alloc::sync::Arc<Source>) -> Vec<String> {
+    use crate::{
+        compiler::{Lexer, Reader},
+        construct::token::TokenTree,
+    };
+    let Ok(tokens) = Lexer::lex(alloc::sync::Arc::clone(source)) else {
+        return Vec::new();
+    };
+    let Ok(tree) = Reader::read(tokens) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if let TokenTree::Block(lines) = &tree.item {
+        for line in lines {
+            if line.item.len() >= 2 {
+                if let TokenTree::Iden(name) = &line.item[0].item {
+                    let is_test = name.starts_with("test-") || name.starts_with("test_");
+                    let is_def = line.item[1..]
+                        .iter()
+                        .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "="));
+                    if is_test && is_def && !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 #[cfg(test)]

@@ -92,6 +92,7 @@ impl<T: Eq + Ord + Hash + Clone + Debug> VecSet<T> {
         self.members.len()
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()

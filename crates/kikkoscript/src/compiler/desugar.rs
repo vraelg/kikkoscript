@@ -172,9 +172,9 @@ impl Desugarer {
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             Base::Call(f, a) => Base::call(self.walk(*f)?, self.walk(*a)?),
-            Base::Assign(p, e) => Base::assign(p, self.walk(*e)?),
-            Base::DeclareMut(p, e) => Base::declare_mut(p, self.walk(*e)?),
-            Base::MutAssign(p, e) => Base::mut_assign(p, self.walk(*e)?),
+            Base::Assign(p, e) => Base::assign(*p, self.walk(*e)?),
+            Base::DeclareMut(p, e) => Base::declare_mut(*p, self.walk(*e)?),
+            Base::MutAssign(p, e) => Base::mut_assign(*p, self.walk(*e)?),
             Base::BinOp(op, l, r) => Base::binop(op, self.walk(*l)?, self.walk(*r)?),
             Base::UnaryOp(op, e) => Base::unary_op(op, self.walk(*e)?),
             Base::If(c, t, e) => Base::if_expr(
@@ -330,7 +330,10 @@ impl Desugarer {
                 let desugared = self.walk(*expr)?;
                 let ty = TypeExpr::try_from_ast(*ty_ast)
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-                Ok(CST::Base(Base::TypeAscribe(Box::new(desugared), ty)))
+                Ok(CST::Base(Base::TypeAscribe(
+                    Box::new(desugared),
+                    Box::new(ty),
+                )))
             }
             Sugar::OpenRecord(_) | Sugar::NominalOpenRecord(_, _) => Err(Syntax::error(
                 "Open record row `..` is only valid in type annotations or patterns (e.g. `Name { host, .. }` or `{ host :: String, .. }`)",

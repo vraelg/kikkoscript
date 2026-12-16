@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        data::Builtin,
-        span::{Span, Spanned},
+        Builtin,
+        Span, Spanned,
     },
     compat::*,
     compiler::{
@@ -211,19 +211,6 @@ impl Hoister {
             pub_use_import_syms: HashSet::new(),
             unresolved_hoists: HashMap::new(),
         }
-    }
-
-    /// Simple function that produces a scoped syntax tree (`SST`)
-    /// from a `CST`. Replaces all symbols with unique
-    /// identifiers; symbols by the same name in
-    /// different scopes will get different identifiers.
-    /// Also resolves closure captures and closure hoisting.
-    pub fn hoist(
-        tree: Spanned<CST>,
-        symbols: HashMap<String, SharedSymbol>,
-    ) -> Result<(Spanned<SST>, Scope), Syntax> {
-        let (sst, scope, _) = Hoister::hoist_with_meta(tree, symbols)?;
-        Ok((sst, scope))
     }
 
     /// Hoists `tree` into a scoped syntax tree (`SST`), returning its root
@@ -453,13 +440,13 @@ impl Hoister {
             }
             CST::Base(Base::Field(rec, name)) => self.hoist_field(*rec, name)?,
             CST::Base(Base::Assign(pattern, expression)) => {
-                self.assign(pattern, *expression, false)?
+                self.assign(*pattern, *expression, false)?
             }
             CST::Base(Base::DeclareMut(pattern, expression)) => {
-                self.assign(pattern, *expression, true)?
+                self.assign(*pattern, *expression, true)?
             }
             CST::Base(Base::MutAssign(pattern, expression)) => {
-                self.mut_assign(pattern, *expression)?
+                self.mut_assign(*pattern, *expression)?
             }
             CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
             CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
@@ -484,7 +471,7 @@ impl Hoister {
             CST::Base(Base::TypeDecl(td)) => self.hoist_type_decl(*td)?,
             CST::Base(Base::Trait(decl)) => self.hoist_trait(*decl),
             CST::Base(Base::Impl(decl)) => self.hoist_impl(*decl)?,
-            CST::Base(Base::TypeAscribe(expr, ty)) => self.hoist_type_ascribe(*expr, ty)?,
+            CST::Base(Base::TypeAscribe(expr, ty)) => self.hoist_type_ascribe(*expr, *ty)?,
             CST::Base(Base::Raise(expr)) => self.hoist_raise(*expr)?,
             CST::Base(Base::Warn(expr)) => self.hoist_warn(*expr)?,
             CST::Base(Base::Defer(expr)) => self.hoist_defer(*expr)?,
@@ -493,7 +480,7 @@ impl Hoister {
                 body,
                 arms,
                 cap_binding,
-            }) => self.handle_expr(*body, arms, cap_binding)?,
+            }) => self.handle_expr(*body, arms, cap_binding.map(|b| *b))?,
         };
 
         return Ok(Spanned::new(sst, tree.span));
@@ -551,7 +538,10 @@ impl Hoister {
         expr: Spanned<CST>,
         ty: Spanned<crate::construct::tree::TypeExpr>,
     ) -> Result<SST, Syntax> {
-        Ok(SST::Base(Base::TypeAscribe(Box::new(self.walk(expr)?), ty)))
+        Ok(SST::Base(Base::TypeAscribe(
+            Box::new(self.walk(expr)?),
+            Box::new(ty),
+        )))
     }
 
     #[inline(never)]
@@ -1095,7 +1085,7 @@ impl Hoister {
         }
         ctx.has_pub = true;
         ctx.pub_entries.extend(*entries);
-        Ok(SST::Base(Base::Lit(crate::common::lit::Lit::Unit)))
+        Ok(SST::Base(Base::Lit(crate::common::Lit::Unit)))
     }
 
     /// Lowers a `use` (or `@pub use`) import into a local lexical binding,
@@ -1915,7 +1905,7 @@ impl Hoister {
 
 #[cfg(test)]
 mod test_super {
-    use std::ops::Not;
+    use core::ops::Not;
 
     use super::*;
     use crate::{
@@ -1928,9 +1918,8 @@ mod test_super {
         let token_tree = Reader::read(tokens).unwrap();
         let (ast, symbols) = Parser::parse(token_tree).unwrap();
         let cst = Desugarer::desugar(ast).unwrap();
-        let result = Hoister::hoist(cst, symbols);
-        dbg!(&result);
-        return result.is_ok();
+        let result = Hoister::hoist_with_meta(cst, symbols);
+        result.is_ok()
     }
 
     #[test]

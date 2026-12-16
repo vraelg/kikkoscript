@@ -1,12 +1,12 @@
 use crate::{
     common::{
-        data::{Builtin, Data},
+        Builtin, Data,
         regex::{
             check_grammar_left_recursion_budgeted, parse_grammar_spans_prechecked, GrammarOptions,
             ParseError, RegexMatch, RegexRuntimeError, SpanNode, TraceEvent,
             DEFAULT_MAX_RULE_DEPTH,
         },
-        span::Span,
+        Span,
     },
     compat::*,
     vm::trace::Trace,
@@ -38,7 +38,7 @@ fn span_node_to_summary_data(
     input: &str,
     max_bytes: usize,
     op: &str,
-    span: &crate::common::span::Span,
+    span: &crate::common::Span,
 ) -> Result<Data, Trace> {
     let mut used = 0usize;
     let mut charge = |n: usize| -> Result<(), Trace> {
@@ -94,7 +94,7 @@ fn span_node_to_adt_data(
     root: SpanNode,
     max_bytes: usize,
     op: &str,
-    span: &crate::common::span::Span,
+    span: &crate::common::Span,
 ) -> Result<Data, Trace> {
     struct Frame {
         rule: String,
@@ -195,7 +195,7 @@ fn span_node_to_parse_adt_data(
     input: &str,
     max_bytes: usize,
     op: &str,
-    span: &crate::common::span::Span,
+    span: &crate::common::Span,
 ) -> Result<Data, Trace> {
     struct Frame {
         rule: String,
@@ -364,7 +364,7 @@ fn trace_event_to_data(ev: TraceEvent) -> Data {
     Data::record(fields)
 }
 
-pub(in super::super) fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::span::Span) -> Result<BuiltinOutcome, Trace> {
+pub(in super::super) fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, span: &crate::common::Span) -> Result<BuiltinOutcome, Trace> {
     match err {
         RegexRuntimeError::StepBudgetExceeded => Err(Trace::error(
             "Budget",
@@ -551,9 +551,9 @@ impl Fiber {
         match &lr_res {
             Ok(()) | Err(RegexRuntimeError::LeftRecursion(_)) => {
                 if self.grammar_lr_cache.len() >= 16 {
-                    let _ = self.grammar_lr_cache.remove(0);
+                    let _ = self.grammar_lr_cache.pop_front();
                 }
-                self.grammar_lr_cache.push((
+                self.grammar_lr_cache.push_back((
                     Arc::downgrade(&rec),
                     Arc::clone(&grammar),
                     lr_res.clone(),

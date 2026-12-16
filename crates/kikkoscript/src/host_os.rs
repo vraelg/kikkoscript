@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-    common::data::{Bytes, UserDataHandle},
+    common::{Bytes, UserDataHandle},
     kernel::{FsEntryKind, FsStat, MktempDirResult, OsUidInfo},
 };
 

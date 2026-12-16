@@ -3,14 +3,13 @@ use std::sync::Arc;
 use kikkoscript::{
     common::{
         bytecode::{decode_host_bytecode, encode_host_bytecode, BYTECODE_VERSION},
-        closure::Closure,
         lambda::Lambda,
         opcode::Opcode,
-        Data, Source,
+        Closure, Data, Source,
     },
-    compiler::{compile_source_checked, parse},
+    compile_source_checked,
     host::{Host, HostError},
-    vm::fiber::Fiber,
+    Fiber,
 };
 
 #[test]
@@ -295,8 +294,7 @@ fn wave_e_move_add_con_preserves_vaporization_cow_linearity() {
 build = n acc -> if n == 0 then acc else build (n - 1) (acc + "a")
 str-len (build 4000 "")
 "#;
-    let (ast, syms) = parse(Source::source(src)).expect("parse");
-    let (lambda, _) = kikkoscript::compiler::compile_ast_checked(ast, syms).expect("compile");
+    let (lambda, _) = compile_source_checked(Source::source(src)).expect("compile");
     assert!(
         lambda.count_opcode(Opcode::MoveAddCon) >= 1,
         "dead-local `acc + \"a\"` must fuse to MoveAddCon preserving FBIP CoW"

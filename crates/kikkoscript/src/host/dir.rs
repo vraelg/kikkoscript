@@ -45,11 +45,11 @@ impl<'a> Host<'a> {
                 }
             },
         )
-        .on_builtin_effect::<ReadBytes, Result<crate::common::data::Bytes, String>, _>(
+        .on_builtin_effect::<ReadBytes, Result<crate::common::Bytes, String>, _>(
             crate::common::effect::READ_BYTES_EFFECT_ID,
             move |ReadBytes(rel)| {
                 match host_os::read_jailed_bytes_pinned(&root_bytes, pinned_root, &rel, max_bytes) {
-                    Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
+                    Ok(buf) => Ok(Ok(crate::common::Bytes(buf))),
                     Err(msg) => Ok(Err(msg)),
                 }
             },
@@ -87,7 +87,7 @@ impl<'a> Host<'a> {
                 }
             },
         )
-        .on_builtin_effect::<DirReadBytes, Result<crate::common::data::Bytes, String>, _>(
+        .on_builtin_effect::<DirReadBytes, Result<crate::common::Bytes, String>, _>(
             eff_ids::DIR_READ_BYTES_EFFECT_ID,
             |DirReadBytes { dir, path }| {
                 let cap = match host_os::downcast_dir_cap(&dir) {
@@ -100,7 +100,7 @@ impl<'a> Host<'a> {
                     &path,
                     cap.max_read_bytes,
                 ) {
-                    Ok(buf) => Ok(Ok(crate::common::data::Bytes(buf))),
+                    Ok(buf) => Ok(Ok(crate::common::Bytes(buf))),
                     Err(e) => Ok(Err(e)),
                 }
             },

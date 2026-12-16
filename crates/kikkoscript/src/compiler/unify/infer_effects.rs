@@ -1,8 +1,8 @@
 use crate::{
     common::{
-        lit::Lit,
-        span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, VarKind},
+        Lit,
+        Span, Spanned,
+        EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, VarKind,
     },
     compat::*,
     compiler::{exhaust, syntax::Syntax},
@@ -42,7 +42,7 @@ impl Unifier {
                 Ty::Singleton(_) | Ty::Neg(_) | Ty::Intersection(_) | Ty::Never
             ))
         );
-        if self.intersection_arm_ctx.is_some()
+        if self.trackers.intersection_arm_ctx.is_some()
             || union_has_set_atoms
             || matches!(
                 pruned_scrut,
@@ -67,7 +67,7 @@ impl Unifier {
             let mut bound = Vec::new();
             self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
             for (sym, ty) in bound {
-                self.env.insert(sym, Scheme::mono(ty));
+                self.scopes.env.insert(sym, Scheme::mono(ty));
             }
             let mut narrowed = Vec::new();
             if let Some(guard) = &arm.guard {
@@ -82,7 +82,7 @@ impl Unifier {
                 self.unify(&result_ty, &body_ty, &arm.body.span)
             };
             for (sym, old) in narrowed.into_iter().rev() {
-                self.env.insert(sym, old);
+                self.scopes.env.insert(sym, old);
             }
             arm_res?;
         }
@@ -122,7 +122,7 @@ impl Unifier {
             self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
             }
             let arm_res = match expected {
                 Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
@@ -131,10 +131,10 @@ impl Unifier {
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
-                        self.env.insert(sym, old);
+                        self.scopes.env.insert(sym, old);
                     }
                     None => {
-                        self.env.remove(&sym);
+                        self.scopes.env.remove(&sym);
                     }
                 }
             }
@@ -230,11 +230,11 @@ impl Unifier {
                     // `EffectTag` (never by syntactic `Base::Symbol`), so record
                     // projections `m.p`, non-generalized bindings `p = id Par-Map`,
                     // and `mut p = Par-Map` are ALWAYS instantiated with rigid
-                    // scoped Skolems at `self.level + 1`.
+                    // scoped Skolems at `self.arena.level + 1`.
                     let eff_handle_ty = match self.prune_ty(&raw_handle_ty) {
                         Ty::EffectHandle { ref tag, .. } => {
-                            if let Some(sch) = self.poly_effect_schemes.get(tag).cloned() {
-                                self.level += 1;
+                            if let Some(sch) = self.effects.poly_effect_schemes.get(tag).cloned() {
+                                self.arena.level += 1;
                                 entered_skolem_level = true;
                                 let mut subst = HashMap::new();
                                 for (idx, &(vid, _)) in sch.ty_vars.iter().enumerate() {
@@ -258,7 +258,7 @@ impl Unifier {
                             let mut bound = Vec::new();
                             if let Err(err) = self.bind_pattern(&arm.pattern, &arg, &mut bound, true) {
                                 if entered_skolem_level {
-                                    self.level -= 1;
+                                    self.arena.level -= 1;
                                 }
                                 return Err(err);
                             }
@@ -275,7 +275,7 @@ impl Unifier {
                         }
                         other => {
                             if entered_skolem_level {
-                                self.level -= 1;
+                                self.arena.level -= 1;
                             }
                             return Err(Syntax::error(
                                 &format!(
@@ -363,7 +363,7 @@ impl Unifier {
 
             let mut saved = Vec::with_capacity(bound.len() + 1);
             for (sym, ty) in bound {
-                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
             }
 
             let mut saved_cap_schemes: Option<(UniqueSymbol, Option<super::ModuleExports>)> = None;
@@ -479,10 +479,10 @@ impl Unifier {
                     },
                 );
                 let cap_record = Ty::Record(FieldRow::from_fields(cap_fields, None));
-                saved.push((cap_sym, self.env.insert(cap_sym, Scheme::mono(cap_record))));
+                saved.push((cap_sym, self.scopes.env.insert(cap_sym, Scheme::mono(cap_record))));
                 saved_cap_schemes = Some((
                     cap_sym,
-                    self.modules.insert(
+                    self.scopes.modules.insert(
                         cap_sym,
                         super::ModuleExports {
                             schemes: cap_schemes,
@@ -507,7 +507,7 @@ impl Unifier {
                     }
                 };
                 for (sym, old) in narrowed.into_iter().rev() {
-                    self.env.insert(sym, old);
+                    self.scopes.env.insert(sym, old);
                 }
                 res
             })();
@@ -515,10 +515,10 @@ impl Unifier {
             if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
                 match prev_schemes {
                     Some(old) => {
-                        self.modules.insert(cap_sym, old);
+                        self.scopes.modules.insert(cap_sym, old);
                     }
                     None => {
-                        self.modules.remove(&cap_sym);
+                        self.scopes.modules.remove(&cap_sym);
                     }
                 }
             }
@@ -526,15 +526,15 @@ impl Unifier {
             for (sym, prev) in saved.into_iter().rev() {
                 match prev {
                     Some(old) => {
-                        self.env.insert(sym, old);
+                        self.scopes.env.insert(sym, old);
                     }
                     None => {
-                        self.env.remove(&sym);
+                        self.scopes.env.remove(&sym);
                     }
                 }
             }
             if entered_skolem_level {
-                self.level -= 1;
+                self.arena.level -= 1;
             }
             arm_res?;
             if let Some(escaped) = self.find_escaped_skolem(&handle_ret, &arm_skolems) {
@@ -637,7 +637,7 @@ impl Unifier {
                     Lit::Decimal(_) => {
                         let ty = self.fresh_ty_var(VarKind::Fractional);
                         if let Ty::Var(id) = ty {
-                            self.decimal_lit_vars.push((span.key(), id));
+                            self.trackers.decimal_lit_vars.push((span.key(), id));
                         }
                         ty
                     }
@@ -818,7 +818,7 @@ impl Unifier {
         sym: UniqueSymbol,
         checks: &[(String, super::DictAccess)],
     ) {
-        let entry = self.trait_plan.contract_param_checks.entry(sym).or_default();
+        let entry = self.traits.trait_plan.contract_param_checks.entry(sym).or_default();
         for c in checks {
             if !entry.iter().any(|(n, _)| n == &c.0) {
                 entry.push(c.clone());
@@ -841,8 +841,8 @@ impl Unifier {
                     if let Some(sym) = single_pattern_sym(&inner.item) {
                         self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
                         self.push_param_contract_checks(sym, &checks);
-                        if self.mutable_symbols.contains(&sym) {
-                            let entry = self.mut_sym_contracts.entry(sym).or_default();
+                        if self.scopes.mutable_symbols.contains(&sym) {
+                            let entry = self.scopes.mut_sym_contracts.entry(sym).or_default();
                             for c in &checks {
                                 if !entry.iter().any(|(n, _)| n == &c.0) {
                                     entry.push(c.clone());
@@ -914,7 +914,7 @@ impl Unifier {
         let ret_checks = self.contract_chain_for_type_expr(&ret.item, true);
         if !ret_checks.is_empty() {
             self.add_effect_tag(&fn_eff, EffectTag::condition(), &ret.span)?;
-            self.trait_plan
+            self.traits.trait_plan
                 .contract_return_sites
                 .insert(expr.span.key(), ret_checks);
         } else if matches!(&sl.body.item, SST::ScopedLambda(_)) {

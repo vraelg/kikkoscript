@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        data::Builtin,
-        ty::{EffectRow, EffectTag, FieldRow, Ty, VarKind},
+        Builtin,
+        EffectRow, EffectTag, FieldRow, Ty, VarKind,
     },
     compat::*,
 };
@@ -462,7 +462,7 @@ impl Unifier {
                 pure_fn(self, Ty::List(Box::new(a)), Ty::Int)
             }
             Builtin::JsonParse | Builtin::JsonParseExact => {
-                let json_ty = if self.type_defs.contains_key("Json") {
+                let json_ty = if self.scopes.type_defs.contains_key("Json") {
                     Ty::Named("Json".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -471,7 +471,7 @@ impl Unifier {
                 pure_fn(self, Ty::String, res)
             }
             Builtin::JsonStringify | Builtin::JsonStringifyPretty => {
-                let json_ty = if self.type_defs.contains_key("Json") {
+                let json_ty = if self.scopes.type_defs.contains_key("Json") {
                     Ty::Named("Json".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -566,7 +566,7 @@ impl Unifier {
             }
             Builtin::GrammarParseTree => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                let node_ty = if self.scopes.type_defs.contains_key("Parse-Node") {
                     Ty::Named("Parse-Node".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -585,7 +585,7 @@ impl Unifier {
             }
             Builtin::GrammarParseResult => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                let node_ty = if self.scopes.type_defs.contains_key("Parse-Node") {
                     Ty::Named("Parse-Node".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -610,7 +610,7 @@ impl Unifier {
             }
             Builtin::GrammarParseSpans => {
                 let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let span_ty = if self.type_defs.contains_key("Span-Node") {
+                let span_ty = if self.scopes.type_defs.contains_key("Span-Node") {
                     Ty::Named("Span-Node".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -640,7 +640,7 @@ impl Unifier {
                 opt_fields.insert("max-steps".to_string(), Ty::Int);
                 opt_fields.insert("max-bytes".to_string(), Ty::Int);
                 let opts_rec = Ty::Record(FieldRow::from_fields(opt_fields, None));
-                let node_ty = if self.type_defs.contains_key("Parse-Node") {
+                let node_ty = if self.scopes.type_defs.contains_key("Parse-Node") {
                     Ty::Named("Parse-Node".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -670,7 +670,7 @@ impl Unifier {
                 opt_fields.insert("max-steps".to_string(), Ty::Int);
                 opt_fields.insert("max-bytes".to_string(), Ty::Int);
                 let opts_rec = Ty::Record(FieldRow::from_fields(opt_fields, None));
-                let span_ty = if self.type_defs.contains_key("Span-Node") {
+                let span_ty = if self.scopes.type_defs.contains_key("Span-Node") {
                     Ty::Named("Span-Node".to_string(), Vec::new())
                 } else {
                     self.fresh_ty_var(VarKind::Any)
@@ -783,7 +783,7 @@ impl Unifier {
     /// Nominal `Option a` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
     pub(super) fn option_ty(&mut self, inner: Ty) -> Ty {
-        if self.type_defs.contains_key("Option") {
+        if self.scopes.type_defs.contains_key("Option") {
             Ty::Named("Option".to_string(), vec![inner])
         } else {
             let mut fields = BTreeMap::new();
@@ -797,7 +797,7 @@ impl Unifier {
     /// Nominal `Result a e` when declared in scope (standard prelude), falling back
     /// to a structural variant only for bare prelude-less compiler unit tests.
     fn result_ty(&mut self, ok: Ty, err: Ty) -> Ty {
-        if self.type_defs.contains_key("Result") {
+        if self.scopes.type_defs.contains_key("Result") {
             Ty::Named("Result".to_string(), vec![ok, err])
         } else {
             let mut fields = BTreeMap::new();

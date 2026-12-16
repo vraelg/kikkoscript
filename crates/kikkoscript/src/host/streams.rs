@@ -2,10 +2,10 @@ use std::io;
 
 use crate::{
     common::{
-        data::Data,
+        Data,
         effect::Effect as RaisedEffect,
-        inject::Inject,
-        ty::Ty,
+        Inject,
+        Ty,
     },
     compat::*,
     host_os,
@@ -53,7 +53,7 @@ impl<'a> Host<'a> {
     /// Grants the standard kernel IO effects (`Write`, `Show`, `Choice`,
     /// `Flush`), routing `Write` payloads into `writer`.
     pub fn with_io(mut self, writer: &'a mut dyn io::Write) -> Self {
-        self.io_registered = true;
+        self.caps.io = true;
         self.streams_mut().stdout_writer = Some(writer);
         self.effect_sigs
             .insert(String::from("Write"), (Data::ty(), Ty::Unit));
@@ -69,7 +69,7 @@ impl<'a> Host<'a> {
     /// Grants standard error output (`Write-Err`) and `Flush` routing into
     /// `writer` (bounded per write by `MAX_EXEC_OUTPUT_BYTES`).
     pub fn with_stderr(mut self, writer: &'a mut dyn io::Write) -> Self {
-        self.stderr_registered = true;
+        self.caps.stderr = true;
         self.streams_mut().stderr_writer = Some(writer);
         self
     }
@@ -86,7 +86,7 @@ impl<'a> Host<'a> {
         reader: &'a mut dyn io::BufRead,
         max_bytes: usize,
     ) -> Self {
-        self.stdin_registered = true;
+        self.caps.stdin = true;
         let s = self.streams_mut();
         s.stdin_reader = Some(reader);
         s.stdin_max_bytes = max_bytes;
@@ -168,7 +168,7 @@ impl<'a> Host<'a> {
     /// explicit [`TermDriver`] backend (such as [`MockTermDriver`](crate::MockTermDriver)
     /// for headless deterministic testing or [`PosixTermDriver`] for real TTYs).
     pub fn with_term_driver(mut self, driver: Box<dyn TermDriver + 'a>) -> Self {
-        self.term_registered = true;
+        self.caps.term = true;
         self.streams_mut().term_driver = Some(driver);
         self
     }
@@ -211,7 +211,7 @@ impl<'a> Host<'a> {
     /// backed by verified character device `/dev/urandom` on Unix and bounded
     /// to 64 KiB per call. Strictly separate from deterministic SplitMix64 `Random`.
     pub fn with_csprng(self) -> Self {
-        self.on_builtin_effect::<CsprngBytes, Result<crate::common::data::Bytes, String>, _>(
+        self.on_builtin_effect::<CsprngBytes, Result<crate::common::Bytes, String>, _>(
             crate::common::effect::CSPRNG_BYTES_EFFECT_ID,
             |CsprngBytes(n)| Ok(host_os::read_os_csprng_bytes(n)),
         )
@@ -329,11 +329,11 @@ impl<'a> Host<'a> {
                         "Read-Stdin-Bytes exceeded maximum limit of {} bytes",
                         max_bytes
                     ))),
-                    Ok(_) => Ok(Ok(crate::common::data::Bytes(buf))),
+                    Ok(_) => Ok(Ok(crate::common::Bytes(buf))),
                     Err(e) => Ok(Err(format!("Read-Stdin-Bytes IO error: {}", e))),
                 };
                 return Some(res.map(|r| {
-                    ResumeSignal::Value(Result::<crate::common::data::Bytes, String>::serialize(r))
+                    ResumeSignal::Value(Result::<crate::common::Bytes, String>::serialize(r))
                 }));
             }
         }

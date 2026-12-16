@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        span::Span,
-        ty::{EffectRow, EffectTag, FieldRow, RowVarId, SingletonTy, Ty, TyVarId, VarKind},
+        Span,
+        EffectRow, EffectTag, FieldRow, RowVarId, SingletonTy, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -15,8 +15,8 @@ impl Unifier {
     // -------------------------------------------------------------------------
 
     pub(super) fn unify(&mut self, t1: &Ty, t2: &Ty, span: &Span) -> Result<(), Syntax> {
-        self.unify_steps += 1;
-        if self.unify_steps > MAX_UNIFY_STEPS {
+        self.limits.unify_steps += 1;
+        if self.limits.unify_steps > MAX_UNIFY_STEPS {
             return Err(Syntax::error(
                 "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
                 span,
@@ -296,7 +296,7 @@ impl Unifier {
     }
 
     pub(super) fn bind_ty_var(&mut self, var: TyVarId, target: Ty, span: &Span) -> Result<(), Syntax> {
-        let (var_level, var_kind) = match self.ty_vars[var.0] {
+        let (var_level, var_kind) = match self.arena.ty_vars[var.0] {
             TyVarState::Unbound { level, kind } => (level, kind),
             TyVarState::Link(_) => unreachable!("prune_ty returned a linked var"),
         };
@@ -305,7 +305,7 @@ impl Unifier {
             if other == var {
                 return Ok(());
             }
-            let (other_level, other_kind) = match self.ty_vars[other.0] {
+            let (other_level, other_kind) = match self.arena.ty_vars[other.0] {
                 TyVarState::Unbound { level, kind } => (level, kind),
                 TyVarState::Link(_) => unreachable!(),
             };
@@ -459,7 +459,7 @@ impl Unifier {
                 self.occurs_and_adjust_ty(target_var, target_level, &ret, span)
             }
             Ty::Skolem(sk_id, sk_name) => {
-                if let Some(&sk_level) = self.skolem_levels.get(&sk_id) {
+                if let Some(&sk_level) = self.effects.skolem_levels.get(&sk_id) {
                     if target_level < sk_level {
                         return Err(Syntax::error(
                             &format!(
@@ -507,7 +507,7 @@ impl Unifier {
             | Ty::Never
             | Ty::Singleton(_) => Ok(()),
             Ty::Skolem(sk_id, sk_name) => {
-                if let Some(&sk_level) = self.skolem_levels.get(&sk_id) {
+                if let Some(&sk_level) = self.effects.skolem_levels.get(&sk_id) {
                     if target_level < sk_level {
                         return Err(Syntax::error(
                             &format!(
@@ -594,7 +594,7 @@ impl Unifier {
     }
 
     pub(super) fn row_level(&self, rv: RowVarId) -> usize {
-        match self.row_vars[rv.0] {
+        match self.arena.row_vars[rv.0] {
             RowVarState::UnboundField { level, .. } | RowVarState::UnboundEffect { level } => level,
             RowVarState::SkolemField { .. } => 0,
             _ => unreachable!("row_level called on linked row var"),
@@ -602,21 +602,21 @@ impl Unifier {
     }
 
     fn is_skolem_field(&self, rv: RowVarId) -> Option<&str> {
-        match &self.row_vars[rv.0] {
+        match &self.arena.row_vars[rv.0] {
             RowVarState::SkolemField { name, .. } => Some(name.as_str()),
             _ => None,
         }
     }
 
     pub(super) fn field_row_homogeneous(&self, rv: RowVarId) -> Option<Ty> {
-        match &self.row_vars[rv.0] {
+        match &self.arena.row_vars[rv.0] {
             RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
             _ => None,
         }
     }
 
     pub(super) fn field_row_lacks(&self, rv: RowVarId) -> BTreeSet<String> {
-        match &self.row_vars[rv.0] {
+        match &self.arena.row_vars[rv.0] {
             RowVarState::UnboundField { lacks, .. } => lacks.clone(),
             _ => BTreeSet::new(),
         }
@@ -631,7 +631,7 @@ impl Unifier {
         if keys.is_empty() {
             return Ok(());
         }
-        let state = self.row_vars[rv.0].clone();
+        let state = self.arena.row_vars[rv.0].clone();
         match state {
             RowVarState::UnboundField {
                 level,
@@ -716,7 +716,7 @@ impl Unifier {
         elem_ty: Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let state = self.row_vars[rv.0].clone();
+        let state = self.arena.row_vars[rv.0].clone();
         match state {
             RowVarState::UnboundField {
                 level,
@@ -971,8 +971,8 @@ impl Unifier {
                 }
                 if tail1 == Some(v2) {
                     // Leijen Scoped Labels: `{ k: T | r } ~ { | r }` splits `r` into `{ k: T | r' }`.
-                    let fresh_id = RowVarId(self.row_vars.len());
-                    self.row_vars.push(RowVarState::UnboundField {
+                    let fresh_id = RowVarId(self.arena.row_vars.len());
+                    self.arena.row_vars.push(RowVarState::UnboundField {
                         level: lvl2,
                         homogeneous: None,
                         lacks: BTreeSet::new(),
@@ -1017,8 +1017,8 @@ impl Unifier {
                 }
                 if tail2 == Some(v1) {
                     // Leijen Scoped Labels: `{ | r } ~ { k: T | r }` splits `r` into `{ k: T | r' }`.
-                    let fresh_id = RowVarId(self.row_vars.len());
-                    self.row_vars.push(RowVarState::UnboundField {
+                    let fresh_id = RowVarId(self.arena.row_vars.len());
+                    self.arena.row_vars.push(RowVarState::UnboundField {
                         level: lvl1,
                         homogeneous: None,
                         lacks: BTreeSet::new(),
@@ -1085,8 +1085,8 @@ impl Unifier {
                     for (k, v) in only2 {
                         combined.insert(k, v);
                     }
-                    let fresh_id = RowVarId(self.row_vars.len());
-                    self.row_vars.push(RowVarState::UnboundField {
+                    let fresh_id = RowVarId(self.arena.row_vars.len());
+                    self.arena.row_vars.push(RowVarState::UnboundField {
                         level: lvl1,
                         homogeneous: None,
                         lacks: BTreeSet::new(),
@@ -1099,8 +1099,8 @@ impl Unifier {
                     );
                     return Ok(());
                 }
-                let fresh_id = RowVarId(self.row_vars.len());
-                self.row_vars.push(RowVarState::UnboundField {
+                let fresh_id = RowVarId(self.arena.row_vars.len());
+                self.arena.row_vars.push(RowVarState::UnboundField {
                     level: lvl1.min(lvl2),
                     homogeneous: None,
                     lacks: BTreeSet::new(),
@@ -1204,9 +1204,9 @@ impl Unifier {
                 if v1 == v2 {
                     return Err(Syntax::error("Infinite effect row cycle detected", span));
                 }
-                let fresh_id = RowVarId(self.row_vars.len());
+                let fresh_id = RowVarId(self.arena.row_vars.len());
                 let min_lvl = self.row_level(v1).min(self.row_level(v2));
-                self.row_vars
+                self.arena.row_vars
                     .push(RowVarState::UnboundEffect { level: min_lvl });
                 self.set_row_var(
                     v1,

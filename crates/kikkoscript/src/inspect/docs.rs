@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        data::Builtin,
-        ty::{FieldRow, Scheme, Ty},
+        Builtin,
+        FieldRow, Scheme, Ty,
     },
     compat::*,
     compiler::Unifier,

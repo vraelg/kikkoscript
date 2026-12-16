@@ -1,8 +1,8 @@
 use crate::{
     common::{
-        data::{Builtin, Data},
-        rat::Rat,
-        span::Span,
+        Builtin, Data,
+        Rat,
+        Span,
     },
     compat::*,
     vm::{math, trace::Trace},

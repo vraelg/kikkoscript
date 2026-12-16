@@ -13,7 +13,7 @@
 
 
 use crate::{
-    common::{span::Span, Module, Source},
+    common::{Span, Module, Source},
     compat::*,
     compiler::{syntax::Syntax, Desugarer, Hoister, Lexer, Reader, Unifier},
     prelude::{build_module_ast_with_options, inspect_user_tree_with_prelude, tokens_std_needs},

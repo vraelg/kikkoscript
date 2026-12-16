@@ -10,7 +10,7 @@
 //!    linear passes with zero backpatching drift.
 
 use crate::{
-    common::{lambda::Lambda, opcode::Opcode, span::Span, Data},
+    common::{lambda::Lambda, opcode::Opcode, Span, Data},
     compat::*,
     compiler::syntax::Syntax,
 };

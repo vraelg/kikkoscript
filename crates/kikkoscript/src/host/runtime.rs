@@ -4,13 +4,13 @@ use std::{io, path::Path};
 
 use crate::{
     common::{
-        closure::Closure,
-        data::Data,
+        Closure,
+        Data,
         effect::Effect as RaisedEffect,
-        inject::Inject,
-        module::Module,
-        source::Source,
-        span::Span,
+        Inject,
+        Module,
+        Source,
+        Span,
     },
     compat::*,
     kernel::Exit,
@@ -53,8 +53,8 @@ impl<'a> Host<'a> {
                 vec![],
             )));
         }
-        let mut remaining_steps = self.step_budget;
-        let mut remaining_mem = self.memory_budget;
+        let mut remaining_steps = self.sandbox.step_budget;
+        let mut remaining_mem = self.sandbox.memory_budget;
         let mut fiber = if pass_globals {
             if let Some(arg) = self.globals_arg() {
                 // Top-level compiled wrapper evaluates to `Data::Closure(fn)`
@@ -62,7 +62,7 @@ impl<'a> Host<'a> {
                 // and debit whatever steps/bytes boot consumed from the main
                 // fiber so untrusted bytecode cannot amplify budgets 2x.
                 let span = closure.lambda.index_span(0);
-                let mut boot = Fiber::init(closure).with_max_frames(self.max_frames);
+                let mut boot = Fiber::init(closure).with_max_frames(self.sandbox.max_frames);
                 if let Some(budget) = remaining_steps {
                     boot = boot.with_step_budget(budget);
                 }
@@ -92,7 +92,7 @@ impl<'a> Host<'a> {
         } else {
             Fiber::init(closure)
         };
-        fiber = fiber.with_max_frames(self.max_frames);
+        fiber = fiber.with_max_frames(self.sandbox.max_frames);
         if let Some(budget) = remaining_steps {
             fiber = fiber.with_step_budget(budget);
         }
@@ -111,9 +111,9 @@ impl<'a> Host<'a> {
         let names = self.global_names();
         let (lambda, inferred) = compile_source_with_full_options(
             Arc::clone(&source),
-            self.use_prelude,
-            self.allow_macros,
-            self.typecheck,
+            self.compile.use_prelude,
+            self.compile.allow_macros,
+            self.compile.typecheck,
             &names,
             &self.global_tys,
             &self.effect_sigs,
@@ -132,13 +132,13 @@ impl<'a> Host<'a> {
     pub fn check_source(
         &self,
         source: Arc<Source>,
-    ) -> Result<crate::common::ty::InferredType, HostError> {
+    ) -> Result<crate::common::InferredType, HostError> {
         self.validate_global_names()?;
         let names = self.global_names();
         let (inferred, _) = check_source_with_full_options(
             Arc::clone(&source),
-            self.use_prelude,
-            self.allow_macros,
+            self.compile.use_prelude,
+            self.compile.allow_macros,
             &names,
             &self.global_tys,
             &self.effect_sigs,
@@ -149,7 +149,7 @@ impl<'a> Host<'a> {
 
     /// Statically type-checks an inline KikkoScript snippet against this host's
     /// registered global types and strict-effect policy without executing it.
-    pub fn check_str(&self, code: &str) -> Result<crate::common::ty::InferredType, HostError> {
+    pub fn check_str(&self, code: &str) -> Result<crate::common::InferredType, HostError> {
         self.check_source(Source::source(code))
     }
 
@@ -167,9 +167,9 @@ impl<'a> Host<'a> {
         let names = self.global_names();
         let (lambda, inferred) = compile_module_with_full_options(
             module,
-            self.use_prelude,
-            self.allow_macros,
-            self.typecheck,
+            self.compile.use_prelude,
+            self.compile.allow_macros,
+            self.compile.typecheck,
             &names,
             &self.global_tys,
             &self.effect_sigs,
@@ -201,7 +201,7 @@ impl<'a> Host<'a> {
                 actual,
             ));
         }
-        if !self.use_prelude && bytecode.lambda.contains_builtin_std_effect() {
+        if !self.compile.use_prelude && bytecode.lambda.contains_builtin_std_effect() {
             return Err(HostError::Runtime(Trace::error(
                 "Security",
                 "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
@@ -250,11 +250,11 @@ impl<'a> Host<'a> {
                 }
                 let span = c.lambda.index_span(0);
                 let mut fiber = Fiber::init_call((**c).clone(), arg, span)
-                    .with_max_frames(self.max_frames);
-                if let Some(budget) = self.step_budget {
+                    .with_max_frames(self.sandbox.max_frames);
+                if let Some(budget) = self.sandbox.step_budget {
                     fiber = fiber.with_step_budget(budget);
                 }
-                if let Some(mem_budget) = self.memory_budget {
+                if let Some(mem_budget) = self.sandbox.memory_budget {
                     fiber = fiber.with_memory_budget(mem_budget);
                 }
                 self.run_fiber_inner(fiber, None)
@@ -269,11 +269,11 @@ impl<'a> Host<'a> {
                 }
                 let span = l.index_span(0);
                 let mut fiber = Fiber::init_call(Closure::wrap(Arc::clone(l)), arg, span)
-                    .with_max_frames(self.max_frames);
-                if let Some(budget) = self.step_budget {
+                    .with_max_frames(self.sandbox.max_frames);
+                if let Some(budget) = self.sandbox.step_budget {
                     fiber = fiber.with_step_budget(budget);
                 }
-                if let Some(mem_budget) = self.memory_budget {
+                if let Some(mem_budget) = self.sandbox.memory_budget {
                     fiber = fiber.with_memory_budget(mem_budget);
                 }
                 self.run_fiber_inner(fiber, None)
@@ -285,24 +285,24 @@ impl<'a> Host<'a> {
             | Data::HostFn(_) => {
                 let span = Span::point(&Source::source("<host>"), 0);
                 let mut fiber = Fiber::init_call_value(func.clone(), arg, span)
-                    .with_max_frames(self.max_frames);
-                if let Some(budget) = self.step_budget {
+                    .with_max_frames(self.sandbox.max_frames);
+                if let Some(budget) = self.sandbox.step_budget {
                     fiber = fiber.with_step_budget(budget);
                 }
-                if let Some(mem_budget) = self.memory_budget {
+                if let Some(mem_budget) = self.sandbox.memory_budget {
                     fiber = fiber.with_memory_budget(mem_budget);
                 }
                 self.run_fiber_inner(fiber, None)
             }
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
-                if self.step_budget == Some(0) {
+                if self.sandbox.step_budget == Some(0) {
                     return Err(HostError::Runtime(Trace::error(
                         "Budget",
                         "Fiber exceeded its configured instruction step budget",
                         vec![],
                     )));
                 }
-                if let Some(limit) = self.memory_budget {
+                if let Some(limit) = self.sandbox.memory_budget {
                     let cost = core::mem::size_of::<(String, Data)>().saturating_add(lbl.0.len());
                     if cost > limit {
                         return Err(HostError::Runtime(Trace::error(
@@ -377,7 +377,7 @@ impl<'a> Host<'a> {
         auto_resume_warnings: bool,
     ) -> Option<Result<ResumeSignal, String>> {
         if effect.is_warning() {
-            if let Some(handler) = self.warning_handler.as_mut() {
+            if let Some(handler) = self.handlers.warning.as_mut() {
                 Some(handler(effect))
             } else if auto_resume_warnings {
                 Some(Ok(ResumeSignal::Value(Data::Unit)))
@@ -385,14 +385,14 @@ impl<'a> Host<'a> {
                 None
             }
         } else if effect.is_condition() {
-            for handler in self.condition_handlers.iter_mut() {
+            for handler in self.handlers.conditions.iter_mut() {
                 if let Some(res) = handler(effect) {
                     return Some(res);
                 }
             }
             None
         } else {
-            if let Some(handler) = self.named_effect_handlers.get_mut(effect.name()) {
+            if let Some(handler) = self.handlers.named.get_mut(effect.name()) {
                 if let Some(res) = handler(effect) {
                     return Some(res);
                 }
@@ -401,7 +401,7 @@ impl<'a> Host<'a> {
             if let Some(res) = self.dispatch_builtin_stream_and_term(effect) {
                 return Some(res);
             }
-            for handler in self.fallback_effect_handlers.iter_mut() {
+            for handler in self.handlers.fallback.iter_mut() {
                 if let Some(res) = handler(effect) {
                     return Some(res);
                 }
@@ -479,7 +479,7 @@ impl<'a> Host<'a> {
                     let par_failure_kind: Option<&'static str> = None;
 
                     if outcome.is_none()
-                        && self.exit_registered
+                        && self.caps.exit
                         && effect.id() == crate::common::effect::EXIT_EFFECT_ID
                     {
                         if let Some(Exit(raw_code)) =
@@ -631,7 +631,7 @@ impl<'a> Host<'a> {
                         None => async_handler(effect.clone()).await,
                     };
                     if outcome.is_none()
-                        && self.exit_registered
+                        && self.caps.exit
                         && effect.id() == crate::common::effect::EXIT_EFFECT_ID
                     {
                         if let Some(Exit(raw_code)) =

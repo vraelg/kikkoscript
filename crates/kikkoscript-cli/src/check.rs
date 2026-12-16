@@ -2,9 +2,8 @@ use std::path::PathBuf;
 
 use kikkoscript::{
     analyze_document,
-    compiler::syntax::Syntax,
     inspect::{lint_module_with_prelude, DiagnosticInfo},
-    typecheck_module_with_prelude, typecheck_with_prelude, Source,
+    typecheck_module_with_prelude, typecheck_with_prelude, Source, Syntax,
 };
 
 use crate::{deps, manifest::Manifest};
@@ -60,7 +59,7 @@ fn run_check(path: &PathBuf, strict_effects: bool) -> Result<CheckSuccess, Check
                     "Strict effects check failed: unhandled top-level effect(s): {}",
                     unhandled.join(", ")
                 ),
-                &kikkoscript::common::span::Span::point(&source_for_err, 0),
+                &kikkoscript::common::Span::point(&source_for_err, 0),
             )));
         }
     }

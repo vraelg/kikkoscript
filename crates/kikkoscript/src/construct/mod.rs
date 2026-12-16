@@ -1,4 +1,4 @@
-pub mod scope;
-pub mod symbol;
-pub mod token;
-pub mod tree;
+pub(crate) mod scope;
+pub(crate) mod symbol;
+pub(crate) mod token;
+pub(crate) mod tree;

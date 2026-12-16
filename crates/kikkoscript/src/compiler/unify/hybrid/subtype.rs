@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        span::Span,
-        ty::{EffectRow, FieldRow, SingletonTy, Ty, VarKind},
+        Span,
+        EffectRow, FieldRow, SingletonTy, Ty, VarKind,
     },
     compat::*,
     compiler::{
@@ -20,7 +20,7 @@ impl Unifier {
     /// must be permitted by `e2`, without mutating closed source rows (`{} <: <Ask>`
     /// and `<Eff-A> <: <Eff-A, Eff-B>` hold with zero mutation).
     ///
-    /// When `self.strict_effect_match` is set (Pass 1 of union candidate search),
+    /// When `self.effects.strict_effect_match` is set (Pass 1 of union candidate search),
     /// rejects any match that would pollute an open `e1` row with extra effects
     /// from `e2`.
     pub(in crate::compiler::unify) fn check_effect_subtype(
@@ -31,18 +31,18 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (tags1, tail1) = self.flatten_effect_row(e1);
         let (tags2, tail2) = self.flatten_effect_row(e2);
-        let only1: BTreeSet<crate::common::ty::EffectTag> = tags1
+        let only1: BTreeSet<crate::common::EffectTag> = tags1
             .iter()
             .filter(|t| !t.is_subsumed_by(&tags2))
             .cloned()
             .collect();
-        let only2: BTreeSet<crate::common::ty::EffectTag> = tags2
+        let only2: BTreeSet<crate::common::EffectTag> = tags2
             .iter()
             .filter(|t| !t.is_subsumed_by(&tags1))
             .cloned()
             .collect();
 
-        let eff_err = |missing: &BTreeSet<crate::common::ty::EffectTag>| -> Syntax {
+        let eff_err = |missing: &BTreeSet<crate::common::EffectTag>| -> Syntax {
             let names: Vec<&str> = missing.iter().map(|t| t.name.as_str()).collect();
             Syntax::error(
                 &format!(
@@ -53,7 +53,7 @@ impl Unifier {
             )
         };
 
-        if self.strict_effect_match {
+        if self.effects.strict_effect_match {
             if !only1.is_empty() {
                 return Err(eff_err(&only1));
             }
@@ -86,8 +86,8 @@ impl Unifier {
                     Ok(())
                 } else {
                     let v2_lvl = self.row_level(v2);
-                    let fresh_id = crate::common::ty::RowVarId(self.row_vars.len());
-                    self.row_vars
+                    let fresh_id = crate::common::RowVarId(self.arena.row_vars.len());
+                    self.arena.row_vars
                         .push(RowVarState::UnboundEffect { level: v2_lvl });
                     self.set_row_var(
                         v2,
@@ -156,7 +156,7 @@ impl Unifier {
             }
             _ => String::new(),
         };
-        if let Some(ref ctx) = self.intersection_arm_ctx {
+        if let Some(ref ctx) = self.trackers.intersection_arm_ctx {
             let input_label = match (&ctx.param_name, &ctx.active_input) {
                 (Some(name), Some(inp)) => format!("`{} : {}`", name, self.resolve_ty(inp)),
                 (None, Some(inp)) => format!("`{}`", self.resolve_ty(inp)),
@@ -236,22 +236,22 @@ impl Unifier {
         expected: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        self.unify_steps += 1;
-        if self.unify_steps > MAX_UNIFY_STEPS {
+        self.limits.unify_steps += 1;
+        if self.limits.unify_steps > MAX_UNIFY_STEPS {
             return Err(Syntax::error(
                 "Type inference exceeded unification complexity limit while checking union subtype",
                 span,
             ));
         }
-        if self.hybrid_subtype_depth >= MAX_HYBRID_SUBTYPE_DEPTH {
+        if self.limits.hybrid_subtype_depth >= MAX_HYBRID_SUBTYPE_DEPTH {
             return Err(Syntax::error(
                 "Union subtyping exceeded maximum recursion depth",
                 span,
             ));
         }
-        self.hybrid_subtype_depth += 1;
+        self.limits.hybrid_subtype_depth += 1;
         let res = self.check_subtype_inner(actual, expected, span);
-        self.hybrid_subtype_depth -= 1;
+        self.limits.hybrid_subtype_depth -= 1;
         res
     }
 
@@ -261,7 +261,7 @@ impl Unifier {
         expected: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if !self.strict_effect_match
+        if !self.effects.strict_effect_match
             && !self.ty_needs_bidirectional(actual)
             && !self.ty_needs_bidirectional(expected)
         {
@@ -406,20 +406,20 @@ impl Unifier {
                 if let Ty::Var(_) = lhs {
                     return self.unify(&lhs, &Ty::Union(rhs_members), span);
                 }
-                if self.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
+                if self.limits.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
                     return Err(Syntax::error(
                         "Union subtyping exceeded maximum backtracking depth",
                         span,
                     ));
                 }
-                self.hybrid_backtrack_depth += 1;
-                let prev_strict = self.strict_effect_match;
+                self.limits.hybrid_backtrack_depth += 1;
+                let prev_strict = self.effects.strict_effect_match;
                 let mut matched = false;
                 let mut budget_err: Option<Syntax> = None;
 
                 let passes: &[bool] = if prev_strict { &[true] } else { &[true, false] };
                 'passes: for &strict_pass in passes {
-                    self.strict_effect_match = strict_pass;
+                    self.effects.strict_effect_match = strict_pass;
                     for candidate in &rhs_members {
                         let mark = self.begin_trail();
                         match self.check_subtype(&lhs, candidate, span) {
@@ -438,8 +438,8 @@ impl Unifier {
                         }
                     }
                 }
-                self.strict_effect_match = prev_strict;
-                self.hybrid_backtrack_depth -= 1;
+                self.effects.strict_effect_match = prev_strict;
+                self.limits.hybrid_backtrack_depth -= 1;
                 if let Some(err) = budget_err {
                     return Err(err);
                 }
@@ -453,7 +453,7 @@ impl Unifier {
                     if matches!(residual, Ty::Never) {
                         return Ok(());
                     }
-                    if self.intersection_arm_ctx.is_some() {
+                    if self.trackers.intersection_arm_ctx.is_some() {
                         return Err(self.format_set_mismatch(&res_lhs, &res_rhs, span));
                     }
                     let extra = if residual != res_lhs {
@@ -617,7 +617,7 @@ impl Unifier {
     /// would falsely treat `Sink Int` as a subtype of `Sink (Int | String)`.
     fn adt_param_variances(&self, adt_name: &str) -> Vec<Variance> {
         let mut table: HashMap<String, Vec<Variance>> = HashMap::new();
-        for (name, def) in &self.type_defs {
+        for (name, def) in &self.scopes.type_defs {
             match def {
                 TypeDef::Adt(adt) => {
                     table.insert(name.clone(), vec![Variance::Bivariant; adt.param_count]);
@@ -643,7 +643,7 @@ impl Unifier {
         let max_iters = table.len().saturating_mul(4).saturating_add(4);
         for _ in 0..max_iters {
             let mut changed = false;
-            for (name, def) in &self.type_defs {
+            for (name, def) in &self.scopes.type_defs {
                 let next = match def {
                     TypeDef::Adt(adt) => {
                         let mut v = vec![Variance::Bivariant; adt.param_count];
@@ -786,7 +786,7 @@ impl Unifier {
                 );
                 self.collect_portable_type_expr_variance(ret, polarity, table, out, depth + 1);
             }
-            PortableTypeExpr::Named(name, args) => match self.type_defs.get(name) {
+            PortableTypeExpr::Named(name, args) => match self.scopes.type_defs.get(name) {
                 Some(TypeDef::Adt(_))
                 | Some(TypeDef::Alias { is_opaque: true, .. })
                 | Some(TypeDef::Contract { is_opaque: true, .. }) => {

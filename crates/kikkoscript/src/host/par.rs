@@ -1,10 +1,10 @@
 use crate::{
     common::{
-        closure::Closure,
-        data::Data,
-        inject::Inject,
-        source::Source,
-        span::Span,
+        Closure,
+        Data,
+        Inject,
+        Source,
+        Span,
         EffectType,
     },
     compat::*,
@@ -60,7 +60,7 @@ impl<'a> Host<'a> {
     /// `std::thread::available_parallelism()`.
     pub fn with_max_parallel_threads(mut self, max_threads: usize) -> Self {
         let clamped = max_threads.max(1);
-        self.max_parallel_threads = Some(clamped);
+        self.sandbox.max_parallel_threads = Some(clamped);
         self.par_policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -84,7 +84,7 @@ impl<'a> Host<'a> {
         let policy = Arc::clone(&self.par_policy);
         // Gate strictly on `PAR_MAP_EFFECT_ID` so user-declared `effect Par-Map`
         // can never hijack `Host::with_par()` or violate static return-type soundness.
-        self.named_effect_handlers.insert(
+        self.handlers.named.insert(
             ParMap::NAME,
             Box::new(move |effect| {
                 if effect.id() != crate::common::effect::PAR_MAP_EFFECT_ID {
@@ -110,7 +110,8 @@ impl<'a> Host<'a> {
                     eff_steps,
                     eff_mem,
                 );
-                if let Ok(mut guard) = policy.lock() {
+                {
+                    let mut guard = policy.lock().unwrap_or_else(|e| e.into_inner());
                     guard.consumed_steps = guard.consumed_steps.saturating_add(used_steps);
                     guard.consumed_bytes = guard.consumed_bytes.saturating_add(used_bytes);
                     guard.failure_kind = match &res {
@@ -146,7 +147,7 @@ impl<'a> Host<'a> {
         func: &Data,
         inputs: Vec<A>,
     ) -> Result<Vec<R>, HostError> {
-        let max_threads = self.max_parallel_threads.unwrap_or_else(|| {
+        let max_threads = self.sandbox.max_parallel_threads.unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
@@ -166,9 +167,9 @@ impl<'a> Host<'a> {
             func,
             inputs,
             max_threads,
-            self.max_frames,
-            self.step_budget,
-            self.memory_budget,
+            self.sandbox.max_frames,
+            self.sandbox.step_budget,
+            self.sandbox.memory_budget,
         )
     }
 
@@ -181,7 +182,7 @@ impl<'a> Host<'a> {
 /// scalars inline so large pure inputs (e.g. 100,000+ integers) and shared DAGs
 /// pass cleanly while pathological graphs still fail closed.
 fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
-    use crate::common::{closure::Upvalue, sync::lock_unpoisoned};
+    use crate::common::{Upvalue, sync::lock_unpoisoned};
 
     const MAX_VISITS: usize = 250_000;
     let mut visited_heaps: HashSet<(u8, usize, usize)> = HashSet::new();
@@ -358,7 +359,7 @@ fn charge_shared_data_bytes(
     shared_mem: &std::sync::atomic::AtomicUsize,
 ) -> Result<(), HostError> {
     use crate::common::{
-        closure::{Upvalue, UpvalueCell},
+        Upvalue, UpvalueCell,
         sync::lock_unpoisoned,
     };
     use std::sync::atomic::Ordering;
@@ -399,7 +400,7 @@ fn charge_shared_data_bytes(
             Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
             Data::Kind(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),
             Data::Rat(_) => {
-                bytes = bytes.saturating_add(core::mem::size_of::<crate::common::rat::Rat>())
+                bytes = bytes.saturating_add(core::mem::size_of::<crate::common::Rat>())
             }
             Data::UserData(_) | Data::HostFn(_) => bytes = bytes.saturating_add(64),
             Data::Closure(c) => {

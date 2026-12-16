@@ -1,9 +1,9 @@
 use crate::{
     common::{
-        data::Builtin,
-        lit::Lit,
-        span::{Span, Spanned},
-        ty::{EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, TyVarId, VarKind},
+        Builtin,
+        Lit,
+        Span, Spanned,
+        EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -42,7 +42,7 @@ impl Unifier {
                     Lit::Decimal(_) => {
                         let ty = self.fresh_ty_var(VarKind::Fractional);
                         if let Ty::Var(id) = ty {
-                            self.decimal_lit_vars.push((span.key(), id));
+                            self.trackers.decimal_lit_vars.push((span.key(), id));
                         }
                         ty
                     }
@@ -52,8 +52,9 @@ impl Unifier {
                 }),
 
                 Base::Symbol(sym) => {
-                    let scheme = self.env.get(sym).cloned().ok_or_else(|| {
+                    let scheme = self.scopes.env.get(sym).cloned().ok_or_else(|| {
                         let name = self
+                            .scopes
                             .symbol_names
                             .get(sym)
                             .map(String::as_str)
@@ -84,7 +85,7 @@ impl Unifier {
                                     self.contract_chain_for_portable_type_expr(&payload_te, true);
                                 if !checks.is_empty() {
                                     self.add_effect_tag(&fn_eff, EffectTag::condition(), span)?;
-                                    self.trait_plan
+                                    self.traits.trait_plan
                                         .contract_ctor_fn_sites
                                         .insert(span.key(), (name.clone(), checks));
                                 }
@@ -238,7 +239,7 @@ impl Unifier {
                     let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
                     if !checks.is_empty() {
                         self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
-                        self.trait_plan
+                        self.traits.trait_plan
                             .contract_ascribe_sites
                             .insert(span.key(), checks);
                     }
@@ -311,7 +312,7 @@ impl Unifier {
                 Ok(Ty::Unit)
             }
         };
-        if let (Ok(ref ty), Some(ref mut st)) = (&res, &mut self.side_table) {
+        if let (Ok(ref ty), Some(ref mut st)) = (&res, &mut self.trackers.side_table) {
             st.expr_types.insert(span.key(), ty.clone());
         }
         res
@@ -375,7 +376,7 @@ impl Unifier {
         }
         if !checks.is_empty() {
             self.add_effect_tag(eff, EffectTag::condition(), span)?;
-            self.trait_plan
+            self.traits.trait_plan
                 .contract_ascribe_sites
                 .insert(span.key(), checks);
         }
@@ -439,7 +440,7 @@ impl Unifier {
         }
         if !checks.is_empty() {
             self.add_effect_tag(eff, EffectTag::condition(), span)?;
-            self.trait_plan
+            self.traits.trait_plan
                 .contract_ascribe_sites
                 .insert(span.key(), checks);
         }
@@ -457,7 +458,7 @@ impl Unifier {
         // Preserve polymorphic schemes (and trait constraints) when projecting
         // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
         if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
-            if let Some(ref mut st) = self.side_table {
+            if let Some(ref mut st) = self.trackers.side_table {
                 st.field_resolutions.insert(
                     span.key(),
                     super::RawFieldResolution::ModuleExport {
@@ -473,10 +474,10 @@ impl Unifier {
             for &(id, kind) in &scheme.ty_vars {
                 ty_subst.insert(id, self.fresh_ty_var(kind));
             }
-            let mut row_subst: HashMap<crate::common::ty::RowVarId, crate::common::ty::RowVarId> =
+            let mut row_subst: HashMap<crate::common::RowVarId, crate::common::RowVarId> =
                 HashMap::new();
             for &rv in &scheme.row_vars {
-                let fresh = match self.row_vars[rv.0] {
+                let fresh = match self.arena.row_vars[rv.0] {
                     super::RowVarState::UnboundField { .. }
                     | super::RowVarState::LinkField(_)
                     | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
@@ -497,7 +498,7 @@ impl Unifier {
                             )
                         })?;
                     if let super::RowVarState::UnboundField { level, lacks, .. } =
-                        self.row_vars[fresh_rv.0].clone()
+                        self.arena.row_vars[fresh_rv.0].clone()
                     {
                         self.set_row_var(
                             fresh_rv,
@@ -516,7 +517,7 @@ impl Unifier {
                         level,
                         homogeneous,
                         lacks: mut existing,
-                    } = self.row_vars[fresh_rv.0].clone()
+                    } = self.arena.row_vars[fresh_rv.0].clone()
                     {
                         existing.extend(lacks.iter().cloned());
                         self.set_row_var(
@@ -553,7 +554,7 @@ impl Unifier {
                     span.clone(),
                     Some(method_name.clone()),
                 );
-                self.trait_plan
+                self.traits.trait_plan
                     .field_method_sites
                     .insert(field_key, (method_name, super::DictExpr::Deferred(cid)));
             } else {
@@ -570,7 +571,7 @@ impl Unifier {
                     );
                     args.push(super::DictExpr::Deferred(cid));
                 }
-                self.trait_plan.field_call_sites.insert(field_key, args);
+                self.traits.trait_plan.field_call_sites.insert(field_key, args);
             }
             return Ok(inst_ty);
         }
@@ -583,9 +584,9 @@ impl Unifier {
             tail: Box::new(tail),
         });
         self.unify(&rec_ty, &expected, span)?;
-        self.field_access_sites
+        self.trackers.field_access_sites
             .push((span.key(), rec_ty, field.to_string()));
-        if let Some(ref mut st) = self.side_table {
+        if let Some(ref mut st) = self.trackers.side_table {
             st.field_resolutions.insert(
                 span.key(),
                 super::RawFieldResolution::RecordField {
@@ -625,9 +626,9 @@ impl Unifier {
                             _ => {}
                         }
                     }
-                    self.type_defs.insert(local_name.clone(), imported_def);
+                    self.scopes.type_defs.insert(local_name.clone(), imported_def);
                     for (ctor, _adt) in ctors {
-                        self.ctor_to_adt.insert(ctor.clone(), local_name.clone());
+                        self.scopes.ctor_to_adt.insert(ctor.clone(), local_name.clone());
                     }
                 }
             }
@@ -657,7 +658,7 @@ impl Unifier {
 
     pub(super) fn lookup_module_exports(&self, rec: &Spanned<SST>) -> Option<&super::ModuleExports> {
         let (root_sym, segs) = Self::extract_module_path(&rec.item)?;
-        let mut cur = self.modules.get(&root_sym)?;
+        let mut cur = self.scopes.modules.get(&root_sym)?;
         for seg in &segs {
             cur = cur.nested.get(seg)?;
         }
@@ -676,17 +677,17 @@ impl Unifier {
     }
 
     pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str, span: &Span) {
-        if let Some(existing) = self.env.get(&sym) {
+        if let Some(existing) = self.scopes.env.get(&sym) {
             if let Ty::EffectHandle { tag, .. } = &existing.ty {
-                self.effect_tags_by_name.insert(name.to_string(), tag.clone());
+                self.effects.effect_tags_by_name.insert(name.to_string(), tag.clone());
             }
             return;
         }
         let tag = self.fresh_effect_tag(name.to_string());
-        if let Some(scope) = self.effect_scope_stack.last_mut() {
+        if let Some(scope) = self.effects.effect_scope_stack.last_mut() {
             scope.push(tag.clone());
         }
-        self.effect_tags_by_name
+        self.effects.effect_tags_by_name
             .entry(name.to_string())
             .or_insert_with(|| tag.clone());
         let is_builtin = span.source().is_builtin_std();
@@ -694,7 +695,7 @@ impl Unifier {
         if is_std_par {
             // `std.par`'s `Par-Map` is parametrically polymorphic with a strictly
             // pure callback: `forall a b. ((a -> b), [a]) -> [b]`.
-            self.level += 1;
+            self.arena.level += 1;
             let a = self.fresh_ty_var(VarKind::Any);
             let b = self.fresh_ty_var(VarKind::Any);
             let eff_ty = Ty::EffectHandle {
@@ -709,16 +710,16 @@ impl Unifier {
                 ])),
                 ret: Box::new(Ty::List(Box::new(b))),
             };
-            self.level -= 1;
+            self.arena.level -= 1;
             let scheme = self.generalize_unbounded(&eff_ty);
-            self.poly_effect_schemes.insert(tag, scheme.clone());
-            self.env.insert(sym, scheme);
+            self.effects.poly_effect_schemes.insert(tag, scheme.clone());
+            self.scopes.env.insert(sym, scheme);
             return;
         }
         let arg = self.fresh_ty_var(VarKind::Any);
         let ret = self.fresh_ty_var(VarKind::Any);
         if !is_builtin {
-            self.effect_tag_handles
+            self.effects.effect_tag_handles
                 .insert(tag.clone(), (arg.clone(), ret.clone(), span.clone()));
         }
         let eff_ty = Ty::EffectHandle {
@@ -726,7 +727,7 @@ impl Unifier {
             arg: Box::new(arg),
             ret: Box::new(ret),
         };
-        self.env.insert(sym, Scheme::mono(eff_ty));
+        self.scopes.env.insert(sym, Scheme::mono(eff_ty));
     }
 
     pub(super) fn infer_block(
@@ -738,22 +739,22 @@ impl Unifier {
         if stmts.is_empty() {
             return Ok(Ty::Unit);
         }
-        let is_root = core::mem::replace(&mut self.in_root_block, false);
-        let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.mutable_symbols.is_empty() {
-            self.mutable_symbols
+        let is_root = core::mem::replace(&mut self.effects.in_root_block, false);
+        let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.scopes.mutable_symbols.is_empty() {
+            self.scopes.mutable_symbols
                 .iter()
-                .filter(|s| self.env.contains_key(s))
+                .filter(|s| self.scopes.env.contains_key(s))
                 .copied()
                 .collect()
         } else {
             Vec::new()
         };
         if !is_root {
-            self.effect_scope_stack.push(Vec::new());
+            self.effects.effect_scope_stack.push(Vec::new());
         }
         let res = self.infer_block_inner(stmts, eff);
         let local_tags = if !is_root {
-            self.effect_scope_stack.pop().unwrap_or_default()
+            self.effects.effect_scope_stack.pop().unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -831,10 +832,10 @@ impl Unifier {
 
         if !forward_syms.is_empty() {
             forward_group_active = true;
-            self.level += 1;
+            self.arena.level += 1;
             for &sym in &forward_syms {
                 let placeholder = self.fresh_ty_var(VarKind::Any);
-                self.env.insert(sym, Scheme::mono(placeholder));
+                self.scopes.env.insert(sym, Scheme::mono(placeholder));
             }
         }
 
@@ -844,7 +845,7 @@ impl Unifier {
                 if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
                     if let Some(sym) = single_pattern_sym(&pat.item) {
                         if forward_syms.remove(&sym) {
-                            let existing = self.env[&sym].ty.clone();
+                            let existing = self.scopes.env[&sym].ty.clone();
                             let rhs_ty = if let Pattern::Typed(_, ann) = &pat.item {
                                 self.push_ann_scope(HashMap::new());
                                 let ann_ty = self.resolve_type_expr(ann);
@@ -866,7 +867,7 @@ impl Unifier {
                                 let checks = self.contract_chain_for_type_expr(&ann.item, true);
                                 if !checks.is_empty() {
                                     self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
-                                    self.trait_plan
+                                    self.traits.trait_plan
                                         .contract_assign_sites
                                         .insert(pat.span.key(), checks);
                                 }
@@ -877,29 +878,29 @@ impl Unifier {
                             };
                             self.unify(&existing, &rhs_ty, &stmt.span)?;
                             if pat.span.source().is_builtin_std() {
-                                if let Some(name) = self.symbol_names.get(&sym).map(|s| s.as_str())
+                                if let Some(name) = self.scopes.symbol_names.get(&sym).map(|s| s.as_str())
                                 {
                                     if name == "not" {
-                                        self.prelude_not_sym = Some(sym);
+                                        self.scopes.prelude_not_sym = Some(sym);
                                     } else if name == "std" {
-                                        self.std_root_sym = Some(sym);
+                                        self.scopes.std_root_sym = Some(sym);
                                     }
                                 }
                             }
-                            if is_non_expansive(expr, &self.mutable_symbols)
-                                && !self.mutable_symbols.contains(&sym)
+                            if is_non_expansive(expr, &self.scopes.mutable_symbols)
+                                && !self.scopes.mutable_symbols.contains(&sym)
                             {
                                 forward_pending_gen.push((sym, existing));
                             } else {
-                                self.clamp_levels(&existing, self.level - 1);
+                                self.clamp_levels(&existing, self.arena.level - 1);
                             }
                             remaining_forward_defs -= 1;
                             if remaining_forward_defs == 0 {
-                                self.level -= 1;
+                                self.arena.level -= 1;
                                 forward_group_active = false;
                                 for (gsym, gty) in forward_pending_gen.drain(..) {
                                     let scheme = self.generalize_checked(&gty, &stmt.span)?;
-                                    self.env.insert(gsym, scheme);
+                                    self.scopes.env.insert(gsym, scheme);
                                 }
                             }
                             last_ty = Ty::Unit;
@@ -913,7 +914,7 @@ impl Unifier {
         }
 
         if forward_group_active {
-            self.level -= 1;
+            self.arena.level -= 1;
         }
 
         Ok(last_ty)
@@ -956,33 +957,33 @@ impl Unifier {
                                 .map(|b| b.trait_name.clone())
                                 .collect();
                             if let Ty::EffectHandle { ref tag, .. } = scheme.ty {
-                                self.effect_tags_by_name
+                                self.effects.effect_tags_by_name
                                     .insert(field.clone(), tag.clone());
                             }
-                            self.env.insert(local_sym, scheme);
+                            self.scopes.env.insert(local_sym, scheme);
                             if self.is_std_map_module_expr(expr) {
                                 match field.as_str() {
                                     "map-get-in" => {
-                                        self.std_map_path_fns.insert(local_sym, 1);
+                                        self.scopes.std_map_path_fns.insert(local_sym, 1);
                                     }
                                     "map-assoc-in" => {
-                                        self.std_map_path_fns.insert(local_sym, 2);
+                                        self.scopes.std_map_path_fns.insert(local_sym, 2);
                                     }
                                     "map-update-in" => {
-                                        self.std_map_path_fns.insert(local_sym, 3);
+                                        self.scopes.std_map_path_fns.insert(local_sym, 3);
                                     }
                                     _ => {}
                                 }
                             }
                             if let Some(tdef) = mt.traits.get(field) {
-                                self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                self.traits.trait_defs.insert(tdef.name.clone(), tdef.clone());
                                 imported_trait_names.insert(tdef.name.clone());
                             }
                             if let Some((tname, mname)) = mt.method_to_trait.get(field) {
                                 if let Some(tdef) = mt.traits.get(tname) {
-                                    self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                    self.traits.trait_defs.insert(tdef.name.clone(), tdef.clone());
                                 }
-                                self.trait_method_syms
+                                self.traits.trait_method_syms
                                     .insert(local_sym, (tname.clone(), mname.clone()));
                                 imported_trait_names.insert(tname.clone());
                             }
@@ -991,7 +992,7 @@ impl Unifier {
                             // bound traits into scope so callers can use it without extra boilerplate.
                             for bname in &bound_trait_names {
                                 if let Some(tdef) = mt.traits.get(bname) {
-                                    self.trait_defs.insert(tdef.name.clone(), tdef.clone());
+                                    self.traits.trait_defs.insert(tdef.name.clone(), tdef.clone());
                                 }
                                 imported_trait_names.insert(bname.clone());
                             }
@@ -1002,7 +1003,7 @@ impl Unifier {
                             }
                             // Propagate arbitrary-depth nested submodule exports if imported.
                             if let Some(sub_mod) = mod_exports.nested.get(field) {
-                                self.modules.insert(local_sym, sub_mod.clone());
+                                self.scopes.modules.insert(local_sym, sub_mod.clone());
                             }
                         }
                     }
@@ -1025,7 +1026,7 @@ impl Unifier {
                             access,
                             ..imp.clone()
                         };
-                        let same_origin = self.impl_defs.iter().any(|e| {
+                        let same_origin = self.traits.impl_defs.iter().any(|e| {
                             e.trait_name == imported_imp.trait_name
                                 && if imported_imp.origin.0
                                     != crate::compiler::interface::ModuleId::LOCAL
@@ -1040,7 +1041,7 @@ impl Unifier {
                         if same_origin {
                             continue;
                         }
-                        for existing in &self.impl_defs {
+                        for existing in &self.traits.impl_defs {
                             if existing.trait_name == imported_imp.trait_name
                                 && super::traits::impl_targets_overlap(
                                     &existing.target_template,
@@ -1059,7 +1060,7 @@ impl Unifier {
                                 ));
                             }
                         }
-                        self.impl_defs.push(imported_imp);
+                        self.traits.impl_defs.push(imported_imp);
                     }
                     // Propagate module-exported boundary contract access paths ONLY
                     // for contract checker fields explicitly bound by this import
@@ -1075,7 +1076,7 @@ impl Unifier {
                                 segs,
                                 field_name.clone(),
                             );
-                            match self.type_defs.get_mut(cname) {
+                            match self.scopes.type_defs.get_mut(cname) {
                                 Some(super::TypeDef::Contract { check_access, .. }) => {
                                     *check_access = access;
                                 }
@@ -1105,7 +1106,7 @@ impl Unifier {
         };
         if let Some((sym, ty_ann)) = single_sym_and_ann {
             // Re-assignment of an existing `mut` variable (`x := expr`).
-            if let Some(existing) = self.env.get(&sym).cloned() {
+            if let Some(existing) = self.scopes.env.get(&sym).cloned() {
                 if self.ty_contains_union(&existing.ty) {
                     self.check_expr(expr, &existing.ty, eff)?;
                     if let Some(ann) = ty_ann {
@@ -1121,6 +1122,7 @@ impl Unifier {
                     self.unify(&existing.ty, &rhs_ty, &pat.span)?;
                 }
                 let mut checks = self
+                    .scopes
                     .mut_sym_contracts
                     .get(&sym)
                     .cloned()
@@ -1134,14 +1136,14 @@ impl Unifier {
                 }
                 if !checks.is_empty() {
                     self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
-                    self.trait_plan
+                    self.traits.trait_plan
                         .contract_assign_sites
                         .insert(pat.span.key(), checks);
                 }
                 return Ok(());
             }
 
-            let is_mut = self.mutable_symbols.contains(&sym);
+            let is_mut = self.scopes.mutable_symbols.contains(&sym);
             // Preserve polymorphic schemes when re-binding a statically known
             // module field (`f = m.id`, synthetic prelude/dep rebinds, or REPL
             // wrapper `assert-eq = __repl_env.assert-eq`).
@@ -1154,25 +1156,25 @@ impl Unifier {
                             {
                                 if pat.span.source().is_builtin_std() {
                                     if let Some(name) =
-                                        self.symbol_names.get(&sym).map(|s| s.as_str())
+                                        self.scopes.symbol_names.get(&sym).map(|s| s.as_str())
                                     {
                                         if name == "not" {
-                                            self.prelude_not_sym = Some(sym);
+                                            self.scopes.prelude_not_sym = Some(sym);
                                         } else if name == "std" {
-                                            self.std_root_sym = Some(sym);
+                                            self.scopes.std_root_sym = Some(sym);
                                         }
                                     }
                                 }
                                 if let Some((tname, mname)) =
                                     mod_exports.traits.method_to_trait.get(field)
                                 {
-                                    self.trait_method_syms
+                                    self.traits.trait_method_syms
                                         .insert(sym, (tname.clone(), mname.clone()));
                                 }
                                 if let Some(sub) = mod_exports.nested.get(field) {
-                                    self.modules.insert(sym, sub.clone());
+                                    self.scopes.modules.insert(sym, sub.clone());
                                 }
-                                self.env.insert(sym, field_scheme);
+                                self.scopes.env.insert(sym, field_scheme);
                                 return Ok(());
                             }
                         }
@@ -1184,7 +1186,7 @@ impl Unifier {
                 .unwrap_or_default();
             let non_exp = !is_mut
                 && assign_contract_checks.is_empty()
-                && is_non_expansive(expr, &self.mutable_symbols);
+                && is_non_expansive(expr, &self.scopes.mutable_symbols);
 
             // Check for direct self-recursion (`f = pat -> ... f ...`).
             let mut rhs_refs = HashSet::new();
@@ -1192,7 +1194,7 @@ impl Unifier {
             let is_self_rec = rhs_refs.contains(&sym);
 
             if non_exp {
-                self.level += 1;
+                self.arena.level += 1;
             }
             self.push_ann_scope(HashMap::new());
             let (ann_spec, explicit_bounds) = match ty_ann {
@@ -1202,15 +1204,16 @@ impl Unifier {
                 }
                 None => (None, Vec::new()),
             };
-            let prev_givens_len = self.given_dicts.len();
-            let mut explicit_bounds_with_syms: Vec<(crate::common::ty::TraitBound, UniqueSymbol)> =
+            let prev_givens_len = self.traits.given_dicts.len();
+            let mut explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)> =
                 Vec::with_capacity(explicit_bounds.len());
             for bound in &explicit_bounds {
-                let p_sym = UniqueSymbol(self.next_synthetic_sym);
-                self.next_synthetic_sym += 1;
+                let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
+                self.traits.next_synthetic_sym += 1;
                 let given_eff = if let Some(ev) = bound.eff_var {
                     Some(EffectRow::Var(ev))
                 } else if self
+                    .traits
                     .trait_defs
                     .get(&bound.trait_name)
                     .is_some_and(|td| td.has_effect_param)
@@ -1220,21 +1223,21 @@ impl Unifier {
                     None
                 };
                 explicit_bounds_with_syms.push((bound.clone(), p_sym));
-                self.given_dicts.push(super::GivenDict {
+                self.traits.given_dicts.push(super::GivenDict {
                     trait_name: bound.trait_name.clone(),
                     target_ty: bound.target_ty(),
                     effect: given_eff,
                     expr: super::DictExpr::LocalParam(p_sym),
                 });
             }
-            self.wanted_stack.push(Vec::new());
+            self.traits.wanted_stack.push(Vec::new());
 
             let placeholder = if is_self_rec {
                 let v = ann_spec
                     .as_ref()
                     .map(|(t, _)| t.clone())
                     .unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
-                self.env.insert(sym, Scheme::mono(v.clone()));
+                self.scopes.env.insert(sym, Scheme::mono(v.clone()));
                 Some(v)
             } else {
                 None
@@ -1260,15 +1263,15 @@ impl Unifier {
             // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
             let infer_rhs_res: Result<(Ty, Option<super::ModuleExports>), Syntax> =
                 if let Some((target_ann, ann)) = bidirectional_target.as_ref() {
-                    let prev_spans = self.pending_inter_arm_spans.take();
+                    let prev_spans = self.trackers.pending_inter_arm_spans.take();
                     if let TypeExpr::Intersection(arm_exprs) = &ann.item {
-                        self.pending_inter_arm_spans =
+                        self.trackers.pending_inter_arm_spans =
                             Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
                     }
                     let res = self
                         .check_expr(expr, target_ann, eff)
                         .map(|()| (target_ann.clone(), None));
-                    self.pending_inter_arm_spans = prev_spans;
+                    self.trackers.pending_inter_arm_spans = prev_spans;
                     res
                 } else {
                     match &expr.item {
@@ -1287,15 +1290,15 @@ impl Unifier {
             let (rhs_ty, mod_exports_out) = match infer_rhs_res {
                 Ok(v) => v,
                 Err(err) => {
-                    self.given_dicts.truncate(prev_givens_len);
-                    self.wanted_stack.pop();
+                    self.traits.given_dicts.truncate(prev_givens_len);
+                    self.traits.wanted_stack.pop();
                     if non_exp {
-                        self.level -= 1;
+                        self.arena.level -= 1;
                     }
                     return Err(err);
                 }
             };
-            let rhs_wanted = self.wanted_stack.pop().unwrap_or_default();
+            let rhs_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
 
             let unify_res: Result<Ty, Syntax> = (|| {
                 let final_ty = if bidirectional_target.is_none() {
@@ -1321,9 +1324,9 @@ impl Unifier {
             let final_ty = match unify_res {
                 Ok(t) => t,
                 Err(err) => {
-                    self.given_dicts.truncate(prev_givens_len);
+                    self.traits.given_dicts.truncate(prev_givens_len);
                     if non_exp {
-                        self.level -= 1;
+                        self.arena.level -= 1;
                     }
                     return Err(err);
                 }
@@ -1333,11 +1336,11 @@ impl Unifier {
             let contract_res: Result<(), Syntax> = (|| {
                 if !assign_contract_checks.is_empty() {
                     self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
-                    self.trait_plan
+                    self.traits.trait_plan
                         .contract_assign_sites
                         .insert(pat.span.key(), assign_contract_checks.clone());
                     if is_mut {
-                        self.mut_sym_contracts.insert(sym, assign_contract_checks);
+                        self.scopes.mut_sym_contracts.insert(sym, assign_contract_checks);
                     }
                 }
                 if let Some(ann) = ty_ann {
@@ -1346,19 +1349,19 @@ impl Unifier {
                 Ok(())
             })();
             if let Err(err) = contract_res {
-                self.given_dicts.truncate(prev_givens_len);
+                self.traits.given_dicts.truncate(prev_givens_len);
                 if non_exp {
-                    self.level -= 1;
+                    self.arena.level -= 1;
                 }
                 return Err(err);
             }
 
             if non_exp {
-                self.level -= 1;
+                self.arena.level -= 1;
                 let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
                     Ok(s) => s,
                     Err(err) => {
-                        self.given_dicts.truncate(prev_givens_len);
+                        self.traits.given_dicts.truncate(prev_givens_len);
                         return Err(err);
                     }
                 };
@@ -1375,42 +1378,42 @@ impl Unifier {
                     explicit_opt,
                     false,
                 );
-                self.given_dicts.truncate(prev_givens_len);
+                self.traits.given_dicts.truncate(prev_givens_len);
                 scheme.trait_bounds = abstracted?;
-                self.env.insert(sym, scheme);
+                self.scopes.env.insert(sym, scheme);
             } else {
-                self.clamp_levels(&final_ty, self.level);
+                self.clamp_levels(&final_ty, self.arena.level);
                 let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
-                self.given_dicts.truncate(prev_givens_len);
+                self.traits.given_dicts.truncate(prev_givens_len);
                 let _ = res?;
-                self.env.insert(sym, Scheme::mono(final_ty));
+                self.scopes.env.insert(sym, Scheme::mono(final_ty));
             }
 
             if pat.span.source().is_builtin_std() {
-                if let Some(name) = self.symbol_names.get(&sym).map(|s| s.as_str()) {
+                if let Some(name) = self.scopes.symbol_names.get(&sym).map(|s| s.as_str()) {
                     if name == "not" {
-                        self.prelude_not_sym = Some(sym);
+                        self.scopes.prelude_not_sym = Some(sym);
                     } else if name == "std" {
-                        self.std_root_sym = Some(sym);
+                        self.scopes.std_root_sym = Some(sym);
                     }
                 }
             }
             if self.is_std_map_module_expr(expr) {
-                self.std_map_mod_syms.insert(sym);
+                self.scopes.std_map_mod_syms.insert(sym);
             }
             if let Some(exports) = mod_exports_out {
                 self.rebind_module_contracts_recursive(sym, &[], &exports);
-                self.modules.insert(sym, exports);
+                self.scopes.modules.insert(sym, exports);
             }
             return Ok(());
         }
 
         // Case 2: Compound pattern destructuring (`(a, b) = expr`, `(a, b): T = expr`,
         // `(a: Int | String, b) = expr`, `[h, ..t] = xs`, etc.).
-        let non_exp = is_non_expansive(expr, &self.mutable_symbols)
-            && !pattern_has_mut(&pat.item, &self.mutable_symbols);
+        let non_exp = is_non_expansive(expr, &self.scopes.mutable_symbols)
+            && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols);
         if non_exp {
-            self.level += 1;
+            self.arena.level += 1;
         }
         self.push_ann_scope(HashMap::new());
         let bind_outcome: Result<Vec<(UniqueSymbol, Ty)>, Syntax> = (|| {
@@ -1431,34 +1434,34 @@ impl Unifier {
             Ok(b) => b,
             Err(err) => {
                 if non_exp {
-                    self.level -= 1;
+                    self.arena.level -= 1;
                 }
                 return Err(err);
             }
         };
         if non_exp {
-            self.level -= 1;
+            self.arena.level -= 1;
             for (sym, ty) in bound {
                 let scheme = self.generalize_checked(&ty, &pat.span)?;
-                self.env.insert(sym, scheme);
+                self.scopes.env.insert(sym, scheme);
             }
         } else {
             for (sym, ty) in bound {
-                self.clamp_levels(&ty, self.level);
-                if let Some(existing) = self.env.get(&sym).cloned() {
+                self.clamp_levels(&ty, self.arena.level);
+                if let Some(existing) = self.scopes.env.get(&sym).cloned() {
                     if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
                     } else {
                         self.unify(&existing.ty, &ty, &pat.span)?;
                     }
-                    if let Some(checks) = self.mut_sym_contracts.get(&sym).cloned() {
+                    if let Some(checks) = self.scopes.mut_sym_contracts.get(&sym).cloned() {
                         if !checks.is_empty() {
                             self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
                             self.push_param_contract_checks(sym, &checks);
                         }
                     }
                 } else {
-                    self.env.insert(sym, Scheme::mono(ty));
+                    self.scopes.env.insert(sym, Scheme::mono(ty));
                 }
             }
         }
@@ -1475,7 +1478,7 @@ impl Unifier {
             return Err(err);
         }
         for (sym, ty) in bound {
-            self.env.insert(sym, Scheme::mono(ty));
+            self.scopes.env.insert(sym, Scheme::mono(ty));
         }
 
         let body_eff = self.fresh_effect_row();
@@ -1483,9 +1486,9 @@ impl Unifier {
             self.pop_ann_scope();
             return Err(err);
         }
-        let prev_root = core::mem::replace(&mut self.in_root_block, false);
+        let prev_root = core::mem::replace(&mut self.effects.in_root_block, false);
         let ret_ty = self.infer(&sl.body, &body_eff);
-        self.in_root_block = prev_root;
+        self.effects.in_root_block = prev_root;
         self.pop_ann_scope();
         let ret_ty = ret_ty?;
 
@@ -1506,7 +1509,7 @@ impl Unifier {
     ) {
         for (cname, (field_name, _kind)) in &exports.traits.contracts {
             let access = super::DictAccess::with_prefix(root_sym, prefix, field_name.clone());
-            match self.type_defs.get_mut(cname) {
+            match self.scopes.type_defs.get_mut(cname) {
                 Some(super::TypeDef::Contract { check_access, .. }) => {
                     *check_access = access;
                 }
@@ -1540,52 +1543,53 @@ impl Unifier {
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
     ) -> Result<(Ty, super::ModuleExports), Syntax> {
-        let prev_traits = self.trait_defs.clone();
-        let prev_impls_len = self.impl_defs.len();
-        let prev_type_defs = self.type_defs.clone();
-        let prev_ctor_to_adt = self.ctor_to_adt.clone();
-        self.local_declared_types_stack.push(HashSet::new());
-        self.wanted_stack.push(Vec::new());
-        let prev_root = core::mem::replace(&mut self.in_root_block, true);
+        let prev_traits = self.traits.trait_defs.clone();
+        let prev_impls_len = self.traits.impl_defs.len();
+        let prev_type_defs = self.scopes.type_defs.clone();
+        let prev_ctor_to_adt = self.scopes.ctor_to_adt.clone();
+        self.scopes.local_declared_types_stack.push(HashSet::new());
+        self.traits.wanted_stack.push(Vec::new());
+        let prev_root = core::mem::replace(&mut self.effects.in_root_block, true);
         let body_res = self.infer(&sm.body, eff);
-        self.in_root_block = prev_root;
-        let mod_wanted = self.wanted_stack.pop().unwrap_or_default();
-        let local_declared_types = self.local_declared_types_stack.pop().unwrap_or_default();
+        self.effects.in_root_block = prev_root;
+        let mod_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+        let local_declared_types = self.scopes.local_declared_types_stack.pop().unwrap_or_default();
         if let Err(err) = body_res {
-            self.trait_defs = prev_traits;
-            self.impl_defs.truncate(prev_impls_len);
-            self.type_defs = prev_type_defs;
-            self.ctor_to_adt = prev_ctor_to_adt;
+            self.traits.trait_defs = prev_traits;
+            self.traits.impl_defs.truncate(prev_impls_len);
+            self.scopes.type_defs = prev_type_defs;
+            self.scopes.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
         if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], &[], None, false) {
-            self.trait_defs = prev_traits;
-            self.impl_defs.truncate(prev_impls_len);
-            self.type_defs = prev_type_defs;
-            self.ctor_to_adt = prev_ctor_to_adt;
+            self.traits.trait_defs = prev_traits;
+            self.traits.impl_defs.truncate(prev_impls_len);
+            self.scopes.type_defs = prev_type_defs;
+            self.scopes.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
 
         let mut mod_traits = super::ModuleTraitExports::default();
-        for (tname, tdef) in &self.trait_defs {
+        for (tname, tdef) in &self.traits.trait_defs {
             if !prev_traits.contains_key(tname) {
                 mod_traits.traits.insert(tname.clone(), tdef.clone());
             }
         }
         let exported_name_set: HashSet<&str> = sm.exports.iter().map(|(n, _)| n.as_str()).collect();
         mod_traits.impls = self
+            .traits
             .impl_defs
             .split_off(prev_impls_len)
             .into_iter()
             .filter(|imp| exported_name_set.contains(imp.dict_field_name.as_str()))
             .collect();
-        self.trait_defs = prev_traits;
+        self.traits.trait_defs = prev_traits;
 
         // Seal EVERY `opaque type` declared inside this module (including names
         // shadowing prelude or outer-scope types like `Option` / `Result`), and
         // export boundary contract checker field names for external callers.
         for tname in &local_declared_types {
-            let Some(tdef) = self.type_defs.get_mut(tname) else {
+            let Some(tdef) = self.scopes.type_defs.get_mut(tname) else {
                 continue;
             };
             match tdef {
@@ -1635,6 +1639,7 @@ impl Unifier {
 
         for (name, unique) in &sm.exports {
             let scheme = self
+                .scopes
                 .env
                 .get(unique)
                 .cloned()
@@ -1642,12 +1647,12 @@ impl Unifier {
             let field_ty = self.instantiate(&scheme, &sm.body.span)?;
             record_fields.insert(name.clone(), field_ty);
             export_schemes.insert(name.clone(), scheme);
-            if let Some((tname, mname)) = self.trait_method_syms.get(unique) {
+            if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
                 mod_traits
                     .method_to_trait
                     .insert(name.clone(), (tname.clone(), mname.clone()));
             }
-            if let Some(sub) = self.modules.get(unique) {
+            if let Some(sub) = self.scopes.modules.get(unique) {
                 nested_modules.insert(name.clone(), sub.clone());
             }
         }
@@ -1668,7 +1673,7 @@ impl Unifier {
             let mut keep_local_types: HashSet<String> = HashSet::new();
             for (exported_name, local_name) in type_exports.iter() {
                 keep_local_types.insert(local_name.clone());
-                if let Some(tdef) = self.type_defs.get(local_name).cloned() {
+                if let Some(tdef) = self.scopes.type_defs.get(local_name).cloned() {
                     let ctors: Vec<(String, String)> = match &tdef {
                         super::TypeDef::Adt(adt) if !adt.sealed => adt
                             .constructors
@@ -1700,14 +1705,14 @@ impl Unifier {
                 }
                 if is_private || shadows_outer {
                     if let Some(old_def) = prev_type_defs.get(local_name) {
-                        self.type_defs.insert(local_name.clone(), old_def.clone());
+                        self.scopes.type_defs.insert(local_name.clone(), old_def.clone());
                     } else {
-                        self.type_defs.remove(local_name);
+                        self.scopes.type_defs.remove(local_name);
                     }
-                    self.ctor_to_adt.retain(|_, adt| adt != local_name);
+                    self.scopes.ctor_to_adt.retain(|_, adt| adt != local_name);
                     for (ctor, adt) in &prev_ctor_to_adt {
-                        if adt == local_name || !self.ctor_to_adt.contains_key(ctor) {
-                            self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                        if adt == local_name || !self.scopes.ctor_to_adt.contains_key(ctor) {
+                            self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
                         }
                     }
                 }
@@ -1716,7 +1721,7 @@ impl Unifier {
             // Inline `mod do ... end` without `@pub`: export all locally declared types
             // (already sealed above) and restore outer scope for any shadowed names.
             for tname in &local_declared_types {
-                if let Some(tdef) = self.type_defs.get(tname) {
+                if let Some(tdef) = self.scopes.type_defs.get(tname) {
                     let ctors: Vec<(String, String)> = match tdef {
                         super::TypeDef::Adt(adt) if !adt.sealed => adt
                             .constructors
@@ -1728,18 +1733,18 @@ impl Unifier {
                     mod_traits.types.insert(tname.clone(), (tdef.clone(), ctors));
                 }
                 if let Some(old_def) = prev_type_defs.get(tname) {
-                    self.type_defs.insert(tname.clone(), old_def.clone());
-                    self.ctor_to_adt.retain(|_, adt| adt != tname);
+                    self.scopes.type_defs.insert(tname.clone(), old_def.clone());
+                    self.scopes.ctor_to_adt.retain(|_, adt| adt != tname);
                     for (ctor, adt) in &prev_ctor_to_adt {
-                        if adt == tname || !self.ctor_to_adt.contains_key(ctor) {
-                            self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                        if adt == tname || !self.scopes.ctor_to_adt.contains_key(ctor) {
+                            self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
                         }
                     }
                 }
             }
         }
 
-        let is_pure_init = super::decls::is_non_expansive(&sm.body, &self.mutable_symbols)
+        let is_pure_init = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols)
             && nested_modules.values().all(|sub| sub.is_pure_init);
 
         Ok((
@@ -1757,12 +1762,12 @@ impl Unifier {
         match &expr.item {
             SST::Base(Base::Field(outer, seg)) if seg == "map" => {
                 if let SST::Base(Base::Symbol(sym)) = &outer.item {
-                    self.std_root_sym == Some(*sym)
+                    self.scopes.std_root_sym == Some(*sym)
                 } else {
                     false
                 }
             }
-            SST::Base(Base::Symbol(sym)) => self.std_map_mod_syms.contains(sym),
+            SST::Base(Base::Symbol(sym)) => self.scopes.std_map_mod_syms.contains(sym),
             _ => false,
         }
     }
@@ -1771,7 +1776,7 @@ impl Unifier {
         match &expr.item {
             SST::Base(Base::Builtin(Builtin::MapGetIn)) => Some(1),
             SST::Base(Base::Builtin(Builtin::MapAssocIn)) => Some(2),
-            SST::Base(Base::Symbol(sym)) => self.std_map_path_fns.get(sym).copied(),
+            SST::Base(Base::Symbol(sym)) => self.scopes.std_map_path_fns.get(sym).copied(),
             SST::Base(Base::Field(outer, field)) if self.is_std_map_module_expr(outer) => {
                 match field.as_str() {
                     "map-get-in" => Some(1),
@@ -2159,7 +2164,7 @@ impl Unifier {
                             self.contract_chain_for_portable_type_expr(&payload_te, true);
                         if !checks.is_empty() {
                             self.add_effect_tag(eff, EffectTag::condition(), &arg.span)?;
-                            self.trait_plan
+                            self.traits.trait_plan
                                 .contract_ctor_arg_sites
                                 .insert(span.key(), checks);
                         }

@@ -831,7 +831,7 @@ fn security_and_panic_hardening_audit_regressions() {
     use kikkoscript::{
         common::{
             effect::{Effect as RaisedEffect, EffectType},
-            span::Span,
+            Span,
             Module,
         },
         compile_with_prelude,
@@ -1040,7 +1040,7 @@ ws = str-words "  foo\tbar\nbaz\r\nqux\u{00A0}end  "
 
 #[test]
 fn static_host_ffi_typing_bytecode_fingerprint_async_defers_bounded_par_call_and_derive_generics() {
-    use kikkoscript::{common::ty::Ty, Host, HostError, HostModule, Inject, Source};
+    use kikkoscript::{common::Ty, Host, HostError, HostModule, Inject, Source};
 
     // 1. Static Host FFI typing rejects mismatched arg types & unknown module
     //    fields at COMPILE TIME (`HostError::Syntax`), while `with_raw_fn` stays

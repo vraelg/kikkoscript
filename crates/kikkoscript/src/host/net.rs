@@ -1,7 +1,7 @@
 use std::io;
 
 use crate::{
-    common::{data::Data, inject::Inject, ty::Ty, EffectType},
+    common::{Data, Inject, Ty, EffectType},
     compat::*,
     kernel::{TcpClose, TcpOpen, TcpTryRead, TcpWrite},
 };
@@ -14,7 +14,7 @@ impl<'a> Host<'a> {
     /// previously enabled TCP access.
     pub fn with_forbid_net(self) -> Self {
         use crate::common::effect as eff_ids;
-        self.on_builtin_effect::<TcpOpen, Result<crate::common::data::UserDataHandle, String>, _>(
+        self.on_builtin_effect::<TcpOpen, Result<crate::common::UserDataHandle, String>, _>(
             eff_ids::TCP_OPEN_EFFECT_ID,
             |_| Err("Network access (Tcp-Open) is explicitly forbidden by host policy".to_string()),
         )
@@ -86,7 +86,7 @@ impl<'a> Host<'a> {
     }
 
     fn with_tcp_policy(self, allowed_rules: Vec<(String, Option<u16>)>) -> Self {
-        use crate::common::data::UserDataHandle;
+        use crate::common::UserDataHandle;
         use std::{
             io::{Read, Write},
             net::{TcpStream, ToSocketAddrs},

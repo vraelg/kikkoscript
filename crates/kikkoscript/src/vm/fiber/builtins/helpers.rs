@@ -1,9 +1,9 @@
 use crate::{
     common::{
-        data::{Data, SharedMap, SharedSet},
+        Data, SharedMap, SharedSet,
         effect::Effect,
-        rat::Rat,
-        span::Span,
+        Rat,
+        Span,
     },
     compat::*,
     vm::trace::Trace,
@@ -79,7 +79,7 @@ pub(super) fn expect_kk_str_ref<'a>(
     span: &Span,
     d: &'a Data,
     op: &str,
-) -> Result<&'a crate::common::data::KkStr, Trace> {
+) -> Result<&'a crate::common::KkStr, Trace> {
     match d {
         Data::String(s) => Ok(s),
         other => Err(type_err(

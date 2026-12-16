@@ -31,12 +31,12 @@ use core::any::Any;
 
 use crate::{
     common::{
-        data::Data,
+        Data,
         effect::{Effect as RaisedEffect, EffectId},
-        inject::Inject,
-        source::Source,
-        span::Span,
-        ty::{EffectRow, RowVarId, Ty, TyVarId},
+        Inject,
+        Source,
+        Span,
+        EffectRow, RowVarId, Ty, TyVarId,
         EffectType,
     },
     compat::*,
@@ -85,23 +85,86 @@ use par::ParPolicy;
 use streams::HostStreams;
 use types::{ConditionHandler, EffectHandler, WarningHandler};
 
+/// Reusable, `Send + Sync` compile-time policy shared across [`Host`] instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompileConfig {
+    pub edition: Edition,
+    pub use_prelude: bool,
+    pub typecheck: bool,
+    pub strict_effects: bool,
+    pub allow_macros: bool,
+}
+
+impl Default for CompileConfig {
+    fn default() -> Self {
+        CompileConfig {
+            edition: Edition::default(),
+            use_prelude: true,
+            typecheck: true,
+            strict_effects: false,
+            allow_macros: true,
+        }
+    }
+}
+
+/// Reusable, `Send + Sync` sandbox resource limits shared across [`Host`] instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxConfig {
+    pub max_frames: usize,
+    pub step_budget: Option<usize>,
+    pub memory_budget: Option<usize>,
+    pub max_parallel_threads: Option<usize>,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        SandboxConfig {
+            max_frames: DEFAULT_MAX_FRAMES,
+            step_budget: None,
+            memory_budget: None,
+            max_parallel_threads: None,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Returns the default untrusted-plugin sandbox configuration with the
+    /// given instruction step budget, [`SANDBOX_MAX_FRAMES`], and
+    /// [`SANDBOX_MEMORY_BUDGET`].
+    pub const fn sandbox(step_budget: usize) -> Self {
+        SandboxConfig {
+            max_frames: SANDBOX_MAX_FRAMES,
+            step_budget: Some(step_budget),
+            memory_budget: Some(SANDBOX_MEMORY_BUDGET),
+            max_parallel_threads: None,
+        }
+    }
+}
+
+/// Bookkeeping flags for built-in host capabilities granted to a [`Host`].
+#[derive(Debug, Default, Clone, Copy)]
+struct RegisteredCaps {
+    io: bool,
+    stderr: bool,
+    stdin: bool,
+    term: bool,
+    exit: bool,
+}
+
+/// Registered runtime effect, condition, and warning handler callbacks.
+#[derive(Default)]
+struct EffectHandlers<'a> {
+    named: HashMap<&'static str, EffectHandler<'a>>,
+    fallback: Vec<EffectHandler<'a>>,
+    conditions: Vec<ConditionHandler<'a>>,
+    warning: Option<WarningHandler<'a>>,
+}
+
 /// Capability-based KikkoScript embedding host and sandbox.
 pub struct Host<'a> {
-    edition: Edition,
-    use_prelude: bool,
-    typecheck: bool,
-    strict_effects: bool,
-    io_registered: bool,
-    stderr_registered: bool,
-    stdin_registered: bool,
-    term_registered: bool,
-    exit_registered: bool,
-    allow_macros: bool,
-    max_frames: usize,
-    step_budget: Option<usize>,
-    memory_budget: Option<usize>,
-    #[cfg(feature = "std")]
-    max_parallel_threads: Option<usize>,
+    compile: CompileConfig,
+    sandbox: SandboxConfig,
+    caps: RegisteredCaps,
     #[cfg(feature = "std")]
     par_policy: Arc<std::sync::Mutex<ParPolicy>>,
     #[cfg(feature = "std")]
@@ -112,33 +175,23 @@ pub struct Host<'a> {
     /// lexical scope for every compiled script (sorted deterministically).
     globals: BTreeMap<String, Data>,
     /// Static KikkoScript types for every registered global binding, enforced
-    /// at compile time when `self.typecheck` is enabled.
+    /// at compile time when `self.compile.typecheck` is enabled.
     global_tys: BTreeMap<String, Ty>,
     /// Static `(arg_ty, ret_ty)` signatures for registered host effect handlers,
     /// enforced at compile time on unhandled user-declared effects escaping to
     /// this host.
     effect_sigs: BTreeMap<String, (Ty, Ty)>,
-    /// O(1) direct dispatch table for typed `#[derive(Effect)]` handlers.
-    named_effect_handlers: HashMap<&'static str, EffectHandler<'a>>,
-    /// Fallback handlers covering multiple effects.
-    fallback_effect_handlers: Vec<EffectHandler<'a>>,
-    condition_handlers: Vec<ConditionHandler<'a>>,
-    warning_handler: Option<WarningHandler<'a>>,
+    handlers: EffectHandlers<'a>,
 }
 
 impl<'a> core::fmt::Debug for Host<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Host")
-            .field("edition", &self.edition)
-            .field("use_prelude", &self.use_prelude)
-            .field("typecheck", &self.typecheck)
-            .field("strict_effects", &self.strict_effects)
-            .field("allow_macros", &self.allow_macros)
-            .field("max_frames", &self.max_frames)
-            .field("step_budget", &self.step_budget)
-            .field("memory_budget", &self.memory_budget)
+            .field("compile", &self.compile)
+            .field("sandbox", &self.sandbox)
+            .field("caps", &self.caps)
             .field("globals_len", &self.globals.len())
-            .field("named_effect_handlers_len", &self.named_effect_handlers.len())
+            .field("named_effect_handlers_len", &self.handlers.named.len())
             .finish_non_exhaustive()
     }
 }
@@ -155,21 +208,9 @@ impl<'a> Host<'a> {
     /// host capabilities.
     pub fn new() -> Self {
         Host {
-            edition: Edition::default(),
-            use_prelude: true,
-            typecheck: true,
-            strict_effects: false,
-            io_registered: false,
-            stderr_registered: false,
-            stdin_registered: false,
-            term_registered: false,
-            exit_registered: false,
-            allow_macros: true,
-            max_frames: DEFAULT_MAX_FRAMES,
-            step_budget: None,
-            memory_budget: None,
-            #[cfg(feature = "std")]
-            max_parallel_threads: None,
+            compile: CompileConfig::default(),
+            sandbox: SandboxConfig::default(),
+            caps: RegisteredCaps::default(),
             #[cfg(feature = "std")]
             par_policy: Arc::new(std::sync::Mutex::new(ParPolicy::default())),
             #[cfg(feature = "std")]
@@ -179,46 +220,69 @@ impl<'a> Host<'a> {
             globals: BTreeMap::new(),
             global_tys: BTreeMap::new(),
             effect_sigs: BTreeMap::new(),
-            named_effect_handlers: HashMap::new(),
-            fallback_effect_handlers: Vec::new(),
-            condition_handlers: Vec::new(),
-            warning_handler: None,
+            handlers: EffectHandlers::default(),
         }
     }
-
 
     /// Creates a resource-bounded [`Host`] suitable for running untrusted or
     /// plugin scripts, capping VM steps to `step_budget`, call frames to
     /// [`SANDBOX_MAX_FRAMES`], and heap growth to [`SANDBOX_MEMORY_BUDGET`].
     pub fn sandbox(step_budget: usize) -> Self {
-        Host::new()
-            .with_max_frames(SANDBOX_MAX_FRAMES)
-            .with_step_budget(step_budget)
-            .with_memory_budget(SANDBOX_MEMORY_BUDGET)
+        Host::new().with_sandbox_config(SandboxConfig::sandbox(step_budget))
+    }
+
+    /// Replaces this host's compile-time policy with a reusable [`CompileConfig`].
+    pub fn with_compile_config(mut self, config: CompileConfig) -> Self {
+        self.compile = config;
+        self
+    }
+
+    /// Returns this host's current [`CompileConfig`].
+    pub fn compile_config(&self) -> &CompileConfig {
+        &self.compile
+    }
+
+    /// Replaces this host's sandbox resource budgets with a reusable [`SandboxConfig`].
+    pub fn with_sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox = config;
+        #[cfg(feature = "std")]
+        {
+            let mut p = self.par_policy.lock().unwrap_or_else(|e| e.into_inner());
+            p.max_frames = config.max_frames;
+            p.step_budget = config.step_budget;
+            p.memory_budget = config.memory_budget;
+            p.max_threads = config.max_parallel_threads.map(|n| n.max(1));
+        }
+        self
+    }
+
+    /// Returns this host's current [`SandboxConfig`].
+    pub fn sandbox_config(&self) -> &SandboxConfig {
+        &self.sandbox
     }
 
     /// Selects the KikkoScript language [`Edition`] used by this host.
     pub fn with_edition(mut self, edition: Edition) -> Self {
-        self.edition = edition;
+        self.compile.edition = edition;
         self
     }
 
     /// Returns the currently configured KikkoScript [`Edition`].
     pub fn edition(&self) -> Edition {
-        self.edition
+        self.compile.edition
     }
 
     /// Enables or disables automatic injection of KikkoScript's standard
     /// prelude (`prelude.kk`). Enabled by default.
     pub fn with_prelude(mut self, enabled: bool) -> Self {
-        self.use_prelude = enabled;
+        self.compile.use_prelude = enabled;
         self
     }
 
     /// Enables or disables static Hindley-Milner + row + effect type checking
     /// prior to bytecode generation. Enabled by default.
     pub fn with_typecheck(mut self, enabled: bool) -> Self {
-        self.typecheck = enabled;
+        self.compile.typecheck = enabled;
         self
     }
 
@@ -226,7 +290,7 @@ impl<'a> Host<'a> {
     /// algebraic `effect` unhandled at top level that is not registered on this
     /// [`Host`] (via `with_io`, `with_clock`, `on_effect`, etc.).
     pub fn with_strict_effects(mut self, enabled: bool) -> Self {
-        self.strict_effects = enabled;
+        self.compile.strict_effects = enabled;
         self
     }
 
@@ -234,26 +298,27 @@ impl<'a> Host<'a> {
     /// [`Host`].
     pub fn registered_effect_names(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self
-            .named_effect_handlers
+            .handlers
+            .named
             .keys()
             .map(|k| (*k).to_string())
             .collect();
-        if self.io_registered {
+        if self.caps.io {
             out.insert("Show".to_string());
             out.insert("Write".to_string());
             out.insert("Flush".to_string());
             out.insert("Exit".to_string());
         }
-        if self.stderr_registered {
+        if self.caps.stderr {
             out.insert("Write-Err".to_string());
             out.insert("Flush".to_string());
         }
-        if self.stdin_registered {
+        if self.caps.stdin {
             out.insert("Read-Line".to_string());
             out.insert("Read-Stdin".to_string());
             out.insert("Read-Stdin-Bytes".to_string());
         }
-        if self.term_registered {
+        if self.caps.term {
             for name in [
                 "Term-Enter-Raw",
                 "Term-Exit-Raw",
@@ -268,7 +333,7 @@ impl<'a> Host<'a> {
                 out.insert(name.to_string());
             }
         }
-        if self.exit_registered {
+        if self.caps.exit {
             out.insert("Exit".to_string());
         }
         out
@@ -276,10 +341,10 @@ impl<'a> Host<'a> {
 
     pub(super) fn verify_strict_effects(
         &self,
-        inferred: &crate::common::ty::InferredType,
+        inferred: &crate::common::InferredType,
         source: &Arc<Source>,
     ) -> Result<(), HostError> {
-        if !self.strict_effects {
+        if !self.compile.strict_effects {
             return Ok(());
         }
         let registered = self.registered_effect_names();
@@ -310,13 +375,13 @@ impl<'a> Host<'a> {
     /// enabled). Set `false` for untrusted configuration or rule workloads that
     /// should never execute compile-time macro code.
     pub fn with_macros(mut self, enabled: bool) -> Self {
-        self.allow_macros = enabled;
+        self.compile.allow_macros = enabled;
         self
     }
 
     /// Sets the maximum non-tail call-frame depth for executed fibers.
     pub fn with_max_frames(mut self, max_frames: usize) -> Self {
-        self.max_frames = max_frames;
+        self.sandbox.max_frames = max_frames;
         #[cfg(feature = "std")]
         {
             self.par_policy
@@ -329,7 +394,7 @@ impl<'a> Host<'a> {
 
     /// Sets a deterministic VM instruction step budget per script invocation.
     pub fn with_step_budget(mut self, step_budget: usize) -> Self {
-        self.step_budget = Some(step_budget);
+        self.sandbox.step_budget = Some(step_budget);
         #[cfg(feature = "std")]
         {
             self.par_policy
@@ -342,7 +407,7 @@ impl<'a> Host<'a> {
 
     /// Sets a cumulative heap allocation budget (in bytes) per script invocation.
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
-        self.memory_budget = Some(bytes);
+        self.sandbox.memory_budget = Some(bytes);
         #[cfg(feature = "std")]
         {
             self.par_policy
@@ -505,7 +570,7 @@ impl<'a> Host<'a> {
     /// returning `HostError::Exit(code)` (and marks `Exit` as allowed when
     /// `with_strict_effects(true)` is enabled).
     pub fn with_exit(mut self) -> Self {
-        self.exit_registered = true;
+        self.caps.exit = true;
         self
     }
 
@@ -610,7 +675,7 @@ impl<'a> Host<'a> {
     {
         self.effect_sigs
             .insert(String::from(E::NAME), (E::ty(), R::ty()));
-        self.named_effect_handlers.insert(
+        self.handlers.named.insert(
             E::NAME,
             Box::new(move |effect| {
                 let payload = effect.matches::<E>()?;
@@ -632,7 +697,7 @@ impl<'a> Host<'a> {
     {
         self.effect_sigs
             .insert(String::from(E::NAME), (E::ty(), R::ty()));
-        self.named_effect_handlers.insert(
+        self.handlers.named.insert(
             E::NAME,
             Box::new(move |effect| {
                 let payload = effect.matches_builtin::<E>(expected_id)?;
@@ -650,7 +715,7 @@ impl<'a> Host<'a> {
         E: EffectType,
         F: FnMut(E) -> Result<ResumeSignal, String> + 'a,
     {
-        self.named_effect_handlers.insert(
+        self.handlers.named.insert(
             E::NAME,
             Box::new(move |effect| {
                 let payload = effect.matches::<E>()?;
@@ -670,7 +735,7 @@ impl<'a> Host<'a> {
     where
         F: FnMut(&RaisedEffect) -> Option<Result<ResumeSignal, String>> + 'a,
     {
-        self.condition_handlers.push(Box::new(handler));
+        self.handlers.conditions.push(Box::new(handler));
         self
     }
 
@@ -680,7 +745,7 @@ impl<'a> Host<'a> {
     where
         F: FnMut(&RaisedEffect) -> Result<ResumeSignal, String> + 'a,
     {
-        self.warning_handler = Some(Box::new(handler));
+        self.handlers.warning = Some(Box::new(handler));
         self
     }
 

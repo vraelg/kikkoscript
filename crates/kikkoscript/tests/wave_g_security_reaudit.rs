@@ -11,9 +11,9 @@ use std::{
 
 use kikkoscript::{
     common::{
-        builtins::Builtin,
+        Builtin,
         bytecode::{decode_host_bytecode, encode_host_bytecode},
-        data::{Data, KkStr, PartialBuiltin},
+        Data, KkStr, PartialBuiltin,
         effect::{EffectId, READ_FILE_EFFECT_ID},
         lambda::Lambda,
         opcode::Opcode,

@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        lit::Lit,
-        span::{Span, Spanned},
+        Lit,
+        Span, Spanned,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -306,7 +306,7 @@ impl Parser {
             AST::Base(Base::Handle {
                 body: Box::new(call_body),
                 arms,
-                cap_binding,
+                cap_binding: cap_binding.map(Box::new),
             }),
             full_span.clone(),
         );
@@ -602,7 +602,7 @@ impl Parser {
             AST::Base(Base::Handle {
                 body: Box::new(body),
                 arms,
-                cap_binding,
+                cap_binding: cap_binding.map(Box::new),
             }),
             Span::combine(&kw_span, &block_span),
         ))

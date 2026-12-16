@@ -323,3 +323,34 @@ fn derive_module_title(path: &str) -> String {
         stem.to_string()
     }
 }
+
+/// Extracts module names referenced by `source` via `use <mod>...` or
+/// `<mod>.<member>` (excluding built-in `std`).
+pub fn extract_referenced_modules(source: &Arc<Source>) -> BTreeSet<String> {
+    use crate::{compiler::Lexer, construct::token::Token};
+    let mut names = BTreeSet::new();
+    let Ok(tokens) = Lexer::lex(Arc::clone(source)) else {
+        return names;
+    };
+    let toks = &tokens.item;
+    for i in 0..toks.len() {
+        if matches!(&toks[i].item, Token::Iden(kw) if kw == "use") {
+            if let Some(Token::Iden(mod_name)) = toks.get(i + 1).map(|t| &t.item) {
+                if mod_name != "std" {
+                    names.insert(mod_name.clone());
+                }
+            }
+        } else if let Token::Iden(mod_name) = &toks[i].item {
+            if mod_name != "std"
+                && matches!(toks.get(i + 1).map(|t| &t.item), Some(Token::Op(op)) if op == ".")
+                && matches!(
+                    toks.get(i + 2).map(|t| &t.item),
+                    Some(Token::Iden(_) | Token::Label(_))
+                )
+            {
+                names.insert(mod_name.clone());
+            }
+        }
+    }
+    names
+}

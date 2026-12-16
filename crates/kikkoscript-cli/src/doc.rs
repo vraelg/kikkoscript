@@ -9,10 +9,8 @@ use std::{
 };
 
 use kikkoscript::{
-    compiler::Lexer,
-    construct::token::Token,
-    extract_module_doc, extract_module_doc_in_module, render_module_markdown,
-    render_package_markdown, Module, ModuleDoc, Source,
+    extract_module_doc, extract_module_doc_in_module, extract_referenced_modules,
+    render_module_markdown, render_package_markdown, Module, ModuleDoc, Source,
 };
 
 use crate::{deps, manifest::Manifest, SOURCE};
@@ -20,31 +18,7 @@ use crate::{deps, manifest::Manifest, SOURCE};
 /// Extracts module names referenced by `source` via `use <mod>...` or
 /// `<mod>.<member>` (excluding built-in `std`).
 pub(crate) fn referenced_module_names(source: &Arc<Source>) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let Ok(tokens) = Lexer::lex(Arc::clone(source)) else {
-        return names;
-    };
-    let toks = &tokens.item;
-    for i in 0..toks.len() {
-        if matches!(&toks[i].item, Token::Iden(kw) if kw == "use") {
-            if let Some(Token::Iden(mod_name)) = toks.get(i + 1).map(|t| &t.item) {
-                if mod_name != "std" {
-                    names.insert(mod_name.clone());
-                }
-            }
-        } else if let Token::Iden(mod_name) = &toks[i].item {
-            if mod_name != "std"
-                && matches!(toks.get(i + 1).map(|t| &t.item), Some(Token::Op(op)) if op == ".")
-                && matches!(
-                    toks.get(i + 2).map(|t| &t.item),
-                    Some(Token::Iden(_) | Token::Label(_))
-                )
-            {
-                names.insert(mod_name.clone());
-            }
-        }
-    }
-    names
+    extract_referenced_modules(source)
 }
 
 /// Selects the transitive closure of sibling/dependency modules referenced by

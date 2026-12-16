@@ -7,10 +7,10 @@ use alloc::format;
 use std::io;
 
 use crate::common::{
-    data::{Bytes, Data, UserDataHandle},
+    Bytes, Data, UserDataHandle,
     effect::EffectType,
-    inject::{Inject, MAX_INJECT_DEPTH},
-    ty::{FieldRow, RowVarId, Ty},
+    Inject, MAX_INJECT_DEPTH,
+    FieldRow, RowVarId, Ty,
 };
 #[cfg(feature = "std")]
 use crate::common::effect::Effect as RaisedEffect;

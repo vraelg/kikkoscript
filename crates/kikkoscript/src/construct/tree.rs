@@ -15,9 +15,9 @@
 
 use crate::{
     common::{
-        data::Builtin,
-        lit::Lit,
-        span::{Span, Spanned},
+        Builtin,
+        Lit,
+        Span, Spanned,
     },
     compat::*,
     construct::{
@@ -185,7 +185,7 @@ pub enum Pattern<S> {
         fields: Vec<(String, Spanned<Self>)>,
     },
     /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
-    Typed(Box<Spanned<Self>>, Spanned<TypeExpr>),
+    Typed(Box<Spanned<Self>>, Box<Spanned<TypeExpr>>),
     /// Whole-pattern alias binding (`cfg @ { host, port, .. }`, `xs @ [h, ..t]`).
     As(Spanned<S>, Box<Spanned<Self>>),
 }
@@ -376,11 +376,11 @@ pub enum Base<T, S> {
     Call(Box<T>, Box<T>), // fun, arg
     /// Immutable lexical binding (`pattern = expr`), always creating a fresh
     /// local binding in the current scope.
-    Assign(Spanned<Pattern<S>>, Box<T>),
+    Assign(Box<Spanned<Pattern<S>>>, Box<T>),
     /// Explicitly mutable lexical binding (`mut pattern = expr`).
-    DeclareMut(Spanned<Pattern<S>>, Box<T>),
+    DeclareMut(Box<Spanned<Pattern<S>>>, Box<T>),
     /// Explicit mutation (`pattern := expr`) of an existing `mut` binding.
-    MutAssign(Spanned<Pattern<S>>, Box<T>),
+    MutAssign(Box<Spanned<Pattern<S>>>, Box<T>),
     BinOp(BinOp, Box<T>, Box<T>),
     UnaryOp(UnaryOp, Box<T>),
     If(Box<T>, Box<T>, Box<T>), // cond, then, else
@@ -388,7 +388,7 @@ pub enum Base<T, S> {
     Effect(S, String),
     /// Structural effect group / alias (`effect Net-IO = (Tcp-Open, Tcp-Write)`),
     /// expanded statically at type resolution time with zero runtime cost.
-    EffectAlias(String, TypeEffectRow),
+    EffectAlias(String, Box<TypeEffectRow>),
     /// First-class built-in pure VM primitive (e.g. `map-assoc`, `set-union`).
     Builtin(Builtin),
     /// Named algebraic data type, type alias, opaque type, or boundary contract declaration.
@@ -400,7 +400,7 @@ pub enum Base<T, S> {
     Impl(Box<ImplDecl<T, S>>),
     /// Optional inline type ascription (`expr: Type`), verified by `Unifier`
     /// and erased cleanly during bytecode generation.
-    TypeAscribe(Box<T>, Spanned<TypeExpr>),
+    TypeAscribe(Box<T>, Box<Spanned<TypeExpr>>),
     /// `raise <expr>` — signal a serious/fatal condition.
     Raise(Box<T>),
     /// `warn <expr>` — signal a non-fatal advisory warning.
@@ -420,7 +420,7 @@ pub enum Base<T, S> {
     Handle {
         body: Box<T>,
         arms: Vec<HandleArm<T, S>>,
-        cap_binding: Option<Spanned<S>>,
+        cap_binding: Option<Box<Spanned<S>>>,
     },
 }
 
@@ -430,15 +430,15 @@ impl<T, S> Base<T, S> {
     }
 
     pub fn assign(pat: Spanned<Pattern<S>>, expr: T) -> Self {
-        Base::Assign(pat, Box::new(expr))
+        Base::Assign(Box::new(pat), Box::new(expr))
     }
 
     pub fn declare_mut(pat: Spanned<Pattern<S>>, expr: T) -> Self {
-        Base::DeclareMut(pat, Box::new(expr))
+        Base::DeclareMut(Box::new(pat), Box::new(expr))
     }
 
     pub fn mut_assign(pat: Spanned<Pattern<S>>, expr: T) -> Self {
-        Base::MutAssign(pat, Box::new(expr))
+        Base::MutAssign(Box::new(pat), Box::new(expr))
     }
 
     pub fn binop(op: BinOp, left: T, right: T) -> Self {
@@ -669,7 +669,7 @@ impl Pattern<SharedSymbol> {
                     AST::Base(Base::Call(f, _))
                         if matches!(
                             &f.item,
-                            AST::Base(Base::Builtin(crate::common::data::Builtin::RecordMerge))
+                            AST::Base(Base::Builtin(crate::common::Builtin::RecordMerge))
                         )
                 ) =>
             {
@@ -718,19 +718,24 @@ impl Pattern<SharedSymbol> {
                     fields: pats,
                 }
             }
-            AST::Sugar(Sugar::Form(mut form)) => {
+            AST::Sugar(Sugar::Form(form)) => {
                 // Label application pattern: `Banana color`, `Some (a, b)`, `Some Ok x`.
                 if form.len() >= 2 && matches!(form[0].item, AST::Base(Base::Label(_, _))) {
-                    let head = form.remove(0);
+                    let mut iter = form.into_iter();
+                    let Some(head) = iter.next() else {
+                        unreachable!("checked form.len() >= 2");
+                    };
                     let name = match head.item {
                         AST::Base(Base::Label(_, name)) => name,
-                        _ => unreachable!(),
+                        _ => unreachable!("checked form[0] is Base::Label"),
                     };
-                    let rest = if form.len() == 1 {
-                        form.pop().unwrap()
+                    let rest = if iter.len() == 1 {
+                        iter.next().expect("checked iter.len() == 1")
                     } else {
-                        let rest_span = Spanned::build(&form).unwrap();
-                        Spanned::new(AST::Sugar(Sugar::Form(form)), rest_span)
+                        let tail: Vec<_> = iter.collect();
+                        let rest_span = Spanned::build(&tail)
+                            .expect("non-empty form tail has a combined span");
+                        Spanned::new(AST::Sugar(Sugar::Form(tail)), rest_span)
                     };
                     let inner = Pattern::try_from_spanned_with(rest, resolve_name)?;
                     Pattern::Label(name, Box::new(inner))
@@ -748,7 +753,7 @@ impl Pattern<SharedSymbol> {
             AST::Sugar(Sugar::Is(lhs, rhs)) => {
                 let pat = Pattern::try_from_spanned_with(*lhs, resolve_name)?;
                 let ty = TypeExpr::try_from_ast(*rhs)?;
-                Pattern::Typed(Box::new(pat), ty)
+                Pattern::Typed(Box::new(pat), Box::new(ty))
             }
             AST::Sugar(Sugar::As(pat_ast, alias_ast)) => {
                 let alias_sym = match alias_ast.item {
@@ -1123,8 +1128,11 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 c.span = span;
                 Ok(c)
             }
-            AST::Sugar(Sugar::Form(mut items)) if items.len() >= 2 => {
-                let head = items.remove(0);
+            AST::Sugar(Sugar::Form(items)) if items.len() >= 2 => {
+                let mut iter = items.into_iter();
+                let Some(head) = iter.next() else {
+                    unreachable!("checked items.len() >= 2");
+                };
                 let trait_name = match head.item {
                     AST::Base(Base::Label(_, name)) => name,
                     _ => {
@@ -1135,9 +1143,9 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                         ))
                     }
                 };
-                let mut type_vars = Vec::with_capacity(items.len());
-                if items.len() == 1 {
-                    let arg = items.remove(0);
+                let mut type_vars = Vec::with_capacity(iter.len());
+                if iter.len() == 1 {
+                    let arg = iter.next().expect("checked iter.len() == 1");
                     match arg.item {
                         AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
                         AST::Base(Base::Tuple(elems)) if !elems.is_empty() => {
@@ -1163,7 +1171,7 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                         }
                     }
                 } else {
-                    for arg in items {
+                    for arg in iter {
                         match arg.item {
                             AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
                             _ => {
@@ -1322,5 +1330,5 @@ pub enum SST {
 }
 
 // Keep `SST` compact so deep compiler walks stay well within default thread
-// stacks and fit cleanly in CPU cache (boxing the rare `Scope`-bearing forms).
-const _: () = assert!(core::mem::size_of::<SST>() <= 160);
+// stacks and fit cleanly in CPU cache (boxing the rare `Scope` and heavy forms).
+const _: () = assert!(core::mem::size_of::<SST>() <= 64);

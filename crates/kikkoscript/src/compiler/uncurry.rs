@@ -17,7 +17,7 @@
 //!    (`<= u16::MAX`).
 
 use crate::{
-    common::span::Spanned,
+    common::Spanned,
     construct::{
         symbol::UniqueSymbol,
         tree::{Base, HandleArmMatch, Pattern, SST},

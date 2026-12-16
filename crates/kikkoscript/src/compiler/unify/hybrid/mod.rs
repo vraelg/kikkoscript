@@ -11,9 +11,9 @@
 
 use crate::{
     common::{
-        data::Builtin,
-        span::{Span, Spanned},
-        ty::{FieldRow, Ty},
+        Builtin,
+        Span, Spanned,
+        FieldRow, Ty,
     },
     compat::*,
     construct::{
@@ -192,7 +192,7 @@ impl Unifier {
                         None
                     }
                 }
-                SST::Base(Base::Symbol(fn_sym)) if self.prelude_not_sym == Some(*fn_sym) => {
+                SST::Base(Base::Symbol(fn_sym)) if self.scopes.prelude_not_sym == Some(*fn_sym) => {
                     let (mut inner, span) = self.extract_atomic_guard(arg)?;
                     inner.negated = !inner.negated;
                     Some((inner, span))

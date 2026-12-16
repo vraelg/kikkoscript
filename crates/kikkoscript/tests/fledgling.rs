@@ -141,13 +141,11 @@ fn outcome<T>(t: Result<T, Syntax>) -> Outcome {
 
 fn snippet_outcome(source: Arc<Source>, strat: &TestStrat) -> Outcome {
     let result = match strat.action {
-        Action::Lex => return outcome(compiler::lex(source)),
-        Action::Parse => return outcome(compiler::parse(source)),
-        Action::Read => return outcome(compiler::read(source)),
-        Action::Desugar => return outcome(compiler::desugar(source)),
-        Action::Hoist => return outcome(compiler::hoist(source)),
-        Action::Gen => return outcome(compiler::gen(source)),
-        Action::Run => compiler::gen(source),
+        Action::Lex => return outcome(check_lex(source)),
+        Action::Parse => return outcome(parse_syntax(source)),
+        Action::Read => return outcome(check_read(source)),
+        Action::Desugar | Action::Hoist | Action::Gen => return outcome(compile_source(source)),
+        Action::Run => compile_source(source),
     };
 
     let lambda = match result {

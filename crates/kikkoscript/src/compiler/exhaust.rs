@@ -12,9 +12,9 @@
 
 use crate::{
     common::{
-        lit::Lit,
-        span::Span,
-        ty::{FieldRow, SingletonTy, Ty},
+        Lit,
+        Span,
+        FieldRow, SingletonTy, Ty,
     },
     compat::*,
     compiler::syntax::{Note, Syntax},

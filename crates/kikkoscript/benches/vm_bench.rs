@@ -13,11 +13,8 @@ use std::{
 };
 
 use kikkoscript::{
-    common::Data,
-    compile_with_prelude,
-    prelude::typecheck_with_prelude,
-    vm::slot::Slot,
-    Host, Source,
+    common::Data, compile_with_prelude, prelude::typecheck_with_prelude, Host, Source,
+    VM_SLOT_SIZE,
 };
 
 struct BenchResult {
@@ -60,10 +57,10 @@ fn main() {
     println!(
         "Memory layout: size_of::<Data>() = {} bytes (limit <= 24), size_of::<Slot>() = {} bytes (limit <= 32)",
         size_of::<Data>(),
-        size_of::<Slot>()
+        VM_SLOT_SIZE
     );
     assert!(size_of::<Data>() <= 24, "Data exceeded 24-byte layout budget");
-    assert!(size_of::<Slot>() <= 32, "Slot exceeded 32-byte layout budget");
+    assert!(VM_SLOT_SIZE <= 32, "Slot exceeded 32-byte layout budget");
 
     let mut results = Vec::new();
 

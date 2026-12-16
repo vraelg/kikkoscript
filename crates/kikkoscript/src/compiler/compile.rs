@@ -27,11 +27,11 @@ use core::mem;
 
 use crate::{
     common::{
-        data::Builtin,
+        Builtin,
         effect::WARNING_EFFECT_ID,
         lambda::{Captured, Lambda, MAX_LAMBDA_DECLS},
-        lit::Lit,
-        span::{Span, Spanned},
+        Lit,
+        Span, Spanned,
         Data,
     },
     compat::*,
@@ -76,7 +76,7 @@ enum ConstKey {
     Bool(bool),
     Int(i64),
     FloatBits(u64),
-    Rat(crate::common::rat::Rat),
+    Rat(crate::common::Rat),
     String(String),
     Keyword(String),
     Kind(String),
@@ -133,10 +133,10 @@ pub struct Compiler {
     sym_visit_count: usize,
     /// Span keys `(source_ptr, offset, len)` of `Lit::Decimal` literals that
     /// type-inference constrained to `Ty::Float` (all others lower to exact `Rat`).
-    decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
+    decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
     /// Statically verified closed/nominal record field slots (`span_key -> slot`)
     /// for guarded `FieldAt` / `LoadFieldAt` emission.
-    field_slots: Arc<HashMap<crate::common::span::SpanKey, u16>>,
+    field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
 }
 
 impl Compiler {
@@ -152,7 +152,7 @@ impl Compiler {
     pub fn compile_with_float_spans(
         tree: Spanned<SST>,
         scope: Scope,
-        decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
+        decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
     ) -> Result<Arc<Lambda>, Syntax> {
         Self::compile_with_hints(tree, scope, decimal_float_spans, Arc::new(HashMap::new()))
     }
@@ -160,8 +160,8 @@ impl Compiler {
     pub fn compile_with_hints(
         mut tree: Spanned<SST>,
         scope: Scope,
-        decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
-        field_slots: Arc<HashMap<crate::common::span::SpanKey, u16>>,
+        decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
+        field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
     ) -> Result<Arc<Lambda>, Syntax> {
         uncurry_sst(&mut tree);
         let mut compiler = Compiler::base_with_hints(scope, decimal_float_spans, field_slots)?;
@@ -182,8 +182,8 @@ impl Compiler {
     /// Construct a new `Compiler`.
     fn base_with_hints(
         scope: Scope,
-        decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
-        field_slots: Arc<HashMap<crate::common::span::SpanKey, u16>>,
+        decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
+        field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
     ) -> Result<Compiler, Syntax> {
         let decls = scope.locals.len();
         let _ = checked_u16(decls, "Local variable count", None)?;

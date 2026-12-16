@@ -8,9 +8,9 @@
 
 use crate::{
     common::{
-        closure::Closure,
+        Closure,
         lambda::Lambda,
-        ty::{InferredType, Ty},
+        InferredType, Ty,
         Module, Source, Spanned,
     },
     compat::*,
@@ -1393,7 +1393,7 @@ pub(crate) fn check_source_with_full_options(
     global_names: &[String],
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
-) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>), Syntax> {
+) -> Result<(InferredType, HashSet<crate::common::SpanKey>), Syntax> {
     let user_tokens = Lexer::lex(source)?;
     let std_needs = if use_prelude {
         tokens_std_needs(&user_tokens)
@@ -1486,10 +1486,10 @@ pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, S
     Ok(lambda)
 }
 
-/// Returns the exact polymorphic [`Scheme`](crate::common::ty::Scheme) of every
+/// Returns the exact polymorphic [`Scheme`](crate::common::Scheme) of every
 /// top-level binding defined in `prelude.kk` for `Session` wrapper checking
 /// directly from the cached pre-compiled `prelude` snapshot.
-pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::ty::Scheme> {
+pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::Scheme> {
     cached_prelude_module()
         .interface
         .value_schemes
@@ -1502,7 +1502,7 @@ pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::ty::Sc
 /// the inferred type and any `Lit::Decimal` span keys resolved to `Ty::Float`.
 pub(crate) fn typecheck_with_prelude_and_floats(
     source: Arc<Source>,
-) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>), Syntax> {
+) -> Result<(InferredType, HashSet<crate::common::SpanKey>), Syntax> {
     check_source_with_full_options(source, true, true, &[], &BTreeMap::new(), &BTreeMap::new())
 }
 
@@ -1512,7 +1512,7 @@ pub(crate) fn typecheck_with_prelude_and_floats(
 pub(crate) struct InspectPipelineOutput {
     pub sst: Spanned<crate::construct::tree::SST>,
     pub meta: crate::compiler::HoistMeta,
-    pub env_schemes: HashMap<crate::construct::symbol::UniqueSymbol, crate::common::ty::Scheme>,
+    pub env_schemes: HashMap<crate::construct::symbol::UniqueSymbol, crate::common::Scheme>,
     pub side_table: crate::compiler::unify::TypedSideTable,
     pub result: Result<InferredType, Syntax>,
 }

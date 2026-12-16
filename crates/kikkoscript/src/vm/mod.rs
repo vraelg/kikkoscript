@@ -1,10 +1,8 @@
-//! This module contains the core VM implementation.
-//! Note that these modules are public for documentation visiblility,
-//! But should never be used outside of the module by `common` or `compiler`.
+//! Core bytecode virtual machine implementation (`Fiber`, `Stack`, `Slot`, `Trace`).
 
-pub mod fiber;
-pub mod math;
+pub(crate) mod fiber;
+pub(crate) mod math;
 
-pub mod slot;
-pub mod stack;
-pub mod trace;
+pub(crate) mod slot;
+pub(crate) mod stack;
+pub(crate) mod trace;

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use kikkoscript::{
-    common::data::Data,
+    common::Data,
     compile_with_prelude, compile_with_prelude_checked, format_source, run,
     typecheck_with_prelude, Host, Inject, Source,
 };

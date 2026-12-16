@@ -1,8 +1,8 @@
 use crate::{
     common::{
-        lit::Lit,
-        span::{Span, Spanned},
-        ty::{EffectRow, FieldRow, Scheme, Ty, VarKind},
+        Lit,
+        Span, Spanned,
+        EffectRow, FieldRow, Scheme, Ty, VarKind,
     },
     compat::*,
     compiler::{
@@ -19,15 +19,15 @@ use crate::{
 use super::{AtomicGuard, TypePred};
 
 impl Unifier {
-    /// Applies an atomic guard `(sym, pred, negated)` to `self.env`, validating
+    /// Applies an atomic guard `(sym, pred, negated)` to `self.scopes.env`, validating
     /// against dead/impossible union predicates and skipping mutable symbols
-    /// soundly. Returns `Some((sym, saved_scheme))` if `self.env` was narrowed.
+    /// soundly. Returns `Some((sym, saved_scheme))` if `self.scopes.env` was narrowed.
     fn apply_atomic_guard(
         &mut self,
         guard: AtomicGuard,
         guard_span: &Span,
     ) -> Result<Option<(UniqueSymbol, Scheme)>, Syntax> {
-        let Some(orig_scheme) = self.env.get(&guard.sym).cloned() else {
+        let Some(orig_scheme) = self.scopes.env.get(&guard.sym).cloned() else {
             return Ok(None);
         };
         let pruned = self.prune_ty(&orig_scheme.ty);
@@ -41,6 +41,7 @@ impl Unifier {
         let (matched, rest) = self.partition_union_by_pred(&members, guard.pred);
         if matched.is_empty() {
             let var_name = self
+                .scopes
                 .symbol_names
                 .get(&guard.sym)
                 .cloned()
@@ -58,7 +59,7 @@ impl Unifier {
 
         // Soundness: never narrow `mut` bindings because an intervening closure
         // or assignment inside the branch can swap the value to another union arm.
-        if self.mutable_symbols.contains(&guard.sym) {
+        if self.scopes.mutable_symbols.contains(&guard.sym) {
             return Ok(None);
         }
 
@@ -66,7 +67,7 @@ impl Unifier {
         if target_members.is_empty() {
             return Ok(None);
         }
-        self.env
+        self.scopes.env
             .insert(guard.sym, Scheme::mono(Ty::union(target_members)));
         Ok(Some((guard.sym, orig_scheme)))
     }
@@ -90,7 +91,7 @@ impl Unifier {
                 }
             }
             SST::Base(Base::Call(fun, arg))
-                if matches!(&fun.item, SST::Base(Base::Symbol(fn_sym)) if self.prelude_not_sym == Some(*fn_sym)) =>
+                if matches!(&fun.item, SST::Base(Base::Symbol(fn_sym)) if self.scopes.prelude_not_sym == Some(*fn_sym)) =>
             {
                 let (sym, lit_ty, negated) = self.extract_eq_literal_guard(arg)?;
                 Some((sym, lit_ty, !negated))
@@ -131,7 +132,7 @@ impl Unifier {
 
     /// Applies flow-sensitive occurrence narrowing from a `match` / `handle`
     /// guard (`| Some v if is-keyword v -> ...`, `| Ok s if is-string s and s == "ok" -> ...`)
-    /// to any immutable union-typed variables in `self.env`, returning saved
+    /// to any immutable union-typed variables in `self.scopes.env`, returning saved
     /// entries to restore after checking the arm body.
     pub(in crate::compiler::unify) fn apply_guard_narrowing_for_arm(
         &mut self,
@@ -145,7 +146,7 @@ impl Unifier {
                     Ok(None) => {}
                     Err(err) => {
                         for (sym, old) in saved.into_iter().rev() {
-                            self.env.insert(sym, old);
+                            self.scopes.env.insert(sym, old);
                         }
                         return Err(err);
                     }
@@ -155,13 +156,13 @@ impl Unifier {
         let mut eq_guards = Vec::new();
         self.collect_conjunctive_eq_guards(guard, &mut eq_guards);
         for (sym, lit_ty, negated) in eq_guards {
-            if self.mutable_symbols.contains(&sym) {
+            if self.scopes.mutable_symbols.contains(&sym) {
                 continue;
             }
-            if let Some(orig_scheme) = self.env.get(&sym).cloned() {
+            if let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() {
                 let orig_ty = self.resolve_ty(&orig_scheme.ty);
                 let set_mode =
-                    self.intersection_arm_ctx.is_some() || self.ty_contains_union(&orig_ty);
+                    self.trackers.intersection_arm_ctx.is_some() || self.ty_contains_union(&orig_ty);
                 if set_mode {
                     let narrowed = if negated {
                         Ty::subtract(&orig_ty, &lit_ty)
@@ -169,7 +170,7 @@ impl Unifier {
                         Ty::intersection(vec![orig_ty.clone(), lit_ty.clone()])
                     };
                     if !matches!(narrowed, Ty::Never) {
-                        if let Some(old) = self.env.insert(sym, Scheme::mono(narrowed)) {
+                        if let Some(old) = self.scopes.env.insert(sym, Scheme::mono(narrowed)) {
                             saved.push((sym, old));
                         }
                     }
@@ -200,10 +201,10 @@ impl Unifier {
         // set-theoretic expected type, or narrowing a variable whose type already
         // carries a set-theoretic union/intersection/singleton/negation.
         if let Some((sym, lit_ty, negated)) = self.extract_eq_literal_guard(cond) {
-            if !self.mutable_symbols.contains(&sym) {
-                if let Some(orig_scheme) = self.env.get(&sym).cloned() {
+            if !self.scopes.mutable_symbols.contains(&sym) {
+                if let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() {
                     let orig_ty = self.resolve_ty(&orig_scheme.ty);
-                    let in_inter = self.intersection_arm_ctx.is_some();
+                    let in_inter = self.trackers.intersection_arm_ctx.is_some();
                     let set_mode = in_inter
                         || self.ty_contains_union(&orig_ty)
                         || expected.is_some_and(|e| self.ty_contains_union(e));
@@ -228,16 +229,17 @@ impl Unifier {
                         let mut then_out: Option<Ty> = None;
                         if check_then {
                             let prev_inp = self
+                                .trackers
                                 .intersection_arm_ctx
                                 .as_mut()
                                 .map(|c| core::mem::replace(&mut c.active_input, Some(then_ty_sym.clone())));
-                            self.env.insert(sym, Scheme::mono(then_ty_sym));
+                            self.scopes.env.insert(sym, Scheme::mono(then_ty_sym));
                             let res = match expected {
                                 Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
                                 None => self.infer(then_b, eff),
                             };
-                            self.env.insert(sym, orig_scheme.clone());
-                            if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                            self.scopes.env.insert(sym, orig_scheme.clone());
+                            if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                                 ctx.active_input = old;
                             }
                             then_out = Some(res?);
@@ -245,16 +247,17 @@ impl Unifier {
                         let mut else_out: Option<Ty> = None;
                         if check_else {
                             let prev_inp = self
+                                .trackers
                                 .intersection_arm_ctx
                                 .as_mut()
                                 .map(|c| core::mem::replace(&mut c.active_input, Some(else_ty_sym.clone())));
-                            self.env.insert(sym, Scheme::mono(else_ty_sym));
+                            self.scopes.env.insert(sym, Scheme::mono(else_ty_sym));
                             let res = match expected {
                                 Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
                                 None => self.infer(else_b, eff),
                             };
-                            self.env.insert(sym, orig_scheme);
-                            if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                            self.scopes.env.insert(sym, orig_scheme);
+                            if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                                 ctx.active_input = old;
                             }
                             else_out = Some(res?);
@@ -279,13 +282,13 @@ impl Unifier {
             // Inside a Castagna intersection arm, handle exact set-theoretic
             // narrowing even on non-union types (e.g. `is-string s` when `s : 0`
             // skips the unreachable `then` branch cleanly).
-            if self.intersection_arm_ctx.is_some()
+            if self.trackers.intersection_arm_ctx.is_some()
                 && narrowing.then_guards.len() == 1
                 && narrowing.else_guard.is_some()
             {
                 let (g, _) = narrowing.then_guards[0];
-                if !self.mutable_symbols.contains(&g.sym) {
-                    if let Some(orig_scheme) = self.env.get(&g.sym).cloned() {
+                if !self.scopes.mutable_symbols.contains(&g.sym) {
+                    if let Some(orig_scheme) = self.scopes.env.get(&g.sym).cloned() {
                         let orig_ty = self.resolve_ty(&orig_scheme.ty);
                         if let Some(pred_ty) = g.pred.primitive_ty() {
                             let (then_sym_ty, else_sym_ty) = if g.negated {
@@ -301,19 +304,19 @@ impl Unifier {
                             };
                             let mut then_out: Option<Ty> = None;
                             if !matches!(then_sym_ty, Ty::Never) {
-                                let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                                let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                                     core::mem::replace(&mut c.active_input, Some(then_sym_ty.clone()))
                                 });
-                                self.env.insert(g.sym, Scheme::mono(then_sym_ty));
+                                self.scopes.env.insert(g.sym, Scheme::mono(then_sym_ty));
                                 let res = match expected {
                                     Some(exp) => {
                                         self.check_expr(then_b, exp, eff).map(|()| exp.clone())
                                     }
                                     None => self.infer(then_b, eff),
                                 };
-                                self.env.insert(g.sym, orig_scheme.clone());
+                                self.scopes.env.insert(g.sym, orig_scheme.clone());
                                 if let (Some(ctx), Some(old)) =
-                                    (self.intersection_arm_ctx.as_mut(), prev_inp)
+                                    (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
                                 {
                                     ctx.active_input = old;
                                 }
@@ -321,19 +324,19 @@ impl Unifier {
                             }
                             let mut else_out: Option<Ty> = None;
                             if !matches!(else_sym_ty, Ty::Never) {
-                                let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                                let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                                     core::mem::replace(&mut c.active_input, Some(else_sym_ty.clone()))
                                 });
-                                self.env.insert(g.sym, Scheme::mono(else_sym_ty));
+                                self.scopes.env.insert(g.sym, Scheme::mono(else_sym_ty));
                                 let res = match expected {
                                     Some(exp) => {
                                         self.check_expr(else_b, exp, eff).map(|()| exp.clone())
                                     }
                                     None => self.infer(else_b, eff),
                                 };
-                                self.env.insert(g.sym, orig_scheme);
+                                self.scopes.env.insert(g.sym, orig_scheme);
                                 if let (Some(ctx), Some(old)) =
-                                    (self.intersection_arm_ctx.as_mut(), prev_inp)
+                                    (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
                                 {
                                     ctx.active_input = old;
                                 }
@@ -362,7 +365,7 @@ impl Unifier {
                     Ok(None) => {}
                     Err(err) => {
                         for (sym, old) in saved_then.into_iter().rev() {
-                            self.env.insert(sym, old);
+                            self.scopes.env.insert(sym, old);
                         }
                         return Err(err);
                     }
@@ -373,7 +376,7 @@ impl Unifier {
                 None => self.infer(then_b, eff),
             };
             for (sym, old) in saved_then.into_iter().rev() {
-                self.env.insert(sym, old);
+                self.scopes.env.insert(sym, old);
             }
 
             let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
@@ -387,7 +390,7 @@ impl Unifier {
                 None => self.infer(else_b, eff),
             };
             if let Some((sym, old)) = saved_else {
-                self.env.insert(sym, old);
+                self.scopes.env.insert(sym, old);
             }
 
             let then_ty = then_res?;
@@ -476,12 +479,12 @@ impl Unifier {
                         // `and (is-string s) (str-len s > 0)` narrows naturally inside
                         // `infer_if_hybrid`, then bind `sym` to `cur_matched` for the body.
                         let orig_for_guard = Ty::union(remaining.clone());
-                        let prev = self.env.insert(*sym, Scheme::mono(orig_for_guard));
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(orig_for_guard));
                         let g_res = self
                             .infer(guard, eff)
                             .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
                         let body_res = g_res.and_then(|()| {
-                            self.env
+                            self.scopes.env
                                 .insert(*sym, Scheme::mono(Ty::union(cur_matched.clone())));
                             match expected {
                                 Some(exp) => {
@@ -492,10 +495,10 @@ impl Unifier {
                         });
                         match prev {
                             Some(old) => {
-                                self.env.insert(*sym, old);
+                                self.scopes.env.insert(*sym, old);
                             }
                             None => {
-                                self.env.remove(sym);
+                                self.scopes.env.remove(sym);
                             }
                         }
                         let body_ty = body_res?;
@@ -543,17 +546,17 @@ impl Unifier {
                     }
                     Pattern::Symbol(sym) => {
                         let cur_ty = Ty::union(remaining.clone());
-                        let prev = self.env.insert(*sym, Scheme::mono(cur_ty));
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(cur_ty));
                         let body_res = match expected {
                             Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
                             None => self.infer(&arm.body, eff),
                         };
                         match prev {
                             Some(old) => {
-                                self.env.insert(*sym, old);
+                                self.scopes.env.insert(*sym, old);
                             }
                             None => {
-                                self.env.remove(sym);
+                                self.scopes.env.remove(sym);
                             }
                         }
                         let body_ty = body_res?;
@@ -587,7 +590,7 @@ impl Unifier {
             self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
             }
             let arm_res = (|| -> Result<Ty, Syntax> {
                 if let Some(guard) = &arm.guard {
@@ -605,10 +608,10 @@ impl Unifier {
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
-                        self.env.insert(sym, old);
+                        self.scopes.env.insert(sym, old);
                     }
                     None => {
-                        self.env.remove(&sym);
+                        self.scopes.env.remove(&sym);
                     }
                 }
             }
@@ -737,7 +740,7 @@ impl Unifier {
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
                         Ty::Named(adt_name, _) => matches!(
-                            self.type_defs.get(&adt_name),
+                            self.scopes.type_defs.get(&adt_name),
                             Some(TypeDef::Adt(adt)) if adt.constructors.contains_key(tag)
                         ),
                         Ty::Variant(row) => {
@@ -877,7 +880,7 @@ impl Unifier {
             Some(exp) => exp.clone(),
             None => self.fresh_ty_var(VarKind::Any),
         };
-        let in_inter = self.intersection_arm_ctx.is_some();
+        let in_inter = self.trackers.intersection_arm_ctx.is_some();
         let mut inter_inferred_outputs: Vec<Ty> = Vec::new();
         let mut covered_structural: Vec<usize> = Vec::new();
 
@@ -916,15 +919,15 @@ impl Unifier {
                                 &guard.span,
                             ));
                         }
-                        let prev = self.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
                         let g_res = self
                             .infer(guard, eff)
                             .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
-                        let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                        let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                             core::mem::replace(&mut c.active_input, Some(matched.clone()))
                         });
                         let body_res = g_res.and_then(|()| {
-                            self.env.insert(*sym, Scheme::mono(matched.clone()));
+                            self.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
                             match expected {
                                 Some(exp) => {
                                     self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
@@ -934,16 +937,16 @@ impl Unifier {
                             }
                         });
                         if let (Some(ctx), Some(old)) =
-                            (self.intersection_arm_ctx.as_mut(), prev_inp)
+                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
                         {
                             ctx.active_input = old;
                         }
                         match prev {
                             Some(old) => {
-                                self.env.insert(*sym, old);
+                                self.scopes.env.insert(*sym, old);
                             }
                             None => {
-                                self.env.remove(sym);
+                                self.scopes.env.remove(sym);
                             }
                         }
                         let body_ty = body_res?;
@@ -978,15 +981,15 @@ impl Unifier {
                                 &guard.span,
                             ));
                         }
-                        let prev = self.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
                         let g_res = self
                             .infer(guard, eff)
                             .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
-                        let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                        let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                             core::mem::replace(&mut c.active_input, Some(matched.clone()))
                         });
                         let body_res = g_res.and_then(|()| {
-                            self.env.insert(*sym, Scheme::mono(matched.clone()));
+                            self.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
                             match expected {
                                 Some(exp) => {
                                     self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
@@ -996,16 +999,16 @@ impl Unifier {
                             }
                         });
                         if let (Some(ctx), Some(old)) =
-                            (self.intersection_arm_ctx.as_mut(), prev_inp)
+                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
                         {
                             ctx.active_input = old;
                         }
                         match prev {
                             Some(old) => {
-                                self.env.insert(*sym, old);
+                                self.scopes.env.insert(*sym, old);
                             }
                             None => {
-                                self.env.remove(sym);
+                                self.scopes.env.remove(sym);
                             }
                         }
                         let body_ty = body_res?;
@@ -1026,7 +1029,7 @@ impl Unifier {
             if arm.guard.is_none() {
                 match &arm.pattern.item {
                     Pattern::Wildcard => {
-                        let prev_state = self.intersection_arm_ctx.as_mut().map(|c| {
+                        let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                             (
                                 core::mem::replace(&mut c.active_input, Some(remaining.clone())),
                                 core::mem::replace(
@@ -1041,7 +1044,7 @@ impl Unifier {
                             None => self.infer(&arm.body, eff),
                         };
                         if let (Some(ctx), Some((old_inp, old_pat))) =
-                            (self.intersection_arm_ctx.as_mut(), prev_state)
+                            (self.trackers.intersection_arm_ctx.as_mut(), prev_state)
                         {
                             ctx.active_input = old_inp;
                             ctx.catchall_pat_span = old_pat;
@@ -1058,8 +1061,8 @@ impl Unifier {
                         continue;
                     }
                     Pattern::Symbol(sym) => {
-                        let prev = self.env.insert(*sym, Scheme::mono(remaining.clone()));
-                        let prev_state = self.intersection_arm_ctx.as_mut().map(|c| {
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                             (
                                 core::mem::replace(&mut c.active_input, Some(remaining.clone())),
                                 core::mem::replace(
@@ -1074,17 +1077,17 @@ impl Unifier {
                             None => self.infer(&arm.body, eff),
                         };
                         if let (Some(ctx), Some((old_inp, old_pat))) =
-                            (self.intersection_arm_ctx.as_mut(), prev_state)
+                            (self.trackers.intersection_arm_ctx.as_mut(), prev_state)
                         {
                             ctx.active_input = old_inp;
                             ctx.catchall_pat_span = old_pat;
                         }
                         match prev {
                             Some(old) => {
-                                self.env.insert(*sym, old);
+                                self.scopes.env.insert(*sym, old);
                             }
                             None => {
-                                self.env.remove(sym);
+                                self.scopes.env.remove(sym);
                             }
                         }
                         let body_ty = body_res?;
@@ -1117,7 +1120,7 @@ impl Unifier {
                         &arm.pattern.span,
                     ));
                 }
-                let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                     core::mem::replace(&mut c.active_input, Some(matched.clone()))
                 });
                 let arm_res = (|| -> Result<Ty, Syntax> {
@@ -1134,7 +1137,7 @@ impl Unifier {
                         None => self.infer(&arm.body, eff),
                     }
                 })();
-                if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                     ctx.active_input = old;
                 }
                 let body_ty = arm_res?;
@@ -1176,9 +1179,9 @@ impl Unifier {
                     self.bind_pattern(&arm.pattern, &bind_target, &mut bound, true)?;
                     let mut saved = Vec::with_capacity(bound.len());
                     for (sym, ty) in bound {
-                        saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                        saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
                     }
-                    let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+                    let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                         core::mem::replace(&mut c.active_input, Some(matched.clone()))
                     });
                     let arm_res = (|| -> Result<Ty, Syntax> {
@@ -1195,16 +1198,16 @@ impl Unifier {
                             None => self.infer(&arm.body, eff),
                         }
                     })();
-                    if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+                    if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                         ctx.active_input = old;
                     }
                     for (sym, prev) in saved {
                         match prev {
                             Some(old) => {
-                                self.env.insert(sym, old);
+                                self.scopes.env.insert(sym, old);
                             }
                             None => {
-                                self.env.remove(&sym);
+                                self.scopes.env.remove(&sym);
                             }
                         }
                     }
@@ -1248,9 +1251,9 @@ impl Unifier {
             self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                saved.push((sym, self.env.insert(sym, Scheme::mono(ty))));
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
             }
-            let prev_inp = self.intersection_arm_ctx.as_mut().map(|c| {
+            let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                 core::mem::replace(&mut c.active_input, Some(target_ty.clone()))
             });
             let arm_res = (|| -> Result<Ty, Syntax> {
@@ -1267,16 +1270,16 @@ impl Unifier {
                     None => self.infer(&arm.body, eff),
                 }
             })();
-            if let (Some(ctx), Some(old)) = (self.intersection_arm_ctx.as_mut(), prev_inp) {
+            if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                 ctx.active_input = old;
             }
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
-                        self.env.insert(sym, old);
+                        self.scopes.env.insert(sym, old);
                     }
                     None => {
-                        self.env.remove(&sym);
+                        self.scopes.env.remove(&sym);
                     }
                 }
             }
@@ -1319,7 +1322,7 @@ impl Unifier {
         }
 
         if !matches!(remaining, Ty::Never) {
-            if let Some(ref ctx) = self.intersection_arm_ctx {
+            if let Some(ref ctx) = self.trackers.intersection_arm_ctx {
                 let input_desc = match &ctx.param_name {
                     Some(name) => format!("`{} : {}`", name, self.resolve_ty(&remaining)),
                     None => format!("`{}`", self.resolve_ty(&remaining)),

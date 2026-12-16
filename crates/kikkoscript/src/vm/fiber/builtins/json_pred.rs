@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        data::{Builtin, Data},
-        span::Span,
+        Builtin, Data,
+        Span,
     },
     compat::*,
     vm::trace::Trace,
@@ -36,7 +36,7 @@ impl Fiber {
                         Ok(Data::label("Err", Data::string(*msg)))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
-                        if let Some(budget) = self.memory_budget {
+                        if let Some(budget) = self.budgets.memory_budget {
                             self.charge_bytes(budget.saturating_add(1))?;
                         }
                         Err(Trace::error(
@@ -62,7 +62,7 @@ impl Fiber {
                         Ok(Data::string(rendered))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
-                        if let Some(budget) = self.memory_budget {
+                        if let Some(budget) = self.budgets.memory_budget {
                             self.charge_bytes(budget.saturating_add(1))?;
                         }
                         Err(Trace::error(

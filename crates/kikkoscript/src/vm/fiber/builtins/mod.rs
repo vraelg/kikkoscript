@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        data::{Builtin, Data},
+        Builtin, Data,
         effect::Effect,
     },
     vm::trace::Trace,

@@ -12,11 +12,11 @@ use core::fmt;
 
 use crate::{
     common::{
-        closure::Closure,
-        data::Data,
+        Closure,
+        Data,
         effect::Effect as RaisedEffect,
-        lit::Lit,
-        ty::{FieldRow, InferredType, Scheme, Ty, TyVarId},
+        Lit,
+        FieldRow, InferredType, Scheme, Ty, TyVarId,
         Source, Spanned,
     },
     compat::*,
@@ -75,6 +75,154 @@ impl From<Trace> for SessionError {
     fn from(t: Trace) -> Self {
         SessionError::Trace(t)
     }
+}
+
+/// Returns `true` when all delimiters, quotes, grammar blocks, and `do ... end`
+/// blocks in `input` are balanced (useful for multi-line REPL prompt continuations).
+pub fn is_balanced_input(input: &str) -> bool {
+    use crate::compiler::lex::{
+        scan_ad_hoc_regex_span, scan_backtick_end, scan_double_quoted_string_end,
+        scan_grammar_rule_body_end, scan_single_quoted_string_end,
+    };
+
+    let bytes = input.as_bytes();
+    let mut delim_stack: Vec<char> = Vec::new();
+    let mut overall_depth: isize = 0;
+    let mut i = 0usize;
+    let mut prev_non_ws: Option<char> = None;
+    let mut prev_word: Option<&str> = None;
+    let mut expect_grammar_body = false;
+
+    while let Some(ch) = input[i..].chars().next() {
+        let cl = ch.len_utf8();
+
+        if ch == '\n' {
+            expect_grammar_body = false;
+            i += cl;
+            continue;
+        }
+        if ch == ';' {
+            expect_grammar_body = false;
+            if let Some(nl_off) = input[i..].find('\n') {
+                i += nl_off + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if ch == '{' && expect_grammar_body {
+            match scan_grammar_rule_body_end(input, i) {
+                Some(end_off) => {
+                    i = end_off;
+                    expect_grammar_body = false;
+                    prev_non_ws = Some('}');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '"' {
+            match scan_double_quoted_string_end(input, i, bytes.len()) {
+                Some(end_off) => {
+                    i = end_off;
+                    prev_non_ws = Some('"');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '\'' {
+            match scan_single_quoted_string_end(input, i, bytes.len()) {
+                Some(end_off) => {
+                    i = end_off;
+                    prev_non_ws = Some('\'');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '`' {
+            match scan_backtick_end(input, i, bytes.len()) {
+                Some(end_off) => {
+                    i = end_off;
+                    prev_non_ws = Some('`');
+                    prev_word = None;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if ch == '/' {
+            if let Some(end_opt) = scan_ad_hoc_regex_span(input, i) {
+                match end_opt {
+                    Some(end_off) => {
+                        i = end_off;
+                        prev_non_ws = Some('/');
+                        prev_word = None;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            i += cl;
+            while let Some(c) = input[i..].chars().next() {
+                if c.is_alphanumeric() || c == '_' || c == '-' {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &input[start..i];
+            let after_dot = prev_non_ws == Some('.');
+            if !after_dot && matches!(word, "token" | "rule" | "regex") {
+                expect_grammar_body = true;
+            }
+            if word == "do" || word == "end" {
+                let rest = input[i..].trim_start_matches([' ', '\t']);
+                let after_rule_kw = matches!(prev_word, Some("token" | "rule" | "regex"))
+                    && rest.starts_with('{');
+                let is_field_in_curly = delim_stack.last() == Some(&'{')
+                    && (rest.starts_with("::")
+                        || (rest.starts_with('=') && !rest.starts_with("==")));
+                if !after_dot && !after_rule_kw && !is_field_in_curly {
+                    if word == "do" {
+                        delim_stack.push('d');
+                        overall_depth += 1;
+                    } else {
+                        delim_stack.pop();
+                        overall_depth -= 1;
+                    }
+                }
+            }
+            prev_non_ws = word.chars().last();
+            prev_word = Some(word);
+            continue;
+        }
+        match ch {
+            '(' | '{' | '[' => {
+                delim_stack.push(ch);
+                overall_depth += 1;
+            }
+            ')' | '}' | ']' => {
+                delim_stack.pop();
+                overall_depth -= 1;
+            }
+            _ => {}
+        }
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+            prev_word = None;
+        }
+        i += cl;
+    }
+
+    overall_depth <= 0
 }
 
 /// Default VM instruction step budget used by [`Session::sandbox`].
@@ -483,7 +631,7 @@ impl Session {
         source: Arc<Source>,
         step_budget: usize,
         max_frames: usize,
-        float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
+        float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
         mut on_effect: F,
     ) -> Result<Data, SessionError>
     where
@@ -496,7 +644,7 @@ impl Session {
         &mut self,
         source: Arc<Source>,
         limits: Option<(usize, usize)>,
-        float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
+        float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
@@ -664,7 +812,7 @@ impl Session {
         source: Arc<Source>,
         tokens: Spanned<crate::construct::token::Tokens>,
         limits: Option<(usize, usize)>,
-        float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
+        float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tree = Reader::read(tokens)?;

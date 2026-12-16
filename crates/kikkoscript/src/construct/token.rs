@@ -3,12 +3,12 @@
 use core::fmt::Display;
 
 use crate::{
-    common::{lit::Lit, span::Spanned},
+    common::{Lit, Spanned},
     compat::*,
 };
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+#[cfg_attr(all(test, feature = "std"), derive(proptest_derive::Arbitrary))]
 pub enum Delim {
     Paren,
     Curly,
@@ -34,7 +34,7 @@ impl Display for Delim {
 pub type Tokens = Vec<Spanned<Token>>;
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(test, derive(proptest_derive::Arbitrary))]
+#[cfg_attr(all(test, feature = "std"), derive(proptest_derive::Arbitrary))]
 pub enum Token {
     // Grouping
     Open(Delim),
@@ -72,22 +72,19 @@ pub enum TokenTree {
 
 impl Display for TokenTree {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // pretty formatting for tokens
-        // just use debug if you're not printing a message or something.
+        // Pretty formatting for diagnostics; use `Debug` for structural dumps.
         use TokenTree::*;
-        let message = match self {
-            Block(_) => "code block (`do ... end`)".to_string(),
-            Brace(_) => "tokens grouped by curly brackets".to_string(),
-            Set(_) => "set literal (`#{ ... }`)".to_string(),
-            List(_) => "tokens grouped by square brackets".to_string(),
-            Form(_) => "a group of tokens".to_string(),
-            Iden(i) => format!("identifier `{}`", i),
-            Label(i) => format!("type identifier `{}`", i),
-            Op(o) => format!("operator `{}`", o),
-            Lit(l) => format!("literal `{}`", l),
-        };
-
-        write!(f, "{}", message)
+        match self {
+            Block(_) => f.write_str("code block (`do ... end`)"),
+            Brace(_) => f.write_str("tokens grouped by curly brackets"),
+            Set(_) => f.write_str("set literal (`#{ ... }`)"),
+            List(_) => f.write_str("tokens grouped by square brackets"),
+            Form(_) => f.write_str("a group of tokens"),
+            Iden(i) => write!(f, "identifier `{}`", i),
+            Label(i) => write!(f, "type identifier `{}`", i),
+            Op(o) => write!(f, "operator `{}`", o),
+            Lit(l) => write!(f, "literal `{}`", l),
+        }
     }
 }
 

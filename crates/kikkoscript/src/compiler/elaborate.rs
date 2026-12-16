@@ -12,9 +12,9 @@
 
 use crate::{
     common::{
-        data::Builtin,
-        lit::Lit,
-        span::{Span, Spanned},
+        Builtin,
+        Lit,
+        Span, Spanned,
     },
     compat::*,
     compiler::unify::{ContractKind, DictAccess, DictExpr, TraitPlan},
@@ -896,7 +896,10 @@ fn rewrite_type_ascribe(
     if let Some(checks) = plan.contract_ascribe_sites.get(&span.key()) {
         inner = wrap_contract_checks(inner, checks, next_sym, &span);
     }
-    Spanned::new(SST::Base(Base::TypeAscribe(Box::new(inner), ty)), span)
+    Spanned::new(
+        SST::Base(Base::TypeAscribe(Box::new(inner), Box::new(ty))),
+        span,
+    )
 }
 
 #[inline(never)]
@@ -953,7 +956,7 @@ fn rewrite_handle(
         SST::Base(Base::Handle {
             body: Box::new(br),
             arms: out,
-            cap_binding,
+            cap_binding: cap_binding.map(Box::new),
         }),
         span,
     )
@@ -1032,7 +1035,7 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
             Base::Trait(decl) => rewrite_trait(*decl, span),
             Base::Impl(decl) => rewrite_impl(*decl, plan, next_sym, span),
             Base::TypeDecl(td) => rewrite_type_decl(*td, plan, next_sym, span),
-            Base::Assign(pat, rhs) => rewrite_assign(pat, *rhs, plan, next_sym, span),
+            Base::Assign(pat, rhs) => rewrite_assign(*pat, *rhs, plan, next_sym, span),
             Base::Symbol(sym) => rewrite_symbol(sym, plan, span),
             Base::Field(rec, field) => rewrite_field(*rec, field, plan, next_sym, span),
             Base::Block(xs) => Spanned::new(
@@ -1072,7 +1075,7 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
             ),
             Base::If(c, t, e) => rewrite_if(*c, *t, *e, plan, next_sym, span),
             Base::Match(s, arms) => rewrite_match(*s, arms, plan, next_sym, span),
-            Base::TypeAscribe(e, ty) => rewrite_type_ascribe(*e, ty, plan, next_sym, span),
+            Base::TypeAscribe(e, ty) => rewrite_type_ascribe(*e, *ty, plan, next_sym, span),
             Base::Raise(e) => Spanned::new(
                 SST::Base(Base::Raise(Box::new(rewrite_sst(*e, plan, next_sym)))),
                 span,
@@ -1103,11 +1106,11 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 )
             }
             Base::DeclareMut(p, e) => Spanned::new(
-                SST::Base(Base::declare_mut(p, rewrite_sst(*e, plan, next_sym))),
+                SST::Base(Base::declare_mut(*p, rewrite_sst(*e, plan, next_sym))),
                 span,
             ),
             Base::MutAssign(p, e) => Spanned::new(
-                SST::Base(Base::mut_assign(p, rewrite_sst(*e, plan, next_sym))),
+                SST::Base(Base::mut_assign(*p, rewrite_sst(*e, plan, next_sym))),
                 span,
             ),
             Base::Restart { body, arms } => rewrite_restart(*body, arms, plan, next_sym, span),
@@ -1115,7 +1118,14 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 body,
                 arms,
                 cap_binding,
-            } => rewrite_handle(*body, arms, cap_binding, plan, next_sym, span),
+            } => rewrite_handle(
+                *body,
+                arms,
+                cap_binding.map(|b| *b),
+                plan,
+                next_sym,
+                span,
+            ),
             Base::Label(sym, name) => rewrite_label(sym, name, plan, next_sym, span),
             other @ (Base::Wildcard
             | Base::Lit(_)

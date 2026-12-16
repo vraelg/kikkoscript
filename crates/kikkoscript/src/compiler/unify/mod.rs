@@ -26,8 +26,8 @@
 
 use crate::{
     common::{
-        span::Spanned,
-        ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind},
+        Spanned,
+        EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -37,7 +37,7 @@ use crate::{
     },
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
-        tree::{Base, SST},
+        tree::SST,
     },
 };
 
@@ -51,9 +51,8 @@ mod solve;
 mod traits;
 
 pub(crate) use interface_bridge::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec};
-pub use traits::{ConstraintEffect, ContractKind, DictAccess, DictExpr, ImplElabInfo, TraitPlan};
+pub use traits::{ConstraintEffect, ContractKind, DictAccess, DictExpr, TraitPlan};
 
-use decls::collect_bound_schemes;
 use traits::{ActiveSelfImpl, GivenDict, ImplDef, ModuleTraitExports, TraitDef, WantedConstraint};
 
 use crate::construct::tree::Pattern;
@@ -253,9 +252,9 @@ pub(super) enum RowVarState {
     LinkEffect(EffectRow),
 }
 
-/// Hindley-Milner + Rémy row + effect-row type checker and inference engine.
+/// Unification variable store, WAM undo trail, and lexical generalization level.
 #[derive(Debug, Clone)]
-pub struct Unifier {
+struct InferArena {
     ty_vars: Vec<TyVarState>,
     row_vars: Vec<RowVarState>,
     /// WAM-style undo trail recording prior `ty_vars` states while `trail_depth > 0`.
@@ -263,10 +262,53 @@ pub struct Unifier {
     /// WAM-style undo trail recording prior `row_vars` states while `trail_depth > 0`.
     row_trail: Vec<(usize, RowVarState)>,
     trail_depth: usize,
+    level: usize,
+    next_skolem_id: u64,
+}
+
+impl Default for InferArena {
+    fn default() -> Self {
+        InferArena {
+            ty_vars: Vec::new(),
+            row_vars: Vec::new(),
+            ty_trail: Vec::new(),
+            row_trail: Vec::new(),
+            trail_depth: 0,
+            level: 0,
+            next_skolem_id: 1,
+        }
+    }
+}
+
+/// Depth and step guardrails preventing exponential backtracking or alias OOM.
+#[derive(Debug, Clone)]
+struct CheckLimits {
+    unify_steps: usize,
     hybrid_backtrack_depth: usize,
     hybrid_subtype_depth: usize,
     hybrid_check_depth: usize,
-    level: usize,
+    /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
+    alias_depth: usize,
+    /// Cumulative node budget for `resolve_type_expr` to prevent exponential alias DAG OOM.
+    resolve_type_budget: usize,
+}
+
+impl Default for CheckLimits {
+    fn default() -> Self {
+        CheckLimits {
+            unify_steps: 0,
+            hybrid_backtrack_depth: 0,
+            hybrid_subtype_depth: 0,
+            hybrid_check_depth: 0,
+            alias_depth: 0,
+            resolve_type_budget: MAX_TYPE_EXPR_NODES,
+        }
+    }
+}
+
+/// Generative algebraic effect state, aliases, scope escape stack, and Skolem levels.
+#[derive(Debug, Clone)]
+struct EffectCtx {
     next_effect_id: u64,
     /// When compiling a standalone module unit, its content-addressed [`ModuleId`]
     /// used to derive deterministic cross-module `EffectTag` IDs (`>= 1u64 << 63`)
@@ -274,36 +316,10 @@ pub struct Unifier {
     module_id: Option<ModuleId>,
     /// Monotonic per-module effect declaration index mixed with `module_id`.
     local_effect_counter: u64,
-    next_skolem_id: u64,
-    unify_steps: usize,
-    /// Lexical type environment mapping hoisted `UniqueSymbol`s to polymorphic schemes.
-    env: HashMap<UniqueSymbol, Scheme>,
-    /// Arbitrary-depth static export tables (schemes, traits, impls, types,
-    /// contracts, and nested submodules) for statically known module bindings.
-    modules: HashMap<UniqueSymbol, ModuleExports>,
-    /// `std.map` nested-path combinator symbols (`1 = map-get-in`, `2 = map-assoc-in`,
-    /// `3 = map-update-in`) for sound static nested-map peeling in `infer_call`.
-    std_map_path_fns: HashMap<UniqueSymbol, u8>,
-    /// Exact `UniqueSymbol` bound to prelude's `not` (authenticated via
-    /// `Source::is_builtin_std()`), preventing user shadowing of `not` from
-    /// inverting occurrence-typing narrowing.
-    prelude_not_sym: Option<UniqueSymbol>,
-    /// Exact `UniqueSymbol` bound to built-in `std` root module (`Source::is_builtin_std()`).
-    std_root_sym: Option<UniqueSymbol>,
-    /// Exact `UniqueSymbol`s aliased directly to built-in `std.map`.
-    std_map_mod_syms: HashSet<UniqueSymbol>,
     /// Non-builtin `effect Name` handle signatures `(arg_ty, ret_ty, span)` keyed
     /// by generative `EffectTag` so residual unhandled host effects can be
     /// statically verified against `Host`'s registered `on_effect` types.
-    effect_tag_handles: HashMap<EffectTag, (Ty, Ty, crate::common::span::Span)>,
-    /// Symbols explicitly declared mutable with `mut` (never generalized).
-    mutable_symbols: HashSet<UniqueSymbol>,
-    /// Human-readable source names for diagnostics.
-    symbol_names: HashMap<UniqueSymbol, String>,
-    /// Scoped type-variable bindings for inline annotations (e.g. `(x: a) -> x: a`).
-    ann_var_scopes: Vec<HashMap<SharedSymbol, Ty>>,
-    /// Scoped effect-row variable bindings for inline annotations (e.g. `(a -> b / e, [a]) -> [b] / e`).
-    ann_eff_scopes: Vec<HashMap<SharedSymbol, RowVarId>>,
+    effect_tag_handles: HashMap<EffectTag, (Ty, Ty, crate::common::Span)>,
     /// When `true` (Pass 1 of union member matching), covariant effect subtyping
     /// rejects candidates that would mutate an open effect row to absorb extra tags.
     strict_effect_match: bool,
@@ -324,6 +340,54 @@ pub struct Unifier {
     effect_scope_stack: Vec<Vec<EffectTag>>,
     /// `true` when entering the top-level program block or a `mod { ... }` root block.
     in_root_block: bool,
+}
+
+impl Default for EffectCtx {
+    fn default() -> Self {
+        EffectCtx {
+            next_effect_id: 100,
+            module_id: None,
+            local_effect_counter: 0,
+            effect_tag_handles: HashMap::new(),
+            strict_effect_match: false,
+            effect_tags_by_name: HashMap::new(),
+            poly_effect_schemes: HashMap::new(),
+            skolem_levels: HashMap::new(),
+            effect_aliases: HashMap::new(),
+            effect_scope_stack: Vec::new(),
+            in_root_block: true,
+        }
+    }
+}
+
+/// Lexical value/module/type environments, prelude authentication anchors, and
+/// scoped type-annotation bindings.
+#[derive(Debug, Clone)]
+struct TypeEnv {
+    /// Lexical type environment mapping hoisted `UniqueSymbol`s to polymorphic schemes.
+    env: HashMap<UniqueSymbol, Scheme>,
+    /// Arbitrary-depth static export tables (schemes, traits, impls, types,
+    /// contracts, and nested submodules) for statically known module bindings.
+    modules: HashMap<UniqueSymbol, ModuleExports>,
+    /// `std.map` nested-path combinator symbols (`1 = map-get-in`, `2 = map-assoc-in`,
+    /// `3 = map-update-in`) for sound static nested-map peeling in `infer_call`.
+    std_map_path_fns: HashMap<UniqueSymbol, u8>,
+    /// Exact `UniqueSymbol` bound to prelude's `not` (authenticated via
+    /// `Source::is_builtin_std()`), preventing user shadowing of `not` from
+    /// inverting occurrence-typing narrowing.
+    prelude_not_sym: Option<UniqueSymbol>,
+    /// Exact `UniqueSymbol` bound to built-in `std` root module (`Source::is_builtin_std()`).
+    std_root_sym: Option<UniqueSymbol>,
+    /// Exact `UniqueSymbol`s aliased directly to built-in `std.map`.
+    std_map_mod_syms: HashSet<UniqueSymbol>,
+    /// Symbols explicitly declared mutable with `mut` (never generalized).
+    mutable_symbols: HashSet<UniqueSymbol>,
+    /// Human-readable source names for diagnostics.
+    symbol_names: HashMap<UniqueSymbol, String>,
+    /// Scoped type-variable bindings for inline annotations (e.g. `(x: a) -> x: a`).
+    ann_var_scopes: Vec<HashMap<SharedSymbol, Ty>>,
+    /// Scoped effect-row variable bindings for inline annotations (e.g. `(a -> b / e, [a]) -> [b] / e`).
+    ann_eff_scopes: Vec<HashMap<SharedSymbol, RowVarId>>,
     /// Named algebraic data types and transparent type aliases declared via `type`.
     type_defs: HashMap<String, TypeDef>,
     /// Stack of type names declared inside each active `mod do ... end` body so
@@ -332,10 +396,14 @@ pub struct Unifier {
     local_declared_types_stack: Vec<HashSet<String>>,
     /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
     ctor_to_adt: HashMap<String, String>,
-    /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
-    alias_depth: usize,
-    /// Cumulative node budget for `resolve_type_expr` to prevent exponential alias DAG OOM.
-    resolve_type_budget: usize,
+    /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
+    /// mutations enforce the same contract as the initial declaration.
+    mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+}
+
+/// Static trait/impl tables, wanted constraint stacks, and elaboration plan.
+#[derive(Debug, Clone)]
+struct TraitCtx {
     /// Declared static single-parameter traits keyed by trait name.
     trait_defs: HashMap<String, TraitDef>,
     /// Maps a trait method's `UniqueSymbol` to `(trait_name, method_name)`.
@@ -354,33 +422,47 @@ pub struct Unifier {
     next_synthetic_sym: usize,
     /// Output compile-time dictionary elaboration plan consumed by `elaborate.rs`.
     trait_plan: TraitPlan,
+}
+
+/// Post-check lowering trackers (decimal defaulting, field-slot hints,
+/// Castagna intersection arm diagnostics, and opt-in LSP side-table).
+#[derive(Debug, Clone, Default)]
+struct ElaborateTrackers {
     /// Tracks `(span_key, ty_var)` for bare `Lit::Decimal` literals so
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
-    decimal_lit_vars: Vec<(crate::common::span::SpanKey, TyVarId)>,
+    decimal_lit_vars: Vec<(crate::common::SpanKey, TyVarId)>,
     /// Tracks non-module `Base::Field(rec, field)` sites so closed/nominal
     /// records with `<= SMALL_RECORD_LIMIT` fields can emit guarded `FieldAt`.
-    field_access_sites: Vec<(crate::common::span::SpanKey, Ty, String)>,
-    /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
-    /// mutations enforce the same contract as the initial declaration.
-    mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+    field_access_sites: Vec<(crate::common::SpanKey, Ty, String)>,
     /// Active Castagna function-intersection arm context for pinpointed diagnostics
     /// and per-arm match-branch skipping.
     intersection_arm_ctx: Option<IntersectionArmCtx>,
     /// Optional per-arm source spans from an outer `TypeExpr::Intersection`
     /// annotation, consumed when entering the annotated lambda so diagnostics
     /// can point directly at the violated signature arm.
-    pending_inter_arm_spans: Option<Vec<crate::common::span::Span>>,
+    pending_inter_arm_spans: Option<Vec<crate::common::Span>>,
     /// Opt-in side-table collector enabled exclusively by editor/LSP inspection
     /// (`inspect`). Stored behind `Option<Box<_>>` (8 bytes) so normal
     /// compilation allocates zero side-table maps and stays stack-lean.
-    pub(super) side_table: Option<Box<RawSideTable>>,
+    side_table: Option<Box<RawSideTable>>,
+}
+
+/// Hindley-Milner + Rémy row + effect-row type checker and inference engine.
+#[derive(Debug, Clone)]
+pub struct Unifier {
+    arena: InferArena,
+    limits: CheckLimits,
+    effects: EffectCtx,
+    scopes: TypeEnv,
+    traits: TraitCtx,
+    trackers: ElaborateTrackers,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RawSideTable {
-    pub(super) expr_types: HashMap<crate::common::span::SpanKey, Ty>,
-    pub(super) field_resolutions: HashMap<crate::common::span::SpanKey, RawFieldResolution>,
+    pub(super) expr_types: HashMap<crate::common::SpanKey, Ty>,
+    pub(super) field_resolutions: HashMap<crate::common::SpanKey, RawFieldResolution>,
 }
 
 /// Resolution of a `Base::Field(recv, name)` expression recorded by [`Unifier`]
@@ -404,8 +486,8 @@ pub(super) enum RawFieldResolution {
 /// and record/module field projections without re-running type inference.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TypedSideTable {
-    pub expr_types: HashMap<crate::common::span::SpanKey, Ty>,
-    pub field_resolutions: HashMap<crate::common::span::SpanKey, FieldResolution>,
+    pub expr_types: HashMap<crate::common::SpanKey, Ty>,
+    pub field_resolutions: HashMap<crate::common::SpanKey, FieldResolution>,
 }
 
 /// Active Castagna function-intersection arm context carried while checking
@@ -417,80 +499,59 @@ pub(super) struct IntersectionArmCtx {
     pub(super) arm_index: usize,
     pub(super) total_arms: usize,
     pub(super) arm_sig: String,
-    pub(super) arm_span: Option<crate::common::span::Span>,
+    pub(super) arm_span: Option<crate::common::Span>,
     pub(super) param_name: Option<String>,
     pub(super) active_input: Option<Ty>,
-    pub(super) catchall_pat_span: Option<crate::common::span::Span>,
+    pub(super) catchall_pat_span: Option<crate::common::Span>,
 }
 
 impl Unifier {
     fn new(meta: &HoistMeta) -> Self {
         Unifier {
-            ty_vars: Vec::new(),
-            row_vars: Vec::new(),
-            ty_trail: Vec::new(),
-            row_trail: Vec::new(),
-            trail_depth: 0,
-            hybrid_backtrack_depth: 0,
-            hybrid_subtype_depth: 0,
-            hybrid_check_depth: 0,
-            level: 0,
-            next_effect_id: 100,
-            module_id: None,
-            local_effect_counter: 0,
-            next_skolem_id: 1,
-            unify_steps: 0,
-            env: HashMap::new(),
-            modules: HashMap::new(),
-            std_map_path_fns: HashMap::new(),
-            prelude_not_sym: None,
-            std_root_sym: None,
-            std_map_mod_syms: HashSet::new(),
-            effect_tag_handles: HashMap::new(),
-            mutable_symbols: meta.mutable_symbols.clone(),
-            symbol_names: meta.symbol_names.clone(),
-            ann_var_scopes: vec![HashMap::new()],
-            ann_eff_scopes: vec![HashMap::new()],
-            strict_effect_match: false,
-            effect_tags_by_name: HashMap::new(),
-            poly_effect_schemes: HashMap::new(),
-            skolem_levels: HashMap::new(),
-            effect_aliases: HashMap::new(),
-            effect_scope_stack: Vec::new(),
-            in_root_block: true,
-            type_defs: HashMap::new(),
-            local_declared_types_stack: Vec::new(),
-            ctor_to_adt: HashMap::new(),
-            alias_depth: 0,
-            resolve_type_budget: MAX_TYPE_EXPR_NODES,
-            trait_defs: HashMap::new(),
-            trait_method_syms: HashMap::new(),
-            impl_defs: Vec::new(),
-            given_dicts: Vec::new(),
-            active_self_impls: Vec::new(),
-            wanted_stack: vec![Vec::new()],
-            next_constraint_id: 0,
-            next_synthetic_sym: meta.next_unique_id + 1,
-            trait_plan: TraitPlan::default(),
-            decimal_lit_vars: Vec::new(),
-            field_access_sites: Vec::new(),
-            mut_sym_contracts: HashMap::new(),
-            intersection_arm_ctx: None,
-            pending_inter_arm_spans: None,
-            side_table: None,
+            arena: InferArena::default(),
+            limits: CheckLimits::default(),
+            effects: EffectCtx::default(),
+            scopes: TypeEnv {
+                env: HashMap::new(),
+                modules: HashMap::new(),
+                std_map_path_fns: HashMap::new(),
+                prelude_not_sym: None,
+                std_root_sym: None,
+                std_map_mod_syms: HashSet::new(),
+                mutable_symbols: meta.mutable_symbols.clone(),
+                symbol_names: meta.symbol_names.clone(),
+                ann_var_scopes: vec![HashMap::new()],
+                ann_eff_scopes: vec![HashMap::new()],
+                type_defs: HashMap::new(),
+                local_declared_types_stack: Vec::new(),
+                ctor_to_adt: HashMap::new(),
+                mut_sym_contracts: HashMap::new(),
+            },
+            traits: TraitCtx {
+                trait_defs: HashMap::new(),
+                trait_method_syms: HashMap::new(),
+                impl_defs: Vec::new(),
+                given_dicts: Vec::new(),
+                active_self_impls: Vec::new(),
+                wanted_stack: vec![Vec::new()],
+                next_constraint_id: 0,
+                next_synthetic_sym: meta.next_unique_id + 1,
+                trait_plan: TraitPlan::default(),
+            },
+            trackers: ElaborateTrackers::default(),
         }
     }
 
     /// Enables opt-in side-table recording for editor/LSP inspection.
     pub(crate) fn enable_side_table(&mut self) {
-        self.side_table = Some(Box::new(RawSideTable::default()));
+        self.trackers.side_table = Some(Box::new(RawSideTable::default()));
     }
 
     /// Finalizes the opt-in [`TypedSideTable`] after type-checking by pruning
     /// all captured expression types and field projections against the final
     /// unification substitution.
     pub(crate) fn finish_side_table(&self) -> TypedSideTable {
-        let Some(ref raw) = self.side_table else {
+        let Some(ref raw) = self.trackers.side_table else {
             return TypedSideTable::default();
         };
         let expr_types = raw
@@ -527,20 +588,20 @@ impl Unifier {
 
     /// Formats the canonical polymorphic Hindley-Milner signature of a built-in
     /// VM primitive (used by LSP hovers, completions, and signature help).
-    pub(crate) fn builtin_signature(builtin: crate::common::data::Builtin) -> String {
+    pub(crate) fn builtin_signature(builtin: crate::common::Builtin) -> String {
         #[cfg(feature = "std")]
         {
             static CACHE: std::sync::OnceLock<
-                HashMap<crate::common::data::Builtin, String>,
+                HashMap<crate::common::Builtin, String>,
             > = std::sync::OnceLock::new();
             let map = CACHE.get_or_init(|| {
                 let meta = HoistMeta::default();
                 let mut unifier = Unifier::new(&meta);
-                let mut table = HashMap::with_capacity(crate::common::builtins::Builtin::ALL.len());
-                for spec in crate::common::builtins::Builtin::ALL {
-                    unifier.level += 1;
+                let mut table = HashMap::with_capacity(crate::common::Builtin::ALL.len());
+                for spec in crate::common::Builtin::ALL {
+                    unifier.arena.level += 1;
                     let ty = unifier.infer_builtin(spec.builtin);
-                    unifier.level -= 1;
+                    unifier.arena.level -= 1;
                     table.insert(spec.builtin, unifier.generalize_unbounded(&ty).to_string());
                 }
                 table
@@ -551,9 +612,9 @@ impl Unifier {
         }
         let meta = HoistMeta::default();
         let mut unifier = Unifier::new(&meta);
-        unifier.level += 1;
+        unifier.arena.level += 1;
         let ty = unifier.infer_builtin(builtin);
-        unifier.level -= 1;
+        unifier.arena.level -= 1;
         unifier.generalize_unbounded(&ty).to_string()
     }
 
@@ -566,24 +627,14 @@ impl Unifier {
     }
 
     /// Infers and verifies the static type and residual effect row of a hoisted
-    /// [`SST`] program with statically typed host globals (from `Host::with_fn`,
-    /// `Host::with_value`, `Host::with_user_data`, and `HostModule`).
-    pub fn check_with_global_tys(
-        sst: &Spanned<SST>,
-        meta: &HoistMeta,
-        global_tys: &BTreeMap<String, Ty>,
-    ) -> Result<InferredType, Syntax> {
-        Ok(Self::check_with_global_tys_and_resolutions(sst, meta, global_tys)?.0)
-    }
-
-    /// Like [`Unifier::check_with_global_tys`], also returning both the set of
-    /// `Lit::Decimal` span keys that resolved to `Ty::Float` and the compiled
-    /// [`TraitPlan`] for static dictionary elaboration.
+    /// [`SST`] program with statically typed host globals, returning both the
+    /// set of `Lit::Decimal` span keys that resolved to `Ty::Float` and the
+    /// compiled [`TraitPlan`] for static dictionary elaboration.
     pub(crate) fn check_with_global_tys_and_resolutions(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
-    ) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>, TraitPlan, usize), Syntax> {
+    ) -> Result<(InferredType, HashSet<crate::common::SpanKey>, TraitPlan, usize), Syntax> {
         Self::check_with_globals_and_env_schemes(sst, meta, global_tys, None)
     }
 
@@ -597,7 +648,7 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
         env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
-    ) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>, TraitPlan, usize), Syntax> {
+    ) -> Result<(InferredType, HashSet<crate::common::SpanKey>, TraitPlan, usize), Syntax> {
         Self::check_with_globals_effects_and_env_schemes(
             sst,
             meta,
@@ -616,7 +667,7 @@ impl Unifier {
         global_tys: &BTreeMap<String, Ty>,
         host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
         env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
-    ) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>, TraitPlan, usize), Syntax> {
+    ) -> Result<(InferredType, HashSet<crate::common::SpanKey>, TraitPlan, usize), Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
@@ -641,7 +692,7 @@ impl Unifier {
                                         let sch = unifier.template_ty_to_scheme(fty);
                                         field_schemes.insert(fname.clone(), sch);
                                     }
-                                    unifier.modules.insert(
+                                    unifier.scopes.modules.insert(
                                         sym,
                                         ModuleExports {
                                             schemes: field_schemes,
@@ -651,7 +702,7 @@ impl Unifier {
                                 }
                             }
                             let scheme = unifier.template_ty_to_scheme(template_ty);
-                            unifier.env.insert(sym, scheme);
+                            unifier.scopes.env.insert(sym, scheme);
                         }
                         if let Some((env_param_name, scheme_map)) = env_schemes {
                             if name == env_param_name && !scheme_map.is_empty() {
@@ -666,6 +717,7 @@ impl Unifier {
                                     })
                                     .collect();
                                 unifier
+                                    .scopes
                                     .modules
                                     .entry(sym)
                                     .or_default()
@@ -683,9 +735,9 @@ impl Unifier {
             sst
         };
 
-        unifier.level += 1;
+        unifier.arena.level += 1;
         let ty = unifier.infer(target, &root_eff)?;
-        unifier.level -= 1;
+        unifier.arena.level -= 1;
 
         if !host_effect_sigs.is_empty() {
             let residual_eff = unifier.resolve_effect_row(&root_eff);
@@ -693,7 +745,7 @@ impl Unifier {
             for tag in residual_tags {
                 if let Some((exp_arg, exp_ret)) = host_effect_sigs.get(&tag.name) {
                     if let Some((act_arg, act_ret, decl_span)) =
-                        unifier.effect_tag_handles.get(&tag).cloned()
+                        unifier.effects.effect_tag_handles.get(&tag).cloned()
                     {
                         unifier.verify_host_effect_signature(
                             &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
@@ -705,23 +757,23 @@ impl Unifier {
 
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
         unifier.default_fractional_vars_above(0);
-        let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
+        let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
         let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
-        for (&sym, sch) in &unifier.env {
+        for (&sym, sch) in &unifier.scopes.env {
             if !sch.trait_bounds.is_empty() {
-                unifier.trait_plan.constrained_syms.insert(sym);
+                unifier.traits.trait_plan.constrained_syms.insert(sym);
             }
         }
         let float_spans = unifier.collect_decimal_float_spans();
-        unifier.trait_plan.field_slots = unifier.collect_field_slots();
+        unifier.traits.trait_plan.field_slots = unifier.collect_field_slots();
         let resolved_eff = unifier.resolve_effect_row(&root_eff);
         let (effects, _) = resolved_eff.flatten();
 
         Ok((
             InferredType { scheme, effects },
             float_spans,
-            unifier.trait_plan,
-            unifier.next_synthetic_sym,
+            unifier.traits.trait_plan,
+            unifier.traits.next_synthetic_sym,
         ))
     }
 
@@ -730,20 +782,20 @@ impl Unifier {
     pub(crate) fn resolve_decimal_float_spans(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
-    ) -> HashSet<crate::common::span::SpanKey> {
+    ) -> HashSet<crate::common::SpanKey> {
         let mut unifier = Unifier::new(meta);
         let root_eff = unifier.fresh_effect_row();
-        unifier.level += 1;
+        unifier.arena.level += 1;
         let _ = unifier.infer(sst, &root_eff);
-        unifier.level -= 1;
+        unifier.arena.level -= 1;
         unifier.default_fractional_vars_above(0);
         unifier.collect_decimal_float_spans()
     }
 
-    /// Resolves every binding currently in `self.env` to a clean, display-ready
+    /// Resolves every binding currently in `self.scopes.env` to a clean, display-ready
     /// [`Scheme`] for editor hover and symbol inspection.
     pub(crate) fn resolved_env(&self) -> HashMap<UniqueSymbol, Scheme> {
-        self.env
+        self.scopes.env
             .iter()
             .map(|(&sym, sch)| (sym, self.resolve_scheme(sch)))
             .collect()
@@ -763,13 +815,13 @@ impl Unifier {
         let mut unifier = Unifier::new(meta);
         unifier.enable_side_table();
         let root_eff = unifier.fresh_effect_row();
-        unifier.level += 1;
+        unifier.arena.level += 1;
         let res = unifier.infer(sst, &root_eff);
-        unifier.level -= 1;
+        unifier.arena.level -= 1;
         let inferred = res.and_then(|ty| {
             let scheme = unifier.generalize_checked(&ty, &sst.span)?;
             unifier.default_fractional_vars_above(0);
-            let top_wanted = unifier.wanted_stack.pop().unwrap_or_default();
+            let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
             let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
             let resolved_eff = unifier.resolve_effect_row(&root_eff);
             let (effects, _) = resolved_eff.flatten();
@@ -791,7 +843,7 @@ impl Unifier {
         ext: &Scheme,
         ctx: &mut ModuleImportCtx,
     ) -> Scheme {
-        self.level += 1;
+        self.arena.level += 1;
         let mut ty_map: HashMap<TyVarId, Ty> = HashMap::new();
         for &(id, kind) in &ext.ty_vars {
             ty_map.insert(id, self.fresh_ty_var(kind));
@@ -831,7 +883,7 @@ impl Unifier {
             let fresh_rv = *field_row_map
                 .entry(*rv)
                 .or_insert_with(|| self.fresh_field_row_var());
-            if let RowVarState::UnboundField { level, lacks, .. } = self.row_vars[fresh_rv.0].clone()
+            if let RowVarState::UnboundField { level, lacks, .. } = self.arena.row_vars[fresh_rv.0].clone()
             {
                 self.set_row_var(
                     fresh_rv,
@@ -851,7 +903,7 @@ impl Unifier {
                 level,
                 homogeneous,
                 lacks: existing,
-            } = self.row_vars[fresh_rv.0].clone()
+            } = self.arena.row_vars[fresh_rv.0].clone()
             {
                 let mut merged = existing;
                 merged.extend(lacks.iter().cloned());
@@ -872,7 +924,7 @@ impl Unifier {
             &mut eff_row_map,
             ctx,
         );
-        let imported_bounds: Vec<crate::common::ty::TraitBound> = ext
+        let imported_bounds: Vec<crate::common::TraitBound> = ext
             .trait_bounds
             .iter()
             .filter_map(|bound| {
@@ -888,14 +940,14 @@ impl Unifier {
                         .entry(ev)
                         .or_insert_with(|| self.fresh_effect_row_var())
                 });
-                Some(crate::common::ty::TraitBound {
+                Some(crate::common::TraitBound {
                     trait_name: bound.trait_name.clone(),
                     ty_vars: remapped_vars,
                     eff_var: remapped_eff,
                 })
             })
             .collect();
-        self.level -= 1;
+        self.arena.level -= 1;
         let mut scheme = self.generalize_unbounded(&instantiated);
         for bound in &imported_bounds {
             if let Some(ev) = bound.eff_var {
@@ -913,9 +965,9 @@ impl Unifier {
             return existing.clone();
         }
         let kind = ctx.free_var_kinds.get(&id).copied().unwrap_or(VarKind::Any);
-        let outer_level = self.level.saturating_sub(1);
-        let fresh_id = TyVarId(self.ty_vars.len());
-        self.ty_vars.push(TyVarState::Unbound {
+        let outer_level = self.arena.level.saturating_sub(1);
+        let fresh_id = TyVarId(self.arena.ty_vars.len());
+        self.arena.ty_vars.push(TyVarState::Unbound {
             level: outer_level,
             kind,
         });
@@ -935,10 +987,10 @@ impl Unifier {
         if let Some(&existing) = ctx.free_field_row.get(&id) {
             return existing;
         }
-        let outer_level = self.level.saturating_sub(1);
+        let outer_level = self.arena.level.saturating_sub(1);
         let lacks = ctx.free_lacks_rows.get(&id).cloned().unwrap_or_default();
-        let fresh_id = RowVarId(self.row_vars.len());
-        self.row_vars.push(RowVarState::UnboundField {
+        let fresh_id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::UnboundField {
             level: outer_level,
             homogeneous: None,
             lacks: lacks.clone(),
@@ -963,9 +1015,9 @@ impl Unifier {
         if let Some(&existing) = ctx.free_eff_row.get(&id) {
             return existing;
         }
-        let outer_level = self.level.saturating_sub(1);
-        let fresh_id = RowVarId(self.row_vars.len());
-        self.row_vars.push(RowVarState::UnboundEffect { level: outer_level });
+        let outer_level = self.arena.level.saturating_sub(1);
+        let fresh_id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::UnboundEffect { level: outer_level });
         ctx.free_eff_row.insert(id, fresh_id);
         fresh_id
     }
@@ -1139,7 +1191,7 @@ impl Unifier {
     /// into a quantified [`Scheme`], refreshing every template type/row variable
     /// into fresh solver variables at `level + 1` and generalizing them.
     fn template_ty_to_scheme(&mut self, template: &Ty) -> Scheme {
-        self.level += 1;
+        self.arena.level += 1;
         let mut ty_map: HashMap<TyVarId, Ty> = HashMap::new();
         let mut field_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
         let mut eff_row_map: HashMap<RowVarId, RowVarId> = HashMap::new();
@@ -1149,7 +1201,7 @@ impl Unifier {
             &mut field_row_map,
             &mut eff_row_map,
         );
-        self.level -= 1;
+        self.arena.level -= 1;
         self.generalize_unbounded(&instantiated)
     }
 
@@ -1319,7 +1371,7 @@ impl Unifier {
                     field_row_map,
                     eff_row_map,
                 );
-                if self.type_defs.contains_key("Option") {
+                if self.scopes.type_defs.contains_key("Option") {
                     Ty::Named(name.clone(), vec![inner])
                 } else {
                     self.option_ty(inner)
@@ -1340,7 +1392,7 @@ impl Unifier {
                     field_row_map,
                     eff_row_map,
                 );
-                if self.type_defs.contains_key("Result") {
+                if self.scopes.type_defs.contains_key("Result") {
                     Ty::Named(name.clone(), vec![ok, err])
                 } else {
                     let mut variants = BTreeMap::new();
@@ -1353,7 +1405,7 @@ impl Unifier {
                 }
             }
             Ty::Named(name, args) if name == "Tcp-Read" && args.is_empty() => {
-                if self.type_defs.contains_key("Tcp-Read") {
+                if self.scopes.type_defs.contains_key("Tcp-Read") {
                     Ty::Named(name.clone(), Vec::new())
                 } else {
                     let mut variants = BTreeMap::new();
@@ -1394,7 +1446,7 @@ impl Unifier {
         act_ret: &Ty,
         exp_arg: &Ty,
         exp_ret: &Ty,
-        span: &crate::common::span::Span,
+        span: &crate::common::Span,
     ) -> Result<(), Syntax> {
         let refreshed_ret = self.refresh_host_effect_ty(exp_ret, false);
         let resolved_act_ret = self.resolve_ty(act_ret);
@@ -1425,7 +1477,7 @@ impl Unifier {
                     return Ok(());
                 }
                 Ty::Named(ref rname, ref rargs) => {
-                    if let Some(TypeDef::Record(rdef)) = self.type_defs.get(rname).cloned() {
+                    if let Some(TypeDef::Record(rdef)) = self.scopes.type_defs.get(rname).cloned() {
                         if rdef.param_count == rargs.len() {
                             let mut rec_fields = BTreeMap::new();
                             for (fname, fte) in &rdef.fields {
@@ -1452,67 +1504,23 @@ impl Unifier {
         }
     }
 
-    /// Infers the type of every top-level binding in a block along with the
-    /// block's final result type. Useful for tooling and prelude verification.
-    pub fn check_with_bindings(
-        sst: &Spanned<SST>,
-        meta: &HoistMeta,
-    ) -> Result<(InferredType, HashMap<String, Scheme>), Syntax> {
-        let mut unifier = Unifier::new(meta);
-
-        let root_eff = unifier.fresh_effect_row();
-        unifier.level += 1;
-        let ty = unifier.infer(sst, &root_eff)?;
-        unifier.level -= 1;
-
-        let mut named = HashMap::new();
-        if let SST::Base(Base::Block(stmts)) = &sst.item {
-            for stmt in stmts {
-                match &stmt.item {
-                    SST::Base(Base::Assign(pat, _)) => {
-                        collect_bound_schemes(pat, &unifier, &mut named);
-                    }
-                    SST::Base(Base::Effect(sym, name)) => {
-                        if let Some(scheme) = unifier.env.get(sym) {
-                            named.insert(name.clone(), unifier.resolve_scheme(scheme));
-                        }
-                    }
-                    SST::Base(Base::Trait(decl)) => {
-                        for m in &decl.methods {
-                            if let Some(scheme) = unifier.env.get(&m.sym.item) {
-                                named.insert(m.name.clone(), unifier.resolve_scheme(scheme));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let scheme = unifier.generalize_checked(&ty, &sst.span)?;
-        let resolved_eff = unifier.resolve_effect_row(&root_eff);
-        let (effects, _) = resolved_eff.flatten();
-
-        Ok((InferredType { scheme, effects }, named))
-    }
-
     // -------------------------------------------------------------------------
     // Variable allocation & resolution
     // -------------------------------------------------------------------------
 
     fn fresh_ty_var(&mut self, kind: VarKind) -> Ty {
-        let id = TyVarId(self.ty_vars.len());
-        self.ty_vars.push(TyVarState::Unbound {
-            level: self.level,
+        let id = TyVarId(self.arena.ty_vars.len());
+        self.arena.ty_vars.push(TyVarState::Unbound {
+            level: self.arena.level,
             kind,
         });
         Ty::Var(id)
     }
 
     fn fresh_field_row(&mut self) -> FieldRow {
-        let id = RowVarId(self.row_vars.len());
-        self.row_vars.push(RowVarState::UnboundField {
-            level: self.level,
+        let id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::UnboundField {
+            level: self.arena.level,
             homogeneous: None,
             lacks: BTreeSet::new(),
         });
@@ -1520,9 +1528,9 @@ impl Unifier {
     }
 
     fn fresh_field_row_var(&mut self) -> RowVarId {
-        let id = RowVarId(self.row_vars.len());
-        self.row_vars.push(RowVarState::UnboundField {
-            level: self.level,
+        let id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::UnboundField {
+            level: self.arena.level,
             homogeneous: None,
             lacks: BTreeSet::new(),
         });
@@ -1530,9 +1538,9 @@ impl Unifier {
     }
 
     fn fresh_homogeneous_field_row_var(&mut self, elem_ty: Ty) -> RowVarId {
-        let id = RowVarId(self.row_vars.len());
-        self.row_vars.push(RowVarState::UnboundField {
-            level: self.level,
+        let id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::UnboundField {
+            level: self.arena.level,
             homogeneous: Some(elem_ty),
             lacks: BTreeSet::new(),
         });
@@ -1540,9 +1548,9 @@ impl Unifier {
     }
 
     fn fresh_skolem(&mut self, name: &str) -> Ty {
-        let id = self.next_skolem_id;
-        self.next_skolem_id += 1;
-        self.skolem_levels.insert(id, self.level);
+        let id = self.arena.next_skolem_id;
+        self.arena.next_skolem_id += 1;
+        self.effects.skolem_levels.insert(id, self.arena.level);
         Ty::Skolem(id, name.to_string())
     }
 
@@ -1594,36 +1602,36 @@ impl Unifier {
     }
 
     fn fresh_skolem_field_row(&mut self, name: &str) -> FieldRow {
-        let rv = RowVarId(self.row_vars.len());
-        self.row_vars.push(RowVarState::SkolemField {
+        let rv = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars.push(RowVarState::SkolemField {
             name: name.to_string(),
         });
         FieldRow::Var(rv)
     }
 
     fn fresh_effect_row(&mut self) -> EffectRow {
-        let id = RowVarId(self.row_vars.len());
-        self.row_vars
-            .push(RowVarState::UnboundEffect { level: self.level });
+        let id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars
+            .push(RowVarState::UnboundEffect { level: self.arena.level });
         EffectRow::Var(id)
     }
 
     fn fresh_effect_row_var(&mut self) -> RowVarId {
-        let id = RowVarId(self.row_vars.len());
-        self.row_vars
-            .push(RowVarState::UnboundEffect { level: self.level });
+        let id = RowVarId(self.arena.row_vars.len());
+        self.arena.row_vars
+            .push(RowVarState::UnboundEffect { level: self.arena.level });
         id
     }
 
     fn fresh_effect_tag(&mut self, name: impl Into<String>) -> EffectTag {
         let name = name.into();
-        let id = if let Some(mod_id) = self.module_id {
-            let local_idx = self.local_effect_counter;
-            self.local_effect_counter += 1;
+        let id = if let Some(mod_id) = self.effects.module_id {
+            let local_idx = self.effects.local_effect_counter;
+            self.effects.local_effect_counter += 1;
             mod_id.deterministic_effect_tag_id(local_idx, &name)
         } else {
-            let id = self.next_effect_id;
-            self.next_effect_id += 1;
+            let id = self.effects.next_effect_id;
+            self.effects.next_effect_id += 1;
             id
         };
         EffectTag::user(id, name)
@@ -1631,7 +1639,7 @@ impl Unifier {
 
     fn prune_ty(&self, ty: &Ty) -> Ty {
         match ty {
-            Ty::Var(id) => match &self.ty_vars[id.0] {
+            Ty::Var(id) => match &self.arena.ty_vars[id.0] {
                 TyVarState::Link(target) => self.prune_ty(target),
                 TyVarState::Unbound { .. } => Ty::Var(*id),
             },
@@ -1732,7 +1740,7 @@ impl Unifier {
         for &(id, kind) in &scheme.ty_vars {
             if let Ty::Var(resolved_id) = self.prune_ty(&Ty::Var(id)) {
                 if seen_ty.insert(resolved_id) {
-                    let final_kind = match self.ty_vars[resolved_id.0] {
+                    let final_kind = match self.arena.ty_vars[resolved_id.0] {
                         TyVarState::Unbound { kind: k, .. } => k,
                         _ => kind,
                     };
@@ -1771,7 +1779,7 @@ impl Unifier {
                     let (_, tail) = self.flatten_effect_row(&EffectRow::Var(ev));
                     tail
                 });
-                Some(crate::common::ty::TraitBound {
+                Some(crate::common::TraitBound {
                     trait_name: bound.trait_name.clone(),
                     ty_vars: resolved_vars,
                     eff_var,
@@ -1794,7 +1802,7 @@ impl Unifier {
         loop {
             match cur {
                 FieldRow::Empty => return (fields, None),
-                FieldRow::Var(id) => match &self.row_vars[id.0] {
+                FieldRow::Var(id) => match &self.arena.row_vars[id.0] {
                     RowVarState::LinkField(next) => cur = next.clone(),
                     RowVarState::UnboundField { .. } | RowVarState::SkolemField { .. } => {
                         return (fields, Some(id))
@@ -1818,7 +1826,7 @@ impl Unifier {
                     EffectTag::normalize_set(&mut tags);
                     return (tags, None);
                 }
-                EffectRow::Var(id) => match &self.row_vars[id.0] {
+                EffectRow::Var(id) => match &self.arena.row_vars[id.0] {
                     RowVarState::LinkEffect(next) => cur = next.clone(),
                     RowVarState::UnboundEffect { .. } => {
                         EffectTag::normalize_set(&mut tags);
@@ -1862,7 +1870,7 @@ impl Unifier {
             | Ty::FloatArray
             | Ty::Regex => {}
             Ty::Var(id) => {
-                if let TyVarState::Unbound { level, kind } = self.ty_vars[id.0] {
+                if let TyVarState::Unbound { level, kind } = self.arena.ty_vars[id.0] {
                     if level > min_level_exclusive && !ty_out.iter().any(|(v, _)| *v == id) {
                         ty_out.push((id, kind));
                     }
@@ -1885,7 +1893,7 @@ impl Unifier {
                 self.collect_unbound_vars(&ret, min_level_exclusive, ty_out, row_out, budget);
                 let (_, tail) = self.flatten_effect_row(&effect);
                 if let Some(rv) = tail {
-                    if let RowVarState::UnboundEffect { level } = self.row_vars[rv.0] {
+                    if let RowVarState::UnboundEffect { level } = self.arena.row_vars[rv.0] {
                         if level > min_level_exclusive && !row_out.contains(&rv) {
                             row_out.push(rv);
                         }
@@ -1902,7 +1910,7 @@ impl Unifier {
                         level,
                         homogeneous,
                         ..
-                    } = &self.row_vars[rv.0]
+                    } = &self.arena.row_vars[rv.0]
                     {
                         if *level > min_level_exclusive && !row_out.contains(&rv) {
                             row_out.push(rv);
@@ -1945,7 +1953,7 @@ impl Unifier {
         let mut ty_vars = Vec::new();
         let mut row_vars = Vec::new();
         let mut budget = MAX_RESOLVE_NODES;
-        self.collect_unbound_vars(ty, self.level, &mut ty_vars, &mut row_vars, &mut budget);
+        self.collect_unbound_vars(ty, self.arena.level, &mut ty_vars, &mut row_vars, &mut budget);
         let mut homogeneous_rows = Vec::new();
         let mut lacks_rows = Vec::new();
         for &rv in &row_vars {
@@ -1953,7 +1961,7 @@ impl Unifier {
                 homogeneous,
                 lacks,
                 ..
-            } = &self.row_vars[rv.0]
+            } = &self.arena.row_vars[rv.0]
             {
                 if let Some(elem_ty) = homogeneous {
                     homogeneous_rows.push((rv, self.resolve_ty(elem_ty)));
@@ -1977,11 +1985,11 @@ impl Unifier {
     /// active (`trail_depth > 0`) and updates `ty_vars[id.0]` in `O(1)`.
     #[inline]
     pub(super) fn set_ty_var(&mut self, id: TyVarId, new_state: TyVarState) {
-        if self.trail_depth > 0 {
-            let old = core::mem::replace(&mut self.ty_vars[id.0], new_state);
-            self.ty_trail.push((id.0, old));
+        if self.arena.trail_depth > 0 {
+            let old = core::mem::replace(&mut self.arena.ty_vars[id.0], new_state);
+            self.arena.ty_trail.push((id.0, old));
         } else {
-            self.ty_vars[id.0] = new_state;
+            self.arena.ty_vars[id.0] = new_state;
         }
     }
 
@@ -1989,11 +1997,11 @@ impl Unifier {
     /// active (`trail_depth > 0`) and updates `row_vars[id.0]` in `O(1)`.
     #[inline]
     pub(super) fn set_row_var(&mut self, id: RowVarId, new_state: RowVarState) {
-        if self.trail_depth > 0 {
-            let old = core::mem::replace(&mut self.row_vars[id.0], new_state);
-            self.row_trail.push((id.0, old));
+        if self.arena.trail_depth > 0 {
+            let old = core::mem::replace(&mut self.arena.row_vars[id.0], new_state);
+            self.arena.row_trail.push((id.0, old));
         } else {
-            self.row_vars[id.0] = new_state;
+            self.arena.row_vars[id.0] = new_state;
         }
     }
 
@@ -2001,7 +2009,7 @@ impl Unifier {
     /// recording the mutation onto the WAM undo trail if active.
     #[inline]
     pub(super) fn lower_ty_var_level(&mut self, id: TyVarId, max_level: usize) {
-        if let TyVarState::Unbound { level, kind } = self.ty_vars[id.0] {
+        if let TyVarState::Unbound { level, kind } = self.arena.ty_vars[id.0] {
             if level > max_level {
                 self.set_ty_var(
                     id,
@@ -2018,7 +2026,7 @@ impl Unifier {
     /// recording the mutation onto the WAM undo trail if active.
     #[inline]
     pub(super) fn lower_row_var_level(&mut self, id: RowVarId, max_level: usize) {
-        match &self.row_vars[id.0] {
+        match &self.arena.row_vars[id.0] {
             RowVarState::UnboundEffect { level } if *level > max_level => {
                 self.set_row_var(id, RowVarState::UnboundEffect { level: max_level });
             }
@@ -2043,62 +2051,62 @@ impl Unifier {
     }
 
     pub(super) fn push_ann_scope(&mut self, scope: HashMap<SharedSymbol, Ty>) {
-        self.ann_var_scopes.push(scope);
-        self.ann_eff_scopes.push(HashMap::new());
+        self.scopes.ann_var_scopes.push(scope);
+        self.scopes.ann_eff_scopes.push(HashMap::new());
     }
 
     pub(super) fn pop_ann_scope(&mut self) {
-        self.ann_var_scopes.pop();
-        self.ann_eff_scopes.pop();
+        self.scopes.ann_var_scopes.pop();
+        self.scopes.ann_eff_scopes.pop();
     }
 
     pub(super) fn begin_trail(&mut self) -> TrailMark {
-        self.trail_depth += 1;
+        self.arena.trail_depth += 1;
         TrailMark {
-            ty_trail_len: self.ty_trail.len(),
-            row_trail_len: self.row_trail.len(),
-            ty_vars_len: self.ty_vars.len(),
-            row_vars_len: self.row_vars.len(),
-            decimal_lit_vars_len: self.decimal_lit_vars.len(),
-            field_access_sites_len: self.field_access_sites.len(),
-            wanted_top_len: self.wanted_stack.last().map_or(0, Vec::len),
-            level: self.level,
+            ty_trail_len: self.arena.ty_trail.len(),
+            row_trail_len: self.arena.row_trail.len(),
+            ty_vars_len: self.arena.ty_vars.len(),
+            row_vars_len: self.arena.row_vars.len(),
+            decimal_lit_vars_len: self.trackers.decimal_lit_vars.len(),
+            field_access_sites_len: self.trackers.field_access_sites.len(),
+            wanted_top_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
+            level: self.arena.level,
         }
     }
 
     pub(super) fn commit_trail(&mut self, _mark: TrailMark) {
-        self.trail_depth -= 1;
-        if self.trail_depth == 0 {
-            self.ty_trail.clear();
-            self.row_trail.clear();
+        self.arena.trail_depth -= 1;
+        if self.arena.trail_depth == 0 {
+            self.arena.ty_trail.clear();
+            self.arena.row_trail.clear();
         }
     }
 
     pub(super) fn rollback_trail(&mut self, mark: TrailMark) {
-        while self.ty_trail.len() > mark.ty_trail_len {
-            let (idx, prev) = self.ty_trail.pop().unwrap();
+        while self.arena.ty_trail.len() > mark.ty_trail_len {
+            let (idx, prev) = self.arena.ty_trail.pop().unwrap();
             if idx < mark.ty_vars_len {
-                self.ty_vars[idx] = prev;
+                self.arena.ty_vars[idx] = prev;
             }
         }
-        while self.row_trail.len() > mark.row_trail_len {
-            let (idx, prev) = self.row_trail.pop().unwrap();
+        while self.arena.row_trail.len() > mark.row_trail_len {
+            let (idx, prev) = self.arena.row_trail.pop().unwrap();
             if idx < mark.row_vars_len {
-                self.row_vars[idx] = prev;
+                self.arena.row_vars[idx] = prev;
             }
         }
-        self.ty_vars.truncate(mark.ty_vars_len);
-        self.row_vars.truncate(mark.row_vars_len);
-        self.decimal_lit_vars.truncate(mark.decimal_lit_vars_len);
-        self.field_access_sites.truncate(mark.field_access_sites_len);
-        if let Some(top) = self.wanted_stack.last_mut() {
+        self.arena.ty_vars.truncate(mark.ty_vars_len);
+        self.arena.row_vars.truncate(mark.row_vars_len);
+        self.trackers.decimal_lit_vars.truncate(mark.decimal_lit_vars_len);
+        self.trackers.field_access_sites.truncate(mark.field_access_sites_len);
+        if let Some(top) = self.traits.wanted_stack.last_mut() {
             top.truncate(mark.wanted_top_len);
         }
-        self.level = mark.level;
-        self.trail_depth -= 1;
-        if self.trail_depth == 0 {
-            self.ty_trail.clear();
-            self.row_trail.clear();
+        self.arena.level = mark.level;
+        self.arena.trail_depth -= 1;
+        if self.arena.trail_depth == 0 {
+            self.arena.ty_trail.clear();
+            self.arena.row_trail.clear();
         }
     }
 
@@ -2107,12 +2115,12 @@ impl Unifier {
     /// (`0.1`, `19.99`) resolve deterministically to exact `Rat` unless
     /// constrained to `Float` by their enclosing context.
     fn default_fractional_vars_above(&mut self, min_level_exclusive: usize) {
-        let len = self.ty_vars.len();
+        let len = self.arena.ty_vars.len();
         for idx in 0..len {
             if let TyVarState::Unbound {
                 level,
                 kind: VarKind::Fractional,
-            } = self.ty_vars[idx]
+            } = self.arena.ty_vars[idx]
             {
                 if level > min_level_exclusive {
                     self.set_ty_var(TyVarId(idx), TyVarState::Link(Ty::Rat));
@@ -2121,9 +2129,9 @@ impl Unifier {
         }
     }
 
-    fn collect_decimal_float_spans(&self) -> HashSet<crate::common::span::SpanKey> {
+    fn collect_decimal_float_spans(&self) -> HashSet<crate::common::SpanKey> {
         let mut out = HashSet::new();
-        for &(span_key, var) in &self.decimal_lit_vars {
+        for &(span_key, var) in &self.trackers.decimal_lit_vars {
             if matches!(self.prune_ty(&Ty::Var(var)), Ty::Float) {
                 out.insert(span_key);
             }
@@ -2135,10 +2143,10 @@ impl Unifier {
     /// alphabetical `RecordData::Small` slot indices (`<= SMALL_RECORD_LIMIT`),
     /// failing closed (omitting the span) on open rows, unions, intersections,
     /// large records, or conflicting duplicate span keys.
-    fn collect_field_slots(&self) -> HashMap<crate::common::span::SpanKey, u16> {
-        let mut out: HashMap<crate::common::span::SpanKey, u16> = HashMap::new();
-        let mut conflicts: HashSet<crate::common::span::SpanKey> = HashSet::new();
-        for (span_key, rec_ty, field_name) in &self.field_access_sites {
+    fn collect_field_slots(&self) -> HashMap<crate::common::SpanKey, u16> {
+        let mut out: HashMap<crate::common::SpanKey, u16> = HashMap::new();
+        let mut conflicts: HashSet<crate::common::SpanKey> = HashSet::new();
+        for (span_key, rec_ty, field_name) in &self.trackers.field_access_sites {
             if conflicts.contains(span_key) {
                 continue;
             }
@@ -2164,7 +2172,7 @@ impl Unifier {
     }
 
     fn resolve_closed_record_field_slot(&self, rec_ty: &Ty, field_name: &str) -> Option<u16> {
-        use crate::common::data::SMALL_RECORD_LIMIT;
+        use crate::common::SMALL_RECORD_LIMIT;
         match self.prune_ty(rec_ty) {
             Ty::Record(row) => {
                 let (fields, tail) = self.flatten_field_row(&row);
@@ -2175,7 +2183,7 @@ impl Unifier {
                 u16::try_from(pos).ok()
             }
             Ty::Named(name, _) => {
-                let TypeDef::Record(rdef) = self.type_defs.get(&name)? else {
+                let TypeDef::Record(rdef) = self.scopes.type_defs.get(&name)? else {
                     return None;
                 };
                 if rdef.fields.len() > SMALL_RECORD_LIMIT {
@@ -2197,15 +2205,15 @@ impl Unifier {
     fn generalize_checked(
         &mut self,
         ty: &Ty,
-        span: &crate::common::span::Span,
+        span: &crate::common::Span,
     ) -> Result<Scheme, Syntax> {
-        self.default_fractional_vars_above(self.level);
+        self.default_fractional_vars_above(self.arena.level);
         let mut collect_budget = MAX_RESOLVE_NODES;
         let mut ty_vars = Vec::new();
         let mut row_vars = Vec::new();
         self.collect_unbound_vars(
             ty,
-            self.level,
+            self.arena.level,
             &mut ty_vars,
             &mut row_vars,
             &mut collect_budget,
@@ -2231,7 +2239,7 @@ impl Unifier {
                 homogeneous,
                 lacks,
                 ..
-            } = &self.row_vars[rv.0]
+            } = &self.arena.row_vars[rv.0]
             {
                 if let Some(elem_ty) = homogeneous {
                     homogeneous_rows
@@ -2330,7 +2338,7 @@ impl Unifier {
                 if let Some(rv) = tail {
                     if visited_row.insert(rv) {
                         self.lower_row_var_level(rv, max_level);
-                        let hom_ty = match &self.row_vars[rv.0] {
+                        let hom_ty = match &self.arena.row_vars[rv.0] {
                             RowVarState::UnboundField { homogeneous, .. } => homogeneous.clone(),
                             _ => None,
                         };
@@ -2371,7 +2379,7 @@ impl Unifier {
     fn instantiate(
         &mut self,
         scheme: &Scheme,
-        span: &crate::common::span::Span,
+        span: &crate::common::Span,
     ) -> Result<Ty, Syntax> {
         if scheme.ty_vars.is_empty() && scheme.row_vars.is_empty() {
             return Ok(scheme.ty.clone());
@@ -2382,7 +2390,7 @@ impl Unifier {
         }
         let mut row_subst: HashMap<RowVarId, RowVarId> = HashMap::new();
         for &rv in &scheme.row_vars {
-            let fresh = match self.row_vars[rv.0] {
+            let fresh = match self.arena.row_vars[rv.0] {
                 RowVarState::UnboundField { .. }
                 | RowVarState::LinkField(_)
                 | RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
@@ -2404,7 +2412,7 @@ impl Unifier {
                         )
                     })?;
                 if let RowVarState::UnboundField { level, lacks, .. } =
-                    self.row_vars[fresh_rv.0].clone()
+                    self.arena.row_vars[fresh_rv.0].clone()
                 {
                     self.set_row_var(
                         fresh_rv,
@@ -2423,7 +2431,7 @@ impl Unifier {
                     level,
                     homogeneous,
                     lacks: mut existing,
-                } = self.row_vars[fresh_rv.0].clone()
+                } = self.arena.row_vars[fresh_rv.0].clone()
                 {
                     existing.extend(lacks.iter().cloned());
                     self.set_row_var(

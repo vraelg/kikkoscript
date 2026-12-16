@@ -1,50 +1,49 @@
-//! This module contains the compiler implementation.
-//! This module also implements
+//! Multi-pass KikkoScript compiler pipeline.
 //!
-//! Note that more steps (e.g. ones applying typechecking
-//! operations, optimization passes, etc.)
-//! may be implemented in the future.
+//! Coordinates lexing, token-tree reading, hygienic macro expansion, Pratt
+//! parsing, desugaring, lexical hoisting, Hybrid-B static type/effect
+//! checking, trait and contract elaboration, uncurrying, vaporization,
+//! peephole optimization, and verified bytecode generation.
 
-pub mod lex;
-pub use lex::Lexer;
+pub(crate) mod lex;
+pub(crate) use lex::Lexer;
 
-pub mod read;
-pub use read::Reader;
+pub(crate) mod read;
+pub(crate) use read::Reader;
 
-pub mod expand;
-pub use expand::{Expander, MacroModule};
+pub(crate) mod expand;
+pub(crate) use expand::{Expander, MacroModule};
 
-pub mod parse;
-pub use parse::Parser;
+pub(crate) mod parse;
+pub(crate) use parse::Parser;
 
-pub mod desugar;
-pub use desugar::Desugarer;
+pub(crate) mod desugar;
+pub(crate) use desugar::Desugarer;
 
-pub mod hoist;
-pub use hoist::{HoistMeta, Hoister};
+pub(crate) mod hoist;
+pub(crate) use hoist::{HoistMeta, Hoister};
 
-pub mod exhaust;
-pub mod interface;
+pub(crate) mod exhaust;
+pub(crate) mod interface;
 pub(crate) mod separate;
-pub mod unify;
-pub use unify::Unifier;
+pub(crate) mod unify;
+pub(crate) use unify::Unifier;
 
-pub mod elaborate;
+pub(crate) mod elaborate;
 
 pub(crate) mod peephole;
 pub(crate) mod uncurry;
 
-pub mod vaporize;
-pub use vaporize::MovePlan;
+pub(crate) mod vaporize;
 
-pub mod compile;
-pub use compile::Compiler;
+pub(crate) mod compile;
+pub(crate) use compile::Compiler;
 
-pub mod syntax;
-pub use syntax::Syntax;
+pub(crate) mod syntax;
+pub(crate) use syntax::Syntax;
 
 use crate::{
-    common::{lambda::Lambda, lit::Lit, ty::InferredType, Module, Source, Span, Spanned},
+    common::{lambda::Lambda, InferredType, Lit, Module, Source, Span, Spanned},
     compat::*,
     construct::{
         scope::Scope,
@@ -54,51 +53,28 @@ use crate::{
     },
 };
 
-#[inline(always)]
-pub fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
+pub(crate) fn lex(source: Arc<Source>) -> Result<Spanned<Tokens>, Syntax> {
     Lexer::lex(source)
 }
 
-#[inline(always)]
-pub fn read(source: Arc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
+pub(crate) fn read(source: Arc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
     let tokens = lex(source)?;
     Reader::read(tokens)
 }
 
-#[inline(always)]
-pub fn expand(source: Arc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
+pub(crate) fn expand(source: Arc<Source>) -> Result<Spanned<TokenTree>, Syntax> {
     let token_tree = read(source)?;
     Expander::expand(token_tree)
 }
 
-#[inline(always)]
-pub fn parse(source: Arc<Source>) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
+pub(crate) fn parse(
+    source: Arc<Source>,
+) -> Result<(Spanned<AST>, HashMap<String, SharedSymbol>), Syntax> {
     let token_tree = expand(source)?;
     Parser::parse(token_tree)
 }
 
-#[inline(always)]
-pub fn desugar(
-    source: Arc<Source>,
-) -> Result<(Spanned<CST>, HashMap<String, SharedSymbol>), Syntax> {
-    let (ast, symbols) = parse(source)?;
-    Ok((Desugarer::desugar(ast)?, symbols))
-}
-
-#[inline(always)]
-pub fn hoist(source: Arc<Source>) -> Result<(Spanned<SST>, Scope), Syntax> {
-    let (cst, symbols) = desugar(source)?;
-    Hoister::hoist(cst, symbols)
-}
-
-#[inline(always)]
-pub fn gen(source: Arc<Source>) -> Result<Arc<Lambda>, Syntax> {
-    let (cst, symbols) = desugar(source)?;
-    compile_cst(cst, symbols)
-}
-
-#[inline(always)]
-pub fn compile_sst(sst: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
+pub(crate) fn compile_sst(sst: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
     Compiler::compile(sst, scope)
 }
 
@@ -315,9 +291,9 @@ pub(crate) fn compile_session_wrapper(
     res_sym: SharedSymbol,
     user_span: Span,
     mut symbols: HashMap<String, SharedSymbol>,
-    global_tys: &BTreeMap<String, crate::common::ty::Ty>,
-    env_schemes: &HashMap<String, crate::common::ty::Scheme>,
-    float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
+    global_tys: &BTreeMap<String, crate::common::Ty>,
+    env_schemes: &HashMap<String, crate::common::Scheme>,
+    float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
 ) -> Result<(Arc<Lambda>, Vec<String>), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
                         exports: &[String],
@@ -570,7 +546,7 @@ pub fn compile_ast_checked(
 pub fn compile_ast_checked_with_globals(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
-    global_tys: &BTreeMap<String, crate::common::ty::Ty>,
+    global_tys: &BTreeMap<String, crate::common::Ty>,
 ) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     compile_ast_checked_with_globals_and_effects(ast, symbols, global_tys, &BTreeMap::new())
 }
@@ -581,8 +557,8 @@ pub fn compile_ast_checked_with_globals(
 pub fn compile_ast_checked_with_globals_and_effects(
     ast: Spanned<AST>,
     symbols: HashMap<String, SharedSymbol>,
-    global_tys: &BTreeMap<String, crate::common::ty::Ty>,
-    host_effect_sigs: &BTreeMap<String, (crate::common::ty::Ty, crate::common::ty::Ty)>,
+    global_tys: &BTreeMap<String, crate::common::Ty>,
+    host_effect_sigs: &BTreeMap<String, (crate::common::Ty, crate::common::Ty)>,
 ) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;

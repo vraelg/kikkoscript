@@ -2,8 +2,8 @@ use alloc::sync::Arc;
 use core::fmt::{Debug, Formatter, Result};
 
 use crate::common::{
-    closure::{Closure, RecGroup, Upvalue, UpvalueCell},
-    data::Data,
+    Closure, RecGroup, Upvalue, UpvalueCell,
+    Data,
     sync::lock_unpoisoned,
 };
 

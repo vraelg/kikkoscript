@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::{common::span::Span, compat::*};
+use crate::{common::Span, compat::*};
 
 /// Represents a note attached to a Syntax error,
 /// i.e. a location in source code with an optional
@@ -164,7 +164,7 @@ impl core::error::Error for Syntax {}
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::common::source::Source;
+    use crate::common::Source;
 
     #[test]
     fn error() {

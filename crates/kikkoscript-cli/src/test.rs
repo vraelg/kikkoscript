@@ -8,11 +8,9 @@ use std::{
 
 use kikkoscript::{
     compile_module_with_prelude,
-    compiler::{Lexer, Reader},
-    construct::token::TokenTree,
     doctest::{
-        format_condition_failure, run_kk_doctests, run_markdown_doctests, DocTestOutcome,
-        DocTestResult,
+        discover_test_functions, format_condition_failure, run_kk_doctests, run_markdown_doctests,
+        DocTestOutcome, DocTestResult,
     },
     kernel, typecheck_module_with_prelude, typecheck_with_prelude, Closure, Data, Fiber, Module,
     ResumeSignal, Session, Source, Step,
@@ -149,7 +147,7 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
                 Data::Lambda(lambda) if lambda.captures.is_empty() => {
                     test_fns.push((
                         name.clone(),
-                        kikkoscript::common::closure::Closure::wrap(std::sync::Arc::clone(lambda)),
+                        kikkoscript::common::Closure::wrap(std::sync::Arc::clone(lambda)),
                     ));
                 }
                 _ => {}
@@ -225,30 +223,7 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
 
 /// Discovers top-level `test-*` / `test_*` binding names declared in `source`.
 fn discover_top_level_test_names(source: &Arc<Source>) -> Vec<String> {
-    let Ok(tokens) = Lexer::lex(Arc::clone(source)) else {
-        return Vec::new();
-    };
-    let Ok(tree) = Reader::read(tokens) else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    if let TokenTree::Block(lines) = &tree.item {
-        for line in lines {
-            if line.item.len() >= 2 {
-                if let TokenTree::Iden(name) = &line.item[0].item {
-                    let is_test = name.starts_with("test-") || name.starts_with("test_");
-                    let is_def = line.item[1..].iter().any(|t| {
-                        matches!(&t.item, TokenTree::Op(op) if op == "=")
-                    });
-                    if is_test && is_def && !names.contains(name) {
-                        names.push(name.clone());
-                    }
-                }
-            }
-        }
-    }
-    names.sort();
-    names
+    discover_test_functions(source)
 }
 
 fn run_test_closure(

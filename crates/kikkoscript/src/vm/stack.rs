@@ -3,7 +3,7 @@ use core::mem;
 
 use crate::{
     common::{
-        closure::{RecGroup, Upvalue},
+        RecGroup, Upvalue,
         sync::lock_unpoisoned,
         Data,
     },

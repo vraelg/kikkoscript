@@ -6,11 +6,11 @@ use core::{
 
 use crate::{
     common::{
-        lit::Lit,
-        rat::Rat,
+        Lit,
+        Rat,
         regex::{RegexFlags, RegexProgram},
-        source::Source,
-        span::{Span, Spanned},
+        Source,
+        Span, Spanned,
     },
     compat::*,
     compiler::syntax::{Note, Syntax},
@@ -2417,7 +2417,7 @@ mod test {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::common::lit::Lit;
+    use crate::common::Lit;
 
     proptest! {
         #[test]

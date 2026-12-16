@@ -35,7 +35,7 @@ use std::{
 
 use kikkoscript::{
     common::{
-        module::{ENTRY_POINT, EXTENSION, LIB_ENTRY_POINT, MOD_ENTRY_POINT},
+        ENTRY_POINT, EXTENSION, LIB_ENTRY_POINT, MOD_ENTRY_POINT,
         sha256::Sha256,
     },
     Module, Source,

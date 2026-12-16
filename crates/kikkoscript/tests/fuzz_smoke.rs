@@ -9,17 +9,14 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use kikkoscript::{
     common::{
-        closure::Closure,
-        data::Data,
         lambda::Lambda,
         opcode::Opcode,
         regex::{parse_grammar, RegexFlags, RegexProgram},
-        source::Source,
+        Closure, Data, Source,
     },
-    compiler::{Desugarer, Expander, Hoister, Lexer, Parser, Reader},
-    format_source,
+    compile_source, format_source,
     host::Host,
-    vm::fiber::Fiber,
+    typecheck_source, Fiber,
 };
 use proptest::prelude::*;
 
@@ -82,24 +79,14 @@ proptest! {
 
     #[test]
     fn fuzz_smoke_1_lex_read_never_panics(input in "\\PC{0,160}") {
-        if let Ok(tokens) = Lexer::lex(Source::source(&input)) {
-            let _ = Reader::read(tokens);
-        }
+        let _ = format_source(&input);
+        let _ = compile_source(Source::source(&input));
     }
 
     #[test]
     fn fuzz_smoke_2_parse_expand_hoist_never_panics(src in kk_token_strategy()) {
-        if let Ok(tokens) = Lexer::lex(Source::source(&src)) {
-            if let Ok(tree) = Reader::read(tokens) {
-                if let Ok(expanded) = Expander::expand(tree) {
-                    if let Ok((ast, symbols)) = Parser::parse(expanded) {
-                        if let Ok(cst) = Desugarer::desugar(ast) {
-                            let _ = Hoister::hoist(cst, symbols);
-                        }
-                    }
-                }
-            }
-        }
+        let _ = compile_source(Source::source(&src));
+        let _ = typecheck_source(Source::source(&src));
     }
 
     #[test]
