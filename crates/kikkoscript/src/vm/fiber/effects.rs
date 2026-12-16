@@ -165,9 +165,7 @@ impl Fiber {
             idx -= 1;
             match &self.prompts[idx].kind {
                 PromptKind::Restart { names, .. } => {
-                    if effect.is_condition() {
-                        effect.add_restarts(names);
-                    }
+                    effect.add_restarts(names);
                 }
                 PromptKind::Handler { declined: true, .. }
                 | PromptKind::Cleanup { .. }

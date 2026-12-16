@@ -42,7 +42,8 @@ kikkoscript = { version = "0.1", optional = true }
 `Inject` handles bidirectional serialization (`Data <-> T`), depth-bounded deserialization (`MAX_INJECT_DEPTH = 128`), and static KikkoScript type inference (`Inject::ty()`).
 
 - Named Rust struct fields automatically map from `snake_case` to KikkoScript `kebab-case` (`max_retries` <-> `max-retries`), with `#[inject(rename = "...")]` overrides.
-- Rust enums map to nominal KikkoScript `Title-Kebab` labels (`#[inject(name = "Rate-Limited")]`).
+- Rust enums map to nominal KikkoScript `Title-Kebab` labels (`#[inject(name = "Rate-Limited")]`) and bridge automatically into declared non-opaque KikkoScript `type` ADTs with exact constructor-set verification.
+- Add `#[inject(nominal = "Title-Kebab")]` on a struct or enum to enforce strict nominal KikkoScript type identity (`Ty::Named`) instead of structural field/variant matching.
 - Data-only crates depending solely on `kikkoscript-common` point the derive macro at it via `#[inject(crate = ::kikkoscript_common)]`.
 
 ```rust
@@ -60,25 +61,29 @@ pub struct SecretEntry {
     pub ttl_seconds: i64,    // `ttl-secs :: Int` in `.kk`
 }
 
+// Plain derived Rust enum: bridges automatically to any matching unsealed
+// KikkoScript `type` ADT with the exact same constructors and field shapes.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "kikkoscript-types", derive(Inject))]
 #[cfg_attr(feature = "kikkoscript-types", inject(crate = ::kikkoscript_common))]
-pub struct VaultFailure {
-    pub kind: String,        // "not-found" | "rate-limited" | "access-denied"
-    pub key: String,
-    pub retry_after_ms: i64, // `retry-after-ms :: Int` in `.kk`
-    pub message: String,     // read automatically by `RaisedEffect::format_unhandled`
+pub enum VaultError {
+    #[cfg_attr(feature = "kikkoscript-types", inject(name = "Not-Found"))]
+    NotFound { key: String, message: String },
+    #[cfg_attr(feature = "kikkoscript-types", inject(name = "Rate-Limited"))]
+    RateLimited { retry_after_ms: i64, message: String },
 }
 
-// Rust enums also derive `Inject` (matching `Title-Kebab` labels on `eval_str_as`
-// and `call_fn_as` boundaries):
+// Strict nominal Rust enum: only unifies with KikkoScript `type Audit-Decision`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "kikkoscript-types", derive(Inject))]
-#[cfg_attr(feature = "kikkoscript-types", inject(crate = ::kikkoscript_common))]
-pub enum RouteAction {
+#[cfg_attr(
+    feature = "kikkoscript-types",
+    inject(crate = ::kikkoscript_common, nominal = "Audit-Decision")
+)]
+pub enum AuditDecision {
     Allow,
-    #[cfg_attr(feature = "kikkoscript-types", inject(name = "Rate-Limit"))]
-    RateLimit { retry_after_ms: i64 },
+    #[cfg_attr(feature = "kikkoscript-types", inject(name = "Require-Review"))]
+    RequireReview(String),
 }
 
 // Algebraic effect request payload (also derives Inject automatically):
@@ -90,9 +95,6 @@ pub struct VaultFetch(pub String);
 ```
 
 When deriving directly against the `kikkoscript` crate, omit `#[inject(crate = ...)]` because generated code targets `::kikkoscript::__private` by default.
-
-> **Struct vs. Enum Typing Note (`with_typecheck(true)`)**:
-> Derived Rust structs (`Ty::Record`) unify seamlessly with declared KikkoScript `record`s across `Host::on_effect`, `Host::with_fn`, and `Host::with_value`. Derived Rust enums work cleanly for `eval_str_as::<T>` / `call_fn_as` decoding, whereas `on_effect` / `with_fn` return types currently pair best with `Result<OkRec, ErrRec>` (structured error records) because `#[derive(Inject)]` on Rust enums currently emits an open `Ty::Variant` row rather than a nominal `Ty::Named` ADT.
 
 ---
 
@@ -149,11 +151,11 @@ struct SecretEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Inject)]
-struct VaultFailure {
-    kind: String,
-    key: String,
-    retry_after_ms: i64,
-    message: String,
+enum VaultError {
+    #[inject(name = "Not-Found")]
+    NotFound { key: String, message: String },
+    #[inject(name = "Rate-Limited")]
+    RateLimited { retry_after_ms: i64, message: String },
 }
 
 #[derive(Debug, Clone, Effect)]
@@ -163,7 +165,7 @@ struct VaultFetch(String);
 fn eval_with_vault(script: &str) -> Result<SecretEntry, HostError> {
     let mut host = Host::sandbox(200_000)
         .with_strict_effects(true)
-        .on_effect::<VaultFetch, Result<SecretEntry, VaultFailure>, _>(|VaultFetch(key)| {
+        .on_effect::<VaultFetch, Result<SecretEntry, VaultError>, _>(|VaultFetch(key)| {
             // Return `Ok(Result<T, DomainErr>)` for recoverable domain errors;
             // reserve outer `Err(String)` for hard sandbox/protocol violations.
             if key == "db-pass" {
@@ -172,11 +174,9 @@ fn eval_with_vault(script: &str) -> Result<SecretEntry, HostError> {
                     version: 4,
                 }))
             } else {
-                Ok(Err(VaultFailure {
-                    kind: "not-found".to_string(),
+                Ok(Err(VaultError::NotFound {
                     message: format!("secret `{}` not found in vault", key),
                     key,
-                    retry_after_ms: 0,
                 }))
             }
         });
@@ -272,15 +272,18 @@ async fn run_with_async_operator(
 }
 ```
 
-### 5B. Direction 2 — Turning Fallible Rust Crate Calls into Recoverable Conditions (The Two-Layer Crate Protocol)
+### 5B. Direction 2 — Turning Fallible Rust Crate Calls into Recoverable Conditions
 
-Understanding one architectural detail makes crate integration immediately clean:
-- Inside `Host::on_effect` or `Host::with_fn`, returning `Err(String)` aborts the `Fiber` with a `Trace` error (running `defer` cleanups) rather than entering an in-script `on-raise` handler. `ResumeSignal` carries `Value(Data)` and `InvokeRestart(String, Data)`.
-- Therefore, the canonical pattern for a Rust crate tying into KikkoScript's condition system (the same layering used by KikkoScript's own `std.os` and `std.net`) uses **three lightweight pieces**:
+Crate authors have **two complementary tools** for exposing recoverable conditions to KikkoScript callers:
 
-1. **Typed Rust effect returning `Ok(Result<T, CrateError>)`** (`Host::on_effect`): Never swallow recoverable domain failures into `Err(String)`. Reserve outer `Err(String)` for sandbox/capability breaches.
-2. **Diagnostic-friendly condition payload convention (`:crate/error-kind` + `message` field)**: When a condition reaches the top level unhandled, [`RaisedEffect::format_unhandled`](../crates/kikkoscript-common/src/effect.rs) automatically inspects `Data::Tuple([Data::Keyword(tag), Data::Record { message, .. } | Data::Map { :message, .. }])` and renders `"<message> (:<tag>) (available restarts: :retry, :use-key, :use-value)"`.
-3. **A small companion `.kk` condition shim** (`pub const KIKKO_SHIM: &str` or a companion Umibudo `src/lib.kk` package) that wraps each raw `Vault-Fetch` effect in a tail-recursive `restart` scope offering `:retry`, `:use-key`, and `:use-value` and signaling `raise :vault/<kind> detail`.
+1. **Direct condition signaling with zero `.kk` shim (`ResumeSignal::RaiseCondition`)**:
+   - Inside `Host::on_effect_signal(|req, restarts| ...)`, returning `Ok(ResumeSignal::RaiseCondition(cond_data))` raises a real KikkoScript condition **directly at the effect call site** — dispatching first to any live in-script `on-raise` handler (so `err.resume fallback` returns `fallback` straight from the effect call without unwinding, or `err.restart` jumps into a caller-installed `restart`), and bubbling out to `Host::on_condition` if unhandled in-script.
+   - Reserve outer `Err(String)` for hard sandbox or protocol violations (which abort the fiber with a `Trace` after running `defer` cleanups).
+2. **The Two-Layer `Result<T, CrateError>` + `.kk` Companion Shim (for crate-owned `:retry` / `:use-key` / `:use-value` restarts)**:
+   - When a crate wants every call site to automatically offer crate-specific recovery restarts (`:retry`, `:use-key`, `:use-value`) without requiring callers to wrap every call in `restart do ... end`, ship:
+     1. A typed `Host::on_effect` returning `Ok(Result<T, VaultError>)` (where `VaultError` is a derived Rust enum bridging directly into a declared KikkoScript `type Vault-Error`).
+     2. A diagnostic-friendly condition payload (`:crate/error-kind` paired with a record carrying a `message` field, formatted automatically by [`RaisedEffect::format_unhandled`](../crates/kikkoscript-common/src/effect.rs)).
+     3. A small companion `.kk` shim (`pub const KIKKO_SHIM: &str` or companion Umibudo `src/lib.kk`) wrapping the raw effect in a tail-recursive `restart` loop.
 
 Here is the complete, live-tested `.kk` companion shim pattern (simulating the Rust `Vault-Fetch` effect with an `on-effect` stub so `kk test` executes every line):
 
@@ -290,7 +293,12 @@ Here is the complete, live-tested `.kk` companion shim pattern (simulating the R
 effect Vault-Fetch
 
 record Secret-Entry = { key-name :: String, version :: Int }
-record Vault-Failure = { kind :: String, key :: String, retry-after-ms :: Int, message :: String }
+record Vault-Fail = { key :: String, message :: String }
+record Rate-Limit-Info = { retry-after-ms :: Int, message :: String }
+
+type Vault-Error =
+    | Not-Found Vault-Fail
+    | Rate-Limited Rate-Limit-Info
 
 vault = mod do
     @pub { try-fetch, fetch }
@@ -304,21 +312,18 @@ vault = mod do
     fetch = key -> do
         attempt = cur-key -> match Vault-Fetch cur-key do
             | Ok entry -> entry
-            | Err info -> match info.kind do
-                | 'not-found' -> restart do
-                    raise :vault/not-found info
-                end with do
-                    | :retry ()      -> attempt cur-key
-                    | :use-key alt   -> attempt alt
-                    | :use-value val -> val
-                end
-                | 'rate-limited' -> restart do
-                    raise :vault/rate-limited info
-                end with do
-                    | :retry ()      -> attempt cur-key
-                    | :use-value val -> val
-                end
-                | _ -> raise :vault/error info
+            | Err (Not-Found info) -> restart do
+                raise :vault/not-found info
+            end with do
+                | :retry ()      -> attempt cur-key
+                | :use-key alt   -> attempt alt
+                | :use-value val -> val
+            end
+            | Err (Rate-Limited info) -> restart do
+                raise :vault/rate-limited info
+            end with do
+                | :retry ()      -> attempt cur-key
+                | :use-value val -> val
             end
         end
         attempt key
@@ -328,7 +333,7 @@ end
 ; --- Application code calling `vault.fetch` (oblivious to recovery policy) ---
 load-pair = -> (vault.fetch 'primary-key', vault.fetch 'transient-key')
 
-; --- Simulate the Rust crate's `on_effect::<VaultFetch, Result<SecretEntry, VaultFailure>, _>` ---
+; --- Simulate the Rust crate's `on_effect::<VaultFetch, Result<SecretEntry, VaultError>, _>` ---
 with-mock-rust-vault = thunk -> do
     mut transient-calls = 0
     do
@@ -338,21 +343,17 @@ with-mock-rust-vault = thunk -> do
                 | 'transient-key' -> do
                     transient-calls := transient-calls + 1
                     if transient-calls == 1 then
-                        k.resume (Err (Vault-Failure {
-                            kind = 'rate-limited'
-                            key = 'transient-key'
+                        k.resume (Err (Rate-Limited (Rate-Limit-Info {
                             retry-after-ms = 25
                             message = 'slow down'
-                        }))
+                        })))
                     else
                         k.resume (Ok (Secret-Entry { key-name = 'transient-key', version = 9 }))
                 end
-                | missing -> k.resume (Err (Vault-Failure {
-                    kind = 'not-found'
+                | missing -> k.resume (Err (Not-Found (Vault-Fail {
                     key = missing
-                    retry-after-ms = 0
                     message = "secret '${missing}' not found"
-                }))
+                })))
             end
         end
         thunk ()
@@ -377,15 +378,15 @@ recovered = with-mock-rust-vault (-> with-default fallback (-> vault.fetch 'miss
 assert-eq recovered fallback
 ```
 
-Notice what this two-layer tie-in gives both ecosystems simultaneously:
+Notice what this tie-in gives both ecosystems simultaneously:
 
 - **Static effect rows remain exact**: `vault.fetch` has inferred row `can (Vault-Fetch, raise :vault/not-found, raise :vault/rate-limited)` so `with_strict_effects(true)` verifies the Rust host actually registered `Vault-Fetch`.
 - **In-script AND Rust-side policies compose seamlessly**: if a script handles `:vault/rate-limited` locally and declines `:vault/not-found`, the declined condition bubbles straight out to Rust's `Host::on_condition` with all live restarts (`:retry`, `:use-key`, `:use-value`) still intact.
-- **Deterministic replay stays lossless**: `EffectTrace` records every `Vault-Fetch` return value and every host `ResumeSignal::InvokeRestart`, so production incidents replay offline with zero live vault access.
+- **Deterministic replay stays lossless**: `EffectTrace` records every `Vault-Fetch` return value, every `ResumeSignal::RaiseCondition`, and every host `ResumeSignal::InvokeRestart`, so production incidents replay offline with zero live vault access.
 
-### 5C. Direct Restart Steering from Rust (`Host::on_effect_signal`)
+### 5C. Inspecting Active Restarts & Direct Signaling (`Host::on_effect_signal`)
 
-When a script already wraps an effect call in a known `restart` scope and the Rust handler wants to steer directly into a restart on failure without round-tripping through `Result`, register the effect with `Host::on_effect_signal`:
+`Host::on_effect_signal` receives both the deserialized effect payload `E` and the live restart slice `restarts: &[String]` (ordered innermost-first). A Rust handler can therefore steer into an installed restart when present, or fall back to `ResumeSignal::RaiseCondition` when no matching restart is on the stack:
 
 ```rust
 use kikkoscript::{Data, Effect, Host, ResumeSignal};
@@ -395,12 +396,19 @@ use kikkoscript::{Data, Effect, Host, ResumeSignal};
 struct EmitMetric(String);
 
 fn attach_best_effort_metrics<'a>(host: Host<'a>, collector_up: bool) -> Host<'a> {
-    host.on_effect_signal::<EmitMetric, _>(move |EmitMetric(name)| {
+    host.on_effect_signal::<EmitMetric, _>(move |EmitMetric(name), restarts| {
         if collector_up {
             Ok(ResumeSignal::Value(Data::string(format!("sent:{}", name))))
-        } else {
-            // Jump straight to the caller's `:skip-metric` restart if installed.
+        } else if restarts.iter().any(|r| r == "skip-metric") {
+            // Caller installed `:skip-metric`; steer directly into it.
             Ok(ResumeSignal::InvokeRestart("skip-metric".into(), Data::Unit))
+        } else {
+            // No local restart: raise a real KikkoScript condition so an outer
+            // `on-raise` or Rust `Host::on_condition` policy can decide.
+            Ok(ResumeSignal::RaiseCondition(Data::tuple(vec![
+                Data::keyword("metrics/offline"),
+                Data::string(name),
+            ])))
         }
     })
 }
@@ -507,7 +515,8 @@ pub fn production_pipeline(script: &str) -> Result<(Vec<i64>, EffectTrace), Host
 | Pure fast Rust helpers | `HostModule::with_fn` (strictly deterministic, parallel-safe) |
 | Stateful/non-parallelizable helpers | `HostModule::with_impure_fn` (blocked inside `std.par` / `par_call`) |
 | IO / stateful / replayable capabilities | `#[derive(Effect)]` + `Host::on_effect` returning `Ok(Result<T, DomainErr>)` |
-| Recoverable crate errors with restarts | Companion `.kk` shim wrapping `Crate-*` effect in `restart` (`:retry`, `:use-value`, `:skip`) + `raise :crate/<kind> { message, ... }` |
+| Direct condition signaling / restart steering | `Host::on_effect_signal(\|req, restarts\| ...)` returning `ResumeSignal::InvokeRestart` or `ResumeSignal::RaiseCondition` |
+| Recoverable crate errors with crate-owned restarts | Companion `.kk` shim wrapping `Crate-*` effect in `restart` (`:retry`, `:use-value`, `:skip`) + `raise :crate/<kind> { message, ... }` |
 | Rust-side condition policy / supervision | `Host::on_condition` (sync) or `Host::eval_str_async` (async) inspecting `eff.restarts()` and returning `ResumeSignal::InvokeRestart` |
 | Compile-time capability verification | `Host::with_strict_effects(true)` + `Host::check_str` |
 

@@ -52,8 +52,8 @@ Register typed Rust functions, values, opaque `UserData` handles, or namespaced 
 use kikkoscript::{Host, HostModule};
 
 let crypto = HostModule::new("crypto")
-    .with_fn("xor-checksum", |s: String| -> i64 {
-        s.bytes().fold(0i64, |acc, b| acc ^ (b as i64))
+    .with_fn("xor-checksum", |s: String| -> Result<i64, String> {
+        Ok(s.bytes().fold(0i64, |acc, b| acc ^ (b as i64)))
     })
     .with_value("version", 1i64);
 
@@ -88,7 +88,7 @@ let ok: bool = host
     .unwrap();
 ```
 
-Use `on_effect_signal` when a Rust host handler needs to inspect active restarts or invoke a script restart via `ResumeSignal::InvokeRestart(name, arg)`. Use `on_condition` and `on_warning` for global condition/warning observers.
+Use `on_effect_signal(|req, restarts| ...)` when a Rust host handler needs to inspect active restarts (`&[String]`), invoke a script restart via `ResumeSignal::InvokeRestart(name, arg)`, or signal a recoverable KikkoScript condition directly via `ResumeSignal::RaiseCondition(data)`. Use `on_condition` and `on_warning` for global condition/warning observers, and `#[inject(nominal = "Type-Name")]` when a Rust struct or enum must enforce strict nominal KikkoScript `type`/`record` identity.
 
 ## 5. Built-In Capability Builders
 

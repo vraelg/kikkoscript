@@ -184,3 +184,39 @@ fn generics_and_where_clause_ignore_fn_return_arrows() {
         Inject::deserialize(Inject::serialize(item)).expect("roundtrip WithFnBound");
     assert_eq!(back.val, 99);
 }
+
+#[derive(Debug, Clone, PartialEq, Inject)]
+#[inject(crate = ::kikkoscript_common, nominal = "Vault-Error")]
+enum NominalVaultError {
+    #[inject(name = "Not-Found")]
+    NotFound { key: String },
+    #[inject(name = "Rate-Limited")]
+    RateLimited(i64),
+}
+
+#[derive(Debug, PartialEq, Inject)]
+#[inject(crate = ::kikkoscript_common, nominal = "Api-Box")]
+struct NominalBox<T> {
+    items: alloc::vec::Vec<T>,
+}
+
+extern crate alloc;
+
+#[test]
+fn nominal_attribute_emits_ty_named_for_non_generic_and_generic_types() {
+    assert_eq!(
+        NominalVaultError::ty(),
+        Ty::Named(String::from("Vault-Error"), alloc::vec::Vec::new())
+    );
+    assert_eq!(
+        NominalBox::<i64>::ty(),
+        Ty::Named(String::from("Api-Box"), alloc::vec![Ty::Int])
+    );
+
+    let err = NominalVaultError::NotFound {
+        key: String::from("db-pass"),
+    };
+    let back: NominalVaultError =
+        Inject::deserialize(Inject::serialize(err.clone())).expect("roundtrip NominalVaultError");
+    assert_eq!(back, err);
+}

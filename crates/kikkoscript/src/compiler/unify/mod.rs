@@ -1453,59 +1453,27 @@ impl Unifier {
         span: &crate::common::Span,
     ) -> Result<(), Syntax> {
         let refreshed_ret = self.refresh_host_effect_ty(exp_ret, false);
-        let resolved_act_ret = self.resolve_ty(act_ret);
-        if self.ty_needs_bidirectional(&resolved_act_ret)
-            || self.ty_needs_bidirectional(&refreshed_ret)
-        {
-            self.check_subtype(&refreshed_ret, &resolved_act_ret, span)?;
-        } else {
-            self.unify(act_ret, &refreshed_ret, span)?;
-        }
+        self.unify_host_boundary_ty(act_ret, &refreshed_ret, false, span)?;
 
         let refreshed_arg = self.refresh_host_effect_ty(exp_arg, true);
         let resolved_act_arg = self.resolve_ty(act_arg);
         if let Ty::Record(exp_row) = &refreshed_arg {
             let (exp_fields, _) = self.flatten_field_row(exp_row);
-            match resolved_act_arg {
-                Ty::Tuple(elems) => {
-                    if elems.len() != exp_fields.len() {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Host effect argument arity mismatch: expected {} field(s), found tuple of length {}",
-                                exp_fields.len(),
-                                elems.len()
-                            ),
-                            span,
-                        ));
-                    }
-                    return Ok(());
+            if let Ty::Tuple(elems) = resolved_act_arg {
+                if elems.len() != exp_fields.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Host effect argument arity mismatch: expected {} field(s), found tuple of length {}",
+                            exp_fields.len(),
+                            elems.len()
+                        ),
+                        span,
+                    ));
                 }
-                Ty::Named(ref rname, ref rargs) => {
-                    if let Some(TypeDef::Record(rdef)) = self.scopes.type_defs.get(rname).cloned() {
-                        if rdef.param_count == rargs.len() {
-                            let mut rec_fields = BTreeMap::new();
-                            for (fname, fte) in &rdef.fields {
-                                if let Ok(ft) =
-                                    self.resolve_portable_type_expr(fte, rargs, None, span)
-                                {
-                                    rec_fields.insert(fname.clone(), ft);
-                                }
-                            }
-                            let expanded = Ty::Record(FieldRow::from_fields(rec_fields, None));
-                            return self.unify(&expanded, &refreshed_arg, span);
-                        }
-                    }
-                }
-                _ => {}
+                return Ok(());
             }
         }
-        if self.ty_needs_bidirectional(&resolved_act_arg)
-            || self.ty_needs_bidirectional(&refreshed_arg)
-        {
-            self.check_subtype(&resolved_act_arg, &refreshed_arg, span)
-        } else {
-            self.unify(act_arg, &refreshed_arg, span)
-        }
+        self.unify_host_boundary_ty(act_arg, &refreshed_arg, true, span)
     }
 
     // -------------------------------------------------------------------------

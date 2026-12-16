@@ -2101,12 +2101,23 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
         ttl_seconds: i64,
     }
 
+    // Plain `#[derive(Inject)]` Rust enum now bridges automatically to declared
+    // KikkoScript `type Vault-Error = | Not-Found Vault-Fail | Rate-Limited Rate-Limit-Info`.
     #[derive(Debug, Clone, PartialEq, Inject)]
-    struct VaultFailure {
-        kind: String,
-        key: String,
-        retry_after_ms: i64,
-        message: String,
+    enum VaultError {
+        #[inject(name = "Not-Found")]
+        NotFound { key: String, message: String },
+        #[inject(name = "Rate-Limited")]
+        RateLimited { retry_after_ms: i64, message: String },
+    }
+
+    // Explicit `#[inject(nominal = "...")]` enforces strict nominal ADT identity.
+    #[derive(Debug, Clone, PartialEq, Inject)]
+    #[inject(nominal = "Audit-Decision")]
+    enum AuditDecision {
+        Allow,
+        #[inject(name = "Require-Review")]
+        RequireReview(String),
     }
 
     #[derive(Debug, Clone, Effect)]
@@ -2117,6 +2128,10 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
     #[effect(name = "Emit-Metric")]
     struct EmitMetric(String);
 
+    #[derive(Debug, Clone, Effect)]
+    #[effect(name = "Direct-Fetch")]
+    struct DirectFetch(String);
+
     struct VaultClient {
         endpoint: String,
     }
@@ -2124,6 +2139,13 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
     let vault_mod = HostModule::new("vault")
         .with_fn("normalize-key", |raw: String| -> Result<String, String> {
             Ok(raw.trim().to_ascii_lowercase().replace('_', "-"))
+        })
+        .with_fn("audit-key", |key: String| -> Result<AuditDecision, String> {
+            if key.starts_with("prod-") {
+                Ok(AuditDecision::RequireReview(key))
+            } else {
+                Ok(AuditDecision::Allow)
+            }
         })
         .with_impure_fn(
             "inspect-endpoint",
@@ -2146,13 +2168,11 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
     let mut host = Host::sandbox(200_000)
         .with_strict_effects(true)
         .with_module(vault_mod)
-        .on_effect::<VaultFetch, Result<SecretEntry, VaultFailure>, _>(move |VaultFetch(key)| {
+        .on_effect::<VaultFetch, Result<SecretEntry, VaultError>, _>(move |VaultFetch(key)| {
             if key == "transient-key" {
                 transient_calls += 1;
                 if transient_calls == 1 {
-                    return Ok(Err(VaultFailure {
-                        kind: "rate-limited".to_string(),
-                        key,
+                    return Ok(Err(VaultError::RateLimited {
                         retry_after_ms: 25,
                         message: "slow down".to_string(),
                     }));
@@ -2163,18 +2183,37 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
                     ttl_seconds: 600,
                 }));
             }
-            Ok(Err(VaultFailure {
-                kind: "not-found".to_string(),
+            Ok(Err(VaultError::NotFound {
                 message: format!("secret `{}` not found", key),
                 key,
-                retry_after_ms: 0,
             }))
         })
-        .on_effect_signal::<EmitMetric, _>(|EmitMetric(_name)| {
-            Ok(ResumeSignal::InvokeRestart(
-                "skip-metric".into(),
-                Data::string("metric-skipped"),
-            ))
+        // Inspect active `restarts` on `on_effect_signal`: steer into `:skip-metric`
+        // if installed, otherwise raise a real KikkoScript condition directly via
+        // `ResumeSignal::RaiseCondition`.
+        .on_effect_signal::<EmitMetric, _>(|EmitMetric(name), restarts| {
+            if restarts.iter().any(|r| r == "skip-metric") {
+                Ok(ResumeSignal::InvokeRestart(
+                    "skip-metric".into(),
+                    Data::string(format!("skipped:{}", name)),
+                ))
+            } else {
+                Ok(ResumeSignal::RaiseCondition(Data::tuple(vec![
+                    Data::keyword("metrics/offline"),
+                    Data::string(name),
+                ])))
+            }
+        })
+        // Direct condition signaling without a `.kk` shim via `ResumeSignal::RaiseCondition`.
+        .on_effect_signal::<DirectFetch, _>(|DirectFetch(key), _restarts| {
+            if key == "live" {
+                Ok(ResumeSignal::Value(Data::string("live-secret")))
+            } else {
+                Ok(ResumeSignal::RaiseCondition(Data::tuple(vec![
+                    Data::keyword("vault/direct-missing"),
+                    Data::string(key),
+                ])))
+            }
         })
         .on_condition(|eff| {
             let Data::Tuple(elems) = eff.data()? else {
@@ -2200,6 +2239,9 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
                 "vault/rate-limited" if eff.restarts().iter().any(|r| r == "retry") => {
                     Some(Ok(ResumeSignal::InvokeRestart("retry".into(), Data::Unit)))
                 }
+                "vault/direct-missing" => {
+                    Some(Ok(ResumeSignal::Value(Data::string("host-cond-fallback"))))
+                }
                 _ => None,
             }
         });
@@ -2207,58 +2249,188 @@ fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
     let script = r#"
 effect Vault-Fetch
 effect Emit-Metric
+effect Direct-Fetch
 
 record Secret-Entry = { key-name :: String, version :: Int, ttl-secs :: Int }
-record Vault-Failure = { kind :: String, key :: String, retry-after-ms :: Int, message :: String }
+record Vault-Fail = { key :: String, message :: String }
+record Rate-Limit-Info = { retry-after-ms :: Int, message :: String }
 
+type Vault-Error =
+    | Not-Found Vault-Fail
+    | Rate-Limited Rate-Limit-Info
+
+type Audit-Decision =
+    | Allow
+    | Require-Review String
+
+fetch-secret :: String -> Secret-Entry can (Vault-Fetch, Condition)
 fetch-secret = key -> do
     attempt = cur-key -> match Vault-Fetch cur-key do
         | Ok entry -> entry
-        | Err info -> match info.kind do
-            | 'not-found' -> restart do
-                raise :vault/not-found info
-            end with do
-                | :retry ()      -> attempt cur-key
-                | :use-value val -> val
-            end
-            | 'rate-limited' -> restart do
-                raise :vault/rate-limited info
-            end with do
-                | :retry ()      -> attempt cur-key
-                | :use-value val -> val
-            end
-            | _ -> raise :vault/error info
+        | Err (Not-Found info) -> restart do
+            raise :vault/not-found info
+        end with do
+            | :retry ()      -> attempt cur-key
+            | :use-value val -> val
+        end
+        | Err (Rate-Limited info) -> restart do
+            raise :vault/rate-limited info
+        end with do
+            | :retry ()      -> attempt cur-key
+            | :use-value val -> val
         end
     end
     attempt (vault.normalize-key key)
 end
 
-; 1. Rust `.on_condition` retries `:vault/rate-limited` in place.
+; 1. Rust `.on_condition` retries `:vault/rate-limited` in place using derived Rust enum.
 retried = fetch-secret "Transient_Key"
 ; 2. Rust `.on_condition` supplies `:use-value` fallback for `:vault/not-found`.
 fallback = fetch-secret "Missing_Key"
-; 3. Rust `.on_effect_signal` steers straight into `:skip-metric`.
-metric-note = restart do
+; 3. Explicit `#[inject(nominal = "Audit-Decision")]` enum matches nominal ADT.
+audit-msg = match vault.audit-key "prod-db" do
+    | Allow              -> "ok"
+    | Require-Review key -> "review:" + key
+end
+; 4a. `on_effect_signal` inspects active `restarts` and steers into `:skip-metric`.
+metric-restarted = restart do
     Emit-Metric "vault.fetch"
 end with do
     | :skip-metric note -> note
 end
+; 4b. When `:skip-metric` is absent, `on_effect_signal` signals via `RaiseCondition`
+;     and an in-script `on-raise` catches and resumes directly at the effect call site.
+metric-caught = do
+    on-raise err do
+        | (:metrics/offline, name) -> err.resume ("queued:" + name)
+    end
+    Emit-Metric "vault.write"
+end
+; 5. `RaiseCondition` unhandled in-script bubbles straight out to Rust `.on_condition`.
+direct-fallback = Direct-Fetch "absent"
 endpoint = vault.inspect-endpoint vault.client
 
-(retried.key-name, retried.version, fallback.key-name, metric-note, endpoint, vault.default-ttl)
+(
+    retried.key-name,
+    retried.version,
+    fallback.key-name,
+    audit-msg,
+    metric-restarted,
+    metric-caught,
+    direct-fallback,
+    endpoint,
+    vault.default-ttl,
+)
 "#;
 
-    let res = host.eval_str(script).expect("tutorial FFI tie-in must succeed");
+    let (res, trace) = host
+        .eval_str_recorded(script)
+        .expect("tutorial FFI tie-in must succeed");
     assert_eq!(
         res,
         Data::tuple(vec![
             Data::string("transient-key"),
             Data::Integer(9),
             Data::string("dev-fallback"),
-            Data::string("metric-skipped"),
+            Data::string("review:prod-db"),
+            Data::string("skipped:vault.fetch"),
+            Data::string("queued:vault.write"),
+            Data::string("host-cond-fallback"),
             Data::string("https://vault.internal"),
             Data::Integer(300),
         ])
+    );
+
+    // 6. Verify deterministic offline `EffectTrace` replay of `RaiseCondition` + `InvokeRestart`.
+    let replay_host = Host::sandbox(200_000).with_module(
+        HostModule::new("vault")
+            .with_fn("normalize-key", |raw: String| -> Result<String, String> {
+                Ok(raw.trim().to_ascii_lowercase().replace('_', "-"))
+            })
+            .with_fn("audit-key", |key: String| -> Result<AuditDecision, String> {
+                if key.starts_with("prod-") {
+                    Ok(AuditDecision::RequireReview(key))
+                } else {
+                    Ok(AuditDecision::Allow)
+                }
+            })
+            .with_impure_fn(
+                "inspect-endpoint",
+                |handle: kikkoscript::UserDataHandle| -> Result<String, String> {
+                    let cli = handle
+                        .downcast_ref::<VaultClient>()
+                        .ok_or_else(|| "expected VaultClient".to_string())?;
+                    Ok(cli.endpoint.clone())
+                },
+            )
+            .with_value("default-ttl", 300i64)
+            .with_user_data(
+                "client",
+                VaultClient {
+                    endpoint: "https://vault.internal".to_string(),
+                },
+            ),
+    );
+    let replayed = replay_host
+        .replay_str(script, &trace)
+        .expect("RaiseCondition and InvokeRestart trace must replay deterministically");
+    assert_eq!(replayed, res);
+
+    // 7. Static soundness guards on Rust enum bridging and `#[inject(nominal = "...")]`:
+    //    (a) Missing constructor on KikkoScript ADT must fail statically.
+    let mismatch_host = Host::sandbox(50_000).on_effect::<VaultFetch, Result<i64, VaultError>, _>(
+        |_| Ok(Ok(1)),
+    );
+    assert!(
+        mismatch_host
+            .check_str(
+                r#"
+effect Vault-Fetch
+record Vault-Fail = { key :: String, message :: String }
+type Incomplete-Err = | Not-Found Vault-Fail
+match Vault-Fetch "k" do
+    | Ok n -> n
+    | Err (Not-Found _) -> 0
+end
+"#,
+            )
+            .is_err(),
+        "ADT missing a Rust enum constructor must be rejected statically"
+    );
+
+    //    (b) `#[inject(nominal = "Audit-Decision")]` must reject an identically-shaped
+    //        KikkoScript ADT with a different nominal name.
+    let nominal_host = Host::sandbox(50_000).with_fn("check-audit", |_: ()| {
+        Ok(AuditDecision::Allow)
+    });
+    assert!(
+        nominal_host
+            .check_str(
+                r#"
+type Different-Name = | Allow | Require-Review String
+match check-audit () do
+    | Allow -> 1
+    | Require-Review _ -> 2
+end
+"#,
+            )
+            .is_err(),
+        "#[inject(nominal = ...)] must enforce exact nominal type identity"
+    );
+
+    //    (c) Infinite host `RaiseCondition` loop must be halted by `step_budget`.
+    let mut loop_host = Host::sandbox(64)
+        .on_effect_signal::<DirectFetch, _>(|_, _| {
+            Ok(ResumeSignal::RaiseCondition(Data::keyword("loop/tick")))
+        })
+        .on_condition(|_| Some(Ok(ResumeSignal::RaiseCondition(Data::keyword("loop/tick")))));
+    let loop_err = loop_host
+        .eval_str("effect Direct-Fetch\nDirect-Fetch \"x\"")
+        .expect_err("infinite host RaiseCondition loop must hit step budget");
+    assert!(
+        loop_err.to_string().contains("step budget"),
+        "expected step budget error, got: {}",
+        loop_err
     );
 }
 

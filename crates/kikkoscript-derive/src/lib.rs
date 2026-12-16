@@ -73,6 +73,10 @@ pub(crate) fn spanned_punct(ch: char, spacing: Spacing, span: Span) -> TokenTree
 ///   - Named-field variants (`Rect { width, height }`) -> `Rect { width = w, height = h }`
 ///   - Use `#[inject(name = "Not-Found")]` on a variant for explicit Title-Kebab tags
 ///     (deserialization automatically accepts both `PascalCase` and `Title-Kebab`).
+/// - Use `#[inject(nominal = "Title-Kebab")]` on a struct or enum to bind its
+///   static `Inject::ty()` directly to a nominal KikkoScript `type` or `record`
+///   (`Ty::Named("Title-Kebab", [T::ty(), ...])`) instead of a structural
+///   `Ty::Record` / `Ty::Variant` row.
 /// - By default generated code references `::kikkoscript::__private`. Use
 ///   `#[inject(crate = path::to::crate)]` or `#[inject(crate = "path::to::crate")]`
 ///   when deriving against `::kikkoscript_common` directly or a re-export.

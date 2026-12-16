@@ -5,6 +5,7 @@ use crate::{spanned_punct, MacroError};
 pub(crate) struct DeriveInput {
     pub(crate) ident: Ident,
     pub(crate) crate_path: Vec<TokenTree>,
+    pub(crate) nominal_name: Option<String>,
     pub(crate) effect_name: Option<String>,
     pub(crate) generics: ParsedGenerics,
     pub(crate) data: ParsedData,
@@ -156,7 +157,7 @@ pub(crate) fn parse_derive_input(
 ) -> Result<DeriveInput, MacroError> {
     let mut cur = Cursor::new(input);
     let attrs = parse_outer_attrs(&mut cur)?;
-    let (crate_path, effect_name) = parse_container_attrs(&attrs, allow_effect_attr)?;
+    let container = parse_container_attrs(&attrs, allow_effect_attr)?;
 
     skip_visibility(&mut cur);
 
@@ -248,11 +249,18 @@ pub(crate) fn parse_derive_input(
 
     Ok(DeriveInput {
         ident,
-        crate_path,
-        effect_name,
+        crate_path: container.crate_path,
+        nominal_name: container.nominal_name,
+        effect_name: container.effect_name,
         generics,
         data,
     })
+}
+
+struct ContainerAttrs {
+    crate_path: Vec<TokenTree>,
+    nominal_name: Option<String>,
+    effect_name: Option<String>,
 }
 
 fn default_crate_path() -> Vec<TokenTree> {
@@ -264,11 +272,36 @@ fn default_crate_path() -> Vec<TokenTree> {
     ]
 }
 
+fn is_valid_nominal_type_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let mut prev_hyphen = false;
+    for ch in chars {
+        if ch == '-' {
+            if prev_hyphen {
+                return false;
+            }
+            prev_hyphen = true;
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            prev_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    !prev_hyphen
+}
+
 fn parse_container_attrs(
     attrs: &[AttrItem],
     allow_effect_attr: bool,
-) -> Result<(Vec<TokenTree>, Option<String>), MacroError> {
+) -> Result<ContainerAttrs, MacroError> {
     let mut crate_path: Option<Vec<TokenTree>> = None;
+    let mut nominal_name: Option<String> = None;
     let mut effect_name: Option<String> = None;
 
     for attr in attrs {
@@ -277,7 +310,7 @@ fn parse_container_attrs(
             if entries.is_empty() {
                 return Err(MacroError::new(
                     attr.span,
-                    "Expected `#[inject(crate = path::to::crate)]`",
+                    "Expected `#[inject(crate = path::to::crate)]` or `#[inject(nominal = \"Type-Name\")]`",
                 ));
             }
             for (key_ident, val_tokens) in entries {
@@ -292,11 +325,30 @@ fn parse_container_attrs(
                         }
                         crate_path = Some(parse_crate_path_value(&val_tokens, key_ident.span())?);
                     }
+                    "nominal" => {
+                        if nominal_name.is_some() {
+                            return Err(MacroError::new(
+                                key_ident.span(),
+                                "Duplicate `nominal` option in `#[inject(...)]`",
+                            ));
+                        }
+                        let s = parse_string_value(&val_tokens, key_ident.span(), "inject(nominal)")?;
+                        if !is_valid_nominal_type_name(&s) {
+                            return Err(MacroError::new(
+                                val_tokens[0].span(),
+                                format!(
+                                    "Invalid KikkoScript nominal type name `{}` in `#[inject(nominal = \"...\")]` (expected Title-Kebab identifier starting with an uppercase ASCII letter)",
+                                    s
+                                ),
+                            ));
+                        }
+                        nominal_name = Some(s);
+                    }
                     other => {
                         return Err(MacroError::new(
                             key_ident.span(),
                             format!(
-                                "Unknown `#[inject(...)]` option `{}` on container (supported: `crate`)",
+                                "Unknown `#[inject(...)]` option `{}` on container (supported: `crate`, `nominal`)",
                                 other
                             ),
                         ));
@@ -350,7 +402,11 @@ fn parse_container_attrs(
         }
     }
 
-    Ok((crate_path.unwrap_or_else(default_crate_path), effect_name))
+    Ok(ContainerAttrs {
+        crate_path: crate_path.unwrap_or_else(default_crate_path),
+        nominal_name,
+        effect_name,
+    })
 }
 
 fn parse_variant_attrs(attrs: &[AttrItem]) -> Result<Option<String>, MacroError> {

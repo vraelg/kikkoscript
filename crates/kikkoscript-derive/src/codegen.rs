@@ -168,6 +168,16 @@ fn collect_bounded_field_types(input: &DeriveInput) -> Vec<(Span, Vec<TokenTree>
             }
         }
     }
+    if input.nominal_name.is_some() {
+        for pname in &input.generics.type_param_names {
+            let key = pname.clone();
+            if !seen.contains(&key) {
+                seen.push(key);
+                let sp = input.ident.span();
+                out.push((sp, vec![TokenTree::Ident(Ident::new(pname, sp))]));
+            }
+        }
+    }
     out
 }
 
@@ -1165,6 +1175,52 @@ fn emit_ty_for_type(b: &mut Builder, cp: &[TokenTree], fty: &[TokenTree], fspan:
 fn emit_ty_body(b: &mut Builder, input: &DeriveInput) {
     let m = Span::mixed_site();
     let cp = &input.crate_path;
+
+    if let Some(ref nominal) = input.nominal_name {
+        let nspan = input.ident.span();
+        if input.generics.type_param_names.is_empty() {
+            b.priv_path(cp, &["Ty", "Named"], m);
+            b.group(Delimiter::Parenthesis, m, |b| {
+                b.priv_path(cp, &["String", "from"], nspan);
+                b.group(Delimiter::Parenthesis, nspan, |b| {
+                    b.str_lit(nominal, nspan);
+                });
+                b.punct(',', Spacing::Alone, m);
+                b.priv_path(cp, &["Vec", "new"], m);
+                b.group(Delimiter::Parenthesis, m, |_| {});
+            });
+        } else {
+            b.ident("let", m);
+            b.ident("mut", m);
+            b.ident("__kikko_args", m);
+            b.punct('=', Spacing::Alone, m);
+            b.priv_path(cp, &["Vec", "with_capacity"], m);
+            b.group(Delimiter::Parenthesis, m, |b| {
+                b.usize_lit(input.generics.type_param_names.len(), m);
+            });
+            b.punct(';', Spacing::Alone, m);
+            for pname in &input.generics.type_param_names {
+                let ptok = [TokenTree::Ident(Ident::new(pname, nspan))];
+                b.ident("__kikko_args", m);
+                b.punct('.', Spacing::Alone, nspan);
+                b.ident("push", nspan);
+                b.group(Delimiter::Parenthesis, nspan, |b| {
+                    emit_ty_for_type(b, cp, &ptok, nspan);
+                });
+                b.punct(';', Spacing::Alone, nspan);
+            }
+            b.priv_path(cp, &["Ty", "Named"], m);
+            b.group(Delimiter::Parenthesis, m, |b| {
+                b.priv_path(cp, &["String", "from"], nspan);
+                b.group(Delimiter::Parenthesis, nspan, |b| {
+                    b.str_lit(nominal, nspan);
+                });
+                b.punct(',', Spacing::Alone, m);
+                b.ident("__kikko_args", m);
+            });
+        }
+        return;
+    }
 
     match &input.data {
         ParsedData::Struct(ParsedFields::Unit) => {

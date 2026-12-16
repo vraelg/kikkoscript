@@ -90,6 +90,11 @@ pub enum ResumeSignal {
     /// Lisp-style restart invocation targeting a live `restart` scope on the
     /// suspended stack (e.g. `invoke-restart ("use-value", 0)`).
     InvokeRestart(String, Data),
+    /// Signals a Lisp-style serious condition directly at the suspended effect
+    /// site (dispatched first to live in-script `on-raise` / `handle` blocks
+    /// with active `restart`s intact, and bubbling out to `Host::on_condition`
+    /// if unhandled in-script).
+    RaiseCondition(Data),
 }
 
 /// Self-contained, 0-based relocatable continuation stack slice captured when
@@ -376,6 +381,35 @@ impl Fiber {
                 ));
             }
             *remaining -= cost;
+        }
+        Ok(())
+    }
+
+    /// Deducts 1 instruction step from this fiber's optional step budget (used
+    /// when a host re-enters the fiber via [`ResumeSignal::RaiseCondition`] so
+    /// an infinite host condition re-raise loop cannot bypass `step_budget`).
+    #[inline]
+    fn charge_single_step(&mut self) -> Result<(), Trace> {
+        if let Some(ref mut remaining) = self.budgets.step_budget {
+            if *remaining == 0 {
+                #[cfg(feature = "std")]
+                if let Some(shared) = self
+                    .parallel
+                    .as_deref()
+                    .and_then(|p| p.shared_step_budget.as_ref())
+                {
+                    let claimed = claim_atomic_steps(shared, 2048);
+                    *remaining = remaining.saturating_add(claimed);
+                }
+            }
+            if *remaining == 0 {
+                return Err(Trace::error(
+                    "Budget",
+                    "Fiber exceeded its configured instruction step budget",
+                    vec![self.current_span()],
+                ));
+            }
+            *remaining -= 1;
         }
         Ok(())
     }
@@ -1089,6 +1123,26 @@ impl Fiber {
                     Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
                     Err(trace) => pending_error = Some(trace),
                 },
+                ResumeSignal::RaiseCondition(cond_data) => {
+                    let step_err = self.charge_single_step();
+                    if let Err(trace) = step_err {
+                        pending_error = Some(trace);
+                    } else if let Err(trace) = self.charge_host_value(&cond_data) {
+                        pending_error = Some(trace);
+                    } else {
+                        let eff = Effect::condition(cond_data);
+                        let start = self.prompts.len();
+                        match self.dispatch_yield(eff, start) {
+                            Ok(Tick::Continue) => {}
+                            Ok(Tick::Yield(escaped)) => {
+                                self.awaiting_effect = true;
+                                return Ok(Step::Effect(escaped));
+                            }
+                            Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
+                            Err(trace) => pending_error = Some(trace),
+                        }
+                    }
+                }
             }
         }
 

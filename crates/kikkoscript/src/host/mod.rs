@@ -710,19 +710,21 @@ impl<'a> Host<'a> {
         self
     }
 
-    /// Registers a typed O(1)-dispatched effect handler returning a full
-    /// [`ResumeSignal`] (allowing the handler to invoke active restarts as well
-    /// as return values).
+    /// Registers a typed O(1)-dispatched effect handler receiving both the
+    /// deserialized request `E` and the active restart names (`&[String]`,
+    /// ordered innermost-first) currently installed on the suspended fiber,
+    /// returning a full [`ResumeSignal`] (`Value`, `InvokeRestart`, or
+    /// `RaiseCondition`).
     pub fn on_effect_signal<E, F>(mut self, mut handler: F) -> Self
     where
         E: EffectType,
-        F: FnMut(E) -> Result<ResumeSignal, String> + 'a,
+        F: FnMut(E, &[String]) -> Result<ResumeSignal, String> + 'a,
     {
         self.handlers.named.insert(
             E::NAME,
             Box::new(move |effect| {
                 let payload = effect.matches::<E>()?;
-                Some(handler(payload))
+                Some(handler(payload, effect.restarts()))
             }),
         );
         self

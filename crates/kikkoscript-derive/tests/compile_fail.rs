@@ -156,4 +156,8 @@ fn ui_compile_fail_diagnostics() {
         "invalid_crate_path.rs",
         "Invalid Rust path in `#[inject(crate = ...)]`",
     );
+    run_compile_fail(
+        "invalid_nominal_attr.rs",
+        "Invalid KikkoScript nominal type name `not-title-case`",
+    );
 }

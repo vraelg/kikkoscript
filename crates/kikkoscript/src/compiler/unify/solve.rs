@@ -7,7 +7,7 @@ use crate::{
     compiler::syntax::Syntax,
 };
 
-use super::{RowVarState, TyVarState, Unifier, MAX_UNIFY_STEPS};
+use super::{RowVarState, TyVarState, TypeDef, Unifier, MAX_UNIFY_STEPS};
 
 impl Unifier {
     // -------------------------------------------------------------------------
@@ -142,6 +142,9 @@ impl Unifier {
                         return self.unify(&Ty::Named(n, args), &unsealed2, span);
                     }
                 }
+                if let Ty::Variant(ref row) = other {
+                    return self.unify_named_with_variant(&n, &args, row, span);
+                }
                 Err(Syntax::error(
                     &format!(
                         "Type mismatch: cannot unify `{}` with `{}`",
@@ -155,6 +158,9 @@ impl Unifier {
             (other, Ty::Named(n, args)) => {
                 if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
                     return self.unify(&other, &unsealed, span);
+                }
+                if let Ty::Variant(ref row) = other {
+                    return self.unify_named_with_variant(&n, &args, row, span);
                 }
                 Err(Syntax::error(
                     &format!(
@@ -293,6 +299,190 @@ impl Unifier {
         tail.is_some()
             && fields.len() == 1
             && matches!(self.prune_ty(fields.values().next().unwrap()), Ty::Unit)
+    }
+
+    /// Bridges a structural host `Ty::Variant` row (emitted by `#[derive(Inject)]`
+    /// on Rust enums) against a declared, unsealed KikkoScript `type` ADT.
+    ///
+    /// Enforces exact constructor-set equality (sound in both argument and return
+    /// positions) and recursively bridges unsealed contract-free record payloads.
+    pub(super) fn unify_named_with_variant(
+        &mut self,
+        adt_name: &str,
+        args: &[Ty],
+        variant_row: &FieldRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let Some(TypeDef::Adt(adt_def)) = self.scopes.type_defs.get(adt_name).cloned() else {
+            return Err(Syntax::error(
+                &format!(
+                    "Type mismatch: cannot unify `{}` with `{}`",
+                    self.resolve_ty(&Ty::Named(adt_name.to_string(), args.to_vec())),
+                    self.resolve_ty(&Ty::Variant(variant_row.clone()))
+                ),
+                span,
+            ));
+        };
+        if (adt_def.is_opaque && adt_def.sealed) || adt_def.param_count != args.len() {
+            return Err(Syntax::error(
+                &format!(
+                    "Type mismatch: cannot unify `{}` with `{}`",
+                    self.resolve_ty(&Ty::Named(adt_name.to_string(), args.to_vec())),
+                    self.resolve_ty(&Ty::Variant(variant_row.clone()))
+                ),
+                span,
+            ));
+        }
+
+        let (row_fields, row_tail) = self.flatten_field_row(variant_row);
+        for ctor_name in adt_def.constructors.keys() {
+            if !row_fields.contains_key(ctor_name) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Type mismatch: declared ADT `{}` defines constructor `{}`, which is absent in host variant `{}`",
+                        self.resolve_ty(&Ty::Named(adt_name.to_string(), args.to_vec())),
+                        ctor_name,
+                        self.resolve_ty(&Ty::Variant(variant_row.clone()))
+                    ),
+                    span,
+                ));
+            }
+        }
+        for host_tag in row_fields.keys() {
+            if !adt_def.constructors.contains_key(host_tag) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Type mismatch: host variant defines constructor `{}`, which is not declared on ADT `{}`",
+                        host_tag,
+                        self.resolve_ty(&Ty::Named(adt_name.to_string(), args.to_vec()))
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        for (ctor_name, payload_opt) in &adt_def.constructors {
+            let adt_payload = match payload_opt {
+                None => Ty::Unit,
+                Some(pte) => self.resolve_portable_type_expr(pte, args, None, span)?,
+            };
+            let host_payload = &row_fields[ctor_name];
+            self.unify_host_boundary_ty(&adt_payload, host_payload, false, span)?;
+        }
+
+        if let Some(rv) = row_tail {
+            self.unify_field_row(&FieldRow::Var(rv), &FieldRow::Empty, false, span)?;
+        }
+        Ok(())
+    }
+
+    /// Recursively unifies a script type against a Rust host `Inject::ty()` type
+    /// across `Host::on_effect` and derived enum variant payloads, bridging
+    /// declared unsealed, contract-free `record`s (`Ty::Named`) against structural
+    /// `Ty::Record` rows and declared `type` ADTs against `Ty::Variant` rows.
+    pub(super) fn unify_host_boundary_ty(
+        &mut self,
+        script_ty: &Ty,
+        host_ty: &Ty,
+        allow_open_record: bool,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let a = self.prune_ty(script_ty);
+        let b = self.prune_ty(host_ty);
+        match (a, b) {
+            (Ty::Named(rname, rargs), Ty::Record(host_row)) => {
+                if let Some(TypeDef::Record(rdef)) = self.scopes.type_defs.get(&rname).cloned() {
+                    if !(rdef.is_opaque && rdef.sealed)
+                        && rdef.contract.is_none()
+                        && rdef.param_count == rargs.len()
+                    {
+                        let mut rec_fields = BTreeMap::new();
+                        for (fname, fte) in &rdef.fields {
+                            let ft = self.resolve_portable_type_expr(fte, &rargs, None, span)?;
+                            rec_fields.insert(fname.clone(), ft);
+                        }
+                        let (host_fields, host_tail) = self.flatten_field_row(&host_row);
+                        for (hk, hv) in &host_fields {
+                            let Some(sv) = rec_fields.get(hk) else {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Type mismatch: record `{}` is missing field `{}` required by host type",
+                                        self.resolve_ty(&Ty::Named(rname, rargs)),
+                                        hk
+                                    ),
+                                    span,
+                                ));
+                            };
+                            self.unify_host_boundary_ty(sv, hv, allow_open_record, span)?;
+                        }
+                        if !allow_open_record && host_tail.is_none() {
+                            for sk in rec_fields.keys() {
+                                if !host_fields.contains_key(sk) {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Type mismatch: host record is missing field `{}` declared on record `{}`",
+                                            sk,
+                                            self.resolve_ty(&Ty::Named(rname, rargs))
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(rv) = host_tail {
+                            let extra: BTreeMap<String, Ty> = rec_fields
+                                .into_iter()
+                                .filter(|(k, _)| !host_fields.contains_key(k))
+                                .collect();
+                            self.unify_field_row(
+                                &FieldRow::Var(rv),
+                                &FieldRow::from_fields(extra, None),
+                                false,
+                                span,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.unify(&Ty::Named(rname, rargs), &Ty::Record(host_row), span)
+            }
+            (Ty::Named(n, args), Ty::Variant(row)) => {
+                self.unify_named_with_variant(&n, &args, &row, span)
+            }
+            (Ty::Variant(row), Ty::Named(n, args)) => {
+                self.unify_named_with_variant(&n, &args, &row, span)
+            }
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    self.unify_host_boundary_ty(x, y, allow_open_record, span)?;
+                }
+                Ok(())
+            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.unify_host_boundary_ty(x, y, allow_open_record, span)?;
+                }
+                Ok(())
+            }
+            (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => {
+                self.unify_host_boundary_ty(&x, &y, allow_open_record, span)
+            }
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                self.unify_host_boundary_ty(&k1, &k2, allow_open_record, span)?;
+                self.unify_host_boundary_ty(&v1, &v2, allow_open_record, span)
+            }
+            (sa, hb) => {
+                if self.ty_needs_bidirectional(&sa) || self.ty_needs_bidirectional(&hb) {
+                    if allow_open_record {
+                        self.check_subtype(&sa, &hb, span)
+                    } else {
+                        self.check_subtype(&hb, &sa, span)
+                    }
+                } else {
+                    self.unify(&sa, &hb, span)
+                }
+            }
+        }
     }
 
     pub(super) fn bind_ty_var(&mut self, var: TyVarId, target: Ty, span: &Span) -> Result<(), Syntax> {
