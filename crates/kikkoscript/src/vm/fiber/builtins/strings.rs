@@ -80,6 +80,8 @@ impl Fiber {
                         )))
                     }
                 };
+                self.charge_work_steps(items.len())?;
+                self.charge_bytes(items.len().saturating_mul(core::mem::size_of::<&str>()))?;
                 let mut parts = Vec::with_capacity(items.len());
                 let mut total_bytes: usize = 0;
                 for item in items.iter() {
@@ -145,12 +147,14 @@ impl Fiber {
                 let (pre_data, s_data) = expect_tuple2(span, arg, "str-starts-with")?;
                 let pre = expect_str_ref(span, &pre_data, "str-starts-with")?;
                 let s = expect_str_ref(span, &s_data, "str-starts-with")?;
+                self.charge_work_steps(pre.len().min(s.len()))?;
                 Ok(Data::Boolean(s.starts_with(pre)))
             }
             Builtin::StrEndsWith => {
                 let (suf_data, s_data) = expect_tuple2(span, arg, "str-ends-with")?;
                 let suf = expect_str_ref(span, &suf_data, "str-ends-with")?;
                 let s = expect_str_ref(span, &s_data, "str-ends-with")?;
+                self.charge_work_steps(suf.len().min(s.len()))?;
                 Ok(Data::Boolean(s.ends_with(suf)))
             }
             Builtin::StrReplace => {
@@ -176,13 +180,21 @@ impl Fiber {
                 let s = expect_str_ref(span, &arg, "str-upper")?;
                 self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len())?;
-                Ok(Data::string(s.to_uppercase()))
+                let out = s.to_uppercase();
+                if out.len() > s.len() {
+                    self.charge_bytes(out.len() - s.len())?;
+                }
+                Ok(Data::string(out))
             }
             Builtin::StrLower => {
                 let s = expect_str_ref(span, &arg, "str-lower")?;
                 self.charge_work_steps(s.len())?;
                 self.charge_bytes(s.len())?;
-                Ok(Data::string(s.to_lowercase()))
+                let out = s.to_lowercase();
+                if out.len() > s.len() {
+                    self.charge_bytes(out.len() - s.len())?;
+                }
+                Ok(Data::string(out))
             }
             Builtin::StrChars | Builtin::StrScalars => {
                 let name = if builtin == Builtin::StrChars {
@@ -446,8 +458,8 @@ impl Fiber {
             Builtin::StrScrubAnsi => {
                 let s = expect_str_ref(span, &arg, "str-scrub-ansi")?;
                 self.charge_work_steps(s.len())?;
+                self.charge_bytes(s.len())?;
                 let clean = super::super::grapheme::scrub_ansi(s);
-                self.charge_bytes(clean.len())?;
                 Ok(Data::string(clean))
             }
             Builtin::StrRepeat => {
@@ -507,6 +519,7 @@ impl Fiber {
                 let (radix_data, s_data) = expect_tuple2(span, arg, "parse-int-radix")?;
                 let radix = expect_int(span, radix_data, "parse-int-radix")?;
                 let s = expect_str_ref(span, &s_data, "parse-int-radix")?;
+                self.charge_work_steps(s.len())?;
                 if !(2..=36).contains(&radix) {
                     return Ok(Data::label(
                         "Err",
@@ -567,6 +580,7 @@ impl Fiber {
                     let max_bytes = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
                     match other.format_bounded(max_bytes) {
                         Ok(rendered) => {
+                            self.charge_work_steps(rendered.len())?;
                             self.charge_bytes(rendered.len())?;
                             Ok(Data::string(rendered))
                         }

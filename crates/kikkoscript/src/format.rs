@@ -87,21 +87,20 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         input
     };
 
-    if src_str.starts_with("#!") {
+    // Strip at most ONE leading `#!` shebang line non-recursively so hostile
+    // inputs with thousands of `#!` lines cannot overflow the native stack, and
+    // verify the complete final output (including the shebang) after formatting.
+    let (shebang_opt, body_str): (Option<&str>, &str) = if src_str.starts_with("#!") {
         if let Some(nl) = src_str.find('\n') {
-            let shebang = &src_str[..nl];
-            let body = &src_str[nl + 1..];
-            let formatted_body = format_source(body)?;
-            if formatted_body.trim().is_empty() {
-                return Ok(format!("{}\n", shebang));
-            }
-            return Ok(format!("{}\n{}", shebang, formatted_body));
+            (Some(&src_str[..nl]), &src_str[nl + 1..])
         } else {
             return Ok(format!("{}\n", src_str));
         }
-    }
+    } else {
+        (None, src_str)
+    };
 
-    let source = Source::named(src_str, "<format>");
+    let source = Source::named(body_str, "<format>");
     let lexed = Lexer::lex(Arc::clone(&source))?;
     // Ensure all delimiters are balanced before formatting.
     let _ = Reader::read(lexed.clone())?;
@@ -117,7 +116,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         let t = &lexed_items[i];
         let end = t.span.end();
         let start = end.saturating_sub(t.span.len());
-        let text = &src_str[start..end];
+        let text = &body_str[start..end];
         // Interpolated strings (`"hi ${name}"`, `"""..."""`) and shell-free
         // backtick commands (`` `rg ${pat}` ``) lex into a synthetic
         // parenthesized stream whose opening `(` span covers the opening
@@ -142,7 +141,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
             }
             raw_tokens.push(RawToken {
                 token: Token::Lit(crate::common::lit::Lit::String(String::new())),
-                text: &src_str[open_start..close_end],
+                text: &body_str[open_start..close_end],
                 start: open_start,
                 end: close_end,
             });
@@ -158,9 +157,15 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         i += 1;
     }
 
-    let formatted = format_tokens(src_str, &raw_tokens);
+    let formatted_body = format_tokens(body_str, &raw_tokens);
+    let formatted = match shebang_opt {
+        Some(shebang) if formatted_body.trim().is_empty() => format!("{}\n", shebang),
+        Some(shebang) => format!("{}\n{}", shebang, formatted_body),
+        None => formatted_body,
+    };
 
-    // Sanity-check that the formatted output still lexes and balances cleanly.
+    // Sanity-check that the complete formatted output (including any leading
+    // shebang) still lexes and balances cleanly.
     let out_source = Source::named(&formatted, "<formatted>");
     let out_lexed = Lexer::lex(out_source)?;
     let _ = Reader::read(out_lexed)?;

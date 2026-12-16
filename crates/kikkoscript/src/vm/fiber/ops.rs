@@ -160,7 +160,10 @@ impl Fiber {
             (Data::String(mut l), Data::String(r)) => {
                 let needed = l.push_str_heap_delta(r.len());
                 if needed > 0 {
+                    self.charge_work_steps(needed)?;
                     self.charge_bytes(needed)?;
+                } else {
+                    self.charge_work_steps(r.len())?;
                 }
                 l.push_str(r.as_str());
                 Ok(Data::String(l))
@@ -171,6 +174,7 @@ impl Fiber {
                 } else {
                     l.len().saturating_add(r.len())
                 };
+                self.charge_work_steps(needed)?;
                 self.charge_bytes(needed)?;
                 let target = Arc::make_mut(&mut l);
                 target.extend_from_slice(&r);
@@ -186,6 +190,7 @@ impl Fiber {
                 } else {
                     l.len().saturating_add(r.len())
                 };
+                self.charge_work_steps(needed_elems)?;
                 self.charge_bytes(needed_elems.saturating_mul(core::mem::size_of::<Data>()))?;
                 l.extend_owned(r);
                 Ok(Data::List(l))

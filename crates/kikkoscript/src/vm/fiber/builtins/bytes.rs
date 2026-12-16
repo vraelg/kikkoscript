@@ -9,8 +9,8 @@ use crate::{
 
 use super::{
     helpers::{
-        expect_bytes, expect_int, expect_str, expect_str_ref, expect_tuple2, expect_tuple3,
-        simple_condition, type_err,
+        expect_bytes, expect_int, expect_str_ref, expect_tuple2, expect_tuple3, simple_condition,
+        type_err,
     },
     BuiltinOutcome,
 };
@@ -70,13 +70,14 @@ impl Fiber {
                 )))
             }
             Builtin::BytesFromStr => {
-                let s = expect_str(span, arg, "bytes-from-str")?;
-                let bytes = s.into_bytes();
-                self.charge_bytes(bytes.len())?;
-                Ok(BuiltinOutcome::Value(Data::bytes(bytes)))
+                let s = expect_str_ref(span, &arg, "bytes-from-str")?;
+                self.charge_work_steps(s.len())?;
+                self.charge_bytes(s.len())?;
+                Ok(BuiltinOutcome::Value(Data::bytes(s.as_bytes().to_vec())))
             }
             Builtin::BytesToStr => {
                 let buf = expect_bytes(span, arg, "bytes-to-str")?;
+                self.charge_work_steps(buf.len())?;
                 match core::str::from_utf8(&buf) {
                     Ok(s) => {
                         self.charge_bytes(s.len())?;
@@ -134,6 +135,7 @@ impl Fiber {
                     )));
                 }
                 if Arc::strong_count(&buf) > 1 {
+                    self.charge_work_steps(buf.len())?;
                     self.charge_bytes(buf.len())?;
                 }
                 Arc::make_mut(&mut buf)[i] = val as u8;
@@ -153,6 +155,7 @@ impl Fiber {
                 let charge = if Arc::strong_count(&buf) == 1 {
                     1
                 } else {
+                    self.charge_work_steps(buf.len())?;
                     buf.len().saturating_add(1)
                 };
                 self.charge_bytes(charge)?;
@@ -168,6 +171,7 @@ impl Fiber {
                 let buf = expect_bytes(span, b_data, "bytes-slice")?;
                 let s = start.min(buf.len());
                 let e = end.min(buf.len()).max(s);
+                self.charge_work_steps(e - s)?;
                 self.charge_bytes(e - s)?;
                 Ok(BuiltinOutcome::Value(Data::bytes(buf[s..e].to_vec())))
             }
@@ -215,6 +219,7 @@ impl Fiber {
             }
             Builtin::BytesFromHex => {
                 let s = expect_str_ref(span, &arg, "bytes-from-hex")?;
+                self.charge_work_steps(s.len())?;
                 let raw = s.trim().as_bytes();
                 if raw.len() % 2 != 0 {
                     return Ok(BuiltinOutcome::Value(Data::label(

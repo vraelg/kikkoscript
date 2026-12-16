@@ -710,12 +710,20 @@ impl Lambda {
                         pc
                     ));
                 }
+                Opcode::LoadSelf => {
+                    if is_root || self.arity == 0 {
+                        return Err(alloc::format!(
+                            "bytecode verifier: LoadSelf is not permitted in root lambda (arity 0) at pc {}",
+                            pc
+                        ));
+                    }
+                    push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
                 // +1 (requires 0)
                 Opcode::Con
                 | Opcode::Load
                 | Opcode::Move
                 | Opcode::LoadCap
-                | Opcode::LoadSelf
                 | Opcode::Closure
                 | Opcode::LoadAdd
                 | Opcode::LoadSub
@@ -1183,12 +1191,86 @@ impl Lambda {
                 }
                 Data::Set(s) => scan_stack.extend(s.iter().cloned()),
                 Data::Label(lbl) => scan_stack.push(lbl.1.clone()),
-                Data::PartialBuiltin(pb) => scan_stack.extend(pb.0.args.iter().cloned()),
+                Data::PartialBuiltin(pb) => {
+                    let arity = pb.0.builtin.arity();
+                    if pb.0.args.is_empty() || pb.0.args.len() >= arity {
+                        return Err(alloc::format!(
+                            "embedded Data::PartialBuiltin `{:?}` has {} arg(s) for arity {}",
+                            pb.0.builtin,
+                            pb.0.args.len(),
+                            arity
+                        ));
+                    }
+                    scan_stack.extend(pb.0.args.iter().cloned());
+                }
+                Data::Effect(eff) => {
+                    let id = eff.0;
+                    let name = eff.1.as_str();
+                    if id.0 < 100 {
+                        let valid_reserved = (id == crate::effect::CONDITION_EFFECT_ID
+                            && name == "Condition")
+                            || (id == crate::effect::WARNING_EFFECT_ID && name == "Warning")
+                            || crate::effect::builtin_std_effect_id(name) == Some(id);
+                        if !valid_reserved {
+                            return Err(alloc::format!(
+                                "invalid reserved EffectId {} for effect `{}` in constant pool",
+                                id.0, name
+                            ));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
 
         Ok((max_height, closure_lambdas, standalone_lambdas))
+    }
+
+    /// Returns `true` if this `Lambda` or any nested constant contains a
+    /// reserved built-in `std.*` `Data::Effect` (`EffectId < 100`, excluding
+    /// core `Condition` / `Warning`).
+    pub fn contains_builtin_std_effect(&self) -> bool {
+        let mut stack: Vec<&Data> = self.constants.iter().collect();
+        let mut seen_lambdas: alloc::collections::BTreeSet<usize> =
+            alloc::collections::BTreeSet::new();
+        while let Some(d) = stack.pop() {
+            match d {
+                Data::Effect(eff) => {
+                    let id = eff.0;
+                    if id.0 < 100
+                        && id != crate::effect::CONDITION_EFFECT_ID
+                        && id != crate::effect::WARNING_EFFECT_ID
+                    {
+                        return true;
+                    }
+                }
+                Data::Lambda(inner) => {
+                    if seen_lambdas.insert(Arc::as_ptr(inner) as usize) {
+                        stack.extend(inner.constants.iter());
+                    }
+                }
+                Data::Closure(c) => {
+                    if seen_lambdas.insert(Arc::as_ptr(&c.lambda) as usize) {
+                        stack.extend(c.lambda.constants.iter());
+                    }
+                    stack.extend(c.partial_args.iter());
+                }
+                Data::Tuple(xs) => stack.extend(xs.iter()),
+                Data::List(xs) => stack.extend(xs.iter()),
+                Data::Record(rec) => stack.extend(rec.iter().map(|(_, v)| v)),
+                Data::Map(m) => {
+                    for (k, v) in m.iter() {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                Data::Set(s) => stack.extend(s.iter()),
+                Data::Label(lbl) => stack.push(&lbl.1),
+                Data::PartialBuiltin(pb) => stack.extend(pb.0.args.iter()),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Recursively counts occurrences of `target` opcode across this `Lambda`

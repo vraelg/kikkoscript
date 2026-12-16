@@ -13,16 +13,25 @@ impl<'a> Host<'a> {
     /// `Tcp-Try-Read`, `Tcp-Close`), failing closed even if another builder
     /// previously enabled TCP access.
     pub fn with_forbid_net(self) -> Self {
-        self.on_effect::<TcpOpen, Result<crate::common::data::UserDataHandle, String>, _>(|_| {
-            Err("Network access (Tcp-Open) is explicitly forbidden by host policy".to_string())
-        })
-        .on_effect::<TcpWrite, Result<i64, String>, _>(|_| {
-            Err("Network access (Tcp-Write) is explicitly forbidden by host policy".to_string())
-        })
-        .on_effect::<TcpTryRead, Data, _>(|_| {
-            Err("Network access (Tcp-Try-Read) is explicitly forbidden by host policy".to_string())
-        })
-        .on_effect::<TcpClose, (), _>(|_| {
+        use crate::common::effect as eff_ids;
+        self.on_builtin_effect::<TcpOpen, Result<crate::common::data::UserDataHandle, String>, _>(
+            eff_ids::TCP_OPEN_EFFECT_ID,
+            |_| Err("Network access (Tcp-Open) is explicitly forbidden by host policy".to_string()),
+        )
+        .on_builtin_effect::<TcpWrite, Result<i64, String>, _>(
+            eff_ids::TCP_WRITE_EFFECT_ID,
+            |_| Err("Network access (Tcp-Write) is explicitly forbidden by host policy".to_string()),
+        )
+        .on_builtin_effect::<TcpTryRead, Data, _>(
+            eff_ids::TCP_TRY_READ_EFFECT_ID,
+            |_| {
+                Err(
+                    "Network access (Tcp-Try-Read) is explicitly forbidden by host policy"
+                        .to_string(),
+                )
+            },
+        )
+        .on_builtin_effect::<TcpClose, (), _>(eff_ids::TCP_CLOSE_EFFECT_ID, |_| {
             Err("Network access (Tcp-Close) is explicitly forbidden by host policy".to_string())
         })
     }
@@ -89,9 +98,44 @@ impl<'a> Host<'a> {
         };
 
         const MAX_SOCKETS: usize = 64;
+        const MAX_IN_FLIGHT_DNS: usize = 16;
         const DNS_TIMEOUT: Duration = Duration::from_secs(2);
         const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
         const MAX_READ_CHUNK: usize = 65_536;
+
+        struct DnsSlotGuard {
+            in_flight: Arc<AtomicUsize>,
+        }
+
+        impl DnsSlotGuard {
+            fn try_acquire(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
+                let mut cur = in_flight.load(Ordering::Acquire);
+                loop {
+                    if cur >= MAX_IN_FLIGHT_DNS {
+                        return None;
+                    }
+                    match in_flight.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            return Some(DnsSlotGuard {
+                                in_flight: Arc::clone(in_flight),
+                            });
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+
+        impl Drop for DnsSlotGuard {
+            fn drop(&mut self) {
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
 
         struct ManagedTcpSocket {
             stream: Mutex<Option<TcpStream>>,
@@ -166,12 +210,16 @@ impl<'a> Host<'a> {
 
         let rules: Arc<Vec<(String, Option<u16>)>> = Arc::new(allowed_rules);
         let active_sockets: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let in_flight_dns: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
 
         let allow_open = Arc::clone(&rules);
         let active_open = Arc::clone(&active_sockets);
+        let dns_open = Arc::clone(&in_flight_dns);
 
+        use crate::common::effect as eff_ids;
         let mut host = self
-            .on_effect::<TcpOpen, Result<UserDataHandle, String>, _>(
+            .on_builtin_effect::<TcpOpen, Result<UserDataHandle, String>, _>(
+            eff_ids::TCP_OPEN_EFFECT_ID,
             move |TcpOpen { host, port }| {
                 if !(1..=65535).contains(&port) {
                     return Ok(Err(format!("Invalid TCP port {}", port)));
@@ -196,16 +244,34 @@ impl<'a> Host<'a> {
                         MAX_SOCKETS
                     )));
                 };
+                // Reserve an in-flight DNS resolver thread slot whose guard moves
+                // INTO the worker thread so timed-out lookups cannot leak
+                // unbounded OS threads past `MAX_IN_FLIGHT_DNS`.
+                let Some(dns_guard) = DnsSlotGuard::try_acquire(&dns_open) else {
+                    return Ok(Err(format!(
+                        "Too many concurrent DNS lookups in flight (limit {})",
+                        MAX_IN_FLIGHT_DNS
+                    )));
+                };
                 // Resolve DNS with a strict wall-clock timeout so a stalled
                 // resolver cannot hang the host indefinitely.
                 let norm_for_dns = norm.clone();
                 let (dns_tx, dns_rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let res = (norm_for_dns.as_str(), port_u16)
-                        .to_socket_addrs()
-                        .map(|it| it.collect::<Vec<std::net::SocketAddr>>());
-                    let _ = dns_tx.send(res);
-                });
+                if let Err(err) = std::thread::Builder::new()
+                    .name("kk-tcp-dns".to_string())
+                    .spawn(move || {
+                        let _guard = dns_guard;
+                        let res = (norm_for_dns.as_str(), port_u16)
+                            .to_socket_addrs()
+                            .map(|it| it.collect::<Vec<std::net::SocketAddr>>());
+                        let _ = dns_tx.send(res);
+                    })
+                {
+                    return Ok(Err(format!(
+                        "Unable to spawn DNS lookup worker for '{}:{}': {}",
+                        host, port, err
+                    )));
+                }
                 let addrs: Vec<std::net::SocketAddr> = match dns_rx.recv_timeout(DNS_TIMEOUT) {
                     Ok(Ok(v)) => v,
                     Ok(Err(_)) => return Ok(Err(format!("Could not resolve '{}:{}'", host, port))),
@@ -240,58 +306,67 @@ impl<'a> Host<'a> {
                 Ok(Ok(handle))
             },
         )
-        .on_effect::<TcpWrite, Result<i64, String>, _>(move |TcpWrite { handle, data }| {
-            let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() else {
-                return Ok(Err(String::from("Invalid TCP handle")));
-            };
-            let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(stream) = guard.as_mut() else {
-                return Ok(Err(String::from("TCP handle is already closed")));
-            };
-            match stream.write(data.as_bytes()) {
-                Ok(n) => Ok(Ok(n as i64)),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(Ok(0)),
-                Err(err) => Ok(Err(format!("TCP write error: {}", err))),
-            }
-        })
-        .on_effect::<TcpTryRead, Data, _>(move |TcpTryRead { handle, max_bytes }| {
-            let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() else {
-                return Ok(Data::label(
-                    "Tcp-Err",
-                    Data::string(String::from("Invalid TCP handle")),
-                ));
-            };
-            let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(stream) = guard.as_mut() else {
-                return Ok(Data::label(
-                    "Tcp-Err",
-                    Data::string(String::from("TCP handle is already closed")),
-                ));
-            };
-            let cap = (max_bytes.clamp(1, MAX_READ_CHUNK as i64)) as usize;
-            let mut buf = vec![0u8; cap];
-            match stream.read(&mut buf) {
-                Ok(0) => Ok(Data::label("Tcp-Eof", Data::Unit)),
-                Ok(n) => {
-                    buf.truncate(n);
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    Ok(Data::label("Tcp-Data", Data::string(text)))
+        .on_builtin_effect::<TcpWrite, Result<i64, String>, _>(
+            eff_ids::TCP_WRITE_EFFECT_ID,
+            move |TcpWrite { handle, data }| {
+                let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() else {
+                    return Ok(Err(String::from("Invalid TCP handle")));
+                };
+                let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(stream) = guard.as_mut() else {
+                    return Ok(Err(String::from("TCP handle is already closed")));
+                };
+                match stream.write(data.as_bytes()) {
+                    Ok(n) => Ok(Ok(n as i64)),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(Ok(0)),
+                    Err(err) => Ok(Err(format!("TCP write error: {}", err))),
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    Ok(Data::label("Tcp-Would-Block", Data::Unit))
+            },
+        )
+        .on_builtin_effect::<TcpTryRead, Data, _>(
+            eff_ids::TCP_TRY_READ_EFFECT_ID,
+            move |TcpTryRead { handle, max_bytes }| {
+                let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() else {
+                    return Ok(Data::label(
+                        "Tcp-Err",
+                        Data::string(String::from("Invalid TCP handle")),
+                    ));
+                };
+                let mut guard = sock.stream.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(stream) = guard.as_mut() else {
+                    return Ok(Data::label(
+                        "Tcp-Err",
+                        Data::string(String::from("TCP handle is already closed")),
+                    ));
+                };
+                let cap = (max_bytes.clamp(1, MAX_READ_CHUNK as i64)) as usize;
+                let mut buf = vec![0u8; cap];
+                match stream.read(&mut buf) {
+                    Ok(0) => Ok(Data::label("Tcp-Eof", Data::Unit)),
+                    Ok(n) => {
+                        buf.truncate(n);
+                        let text = String::from_utf8_lossy(&buf).into_owned();
+                        Ok(Data::label("Tcp-Data", Data::string(text)))
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        Ok(Data::label("Tcp-Would-Block", Data::Unit))
+                    }
+                    Err(err) => Ok(Data::label(
+                        "Tcp-Err",
+                        Data::string(format!("TCP read error: {}", err)),
+                    )),
                 }
-                Err(err) => Ok(Data::label(
-                    "Tcp-Err",
-                    Data::string(format!("TCP read error: {}", err)),
-                )),
-            }
-        })
-        .on_effect::<TcpClose, (), _>(move |TcpClose(handle)| {
-            if let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() {
-                sock.close_now();
-            }
-            Ok(())
-        });
+            },
+        )
+        .on_builtin_effect::<TcpClose, (), _>(
+            eff_ids::TCP_CLOSE_EFFECT_ID,
+            move |TcpClose(handle)| {
+                if let Some(sock) = handle.downcast_ref::<ManagedTcpSocket>() {
+                    sock.close_now();
+                }
+                Ok(())
+            },
+        );
         host.effect_sigs.insert(
             String::from(TcpTryRead::NAME),
             (TcpTryRead::ty(), Ty::Named(String::from("Tcp-Read"), Vec::new())),

@@ -28,7 +28,17 @@ const FOOTER_LEN: usize = 24;
 /// executable and returns `None` immediately when the trailer magic is absent.
 pub fn try_run_embedded_executable() -> Option<i32> {
     let exe_path = std::env::current_exe().ok()?;
-    let payload = read_embedded_payload(&exe_path).ok()??;
+    let payload = match read_embedded_payload(&exe_path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(err) => {
+            Status::fatal().log(&format!(
+                "Embedded standalone executable integrity check failed: {}",
+                err
+            ));
+            return Some(1);
+        }
+    };
 
     let bytecode = match HostBytecode::from_bytes(&payload) {
         Ok(bc) => bc,
@@ -50,6 +60,7 @@ pub fn try_run_embedded_executable() -> Option<i32> {
         .with_stderr(&mut stderr)
         .with_stdin(&mut stdin_lock)
         .with_real_tty()
+        .with_exit()
         .with_args(argv)
         .with_env_map(env_map)
         .with_clock()
@@ -259,6 +270,7 @@ fn render_rust_wrapper(kkb_bytes: &[u8]) -> String {
     out.push_str("        .with_stderr(&mut stderr)\n");
     out.push_str("        .with_stdin(&mut stdin_lock)\n");
     out.push_str("        .with_real_tty()\n");
+    out.push_str("        .with_exit()\n");
     out.push_str("        .with_args(args)\n");
     out.push_str("        .with_env_map(env_map)\n");
     out.push_str("        .with_clock()\n");

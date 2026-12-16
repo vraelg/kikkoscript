@@ -1651,11 +1651,7 @@ fn experiment_10_nonblocking_tcp_health_checker_with_std_concurrency() {
     let src = format!(
         r#"
 use std.concurrency.{{ scope, fork, await, yield }}
-
-effect Tcp-Open
-effect Tcp-Write
-effect Tcp-Try-Read
-effect Tcp-Close
+use std.net.{{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }}
 
 probe = (s, host, port) -> match (Tcp-Open (Tcp-Target {{ host = host, port = port }})) do
     | Err reason -> Err reason
@@ -1746,8 +1742,7 @@ fn tcp_allowlist_drops_sockets_immediately_on_budget_abort_across_reused_host() 
 
     let hostile_src = format!(
         r#"
-effect Tcp-Open
-effect Tcp-Close
+use std.net.{{ Tcp-Open, Tcp-Close }}
 
 match (Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {port} }})) do
     | Err reason -> raise :open-failed reason
@@ -1788,8 +1783,7 @@ end
 
     // Forged / wrong-type UserDataHandle must be rejected cleanly by Tcp-Write and Tcp-Try-Read.
     let forged_src = r#"
-effect Tcp-Write
-effect Tcp-Try-Read
+use std.net.{ Tcp-Write, Tcp-Try-Read }
 
 w = Tcp-Write (Tcp-Write-Req { handle = not-a-socket, data = "hi" })
 r = Tcp-Try-Read (Tcp-Read-Req { handle = not-a-socket, max-bytes = 16 })
@@ -3292,12 +3286,12 @@ net-only
         .with_fixed_clock(1000, 2000)
         .with_strict_effects(true);
     let checked = strict_clock
-        .check_str("effect Clock-Monotonic\nClock-Monotonic ()")
+        .check_str("use std.os.{ clock-monotonic }\nclock-monotonic ()")
         .expect("registered Clock-Monotonic must pass strict effects check");
     assert!(checked.effects.iter().any(|t| t.name == "Clock-Monotonic"));
     assert_eq!(
         strict_clock
-            .eval_str("effect Clock-Monotonic\nClock-Monotonic ()")
+            .eval_str("use std.os.{ clock-monotonic }\nclock-monotonic ()")
             .unwrap(),
         Data::Integer(2000)
     );

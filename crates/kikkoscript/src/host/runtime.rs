@@ -31,21 +31,38 @@ use super::{
 };
 
 impl<'a> Host<'a> {
+    fn validate_global_names(&self) -> Result<(), HostError> {
+        for name in self.globals.keys() {
+            if crate::compiler::interface::is_reserved_compiler_ident(name) || name.contains('#') {
+                return Err(HostError::Syntax(crate::compiler::Syntax::error_no_note(
+                    &format!(
+                        "Host global name `{}` uses a compiler-reserved internal prefix",
+                        name
+                    ),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn build_fiber(&self, closure: Closure, pass_globals: bool) -> Result<Fiber, HostError> {
         if let Err(msg) = closure.lambda.verify_detailed() {
             return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
         }
+        let mut remaining_steps = self.step_budget;
+        let mut remaining_mem = self.memory_budget;
         let mut fiber = if pass_globals {
             if let Some(arg) = self.globals_arg() {
                 // Top-level compiled wrapper evaluates to `Data::Closure(fn)`
-                // taking `globals_arg`; evaluate those 2 constant/closure ops
-                // under the same sandbox guardrails before invoking the wrapper.
+                // taking `globals_arg`; run boot under the same sandbox budgets
+                // and debit whatever steps/bytes boot consumed from the main
+                // fiber so untrusted bytecode cannot amplify budgets 2x.
                 let span = closure.lambda.index_span(0);
                 let mut boot = Fiber::init(closure).with_max_frames(self.max_frames);
-                if let Some(budget) = self.step_budget {
+                if let Some(budget) = remaining_steps {
                     boot = boot.with_step_budget(budget);
                 }
-                if let Some(mem_budget) = self.memory_budget {
+                if let Some(mem_budget) = remaining_mem {
                     boot = boot.with_memory_budget(mem_budget);
                 }
                 let wrapper_fn = match boot.eval()? {
@@ -58,6 +75,12 @@ impl<'a> Host<'a> {
                         })
                     }
                 };
+                if remaining_steps.is_some() {
+                    remaining_steps = boot.remaining_step_budget();
+                }
+                if remaining_mem.is_some() {
+                    remaining_mem = boot.remaining_memory_budget();
+                }
                 Fiber::init_call(wrapper_fn, arg, span)
             } else {
                 Fiber::init(closure)
@@ -66,10 +89,10 @@ impl<'a> Host<'a> {
             Fiber::init(closure)
         };
         fiber = fiber.with_max_frames(self.max_frames);
-        if let Some(budget) = self.step_budget {
+        if let Some(budget) = remaining_steps {
             fiber = fiber.with_step_budget(budget);
         }
-        if let Some(mem_budget) = self.memory_budget {
+        if let Some(mem_budget) = remaining_mem {
             fiber = fiber.with_memory_budget(mem_budget);
         }
         Ok(fiber)
@@ -80,6 +103,7 @@ impl<'a> Host<'a> {
     /// bindings (carrying the global-names fingerprint). Cache and execute it
     /// repeatedly via [`Host::run_bytecode`].
     pub fn compile_bytecode(&self, source: Arc<Source>) -> Result<HostBytecode, HostError> {
+        self.validate_global_names()?;
         let names = self.global_names();
         let (lambda, inferred) = compile_source_with_full_options(
             Arc::clone(&source),
@@ -105,6 +129,7 @@ impl<'a> Host<'a> {
         &self,
         source: Arc<Source>,
     ) -> Result<crate::common::ty::InferredType, HostError> {
+        self.validate_global_names()?;
         let names = self.global_names();
         let (inferred, _) = check_source_with_full_options(
             Arc::clone(&source),
@@ -134,6 +159,7 @@ impl<'a> Host<'a> {
     /// [`HostBytecode`] according to this host's prelude, type-checking, and
     /// registered global bindings.
     pub fn compile_module_bytecode(&self, module: &Module) -> Result<HostBytecode, HostError> {
+        self.validate_global_names()?;
         let names = self.global_names();
         let (lambda, inferred) = compile_module_with_full_options(
             module,
@@ -170,6 +196,13 @@ impl<'a> Host<'a> {
                 expected: bytecode.expected_globals,
                 actual,
             });
+        }
+        if !self.use_prelude && bytecode.lambda.contains_builtin_std_effect() {
+            return Err(HostError::Runtime(Trace::error(
+                "Security",
+                "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
+                vec![],
+            )));
         }
         self.run_closure(Closure::wrap(bytecode.lambda))
     }
@@ -398,30 +431,33 @@ impl<'a> Host<'a> {
                     let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
                     #[cfg(feature = "std")]
                     if is_par_map {
-                        if let Ok(mut p) = self.par_policy.lock() {
-                            p.active_step_budget = Some(fiber.remaining_step_budget());
-                            p.active_memory_budget = Some(fiber.remaining_memory_budget());
-                            p.consumed_steps = 0;
-                            p.consumed_bytes = 0;
-                            p.failure_kind = None;
-                        }
+                        let mut p = self
+                            .par_policy
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        p.active_step_budget = Some(fiber.remaining_step_budget());
+                        p.active_memory_budget = Some(fiber.remaining_memory_budget());
+                        p.consumed_steps = 0;
+                        p.consumed_bytes = 0;
+                        p.failure_kind = None;
                     }
 
                     let outcome = self.dispatch_sync_effect(&mut effect, true);
 
                     #[cfg(feature = "std")]
                     let par_failure_kind: Option<&'static str> = if is_par_map {
-                        let (used_steps, used_bytes, kind) =
-                            if let Ok(mut p) = self.par_policy.lock() {
-                                p.active_step_budget = None;
-                                p.active_memory_budget = None;
-                                let s = core::mem::take(&mut p.consumed_steps);
-                                let b = core::mem::take(&mut p.consumed_bytes);
-                                let k = p.failure_kind.take();
-                                (s, b, k)
-                            } else {
-                                (0, 0, None)
-                            };
+                        let (used_steps, used_bytes, kind) = {
+                            let mut p = self
+                                .par_policy
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            p.active_step_budget = None;
+                            p.active_memory_budget = None;
+                            let s = core::mem::take(&mut p.consumed_steps);
+                            let b = core::mem::take(&mut p.consumed_bytes);
+                            let k = p.failure_kind.take();
+                            (s, b, k)
+                        };
                         fiber.debit_parent_budgets(used_steps, used_bytes);
                         kind
                     } else {
@@ -431,10 +467,12 @@ impl<'a> Host<'a> {
                     let par_failure_kind: Option<&'static str> = None;
 
                     if outcome.is_none()
-                        && (effect.id() == crate::common::effect::EXIT_EFFECT_ID
-                            || effect.name() == "Exit")
+                        && self.exit_registered
+                        && effect.id() == crate::common::effect::EXIT_EFFECT_ID
                     {
-                        if let Some(Exit(raw_code)) = effect.matches::<Exit>() {
+                        if let Some(Exit(raw_code)) =
+                            effect.matches_builtin::<Exit>(crate::common::effect::EXIT_EFFECT_ID)
+                        {
                             pending_exit.get_or_insert_with(|| normalize_exit_code(raw_code));
                             step = fiber.exit_with_defers(Data::Unit)?;
                             continue;
@@ -541,30 +579,33 @@ impl<'a> Host<'a> {
                     let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
                     #[cfg(feature = "std")]
                     if is_par_map {
-                        if let Ok(mut p) = self.par_policy.lock() {
-                            p.active_step_budget = Some(fiber.remaining_step_budget());
-                            p.active_memory_budget = Some(fiber.remaining_memory_budget());
-                            p.consumed_steps = 0;
-                            p.consumed_bytes = 0;
-                            p.failure_kind = None;
-                        }
+                        let mut p = self
+                            .par_policy
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        p.active_step_budget = Some(fiber.remaining_step_budget());
+                        p.active_memory_budget = Some(fiber.remaining_memory_budget());
+                        p.consumed_steps = 0;
+                        p.consumed_bytes = 0;
+                        p.failure_kind = None;
                     }
 
                     let sync_outcome = self.dispatch_sync_effect(&mut effect, false);
 
                     #[cfg(feature = "std")]
                     let par_failure_kind: Option<&'static str> = if is_par_map {
-                        let (used_steps, used_bytes, kind) =
-                            if let Ok(mut p) = self.par_policy.lock() {
-                                p.active_step_budget = None;
-                                p.active_memory_budget = None;
-                                let s = core::mem::take(&mut p.consumed_steps);
-                                let b = core::mem::take(&mut p.consumed_bytes);
-                                let k = p.failure_kind.take();
-                                (s, b, k)
-                            } else {
-                                (0, 0, None)
-                            };
+                        let (used_steps, used_bytes, kind) = {
+                            let mut p = self
+                                .par_policy
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            p.active_step_budget = None;
+                            p.active_memory_budget = None;
+                            let s = core::mem::take(&mut p.consumed_steps);
+                            let b = core::mem::take(&mut p.consumed_bytes);
+                            let k = p.failure_kind.take();
+                            (s, b, k)
+                        };
                         fiber.debit_parent_budgets(used_steps, used_bytes);
                         kind
                     } else {
@@ -578,10 +619,12 @@ impl<'a> Host<'a> {
                         None => async_handler(effect.clone()).await,
                     };
                     if outcome.is_none()
-                        && (effect.id() == crate::common::effect::EXIT_EFFECT_ID
-                            || effect.name() == "Exit")
+                        && self.exit_registered
+                        && effect.id() == crate::common::effect::EXIT_EFFECT_ID
                     {
-                        if let Some(Exit(raw_code)) = effect.matches::<Exit>() {
+                        if let Some(Exit(raw_code)) =
+                            effect.matches_builtin::<Exit>(crate::common::effect::EXIT_EFFECT_ID)
+                        {
                             pending_exit.get_or_insert_with(|| normalize_exit_code(raw_code));
                             step = fiber.exit_with_defers(Data::Unit)?;
                             continue;

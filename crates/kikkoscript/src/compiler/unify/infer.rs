@@ -626,8 +626,8 @@ impl Unifier {
                         }
                     }
                     self.type_defs.insert(local_name.clone(), imported_def);
-                    for (ctor, adt) in ctors {
-                        self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                    for (ctor, _adt) in ctors {
+                        self.ctor_to_adt.insert(ctor.clone(), local_name.clone());
                     }
                 }
             }
@@ -1008,64 +1008,68 @@ impl Unifier {
                     }
                     // Import lexical `impl` dictionaries exported by the module,
                     // deduplicating identical `(ModuleId, dict_field)` diamond origins
-                    // while rejecting genuinely overlapping impls from distinct modules.
+                    // while rejecting genuinely overlapping impls from distinct modules
+                    // even when the trait name itself was not explicitly imported.
+                    let _ = &imported_trait_names;
                     for imp in &mt.impls {
-                        if imported_trait_names.contains(&imp.trait_name)
-                            || self.trait_defs.contains_key(&imp.trait_name)
-                        {
-                            let access = if let Some((root_sym, ref segs)) = mod_path {
-                                super::DictAccess::with_prefix(
-                                    root_sym,
-                                    segs,
-                                    imp.dict_field_name.clone(),
-                                )
-                            } else {
-                                imp.access.clone()
-                            };
-                            let imported_imp = super::ImplDef {
-                                access,
-                                ..imp.clone()
-                            };
-                            let same_origin = self.impl_defs.iter().any(|e| {
-                                e.trait_name == imported_imp.trait_name
-                                    && if imported_imp.origin.0
-                                        != crate::compiler::interface::ModuleId::LOCAL
-                                    {
-                                        e.origin == imported_imp.origin
-                                    } else {
-                                        e.origin.0 == crate::compiler::interface::ModuleId::LOCAL
-                                            && e.dict_field_name == imported_imp.dict_field_name
-                                            && e.target_template == imported_imp.target_template
-                                    }
-                            });
-                            if same_origin {
-                                continue;
-                            }
-                            for existing in &self.impl_defs {
-                                if existing.trait_name == imported_imp.trait_name
-                                    && super::traits::impl_targets_overlap(
-                                        &existing.target_template,
-                                        existing.param_count,
-                                        &imported_imp.target_template,
-                                        imported_imp.param_count,
-                                    )
+                        let access = if let Some((root_sym, ref segs)) = mod_path {
+                            super::DictAccess::with_prefix(
+                                root_sym,
+                                segs,
+                                imp.dict_field_name.clone(),
+                            )
+                        } else {
+                            imp.access.clone()
+                        };
+                        let imported_imp = super::ImplDef {
+                            access,
+                            ..imp.clone()
+                        };
+                        let same_origin = self.impl_defs.iter().any(|e| {
+                            e.trait_name == imported_imp.trait_name
+                                && if imported_imp.origin.0
+                                    != crate::compiler::interface::ModuleId::LOCAL
                                 {
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "Conflicting `impl` of trait `{}` for `{}` imported from distinct modules",
-                                            imported_imp.trait_name,
-                                            imported_imp.target_template
-                                        ),
-                                        &pat.span,
-                                    ));
+                                    e.origin == imported_imp.origin
+                                } else {
+                                    e.origin.0 == crate::compiler::interface::ModuleId::LOCAL
+                                        && e.dict_field_name == imported_imp.dict_field_name
+                                        && e.target_template == imported_imp.target_template
                                 }
-                            }
-                            self.impl_defs.push(imported_imp);
+                        });
+                        if same_origin {
+                            continue;
                         }
+                        for existing in &self.impl_defs {
+                            if existing.trait_name == imported_imp.trait_name
+                                && super::traits::impl_targets_overlap(
+                                    &existing.target_template,
+                                    existing.param_count,
+                                    &imported_imp.target_template,
+                                    imported_imp.param_count,
+                                )
+                            {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Conflicting `impl` of trait `{}` for `{}` imported from distinct modules",
+                                        imported_imp.trait_name,
+                                        imported_imp.target_template
+                                    ),
+                                    &pat.span,
+                                ));
+                            }
+                        }
+                        self.impl_defs.push(imported_imp);
                     }
-                    // Propagate module-exported boundary contract access paths.
+                    // Propagate module-exported boundary contract access paths ONLY
+                    // for contract checker fields explicitly bound by this import
+                    // (e.g. wildcard `use m.{..}`), never overwriting an unrelated
+                    // local contract when importing an ordinary value (`use m.{ foo }`).
                     if let Some((root_sym, ref segs)) = mod_path {
                         for (cname, (field_name, _kind)) in &mt.contracts {
+                            if !field_pats.iter().any(|(fname, _)| fname == field_name) {
+                                continue;
+                            }
                             let access = super::DictAccess::with_prefix(
                                 root_sym,
                                 segs,
@@ -1537,11 +1541,13 @@ impl Unifier {
         let prev_impls_len = self.impl_defs.len();
         let prev_type_defs = self.type_defs.clone();
         let prev_ctor_to_adt = self.ctor_to_adt.clone();
+        self.local_declared_types_stack.push(HashSet::new());
         self.wanted_stack.push(Vec::new());
         let prev_root = core::mem::replace(&mut self.in_root_block, true);
         let body_res = self.infer(&sm.body, eff);
         self.in_root_block = prev_root;
         let mod_wanted = self.wanted_stack.pop().unwrap_or_default();
+        let local_declared_types = self.local_declared_types_stack.pop().unwrap_or_default();
         if let Err(err) = body_res {
             self.trait_defs = prev_traits;
             self.impl_defs.truncate(prev_impls_len);
@@ -1572,12 +1578,13 @@ impl Unifier {
             .collect();
         self.trait_defs = prev_traits;
 
-        // Seal any `opaque type` declared inside this module and export boundary
-        // contract checker field names so external callers can enforce them.
-        for (tname, tdef) in self.type_defs.iter_mut() {
-            if prev_type_defs.contains_key(tname) {
+        // Seal EVERY `opaque type` declared inside this module (including names
+        // shadowing prelude or outer-scope types like `Option` / `Result`), and
+        // export boundary contract checker field names for external callers.
+        for tname in &local_declared_types {
+            let Some(tdef) = self.type_defs.get_mut(tname) else {
                 continue;
-            }
+            };
             match tdef {
                 super::TypeDef::Adt(adt) => {
                     if adt.is_opaque {
@@ -1663,7 +1670,7 @@ impl Unifier {
                         super::TypeDef::Adt(adt) if !adt.sealed => adt
                             .constructors
                             .keys()
-                            .map(|c| (c.clone(), local_name.clone()))
+                            .map(|c| (c.clone(), exported_name.clone()))
                             .collect(),
                         _ => Vec::new(),
                     };
@@ -1678,22 +1685,35 @@ impl Unifier {
                 }
             }
 
-            // Hide private types declared inside this file/`@pub` module from outer scopes.
-            let private_types: Vec<String> = self
-                .type_defs
-                .keys()
-                .filter(|k| !prev_type_defs.contains_key(*k) && !keep_local_types.contains(*k))
-                .cloned()
-                .collect();
-            for priv_name in private_types {
-                self.type_defs.remove(&priv_name);
-                self.ctor_to_adt.retain(|_, adt| adt != &priv_name);
-                mod_traits.contracts.remove(&priv_name);
+            // Restore outer-scope `type_defs` / `ctor_to_adt` cleanly for every
+            // private or shadowed type declared inside this module so neither a
+            // private `type Option = ...` nor a shadowed `@pub opaque type Result`
+            // ever corrupts outer definitions after the module closes.
+            for local_name in &local_declared_types {
+                let is_private = !keep_local_types.contains(local_name);
+                let shadows_outer = prev_type_defs.contains_key(local_name);
+                if is_private {
+                    mod_traits.contracts.remove(local_name);
+                }
+                if is_private || shadows_outer {
+                    if let Some(old_def) = prev_type_defs.get(local_name) {
+                        self.type_defs.insert(local_name.clone(), old_def.clone());
+                    } else {
+                        self.type_defs.remove(local_name);
+                    }
+                    self.ctor_to_adt.retain(|_, adt| adt != local_name);
+                    for (ctor, adt) in &prev_ctor_to_adt {
+                        if adt == local_name || !self.ctor_to_adt.contains_key(ctor) {
+                            self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                        }
+                    }
+                }
             }
         } else {
-            // Inline `mod do ... end` without `@pub`: export all newly declared types.
-            for (tname, tdef) in &self.type_defs {
-                if !prev_type_defs.contains_key(tname) {
+            // Inline `mod do ... end` without `@pub`: export all locally declared types
+            // (already sealed above) and restore outer scope for any shadowed names.
+            for tname in &local_declared_types {
+                if let Some(tdef) = self.type_defs.get(tname) {
                     let ctors: Vec<(String, String)> = match tdef {
                         super::TypeDef::Adt(adt) if !adt.sealed => adt
                             .constructors
@@ -1704,8 +1724,20 @@ impl Unifier {
                     };
                     mod_traits.types.insert(tname.clone(), (tdef.clone(), ctors));
                 }
+                if let Some(old_def) = prev_type_defs.get(tname) {
+                    self.type_defs.insert(tname.clone(), old_def.clone());
+                    self.ctor_to_adt.retain(|_, adt| adt != tname);
+                    for (ctor, adt) in &prev_ctor_to_adt {
+                        if adt == tname || !self.ctor_to_adt.contains_key(ctor) {
+                            self.ctor_to_adt.insert(ctor.clone(), adt.clone());
+                        }
+                    }
+                }
             }
         }
+
+        let is_pure_init = super::decls::is_non_expansive(&sm.body, &self.mutable_symbols)
+            && nested_modules.values().all(|sub| sub.is_pure_init);
 
         Ok((
             Ty::Record(FieldRow::from_fields(record_fields, None)),
@@ -1713,6 +1745,7 @@ impl Unifier {
                 schemes: export_schemes,
                 traits: mod_traits,
                 nested: nested_modules,
+                is_pure_init,
             },
         ))
     }

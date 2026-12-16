@@ -76,6 +76,15 @@ impl Parser {
                     tree.span.clone(),
                 ));
             }
+            if crate::compiler::interface::is_reserved_compiler_ident(iden) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Identifier `{}` uses a compiler-reserved internal prefix",
+                        iden
+                    ),
+                    &tree.span,
+                ));
+            }
             if let Some(keyword) = ResIden::try_new(iden) {
                 // TODO: if there is a keyword left in the tree
                 // during desugaring, that is an error

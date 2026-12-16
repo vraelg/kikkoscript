@@ -1,4 +1,4 @@
-use std::{fs, path::{Path, PathBuf}};
+use std::path::{Path, PathBuf};
 
 use crate::{
     compat::*,
@@ -33,15 +33,18 @@ impl<'a> Host<'a> {
         let pinned_root = host_os::pin_root_dev_ino(&root_str);
         let root_bytes: PathBuf = root_str.clone();
         let root_lstat: PathBuf = root_str.clone();
-        self.on_effect::<ReadFile, Result<String, String>, _>(move |ReadFile(rel)| {
-            match host_os::read_jailed_bytes_pinned(&root_str, pinned_root, &rel, max_bytes) {
-                Ok(buf) => match String::from_utf8(buf) {
-                    Ok(contents) => Ok(Ok(contents)),
-                    Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
-                },
-                Err(msg) => Ok(Err(msg)),
-            }
-        })
+        self.on_builtin_effect::<ReadFile, Result<String, String>, _>(
+            crate::common::effect::READ_FILE_EFFECT_ID,
+            move |ReadFile(rel)| {
+                match host_os::read_jailed_bytes_pinned(&root_str, pinned_root, &rel, max_bytes) {
+                    Ok(buf) => match String::from_utf8(buf) {
+                        Ok(contents) => Ok(Ok(contents)),
+                        Err(err) => Ok(Err(format!("Invalid UTF-8 in '{}': {}", rel, err))),
+                    },
+                    Err(msg) => Ok(Err(msg)),
+                }
+            },
+        )
         .on_builtin_effect::<ReadBytes, Result<crate::common::data::Bytes, String>, _>(
             crate::common::effect::READ_BYTES_EFFECT_ID,
             move |ReadBytes(rel)| {
@@ -187,9 +190,9 @@ impl<'a> Host<'a> {
                     Ok(c) => c,
                     Err(e) => return Ok(Err(e)),
                 };
-                match fs::canonicalize(&cap.root) {
+                match host_os::verify_jailed_root_pinned(&cap.root, cap.root_dev_ino) {
                     Ok(p) => Ok(Ok(p.to_string_lossy().into_owned())),
-                    Err(_) => Ok(Ok(cap.root.to_string_lossy().into_owned())),
+                    Err(e) => Ok(Err(e)),
                 }
             },
         )
@@ -303,6 +306,7 @@ impl<'a> Host<'a> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const MAX_MKTEMP_DIRS_PER_HOST: usize = 64;
         let base = base_dir.as_ref().to_path_buf();
+        let pinned_base = host_os::pin_root_dev_ino(&base);
         let created = Arc::new(AtomicUsize::new(0));
         self.on_builtin_effect::<FsMktempDir, Result<MktempDirResult, String>, _>(
             crate::common::effect::FS_MKTEMP_DIR_EFFECT_ID,
@@ -315,8 +319,9 @@ impl<'a> Host<'a> {
                         MAX_MKTEMP_DIRS_PER_HOST
                     )));
                 }
-                let res = host_os::create_mktemp_dir(
+                let res = host_os::create_mktemp_dir_pinned(
                     &base,
+                    pinned_base,
                     &prefix,
                     SANDBOX_MAX_READ_BYTES,
                     SANDBOX_MAX_READ_BYTES,

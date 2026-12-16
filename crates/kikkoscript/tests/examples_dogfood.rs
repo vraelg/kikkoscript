@@ -85,9 +85,8 @@ end
 #[test]
 fn clock_capabilities_are_opt_in_and_support_deterministic_fixed_replay() {
     let src = r#"
-effect Clock-Now
-effect Clock-Monotonic
-(Clock-Now (), Clock-Monotonic ())
+use std.os.{ clock-now, clock-monotonic }
+(clock-now (), clock-monotonic ())
 "#;
     // Denied by default on sandbox.
     assert!(Host::sandbox(100_000).eval_str(src).is_err());

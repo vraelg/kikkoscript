@@ -302,6 +302,7 @@ flush ()
     let mut exit_out = Vec::new();
     let exit_err = Host::sandbox(500_000)
         .with_io(&mut exit_out)
+        .with_exit()
         .eval_str(
             r#"
 use std.io.{ println, exit }
@@ -331,11 +332,13 @@ end
     );
 
     let neg_err = Host::sandbox(500_000)
+        .with_exit()
         .eval_str("use std.io.{ exit }\nexit (-1)")
         .expect_err("exit -1 must normalize to non-zero Exit(1)");
     assert!(matches!(neg_err, HostError::Exit(1)));
 
     let zero_err = Host::sandbox(500_000)
+        .with_exit()
         .eval_str("use std.io.{ exit }\nexit 0")
         .expect_err("exit 0 must return HostError::Exit(0)");
     assert!(matches!(zero_err, HostError::Exit(0)));
@@ -398,6 +401,7 @@ prog-ok = render-progress 4 2 4 == "[██░░] 50%"
         ],
     );
     let err = Host::sandbox(1_000_000)
+        .with_exit()
         .with_term_driver(Box::new(&mut driver))
         .eval_str(
             r#"

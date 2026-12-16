@@ -509,6 +509,7 @@ impl<A: Inject, B: Inject, C: Inject, D: Inject> Inject for (A, B, C, D) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     #[test]
     fn inject_round_trips_collections_options_results_and_tuples() {

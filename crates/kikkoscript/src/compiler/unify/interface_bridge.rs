@@ -64,6 +64,7 @@ pub(crate) struct ExternalCheckOptions<'a> {
     pub global_tys: &'a BTreeMap<String, Ty>,
     pub host_effect_sigs: &'a BTreeMap<String, (Ty, Ty)>,
     pub external_deps: &'a [ExternalDep<'a>],
+    pub has_synthetic_outer_lambda: bool,
     pub enable_side_table: bool,
     pub extract_module: Option<ExtractModuleSpec>,
 }
@@ -277,6 +278,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         external_deps: &[ExternalDep<'_>],
+        has_synthetic_outer_lambda: bool,
     ) -> (
         Result<InferredType, Syntax>,
         HashMap<UniqueSymbol, Scheme>,
@@ -287,6 +289,7 @@ impl Unifier {
             global_tys: &BTreeMap::new(),
             host_effect_sigs: &BTreeMap::new(),
             external_deps,
+            has_synthetic_outer_lambda,
             enable_side_table: true,
             extract_module: None,
         };
@@ -342,10 +345,7 @@ impl Unifier {
         }
         let mut bound_dep_params: HashSet<String> = HashSet::new();
 
-        let has_wrapper = !opts.global_tys.is_empty()
-            || !opts.external_deps.is_empty()
-            || opts.extract_module.is_some();
-        let target = if has_wrapper {
+        let target = if opts.has_synthetic_outer_lambda {
             if let SST::ScopedLambda(outer) = &sst.item {
                 let mut param_syms = Vec::new();
                 collect_wrapper_param_syms(&outer.arg.item, &mut param_syms);
@@ -672,6 +672,7 @@ impl Unifier {
             schemes,
             traits,
             nested,
+            is_pure_init: iface.is_pure_init,
         }
     }
 
@@ -683,6 +684,24 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         for (tname, (ptdef, ctors)) in &iface.type_exports {
+            if root_sym.is_none()
+                && matches!(
+                    ptdef,
+                    PortableTypeDef::Contract { .. }
+                        | PortableTypeDef::Record(PortableRecordDef {
+                            contract_field_name: Some(_),
+                            ..
+                        })
+                )
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Internal compiler error: missing runtime module binding for contract type `{}`",
+                        tname
+                    ),
+                    span,
+                ));
+            }
             let tdef = TypeDef::from_portable(ptdef, root_sym, &[]);
             self.type_defs.insert(tname.clone(), tdef);
             for (ctor, adt) in ctors {
@@ -695,6 +714,12 @@ impl Unifier {
         }
         for (tname, tdef) in &exports.traits.traits {
             self.trait_defs.insert(tname.clone(), tdef.clone());
+        }
+        if root_sym.is_none() && !exports.traits.impls.is_empty() {
+            return Err(Syntax::error(
+                "Internal compiler error: missing runtime module binding for external trait `impl` dictionary",
+                span,
+            ));
         }
         for imp in &exports.traits.impls {
             let same_origin = self.impl_defs.iter().any(|e| {
@@ -897,7 +922,7 @@ impl Unifier {
             effect_exports,
             effect_aliases: BTreeMap::new(),
             nested,
-            is_pure_init: true,
+            is_pure_init: exports.is_pure_init,
             is_builtin_std,
         }
     }

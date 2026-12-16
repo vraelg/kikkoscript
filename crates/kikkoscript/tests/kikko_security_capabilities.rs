@@ -85,6 +85,7 @@ fn exec_proc_shell_free_argv_stdin_stderr_clean_env_cwd_timeout_and_forbid_shell
 
     // 1. Binary stdin -> stdout roundtrip + sha256-hex + non-zero exit + stderr capture.
     let mut host = Host::new()
+        .with_exec_env_allowlist(["KIKKO_TOKEN"])
         .with_exec_proc_allowlist([&cat, &env_bin, &pwd_bin, &false_bin, &ls_bin])
         .with_value("cat-bin", cat.clone())
         .with_value("env-bin", env_bin.clone())
@@ -581,7 +582,7 @@ end
         .with_tcp_allowlist(["127.0.0.1"])
         .with_forbid_net();
     let net_err = net_blocked
-        .eval_str("effect Tcp-Open\nTcp-Open (Tcp-Target { host = \"127.0.0.1\", port = 80 })")
+        .eval_str("use std.net.{ tcp-open }\ntcp-open \"127.0.0.1\" 80")
         .expect_err("with_forbid_net must block Tcp-Open");
     assert!(
         net_err.to_string().contains("Network access (Tcp-Open) is explicitly forbidden"),

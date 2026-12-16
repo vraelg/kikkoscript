@@ -9,8 +9,7 @@
 use std.concurrency.{ scope, fork, await, yield }
 use std.json.{ stringify }
 use std.net.{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }
-
-effect Clock-Monotonic
+use std.os.{ clock-monotonic }
 
 record Health-Result = {
     name :: String,
@@ -37,13 +36,13 @@ read-response = s sock acc attempts ->
     end
 
 probe-endpoint = s target -> do
-    t0 = Clock-Monotonic ()
+    t0 = clock-monotonic ()
     match Tcp-Open (Tcp-Target { host = target.host, port = target.port }) do
         | Err msg -> Health-Result {
             name = target.name,
             ok = False,
             body = msg,
-            elapsed-ms = Clock-Monotonic () - t0,
+            elapsed-ms = clock-monotonic () - t0,
         }
         | Ok sock -> do
             defer do Tcp-Close sock end
@@ -53,7 +52,7 @@ probe-endpoint = s target -> do
                 name = target.name,
                 ok = str-contains "PONG" body,
                 body = str-trim body,
-                elapsed-ms = Clock-Monotonic () - t0,
+                elapsed-ms = clock-monotonic () - t0,
             }
         end
     end

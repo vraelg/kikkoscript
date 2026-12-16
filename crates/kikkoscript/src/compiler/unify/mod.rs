@@ -140,6 +140,7 @@ struct ModuleExports {
     pub schemes: HashMap<String, Scheme>,
     pub traits: ModuleTraitExports,
     pub nested: HashMap<String, ModuleExports>,
+    pub is_pure_init: bool,
 }
 
 /// Per-imported-module substitution context preserving sharing of unquantified
@@ -325,6 +326,10 @@ pub struct Unifier {
     in_root_block: bool,
     /// Named algebraic data types and transparent type aliases declared via `type`.
     type_defs: HashMap<String, TypeDef>,
+    /// Stack of type names declared inside each active `mod do ... end` body so
+    /// opaque sealing and private-type restoration remain exact even when a
+    /// module shadows a prelude or outer-scope type name (`Option`, `Result`, etc.).
+    local_declared_types_stack: Vec<HashSet<String>>,
     /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
     ctor_to_adt: HashMap<String, String>,
     /// Guard depth for transparent `type` alias expansion to catch cyclic aliases.
@@ -454,6 +459,7 @@ impl Unifier {
             effect_scope_stack: Vec::new(),
             in_root_block: true,
             type_defs: HashMap::new(),
+            local_declared_types_stack: Vec::new(),
             ctor_to_adt: HashMap::new(),
             alias_depth: 0,
             resolve_type_budget: MAX_TYPE_EXPR_NODES,

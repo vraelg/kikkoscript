@@ -74,16 +74,30 @@ impl HostBytecode {
     }
 
     /// Serializes this verified [`HostBytecode`] (including its sorted
-    /// `expected_globals` fingerprint) into deterministic `.kkb` v1 bytes with
+    /// `expected_globals` fingerprint) into deterministic `.kkb` v2 bytes with
     /// a 32-byte FIPS 180-4 SHA-256 integrity trailer.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         crate::common::bytecode::encode_host_bytecode(&self.lambda, &self.expected_globals)
     }
 
-    /// Decodes, SHA-256 verifies, and runs full bytecode/CFG verification
-    /// (`Lambda::verify_detailed`) on `.kkb` v1 bytes into a [`HostBytecode`].
+    /// Decodes, SHA-256 verifies, remaps generative user effect IDs, and runs
+    /// full bytecode/CFG verification (`Lambda::verify_detailed`) on `.kkb` v2
+    /// bytes into a [`HostBytecode`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let (lambda, expected_globals) = crate::common::bytecode::decode_host_bytecode(bytes)?;
+        Ok(HostBytecode {
+            lambda,
+            expected_globals,
+        })
+    }
+
+    /// Like [`HostBytecode::from_bytes`], additionally rejecting any reserved
+    /// built-in `std.*` [`EffectId`](crate::common::effect::EffectId) (`< 100`,
+    /// other than core `Condition` / `Warning`) so untrusted `.kkb` payloads
+    /// cannot forge authenticated host capability tokens.
+    pub fn from_bytes_untrusted(bytes: &[u8]) -> Result<Self, String> {
+        let (lambda, expected_globals) =
+            crate::common::bytecode::decode_host_bytecode_untrusted(bytes)?;
         Ok(HostBytecode {
             lambda,
             expected_globals,

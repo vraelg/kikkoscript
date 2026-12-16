@@ -242,6 +242,7 @@ assert-eq (false-ok and ls-stderr and cat-ok and sh-denied and cwd-denied and ld
             "--forbid-shell",
             &format!("--ro-dir=work={}", dir.display()),
             &format!("--allow-exec={}", allow_list),
+            "--allow-exec-env=KIKKO_ONLY",
         ])
         .arg(&script)
         .output()
@@ -441,7 +442,7 @@ fn forbid_net_blocks_tcp_and_prevents_git_dependency_fetching_offline() {
     let tcp_script = base.join("tcp.kk");
     fs::write(
         &tcp_script,
-        "effect Tcp-Open\nTcp-Open (Tcp-Target { host = \"127.0.0.1\", port = 80 })",
+        "use std.net.{ tcp-open }\ntcp-open \"127.0.0.1\" 80",
     )
     .unwrap();
     let out = Command::new(kk_bin())

@@ -534,20 +534,7 @@ pub struct ParMap(pub (Data, alloc::vec::Vec<Data>));
 #[cfg(feature = "std")]
 pub const MAX_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Runs `cmd` with piped stdout/stderr drained concurrently (avoiding POSIX
-/// pipe-buffer deadlocks when a child fills stderr before closing stdout) and
-/// capped at `max_bytes` each so runaway subprocesses cannot exhaust host memory.
-#[cfg(feature = "std")]
-pub(crate) fn run_command_bounded(
-    cmd: &mut std::process::Command,
-    label: &str,
-    max_bytes: usize,
-) -> Result<String, String> {
-    run_command_bounded_with_timeout(cmd, label, max_bytes, None)
-}
-
-/// Like [`run_command_bounded`], additionally enforcing an optional wall-clock
-/// `timeout` (killing the child promptly if it exceeds the deadline).
+/// RAII guard killing and reaping a spawned child on early return or panic.
 #[cfg(feature = "std")]
 struct ChildGuard(Option<std::process::Child>);
 
@@ -914,69 +901,157 @@ pub(crate) fn run_proc_bounded_with_timeout(
     })
 }
 
-/// Handles `Exec-Shell` (via `/bin/sh -c`), `Exec` (direct argv, zero shell),
-/// and `Exec-Proc` (backtick / structured shell-free subprocesses) when a `std`
-/// host or CLI session explicitly grants subprocess capability.
+/// Handles authenticated built-in `Exec-Shell` (via `/bin/sh -c`), `Exec`
+/// (direct argv, zero shell), and `Exec-Proc` (backtick / structured shell-free
+/// subprocesses) when a `std` host or CLI session explicitly grants subprocess
+/// capability.
+///
+/// Security notes:
+/// - All handlers require authenticated reserved built-in [`EffectId`]s
+///   (`EXEC_SHELL_EFFECT_ID`, `EXEC_EFFECT_ID`, `EXEC_PROC_EFFECT_ID`).
+/// - Child environments are cleared (`env_clear`), NUL bytes and symlinked
+///   `cwd` values are rejected, forbidden env keys (`is_forbidden_exec_env_key`)
+///   are denied, and a default 30-second timeout applies.
+/// - Because this crate enforces `#![forbid(unsafe_code)]`, `Child::kill()`
+///   terminates only the direct child PID; detached grandchild processes holding
+///   inherited stdio descriptors are not killed across process groups.
 #[cfg(feature = "std")]
 pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
+    use crate::common::effect as eff_ids;
     use crate::common::Inject as _;
-    use std::process::Command;
+    use std::{fs, path::Path, process::Command, time::Duration};
 
-    if let Some(ExecShell(cmd)) = effect.matches::<ExecShell>() {
+    const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
+    const MAX_GUEST_TIMEOUT_MS: u64 = 600_000;
+
+    if let Some(ExecShell(cmd)) = effect.matches_builtin::<ExecShell>(eff_ids::EXEC_SHELL_EFFECT_ID)
+    {
+        if cmd.bytes().any(|b| b == 0) {
+            return Some(Err("Exec-Shell command contains NUL byte".to_string()));
+        }
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(&cmd);
+        c.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            c.env("PATH", path);
+        }
         return Some(
-            run_command_bounded(&mut c, &format!("Exec-Shell `{}`", cmd), MAX_EXEC_OUTPUT_BYTES)
-                .map(Data::string),
+            run_command_bounded_with_timeout(
+                &mut c,
+                &format!("Exec-Shell `{}`", cmd),
+                MAX_EXEC_OUTPUT_BYTES,
+                Some(DEFAULT_SHELL_TIMEOUT),
+            )
+            .map(Data::string),
         );
     }
 
-    if let Some(Exec(argv)) = effect.matches::<Exec>() {
+    if let Some(Exec(argv)) = effect.matches_builtin::<Exec>(eff_ids::EXEC_EFFECT_ID) {
         let Some((prog, args)) = argv.split_first() else {
-            return Some(Err("Exec expects a non-empty argv list `[program, ...]`".to_string()));
+            return Some(Err(
+                "Exec expects a non-empty argv list `[program, ...]`".to_string(),
+            ));
         };
+        if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+            return Some(Err("Exec argv contains NUL byte".to_string()));
+        }
         let mut c = Command::new(prog);
         c.args(args);
+        c.env_clear();
         return Some(
-            run_command_bounded(&mut c, &format!("Exec `{}`", prog), MAX_EXEC_OUTPUT_BYTES)
-                .map(Data::string),
+            run_command_bounded_with_timeout(
+                &mut c,
+                &format!("Exec `{}`", prog),
+                MAX_EXEC_OUTPUT_BYTES,
+                Some(DEFAULT_SHELL_TIMEOUT),
+            )
+            .map(Data::string),
         );
     }
 
-    if let Some(req) =
-        effect.matches_builtin::<ExecProc>(crate::common::effect::EXEC_PROC_EFFECT_ID)
-    {
-        let res = match req.argv.split_first() {
-            None => Err(ProcError::Denied(
-                "Exec-Proc expects a non-empty argv list `[program, ...]`".to_string(),
-            )),
-            Some((prog, args)) => {
-                if prog.is_empty() || prog.contains('\0') {
-                    Err(ProcError::Denied(
-                        "Exec-Proc program name cannot be empty or contain NUL".to_string(),
-                    ))
-                } else {
-                    let mut c = Command::new(prog);
-                    c.args(args);
-                    if let Some(ref cwd) = req.cwd {
-                        c.current_dir(cwd);
+    if let Some(req) = effect.matches_builtin::<ExecProc>(eff_ids::EXEC_PROC_EFFECT_ID) {
+        let res = (|| -> Result<ProcOutput, ProcError> {
+            let Some((prog, args)) = req.argv.split_first() else {
+                return Err(ProcError::Denied(
+                    "Exec-Proc expects a non-empty argv list `[program, ...]`".to_string(),
+                ));
+            };
+            if prog.is_empty() || req.argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+                return Err(ProcError::Denied(
+                    "Exec-Proc argv cannot be empty or contain NUL bytes".to_string(),
+                ));
+            }
+            let mut c = Command::new(prog);
+            c.args(args);
+            if let Some(ref cwd) = req.cwd {
+                if cwd.bytes().any(|b| b == 0) {
+                    return Err(ProcError::Denied(
+                        "Exec-Proc cwd contains NUL byte".to_string(),
+                    ));
+                }
+                let cwd_path = Path::new(cwd);
+                let lmeta = fs::symlink_metadata(cwd_path).map_err(|err| {
+                    ProcError::SpawnFailed(format!("Exec-Proc cwd '{}' unavailable: {}", cwd, err))
+                })?;
+                if lmeta.file_type().is_symlink() {
+                    return Err(ProcError::Denied(format!(
+                        "Exec-Proc cwd '{}' cannot be a symlink",
+                        cwd
+                    )));
+                }
+                if !lmeta.file_type().is_dir() {
+                    return Err(ProcError::SpawnFailed(format!(
+                        "Exec-Proc cwd '{}' is not a directory",
+                        cwd
+                    )));
+                }
+                let canon_cwd = fs::canonicalize(cwd_path).map_err(|err| {
+                    ProcError::SpawnFailed(format!("Exec-Proc cwd '{}' unavailable: {}", cwd, err))
+                })?;
+                c.current_dir(canon_cwd);
+            }
+            c.env_clear();
+            if let Some(ref env_map) = req.env {
+                for (k, v) in env_map {
+                    if k.is_empty()
+                        || k.contains('=')
+                        || k.bytes().any(|b| b == 0)
+                        || v.bytes().any(|b| b == 0)
+                    {
+                        return Err(ProcError::Denied(format!(
+                            "Exec-Proc env entry '{}' is invalid",
+                            k
+                        )));
                     }
-                    if let Some(ref env_map) = req.env {
-                        c.env_clear();
-                        for (k, v) in env_map {
-                            c.env(k, v);
-                        }
+                    if crate::host::is_forbidden_exec_env_key(k) {
+                        return Err(ProcError::Denied(format!(
+                            "Exec-Proc env key '{}' is forbidden by security policy",
+                            k
+                        )));
                     }
-                    run_proc_bounded_with_timeout(
-                        &mut c,
-                        &format!("Exec-Proc `{}`", prog),
-                        &req.stdin.0,
-                        MAX_EXEC_OUTPUT_BYTES,
-                        None,
-                    )
+                    c.env(k, v);
                 }
             }
-        };
+            let effective_timeout = match req.timeout_ms {
+                Some(ms) if ms <= 0 => {
+                    return Err(ProcError::Denied(
+                        "Exec-Proc timeout-ms must be positive".to_string(),
+                    ));
+                }
+                Some(ms) => Some(
+                    Duration::from_millis((ms as u64).min(MAX_GUEST_TIMEOUT_MS))
+                        .min(DEFAULT_SHELL_TIMEOUT),
+                ),
+                None => Some(DEFAULT_SHELL_TIMEOUT),
+            };
+            run_proc_bounded_with_timeout(
+                &mut c,
+                &format!("Exec-Proc `{}`", prog),
+                &req.stdin.0,
+                MAX_EXEC_OUTPUT_BYTES,
+                effective_timeout,
+            )
+        })();
         return Some(Ok(Result::<ProcOutput, ProcError>::serialize(res)));
     }
 

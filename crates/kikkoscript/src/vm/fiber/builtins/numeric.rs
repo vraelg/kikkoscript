@@ -255,6 +255,7 @@ impl Fiber {
             },
             Builtin::ParseInt => {
                 let s = expect_str_ref(span, &arg, "parse-int")?;
+                self.charge_work_steps(s.len())?;
                 match s.trim().parse::<i64>() {
                     Ok(n) => Ok(Data::label("Ok", Data::Integer(n))),
                     Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
@@ -262,6 +263,7 @@ impl Fiber {
             }
             Builtin::ParseFloat => {
                 let s = expect_str_ref(span, &arg, "parse-float")?;
+                self.charge_work_steps(s.len())?;
                 match s.trim().parse::<f64>() {
                     Ok(f) if f.is_finite() => Ok(Data::label("Ok", Data::Float(f))),
                     Ok(_) => Ok(Data::label(

@@ -385,6 +385,8 @@ impl Fiber {
                 ))
             }
         };
+        self.validate_unary_closure(&dispatch, "restart dispatch")?;
+        self.validate_unary_closure(&body_thunk, "restart body thunk")?;
         self.next();
         let base_frame = self.stack.frame_depth() - 1;
         self.prompts.push(Prompt {
@@ -420,6 +422,8 @@ impl Fiber {
                 ))
             }
         };
+        self.validate_unary_closure(&dispatch, "handler dispatch")?;
+        self.validate_unary_closure(&body_thunk, "handler body thunk")?;
         let span = self.current_span();
 
         self.next();
@@ -507,8 +511,33 @@ impl Fiber {
 
     /// Transitions this fiber into calling a unary `fun(arg)` (e.g. handler /
     /// restart / defer thunks), reusing the current frame when `tail_locals`
-    /// is `Some(locals)`. Expects `self.ip` to already point past the invoking
-    /// opcode.
+    /// Validates that `fun` is a callable unary closure (`arity > 0` and
+    /// `arity == 1 + partial_args.len()`), preventing crafted `.kkb` bytecode
+    /// from entering an `arity == 0` root lambda or multi-arg lambda via
+    /// `Handler`, `Restart`, or `Defer`.
+    #[inline]
+    fn validate_unary_closure(&self, fun: &Closure, role: &str) -> Result<(), Trace> {
+        let arity = fun.lambda.arity as usize;
+        let expected = fun.partial_args.len().saturating_add(1);
+        if arity == 0 || arity != expected {
+            return Err(Trace::error(
+                "Bytecode",
+                &format!(
+                    "Invalid {} closure arity: expected 1 remaining argument, found lambda arity {} with {} partial argument(s)",
+                    role,
+                    arity,
+                    fun.partial_args.len()
+                ),
+                vec![self.current_span()],
+            ));
+        }
+        Ok(())
+    }
+
+    /// Transitions this fiber into calling `fun` with `arg`, either pushing a
+    /// new call frame (`tail_locals == None`) or reusing the current frame in
+    /// place (`tail_locals == Some(locals)`). Expects `self.ip` to already point
+    /// past the invoking opcode.
     #[inline]
     pub(super) fn enter_closure(
         &mut self,
@@ -516,6 +545,7 @@ impl Fiber {
         arg: Data,
         tail_locals: Option<usize>,
     ) -> Result<(), Trace> {
+        self.validate_unary_closure(&fun, "callback")?;
         let partial = mem::take(&mut fun.partial_args);
         if let Some(locals) = tail_locals {
             self.stack.discard(locals);
@@ -1007,6 +1037,7 @@ impl Fiber {
                             callee = rhs;
                         }
                         Data::Set(set) => {
+                            self.charge_collection_key(&lhs, set.0.len())?;
                             let res = Data::Boolean(set.0.contains(&lhs));
                             if n == 1 {
                                 self.stack.push_data(res);
@@ -1019,6 +1050,7 @@ impl Fiber {
                             argc -= 1;
                         }
                         Data::Map(map) => {
+                            self.charge_collection_key(&lhs, map.0.len())?;
                             let res = Data::Boolean(map.0.contains_key(&lhs));
                             if n == 1 {
                                 self.stack.push_data(res);
@@ -1096,7 +1128,19 @@ impl Fiber {
                 Data::PartialBuiltin(pb) => {
                     let (builtin, mut args, cloned) = pb.into_parts();
                     let arity = builtin.arity();
-                    let need = arity.saturating_sub(args.len());
+                    if args.len() >= arity {
+                        return Err(Trace::error(
+                            "Bytecode",
+                            &format!(
+                                "Malformed PartialBuiltin `{:?}` with {} pre-applied args for arity {}",
+                                builtin,
+                                args.len(),
+                                arity
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    }
+                    let need = arity - args.len();
                     if n < need {
                         for _ in 0..n {
                             args.push(self.stack.pop_data());
@@ -1139,6 +1183,8 @@ impl Fiber {
                             restart_name,
                             restart_arg,
                             ip_advance,
+                            (n - need) as u8,
+                            static_tail_locals,
                         );
                     }
                     if builtin == crate::common::data::Builtin::TryRestart {
@@ -1188,6 +1234,8 @@ impl Fiber {
                             restart_name,
                             restart_arg,
                             ip_advance,
+                            (n - need) as u8,
+                            static_tail_locals,
                         );
                     }
                     match self.call_builtin_tick(builtin, Data::tuple(args))? {
@@ -1342,6 +1390,8 @@ impl Fiber {
                         restart_name,
                         restart_arg,
                         ip_advance,
+                        argc - 1,
+                        static_tail_locals,
                     );
                 }
                 Data::RestartChecker(names) => {
@@ -1429,6 +1479,7 @@ impl Fiber {
                         ));
                     };
                     let key = Data::Keyword(kw);
+                    self.charge_collection_key(&key, m.0.len())?;
                     let res = match m.0.get(&key) {
                         Some(v) => Data::label("Some", v.clone()),
                         None => Data::label("None", Data::Unit),
@@ -1445,6 +1496,7 @@ impl Fiber {
                 }
                 Data::Set(set) => {
                     let arg = self.stack.pop_data();
+                    self.charge_collection_key(&arg, set.0.len())?;
                     let res = Data::Boolean(set.0.contains(&arg));
                     if n == 1 {
                         self.stack.push_data(res);
@@ -1547,6 +1599,7 @@ impl Fiber {
                 ))
             }
         };
+        self.validate_unary_closure(&closure, "defer cleanup")?;
         self.charge_bytes(core::mem::size_of::<(Closure, crate::common::span::Span)>())?;
         let span = self.current_span();
         self.frame_exit_for_current_mut()
@@ -1668,6 +1721,8 @@ impl Fiber {
         restart_name: String,
         restart_arg: Data,
         ip_advance: usize,
+        extra_argc: u8,
+        static_tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
         let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
             Trace::error(
@@ -1682,6 +1737,17 @@ impl Fiber {
 
         self.clear_current_owned_cont(&handle);
         self.ip += ip_advance;
+
+        if extra_argc > 0 {
+            let cur_frame = self.stack.frame_depth() - 1;
+            self.prompts.push(Prompt {
+                base_frame: cur_frame,
+                kind: PromptKind::OverApply {
+                    remaining_argc: extra_argc,
+                    tail_locals: static_tail_locals,
+                },
+            });
+        }
 
         if let Some(locals) = self.tail_resumptive_locals() {
             self.stack.discard(locals);

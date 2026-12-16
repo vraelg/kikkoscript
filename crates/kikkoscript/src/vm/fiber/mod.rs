@@ -1547,28 +1547,48 @@ impl Fiber {
                 match self.step() {
                     Ok(Tick::Continue) => {}
                     Ok(Tick::Yield(effect)) => {
-                        let start = self.prompts.len();
-                        match self.dispatch_yield(effect, start) {
-                            Ok(Tick::Continue) => {}
-                            Ok(Tick::Yield(escaped)) => {
-                                if escaped.is_warning() {
-                                    // Warnings auto-resume with `()` in pure workers;
-                                    // re-arm any declined inner prompts before resuming.
-                                    self.rearm_declined_prompts();
-                                    self.stack.push_data(Data::Unit);
-                                } else {
-                                    step_error = Some(self.build_unhandled_effect_trace(&escaped));
+                        let mut pending = effect;
+                        loop {
+                            let start = self.prompts.len();
+                            match self.dispatch_yield(pending, start) {
+                                Ok(Tick::Continue) => break,
+                                Ok(Tick::Yield(escaped)) => {
+                                    if escaped.is_warning() {
+                                        // Warnings auto-resume with `()` in pure workers;
+                                        // re-arm declined prompts and honor `OverApply` prompts.
+                                        self.rearm_declined_prompts();
+                                        match self.deliver_resume_value(Data::Unit) {
+                                            Ok(Tick::Continue) => break,
+                                            Ok(Tick::Done(val)) => {
+                                                refund_steps(&mut self);
+                                                return Ok(val);
+                                            }
+                                            Ok(Tick::Yield(next_eff)) => {
+                                                pending = next_eff;
+                                            }
+                                            Err(trace) => {
+                                                step_error = Some(trace);
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        step_error =
+                                            Some(self.build_unhandled_effect_trace(&escaped));
+                                        break;
+                                    }
+                                }
+                                Ok(Tick::Done(val)) => {
+                                    refund_steps(&mut self);
+                                    return Ok(val);
+                                }
+                                Err(trace) => {
+                                    step_error = Some(trace);
                                     break;
                                 }
                             }
-                            Ok(Tick::Done(val)) => {
-                                refund_steps(&mut self);
-                                return Ok(val);
-                            }
-                            Err(trace) => {
-                                step_error = Some(trace);
-                                break;
-                            }
+                        }
+                        if step_error.is_some() {
+                            break;
                         }
                     }
                     Ok(Tick::Done(val)) => {
@@ -1933,337 +1953,315 @@ impl Drop for Fiber {
             Container(ContainerKey),
         }
 
-        // Walk every cell in `S` under a brief non-nested borrow of that single
-        // cell's value, never locking a second cell while one is locked.
-        let cell_ids: Vec<usize> = cells.keys().copied().collect();
-        for cid in cell_ids {
-            let guard = lock_unpoisoned(&cells[&cid].slot);
-            let Some(root_val) = guard.as_ref() else {
-                continue;
-            };
-            let mut work: Vec<(Owner, &Data)> = vec![(Owner::Cell(cid), root_val)];
-            let mut rec_work: Vec<(Owner, Arc<crate::common::closure::RecGroup>)> = Vec::new();
-            let mut rec_pending_clones: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut rec_work: Vec<(Owner, Arc<crate::common::closure::RecGroup>)> = Vec::new();
+        let mut rec_pending_clones: BTreeMap<usize, usize> = BTreeMap::new();
 
-            loop {
-                while let Some((owner, node)) = work.pop() {
-                    match node {
-                        Data::Label(lbl) => {
-                            work.push((owner, &lbl.1));
-                        }
-                        Data::Tuple(t) => {
-                            let key = ContainerKey(1, Arc::as_ptr(&t.0) as usize);
-                            let sc = Arc::strong_count(&t.0);
-                            match owner {
-                                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                                Owner::Container(p) => {
-                                    if let Some(info) = containers.get_mut(&p) {
-                                        info.child_containers.push(key);
-                                    }
-                                }
-                            }
-                            if let Some(info) = containers.get_mut(&key) {
-                                info.seen_refs += 1;
-                            } else {
-                                containers.insert(
-                                    key,
-                                    ContainerInfo {
-                                        strong_count: sc,
-                                        seen_refs: 1,
-                                        direct_cells: Vec::new(),
-                                        child_containers: Vec::new(),
-                                        force_live: false,
-                                    },
-                                );
-                                for item in t.iter() {
-                                    work.push((Owner::Container(key), item));
+        let walk_borrowed = |work: &mut Vec<(Owner, &Data)>,
+                             internal_cell_refs: &mut BTreeMap<usize, usize>,
+                             cell_direct_cells: &mut BTreeMap<usize, Vec<usize>>,
+                             cell_containers: &mut BTreeMap<usize, Vec<ContainerKey>>,
+                             containers: &mut BTreeMap<ContainerKey, ContainerInfo>,
+                             live_cells: &mut BTreeSet<usize>,
+                             rec_work: &mut Vec<(Owner, Arc<crate::common::closure::RecGroup>)>,
+                             rec_pending_clones: &mut BTreeMap<usize, usize>| {
+            while let Some((owner, node)) = work.pop() {
+                match node {
+                    Data::Label(lbl) => {
+                        work.push((owner, &lbl.1));
+                    }
+                    Data::Tuple(t) => {
+                        let key = ContainerKey(1, Arc::as_ptr(&t.0) as usize);
+                        let sc = Arc::strong_count(&t.0);
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
                                 }
                             }
                         }
-                        Data::List(ls) => {
-                            let key = ContainerKey(2, ls.backing_ptr());
-                            let sc = ls.strong_count();
-                            match owner {
-                                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                                Owner::Container(p) => {
-                                    if let Some(info) = containers.get_mut(&p) {
-                                        info.child_containers.push(key);
-                                    }
-                                }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for item in t.iter() {
+                                work.push((Owner::Container(key), item));
                             }
-                            if let Some(info) = containers.get_mut(&key) {
-                                info.seen_refs += 1;
-                            } else {
-                                containers.insert(
-                                    key,
-                                    ContainerInfo {
-                                        strong_count: sc,
-                                        seen_refs: 1,
-                                        direct_cells: Vec::new(),
-                                        child_containers: Vec::new(),
-                                        force_live: false,
-                                    },
-                                );
-                                for item in ls.backing_slice() {
-                                    work.push((Owner::Container(key), item));
+                        }
+                    }
+                    Data::List(ls) => {
+                        let key = ContainerKey(2, ls.backing_ptr());
+                        let sc = ls.strong_count();
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
                                 }
                             }
                         }
-                        Data::Record(rec) => {
-                            let key = ContainerKey(3, Arc::as_ptr(rec) as usize);
-                            let sc = Arc::strong_count(rec);
-                            match owner {
-                                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                                Owner::Container(p) => {
-                                    if let Some(info) = containers.get_mut(&p) {
-                                        info.child_containers.push(key);
-                                    }
-                                }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for item in ls.backing_slice() {
+                                work.push((Owner::Container(key), item));
                             }
-                            if let Some(info) = containers.get_mut(&key) {
-                                info.seen_refs += 1;
-                            } else {
-                                containers.insert(
-                                    key,
-                                    ContainerInfo {
-                                        strong_count: sc,
-                                        seen_refs: 1,
-                                        direct_cells: Vec::new(),
-                                        child_containers: Vec::new(),
-                                        force_live: false,
-                                    },
-                                );
-                                for (_, v) in rec.iter() {
-                                    work.push((Owner::Container(key), v));
+                        }
+                    }
+                    Data::Record(rec) => {
+                        let key = ContainerKey(3, Arc::as_ptr(rec) as usize);
+                        let sc = Arc::strong_count(rec);
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
                                 }
                             }
                         }
-                        Data::Map(m) => {
-                            let key = ContainerKey(4, Arc::as_ptr(&m.0) as usize);
-                            let sc = m.strong_count();
-                            match owner {
-                                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                                Owner::Container(p) => {
-                                    if let Some(info) = containers.get_mut(&p) {
-                                        info.child_containers.push(key);
-                                    }
-                                }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for (_, v) in rec.iter() {
+                                work.push((Owner::Container(key), v));
                             }
-                            if let Some(info) = containers.get_mut(&key) {
-                                info.seen_refs += 1;
-                            } else {
-                                containers.insert(
-                                    key,
-                                    ContainerInfo {
-                                        strong_count: sc,
-                                        seen_refs: 1,
-                                        direct_cells: Vec::new(),
-                                        child_containers: Vec::new(),
-                                        force_live: false,
-                                    },
-                                );
-                                for (k, v) in m.iter() {
-                                    work.push((Owner::Container(key), k));
-                                    work.push((Owner::Container(key), v));
+                        }
+                    }
+                    Data::Map(m) => {
+                        let key = ContainerKey(4, Arc::as_ptr(&m.0) as usize);
+                        let sc = m.strong_count();
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
                                 }
                             }
                         }
-                        Data::Set(s) => {
-                            let key = ContainerKey(5, Arc::as_ptr(&s.0) as usize);
-                            let sc = s.strong_count();
-                            match owner {
-                                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                                Owner::Container(p) => {
-                                    if let Some(info) = containers.get_mut(&p) {
-                                        info.child_containers.push(key);
-                                    }
-                                }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for (k, v) in m.iter() {
+                                work.push((Owner::Container(key), k));
+                                work.push((Owner::Container(key), v));
                             }
-                            if let Some(info) = containers.get_mut(&key) {
-                                info.seen_refs += 1;
-                            } else {
-                                containers.insert(
-                                    key,
-                                    ContainerInfo {
-                                        strong_count: sc,
-                                        seen_refs: 1,
-                                        direct_cells: Vec::new(),
-                                        child_containers: Vec::new(),
-                                        force_live: false,
-                                    },
-                                );
-                                for item in s.iter() {
-                                    work.push((Owner::Container(key), item));
+                        }
+                    }
+                    Data::Set(s) => {
+                        let key = ContainerKey(5, Arc::as_ptr(&s.0) as usize);
+                        let sc = s.strong_count();
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
                                 }
                             }
                         }
-                        Data::PartialBuiltin(pb) => {
-                            let key = ContainerKey(6, Arc::as_ptr(&pb.0) as usize);
-                            let sc = Arc::strong_count(&pb.0);
-                            match owner {
-                                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                                Owner::Container(p) => {
-                                    if let Some(info) = containers.get_mut(&p) {
-                                        info.child_containers.push(key);
-                                    }
-                                }
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for item in s.iter() {
+                                work.push((Owner::Container(key), item));
                             }
-                            if let Some(info) = containers.get_mut(&key) {
-                                info.seen_refs += 1;
-                            } else {
-                                containers.insert(
-                                    key,
-                                    ContainerInfo {
-                                        strong_count: sc,
-                                        seen_refs: 1,
-                                        direct_cells: Vec::new(),
-                                        child_containers: Vec::new(),
-                                        force_live: false,
-                                    },
-                                );
-                                for item in &pb.0.args {
-                                    work.push((Owner::Container(key), item));
+                        }
+                    }
+                    Data::PartialBuiltin(pb) => {
+                        let key = ContainerKey(6, Arc::as_ptr(&pb.0) as usize);
+                        let sc = Arc::strong_count(&pb.0);
+                        match owner {
+                            Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                            Owner::Container(p) => {
+                                if let Some(info) = containers.get_mut(&p) {
+                                    info.child_containers.push(key);
                                 }
                             }
                         }
-                        Data::Closure(c) => {
-                            for arg in &c.partial_args {
-                                work.push((owner, arg));
+                        if let Some(info) = containers.get_mut(&key) {
+                            info.seen_refs += 1;
+                        } else {
+                            containers.insert(
+                                key,
+                                ContainerInfo {
+                                    strong_count: sc,
+                                    seen_refs: 1,
+                                    direct_cells: Vec::new(),
+                                    child_containers: Vec::new(),
+                                    force_live: false,
+                                },
+                            );
+                            for item in &pb.0.args {
+                                work.push((Owner::Container(key), item));
                             }
-                            for up in &c.captures {
-                                if let Upvalue::Strong(target_cell) = up {
-                                    let tid = Arc::as_ptr(target_cell) as usize;
-                                    if cells.contains_key(&tid) {
-                                        *internal_cell_refs.entry(tid).or_insert(0) += 1;
-                                        match owner {
-                                            Owner::Cell(src) => {
-                                                cell_direct_cells.entry(src).or_default().push(tid);
-                                            }
-                                            Owner::Container(k) => {
-                                                if let Some(info) = containers.get_mut(&k) {
-                                                    info.direct_cells.push(tid);
-                                                }
-                                            }
+                        }
+                    }
+                    Data::Closure(c) => {
+                        for arg in &c.partial_args {
+                            work.push((owner, arg));
+                        }
+                        for up in &c.captures {
+                            if let Upvalue::Strong(target_cell) = up {
+                                let tid = Arc::as_ptr(target_cell) as usize;
+                                if cells.contains_key(&tid) {
+                                    *internal_cell_refs.entry(tid).or_insert(0) += 1;
+                                    match owner {
+                                        Owner::Cell(src) => {
+                                            cell_direct_cells.entry(src).or_default().push(tid);
                                         }
-                                    }
-                                }
-                            }
-                            for grp in &c.rec_groups {
-                                let ptr = Arc::as_ptr(grp) as usize;
-                                *rec_pending_clones.entry(ptr).or_insert(0) += 1;
-                                rec_work.push((owner, Arc::clone(grp)));
-                            }
-                        }
-                        Data::Continuation(_) | Data::RestartInvoker(_) | Data::Decliner(_) => {
-                            // Conservatively treat any cell/container holding an opaque
-                            // continuation handle as live.
-                            match owner {
-                                Owner::Cell(src) => {
-                                    live_cells.insert(src);
-                                }
-                                Owner::Container(k) => {
-                                    if let Some(info) = containers.get_mut(&k) {
-                                        info.force_live = true;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                // Process any encountered RecGroups (borrowing their slot guards
-                // only inside this branch while `work` is empty).
-                let Some((owner, grp)) = rec_work.pop() else {
-                    break;
-                };
-                let grp_ptr = Arc::as_ptr(&grp) as usize;
-                let key = ContainerKey(7, grp_ptr);
-                let temp_refs = rec_pending_clones.get(&grp_ptr).copied().unwrap_or(1);
-                let sc = Arc::strong_count(&grp).saturating_sub(temp_refs);
-                match owner {
-                    Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
-                    Owner::Container(p) => {
-                        if let Some(info) = containers.get_mut(&p) {
-                            info.child_containers.push(key);
-                        }
-                    }
-                }
-                if let Some(info) = containers.get_mut(&key) {
-                    info.seen_refs += 1;
-                } else {
-                    containers.insert(
-                        key,
-                        ContainerInfo {
-                            strong_count: sc,
-                            seen_refs: 1,
-                            direct_cells: Vec::new(),
-                            child_containers: Vec::new(),
-                            force_live: false,
-                        },
-                    );
-                    // Safely snapshot closures inside the RecGroup without holding
-                    // its lock across nested traversals.
-                    let slot_vals: Vec<Data> = lock_unpoisoned(&grp.slots)
-                        .iter()
-                        .filter_map(|opt| opt.clone())
-                        .collect();
-                    // Walk every reachable value inside `slot_vals`, including
-                    // nested `RecGroup`s and opaque continuation handles so no
-                    // externally reachable cell is ever cleared prematurely.
-                    let mut local_stack: Vec<&Data> = slot_vals.iter().collect();
-                    let mut local_seen: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
-                    while let Some(v) = local_stack.pop() {
-                        if let Some(id) = v.heap_identity() {
-                            if !local_seen.insert(id) {
-                                continue;
-                            }
-                        }
-                        match v {
-                            Data::Closure(c) => {
-                                local_stack.extend(c.partial_args.iter());
-                                for up in &c.captures {
-                                    if let Upvalue::Strong(target_cell) = up {
-                                        let tid = Arc::as_ptr(target_cell) as usize;
-                                        if cells.contains_key(&tid) {
-                                            *internal_cell_refs.entry(tid).or_insert(0) += 1;
-                                            if let Some(info) = containers.get_mut(&key) {
+                                        Owner::Container(k) => {
+                                            if let Some(info) = containers.get_mut(&k) {
                                                 info.direct_cells.push(tid);
                                             }
                                         }
                                     }
                                 }
-                                for nested_grp in &c.rec_groups {
-                                    let nested_ptr = Arc::as_ptr(nested_grp) as usize;
-                                    *rec_pending_clones.entry(nested_ptr).or_insert(0) += 1;
-                                    rec_work.push((Owner::Container(key), Arc::clone(nested_grp)));
-                                }
                             }
-                            Data::Continuation(_) | Data::RestartInvoker(_) | Data::Decliner(_) => {
-                                if let Some(info) = containers.get_mut(&key) {
+                        }
+                        for grp in &c.rec_groups {
+                            let ptr = Arc::as_ptr(grp) as usize;
+                            *rec_pending_clones.entry(ptr).or_insert(0) += 1;
+                            rec_work.push((owner, Arc::clone(grp)));
+                        }
+                    }
+                    Data::Continuation(_) | Data::RestartInvoker(_) | Data::Decliner(_) => {
+                        // Conservatively treat any cell/container holding an opaque
+                        // continuation handle as live.
+                        match owner {
+                            Owner::Cell(src) => {
+                                live_cells.insert(src);
+                            }
+                            Owner::Container(k) => {
+                                if let Some(info) = containers.get_mut(&k) {
                                     info.force_live = true;
                                 }
                             }
-                            Data::Label(lbl) => local_stack.push(&lbl.1),
-                            Data::Tuple(t) => local_stack.extend(t.iter()),
-                            Data::List(ls) => local_stack.extend(ls.backing_slice()),
-                            Data::Record(r) => local_stack.extend(r.iter().map(|(_, x)| x)),
-                            Data::Map(m) => {
-                                for (mk, mv) in m.iter() {
-                                    local_stack.push(mk);
-                                    local_stack.push(mv);
-                                }
-                            }
-                            Data::Set(s) => local_stack.extend(s.iter()),
-                            Data::PartialBuiltin(pb) => local_stack.extend(pb.0.args.iter()),
-                            _ => {}
                         }
                     }
+                    _ => {}
                 }
-                if let Some(rem) = rec_pending_clones.get_mut(&grp_ptr) {
-                    *rem = rem.saturating_sub(1);
-                }
-                drop(grp);
             }
+        };
+
+        // Pass 1: Walk every cell in `S` under a brief non-nested borrow of that
+        // single cell's value, dropping its lock BEFORE any `RecGroup` is locked.
+        let cell_ids: Vec<usize> = cells.keys().copied().collect();
+        for cid in cell_ids {
+            let guard = lock_unpoisoned(&cells[&cid].slot);
+            if let Some(root_val) = guard.as_ref() {
+                let mut work: Vec<(Owner, &Data)> = vec![(Owner::Cell(cid), root_val)];
+                walk_borrowed(
+                    &mut work,
+                    &mut internal_cell_refs,
+                    &mut cell_direct_cells,
+                    &mut cell_containers,
+                    &mut containers,
+                    &mut live_cells,
+                    &mut rec_work,
+                    &mut rec_pending_clones,
+                );
+            }
+        }
+
+        // Pass 2: Drain encountered `RecGroup`s with zero cell locks held,
+        // borrowing each single `RecGroup`'s slots through the unified container
+        // tracker so externally retained containers inside `RecGroup`s are
+        // never missed or double-counted and no two locks are ever nested.
+        while let Some((owner, grp)) = rec_work.pop() {
+            let grp_ptr = Arc::as_ptr(&grp) as usize;
+            let key = ContainerKey(7, grp_ptr);
+            let temp_refs = rec_pending_clones.get(&grp_ptr).copied().unwrap_or(1);
+            let sc = Arc::strong_count(&grp).saturating_sub(temp_refs);
+            match owner {
+                Owner::Cell(c) => cell_containers.entry(c).or_default().push(key),
+                Owner::Container(p) => {
+                    if let Some(info) = containers.get_mut(&p) {
+                        info.child_containers.push(key);
+                    }
+                }
+            }
+            if let Some(info) = containers.get_mut(&key) {
+                info.seen_refs += 1;
+            } else {
+                containers.insert(
+                    key,
+                    ContainerInfo {
+                        strong_count: sc,
+                        seen_refs: 1,
+                        direct_cells: Vec::new(),
+                        child_containers: Vec::new(),
+                        force_live: false,
+                    },
+                );
+                let slot_guard = lock_unpoisoned(&grp.slots);
+                let mut work: Vec<(Owner, &Data)> = slot_guard
+                    .iter()
+                    .filter_map(|opt| opt.as_ref().map(|v| (Owner::Container(key), v)))
+                    .collect();
+                walk_borrowed(
+                    &mut work,
+                    &mut internal_cell_refs,
+                    &mut cell_direct_cells,
+                    &mut cell_containers,
+                    &mut containers,
+                    &mut live_cells,
+                    &mut rec_work,
+                    &mut rec_pending_clones,
+                );
+                drop(slot_guard);
+            }
+            if let Some(rem) = rec_pending_clones.get_mut(&grp_ptr) {
+                *rem = rem.saturating_sub(1);
+            }
+            drop(grp);
         }
 
         // 4. Mark all externally owned cells and externally shared containers as LIVE.

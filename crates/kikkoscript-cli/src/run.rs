@@ -161,6 +161,7 @@ pub fn run_with_streams<'a>(
         .with_io(writer)
         .with_stderr(err_writer)
         .with_real_tty()
+        .with_exit()
         .with_args(opts.script_args.iter().cloned());
 
     if let Some(reader) = stdin_reader {
@@ -240,12 +241,32 @@ pub fn run_with_streams<'a>(
 
     // Configure subprocess policy (default-deny; `--allow-exec` allows only
     // shell-free allowlisted programs with cwd confined to granted dir roots).
+    if !opts.allow_exec_env.is_empty() {
+        host = host.with_exec_env_allowlist(opts.allow_exec_env.iter().cloned());
+    }
     if opts.allow_shell {
         host = host.with_shell();
-    } else if !opts.allow_exec.is_empty() {
-        host = host
-            .with_exec_cwd_roots(allowed_cwd_roots)
-            .with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
+    } else if !opts.allow_exec.is_empty() || !opts.allow_exec_interactive.is_empty() {
+        host = host.with_exec_cwd_roots(allowed_cwd_roots);
+        if !opts.allow_exec.is_empty() {
+            host = host.with_exec_proc_allowlist(opts.allow_exec.iter().cloned());
+        } else {
+            host = host
+                .with_forbid_shell()
+                .on_effect::<Exec, String, _>(|_| {
+                    Err("Subprocess effect `Exec` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
+                })
+                .on_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(|_| {
+                    Err("Subprocess effect `Exec-Proc` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
+                });
+        }
+        if !opts.allow_exec_interactive.is_empty() {
+            host = host.with_exec_interactive_allowlist(opts.allow_exec_interactive.iter().cloned());
+        } else {
+            host = host.on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
+                Err("Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec-interactive=PROG` or `--allow-shell`)".to_string())
+            });
+        }
     } else if opts.forbid_shell {
         host = host.with_forbid_shell();
     } else {
@@ -260,7 +281,7 @@ pub fn run_with_streams<'a>(
                 Err("Subprocess effect `Exec-Proc` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
             })
             .on_effect::<ExecInteractive, Result<i64, ProcError>, _>(|_| {
-                Err("Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec=PROG` or `--allow-shell`)".to_string())
+                Err("Subprocess effect `Exec-Interactive` is disabled by default in `kk run` (re-run with `--allow-exec-interactive=PROG` or `--allow-shell`)".to_string())
             });
     }
 
@@ -301,7 +322,11 @@ pub fn run_with_streams<'a>(
             }
             let raw = fs::read(&opts.path)
                 .map_err(|e| format!("Unable to read '{}': {}", opts.path.display(), e))?;
-            let bc = kikkoscript::HostBytecode::from_bytes(&raw)?;
+            let bc = if opts.sandbox {
+                kikkoscript::HostBytecode::from_bytes_untrusted(&raw)?
+            } else {
+                kikkoscript::HostBytecode::from_bytes(&raw)?
+            };
             host.run_bytecode(bc)
         } else {
             host.eval_file(&opts.path)
@@ -450,7 +475,7 @@ end
 
         // Exec-Shell must fail closed when `--forbid-shell` / `--allow-exec` is active.
         let shell_script = base.join("try-shell.kk");
-        fs::write(&shell_script, "effect Exec-Shell\nExec-Shell \"echo nope\"\n").unwrap();
+        fs::write(&shell_script, "use std.os.{ exec-shell }\nexec-shell \"echo nope\"\n").unwrap();
         let err = run_with_writer(
             RunOpts {
                 path: shell_script,
@@ -471,7 +496,7 @@ end
         let net_script = base.join("try-net.kk");
         fs::write(
             &net_script,
-            "effect Tcp-Open\nTcp-Open (Tcp-Target { host = \"127.0.0.1\", port = 80 })",
+            "use std.net.{ tcp-open }\ntcp-open \"127.0.0.1\" 80",
         )
         .unwrap();
         let net_err = run_with_writer(

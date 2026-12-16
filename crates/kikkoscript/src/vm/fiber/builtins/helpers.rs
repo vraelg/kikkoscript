@@ -107,20 +107,6 @@ pub(super) fn expect_str_ref<'a>(span: &Span, d: &'a Data, op: &str) -> Result<&
     }
 }
 
-pub(super) fn expect_str(span: &Span, d: Data, op: &str) -> Result<String, Trace> {
-    match d {
-        Data::String(s) => Ok(s.into_string()),
-        other => Err(type_err(
-            span,
-            &format!(
-                "`{}` expects a String, found '{}'",
-                op,
-                other.format_preview(256)
-            ),
-        )),
-    }
-}
-
 pub(super) fn expect_map(span: &Span, d: Data, op: &str) -> Result<SharedMap, Trace> {
     match d {
         Data::Map(m) => Ok(m),

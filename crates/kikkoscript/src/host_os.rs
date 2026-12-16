@@ -245,6 +245,34 @@ impl JailedDirCap {
     }
 }
 
+/// Canonicalizes `root`, verifies it is a directory, and checks that its Unix
+/// `(dev, ino)` still matches `pinned_dev_ino` (failing closed on concurrent
+/// root swaps).
+pub(crate) fn verify_jailed_root_pinned(
+    root: &Path,
+    pinned_dev_ino: Option<(u64, u64)>,
+) -> Result<PathBuf, String> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|err| format!("Invalid sandbox root: {}", err))?;
+    let root_meta = fs::symlink_metadata(&canonical_root)
+        .map_err(|err| format!("Unable to inspect sandbox root: {}", err))?;
+    if !root_meta.file_type().is_dir() {
+        return Err("Invalid sandbox root: not a directory".to_string());
+    }
+    #[cfg(unix)]
+    if let Some((exp_dev, exp_ino)) = pinned_dev_ino {
+        use std::os::unix::fs::MetadataExt;
+        if root_meta.dev() != exp_dev || root_meta.ino() != exp_ino {
+            return Err(
+                "Access denied: sandbox root directory identity changed concurrently".to_string(),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pinned_dev_ino;
+    Ok(canonical_root)
+}
+
 /// Validates `rel` as a safe relative path strictly inside `root` and walks
 /// every ancestor component with `symlink_metadata`, rejecting NUL bytes,
 /// absolute paths, `..`, root `(dev, ino)` swaps, and any intermediate symlink.
@@ -266,22 +294,7 @@ fn resolve_jailed_target_pinned(
             rel
         ));
     }
-    let canonical_root =
-        fs::canonicalize(root).map_err(|err| format!("Invalid sandbox root: {}", err))?;
-    let root_meta = fs::symlink_metadata(&canonical_root)
-        .map_err(|err| format!("Unable to inspect sandbox root: {}", err))?;
-    if !root_meta.file_type().is_dir() {
-        return Err("Invalid sandbox root: not a directory".to_string());
-    }
-    #[cfg(unix)]
-    if let Some((exp_dev, exp_ino)) = pinned_dev_ino {
-        use std::os::unix::fs::MetadataExt;
-        if root_meta.dev() != exp_dev || root_meta.ino() != exp_ino {
-            return Err("Access denied: sandbox root directory identity changed concurrently".to_string());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pinned_dev_ino;
+    let canonical_root = verify_jailed_root_pinned(root, pinned_dev_ino)?;
 
     let mut components: Vec<&std::ffi::OsStr> = Vec::new();
     for comp in rel_path.components() {
@@ -728,13 +741,21 @@ pub(crate) fn mkdir_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(
         // `umask` stripped requested bits (for example `0o770` becoming
         // `0o750`), apply the exact validated mode via fd-level `chmod_jailed`
         // so callers get deterministic permissions without touching `umask`.
-        let actual_mode = fs::symlink_metadata(&target)
-            .map_err(|err| format!("Unable to inspect created directory '{}': {}", rel, err))?
-            .permissions()
-            .mode()
-            & 0o777;
+        let actual_mode = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta.permissions().mode() & 0o777,
+            Err(err) => {
+                let _ = fs::remove_dir(&target);
+                return Err(format!(
+                    "Unable to inspect created directory '{}': {}",
+                    rel, err
+                ));
+            }
+        };
         if actual_mode != validated {
-            chmod_jailed(cap, rel, mode)?;
+            if let Err(err) = chmod_jailed(cap, rel, mode) {
+                let _ = fs::remove_dir(&target);
+                return Err(err);
+            }
         }
     }
     Ok(())
@@ -834,9 +855,12 @@ pub(crate) fn remove_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String>
     }
 }
 
+/// Maximum directory depth for `mkdir_all_jailed` (matches `MAX_REMOVE_ALL_DEPTH`).
+const MAX_MKDIR_ALL_DEPTH: usize = MAX_REMOVE_ALL_DEPTH;
+
 /// Recursively creates directories inside a writable jailed directory with an
 /// explicit POSIX mode in `0..=0o777`, validating every intermediate component
-/// against symlink traversal and root swaps.
+/// against symlink traversal, excessive depth, and root swaps.
 pub(crate) fn mkdir_all_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
@@ -845,42 +869,58 @@ pub(crate) fn mkdir_all_jailed(cap: &JailedDirCap, rel: &str, mode: i64) -> Resu
     if rel.bytes().any(|b| b == 0) {
         return Err("Access denied: path contains NUL byte".to_string());
     }
-    let (canonical_root, _, _) =
-        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, ".", true)?;
-    let mut cur = canonical_root;
-    let mut partial = String::new();
+    if Path::new(rel).is_absolute() || rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(format!(
+            "Access denied: absolute path '{}' is not permitted in sandbox",
+            rel
+        ));
+    }
+    let mut normal_segments: Vec<&std::ffi::OsStr> = Vec::new();
     for comp in Path::new(rel).components() {
         match comp {
-            std::path::Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                if !partial.is_empty() {
-                    partial.push('/');
-                }
-                partial.push_str(&s);
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                            return Err(format!(
-                                "Access denied: '{}' already exists and is not a real directory",
-                                partial
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        mkdir_jailed(cap, &partial, validated as i64)?;
-                    }
-                    Err(err) => {
-                        return Err(format!("Unable to inspect '{}': {}", partial, err));
-                    }
+            Component::Normal(seg) => {
+                normal_segments.push(seg);
+                if normal_segments.len() > MAX_MKDIR_ALL_DEPTH {
+                    return Err(format!(
+                        "Access denied: directory creation exceeded maximum nesting depth ({})",
+                        MAX_MKDIR_ALL_DEPTH
+                    ));
                 }
             }
-            std::path::Component::CurDir => {}
+            Component::CurDir => {}
             _ => {
                 return Err(format!(
                     "Access denied: path '{}' must stay inside directory capability",
                     rel
                 ));
+            }
+        }
+    }
+    let (canonical_root, _, _) =
+        resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, ".", true)?;
+    let mut cur = canonical_root;
+    let mut partial = String::new();
+    for seg in normal_segments {
+        let s = seg.to_string_lossy();
+        if !partial.is_empty() {
+            partial.push('/');
+        }
+        partial.push_str(&s);
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "Access denied: '{}' already exists and is not a real directory",
+                        partial
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                mkdir_jailed(cap, &partial, validated as i64)?;
+            }
+            Err(err) => {
+                return Err(format!("Unable to inspect '{}': {}", partial, err));
             }
         }
     }
@@ -893,19 +933,21 @@ const MAX_REMOVE_ALL_ENTRIES: usize = 65_536;
 const MAX_REMOVE_ALL_DEPTH: usize = 64;
 
 /// Recursively removes a non-root file, symlink, or directory tree inside a
-/// writable jailed directory without ever following symlinks.
+/// writable jailed directory without ever following symlinks, re-verifying
+/// pinned root `(dev, ino)` and non-symlinked ancestry before every filesystem
+/// operation.
 pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), String> {
     if !cap.writable {
         return Err("Permission denied: directory capability is read-only".to_string());
     }
-    let (_, target, is_root) =
+    let (_, _, is_root) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, rel, false)?;
     if is_root {
         return Err("Access denied: cannot remove directory capability root".to_string());
     }
     let mut count = 0usize;
-    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(target, 0, false)];
-    while let Some((path, depth, visited)) = stack.pop() {
+    let mut stack: Vec<(String, usize, bool)> = vec![(rel.to_string(), 0, false)];
+    while let Some((entry_rel, depth, visited)) = stack.pop() {
         count += 1;
         if count > MAX_REMOVE_ALL_ENTRIES {
             return Err(format!(
@@ -913,16 +955,21 @@ pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), Str
                 MAX_REMOVE_ALL_ENTRIES
             ));
         }
+        let (_, path, entry_is_root) =
+            resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, &entry_rel, false)?;
+        if entry_is_root {
+            return Err("Access denied: cannot remove directory capability root".to_string());
+        }
         let meta = fs::symlink_metadata(&path)
-            .map_err(|err| format!("Unable to inspect '{}': {}", path.display(), err))?;
+            .map_err(|err| format!("Unable to inspect '{}': {}", entry_rel, err))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             fs::remove_file(&path)
-                .map_err(|err| format!("Unable to remove '{}': {}", path.display(), err))?;
+                .map_err(|err| format!("Unable to remove '{}': {}", entry_rel, err))?;
             continue;
         }
         if visited {
             fs::remove_dir(&path)
-                .map_err(|err| format!("Unable to remove directory '{}': {}", path.display(), err))?;
+                .map_err(|err| format!("Unable to remove directory '{}': {}", entry_rel, err))?;
             continue;
         }
         if depth >= MAX_REMOVE_ALL_DEPTH {
@@ -931,19 +978,39 @@ pub(crate) fn remove_all_jailed(cap: &JailedDirCap, rel: &str) -> Result<(), Str
                 MAX_REMOVE_ALL_DEPTH
             ));
         }
-        stack.push((path.clone(), depth, true));
+        stack.push((entry_rel.clone(), depth, true));
         let entries = fs::read_dir(&path)
-            .map_err(|err| format!("Unable to read directory '{}': {}", path.display(), err))?;
+            .map_err(|err| format!("Unable to read directory '{}': {}", entry_rel, err))?;
         for entry in entries {
             let entry = entry.map_err(|err| format!("Unable to read entry: {}", err))?;
-            stack.push((entry.path(), depth + 1, false));
+            let name = entry.file_name().into_string().map_err(|_| {
+                format!(
+                    "Access denied: non-UTF-8 directory entry encountered while removing '{}'",
+                    entry_rel
+                )
+            })?;
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                return Err(format!(
+                    "Access denied: invalid directory entry name inside '{}'",
+                    entry_rel
+                ));
+            }
+            let child_rel = format!("{}/{}", entry_rel, name);
+            stack.push((child_rel, depth + 1, false));
         }
     }
     Ok(())
 }
 
 /// Creates a symbolic link inside a writable jailed directory without following
-/// intermediate symlinks.
+/// intermediate symlinks, confining the symlink target strictly inside the
+/// directory capability root (rejecting absolute paths and `..` escapes).
 pub(crate) fn symlink_jailed(
     cap: &JailedDirCap,
     target: &str,
@@ -955,10 +1022,45 @@ pub(crate) fn symlink_jailed(
     if target.is_empty() || target.contains('\0') {
         return Err("Invalid symlink target: must be non-empty without NUL bytes".to_string());
     }
+    let target_path = Path::new(target);
+    if target_path.is_absolute() || target.starts_with('/') || target.starts_with('\\') {
+        return Err(format!(
+            "Access denied: symlink target '{}' cannot be an absolute path",
+            target
+        ));
+    }
     let (_, link_path, is_root) =
         resolve_jailed_target_pinned(&cap.root, cap.root_dev_ino, link_rel, false)?;
     if is_root {
         return Err("Access denied: cannot create symlink at directory capability root".to_string());
+    }
+    // Verify lexically that resolving `target` relative to the link's parent
+    // directory stays strictly within the jailed root (no `..` escape).
+    let link_normal_count = Path::new(link_rel)
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let mut depth = link_normal_count.saturating_sub(1);
+    for comp in target_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth = depth.saturating_add(1),
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(format!(
+                        "Access denied: symlink target '{}' escapes directory capability root",
+                        target
+                    ));
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Access denied: symlink target '{}' escapes directory capability root",
+                    target
+                ));
+            }
+        }
     }
     #[cfg(unix)]
     {
@@ -1015,8 +1117,16 @@ pub(crate) fn rename_jailed(
 
 /// Searches the current process `PATH` for an executable file named `program`,
 /// returning its full path if found (pure safe Rust, zero subprocess forks).
+/// Inputs containing path separators (`/` or `\`) are rejected so `Os-Which`
+/// stays strictly confined to `PATH` entries and never probes arbitrary host paths.
 pub fn os_which(program: &str) -> Option<String> {
-    if program.is_empty() || program.contains('\0') {
+    if program.is_empty()
+        || program.contains('\0')
+        || program.contains('/')
+        || program.contains('\\')
+        || program == "."
+        || program == ".."
+    {
         return None;
     }
     let is_executable = |p: &Path| -> bool {
@@ -1036,10 +1146,6 @@ pub fn os_which(program: &str) -> Option<String> {
             true
         }
     };
-    if program.contains('/') || program.contains('\\') {
-        let p = Path::new(program);
-        return is_executable(p).then(|| p.to_string_lossy().into_owned());
-    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(program);
@@ -1065,11 +1171,13 @@ pub fn is_stream_tty(stream: &str) -> Result<bool, String> {
     }
 }
 
-/// Atomically creates a `0o700` temporary directory under `base_dir` using
-/// 128-bit OS CSPRNG hex suffixes and returns both its path and a jailed
-/// read-write [`JailedDirCap`] handle.
-pub(crate) fn create_mktemp_dir(
+/// Atomically creates a `0o700` temporary directory under `base_dir` (verifying
+/// `pinned_base` `(dev, ino)` against root swaps) using 128-bit OS CSPRNG hex
+/// suffixes, applying `0o700` via `O_NOFOLLOW` fd `fchmod` on Unix, and
+/// returning both its path and a jailed read-write [`JailedDirCap`] handle.
+pub(crate) fn create_mktemp_dir_pinned(
     base_dir: &Path,
+    pinned_base: Option<(u64, u64)>,
     prefix: &str,
     max_read_bytes: usize,
     max_write_bytes: usize,
@@ -1085,13 +1193,7 @@ pub(crate) fn create_mktemp_dir(
                 .to_string(),
         );
     }
-    let canonical_base =
-        fs::canonicalize(base_dir).map_err(|err| format!("Invalid mktemp base dir: {}", err))?;
-    let base_meta = fs::symlink_metadata(&canonical_base)
-        .map_err(|err| format!("Unable to inspect mktemp base dir: {}", err))?;
-    if !base_meta.file_type().is_dir() {
-        return Err("Invalid mktemp base dir: not a directory".to_string());
-    }
+    let canonical_base = verify_jailed_root_pinned(base_dir, pinned_base)?;
 
     for _ in 0..MAX_MKTEMP_ATTEMPTS {
         let suffix = random_hex_suffix(16)?;
@@ -1104,12 +1206,49 @@ pub(crate) fn create_mktemp_dir(
         }
         match builder.create(&candidate) {
             Ok(()) => {
-                // Explicitly enforce `0o700` regardless of ambient process umask.
+                // Explicitly enforce `0o700` regardless of ambient process umask
+                // using `O_NOFOLLOW` fd-level `fchmod` (`File::set_permissions`).
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700))
-                        .map_err(|err| format!("Unable to set 0700 mode on temp dir: {}", err))?;
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                    let lmeta = fs::symlink_metadata(&candidate).map_err(|err| {
+                        let _ = fs::remove_dir(&candidate);
+                        format!("Unable to inspect temp dir: {}", err)
+                    })?;
+                    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+                        let _ = fs::remove_dir(&candidate);
+                        return Err(
+                            "Access denied: created temp dir was replaced concurrently".to_string()
+                        );
+                    }
+                    let dir_fd = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(platform_o_nofollow() | platform_o_nonblock())
+                        .open(&candidate)
+                        .map_err(|err| {
+                            let _ = fs::remove_dir(&candidate);
+                            format!("Unable to open temp dir for fchmod: {}", err)
+                        })?;
+                    let fd_meta = dir_fd.metadata().map_err(|err| {
+                        let _ = fs::remove_dir(&candidate);
+                        format!("Unable to inspect opened temp dir: {}", err)
+                    })?;
+                    if !fd_meta.is_dir()
+                        || fd_meta.dev() != lmeta.dev()
+                        || fd_meta.ino() != lmeta.ino()
+                    {
+                        let _ = fs::remove_dir(&candidate);
+                        return Err(
+                            "Access denied: created temp dir identity changed concurrently"
+                                .to_string(),
+                        );
+                    }
+                    dir_fd
+                        .set_permissions(fs::Permissions::from_mode(0o700))
+                        .map_err(|err| {
+                            let _ = fs::remove_dir(&candidate);
+                            format!("Unable to set 0700 mode on temp dir: {}", err)
+                        })?;
                 }
                 let path_str = candidate.to_string_lossy().into_owned();
                 let cap = JailedDirCap::read_write(candidate, max_read_bytes, max_write_bytes);

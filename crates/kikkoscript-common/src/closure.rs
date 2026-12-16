@@ -425,6 +425,7 @@ impl Drop for Closure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::boxed::Box;
 
     #[test]
     fn rec_group_drops_without_leaking_mutual_closures() {

@@ -1231,7 +1231,7 @@ pub(crate) fn build_std_bundle_interface(
         .iter()
         .map(|(w, m)| (w.submod_name(), m.interface.id))
         .collect();
-    let bundle_id = ModuleId::compute("<std>", b"<std-bundle>", &dep_ids, false, true, &[]);
+    let bundle_id = ModuleId::compute("<std>", b"<std-bundle>", &dep_ids, false, true, true, &[]);
     let mut bundle = ModuleInterface::empty(bundle_id, "std", true);
     let mut shape_exports = Vec::with_capacity(mods.len());
     let mut all_pure = true;
@@ -1350,22 +1350,26 @@ pub(crate) fn compile_source_with_full_options(
         &[],
     );
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
-    let dep_link_builder = |active_indices: &[usize]| -> (Vec<LinkNode>, Vec<u16>) {
-        let mut builder = LinkGraphBuilder::default();
-        let mut entry_locals = Vec::with_capacity(active_indices.len());
-        for &idx in active_indices {
-            let dep_id = deps[idx].interface.id;
-            let slot = if std_bundle_id == Some(dep_id) {
-                builder.ensure_std_bundle(&std_mods, &all_by_id)
-            } else if let Some(cm) = all_by_id.get(&dep_id) {
-                builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)
-            } else {
-                0
-            };
-            entry_locals.push(slot);
-        }
-        (builder.finish(), entry_locals)
-    };
+    let dep_link_builder =
+        |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
+            let mut builder = LinkGraphBuilder::default();
+            let mut entry_locals = Vec::with_capacity(active_indices.len());
+            for &idx in active_indices {
+                let dep_id = deps[idx].interface.id;
+                let slot = if std_bundle_id == Some(dep_id) {
+                    builder.ensure_std_bundle(&std_mods, &all_by_id)?
+                } else if let Some(cm) = all_by_id.get(&dep_id) {
+                    builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)?
+                } else {
+                    return Err(Syntax::error_no_note(&format!(
+                        "Linker error: missing compiled module dependency `{}`",
+                        deps[idx].param_name
+                    )));
+                };
+                entry_locals.push(slot);
+            }
+            Ok((builder.finish(), entry_locals))
+        };
 
     compile_unit_with_deps(
         user_ast,

@@ -230,10 +230,10 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
             });
 
         let script = r#"
+use std.os.{ env, read-file }
+
 effect Write
 effect Log
-effect Read-Env
-effect Read-File
 effect Fetch-Pkg
 
 record Log-Entry = { level :: String, message :: String }
@@ -247,12 +247,12 @@ warn :deprecated-flag (Dep-Flag { flag = "old-mode" })
 ; Nominal record with extra field passed into `Fetch-Pkg` (extra `extra-tag` tolerated by Inject)
 info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-tag = True })
 
-env-hit = Read-Env "KIKKO_ENV"
-env-miss = Read-Env "SECRET_UNLISTED"
+env-hit = env "KIKKO_ENV"
+env-miss = env "SECRET_UNLISTED"
 
-good-file = ok-or "missing" (Read-File "greeting.txt")
-escaped-blocked = is-err (Read-File "../secret.txt")
-abs-blocked = is-err (Read-File "/etc/hostname")
+good-file = ok-or "missing" (read-file "greeting.txt")
+escaped-blocked = is-err (read-file "../secret.txt")
+abs-blocked = is-err (read-file "/etc/hostname")
 
 ; Unhandled `first []` bubbles out to Rust `.on_condition`, which invokes `:use-value 777`
 recovered = first []
@@ -507,8 +507,8 @@ inert
     let (small_ok, huge_err): (Result<String, String>, Result<String, String>) = read_host
         .eval_str_as(
             r#"
-effect Read-File
-(Read-File "small.txt", Read-File "huge.txt")
+use std.os.{ read-file }
+(read-file "small.txt", read-file "huge.txt")
 "#,
         )
         .unwrap();
@@ -582,14 +582,15 @@ fn deterministic_effect_trace_record_replay_and_seeded_random() {
     use std::collections::BTreeMap;
 
     let script = r#"
-effect Read-Env
+use std.os.{ env }
+
 effect Random
 effect Write
 
 record Audit-Step = { step :: Int }
 record Rate-Key = { key :: String }
 
-env-tag = option-or "dev" (Read-Env "APP_ENV")
+env-tag = option-or "dev" (env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
 warn :audit-note (Audit-Step { step = 1 })
@@ -1876,27 +1877,21 @@ fn effect_trace_replay_comprehensive_drift_concurrency_tcp_nan_and_with_fn_cavea
     let script = format!(
         r#"
 use std.concurrency.{{ scope, fork, await, yield }}
+use std.os.{{ clock-now, clock-monotonic, env, read-file }}
+use std.net.{{ Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close }}
 
-effect Clock-Now
-effect Clock-Monotonic
-effect Read-Env
-effect Read-File
 effect Random
 effect Write
-effect Tcp-Open
-effect Tcp-Write
-effect Tcp-Try-Read
-effect Tcp-Close
 effect Log-Float
 
 record Audit-Env = {{ env :: String }}
 record Fix-Key = {{ key :: String }}
 
-now  = Clock-Now ()
-t0   = Clock-Monotonic ()
-env  = unwrap-or "none" (Read-Env "APP_ENV")
-file = ok-or "missing" (Read-File "cfg.txt")
-warn :audit-note (Audit-Env {{ env = env }})
+now  = clock-now ()
+t0   = clock-monotonic ()
+env-val = unwrap-or "none" (env "APP_ENV")
+file = ok-or "missing" (read-file "cfg.txt")
+warn :audit-note (Audit-Env {{ env = env-val }})
 
 ; Interleaved cooperative tasks yielding host effects deterministically
 pair = scope (s -> do
@@ -1946,8 +1941,8 @@ tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} 
     end
 end
 
-t1 = Clock-Monotonic ()
-(now, t1 - t0 >= 0, env, file, pair, patched, tcp-reply)
+t1 = clock-monotonic ()
+(now, t1 - t0 >= 0, env-val, file, pair, patched, tcp-reply)
 "#,
         tcp_port = tcp_port
     );
@@ -1999,7 +1994,7 @@ t1 = Clock-Monotonic ()
     assert_eq!(replayed, live_val);
 
     // 2. Exhaustive `HostError::ReplayDivergence` matrix:
-    let tiny_script = "effect Read-Env\neffect Write\na = Read-Env \"K\"\nWrite \"done\"\na\n";
+    let tiny_script = "use std.os.{ env }\neffect Write\na = env \"K\"\nWrite \"done\"\na\n";
     let mut tiny_env = BTreeMap::new();
     tiny_env.insert("K".to_string(), "V".to_string());
     let mut tiny_out = Vec::new();
@@ -2013,7 +2008,7 @@ t1 = Clock-Monotonic ()
     // 2a. Payload mismatch
     let err_payload = bare
         .replay_str(
-            "effect Read-Env\neffect Write\na = Read-Env \"OTHER\"\nWrite \"done\"\na\n",
+            "use std.os.{ env }\neffect Write\na = env \"OTHER\"\nWrite \"done\"\na\n",
             &tiny_trace,
         )
         .unwrap_err();
@@ -2026,7 +2021,7 @@ t1 = Clock-Monotonic ()
     // 2b. Effect name mismatch
     let err_name = bare
         .replay_str(
-            "effect Write\neffect Read-Env\nWrite \"K\"\nRead-Env \"done\"\n",
+            "use std.os.{ env }\neffect Write\nWrite \"K\"\nenv \"done\"\n",
             &tiny_trace,
         )
         .unwrap_err();
@@ -2039,7 +2034,7 @@ t1 = Clock-Monotonic ()
     // 2c. Extra trailing effect (truncated trace)
     let err_extra = bare
         .replay_str(
-            "effect Read-Env\neffect Write\na = Read-Env \"K\"\nWrite \"done\"\nWrite \"extra\"\na\n",
+            "use std.os.{ env }\neffect Write\na = env \"K\"\nWrite \"done\"\nWrite \"extra\"\na\n",
             &tiny_trace,
         )
         .unwrap_err();
@@ -2051,7 +2046,7 @@ t1 = Clock-Monotonic ()
 
     // 2d. Missing trailing effect (leftover unconsumed trace events)
     let err_leftover = bare
-        .replay_str("effect Read-Env\nRead-Env \"K\"\n", &tiny_trace)
+        .replay_str("use std.os.{ env }\nenv \"K\"\n", &tiny_trace)
         .unwrap_err();
     assert!(
         matches!(err_leftover, HostError::ReplayDivergence(ref m) if m.contains("unconsumed event")),

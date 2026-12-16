@@ -163,6 +163,9 @@ pub struct Hoister {
     /// Pre-compiled external dependency module shapes keyed by synthetic wrapper
     /// parameter name (`__kikko_dep_*` / `<name>#mod`).
     external_shapes: HashMap<String, PortableModuleShape>,
+    /// Explicitly marks whether the root AST is wrapped in a compiler-generated
+    /// outer dependency/global lambda so user lambdas can never spoof wrappers.
+    has_synthetic_outer_lambda: bool,
     /// Active stack of module-level `@pub` contexts (root + nested modules).
     module_pub_stack: Vec<ModulePubContext>,
     /// Root `@pub` summary captured from a synthetic top-level wrapper lambda
@@ -199,6 +202,7 @@ impl Hoister {
             name_to_shared,
             module_shapes: HashMap::new(),
             external_shapes: HashMap::new(),
+            has_synthetic_outer_lambda: false,
             module_pub_stack: vec![root_pub],
             wrapper_root_has_pub: false,
             wrapper_root_pub_locals: HashSet::new(),
@@ -230,7 +234,7 @@ impl Hoister {
         symbols: HashMap<String, SharedSymbol>,
     ) -> Result<(Spanned<SST>, Scope, HoistMeta), Syntax> {
         let (sst, scope, meta, _) =
-            Hoister::hoist_with_external_shapes(tree, symbols, HashMap::new())?;
+            Hoister::hoist_with_external_shapes(tree, symbols, HashMap::new(), true)?;
         Ok((sst, scope, meta))
     }
 
@@ -243,9 +247,11 @@ impl Hoister {
         tree: Spanned<CST>,
         symbols: HashMap<String, SharedSymbol>,
         external_shapes: HashMap<String, PortableModuleShape>,
+        has_synthetic_outer_lambda: bool,
     ) -> Result<(Spanned<SST>, Scope, HoistMeta, Option<PortableModuleShape>), Syntax> {
         let mut hoister = Hoister::new(symbols);
         hoister.external_shapes = external_shapes;
+        hoister.has_synthetic_outer_lambda = has_synthetic_outer_lambda;
 
         let sst = hoister.walk(tree)?;
         let scope = hoister.scopes.pop().unwrap();
@@ -1854,8 +1860,9 @@ impl Hoister {
         pattern: Spanned<Pattern<SharedSymbol>>,
         expression: Spanned<CST>,
     ) -> Result<SST, Syntax> {
-        let is_top_wrapper =
-            self.scopes.len() == 1 && self.is_synthetic_wrapper_pattern(&pattern.item);
+        let is_top_wrapper = self.scopes.len() == 1
+            && self.has_synthetic_outer_lambda
+            && self.is_synthetic_wrapper_pattern(&pattern.item);
         self.enter_scope();
         if is_top_wrapper {
             let depth = self.scopes.len();

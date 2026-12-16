@@ -459,6 +459,35 @@ impl Unifier {
             }
         }
 
+        // Recursively reject set-theoretic unions, intersections, negations,
+        // `Never`, and singleton literals anywhere inside an `impl` target so
+        // `impl_targets_overlap` stays complete and sound.
+        fn contains_forbidden_impl_type(te: &TypeExpr) -> bool {
+            match te {
+                TypeExpr::Union(_)
+                | TypeExpr::Intersection(_)
+                | TypeExpr::Neg(_)
+                | TypeExpr::Never
+                | TypeExpr::LitBool(_)
+                | TypeExpr::LitInt(_)
+                | TypeExpr::LitString(_)
+                | TypeExpr::LitKeyword(_) => true,
+                TypeExpr::Tuple(xs) | TypeExpr::Named(_, xs) => {
+                    xs.iter().any(|x| contains_forbidden_impl_type(&x.item))
+                }
+                TypeExpr::List(inner) => contains_forbidden_impl_type(&inner.item),
+                TypeExpr::Record { fields, .. } => fields
+                    .iter()
+                    .any(|(_, v)| contains_forbidden_impl_type(&v.item)),
+                TypeExpr::Function { arg, ret, .. } => {
+                    contains_forbidden_impl_type(&arg.item)
+                        || contains_forbidden_impl_type(&ret.item)
+                }
+                TypeExpr::Constrained { ty, .. } => contains_forbidden_impl_type(&ty.item),
+                _ => false,
+            }
+        }
+
         // Reject bare type-variable target (`impl Describe a`) which would overlap everything.
         if trait_def.param_count > 1 {
             match &decl.target.item {
@@ -476,20 +505,10 @@ impl Unifier {
                         ));
                     }
                     for elem in elems {
-                        if matches!(
-                            elem.item,
-                            TypeExpr::Union(_)
-                                | TypeExpr::Intersection(_)
-                                | TypeExpr::Neg(_)
-                                | TypeExpr::Never
-                                | TypeExpr::LitBool(_)
-                                | TypeExpr::LitInt(_)
-                                | TypeExpr::LitString(_)
-                                | TypeExpr::LitKeyword(_)
-                        ) {
+                        if contains_forbidden_impl_type(&elem.item) {
                             return Err(Syntax::error(
                                 &format!(
-                                    "Cannot implement trait `{}` directly for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
+                                    "Cannot implement trait `{}` for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
                                     decl.trait_name, decl.trait_name
                                 ),
                                 &elem.span,
@@ -519,20 +538,10 @@ impl Unifier {
                     &decl.target.span,
                 ));
             }
-            if matches!(
-                decl.target.item,
-                TypeExpr::Union(_)
-                    | TypeExpr::Intersection(_)
-                    | TypeExpr::Neg(_)
-                    | TypeExpr::Never
-                    | TypeExpr::LitBool(_)
-                    | TypeExpr::LitInt(_)
-                    | TypeExpr::LitString(_)
-                    | TypeExpr::LitKeyword(_)
-            ) {
+            if contains_forbidden_impl_type(&decl.target.item) {
                 return Err(Syntax::error(
                     &format!(
-                        "Cannot implement trait `{}` directly for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
+                        "Cannot implement trait `{}` for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
                         decl.trait_name, decl.trait_name
                     ),
                     &decl.target.span,
@@ -2248,6 +2257,40 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                     arg: a2, ret: r2, ..
                 },
             ) => unify_pair(&a1, &a2, subst) && unify_pair(&r1, &r2, subst),
+            (Ty::Variant(r1), Ty::Variant(r2)) => {
+                let (f1, t1) = r1.flatten();
+                let (f2, t2) = r2.flatten();
+                if t1.is_none() && t2.is_none() && f1.len() != f2.len() {
+                    return false;
+                }
+                for (k, v1) in &f1 {
+                    if let Some(v2) = f2.get(k) {
+                        if !unify_pair(v1, v2, subst) {
+                            return false;
+                        }
+                    } else if t2.is_none() {
+                        return false;
+                    }
+                }
+                for k in f2.keys() {
+                    if !f1.contains_key(k) && t1.is_none() {
+                        return false;
+                    }
+                }
+                true
+            }
+            (
+                Ty::EffectHandle {
+                    tag: t1,
+                    arg: a1,
+                    ret: r1,
+                },
+                Ty::EffectHandle {
+                    tag: t2,
+                    arg: a2,
+                    ret: r2,
+                },
+            ) => t1 == t2 && unify_pair(&a1, &a2, subst) && unify_pair(&r1, &r2, subst),
             _ => false,
         }
     }

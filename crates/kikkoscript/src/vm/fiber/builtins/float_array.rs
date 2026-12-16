@@ -48,6 +48,7 @@ impl Fiber {
                         vec![span.clone()],
                     ));
                 }
+                self.charge_work_steps(len)?;
                 self.charge_bytes(len.saturating_mul(core::mem::size_of::<f64>()))?;
                 let mut buf = Vec::new();
                 if buf.try_reserve_exact(len).is_err() {
@@ -62,6 +63,7 @@ impl Fiber {
             }
             Builtin::F64FromList => match arg {
                 Data::List(items) => {
+                    self.charge_work_steps(items.len())?;
                     self.charge_bytes(items.len().saturating_mul(core::mem::size_of::<f64>()))?;
                     let mut out = Vec::with_capacity(items.len());
                     for item in items.iter() {
@@ -84,6 +86,7 @@ impl Fiber {
             },
             Builtin::F64ToList => {
                 let vals = expect_f64_arr(span, arg, "f64-to-list")?;
+                self.charge_work_steps(vals.len())?;
                 self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<Data>()))?;
                 Ok(BuiltinOutcome::Value(Data::list(
                     vals.iter().map(|&f| Data::Float(f)).collect(),
@@ -125,6 +128,7 @@ impl Fiber {
                     )));
                 }
                 if Arc::strong_count(&vals) > 1 {
+                    self.charge_work_steps(vals.len())?;
                     self.charge_bytes(vals.len().saturating_mul(core::mem::size_of::<f64>()))?;
                 }
                 Arc::make_mut(&mut vals)[i] = f;
@@ -137,6 +141,7 @@ impl Fiber {
                 let charge = if Arc::strong_count(&vals) == 1 {
                     core::mem::size_of::<f64>()
                 } else {
+                    self.charge_work_steps(vals.len())?;
                     vals.len()
                         .saturating_add(1)
                         .saturating_mul(core::mem::size_of::<f64>())
@@ -154,6 +159,7 @@ impl Fiber {
                 let vals = expect_f64_arr(span, v_data, "f64-slice")?;
                 let s = start.min(vals.len());
                 let e = end.min(vals.len()).max(s);
+                self.charge_work_steps(e - s)?;
                 self.charge_bytes((e - s).saturating_mul(core::mem::size_of::<f64>()))?;
                 Ok(BuiltinOutcome::Value(Data::float_array(vals[s..e].to_vec())))
             }

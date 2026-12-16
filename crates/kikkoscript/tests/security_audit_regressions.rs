@@ -368,8 +368,8 @@ fn h4_with_read_root_rejects_fifo_without_blocking() {
     if let Ok(status) = mk {
         if status.success() {
             let src = r#"
-effect Read-File
-Read-File "trap.fifo"
+use std.os.{ read-file }
+read-file "trap.fifo"
 "#;
             let res: Result<String, String> = Host::sandbox(500_000)
                 .with_read_root(&dir)
@@ -394,8 +394,8 @@ fn h5_exec_drains_large_stderr_before_stdout_without_deadlock() {
     // printing "ok" to stdout. Sequential stdout-then-stderr reading deadlocks;
     // concurrent draining completes promptly.
     let src = r#"
-effect Exec-Shell
-Exec-Shell "awk 'BEGIN { for (i = 0; i < 4096; i++) print \"01234567890123456789012345678901\" > \"/dev/stderr\" }'; printf ok"
+use std.os.{ exec-shell }
+exec-shell "awk 'BEGIN { for (i = 0; i < 4096; i++) print \"01234567890123456789012345678901\" > \"/dev/stderr\" }'; printf ok"
 "#;
     let out: String = Host::sandbox(500_000).with_shell().eval_str_as(src).unwrap();
     assert_eq!(out, "ok");
@@ -589,8 +589,8 @@ fn v1_exec_timeout_kills_slow_subprocess_and_env_allowlist_strips_ambient_vars()
 
     // 1. Timeout kills a slow command promptly instead of hanging.
     let sleep_src = r#"
-effect Exec-Shell
-Exec-Shell "sleep 5"
+use std.os.{ exec-shell }
+exec-shell "sleep 5"
 "#;
     let err = Host::sandbox(500_000)
         .with_exec_timeout(Duration::from_millis(80))
@@ -608,8 +608,8 @@ Exec-Shell "sleep 5"
     let mut env = BTreeMap::new();
     env.insert("KK_ONLY_THIS".to_string(), "visible".to_string());
     let env_src = r#"
-effect Exec
-Exec ["/bin/sh", "-c", "printf '%s|%s' \"$KK_ONLY_THIS\" \"$HOME\""]
+use std.os.{ exec }
+exec ["/bin/sh", "-c", "printf '%s|%s' \"$KK_ONLY_THIS\" \"$HOME\""]
 "#;
     let out: String = Host::sandbox(500_000)
         .with_exec_env_map(env)

@@ -219,11 +219,12 @@ fn build_wrapped_ast<'a>(
                     is_std_root: false,
                 });
 
-                // Also require runtime param if this dep exports impl dicts or
-                // boundary contracts that elaboration might project at runtime.
+                // Also require runtime param if this dep (or any nested
+                // submodule) exports traits, impl dicts, or boundary contracts
+                // (including nominal record `where` contracts) that elaboration
+                // might project at runtime.
                 let needs_runtime = !needed_fields.is_empty()
-                    || !dep.interface.trait_exports.impls.is_empty()
-                    || !dep.interface.trait_exports.contracts.is_empty();
+                    || dep.interface.has_traits_or_contracts();
                 if needs_runtime {
                     let param_sym = intern_sym(symbols, &dep.param_name);
                     active_dep_indices.push(idx);
@@ -462,6 +463,7 @@ pub(crate) fn compile_module_unit(
         &dep_ids,
         as_file_module,
         allow_user_macros,
+        is_builtin_std,
         &[],
     );
 
@@ -484,7 +486,7 @@ pub(crate) fn compile_module_unit(
         parsed_span.clone(),
     );
 
-    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, _has_outer) =
+    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer) =
         build_wrapped_ast(module_ast, &mut symbols, deps, &[], true);
 
     let dep_order: Vec<(String, ModuleId)> = active_dep_indices
@@ -497,7 +499,7 @@ pub(crate) fn compile_module_unit(
 
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, scope, meta, shape_opt) =
-        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
     let shape = shape_opt.unwrap_or_default();
 
     let check_out = Unifier::check_with_external_deps(
@@ -508,6 +510,7 @@ pub(crate) fn compile_module_unit(
             global_tys: &BTreeMap::new(),
             host_effect_sigs: &BTreeMap::new(),
             external_deps: &external_deps,
+            has_synthetic_outer_lambda: has_outer,
             enable_side_table: false,
             extract_module: Some(ExtractModuleSpec {
                 id: mod_id,
@@ -729,18 +732,19 @@ pub(crate) fn compile_unit_with_deps<'a>(
     user_ast: Spanned<AST>,
     mut symbols: HashMap<String, SharedSymbol>,
     deps: &'a [DepInput<'a>],
-    dep_link_builder: &dyn Fn(&[usize]) -> (Vec<LinkNode>, Vec<u16>),
+    dep_link_builder: &dyn Fn(&[usize]) -> Result<(Vec<LinkNode>, Vec<u16>), Syntax>,
     host_global_names: &[String],
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
     run_typecheck: bool,
 ) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
     let user_span = user_ast.span.clone();
-    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, _has_outer) =
+    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer) =
         build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
 
     let cst = Desugarer::desugar(wrapped_ast)?;
-    let (sst, scope, meta, _) = Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+    let (sst, scope, meta, _) =
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
 
     let ext_has_traits = deps.iter().any(|d| d.interface.has_traits_or_contracts());
 
@@ -753,6 +757,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
                 global_tys,
                 host_effect_sigs,
                 external_deps: &external_deps,
+                has_synthetic_outer_lambda: has_outer,
                 enable_side_table: false,
                 extract_module: None,
             },
@@ -776,6 +781,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
                 global_tys,
                 host_effect_sigs: &BTreeMap::new(),
                 external_deps: &external_deps,
+                has_synthetic_outer_lambda: has_outer,
                 enable_side_table: false,
                 extract_module: None,
             },
@@ -799,6 +805,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
                 global_tys,
                 host_effect_sigs: &BTreeMap::new(),
                 external_deps: &external_deps,
+                has_synthetic_outer_lambda: has_outer,
                 enable_side_table: false,
                 extract_module: None,
             },
@@ -811,7 +818,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
         (compile_sst(sst, scope)?, None)
     };
 
-    let (nodes, entry_dep_locals) = dep_link_builder(&active_dep_indices);
+    let (nodes, entry_dep_locals) = dep_link_builder(&active_dep_indices)?;
     let linked = link_module_graph(
         &nodes,
         entry_lambda,
@@ -833,11 +840,11 @@ pub(crate) fn typecheck_unit_with_deps<'a>(
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
 ) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
-    let (wrapped_ast, _active, external_shapes, external_deps, _has_outer) =
+    let (wrapped_ast, _active, external_shapes, external_deps, has_outer) =
         build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, _scope, meta, _) =
-        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
     let out = Unifier::check_with_external_deps(
         &sst,
         &meta,
@@ -846,6 +853,7 @@ pub(crate) fn typecheck_unit_with_deps<'a>(
             global_tys,
             host_effect_sigs,
             external_deps: &external_deps,
+            has_synthetic_outer_lambda: has_outer,
             enable_side_table: false,
             extract_module: None,
         },
@@ -866,9 +874,9 @@ pub(crate) fn inspect_unit_with_deps<'a>(
         build_wrapped_ast(user_ast, &mut symbols, deps, &[], false);
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, _scope, meta, _) =
-        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes)?;
+        Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
     let (result, env_schemes, side_table) =
-        Unifier::check_for_inspect_with_external_deps(&sst, &meta, &external_deps);
+        Unifier::check_for_inspect_with_external_deps(&sst, &meta, &external_deps, has_outer);
     let user_sst = if has_outer {
         match sst.item {
             SST::ScopedLambda(sl) => *sl.body,
@@ -1061,9 +1069,9 @@ impl LinkGraphBuilder {
         all_by_id: &HashMap<ModuleId, Arc<CompiledModule>>,
         std_bundle_modules: Option<&[(crate::prelude::StdMod, Arc<CompiledModule>)]>,
         std_bundle_id: Option<ModuleId>,
-    ) -> u16 {
+    ) -> Result<u16, Syntax> {
         if let Some(&slot) = self.module_slots.get(&compiled.interface.id) {
-            return slot;
+            return Ok(slot);
         }
         let mut arg_locals = Vec::with_capacity(compiled.interface.dep_order.len());
         for (dep_name, dep_id) in &compiled.interface.dep_order {
@@ -1073,34 +1081,39 @@ impl LinkGraphBuilder {
                 self.ensure_std_bundle(
                     std_bundle_modules.unwrap_or(&[]),
                     all_by_id,
-                )
+                )?
             } else if let Some(dep_mod) = all_by_id.get(dep_id) {
-                self.ensure_module(dep_mod, all_by_id, std_bundle_modules, std_bundle_id)
+                self.ensure_module(dep_mod, all_by_id, std_bundle_modules, std_bundle_id)?
             } else {
-                0
+                return Err(Syntax::error_no_note(&format!(
+                    "Linker error: missing compiled module dependency `{}` required by `{}`",
+                    dep_name, compiled.interface.canonical_name
+                )));
             };
             arg_locals.push(slot);
         }
-        let slot = self.nodes.len() as u16;
+        let slot = u16::try_from(self.nodes.len()).map_err(|_| {
+            Syntax::error_no_note("Linked module graph exceeds maximum 65,535 module slots")
+        })?;
         self.nodes.push(LinkNode::InitModule {
             lambda: Arc::clone(&compiled.init_lambda),
             arg_locals,
         });
         self.module_slots.insert(compiled.interface.id, slot);
-        slot
+        Ok(slot)
     }
 
     pub(crate) fn ensure_std_bundle(
         &mut self,
         std_mods: &[(crate::prelude::StdMod, Arc<CompiledModule>)],
         all_by_id: &HashMap<ModuleId, Arc<CompiledModule>>,
-    ) -> u16 {
+    ) -> Result<u16, Syntax> {
         if let Some(slot) = self.std_bundle_slot {
-            return slot;
+            return Ok(slot);
         }
         let mut entries = Vec::with_capacity(std_mods.len());
         for (which, compiled) in std_mods {
-            let mod_slot = self.ensure_module(compiled, all_by_id, None, None);
+            let mod_slot = self.ensure_module(compiled, all_by_id, None, None)?;
             let sub_name = which.submod_name().to_string();
             entries.push((
                 sub_name.clone(),
@@ -1108,10 +1121,12 @@ impl LinkGraphBuilder {
                 vec!["std".to_string(), sub_name],
             ));
         }
-        let slot = self.nodes.len() as u16;
+        let slot = u16::try_from(self.nodes.len()).map_err(|_| {
+            Syntax::error_no_note("Linked module graph exceeds maximum 65,535 module slots")
+        })?;
         self.nodes.push(LinkNode::BuildRecord(entries));
         self.std_bundle_slot = Some(slot);
-        slot
+        Ok(slot)
     }
 
     pub(crate) fn finish(self) -> Vec<LinkNode> {
@@ -1204,22 +1219,26 @@ pub(crate) fn compile_module_tree_separate(
     );
 
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
-    let dep_link_builder = |active_indices: &[usize]| -> (Vec<LinkNode>, Vec<u16>) {
-        let mut builder = LinkGraphBuilder::default();
-        let mut entry_locals = Vec::with_capacity(active_indices.len());
-        for &idx in active_indices {
-            let dep_id = deps[idx].interface.id;
-            let slot = if std_bundle_id == Some(dep_id) {
-                builder.ensure_std_bundle(&std_mods, &all_by_id)
-            } else if let Some(cm) = all_by_id.get(&dep_id) {
-                builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)
-            } else {
-                0
-            };
-            entry_locals.push(slot);
-        }
-        (builder.finish(), entry_locals)
-    };
+    let dep_link_builder =
+        |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
+            let mut builder = LinkGraphBuilder::default();
+            let mut entry_locals = Vec::with_capacity(active_indices.len());
+            for &idx in active_indices {
+                let dep_id = deps[idx].interface.id;
+                let slot = if std_bundle_id == Some(dep_id) {
+                    builder.ensure_std_bundle(&std_mods, &all_by_id)?
+                } else if let Some(cm) = all_by_id.get(&dep_id) {
+                    builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)?
+                } else {
+                    return Err(Syntax::error_no_note(&format!(
+                        "Linker error: missing compiled module dependency `{}`",
+                        deps[idx].param_name
+                    )));
+                };
+                entry_locals.push(slot);
+            }
+            Ok((builder.finish(), entry_locals))
+        };
 
     compile_unit_with_deps(
         root_ast,
@@ -1354,6 +1373,7 @@ fn compile_children_separate(
             &dep_ids,
             true,
             allow_user_macros,
+            false,
             &[],
         );
 

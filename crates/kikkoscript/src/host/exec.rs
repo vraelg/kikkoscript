@@ -39,9 +39,15 @@ pub(crate) fn is_forbidden_exec_env_key(key: &str) -> bool {
     upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("BASH_FUNC_")
+        || upper.starts_with("XDG_")
+        || upper.starts_with("GIT_")
+        || upper.starts_with("CARGO_")
+        || upper.starts_with("SSL_CERT_")
         || matches!(
             upper.as_str(),
-            "BASH_ENV"
+            "PATH"
+                | "HOME"
+                | "BASH_ENV"
                 | "ENV"
                 | "IFS"
                 | "CDPATH"
@@ -59,10 +65,19 @@ pub(crate) fn is_forbidden_exec_env_key(key: &str) -> bool {
                 | "LOCPATH"
                 | "HOSTALIASES"
                 | "RES_OPTIONS"
-                | "GIT_SSH_COMMAND"
-                | "GIT_EXEC_PATH"
-                | "GIT_CONFIG_PARAMETERS"
-                | "GIT_CONFIG_COUNT"
+                | "OPENSSL_CONF"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "RUSTC_WRAPPER"
+                | "MAKEFLAGS"
+                | "ZDOTDIR"
+                | "SSH_ASKPASS"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "LESSOPEN"
+                | "LESSCLOSE"
         )
 }
 
@@ -187,6 +202,12 @@ fn exec_proc_with_policy(
     }
     if let Some(ref explicit_env) = req.env {
         match &policy.env {
+            ExecEnvPolicy::Clear => {
+                return Err(ProcError::Denied(
+                    "Exec-Proc script env overrides require host `with_exec_env_allowlist` (default policy is `Clear`)"
+                        .to_string(),
+                ));
+            }
             ExecEnvPolicy::ExplicitMap(_) => {
                 return Err(ProcError::Denied(
                     "Exec-Proc script env overrides are forbidden when host locks an explicit env map"
@@ -203,7 +224,7 @@ fn exec_proc_with_policy(
                     }
                 }
             }
-            ExecEnvPolicy::Clear | ExecEnvPolicy::Inherit => {}
+            ExecEnvPolicy::Inherit => {}
         }
         for (k, v) in explicit_env {
             if k.is_empty()
@@ -334,6 +355,12 @@ fn exec_interactive_with_policy(
     }
     if let Some(ref explicit_env) = req.env {
         match &policy.env {
+            ExecEnvPolicy::Clear => {
+                return Err(ProcError::Denied(
+                    "Exec-Interactive script env overrides require host `with_exec_env_allowlist` (default policy is `Clear`)"
+                        .to_string(),
+                ));
+            }
             ExecEnvPolicy::ExplicitMap(_) => {
                 return Err(ProcError::Denied(
                     "Exec-Interactive script env overrides are forbidden when host locks an explicit env map"
@@ -350,7 +377,7 @@ fn exec_interactive_with_policy(
                     }
                 }
             }
-            ExecEnvPolicy::Clear | ExecEnvPolicy::Inherit => {}
+            ExecEnvPolicy::Inherit => {}
         }
         for (k, v) in explicit_env {
             if k.is_empty()
@@ -377,14 +404,48 @@ fn exec_interactive_with_policy(
     } else {
         apply_exec_env(&mut c, &policy.env, false);
     }
-    let status = c
+    let mut child = c
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
+        .spawn()
         .map_err(|err| {
             ProcError::SpawnFailed(format!("Exec-Interactive `{}` failed to spawn: {}", prog, err))
         })?;
+    let status = if let Some(timeout) = policy.timeout {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ProcError::Timeout(format!(
+                            "Exec-Interactive `{}` timed out after {} ms",
+                            prog,
+                            timeout.as_millis()
+                        )));
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    std::thread::sleep(rem.min(std::time::Duration::from_millis(10)));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProcError::IoError(format!(
+                        "Exec-Interactive `{}` wait error: {}",
+                        prog, err
+                    )));
+                }
+            }
+        }
+    } else {
+        child.wait().map_err(|err| {
+            ProcError::IoError(format!("Exec-Interactive `{}` wait error: {}", prog, err))
+        })?
+    };
     Ok(status.code().unwrap_or(-1) as i64)
 }
 
@@ -393,9 +454,10 @@ impl<'a> Host<'a> {
     /// Explicitly forbids `Exec-Shell`, failing closed even if
     /// another builder previously enabled shell execution.
     pub fn with_forbid_shell(self) -> Self {
-        self.on_effect::<ExecShell, String, _>(|_| {
-            Err("Exec-Shell is explicitly forbidden by host policy".to_string())
-        })
+        self.on_builtin_effect::<ExecShell, String, _>(
+            crate::common::effect::EXEC_SHELL_EFFECT_ID,
+            |_| Err("Exec-Shell is explicitly forbidden by host policy".to_string()),
+        )
     }
 
 
@@ -470,33 +532,42 @@ impl<'a> Host<'a> {
         let pol_proc = Arc::clone(&self.exec_policy);
         let pol_inter = Arc::clone(&self.exec_policy);
 
-        self.on_effect::<ExecShell, String, _>(move |ExecShell(cmd)| {
-            let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut c = Command::new("/bin/sh");
-            c.arg("-c").arg(&cmd);
-            apply_exec_env(&mut c, &policy.env, true);
-            crate::kernel::run_command_bounded_with_timeout(
-                &mut c,
-                &format!("Exec-Shell `{}`", cmd),
-                SANDBOX_MAX_READ_BYTES,
-                policy.timeout,
-            )
-        })
-        .on_effect::<Exec, String, _>(move |Exec(argv)| {
-            let Some((prog, args)) = argv.split_first() else {
-                return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
-            };
-            let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut c = Command::new(resolve_exec_program(prog));
-            c.args(args);
-            apply_exec_env(&mut c, &policy.env, false);
-            crate::kernel::run_command_bounded_with_timeout(
-                &mut c,
-                &format!("Exec `{}`", prog),
-                SANDBOX_MAX_READ_BYTES,
-                policy.timeout,
-            )
-        })
+        self.on_builtin_effect::<ExecShell, String, _>(
+            crate::common::effect::EXEC_SHELL_EFFECT_ID,
+            move |ExecShell(cmd)| {
+                let policy = pol_shell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut c = Command::new("/bin/sh");
+                c.arg("-c").arg(&cmd);
+                apply_exec_env(&mut c, &policy.env, true);
+                crate::kernel::run_command_bounded_with_timeout(
+                    &mut c,
+                    &format!("Exec-Shell `{}`", cmd),
+                    SANDBOX_MAX_READ_BYTES,
+                    policy.timeout,
+                )
+            },
+        )
+        .on_builtin_effect::<Exec, String, _>(
+            crate::common::effect::EXEC_EFFECT_ID,
+            move |Exec(argv)| {
+                let Some((prog, args)) = argv.split_first() else {
+                    return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
+                };
+                if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+                    return Err("Exec argv contains NUL byte".to_string());
+                }
+                let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut c = Command::new(resolve_exec_program(prog));
+                c.args(args);
+                apply_exec_env(&mut c, &policy.env, false);
+                crate::kernel::run_command_bounded_with_timeout(
+                    &mut c,
+                    &format!("Exec `{}`", prog),
+                    SANDBOX_MAX_READ_BYTES,
+                    policy.timeout,
+                )
+            },
+        )
         .on_builtin_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(
             crate::common::effect::EXEC_PROC_EFFECT_ID,
             move |req| {
@@ -513,14 +584,14 @@ impl<'a> Host<'a> {
         )
     }
 
-    /// Grants structured shell-free subprocess execution (`Exec`,
-    /// `Exec-Proc`, and `Exec-Interactive`) strictly restricted to executable
-    /// names in `allowed_programs` (zero `/bin/sh -c`; `Exec-Shell` remains
-    /// forbidden).
+    /// Grants structured shell-free subprocess execution (`Exec` and `Exec-Proc`)
+    /// strictly restricted to executable names in `allowed_programs` (zero
+    /// `/bin/sh -c`; explicitly revokes `Exec-Shell` via
+    /// [`Host::with_forbid_shell`]). `Exec-Interactive` requires explicit
+    /// opt-in via [`Host::with_exec_interactive_allowlist`].
     ///
-    /// For `Exec`, `Exec-Proc`, and `Exec-Interactive`, environments are
-    /// cleared (`env_clear`) by default so ambient host secrets are never
-    /// inherited accidentally.
+    /// Environments are cleared (`env_clear`) by default and script `env`
+    /// overrides require explicit [`Host::with_exec_env_allowlist`].
     pub fn with_exec_allowlist<I, S>(self, allowed_programs: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -530,39 +601,59 @@ impl<'a> Host<'a> {
 
         let allow: BTreeSet<String> = allowed_programs.into_iter().map(Into::into).collect();
         let allow_proc = allow.clone();
-        let allow_inter = allow.clone();
         let pol_exec = Arc::clone(&self.exec_policy);
         let pol_proc = Arc::clone(&self.exec_policy);
-        let pol_inter = Arc::clone(&self.exec_policy);
-        self.on_effect::<Exec, String, _>(move |Exec(argv)| {
-            let Some((prog, args)) = argv.split_first() else {
-                return Err("Exec expects a non-empty argv list `[program, ...]`".to_string());
-            };
-            if !allow.contains(prog) {
-                return Err(format!(
-                    "Exec access denied: program '{}' is not in allowlist",
-                    prog
-                ));
-            }
-            let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut c = Command::new(resolve_exec_program(prog));
-            c.args(args);
-            apply_exec_env(&mut c, &policy.env, false);
-            crate::kernel::run_command_bounded_with_timeout(
-                &mut c,
-                &format!("Exec `{}`", prog),
-                SANDBOX_MAX_READ_BYTES,
-                policy.timeout,
+        self.with_forbid_shell()
+            .on_builtin_effect::<Exec, String, _>(
+                crate::common::effect::EXEC_EFFECT_ID,
+                move |Exec(argv)| {
+                    let Some((prog, args)) = argv.split_first() else {
+                        return Err(
+                            "Exec expects a non-empty argv list `[program, ...]`".to_string()
+                        );
+                    };
+                    if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
+                        return Err("Exec argv contains NUL byte".to_string());
+                    }
+                    if !allow.contains(prog) {
+                        return Err(format!(
+                            "Exec access denied: program '{}' is not in allowlist",
+                            prog
+                        ));
+                    }
+                    let policy = pol_exec.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut c = Command::new(resolve_exec_program(prog));
+                    c.args(args);
+                    apply_exec_env(&mut c, &policy.env, false);
+                    crate::kernel::run_command_bounded_with_timeout(
+                        &mut c,
+                        &format!("Exec `{}`", prog),
+                        SANDBOX_MAX_READ_BYTES,
+                        policy.timeout,
+                    )
+                },
             )
-        })
-        .on_builtin_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(
-            crate::common::effect::EXEC_PROC_EFFECT_ID,
-            move |req| {
-                let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                Ok(exec_proc_with_policy(req, Some(&allow_proc), &policy))
-            },
-        )
-        .on_builtin_effect::<ExecInteractive, Result<i64, ProcError>, _>(
+            .on_builtin_effect::<ExecProc, Result<ProcOutput, ProcError>, _>(
+                crate::common::effect::EXEC_PROC_EFFECT_ID,
+                move |req| {
+                    let policy = pol_proc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    Ok(exec_proc_with_policy(req, Some(&allow_proc), &policy))
+                },
+            )
+    }
+
+    /// Explicitly grants interactive stdio-inheriting `Exec-Interactive`
+    /// execution strictly restricted to executable names in `allowed_programs`,
+    /// honoring host `exec_policy` (`timeout`, `env`, and `allowed_cwd_roots`).
+    pub fn with_exec_interactive_allowlist<I, S>(self, allowed_programs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let allow_inter: BTreeSet<String> =
+            allowed_programs.into_iter().map(Into::into).collect();
+        let pol_inter = Arc::clone(&self.exec_policy);
+        self.on_builtin_effect::<ExecInteractive, Result<i64, ProcError>, _>(
             crate::common::effect::EXEC_INTERACTIVE_EFFECT_ID,
             move |req| {
                 let policy = pol_inter.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -578,7 +669,7 @@ impl<'a> Host<'a> {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.with_exec_allowlist(allowed_programs).with_forbid_shell()
+        self.with_exec_allowlist(allowed_programs)
     }
 
 }

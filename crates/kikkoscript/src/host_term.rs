@@ -162,12 +162,13 @@ impl PosixTermDriver {
         }
     }
 
-    fn ensure_reader(&mut self) {
+    fn ensure_reader(&mut self) -> Result<(), String> {
         if self.rx.is_some() {
-            return;
+            return Ok(());
         }
-        let (tx, rx) = mpsc::channel::<Option<u8>>();
-        let _ = thread::Builder::new()
+        const MAX_TERM_INPUT_QUEUE: usize = 4096;
+        let (tx, rx) = mpsc::sync_channel::<Option<u8>>(MAX_TERM_INPUT_QUEUE);
+        thread::Builder::new()
             .name("kk-term-stdin".to_string())
             .spawn(move || {
                 let mut stdin = io::stdin().lock();
@@ -190,15 +191,19 @@ impl PosixTermDriver {
                         }
                     }
                 }
-            });
+            })
+            .map_err(|e| format!("Unable to spawn terminal stdin reader: {}", e))?;
         self.rx = Some(rx);
+        Ok(())
     }
 
     fn next_byte(&mut self, deadline: Option<Instant>) -> Result<Option<u8>, RecvTimeoutError> {
         if let Some(b) = self.buf.pop_front() {
             return Ok(Some(b));
         }
-        self.ensure_reader();
+        if self.ensure_reader().is_err() {
+            return Err(RecvTimeoutError::Disconnected);
+        }
         let Some(ref rx) = self.rx else {
             return Ok(None);
         };
@@ -218,15 +223,39 @@ impl PosixTermDriver {
     }
 
     fn write_stdout(s: &str) -> Result<(), String> {
+        if s.len() > crate::kernel::MAX_EXEC_OUTPUT_BYTES {
+            return Err(format!(
+                "Term-Write output exceeded maximum limit of {} bytes",
+                crate::kernel::MAX_EXEC_OUTPUT_BYTES
+            ));
+        }
         let mut out = io::stdout().lock();
         out.write_all(s.as_bytes())
             .and_then(|()| out.flush())
             .map_err(|e| format!("Terminal write error: {}", e))
     }
 
+    fn resolve_stty_path() -> Result<std::path::PathBuf, String> {
+        for fixed in [
+            "/bin/stty",
+            "/usr/bin/stty",
+            "/run/current-system/sw/bin/stty",
+        ] {
+            let p = std::path::Path::new(fixed);
+            if p.is_file() {
+                return Ok(p.to_path_buf());
+            }
+        }
+        crate::host_os::os_which("stty")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "Unable to locate `stty` executable".to_string())
+    }
+
     fn run_stty(args: &[&str]) -> Result<String, String> {
-        let out = Command::new("stty")
+        let stty_bin = Self::resolve_stty_path()?;
+        let out = Command::new(stty_bin)
             .args(args)
+            .env_clear()
             .stdin(std::process::Stdio::inherit())
             .output()
             .map_err(|e| format!("Unable to invoke `stty`: {}", e))?;
@@ -345,11 +374,13 @@ impl TermDriver for PosixTermDriver {
     }
 
     fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, String> {
-        let deadline = if timeout_ms < 0 {
-            None
-        } else {
-            Some(Instant::now() + Duration::from_millis(timeout_ms.min(60_000) as u64))
-        };
+        if timeout_ms < 0 {
+            return Err(
+                "Term-Read-Event timeout-ms must be non-negative (capped at 60000 ms)".to_string(),
+            );
+        }
+        let deadline =
+            Some(Instant::now() + Duration::from_millis(timeout_ms.min(60_000) as u64));
 
         let first = match self.next_byte(deadline) {
             Ok(Some(b)) => b,

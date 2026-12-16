@@ -94,13 +94,13 @@ pub fn has_bytecode_magic(bytes: &[u8]) -> bool {
 }
 
 /// Deterministically encodes a verified [`Lambda`] with an empty host-globals
-/// list into `.kkb` v1 bytes with a 32-byte SHA-256 integrity trailer.
+/// list into `.kkb` v2 bytes with a 32-byte SHA-256 integrity trailer.
 pub fn encode_lambda(lambda: &Lambda) -> Result<Vec<u8>, String> {
     encode_host_bytecode(lambda, &[])
 }
 
 /// Decodes, integrity-verifies (SHA-256), and CFG-verifies
-/// ([`Lambda::verify_detailed`]) a `.kkb` v1 bytecode buffer into an immutable
+/// ([`Lambda::verify_detailed`]) a `.kkb` v2 bytecode buffer into an immutable
 /// `Arc<Lambda>`.
 pub fn decode_lambda(bytes: &[u8]) -> Result<Arc<Lambda>, String> {
     let (lambda, _) = decode_host_bytecode(bytes)?;
@@ -108,7 +108,7 @@ pub fn decode_lambda(bytes: &[u8]) -> Result<Arc<Lambda>, String> {
 }
 
 /// Deterministically encodes a verified [`Lambda`] together with its sorted
-/// `expected_globals` host fingerprint into `.kkb` v1 bytes with a SHA-256
+/// `expected_globals` host fingerprint into `.kkb` v2 bytes with a SHA-256
 /// integrity trailer.
 pub fn encode_host_bytecode(lambda: &Lambda, expected_globals: &[String]) -> Result<Vec<u8>, String> {
     lambda
@@ -165,11 +165,32 @@ pub fn encode_host_bytecode(lambda: &Lambda, expected_globals: &[String]) -> Res
     Ok(out)
 }
 
+struct DecodeCtx<'a> {
+    sources: &'a [Arc<Source>],
+    allow_builtin_std_effects: bool,
+    user_effect_remap: BTreeMap<u64, EffectId>,
+}
+
 /// Decodes, verifies the SHA-256 trailer in constant time, validates all
-/// structural bounds and reserved effect IDs, and runs full
+/// structural bounds and reserved effect IDs, remaps all generative user
+/// [`EffectId`]s (`>= 100`) to fresh per-load IDs, and runs full
 /// [`Lambda::verify_detailed`] verification before returning
 /// `(Arc<Lambda>, expected_globals)`.
 pub fn decode_host_bytecode(bytes: &[u8]) -> Result<(Arc<Lambda>, Vec<String>), String> {
+    decode_host_bytecode_with_policy(bytes, true)
+}
+
+/// Like [`decode_host_bytecode`], additionally rejecting any reserved built-in
+/// `std.*` [`EffectId`] (`< 100`, other than core `Condition` and `Warning`) so
+/// untrusted `.kkb` v2 payloads cannot forge authenticated capability tokens.
+pub fn decode_host_bytecode_untrusted(bytes: &[u8]) -> Result<(Arc<Lambda>, Vec<String>), String> {
+    decode_host_bytecode_with_policy(bytes, false)
+}
+
+fn decode_host_bytecode_with_policy(
+    bytes: &[u8],
+    allow_builtin_std_effects: bool,
+) -> Result<(Arc<Lambda>, Vec<String>), String> {
     if bytes.len() < HEADER_LEN + SHA256_LEN {
         return Err("Truncated .kkb bytecode buffer".to_string());
     }
@@ -244,7 +265,12 @@ pub fn decode_host_bytecode(bytes: &[u8]) -> Result<(Arc<Lambda>, Vec<String>), 
         sources.push(Source::named(&contents, &path));
     }
 
-    let lambda = decode_lambda_body(&mut cur, &sources, 0)?;
+    let mut ctx = DecodeCtx {
+        sources: &sources,
+        allow_builtin_std_effects,
+        user_effect_remap: BTreeMap::new(),
+    };
+    let lambda = decode_lambda_body(&mut cur, &mut ctx, 0)?;
     if !cur.is_eof() {
         return Err(format!(
             ".kkb payload has {} unexpected trailing byte(s)",
@@ -725,7 +751,7 @@ impl<'a> Cursor<'a> {
 
 fn decode_lambda_body(
     cur: &mut Cursor<'_>,
-    sources: &[Arc<Source>],
+    ctx: &mut DecodeCtx<'_>,
     depth: usize,
 ) -> Result<Lambda, String> {
     if depth > MAX_DEPTH {
@@ -773,7 +799,8 @@ fn decode_lambda_body(
         let src_id = cur.read_u32()? as usize;
         let start = cur.read_u32()? as usize;
         let len = cur.read_u32()? as usize;
-        let src = sources
+        let src = ctx
+            .sources
             .get(src_id)
             .ok_or_else(|| format!("Invalid source index {} in .kkb span table", src_id))?;
         let end = start
@@ -797,7 +824,7 @@ fn decode_lambda_body(
     }
     let mut constants = Vec::with_capacity(consts_len.min(MAX_PREALLOC));
     for _ in 0..consts_len {
-        constants.push(decode_data(cur, sources, depth + 1)?);
+        constants.push(decode_data(cur, ctx, depth + 1)?);
     }
 
     Ok(Lambda {
@@ -812,7 +839,7 @@ fn decode_lambda_body(
 
 fn decode_data(
     cur: &mut Cursor<'_>,
-    sources: &[Arc<Source>],
+    ctx: &mut DecodeCtx<'_>,
     depth: usize,
 ) -> Result<Data, String> {
     if depth > MAX_DEPTH {
@@ -875,7 +902,7 @@ fn decode_data(
             Ok(Data::Regex(Arc::new(prog)))
         }
         TAG_LAMBDA => {
-            let lam = decode_lambda_body(cur, sources, depth + 1)?;
+            let lam = decode_lambda_body(cur, ctx, depth + 1)?;
             Ok(Data::Lambda(Arc::new(lam)))
         }
         TAG_BUILTIN => {
@@ -889,12 +916,16 @@ fn decode_data(
             let builtin = Builtin::from_bytecode_name(&name)
                 .ok_or_else(|| format!("Unknown builtin `{}` in .kkb bytecode", name))?;
             let arg_len = cur.read_u32()? as usize;
-            if arg_len > MAX_COLLECTION_ELEMS {
-                return Err("Bytecode PartialBuiltin args exceed limit".to_string());
+            let arity = builtin.arity();
+            if arg_len == 0 || arg_len >= arity || arg_len > MAX_COLLECTION_ELEMS {
+                return Err(format!(
+                    "Bytecode PartialBuiltin `{}` arg count {} invalid for arity {}",
+                    name, arg_len, arity
+                ));
             }
             let mut args = Vec::with_capacity(arg_len.min(MAX_PREALLOC));
             for _ in 0..arg_len {
-                args.push(decode_data(cur, sources, depth + 1)?);
+                args.push(decode_data(cur, ctx, depth + 1)?);
             }
             Ok(Data::partial_builtin(builtin, args))
         }
@@ -902,24 +933,35 @@ fn decode_data(
             let raw_id = cur.read_u64()?;
             let name = cur.read_str(256)?;
             let id = EffectId(raw_id);
-            // Cross-check reserved built-in EffectIds (< 100) against known built-ins.
-            if raw_id < 100 {
-                let valid_reserved = id == CONDITION_EFFECT_ID
-                    || id == WARNING_EFFECT_ID
-                    || builtin_std_effect_id(&name) == Some(id);
-                if !valid_reserved {
+            let final_id = if raw_id < 100 {
+                // Core Condition/Warning must match their exact canonical names;
+                // reserved built-in std.* capability IDs are permitted only when
+                // the caller's decode policy explicitly allows them.
+                let is_core_cond = id == CONDITION_EFFECT_ID && name == "Condition";
+                let is_core_warn = id == WARNING_EFFECT_ID && name == "Warning";
+                let is_std = ctx.allow_builtin_std_effects
+                    && builtin_std_effect_id(&name) == Some(id);
+                if !(is_core_cond || is_core_warn || is_std) {
                     return Err(format!(
                         "Invalid reserved EffectId {} for effect `{}` in .kkb bytecode",
                         raw_id, name
                     ));
                 }
-            }
-            Ok(Data::effect(id, name))
+                id
+            } else {
+                // Remap generative user EffectIds (>= 100) to fresh per-load
+                // IDs so untrusted .kkb modules cannot collide with or forge
+                // private user effects from other modules in the same process.
+                *ctx.user_effect_remap
+                    .entry(raw_id)
+                    .or_insert_with(EffectId::fresh)
+            };
+            Ok(Data::effect(final_id, name))
         }
         TAG_KIND => Ok(Data::kind(cur.read_str(256)?)),
         TAG_LABEL => {
             let tag_name = cur.read_str(256)?;
-            let inner = decode_data(cur, sources, depth + 1)?;
+            let inner = decode_data(cur, ctx, depth + 1)?;
             Ok(Data::label(tag_name, inner))
         }
         TAG_TUPLE => {
@@ -929,7 +971,7 @@ fn decode_data(
             }
             let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
             for _ in 0..len {
-                items.push(decode_data(cur, sources, depth + 1)?);
+                items.push(decode_data(cur, ctx, depth + 1)?);
             }
             Ok(Data::tuple(items))
         }
@@ -940,7 +982,7 @@ fn decode_data(
             }
             let mut items = Vec::with_capacity(len.min(MAX_PREALLOC));
             for _ in 0..len {
-                items.push(decode_data(cur, sources, depth + 1)?);
+                items.push(decode_data(cur, ctx, depth + 1)?);
             }
             Ok(Data::list(items))
         }
@@ -952,7 +994,7 @@ fn decode_data(
             let mut map = BTreeMap::new();
             for _ in 0..len {
                 let k = cur.read_str(4_096)?;
-                let v = decode_data(cur, sources, depth + 1)?;
+                let v = decode_data(cur, ctx, depth + 1)?;
                 map.insert(k, v);
             }
             Ok(Data::record(map))
@@ -964,8 +1006,8 @@ fn decode_data(
             }
             let mut map = BTreeMap::new();
             for _ in 0..len {
-                let k = decode_data(cur, sources, depth + 1)?;
-                let v = decode_data(cur, sources, depth + 1)?;
+                let k = decode_data(cur, ctx, depth + 1)?;
+                let v = decode_data(cur, ctx, depth + 1)?;
                 map.insert(k, v);
             }
             Ok(Data::map(map))
@@ -977,7 +1019,7 @@ fn decode_data(
             }
             let mut set = BTreeSet::new();
             for _ in 0..len {
-                set.insert(decode_data(cur, sources, depth + 1)?);
+                set.insert(decode_data(cur, ctx, depth + 1)?);
             }
             Ok(Data::set(set))
         }

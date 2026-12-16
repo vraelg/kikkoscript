@@ -479,6 +479,7 @@ impl<T: Debug> Debug for Spanned<T> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use alloc::{format, vec};
 
     #[test]
     fn combination() {

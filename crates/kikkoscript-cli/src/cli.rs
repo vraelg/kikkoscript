@@ -111,8 +111,12 @@ pub struct RunOpts {
     pub forbid_shell: bool,
     /// Explicitly forbid TCP network effects and offline-lock package dependency resolution
     pub forbid_net: bool,
-    /// Allowlisted executables for shell-free `Exec-Proc` / `Exec-Interactive` / `Exec` (leaves `Exec-Shell` forbidden)
+    /// Allowlisted executables for shell-free `Exec-Proc` / `Exec` (leaves `Exec-Shell` and `Exec-Interactive` forbidden)
     pub allow_exec: Vec<String>,
+    /// Allowlisted executables for interactive stdio-inheriting `Exec-Interactive`
+    pub allow_exec_interactive: Vec<String>,
+    /// Allowlisted guest environment variable keys permitted in `Exec-Proc` / `Exec-Interactive` `env` maps
+    pub allow_exec_env: Vec<String>,
     /// Jailed read-only directory capabilities (`--ro-dir [NAME=]PATH`)
     pub ro_dirs: Vec<(Option<String>, PathBuf)>,
     /// Jailed read-write directory capabilities (`--rw-dir [NAME=]PATH`)
@@ -163,6 +167,8 @@ impl Default for RunOpts {
             forbid_shell: false,
             forbid_net: false,
             allow_exec: Vec::new(),
+            allow_exec_interactive: Vec::new(),
+            allow_exec_env: Vec::new(),
             ro_dirs: Vec::new(),
             rw_dirs: Vec::new(),
             allow_csprng: false,
@@ -253,7 +259,9 @@ RUN OPTIONS (`kk run`):
     --forbid-root                    Refuse execution when real or effective UID is 0
     --forbid-shell                   Explicitly forbid `Exec-Shell`
     --forbid-net                     Explicitly forbid TCP network effects and git fetches
-    --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec-Interactive`
+    --allow-exec PROG[,PROG...]      Allowlist executables for shell-free `Exec-Proc` / `Exec`
+    --allow-exec-interactive PROG    Allowlist executables for stdio-inheriting `Exec-Interactive`
+    --allow-exec-env KEY[,KEY...]    Allowlist guest env variable keys for `Exec-Proc` / `Exec-Interactive`
     --ro-dir [NAME=]PATH             Bind jailed read-only `Dir-Cap` (default name: `ro-dir`)
     --rw-dir [NAME=]PATH             Bind jailed read-write `Dir-Cap` (default name: `rw-dir`)
     --allow-csprng                   Grant OS CSPRNG (`Csprng-Bytes`)
@@ -669,6 +677,44 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
             }
             s if s.starts_with("--allow-exec=") => {
                 push_allow_exec(&mut opts.allow_exec, &s["--allow-exec=".len()..])?;
+            }
+            "--allow-exec-interactive" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err(
+                        "Expected executable name(s) after `--allow-exec-interactive`".to_string(),
+                    );
+                };
+                push_csv_nonempty(
+                    "--allow-exec-interactive",
+                    &mut opts.allow_exec_interactive,
+                    next,
+                )?;
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--allow-exec-interactive=") => {
+                push_csv_nonempty(
+                    "--allow-exec-interactive",
+                    &mut opts.allow_exec_interactive,
+                    &s["--allow-exec-interactive=".len()..],
+                )?;
+            }
+            "--allow-exec-env" => {
+                let Some(next) = args.get(i + 1) else {
+                    return Err(
+                        "Expected environment variable key(s) after `--allow-exec-env`".to_string(),
+                    );
+                };
+                push_csv_nonempty("--allow-exec-env", &mut opts.allow_exec_env, next)?;
+                i += 2;
+                continue;
+            }
+            s if s.starts_with("--allow-exec-env=") => {
+                push_csv_nonempty(
+                    "--allow-exec-env",
+                    &mut opts.allow_exec_env,
+                    &s["--allow-exec-env=".len()..],
+                )?;
             }
             "--allow-env" => {
                 let Some(next) = args.get(i + 1) else {

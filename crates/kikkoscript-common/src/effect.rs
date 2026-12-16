@@ -71,6 +71,9 @@ pub const TERM_SHOW_CURSOR_EFFECT_ID: EffectId = EffectId(50);
 pub const TERM_SIZE_EFFECT_ID: EffectId = EffectId(51);
 pub const TERM_WRITE_EFFECT_ID: EffectId = EffectId(52);
 pub const TERM_READ_EVENT_EFFECT_ID: EffectId = EffectId(53);
+pub const READ_ENV_EFFECT_ID: EffectId = EffectId(54);
+pub const CLOCK_NOW_EFFECT_ID: EffectId = EffectId(55);
+pub const CLOCK_MONOTONIC_EFFECT_ID: EffectId = EffectId(56);
 
 /// Maps a built-in `std.*` effect declaration name to its reserved [`EffectId`].
 /// Callers must only apply this to declarations originating from an authenticated
@@ -128,6 +131,9 @@ pub fn builtin_std_effect_id(name: &str) -> Option<EffectId> {
         "Term-Size" => TERM_SIZE_EFFECT_ID,
         "Term-Write" => TERM_WRITE_EFFECT_ID,
         "Term-Read-Event" => TERM_READ_EVENT_EFFECT_ID,
+        "Read-Env" => READ_ENV_EFFECT_ID,
+        "Clock-Now" => CLOCK_NOW_EFFECT_ID,
+        "Clock-Monotonic" => CLOCK_MONOTONIC_EFFECT_ID,
         _ => return None,
     })
 }

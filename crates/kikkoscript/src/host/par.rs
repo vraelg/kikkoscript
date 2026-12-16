@@ -61,9 +61,10 @@ impl<'a> Host<'a> {
     pub fn with_max_parallel_threads(mut self, max_threads: usize) -> Self {
         let clamped = max_threads.max(1);
         self.max_parallel_threads = Some(clamped);
-        if let Ok(mut p) = self.par_policy.lock() {
-            p.max_threads = Some(clamped);
-        }
+        self.par_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_threads = Some(clamped);
         self
     }
 

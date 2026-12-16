@@ -57,6 +57,8 @@ pub use crate::host_os::{
 mod dir;
 #[cfg(feature = "std")]
 mod exec;
+#[cfg(feature = "std")]
+pub(crate) use exec::is_forbidden_exec_env_key;
 mod module;
 #[cfg(feature = "std")]
 mod net;
@@ -299,8 +301,11 @@ impl<'a> Host<'a> {
     pub fn with_max_frames(mut self, max_frames: usize) -> Self {
         self.max_frames = max_frames;
         #[cfg(feature = "std")]
-        if let Ok(mut p) = self.par_policy.lock() {
-            p.max_frames = max_frames;
+        {
+            self.par_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .max_frames = max_frames;
         }
         self
     }
@@ -309,8 +314,11 @@ impl<'a> Host<'a> {
     pub fn with_step_budget(mut self, step_budget: usize) -> Self {
         self.step_budget = Some(step_budget);
         #[cfg(feature = "std")]
-        if let Ok(mut p) = self.par_policy.lock() {
-            p.step_budget = Some(step_budget);
+        {
+            self.par_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .step_budget = Some(step_budget);
         }
         self
     }
@@ -319,8 +327,11 @@ impl<'a> Host<'a> {
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
         self.memory_budget = Some(bytes);
         #[cfg(feature = "std")]
-        if let Ok(mut p) = self.par_policy.lock() {
-            p.memory_budget = Some(bytes);
+        {
+            self.par_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .memory_budget = Some(bytes);
         }
         self
     }
@@ -473,8 +484,9 @@ impl<'a> Host<'a> {
     }
 
 
-    /// Explicitly marks `Exit` as an allowed top-level effect when
-    /// `with_strict_effects(true)` is enabled.
+    /// Explicitly enables the authenticated `std.io.exit` (`Exit`) effect
+    /// returning `HostError::Exit(code)` (and marks `Exit` as allowed when
+    /// `with_strict_effects(true)` is enabled).
     pub fn with_exit(mut self) -> Self {
         self.exit_registered = true;
         self
@@ -534,17 +546,24 @@ impl<'a> Host<'a> {
     /// Grants deterministic, replayable `Clock-Now` and `Clock-Monotonic`
     /// capabilities returning fixed millisecond timestamps (works in `#![no_std]`).
     pub fn with_fixed_clock(self, epoch_ms: i64, mono_ms: i64) -> Self {
-        self.on_effect::<ClockNow, i64, _>(move |ClockNow(())| Ok(epoch_ms))
-            .on_effect::<ClockMonotonic, i64, _>(move |ClockMonotonic(())| Ok(mono_ms))
+        self.on_builtin_effect::<ClockNow, i64, _>(
+            crate::common::effect::CLOCK_NOW_EFFECT_ID,
+            move |ClockNow(())| Ok(epoch_ms),
+        )
+        .on_builtin_effect::<ClockMonotonic, i64, _>(
+            crate::common::effect::CLOCK_MONOTONIC_EFFECT_ID,
+            move |ClockMonotonic(())| Ok(mono_ms),
+        )
     }
 
     /// Grants sandboxed, read-only `Read-Env` lookups backed strictly by the
     /// explicit `env` allowlist map (returns `Some value` or `None` to scripts;
     /// never reads ambient process environment variables).
     pub fn with_env_map(self, env: BTreeMap<String, String>) -> Self {
-        self.on_effect::<ReadEnv, Option<String>, _>(move |ReadEnv(key)| {
-            Ok(env.get(&key).cloned())
-        })
+        self.on_builtin_effect::<ReadEnv, Option<String>, _>(
+            crate::common::effect::READ_ENV_EFFECT_ID,
+            move |ReadEnv(key)| Ok(env.get(&key).cloned()),
+        )
     }
 
 
@@ -594,6 +613,8 @@ impl<'a> Host<'a> {
         R: Inject,
         F: FnMut(E) -> Result<R, String> + 'a,
     {
+        self.effect_sigs
+            .insert(String::from(E::NAME), (E::ty(), R::ty()));
         self.named_effect_handlers.insert(
             E::NAME,
             Box::new(move |effect| {

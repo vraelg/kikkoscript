@@ -904,6 +904,9 @@ impl Unifier {
                 span,
             ));
         }
+        if let Some(frame) = self.local_declared_types_stack.last_mut() {
+            frame.insert(td.name.clone());
+        }
         match &td.body {
             TypeDeclBody::Adt(variants) => {
                 let mut constructors = BTreeMap::new();

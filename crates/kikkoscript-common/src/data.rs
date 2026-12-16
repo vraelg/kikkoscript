@@ -575,11 +575,11 @@ pub const KKSTR_INLINE_CAP: usize = 14;
 /// of [`KkStrRepr::SliceSmall`] (16 MiB - 1).
 const KKSTR_SMALL_SLICE_MAX_LEN: usize = 0x00FF_FFFF;
 
-/// Retention-bomb threshold: slicing a tiny window (`len <= 256` bytes and
-/// `len * 16 <= backing.len()`) out of a large (`>= 64 KiB`) heap string
-/// materializes a fresh small allocation so a tiny slice never pins a huge file.
-const KKSTR_RETENTION_BACKING_THRESHOLD: usize = 64 * 1024;
-const KKSTR_RETENTION_MAX_COPY: usize = 256;
+/// Retention-bomb threshold: slicing a window representing `<= 1/4` of a
+/// `>= 4 KiB` heap string materializes a fresh owned copy so small slices of
+/// any size (including `> 256` bytes) never pin huge parent buffers indefinitely.
+const KKSTR_RETENTION_BACKING_THRESHOLD: usize = 4 * 1024;
+const KKSTR_RETENTION_RATIO: usize = 4;
 
 #[derive(Clone)]
 struct LargeStrSlice {
@@ -770,6 +770,7 @@ impl KkStr {
 
     /// Returns `(backing_arc_ptr, backing_len)` for heap-backed strings, or
     /// `None` for inline SSO strings (which carry no heap allocation).
+    /// Used for heap-backing memory deduplication (e.g. `charge_host_value`).
     #[inline]
     pub fn heap_identity(&self) -> Option<(usize, usize)> {
         match &self.0 {
@@ -778,6 +779,20 @@ impl KkStr {
                 Some((Arc::as_ptr(b) as usize, b.len()))
             }
             KkStrRepr::SliceLarge(sl) => Some((Arc::as_ptr(&sl.backing) as usize, sl.backing.len())),
+        }
+    }
+
+    /// Returns `(slice_data_ptr, slice_len)` for heap-backed strings, uniquely
+    /// identifying the exact byte slice (never colliding across distinct
+    /// substrings sliced from the same `Arc<String>` backing).
+    #[inline]
+    pub fn slice_identity(&self) -> Option<(usize, usize)> {
+        match &self.0 {
+            KkStrRepr::Inline { .. } => None,
+            KkStrRepr::Owned(_) | KkStrRepr::SliceSmall { .. } | KkStrRepr::SliceLarge(_) => {
+                let s = self.as_str();
+                Some((s.as_ptr() as usize, s.len()))
+            }
         }
     }
 
@@ -876,8 +891,7 @@ impl KkStr {
             KkStrRepr::SliceLarge(sl) => (&sl.backing, sl.start),
         };
         if backing.len() >= KKSTR_RETENTION_BACKING_THRESHOLD
-            && new_len <= KKSTR_RETENTION_MAX_COPY
-            && new_len.saturating_mul(16) <= backing.len()
+            && new_len.saturating_mul(KKSTR_RETENTION_RATIO) <= backing.len()
         {
             return Some((KkStr(KkStrRepr::Owned(Arc::new(s[lo..hi].to_string()))), new_len));
         }
@@ -1884,11 +1898,11 @@ impl Data {
     ) -> core::result::Result<(), ()> {
         enum Task<'a> {
             Lit(&'a str),
-            Owned(String),
             Val(&'a Data),
         }
 
         let cap_opt = max_bytes.map(|l| l.saturating_add(2));
+        let max_stack = max_bytes.map(|l| l.saturating_mul(4).saturating_add(64));
         let mut written = 0usize;
         let mut push_str = |s: &str, out: &mut W| -> core::result::Result<(), ()> {
             written = written.saturating_add(s.len());
@@ -1902,9 +1916,13 @@ impl Data {
 
         let mut stack = vec![Task::Val(self)];
         while let Some(task) = stack.pop() {
+            if let Some(limit) = max_stack {
+                if stack.len() > limit {
+                    return Err(());
+                }
+            }
             match task {
                 Task::Lit(s) => push_str(s, out)?,
-                Task::Owned(s) => push_str(&s, out)?,
                 Task::Val(val) => match val {
                     Data::Float(n) => push_str(&format!("{}", n), out)?,
                     Data::Integer(n) => push_str(&format!("{}", n), out)?,
@@ -1936,7 +1954,14 @@ impl Data {
                         }
                         push_str("]", out)?;
                     }
-                    Data::Regex(rx) => push_str(&format!("{}", rx), out)?,
+                    Data::Regex(rx) => {
+                        if let Some(limit) = max_bytes {
+                            if rx.source.len().saturating_add(2) > limit {
+                                return Err(());
+                            }
+                        }
+                        push_str(&format!("{}", rx), out)?;
+                    }
                     Data::Lambda(_) | Data::Closure(_) => push_str("Function", out)?,
                     Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
                     Data::PartialBuiltin(pb) => {
@@ -1998,7 +2023,7 @@ impl Data {
                         for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
                             stack.push(Task::Val(v));
                             stack.push(Task::Lit(": "));
-                            stack.push(Task::Owned(k.clone()));
+                            stack.push(Task::Lit(k.as_str()));
                             if idx > 0 {
                                 stack.push(Task::Lit(", "));
                             }
@@ -2061,8 +2086,20 @@ impl Data {
         other: &Self,
         max_work: Option<usize>,
     ) -> core::result::Result<(Ordering, usize), ()> {
+        const MAX_SEEN_PAIRS: usize = 65_536;
+
         enum CmpTask<'a> {
             Data(&'a Data, &'a Data),
+            DataSlices(&'a [Data], &'a [Data]),
+            RecordIters(RecordIter<'a>, RecordIter<'a>),
+            MapIters(
+                alloc::collections::btree_map::Iter<'a, Data, Data>,
+                alloc::collections::btree_map::Iter<'a, Data, Data>,
+            ),
+            SetIters(
+                alloc::collections::btree_set::Iter<'a, Data>,
+                alloc::collections::btree_set::Iter<'a, Data>,
+            ),
             Str(&'a str, &'a str),
             Usize(usize, usize),
         }
@@ -2072,13 +2109,31 @@ impl Data {
         let mut seen_pairs: Option<BTreeSet<(u8, usize, usize, usize)>> = None;
         let mut stack = vec![CmpTask::Data(self, other)];
 
-        let mut already_proved_equal =
-            |visits: usize, rank: u8, pa: usize, pb: usize, extra: usize| -> bool {
+        let mut check_seen =
+            |visits: usize,
+             rank: u8,
+             pa: usize,
+             pb: usize,
+             extra: usize|
+             -> core::result::Result<bool, ()> {
                 if visits <= 64 {
-                    return false;
+                    return Ok(false);
                 }
                 let set = seen_pairs.get_or_insert_with(BTreeSet::new);
-                !set.insert((rank, pa, pb, extra))
+                let key = (rank, pa, pb, extra);
+                if set.contains(&key) {
+                    return Ok(true);
+                }
+                if set.len() >= MAX_SEEN_PAIRS {
+                    if max_work.is_some() {
+                        return Err(());
+                    }
+                    // Unbounded Ord::cmp fallback: stop growing memo set so
+                    // untracked heap memory stays strictly capped.
+                    return Ok(false);
+                }
+                set.insert(key);
+                Ok(false)
             };
 
         while let Some(task) = stack.pop() {
@@ -2090,6 +2145,38 @@ impl Data {
                 }
             }
             match task {
+                CmpTask::DataSlices(mut sa, mut sb) => {
+                    if let (Some((xa, rest_a)), Some((xb, rest_b))) =
+                        (sa.split_first(), sb.split_first())
+                    {
+                        sa = rest_a;
+                        sb = rest_b;
+                        if !sa.is_empty() && !sb.is_empty() {
+                            stack.push(CmpTask::DataSlices(sa, sb));
+                        }
+                        stack.push(CmpTask::Data(xa, xb));
+                    }
+                }
+                CmpTask::RecordIters(mut ia, mut ib) => {
+                    if let (Some((ka, va)), Some((kb, vb))) = (ia.next(), ib.next()) {
+                        stack.push(CmpTask::RecordIters(ia, ib));
+                        stack.push(CmpTask::Data(va, vb));
+                        stack.push(CmpTask::Str(ka.as_str(), kb.as_str()));
+                    }
+                }
+                CmpTask::MapIters(mut ia, mut ib) => {
+                    if let (Some((ka, va)), Some((kb, vb))) = (ia.next(), ib.next()) {
+                        stack.push(CmpTask::MapIters(ia, ib));
+                        stack.push(CmpTask::Data(va, vb));
+                        stack.push(CmpTask::Data(ka, kb));
+                    }
+                }
+                CmpTask::SetIters(mut ia, mut ib) => {
+                    if let (Some(xa), Some(xb)) = (ia.next(), ib.next()) {
+                        stack.push(CmpTask::SetIters(ia, ib));
+                        stack.push(CmpTask::Data(xa, xb));
+                    }
+                }
                 CmpTask::Str(a, b) => {
                     work = work.saturating_add(a.len().min(b.len()) / 32);
                     if let Some(limit) = max_work {
@@ -2189,6 +2276,12 @@ impl Data {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.source.len().min(b.source.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.source
                                     .cmp(&b.source)
                                     .then_with(|| a.flags.format_adverbs().cmp(&b.flags.format_adverbs()))
@@ -2198,15 +2291,27 @@ impl Data {
                             if a.ptr_eq(b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.len().min(b.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.as_str().cmp(b.as_str())
                             }
                         }
                         (Data::Label(a), Data::Label(b)) => {
                             let pa = core::ptr::from_ref(a.as_ref()) as usize;
                             let pb = core::ptr::from_ref(b.as_ref()) as usize;
-                            if pa == pb || already_proved_equal(visits, 1, pa, pb, 0) {
+                            if pa == pb || check_seen(visits, 1, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.0.len().min(b.0.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 let name_ord = a.0.cmp(&b.0);
                                 if name_ord != Ordering::Equal {
                                     name_ord
@@ -2219,10 +2324,10 @@ impl Data {
                         (Data::Tuple(a), Data::Tuple(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if !a.ptr_eq(b) && !already_proved_equal(visits, 2, pa, pb, 0) {
+                            if !a.ptr_eq(b) && !check_seen(visits, 2, pa, pb, 0)? {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
-                                for (x, y) in a.iter().zip(b.iter()).rev() {
-                                    stack.push(CmpTask::Data(x, y));
+                                if !a.is_empty() && !b.is_empty() {
+                                    stack.push(CmpTask::DataSlices(&a.0, &b.0));
                                 }
                             }
                             Ordering::Equal
@@ -2230,17 +2335,17 @@ impl Data {
                         (Data::List(a), Data::List(b)) => {
                             let same_slice_seen = a.len() == b.len()
                                 && !a.is_empty()
-                                && already_proved_equal(
+                                && check_seen(
                                     visits,
                                     3,
                                     a.as_slice().as_ptr() as usize,
                                     b.as_slice().as_ptr() as usize,
                                     a.len(),
-                                );
+                                )?;
                             if !a.ptr_eq(b) && !same_slice_seen {
                                 stack.push(CmpTask::Usize(a.len(), b.len()));
-                                for (x, y) in a.iter().zip(b.iter()).rev() {
-                                    stack.push(CmpTask::Data(x, y));
+                                if !a.is_empty() && !b.is_empty() {
+                                    stack.push(CmpTask::DataSlices(a.as_slice(), b.as_slice()));
                                 }
                             }
                             Ordering::Equal
@@ -2248,15 +2353,10 @@ impl Data {
                         (Data::Record(a), Data::Record(b)) => {
                             let pa = Arc::as_ptr(a) as usize;
                             let pb = Arc::as_ptr(b) as usize;
-                            if !Arc::ptr_eq(a, b) && !already_proved_equal(visits, 4, pa, pb, 0) {
-                                let a_entries: Vec<(&String, &Data)> = a.iter().collect();
-                                let b_entries: Vec<(&String, &Data)> = b.iter().collect();
-                                stack.push(CmpTask::Usize(a_entries.len(), b_entries.len()));
-                                for ((ka, va), (kb, vb)) in
-                                    a_entries.into_iter().zip(b_entries.into_iter()).rev()
-                                {
-                                    stack.push(CmpTask::Data(va, vb));
-                                    stack.push(CmpTask::Str(ka.as_str(), kb.as_str()));
+                            if !Arc::ptr_eq(a, b) && !check_seen(visits, 4, pa, pb, 0)? {
+                                stack.push(CmpTask::Usize(a.len(), b.len()));
+                                if !a.is_empty() && !b.is_empty() {
+                                    stack.push(CmpTask::RecordIters(a.iter(), b.iter()));
                                 }
                             }
                             Ordering::Equal
@@ -2264,15 +2364,10 @@ impl Data {
                         (Data::Map(a), Data::Map(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if !a.ptr_eq(b) && !already_proved_equal(visits, 5, pa, pb, 0) {
-                                let a_entries: Vec<(&Data, &Data)> = a.iter().collect();
-                                let b_entries: Vec<(&Data, &Data)> = b.iter().collect();
-                                stack.push(CmpTask::Usize(a_entries.len(), b_entries.len()));
-                                for ((ka, va), (kb, vb)) in
-                                    a_entries.into_iter().zip(b_entries.into_iter()).rev()
-                                {
-                                    stack.push(CmpTask::Data(va, vb));
-                                    stack.push(CmpTask::Data(ka, kb));
+                            if !a.ptr_eq(b) && !check_seen(visits, 5, pa, pb, 0)? {
+                                stack.push(CmpTask::Usize(a.len(), b.len()));
+                                if !a.is_empty() && !b.is_empty() {
+                                    stack.push(CmpTask::MapIters(a.iter(), b.iter()));
                                 }
                             }
                             Ordering::Equal
@@ -2280,12 +2375,10 @@ impl Data {
                         (Data::Set(a), Data::Set(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if !a.ptr_eq(b) && !already_proved_equal(visits, 6, pa, pb, 0) {
-                                let a_elems: Vec<&Data> = a.iter().collect();
-                                let b_elems: Vec<&Data> = b.iter().collect();
-                                stack.push(CmpTask::Usize(a_elems.len(), b_elems.len()));
-                                for (xa, xb) in a_elems.into_iter().zip(b_elems.into_iter()).rev() {
-                                    stack.push(CmpTask::Data(xa, xb));
+                            if !a.ptr_eq(b) && !check_seen(visits, 6, pa, pb, 0)? {
+                                stack.push(CmpTask::Usize(a.len(), b.len()));
+                                if !a.is_empty() && !b.is_empty() {
+                                    stack.push(CmpTask::SetIters(a.iter(), b.iter()));
                                 }
                             }
                             Ordering::Equal
@@ -2297,7 +2390,7 @@ impl Data {
                         (Data::PartialBuiltin(a), Data::PartialBuiltin(b)) => {
                             let pa = Arc::as_ptr(&a.0) as usize;
                             let pb = Arc::as_ptr(&b.0) as usize;
-                            if a.ptr_eq(b) || already_proved_equal(visits, 7, pa, pb, 0) {
+                            if a.ptr_eq(b) || check_seen(visits, 7, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
                                 let ord = a.0.builtin.cmp(&b.0.builtin);
@@ -2305,8 +2398,8 @@ impl Data {
                                     ord
                                 } else {
                                     stack.push(CmpTask::Usize(a.0.args.len(), b.0.args.len()));
-                                    for (xa, xb) in a.0.args.iter().zip(b.0.args.iter()).rev() {
-                                        stack.push(CmpTask::Data(xa, xb));
+                                    if !a.0.args.is_empty() && !b.0.args.is_empty() {
+                                        stack.push(CmpTask::DataSlices(&a.0.args, &b.0.args));
                                     }
                                     Ordering::Equal
                                 }
@@ -2316,18 +2409,31 @@ impl Data {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.code.len().min(b.code.len()) / 32);
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.cmp(b)
                             }
                         }
                         (Data::Closure(a), Data::Closure(b)) => {
                             let pa = core::ptr::from_ref(a.as_ref()) as usize;
                             let pb = core::ptr::from_ref(b.as_ref()) as usize;
-                            if pa == pb || already_proved_equal(visits, 8, pa, pb, 0) {
+                            if pa == pb || check_seen(visits, 8, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
                                 let lam_ord = if Arc::ptr_eq(&a.lambda, &b.lambda) {
                                     Ordering::Equal
                                 } else {
+                                    work = work
+                                        .saturating_add(a.lambda.code.len().min(b.lambda.code.len()) / 32);
+                                    if let Some(limit) = max_work {
+                                        if work > limit {
+                                            return Err(());
+                                        }
+                                    }
                                     a.lambda.cmp(&b.lambda)
                                 };
                                 let head_ord = lam_ord.then_with(|| a.captures.cmp(&b.captures));
@@ -2338,10 +2444,11 @@ impl Data {
                                         a.partial_args.len(),
                                         b.partial_args.len(),
                                     ));
-                                    for (xa, xb) in
-                                        a.partial_args.iter().zip(b.partial_args.iter()).rev()
-                                    {
-                                        stack.push(CmpTask::Data(xa, xb));
+                                    if !a.partial_args.is_empty() && !b.partial_args.is_empty() {
+                                        stack.push(CmpTask::DataSlices(
+                                            &a.partial_args,
+                                            &b.partial_args,
+                                        ));
                                     }
                                     Ordering::Equal
                                 }
@@ -2354,6 +2461,12 @@ impl Data {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
                             } else {
+                                work = work.saturating_add(a.len().min(b.len()));
+                                if let Some(limit) = max_work {
+                                    if work > limit {
+                                        return Err(());
+                                    }
+                                }
                                 a.as_slice().cmp(b.as_slice())
                             }
                         }
@@ -2368,6 +2481,214 @@ impl Data {
             }
         }
         Ok((Ordering::Equal, work))
+    }
+
+    /// Computes a bounded worst-case comparison work estimate (in 32-byte /
+    /// structural-node units) for using `self` as a `BTreeMap` / `BTreeSet` key,
+    /// guarding against unbudgeted large-leaf scans and quadratic shift-DAG
+    /// comparisons inside `Ord for Data`.
+    ///
+    /// Returns `Ok(0)` in O(1) for small scalars (`Integer`, `Boolean`, inline
+    /// `KkStr`, etc.) and `Err(())` immediately if the key's structural cost
+    /// exceeds `max_work`.
+    pub fn key_structural_cost_bounded(&self, max_work: usize) -> core::result::Result<usize, ()> {
+        match self {
+            Data::Unit
+            | Data::Boolean(_)
+            | Data::Integer(_)
+            | Data::Float(_)
+            | Data::Rat(_)
+            | Data::Builtin(_)
+            | Data::Effect(_)
+            | Data::Continuation(_)
+            | Data::RestartInvoker(_)
+            | Data::Decliner(_)
+            | Data::UserData(_)
+            | Data::HostFn(_) => return Ok(0),
+            Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
+                let w = s.len() / 32;
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
+            Data::Bytes(b) => {
+                let w = b.len() / 32;
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
+            Data::FloatArray(v) => {
+                let w = v.len() / 8;
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
+            Data::Regex(r) => {
+                let w = r.source.len() / 32;
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
+            Data::RestartChecker(v) => {
+                let w = v.len();
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
+            Data::Lambda(l) => {
+                let w = l.code.len() / 32;
+                return if w > max_work { Err(()) } else { Ok(w) };
+            }
+            _ => {}
+        }
+
+        // Walk the unique DAG structure of `self`. Pure trees (`has_dag_sharing
+        // == false`) pay strictly linear cost `O(nodes + leaves)`. Keys with
+        // shared `Arc` DAG back-edges pay `O(compound_nodes^2)` (matching worst-case
+        // `seen_pairs` work in `cmp_bounded_with_work`) and are capped at 256
+        // unique compound nodes so `seen_pairs` (`256^2 = 65_536`) can never
+        // overflow into exponential shift-DAG comparisons inside `BTreeMap`/`BTreeSet`.
+        const MAX_SHARED_DAG_KEY_NODES: usize = 256;
+        let mut seen: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
+        let mut stack: Vec<&Data> = vec![self];
+        let mut compound_nodes = 0usize;
+        let mut leaf_and_edge_work = 0usize;
+        let mut has_dag_sharing = false;
+
+        while let Some(node) = stack.pop() {
+            if let Some(id) = node.value_identity() {
+                if !seen.insert(id) {
+                    has_dag_sharing = true;
+                    continue;
+                }
+            }
+            match node {
+                Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(s.len() / 32);
+                }
+                Data::Bytes(b) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(b.len() / 32);
+                }
+                Data::FloatArray(v) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(v.len() / 8);
+                }
+                Data::Regex(r) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(r.source.len() / 32);
+                }
+                Data::Lambda(l) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(l.code.len() / 32);
+                }
+                Data::RestartChecker(v) => {
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(v.len());
+                }
+                Data::Label(lbl) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(1 + lbl.0.len() / 32);
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    stack.push(&lbl.1);
+                }
+                Data::Tuple(t) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(t.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for x in t.iter() {
+                        stack.push(x);
+                    }
+                }
+                Data::List(ls) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(ls.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for x in ls.iter() {
+                        stack.push(x);
+                    }
+                }
+                Data::Record(rec) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(rec.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for (k, v) in rec.iter() {
+                        leaf_and_edge_work = leaf_and_edge_work.saturating_add(k.len() / 32);
+                        if leaf_and_edge_work > max_work {
+                            return Err(());
+                        }
+                        stack.push(v);
+                    }
+                }
+                Data::Map(m) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work =
+                        leaf_and_edge_work.saturating_add(m.len().saturating_mul(2));
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for (k, v) in m.iter() {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                Data::Set(s) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(s.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for x in s.iter() {
+                        stack.push(x);
+                    }
+                }
+                Data::PartialBuiltin(pb) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(pb.0.args.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for x in &pb.0.args {
+                        stack.push(x);
+                    }
+                }
+                Data::Closure(c) => {
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work
+                        .saturating_add(c.lambda.code.len() / 32)
+                        .saturating_add(c.partial_args.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for x in &c.partial_args {
+                        stack.push(x);
+                    }
+                }
+                _ => {}
+            }
+            if has_dag_sharing && compound_nodes > MAX_SHARED_DAG_KEY_NODES {
+                return Err(());
+            }
+            let total = if has_dag_sharing {
+                compound_nodes
+                    .saturating_mul(compound_nodes)
+                    .saturating_add(leaf_and_edge_work)
+            } else {
+                compound_nodes.saturating_add(leaf_and_edge_work)
+            };
+            if total > max_work {
+                return Err(());
+            }
+        }
+
+        if has_dag_sharing && compound_nodes > MAX_SHARED_DAG_KEY_NODES {
+            return Err(());
+        }
+        let total = if has_dag_sharing {
+            compound_nodes
+                .saturating_mul(compound_nodes)
+                .saturating_add(leaf_and_edge_work)
+        } else {
+            compound_nodes.saturating_add(leaf_and_edge_work)
+        };
+        if total > max_work {
+            Err(())
+        } else {
+            Ok(total)
+        }
     }
 
     /// Returns a stable `(kind_tag, ptr_addr, len)` identity for heap-allocated
@@ -2388,6 +2709,19 @@ impl Data {
             Data::Bytes(b) => Some((9, Arc::as_ptr(b) as usize, b.len())),
             Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
             _ => None,
+        }
+    }
+
+    /// Like [`Data::heap_identity`], but identifies `KkStr` values by their
+    /// exact byte slice `(as_ptr, slice_len)` rather than the parent backing
+    /// `Arc<String>` so distinct substrings of the same buffer never collide
+    /// in structural-equality short-circuits (such as replay divergence checks).
+    pub fn value_identity(&self) -> Option<(u8, usize, usize)> {
+        match self {
+            Data::String(s) => s.slice_identity().map(|(ptr, len)| (8, ptr, len)),
+            Data::Keyword(k) => k.slice_identity().map(|(ptr, len)| (11, ptr, len)),
+            Data::Kind(k) => k.slice_identity().map(|(ptr, len)| (12, ptr, len)),
+            other => other.heap_identity(),
         }
     }
 }

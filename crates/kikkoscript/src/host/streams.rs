@@ -187,17 +187,23 @@ impl<'a> Host<'a> {
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
         let start = Instant::now();
-        self.on_effect::<ClockNow, i64, _>(move |ClockNow(())| {
-            let ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-                .unwrap_or(0);
-            Ok(ms)
-        })
-        .on_effect::<ClockMonotonic, i64, _>(move |ClockMonotonic(())| {
-            let ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            Ok(ms)
-        })
+        self.on_builtin_effect::<ClockNow, i64, _>(
+            crate::common::effect::CLOCK_NOW_EFFECT_ID,
+            move |ClockNow(())| {
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                    .unwrap_or(0);
+                Ok(ms)
+            },
+        )
+        .on_builtin_effect::<ClockMonotonic, i64, _>(
+            crate::common::effect::CLOCK_MONOTONIC_EFFECT_ID,
+            move |ClockMonotonic(())| {
+                let ms = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                Ok(ms)
+            },
+        )
     }
 
 
@@ -383,6 +389,12 @@ impl<'a> Host<'a> {
             if let Some(TermWrite(frame)) =
                 effect.matches_builtin::<TermWrite>(eff_ids::TERM_WRITE_EFFECT_ID)
             {
+                if frame.len() > crate::kernel::MAX_EXEC_OUTPUT_BYTES {
+                    return Some(Err(format!(
+                        "Term-Write output exceeded maximum limit of {} bytes",
+                        crate::kernel::MAX_EXEC_OUTPUT_BYTES
+                    )));
+                }
                 return Some(driver.write(&frame).map(|()| ResumeSignal::Value(Data::Unit)));
             }
             if let Some(TermReadEvent(timeout_ms)) =
