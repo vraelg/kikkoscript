@@ -74,6 +74,20 @@ fn learn_kikkoscript_in_y_minutes_doctests_all_pass() {
             res
         );
     }
+
+    let ffi_md = include_str!("../../../../docs/learn-kikkoscript-rust-ffi-in-y-minutes.md");
+    let ffi_results = run_markdown_doctests("docs/learn-kikkoscript-rust-ffi-in-y-minutes.md", ffi_md);
+    assert!(
+        !ffi_results.is_empty(),
+        "docs/learn-kikkoscript-rust-ffi-in-y-minutes.md must include at least one live doctest"
+    );
+    for res in &ffi_results {
+        assert!(
+            res.is_passed(),
+            "docs/learn-kikkoscript-rust-ffi-in-y-minutes.md doctest failed: {:?}",
+            res
+        );
+    }
 }
 
 /// Returns `true` if `text` contains a natural-language exclamation mark
@@ -229,6 +243,7 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         "docs/epics/0002-hardening-types-and-structured-concurrency.md",
         "docs/reference.md",
         "docs/embedding-rust.md",
+        "docs/learn-kikkoscript-rust-ffi-in-y-minutes.md",
         "docs/benchmarks.md",
         "docs/stability.md",
         "editors/README.md",

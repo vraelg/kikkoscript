@@ -2091,6 +2091,178 @@ t1 = clock-monotonic ()
     assert_eq!(v2, Data::Integer(2));
 }
 
+#[test]
+fn rust_crate_conditions_and_restarts_tie_in_tutorial() {
+    #[derive(Debug, Clone, PartialEq, Inject)]
+    struct SecretEntry {
+        key_name: String,
+        version: i64,
+        #[inject(rename = "ttl-secs")]
+        ttl_seconds: i64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Inject)]
+    struct VaultFailure {
+        kind: String,
+        key: String,
+        retry_after_ms: i64,
+        message: String,
+    }
+
+    #[derive(Debug, Clone, Effect)]
+    #[effect(name = "Vault-Fetch")]
+    struct VaultFetch(String);
+
+    #[derive(Debug, Clone, Effect)]
+    #[effect(name = "Emit-Metric")]
+    struct EmitMetric(String);
+
+    struct VaultClient {
+        endpoint: String,
+    }
+
+    let vault_mod = HostModule::new("vault")
+        .with_fn("normalize-key", |raw: String| -> Result<String, String> {
+            Ok(raw.trim().to_ascii_lowercase().replace('_', "-"))
+        })
+        .with_impure_fn(
+            "inspect-endpoint",
+            |handle: kikkoscript::UserDataHandle| -> Result<String, String> {
+                let cli = handle
+                    .downcast_ref::<VaultClient>()
+                    .ok_or_else(|| "expected VaultClient".to_string())?;
+                Ok(cli.endpoint.clone())
+            },
+        )
+        .with_value("default-ttl", 300i64)
+        .with_user_data(
+            "client",
+            VaultClient {
+                endpoint: "https://vault.internal".to_string(),
+            },
+        );
+
+    let mut transient_calls = 0i64;
+    let mut host = Host::sandbox(200_000)
+        .with_strict_effects(true)
+        .with_module(vault_mod)
+        .on_effect::<VaultFetch, Result<SecretEntry, VaultFailure>, _>(move |VaultFetch(key)| {
+            if key == "transient-key" {
+                transient_calls += 1;
+                if transient_calls == 1 {
+                    return Ok(Err(VaultFailure {
+                        kind: "rate-limited".to_string(),
+                        key,
+                        retry_after_ms: 25,
+                        message: "slow down".to_string(),
+                    }));
+                }
+                return Ok(Ok(SecretEntry {
+                    key_name: key,
+                    version: 9,
+                    ttl_seconds: 600,
+                }));
+            }
+            Ok(Err(VaultFailure {
+                kind: "not-found".to_string(),
+                message: format!("secret `{}` not found", key),
+                key,
+                retry_after_ms: 0,
+            }))
+        })
+        .on_effect_signal::<EmitMetric, _>(|EmitMetric(_name)| {
+            Ok(ResumeSignal::InvokeRestart(
+                "skip-metric".into(),
+                Data::string("metric-skipped"),
+            ))
+        })
+        .on_condition(|eff| {
+            let Data::Tuple(elems) = eff.data()? else {
+                return None;
+            };
+            if elems.len() != 2 {
+                return None;
+            }
+            let Data::Keyword(tag) = &elems[0] else {
+                return None;
+            };
+            match tag.as_str() {
+                "vault/not-found" if eff.restarts().iter().any(|r| r == "use-value") => {
+                    Some(Ok(ResumeSignal::InvokeRestart(
+                        "use-value".into(),
+                        SecretEntry::serialize(SecretEntry {
+                            key_name: "dev-fallback".to_string(),
+                            version: 1,
+                            ttl_seconds: 300,
+                        }),
+                    )))
+                }
+                "vault/rate-limited" if eff.restarts().iter().any(|r| r == "retry") => {
+                    Some(Ok(ResumeSignal::InvokeRestart("retry".into(), Data::Unit)))
+                }
+                _ => None,
+            }
+        });
+
+    let script = r#"
+effect Vault-Fetch
+effect Emit-Metric
+
+record Secret-Entry = { key-name :: String, version :: Int, ttl-secs :: Int }
+record Vault-Failure = { kind :: String, key :: String, retry-after-ms :: Int, message :: String }
+
+fetch-secret = key -> do
+    attempt = cur-key -> match Vault-Fetch cur-key do
+        | Ok entry -> entry
+        | Err info -> match info.kind do
+            | 'not-found' -> restart do
+                raise :vault/not-found info
+            end with do
+                | :retry ()      -> attempt cur-key
+                | :use-value val -> val
+            end
+            | 'rate-limited' -> restart do
+                raise :vault/rate-limited info
+            end with do
+                | :retry ()      -> attempt cur-key
+                | :use-value val -> val
+            end
+            | _ -> raise :vault/error info
+        end
+    end
+    attempt (vault.normalize-key key)
+end
+
+; 1. Rust `.on_condition` retries `:vault/rate-limited` in place.
+retried = fetch-secret "Transient_Key"
+; 2. Rust `.on_condition` supplies `:use-value` fallback for `:vault/not-found`.
+fallback = fetch-secret "Missing_Key"
+; 3. Rust `.on_effect_signal` steers straight into `:skip-metric`.
+metric-note = restart do
+    Emit-Metric "vault.fetch"
+end with do
+    | :skip-metric note -> note
+end
+endpoint = vault.inspect-endpoint vault.client
+
+(retried.key-name, retried.version, fallback.key-name, metric-note, endpoint, vault.default-ttl)
+"#;
+
+    let res = host.eval_str(script).expect("tutorial FFI tie-in must succeed");
+    assert_eq!(
+        res,
+        Data::tuple(vec![
+            Data::string("transient-key"),
+            Data::Integer(9),
+            Data::string("dev-fallback"),
+            Data::string("metric-skipped"),
+            Data::string("https://vault.internal"),
+            Data::Integer(300),
+        ])
+    );
+}
+
+
 
 
 

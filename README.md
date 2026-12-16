@@ -121,6 +121,8 @@ cargo test
   — High-level codebase map, crate dependency DAG, compiler pipeline, and 9 cross-cutting engineering invariants.
 - [`docs/learn-kikkoscript-in-y-minutes.md`](./docs/learn-kikkoscript-in-y-minutes.md)
   — Full-sized, live-doctested **Learn KikkoScript in Y Minutes** language tour (run `kk test docs/learn-kikkoscript-in-y-minutes.md`).
+- [`docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`](./docs/learn-kikkoscript-rust-ffi-in-y-minutes.md)
+  — Mini **Learn X in Y Minutes** tutorial on Rust FFI, zero-VM `kikkoscript-common` derives, `HostModule`, and tying Rust crates into KikkoScript's conditions & restarts system (run `kk test docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`).
 - [`docs/reference.md`](./docs/reference.md)
   — Concise, normative language reference manual (run `kk test docs/reference.md`).
 - [`docs/api.md`](./docs/api.md)

@@ -493,35 +493,65 @@ pick = flag -> if flag then 42 else "oops"
 
 ---
 
-## 7. Data-Oriented Pipelines: Open Maps, Qualified Keywords, Callable Sets & `std.stream`
+## 7. Values, Not Places: Open Maps, Qualified Keywords, Callable Sets & `std.stream`
 
-When modeling configuration trees, telemetry events, or multi-domain records
-that evolve independently across subsystems, combining five orthogonal
-KikkoScript features gives you Clojure-style open data ergonomics with full
-static type checking and zero intermediate list allocations:
+When modeling configuration trees, telemetry events, or multi-domain state that
+evolves independently across subsystems, baking everything into rigid closed
+classes couples unrelated parts of your program together. KikkoScript pairs
+**values-first, open-data ergonomics** with full static type checking and zero
+intermediate list allocations across six orthogonal pieces:
 
-1. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`) prevent key collisions across domains in flat or nested maps, with `keyword-ns` / `keyword-name` introspection and callable `:ns/key m -> Option v` lookup.
-2. **Open persistent `{ :ns/key val }` maps** with opt-in Hybrid B unions (`Map Keyword (String | Int | Keyword)`) avoid wrapper-enum ceremony while still catching type mismatches statically.
-3. **`std.map`** supplies declarative `select-map` schemas plus nested path operations (`map-get-in`, `map-assoc-in`, `map-update-in`).
-4. **`#{...}` callable sets** (`Set a :: a -> Bool`) plug directly into `filter` and `std.stream.filtering` as data-driven allowlists.
-5. **`std.stream`** fuses filtering, mapping, and early termination into a single zero-allocation push-fold pass — and `sink-both` computes multiple aggregates (`to-list`, `to-sum`, `to-count`) in that same pass.
+1. **Immutable snapshots & structural value equality (`==`)**: Updating a map, set, or list returns a brand-new value while leaving earlier snapshots intact; two independently constructed structures with identical data compare `==`.
+2. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`, `:audit/owner`): Multiple subsystems can share a flat open map without key collisions, inspect namespaces via `keyword-ns` / `keyword-name`, and call any keyword directly as a map lookup (`:svc/env svc -> Option v`).
+3. **Open persistent `{ :ns/key val }` maps + Hybrid B unions**: `Map Keyword (String | Int | Keyword)` holds heterogeneous domain facts without wrapper-enum boilerplate while still checking every branch statically via occurrence typing (`is-keyword`, `is-int`, `is-string`).
+4. **Nominal-to-open bridge (`record-keys`, `record-has`, `record-to-map`)**: Keep closed nominal `record`s where invariants are fixed, and lift them into open persistent maps at serialization, audit, or schema-checking boundaries.
+5. **Data-driven boundary schemas & nested paths (`std.map`)**: Selection specs (`Map-Select-Spec`) are plain first-class values passed to `select-map` (strict allowlist + defaults + `missing` + `excess`) or `select-all-map` (open-world accretion: keeps unknown downstream keys while filling defaults and listing `missing` required keys), alongside `map-get-in`, `map-assoc-in`, and `map-update-in`.
+6. **Callable `#{...}` sets (`Set a <: a -> Bool`) & single-pass `std.stream` transducers**: Sets plug directly into `filter` and `std.stream.filtering` as predicates; `std.stream` composes `filtering`, `keeping`, `mapping`, `dedupe`, and `taking` into one zero-allocation push-fold pass — and `sink-both` + `sink-map` compute multiple aggregates in that same pass, reusable over both lists and `std.concurrency` queues (`collect-queue`).
 
 ```kk
-use std.map.{ select-map, map-get-in, map-assoc-in, map-update-in }
-use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
+use std.map.{ select-map, select-all-map, map-get-in, map-assoc-in, map-update-in }
+use std.stream.{
+    collect, then-flow, filtering, mapping, dedupe, taking,
+    sink-both, sink-map, to-list, to-sum, to-count
+}
 
 type Svc-Val = String | Int | Keyword
 type Svc = Map Keyword Svc-Val
 
-; Open persistent maps keyed by domain-qualified `:ns/name` keywords
+; 1. Immutable snapshots + domain-qualified `:ns/name` keywords
+base-svc :: Svc = {
+    :svc/name   'edge-api'
+    :svc/env    :env/prod
+    :http/port  443
+    :svc/weight 50
+}
+; Persistent update returns a new value; `base-svc` stays untouched
+staged-svc :: Svc = base-svc
+    |> map-assoc :svc/env (:env/staging :: Svc-Val)
+    |> map-assoc :http/port (8443 :: Svc-Val)
+    |> map-dissoc :svc/weight
+assert-eq (:svc/env base-svc, :svc/env staged-svc) (Some :env/prod, Some :env/staging)
+assert-eq (map-has :svc/weight base-svc, map-has :svc/weight staged-svc) (True, False)
+; Structural value equality: independently built maps with the same entries are `==`
+expected-staged :: Svc = { :svc/name 'edge-api', :svc/env :env/staging, :http/port 8443 }
+assert-eq staged-svc expected-staged
+
+; 2. Nominal-to-open bridge: closed typed `record` lifted cleanly into an open `Map`
+record Endpoint = { host :: String, port :: Int, tls :: Bool }
+ep = Endpoint { host = 'api.internal', port = 443, tls = True }
+ep-map :: Map String (String | Int | Bool) = record-to-map ep
+assert-eq (record-has 'tls' ep, count (record-keys ep), map-get 'port' ep-map) (True, 3, Some 443)
+
+; 3. Open persistent maps + callable `#{...}` sets + single-pass `std.stream` transducers
 services :: [Svc] = [
-    { :svc/name 'edge-api', :svc/env :env/prod,    :http/port 443,  :svc/weight 50 }
+    base-svc
+    { :svc/name 'canary',   :svc/env :env/staging, :http/port 8443, :svc/weight 20 }
     { :svc/name 'canary',   :svc/env :env/staging, :http/port 8443, :svc/weight 20 }
     { :svc/name 'sandbox',  :svc/env :env/dev,     :http/port 8080, :svc/weight 10 }
     { :svc/name 'billing',  :svc/env :env/prod,    :http/port 9443, :svc/weight 30 }
 ]
 
-; Callable `#{...}` set used directly as a membership predicate
+; Callable `#{...}` set used directly as a membership predicate (`Set a <: a -> Bool`)
 live-envs = #{:env/prod, :env/staging}
 is-live = (svc :: Svc) -> match :svc/env svc do
     | Some env if is-keyword env -> live-envs env
@@ -538,14 +568,16 @@ service-label = (svc :: Svc) -> match :svc/name svc do
     | _                           -> 'unknown'
 end
 
-; Single-pass fused push-fold pipeline: keep live services, project `(label, weight)`,
-; cap at 3 entries, and compute BOTH the list of names and total weight in one pass
-live-flow = filtering is-live |> then-flow (taking 3)
-dual-sink = sink-both (mapping service-label to-list) (mapping service-weight to-sum)
-(live-names, total-weight) = services |> collect dual-sink live-flow
-assert-eq (live-names, total-weight) (['edge-api', 'canary', 'billing'], 100)
+; Single-pass fused push-fold pipeline: drop non-live entries, collapse adjacent
+; duplicates, cap at 3 entries, and compute names + `(total-weight, count)` in ONE pass
+live-flow = filtering is-live |> then-flow dedupe |> then-flow (taking 3)
+stats-sink = sink-both (mapping service-weight to-sum) to-count
+    |> sink-map ((total, n) -> (total, if n == 0 then 0 else total / n))
+dual-sink = sink-both (mapping service-label to-list) stats-sink
+(live-names, (total-weight, avg-weight)) = services |> collect dual-sink live-flow
+assert-eq (live-names, total-weight, avg-weight) (['edge-api', 'canary', 'billing'], 100, 33)
 
-; Nested persistent path reads and updates via `std.map.{ map-get-in, map-assoc-in, map-update-in }`
+; 4. Nested persistent path reads and updates via `std.map`
 type Leaf = String | Int
 cluster :: Map Keyword (Map Keyword Leaf) = {
     :net/ingress { :net.tls/mode 'strict', :http/port 443 }
@@ -558,18 +590,27 @@ bumped = cluster
         | _             -> 8
     end)
 
+; Original `cluster` snapshot is unaffected while `bumped` carries both updates
+assert-eq (map-get-in [:net/ingress, :net.tls/mode] cluster) (Some 'strict')
 assert-eq (map-get-in [:net/ingress, :net.tls/mode] bumped) (Some 'mutual-tls')
 assert-eq (map-get-in [:db/primary, :db/pool] bumped) (Some 32)
 assert-eq (keyword-ns :net.tls/mode, keyword-name :net.tls/mode) (Some 'net.tls', 'mode')
 
-; Schema-driven key selection with defaults & excess tracking
+; 5. Data-driven boundary schemas: strict (`select-map`) vs. open-world (`select-all-map`)
 ingress-schema = Map-Select-Spec {
     required = [:net.tls/mode]
     defaults = { :http/retries '3' }
 }
-raw-ingress = { :net.tls/mode 'strict', :debug/trace 'off' }
-checked = select-map ingress-schema raw-ingress
-assert-eq (:http/retries checked.selected, checked.missing, map-keys checked.excess) (Some '3', [], [:debug/trace])
+raw-ingress = { :net.tls/mode 'strict', :audit/owner 'platform' }
+
+; Strict allowlist: tracks unexpected `:audit/owner` in `excess`
+strict-res = select-map ingress-schema raw-ingress
+assert-eq (:http/retries strict-res.selected, strict-res.missing, map-keys strict-res.excess) (Some '3', [], [:audit/owner])
+
+; Open-world accretion: fills defaults and checks required keys while preserving
+; `:audit/owner` untouched for downstream consumers
+open-res = select-all-map ingress-schema raw-ingress
+assert-eq (:http/retries open-res.selected, :audit/owner open-res.selected, open-res.missing) (Some '3', Some 'platform', [])
 ```
 
 ---
@@ -1041,7 +1082,7 @@ parallelism (`with_par()` backing `std.par`).
 > sockets) replay cleanly in-process via `replay_str`, but cannot be serialized
 > across separate OS processes.
 
-See [`docs/embedding-rust.md`](./embedding-rust.md) for the complete host guide.
+See [`docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`](./learn-kikkoscript-rust-ffi-in-y-minutes.md) for the hands-on Rust FFI & conditions tie-in mini-tutorial, and [`docs/embedding-rust.md`](./embedding-rust.md) for the complete host reference.
 
 ---
 
@@ -1077,6 +1118,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 - **Architecture & Invariants**: [`ARCHITECTURE.md`](../ARCHITECTURE.md) (crate DAG, compiler pipeline, layout and safety invariants)
 - **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 16 lazy `std.*` modules)
 - **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run` & `kk build`)
+- **Rust FFI & Conditions Mini-Tutorial**: [`docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`](./learn-kikkoscript-rust-ffi-in-y-minutes.md) (data-only `kikkoscript-common` derives, `HostModule`, crate tie-in with KikkoScript conditions & restarts, async supervision)
 - **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `CompileConfig`, `SandboxConfig`, `Inject`, `Effect`, `.kkb` v2 bytecode, `kikkoscript::json`, replay, async, `par_call`)
 - **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, `.kkb` v2 bytecode versioning, MSRV `1.82`)
 - **Style & Naming**: [`docs/style-guide.md`](./style-guide.md) (kebab-case, Title-Kebab, `:keywords`, ML Curried Data-Last)
