@@ -1,0 +1,478 @@
+use crate::{
+    common::{
+        data::Builtin,
+        ty::{FieldRow, Scheme, Ty},
+    },
+    compat::*,
+    compiler::Unifier,
+    construct::symbol::UniqueSymbol,
+    doctest::extract_kk_doc_blocks,
+};
+
+use super::{
+    CompletionEntry, CompletionKind, DocumentSymbolInfo, DocumentSymbolKind, SignatureEntry,
+};
+
+/// Built-in conditions and standard restarts cataloged for LSP hover and
+/// completion. Entries are `(name, kind, payload_sig, doc_summary)`.
+const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
+    (
+        ":std/contract-failed",
+        CompletionKind::Condition,
+        ":std/contract-failed (Contract-Fail { contract :: String, value :: a })",
+        "Raised when a `where` boundary contract fails. Offers restart `:use-value`.",
+    ),
+    (
+        ":std/empty-list",
+        CompletionKind::Condition,
+        ":std/empty-list (Op-Cond { op :: String, message :: String })",
+        "Raised by `first` or `rest` on an empty list `[]`. Offers restart `:use-value`.",
+    ),
+    (
+        ":std/index-out-of-bounds",
+        CompletionKind::Condition,
+        ":std/index-out-of-bounds (Index-Cond { index :: Int, message :: String })",
+        "Raised by `nth`, `bytes-set`, or `f64-set` when an index is out of bounds. `nth` offers restart `:use-value`.",
+    ),
+    (
+        ":std/unwrap-none",
+        CompletionKind::Condition,
+        ":std/unwrap-none (Cond-Msg { message :: String })",
+        "Raised by `unwrap None`. Offers restart `:use-value`.",
+    ),
+    (
+        ":std/unwrap-err",
+        CompletionKind::Condition,
+        ":std/unwrap-err (Unwrap-Err-Cond { error :: e, message :: String })",
+        "Raised by `unwrap (Err reason)`. Offers restart `:use-value`.",
+    ),
+    (
+        ":std/assertion-failed",
+        CompletionKind::Condition,
+        ":std/assertion-failed (Cond-Msg { message :: String } | Assert-Eq-Cond { message :: String, actual :: a, expected :: b })",
+        "Raised by `assert`, `assert-eq`, or `assert-raises` on test failure. Offers restart `:continue`.",
+    ),
+    (
+        ":std/zero-div",
+        CompletionKind::Condition,
+        ":std/zero-div { op :: String, message :: String }",
+        "Raised on division or remainder by zero, or `rat n 0`.",
+    ),
+    (
+        ":std/arithmetic-overflow",
+        CompletionKind::Condition,
+        ":std/arithmetic-overflow { op :: String, message :: String }",
+        "Raised when exact `Rat` numerator or denominator exceeds signed 64-bit `Int` range.",
+    ),
+    (
+        ":std/invalid-float",
+        CompletionKind::Condition,
+        ":std/invalid-float { op :: String, message :: String }",
+        "Raised by `floor`, `ceil`, `round`, or `float-to-int` on NaN, Infinity, or out-of-range floats.",
+    ),
+    (
+        ":std/invalid-byte",
+        CompletionKind::Condition,
+        ":std/invalid-byte { op :: String, message :: String }",
+        "Raised by `bytes-from-list`, `bytes-set`, or `bytes-push` for integers outside `0..=255`.",
+    ),
+    (
+        ":std/invalid-range",
+        CompletionKind::Condition,
+        ":std/invalid-range { op :: String, message :: String }",
+        "Raised by `bytes-write-u32-be` when an integer is outside `0..=4294967295`.",
+    ),
+    (
+        ":std/invalid-length",
+        CompletionKind::Condition,
+        ":std/invalid-length { op :: String, message :: String }",
+        "Raised by `f64-zeros` on negative or oversized length.",
+    ),
+    (
+        ":std/length-mismatch",
+        CompletionKind::Condition,
+        ":std/length-mismatch { op :: String, message :: String }",
+        "Raised by `bytes-xor`, `f64-dot`, or `f64-add` when operand lengths differ.",
+    ),
+    (
+        ":std/match-fail",
+        CompletionKind::Condition,
+        ":std/match-fail { message :: String }",
+        "Raised when a refutable pattern match fails at runtime.",
+    ),
+    (
+        ":std/missing-field",
+        CompletionKind::Condition,
+        ":std/missing-field { field :: String, message :: String }",
+        "Raised when a record projection encounters a missing field at runtime.",
+    ),
+    (
+        ":std/grammar-error",
+        CompletionKind::Condition,
+        ":std/grammar-error { op :: String, message :: String }",
+        "Raised by `grammar-parse*` on a missing rule name or exceeded rule recursion depth.",
+    ),
+    (
+        ":std/grammar-left-recursion",
+        CompletionKind::Condition,
+        ":std/grammar-left-recursion { op :: String, message :: String }",
+        "Raised by `grammar-parse*` when a grammar contains a left-recursive rule cycle.",
+    ),
+    (
+        ":std/scope-deadlock",
+        CompletionKind::Condition,
+        ":std/scope-deadlock (Cond-Msg { message :: String })",
+        "Raised by `std.concurrency.scope` when all runnable tasks are blocked on mutual `await` or empty queues.",
+    ),
+    (
+        ":std/scope-aborted",
+        CompletionKind::Condition,
+        ":std/scope-aborted (Cond-Msg { message :: String })",
+        "Raised inside `std.concurrency.scope` when a sibling task aborts.",
+    ),
+    (
+        ":std/task-cancelled",
+        CompletionKind::Condition,
+        ":std/task-cancelled ()",
+        "Raised when awaiting a cancelled task or when all branches of `race` are cancelled.",
+    ),
+    (
+        ":std/queue-closed",
+        CompletionKind::Condition,
+        ":std/queue-closed (Cond-Msg { message :: String })",
+        "Raised when calling `q.send` on a closed `std.concurrency.make-queue`.",
+    ),
+    (
+        ":use-value",
+        CompletionKind::Restart,
+        ":use-value replacement",
+        "Standard keyword restart offered by `where` contracts, `first`, `rest`, `nth`, and `unwrap` to substitute a recovery value without unwinding.",
+    ),
+    (
+        ":skip",
+        CompletionKind::Restart,
+        ":skip ()",
+        "Standard keyword restart convention to skip a failing item and continue.",
+    ),
+    (
+        ":continue",
+        CompletionKind::Restart,
+        ":continue ()",
+        "Standard keyword restart offered by `assert` and `assert-eq` to continue past a failing check.",
+    ),
+];
+
+/// Returns formatted Markdown hover documentation for a built-in condition or
+/// standard restart keyword (`:std/contract-failed`, `:std/empty-list`,
+/// `:use-value`, etc.).
+pub fn builtin_condition_hover(name: &str) -> Option<String> {
+    BUILTIN_CONDITION_DOCS.iter().find_map(|(n, kind, sig, doc)| {
+        if *n == name {
+            let tag = match kind {
+                CompletionKind::Restart => "standard restart",
+                _ => "built-in condition",
+            };
+            Some(format!("```kk\n{}\n```\n\n*{}*: {}", sig, tag, doc))
+        } else {
+            None
+        }
+    })
+}
+
+/// Returns static completion candidates for built-in conditions, restarts,
+/// keywords, and VM primitives (used even when a document fails to parse).
+pub fn static_completion_entries() -> Vec<CompletionEntry> {
+    let mut out = Vec::new();
+    for &(name, kind, sig, doc) in BUILTIN_CONDITION_DOCS {
+        out.push(CompletionEntry {
+            label: name.to_string(),
+            kind,
+            detail: Some(sig.to_string()),
+            documentation: Some(format!("```kk\n{}\n```\n\n{}", sig, doc)),
+        });
+    }
+    for spec in Builtin::public_specs() {
+        let sig = Unifier::builtin_signature(spec.builtin);
+        out.push(CompletionEntry {
+            label: spec.name.to_string(),
+            kind: CompletionKind::Function,
+            detail: Some(sig.clone()),
+            documentation: Some(format!(
+                "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
+                spec.name, sig
+            )),
+        });
+    }
+    for kw in [
+        "if", "then", "else", "match", "type", "record", "opaque", "trait", "impl", "for", "where",
+        "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
+        "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as", "@pub", "mut",
+        "macro", "quote", "grammar", "include",
+    ] {
+        out.push(CompletionEntry {
+            label: kw.to_string(),
+            kind: CompletionKind::Keyword,
+            detail: Some("keyword".to_string()),
+            documentation: None,
+        });
+    }
+    out
+}
+
+/// Returns static signature entries for built-in VM primitives, conditions, and
+/// standard restarts.
+pub fn static_signature_entries() -> Vec<SignatureEntry> {
+    let mut out = Vec::new();
+    for &(name, _, sig, doc) in BUILTIN_CONDITION_DOCS {
+        out.push(SignatureEntry {
+            name: name.to_string(),
+            signature: sig.to_string(),
+            documentation: Some(doc.to_string()),
+        });
+    }
+    for spec in Builtin::public_specs() {
+        out.push(SignatureEntry {
+            name: spec.name.to_string(),
+            signature: Unifier::builtin_signature(spec.builtin),
+            documentation: Some("Built-in VM primitive.".to_string()),
+        });
+    }
+    out
+}
+
+pub(super) fn strip_synthetic_fields(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Record(row) => {
+            let (fields, tail) = row.flatten();
+            let cleaned: BTreeMap<String, Ty> = fields
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with("__"))
+                .map(|(k, v)| (k, strip_synthetic_fields(&v)))
+                .collect();
+            Ty::Record(FieldRow::from_fields(cleaned, tail))
+        }
+        other => other.clone(),
+    }
+}
+
+pub(super) fn format_user_scheme(scheme: &Scheme) -> String {
+    if matches!(scheme.ty, Ty::Record(_)) {
+        let mut cleaned = scheme.clone();
+        cleaned.ty = strip_synthetic_fields(&scheme.ty);
+        cleaned.to_string()
+    } else {
+        scheme.to_string()
+    }
+}
+
+pub(super) fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> String {
+    let header = if detail == "macro"
+        || detail.starts_with("type ")
+        || detail.starts_with("opaque type ")
+        || detail.starts_with("record ")
+        || detail.starts_with("opaque record ")
+        || detail.starts_with("trait ")
+    {
+        if detail == "macro" {
+            format!("```kk\nmacro {}\n```", name)
+        } else {
+            format!("```kk\n{}\n```", detail)
+        }
+    } else {
+        format!("```kk\n{} :: {}\n```", name, detail)
+    };
+    match doc {
+        Some(d) if !d.is_empty() => format!("{}\n\n{}", header, d),
+        _ => header,
+    }
+}
+
+pub(super) fn build_completion_entries(
+    doc_symbols: &[DocumentSymbolInfo],
+    names: &HashMap<UniqueSymbol, String>,
+    schemes: &HashMap<UniqueSymbol, Scheme>,
+) -> Vec<CompletionEntry> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    for sym in doc_symbols {
+        if seen.insert(sym.name.clone()) {
+            let kind = match sym.kind {
+                DocumentSymbolKind::Function | DocumentSymbolKind::Macro => CompletionKind::Function,
+                DocumentSymbolKind::Type | DocumentSymbolKind::Trait => CompletionKind::Type,
+                _ => CompletionKind::Variable,
+            };
+            let documentation = match (&sym.detail, &sym.doc) {
+                (Some(d), doc) => Some(format_sig_hover(&sym.name, d, doc.as_deref())),
+                (None, Some(doc)) => Some(doc.clone()),
+                (None, None) => None,
+            };
+            out.push(CompletionEntry {
+                label: sym.name.clone(),
+                kind,
+                detail: sym.detail.clone(),
+                documentation,
+            });
+        }
+    }
+
+    // Prelude & in-scope inferred bindings.
+    let mut named_schemes: Vec<(&String, &Scheme)> = names
+        .iter()
+        .filter_map(|(id, name)| {
+            if name.starts_with("__") || name.contains('#') {
+                None
+            } else {
+                schemes.get(id).map(|s| (name, s))
+            }
+        })
+        .collect();
+    named_schemes.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, scheme) in named_schemes {
+        if seen.insert(name.clone()) {
+            let ty_str = format_user_scheme(scheme);
+            let kind = if ty_str.contains("->") {
+                CompletionKind::Function
+            } else {
+                CompletionKind::Variable
+            };
+            out.push(CompletionEntry {
+                label: name.clone(),
+                kind,
+                detail: Some(ty_str.clone()),
+                documentation: Some(format!("```kk\n{} :: {}\n```", name, ty_str)),
+            });
+        }
+    }
+
+    for entry in static_completion_entries() {
+        if seen.insert(entry.label.clone()) {
+            out.push(entry);
+        }
+    }
+
+    out
+}
+
+fn push_symbol_signatures(
+    prefix: Option<&str>,
+    syms: &[DocumentSymbolInfo],
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<SignatureEntry>,
+) {
+    for sym in syms {
+        let full_name = match prefix {
+            Some(p) => format!("{}.{}", p, sym.name),
+            None => sym.name.clone(),
+        };
+        if let Some(ref detail) = sym.detail {
+            let is_callable = matches!(
+                sym.kind,
+                DocumentSymbolKind::Function | DocumentSymbolKind::Effect
+            ) || detail.contains("->");
+            if is_callable && seen.insert(full_name.clone()) {
+                out.push(SignatureEntry {
+                    name: full_name.clone(),
+                    signature: detail.clone(),
+                    documentation: sym.doc.clone(),
+                });
+            }
+        }
+        if !sym.children.is_empty() {
+            let child_prefix = if sym.kind == DocumentSymbolKind::Module {
+                Some(full_name.as_str())
+            } else {
+                None
+            };
+            push_symbol_signatures(child_prefix, &sym.children, seen, out);
+        }
+    }
+}
+
+pub(super) fn build_signature_entries(
+    doc_symbols: &[DocumentSymbolInfo],
+    names: &HashMap<UniqueSymbol, String>,
+    schemes: &HashMap<UniqueSymbol, Scheme>,
+) -> Vec<SignatureEntry> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+
+    push_symbol_signatures(None, doc_symbols, &mut seen, &mut out);
+
+    // Prelude & in-scope callable schemes.
+    let mut named_schemes: Vec<(&String, &Scheme)> = names
+        .iter()
+        .filter_map(|(id, name)| {
+            if name.starts_with("__") || name.contains('#') {
+                None
+            } else {
+                schemes.get(id).map(|s| (name, s))
+            }
+        })
+        .collect();
+    named_schemes.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, scheme) in named_schemes {
+        let sig = format_user_scheme(scheme);
+        if sig.contains("->") && seen.insert(name.clone()) {
+            out.push(SignatureEntry {
+                name: name.clone(),
+                signature: sig,
+                documentation: None,
+            });
+        }
+    }
+
+    for entry in static_signature_entries() {
+        if seen.insert(entry.name.clone()) {
+            out.push(entry);
+        }
+    }
+
+    out
+}
+
+
+/// comments are ignored cleanly.
+pub(super) fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap<usize, String>) {
+    let blocks = extract_kk_doc_blocks(contents);
+    let lines: Vec<&str> = contents.split('\n').collect();
+    let mut module_docs: Vec<String> = Vec::new();
+    let mut fallback_leading_doc: Option<String> = None;
+    let mut by_line: HashMap<usize, String> = HashMap::new();
+
+    // First non-empty line in the file (ignoring leading blank lines).
+    let first_non_blank = lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .unwrap_or(0);
+
+    for (idx, block) in blocks.into_iter().enumerate() {
+        let md = block.as_markdown();
+        if md.is_empty() {
+            continue;
+        }
+        if block.is_file_doc {
+            module_docs.push(md);
+            continue;
+        }
+        let next_line_idx = block.end_line + 1;
+        let followed_by_blank_or_eof = lines
+            .get(next_line_idx)
+            .map(|l| l.trim().is_empty())
+            .unwrap_or(true);
+        if idx == 0 && block.start_line == first_non_blank && followed_by_blank_or_eof {
+            fallback_leading_doc = Some(md);
+        } else if !followed_by_blank_or_eof {
+            by_line.insert(next_line_idx, md);
+        }
+    }
+
+    let module_doc = if !module_docs.is_empty() {
+        Some(module_docs.join("\n\n"))
+    } else {
+        fallback_leading_doc
+    };
+
+    (module_doc, by_line)
+}
+

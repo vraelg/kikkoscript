@@ -274,6 +274,38 @@ pub struct Unifier {
     /// annotation, consumed when entering the annotated lambda so diagnostics
     /// can point directly at the violated signature arm.
     pending_inter_arm_spans: Option<Vec<crate::common::span::Span>>,
+    /// Opt-in flag enabled exclusively by editor/LSP inspection (`inspect`).
+    /// When `false` (all normal compilation), zero side-table entries are allocated.
+    pub(super) record_side_table: bool,
+    /// Unpruned expression types captured per span key while `record_side_table` is `true`.
+    pub(super) raw_expr_types: HashMap<(usize, usize, usize), Ty>,
+    /// Unpruned `Base::Field` resolutions captured per span key while `record_side_table` is `true`.
+    pub(super) raw_field_resolutions: HashMap<(usize, usize, usize), RawFieldResolution>,
+}
+
+/// Resolution of a `Base::Field(recv, name)` expression recorded by [`Unifier`]
+/// for editor/LSP hover and go-to-definition.
+#[derive(Debug, Clone)]
+pub(crate) enum FieldResolution {
+    /// Static module field lookup (`m.export` or `a.b.export`).
+    ModuleExport { field: String, scheme: Scheme },
+    /// Structural or nominal record field projection (`rec.field`).
+    RecordField { field: String, ty: Ty },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum RawFieldResolution {
+    ModuleExport { field: String, scheme: Scheme },
+    RecordField { field: String, ty: Ty },
+}
+
+/// Opt-in side-table emitted by [`Unifier`] during document inspection,
+/// providing resolved expression types (including occurrence-narrowed symbols)
+/// and record/module field projections without re-running type inference.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TypedSideTable {
+    pub expr_types: HashMap<(usize, usize, usize), Ty>,
+    pub field_resolutions: HashMap<(usize, usize, usize), FieldResolution>,
 }
 
 /// Active Castagna function-intersection arm context carried while checking
@@ -344,6 +376,53 @@ impl Unifier {
             mut_sym_contracts: HashMap::new(),
             intersection_arm_ctx: None,
             pending_inter_arm_spans: None,
+            record_side_table: false,
+            raw_expr_types: HashMap::new(),
+            raw_field_resolutions: HashMap::new(),
+        }
+    }
+
+    /// Enables opt-in side-table recording for editor/LSP inspection.
+    pub(crate) fn enable_side_table(&mut self) {
+        self.record_side_table = true;
+    }
+
+    /// Finalizes the opt-in [`TypedSideTable`] after type-checking by pruning
+    /// all captured expression types and field projections against the final
+    /// unification substitution.
+    pub(crate) fn finish_side_table(&self) -> TypedSideTable {
+        if !self.record_side_table {
+            return TypedSideTable::default();
+        }
+        let expr_types = self
+            .raw_expr_types
+            .iter()
+            .map(|(&k, ty)| (k, self.resolve_ty(ty)))
+            .collect();
+        let field_resolutions = self
+            .raw_field_resolutions
+            .iter()
+            .map(|(&k, res)| {
+                let resolved = match res {
+                    RawFieldResolution::ModuleExport { field, scheme } => {
+                        FieldResolution::ModuleExport {
+                            field: field.clone(),
+                            scheme: self.resolve_scheme(scheme),
+                        }
+                    }
+                    RawFieldResolution::RecordField { field, ty } => {
+                        FieldResolution::RecordField {
+                            field: field.clone(),
+                            ty: self.resolve_ty(ty),
+                        }
+                    }
+                };
+                (k, resolved)
+            })
+            .collect();
+        TypedSideTable {
+            expr_types,
+            field_resolutions,
         }
     }
 
@@ -615,14 +694,19 @@ impl Unifier {
             .collect()
     }
 
-    /// Type-checks `sst` from a fresh [`Unifier`] and returns both the final
-    /// result (or error) and every resolved symbol scheme inferred up to that
-    /// point (used by `#![no_std]` and multi-file document inspection).
+    /// Type-checks `sst` from a fresh [`Unifier`] and returns the final result
+    /// (or error), every resolved symbol scheme inferred up to that point, and
+    /// the finalized [`TypedSideTable`] for editor hover and inspection.
     pub(crate) fn check_for_inspect(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
-    ) -> (Result<InferredType, Syntax>, HashMap<UniqueSymbol, Scheme>) {
+    ) -> (
+        Result<InferredType, Syntax>,
+        HashMap<UniqueSymbol, Scheme>,
+        TypedSideTable,
+    ) {
         let mut unifier = Unifier::new(meta);
+        unifier.enable_side_table();
         let root_eff = unifier.fresh_effect_row();
         unifier.level += 1;
         let res = unifier.infer(sst, &root_eff);
@@ -637,7 +721,8 @@ impl Unifier {
             Ok(InferredType { scheme, effects })
         });
         let env = unifier.resolved_env();
-        (inferred, env)
+        let side_table = unifier.finish_side_table();
+        (inferred, env, side_table)
     }
 
     /// Imports a standalone [`Scheme`] created by another [`Unifier`] instance,

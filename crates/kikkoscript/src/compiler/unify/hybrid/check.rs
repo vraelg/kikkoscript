@@ -45,6 +45,11 @@ impl Unifier {
         self.hybrid_check_depth += 1;
         let res = self.check_expr_inner(expr, expected, eff);
         self.hybrid_check_depth -= 1;
+        if res.is_ok() && self.record_side_table {
+            self.raw_expr_types
+                .entry(expr.span.key())
+                .or_insert_with(|| expected.clone());
+        }
         res
     }
 

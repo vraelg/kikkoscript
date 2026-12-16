@@ -16,19 +16,8 @@ use crate::{
     },
 };
 
-// TODO: hoisting before expansion??
-// TODO: hoist labels? how are labels declared? types?
-
-// TODO: add a hoisting method to finalize hoists.
-
-// TODO: keep track of syntax, do hoisting before macro expansion??
-
-// TLDR: shouldn't the scope for types and macros be determined?
-
-// NOTE: two goals:
-// 1. replace all same-reference symbols with a unique
-// integer 2. Build up a table of which symbols are
-// accessible in what scopes.
+/// Hoists lexically scoped symbols in a [`CST`] to globally unique IDs
+/// ([`SST`]), building per-scope local/capture tables and module export layouts.
 
 /// Compile-time export layout of a statically known `mod do ... end` or file
 /// module binding, enabling wildcard imports (`use math.{..}`), type-only
@@ -70,7 +59,7 @@ struct ModulePubContext {
 }
 
 /// Metadata produced alongside a hoisted [`SST`] for downstream static
-/// analysis (`Unifier`).
+/// analysis (`Unifier` and `inspect`).
 #[derive(Debug, Clone, Default)]
 pub struct HoistMeta {
     /// Every `UniqueSymbol` declared explicitly mutable via `mut pat = expr`.
@@ -80,6 +69,14 @@ pub struct HoistMeta {
     /// Next unused `UniqueSymbol` ID so post-typecheck elaboration (`elaborate.rs`)
     /// can allocate fresh synthetic dictionary/method locals without collisions.
     pub next_unique_id: usize,
+    /// Symbols introduced by `use` or `@pub use` import bindings.
+    pub use_import_syms: HashSet<UniqueSymbol>,
+    /// Symbols introduced specifically by `@pub use` re-export bindings.
+    pub pub_use_import_syms: HashSet<UniqueSymbol>,
+    /// `true` if the root document declared any `@pub` or `@pub use` directive.
+    pub root_has_pub: bool,
+    /// Local binding names exported by root-level `@pub` / `@pub use` directives.
+    pub root_pub_locals: HashSet<String>,
 }
 
 /// Transient O(1) lexical name index maintained per active scope on [`Hoister`]
@@ -153,6 +150,10 @@ pub struct Hoister {
     module_pub_stack: Vec<ModulePubContext>,
     /// Bindings explicitly declared mutable via `mut pattern = expr`.
     mutable_symbols: HashSet<UniqueSymbol>,
+    /// Symbols introduced by `use` / `@pub use` bindings (used by `inspect`).
+    use_import_syms: HashSet<UniqueSymbol>,
+    /// Symbols introduced by `@pub use` re-exports (used by `inspect`).
+    pub_use_import_syms: HashSet<UniqueSymbol>,
     /// Keeps track of variables that were referenced before
     /// assignment.
     unresolved_hoists: HashMap<SharedSymbol, Spanned<UniqueSymbol>>,
@@ -177,6 +178,8 @@ impl Hoister {
             module_shapes: HashMap::new(),
             module_pub_stack: vec![root_pub],
             mutable_symbols: HashSet::new(),
+            use_import_syms: HashSet::new(),
+            pub_use_import_syms: HashSet::new(),
             unresolved_hoists: HashMap::new(),
         }
     }
@@ -245,10 +248,19 @@ impl Hoister {
                     symbol_names.insert(unique, name.clone());
                 }
             }
+            let root_pub_locals: HashSet<String> = root_pub
+                .pub_entries
+                .into_iter()
+                .map(|(local, _)| local.item)
+                .collect();
             let meta = HoistMeta {
                 mutable_symbols: hoister.mutable_symbols,
                 symbol_names,
                 next_unique_id: hoister.symbol_table.len(),
+                use_import_syms: hoister.use_import_syms,
+                pub_use_import_syms: hoister.pub_use_import_syms,
+                root_has_pub: root_pub.has_pub,
+                root_pub_locals,
             };
             Ok((sst, scope, meta))
         }
@@ -333,10 +345,27 @@ impl Hoister {
                 symbol_names.insert(unique, name.clone());
             }
         }
+        let (root_has_pub, root_pub_locals) = self
+            .module_pub_stack
+            .first()
+            .map(|ctx| {
+                (
+                    ctx.has_pub,
+                    ctx.pub_entries
+                        .iter()
+                        .map(|(local, _)| local.item.clone())
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         HoistMeta {
             mutable_symbols: self.mutable_symbols.clone(),
             symbol_names,
             next_unique_id: self.symbol_table.len(),
+            use_import_syms: self.use_import_syms.clone(),
+            pub_use_import_syms: self.pub_use_import_syms.clone(),
+            root_has_pub,
+            root_pub_locals,
         }
     }
 
@@ -1091,6 +1120,10 @@ impl Hoister {
         match spec.items {
             UseItems::Whole(local_sym) => {
                 let unique = self.resolve_bind(local_sym.item, false, false);
+                self.use_import_syms.insert(unique);
+                if spec.is_pub {
+                    self.pub_use_import_syms.insert(unique);
+                }
                 if let Some(shape) = target_shape {
                     self.module_shapes.insert(unique, shape);
                 }
@@ -1132,6 +1165,10 @@ impl Hoister {
                         }
                         if is_runtime {
                             let unique = self.resolve_bind(local_sym.item, false, false);
+                            self.use_import_syms.insert(unique);
+                            if spec.is_pub {
+                                self.pub_use_import_syms.insert(unique);
+                            }
                             if let Some(sub) = shape.find_field(&field_name) {
                                 self.module_shapes.insert(unique, sub);
                             }
@@ -1159,6 +1196,10 @@ impl Hoister {
                         }
                     } else {
                         let unique = self.resolve_bind(local_sym.item, false, false);
+                        self.use_import_syms.insert(unique);
+                        if spec.is_pub {
+                            self.pub_use_import_syms.insert(unique);
+                        }
                         record_pats.push((
                             field_name,
                             Spanned::new(Pattern::Symbol(unique), local_sym.span.clone()),
@@ -1236,6 +1277,10 @@ impl Hoister {
                 for (field_name, _orig_shared, sub) in shape.exports {
                     let shared = self.intern_shared_name(&field_name);
                     let unique = self.resolve_bind(shared, false, false);
+                    self.use_import_syms.insert(unique);
+                    if spec.is_pub {
+                        self.pub_use_import_syms.insert(unique);
+                    }
                     if let Some(sub_shape) = sub {
                         self.module_shapes.insert(unique, sub_shape);
                     }

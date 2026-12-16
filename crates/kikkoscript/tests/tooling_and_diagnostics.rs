@@ -182,3 +182,54 @@ res
     );
 }
 
+#[test]
+fn inspect_typed_side_table_powers_record_field_and_narrowed_symbol_hovers() {
+    let src = Source::named(
+        concat!(
+            "record Cfg = { host :: String, port :: Int }\n",
+            "cfg = Cfg { host = \"localhost\", port = 8080 }\n",
+            "h = cfg.host\n",
+            "describe :: Int | String -> String\n",
+            "describe x = if is-int x then to-string (x + 1) else x\n",
+            "h\n",
+        ),
+        "side_table.kk",
+    );
+    let analysis = kikkoscript::analyze_document(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        analysis.diagnostics
+    );
+
+    // Line 2 (`h = cfg.host`): hover over `.host` (col 8..12) returns `host :: String`.
+    let field_hover = analysis
+        .hover_at(2, 9)
+        .expect("hover on record field projection `cfg.host`");
+    assert!(
+        field_hover.contents.contains("host :: String"),
+        "expected record field type in hover, got: {}",
+        field_hover.contents
+    );
+
+    // Line 4 (`describe x = if is-int x then to-string (x + 1) else x`):
+    // Hover over narrowed `x` inside `then` branch (col 41) shows `Int`, and in `else` (col 53) shows `String`.
+    let then_hover = analysis
+        .hover_at(4, 41)
+        .expect("hover on occurrence-narrowed `x` in then branch");
+    assert!(
+        then_hover.contents.contains("x :: Int"),
+        "expected narrowed Int hover in then branch, got: {}",
+        then_hover.contents
+    );
+    let else_hover = analysis
+        .hover_at(4, 53)
+        .expect("hover on occurrence-narrowed `x` in else branch");
+    assert!(
+        else_hover.contents.contains("x :: String"),
+        "expected narrowed String hover in else branch, got: {}",
+        else_hover.contents
+    );
+}
+
+

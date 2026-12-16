@@ -25,6 +25,14 @@ impl Unifier {
     // -------------------------------------------------------------------------
 
     pub(super) fn infer(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
+        let ty = self.infer_inner(sst, eff)?;
+        if self.record_side_table {
+            self.raw_expr_types.insert(sst.span.key(), ty.clone());
+        }
+        Ok(ty)
+    }
+
+    fn infer_inner(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
         let span = &sst.span;
         match &sst.item {
             SST::Base(base) => match base {
@@ -294,6 +302,15 @@ impl Unifier {
                     // Preserve polymorphic schemes (and trait constraints) when projecting
                     // directly from a statically known module (e.g. `m.id 1`, `m.describe 42`).
                     if let Some(scheme) = self.lookup_module_field_scheme(rec, field) {
+                        if self.record_side_table {
+                            self.raw_field_resolutions.insert(
+                                span.key(),
+                                super::RawFieldResolution::ModuleExport {
+                                    field: field.clone(),
+                                    scheme: scheme.clone(),
+                                },
+                            );
+                        }
                         if scheme.trait_bounds.is_empty() {
                             return self.instantiate(&scheme, span);
                         }
@@ -414,6 +431,15 @@ impl Unifier {
                         tail: Box::new(tail),
                     });
                     self.unify(&rec_ty, &expected, span)?;
+                    if self.record_side_table {
+                        self.raw_field_resolutions.insert(
+                            span.key(),
+                            super::RawFieldResolution::RecordField {
+                                field: field.clone(),
+                                ty: field_ty.clone(),
+                            },
+                        );
+                    }
                     Ok(field_ty)
                 }
 

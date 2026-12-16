@@ -1135,6 +1135,7 @@ pub(crate) struct InspectPipelineOutput {
     pub sst: Spanned<crate::construct::tree::SST>,
     pub meta: crate::compiler::HoistMeta,
     pub env_schemes: HashMap<crate::construct::symbol::UniqueSymbol, crate::common::ty::Scheme>,
+    pub side_table: crate::compiler::unify::TypedSideTable,
     pub result: Result<InferredType, Syntax>,
 }
 
@@ -1156,14 +1157,17 @@ pub(crate) fn inspect_user_tree_with_prelude(
         let (user_sst, user_meta) = hoister.hoist_suffix(user_cst, symbols)?;
 
         let mut unifier = base.unifier.clone();
+        unifier.enable_side_table();
         let res = unifier
             .check_suffix(&user_sst, &user_meta, &base.root_eff)
             .map(|(inferred, _)| inferred);
         let env_schemes = unifier.resolved_env();
+        let side_table = unifier.finish_side_table();
         Ok(InspectPipelineOutput {
             sst: user_sst,
             meta: user_meta,
             env_schemes,
+            side_table,
             result: res,
         })
     }
@@ -1182,11 +1186,12 @@ pub(crate) fn inspect_user_tree_with_prelude(
         let combined = Spanned::new(AST::Base(Base::Block(stmts)), user_span);
         let cst = Desugarer::desugar(combined)?;
         let (sst, _scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-        let (result, env_schemes) = Unifier::check_for_inspect(&sst, &meta);
+        let (result, env_schemes, side_table) = Unifier::check_for_inspect(&sst, &meta);
         Ok(InspectPipelineOutput {
             sst,
             meta,
             env_schemes,
+            side_table,
             result,
         })
     }
