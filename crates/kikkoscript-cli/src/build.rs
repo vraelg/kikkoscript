@@ -173,7 +173,7 @@ fn compile_target(path: &Path, typecheck: bool) -> Result<(HostBytecode, String)
     } else {
         let (manifest, root) = Manifest::package(path)?;
         if let Some(ref ed) = manifest.package.edition {
-            host = host.with_edition(kikkoscript::Edition::parse(ed)?);
+            host = host.with_edition(kikkoscript::Edition::parse(ed).map_err(|e| e.to_string())?);
         }
         let module = deps::load_package_module(root, &manifest, false)?;
         let bc = host
@@ -303,7 +303,7 @@ fn render_rust_wrapper(kkb_bytes: &[u8]) -> String {
 /// or embeddable Rust wrapper from a `.kk` file or Umibudo package.
 pub fn build(opts: BuildOpts) -> Result<(), String> {
     let (bytecode, stem) = compile_target(&opts.path, !opts.no_typecheck)?;
-    let kkb_bytes = bytecode.to_bytes()?;
+    let kkb_bytes = bytecode.to_bytes().map_err(|e| e.to_string())?;
     let output_path = opts
         .output
         .unwrap_or_else(|| default_output_path(&stem, opts.mode));

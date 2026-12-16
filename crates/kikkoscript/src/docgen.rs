@@ -29,14 +29,7 @@ pub struct ModuleDoc {
 }
 
 fn source_path_string(source: &Source) -> String {
-    #[cfg(feature = "std")]
-    {
-        source.path.to_string_lossy().into_owned()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        source.path.clone()
-    }
+    source.path_str().to_string()
 }
 
 fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbolInfo> {

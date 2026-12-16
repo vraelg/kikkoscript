@@ -430,7 +430,7 @@ impl Unifier {
                             }
                             Err(err) => {
                                 self.rollback_trail(mark);
-                                if err.reason.contains("exceeded") {
+                                if err.reason().contains("exceeded") {
                                     budget_err = Some(err);
                                     break 'passes;
                                 }

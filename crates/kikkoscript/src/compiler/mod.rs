@@ -317,7 +317,7 @@ pub(crate) fn compile_session_wrapper(
     mut symbols: HashMap<String, SharedSymbol>,
     global_tys: &BTreeMap<String, crate::common::ty::Ty>,
     env_schemes: &HashMap<String, crate::common::ty::Scheme>,
-    float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
+    float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
 ) -> Result<(Arc<Lambda>, Vec<String>), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
                         exports: &[String],

@@ -28,23 +28,33 @@ pub struct SymbolTable {
     interns: Vec<SharedSymbol>,
 }
 
+impl Default for SymbolTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SymbolTable {
     pub fn new() -> SymbolTable {
         SymbolTable { interns: vec![] }
     }
 
     pub fn name(&self, unique: &UniqueSymbol) -> SharedSymbol {
-        return self.interns[unique.0];
+        self.interns[unique.0]
     }
 
     pub fn push(&mut self, shared: SharedSymbol) -> UniqueSymbol {
         let index = self.interns.len();
         self.interns.push(shared);
-        return UniqueSymbol(index);
+        UniqueSymbol(index)
     }
 
     pub fn len(&self) -> usize {
         self.interns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.interns.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (UniqueSymbol, &SharedSymbol)> {

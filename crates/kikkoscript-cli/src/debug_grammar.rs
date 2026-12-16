@@ -108,9 +108,8 @@ fn viewport_slices(
 
     let raw_active = if safe_end > safe_off {
         sanitize_terminal_text(&input[safe_off..safe_end])
-    } else if safe_off < input.len() {
-        let next_len = input[safe_off..].chars().next().unwrap().len_utf8();
-        sanitize_terminal_text(&input[safe_off..safe_off + next_len])
+    } else if let Some(ch) = input[safe_off..].chars().next() {
+        sanitize_terminal_text(&input[safe_off..safe_off + ch.len_utf8()])
     } else {
         String::from("<EOF>")
     };
@@ -167,8 +166,8 @@ pub fn render_debug_frame_with_stack(
     };
     let rest_start = if safe_end > safe_off {
         safe_end
-    } else if safe_off < input.len() {
-        safe_off + input[safe_off..].chars().next().unwrap().len_utf8()
+    } else if let Some(ch) = input[safe_off..].chars().next() {
+        safe_off + ch.len_utf8()
     } else {
         input.len()
     };
@@ -239,6 +238,7 @@ pub fn render_debug_frame_with_stack(
 }
 
 /// Renders one `@jnthn`-style dual-color frame without an explicit stack breadcrumb.
+#[cfg(test)]
 pub fn render_debug_frame(input: &str, ev: &DebugEvent, step_idx: usize, total: usize) -> String {
     render_debug_frame_with_stack(input, ev, step_idx, total, &[])
 }

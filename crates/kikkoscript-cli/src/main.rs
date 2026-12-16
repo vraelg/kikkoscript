@@ -1,25 +1,27 @@
 #![forbid(unsafe_code)]
 
-// argument parser and configuation
-pub mod cli;
-pub mod deps;
-pub mod manifest;
-pub mod status;
+// argument parser and configuration
+mod cli;
+mod deps;
+mod error;
+mod manifest;
+mod status;
 
 // command implementations
-pub mod build;
-pub mod check;
-pub mod debug_grammar;
-pub mod doc;
-pub mod fmt;
-pub mod lsp;
-pub mod new;
-pub mod repl;
-pub mod run;
-pub mod test;
+mod build;
+mod check;
+mod debug_grammar;
+mod doc;
+mod fmt;
+mod lsp;
+mod new;
+mod repl;
+mod run;
+mod test;
 
 use crate::{
     cli::{Cli, HELP_TEXT},
+    error::CliError,
     status::Status,
 };
 
@@ -36,28 +38,28 @@ fn main() {
     let subcommand = match Cli::from_env() {
         Ok(cmd) => cmd,
         Err(err) => {
-            Status::fatal().log(&err);
+            Status::fatal().log(&err.to_string());
             std::process::exit(1);
         }
     };
 
-    let result = match subcommand {
-        Cli::New(opts) => new::new(opts),
-        Cli::Fetch(package) => deps::fetch(package.path),
-        Cli::Lock(package) => deps::lock(package.path),
+    let result: Result<(), CliError> = match subcommand {
+        Cli::New(opts) => new::new(opts).map_err(CliError::from),
+        Cli::Fetch(package) => deps::fetch(package.path).map_err(CliError::from),
+        Cli::Lock(package) => deps::lock(package.path).map_err(CliError::from),
         Cli::Check(opts) => check::check(opts.path, opts.json, opts.strict_effects),
-        Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check),
-        Cli::Doc(opts) => doc::doc(opts.path, opts.output),
-        Cli::Test(package) => test::test(package.path),
+        Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check).map_err(CliError::from),
+        Cli::Doc(opts) => doc::doc(opts.path, opts.output).map_err(CliError::from),
+        Cli::Test(package) => test::test(package.path).map_err(CliError::from),
         Cli::Run(opts) => match run::run(opts) {
             Ok(0) => Ok(()),
-            Ok(code) => std::process::exit(code),
-            Err(e) => Err(e),
+            Ok(code) => Err(CliError::SilentExit(code)),
+            Err(e) => Err(CliError::from(e)),
         },
-        Cli::Build(opts) => build::build(opts),
-        Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell),
-        Cli::Lsp => lsp::lsp(),
-        Cli::DebugGrammar(opts) => debug_grammar::debug_grammar(opts),
+        Cli::Build(opts) => build::build(opts).map_err(CliError::from),
+        Cli::Repl(opts) => repl::repl(opts.sandbox, opts.allow_shell).map_err(CliError::from),
+        Cli::Lsp => lsp::lsp().map_err(CliError::from),
+        Cli::DebugGrammar(opts) => debug_grammar::debug_grammar(opts).map_err(CliError::from),
         Cli::Help => {
             println!("{}", HELP_TEXT);
             Ok(())
@@ -68,10 +70,13 @@ fn main() {
         }
     };
 
-    if let Err(r) = result {
-        if !r.is_empty() {
-            Status::fatal().log(&r);
+    if let Err(err) = result {
+        match err {
+            CliError::SilentExit(code) => std::process::exit(code),
+            other => {
+                Status::fatal().log(&other.to_string());
+                std::process::exit(1);
+            }
         }
-        std::process::exit(1);
     }
 }

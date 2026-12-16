@@ -202,14 +202,15 @@ impl Unifier {
                         Ok(()) => self.commit_trail(mark),
                         Err(mut err) => {
                             self.rollback_trail(mark);
-                            if !err.reason.starts_with("Intersection arm ") {
-                                err.reason = format!(
+                            if !err.reason().starts_with("Intersection arm ") {
+                                let new_reason = format!(
                                     "Intersection arm {} of {} `{}` failed: {}",
                                     idx + 1,
                                     total_arms,
                                     arm_sig,
-                                    err.reason
+                                    err.reason()
                                 );
+                                *err.reason_mut() = new_reason;
                                 if let Some(ref sp) = arm_span {
                                     err = err.add_note(Note::new_with_hint(
                                         &format!(
@@ -226,19 +227,23 @@ impl Unifier {
                         }
                     }
                 }
-                if failures.is_empty() {
-                    Ok(())
-                } else if failures.len() == 1 {
-                    Err(failures.pop().unwrap())
-                } else {
-                    let mut primary = failures.remove(0);
-                    let extra: Vec<String> = failures
-                        .into_iter()
+                let mut fail_iter = failures.into_iter();
+                if let Some(mut primary) = fail_iter.next() {
+                    let extra: Vec<String> = fail_iter
                         .take(3)
-                        .map(|e| e.reason)
+                        .map(|e| e.into_parts().0)
                         .collect();
-                    primary.reason = format!("{}\n  ; also: {}", primary.reason, extra.join("\n  ; also: "));
+                    if !extra.is_empty() {
+                        let new_reason = format!(
+                            "{}\n  ; also: {}",
+                            primary.reason(),
+                            extra.join("\n  ; also: ")
+                        );
+                        *primary.reason_mut() = new_reason;
+                    }
                     Err(primary)
+                } else {
+                    Ok(())
                 }
             }
             (
@@ -855,7 +860,7 @@ impl Unifier {
                         }
                         Err(err) => {
                             self.rollback_trail(mark);
-                            if err.reason.contains("exceeded") {
+                            if err.reason().contains("exceeded") {
                                 budget_err = Some(err);
                                 break;
                             }

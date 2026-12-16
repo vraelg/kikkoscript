@@ -4,8 +4,8 @@ use crate::{common::span::Span, compat::*};
 
 /// Represents a note attached to a Syntax error,
 /// i.e. a location in source code with an optional
-/// specific hint or tip corresponding this this specific location
-#[derive(Debug, PartialEq, Eq)]
+/// specific hint or tip corresponding to this specific location.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub span: Span,
     pub hint: Option<String>,
@@ -24,14 +24,22 @@ impl Note {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyntaxInner {
+    reason: String,
+    notes: Vec<Note>,
+}
+
 /// Represents a static error (syntax, semantics, etc.) found at compile time.
 /// Ideally, each note included should have a distinct `Span` and hint.
 /// Usually, one `Note` per error is enough.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Syntax {
-    pub reason: String,
-    pub notes: Vec<Note>,
-}
+///
+/// Boxed behind a thin pointer (`<= 8` bytes) so `Result<T, Syntax>` stays
+/// compact on hot compiler paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Syntax(Box<SyntaxInner>);
+
+const _: () = assert!(core::mem::size_of::<Syntax>() <= 8);
 
 impl Syntax {
     /// Creates a new static error with a single note that does not have a hint.
@@ -48,32 +56,62 @@ impl Syntax {
     /// Creates a new static error with a single note that may or may not have a
     /// hint.
     pub fn error_with_note(reason: &str, note: Note) -> Syntax {
-        Syntax {
+        Syntax(Box::new(SyntaxInner {
             reason: reason.to_string(),
             notes: vec![note],
-        }
+        }))
     }
 
     /// Creates a syntax error without a note. This syntax error will not
     /// contain any location information, so only use it if you plan to add
     /// additional notes with [`add_note`] later.
     pub fn error_no_note(reason: &str) -> Syntax {
-        Syntax {
+        Syntax(Box::new(SyntaxInner {
             reason: reason.to_string(),
             notes: vec![],
-        }
+        }))
     }
 
     /// Extend a syntax error by adding another note to the error.
     pub fn add_note(mut self, note: Note) -> Self {
-        self.notes.push(note);
+        self.0.notes.push(note);
         self
+    }
+
+    /// Returns the human-readable error reason.
+    #[inline]
+    pub fn reason(&self) -> &str {
+        &self.0.reason
+    }
+
+    /// Mutably borrows the error reason string (for diagnostic enrichment).
+    #[inline]
+    pub fn reason_mut(&mut self) -> &mut String {
+        &mut self.0.reason
+    }
+
+    /// Returns the source notes attached to this static error.
+    #[inline]
+    pub fn notes(&self) -> &[Note] {
+        &self.0.notes
+    }
+
+    /// Mutably borrows the attached notes vector.
+    #[inline]
+    pub fn notes_mut(&mut self) -> &mut Vec<Note> {
+        &mut self.0.notes
+    }
+
+    /// Consumes this error into `(reason, notes)`.
+    pub fn into_parts(self) -> (String, Vec<Note>) {
+        let inner = *self.0;
+        (inner.reason, inner.notes)
     }
 }
 
 impl fmt::Display for Syntax {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for note in self.notes.iter() {
+        for note in self.0.notes.iter() {
             let formatted = note.span.format();
 
             if let Some(ref hint) = note.hint {
@@ -117,7 +155,7 @@ impl fmt::Display for Syntax {
                 )?;
             }
         }
-        write!(f, "Syntax Error: {}", self.reason)
+        write!(f, "Syntax Error: {}", self.0.reason)
     }
 }
 

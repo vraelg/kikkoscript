@@ -2135,7 +2135,7 @@ needs-true is-a
         rendered
     );
     assert_eq!(
-        err.notes.len(),
+        err.notes().len(),
         3,
         "expected 3 pinpointed diagnostic notes (return expr, catch-all pattern, signature arm), got:\n{}",
         rendered

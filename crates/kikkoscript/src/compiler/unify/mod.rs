@@ -254,7 +254,7 @@ pub(super) enum RowVarState {
 }
 
 /// Hindley-Milner + Rémy row + effect-row type checker and inference engine.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Unifier {
     ty_vars: Vec<TyVarState>,
     row_vars: Vec<RowVarState>,
@@ -357,10 +357,10 @@ pub struct Unifier {
     /// Tracks `(span_key, ty_var)` for bare `Lit::Decimal` literals so
     /// unconstrained fractionals default cleanly to `Rat` while float-constrained
     /// decimals lower to `Data::Float`.
-    decimal_lit_vars: Vec<((usize, usize, usize), TyVarId)>,
+    decimal_lit_vars: Vec<(crate::common::span::SpanKey, TyVarId)>,
     /// Tracks non-module `Base::Field(rec, field)` sites so closed/nominal
     /// records with `<= SMALL_RECORD_LIMIT` fields can emit guarded `FieldAt`.
-    field_access_sites: Vec<((usize, usize, usize), Ty, String)>,
+    field_access_sites: Vec<(crate::common::span::SpanKey, Ty, String)>,
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
     /// mutations enforce the same contract as the initial declaration.
     mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
@@ -379,8 +379,8 @@ pub struct Unifier {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RawSideTable {
-    pub(super) expr_types: HashMap<(usize, usize, usize), Ty>,
-    pub(super) field_resolutions: HashMap<(usize, usize, usize), RawFieldResolution>,
+    pub(super) expr_types: HashMap<crate::common::span::SpanKey, Ty>,
+    pub(super) field_resolutions: HashMap<crate::common::span::SpanKey, RawFieldResolution>,
 }
 
 /// Resolution of a `Base::Field(recv, name)` expression recorded by [`Unifier`]
@@ -404,8 +404,8 @@ pub(super) enum RawFieldResolution {
 /// and record/module field projections without re-running type inference.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TypedSideTable {
-    pub expr_types: HashMap<(usize, usize, usize), Ty>,
-    pub field_resolutions: HashMap<(usize, usize, usize), FieldResolution>,
+    pub expr_types: HashMap<crate::common::span::SpanKey, Ty>,
+    pub field_resolutions: HashMap<crate::common::span::SpanKey, FieldResolution>,
 }
 
 /// Active Castagna function-intersection arm context carried while checking
@@ -583,7 +583,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
+    ) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>, TraitPlan, usize), Syntax> {
         Self::check_with_globals_and_env_schemes(sst, meta, global_tys, None)
     }
 
@@ -597,7 +597,7 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
         env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
+    ) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>, TraitPlan, usize), Syntax> {
         Self::check_with_globals_effects_and_env_schemes(
             sst,
             meta,
@@ -616,7 +616,7 @@ impl Unifier {
         global_tys: &BTreeMap<String, Ty>,
         host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
         env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
-    ) -> Result<(InferredType, HashSet<(usize, usize, usize)>, TraitPlan, usize), Syntax> {
+    ) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>, TraitPlan, usize), Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
@@ -730,7 +730,7 @@ impl Unifier {
     pub(crate) fn resolve_decimal_float_spans(
         sst: &Spanned<SST>,
         meta: &HoistMeta,
-    ) -> HashSet<(usize, usize, usize)> {
+    ) -> HashSet<crate::common::span::SpanKey> {
         let mut unifier = Unifier::new(meta);
         let root_eff = unifier.fresh_effect_row();
         unifier.level += 1;
@@ -1072,6 +1072,7 @@ impl Unifier {
                 eff_row_map,
                 ctx,
             )),
+            other => other.clone(),
         }
     }
 
@@ -1231,6 +1232,7 @@ impl Unifier {
             ),
             Ty::Never => Ty::Never,
             Ty::Singleton(s) => Ty::Singleton(s.clone()),
+            other => other.clone(),
         }
     }
 
@@ -1705,6 +1707,7 @@ impl Unifier {
             Ty::Neg(inner) => Ty::neg(self.resolve_ty_bounded(&inner, budget)),
             Ty::Never => Ty::Never,
             Ty::Singleton(s) => Ty::Singleton(s),
+            other => other,
         }
     }
 
@@ -1934,6 +1937,7 @@ impl Unifier {
                     self.collect_unbound_vars(m, min_level_exclusive, ty_out, row_out, budget);
                 }
             }
+            _ => {}
         }
     }
 
@@ -2117,7 +2121,7 @@ impl Unifier {
         }
     }
 
-    fn collect_decimal_float_spans(&self) -> HashSet<(usize, usize, usize)> {
+    fn collect_decimal_float_spans(&self) -> HashSet<crate::common::span::SpanKey> {
         let mut out = HashSet::new();
         for &(span_key, var) in &self.decimal_lit_vars {
             if matches!(self.prune_ty(&Ty::Var(var)), Ty::Float) {
@@ -2131,9 +2135,9 @@ impl Unifier {
     /// alphabetical `RecordData::Small` slot indices (`<= SMALL_RECORD_LIMIT`),
     /// failing closed (omitting the span) on open rows, unions, intersections,
     /// large records, or conflicting duplicate span keys.
-    fn collect_field_slots(&self) -> HashMap<(usize, usize, usize), u16> {
-        let mut out: HashMap<(usize, usize, usize), u16> = HashMap::new();
-        let mut conflicts: HashSet<(usize, usize, usize)> = HashSet::new();
+    fn collect_field_slots(&self) -> HashMap<crate::common::span::SpanKey, u16> {
+        let mut out: HashMap<crate::common::span::SpanKey, u16> = HashMap::new();
+        let mut conflicts: HashSet<crate::common::span::SpanKey> = HashSet::new();
         for (span_key, rec_ty, field_name) in &self.field_access_sites {
             if conflicts.contains(span_key) {
                 continue;
@@ -2360,6 +2364,7 @@ impl Unifier {
                 self.clamp_levels_inner(&inner, max_level, visited_ty, visited_row, budget);
             }
             Ty::Never | Ty::Singleton(_) => {}
+            _ => {}
         }
     }
 
@@ -2518,6 +2523,7 @@ impl Unifier {
                 }
                 Ty::intersection(out)
             }
+            other => other,
         })
     }
 

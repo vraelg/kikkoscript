@@ -36,6 +36,7 @@ use alloc::{
 use crate::{
     data::{Builtin, Data},
     effect::{builtin_std_effect_id, EffectId, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
+    error::BytecodeError,
     lambda::{Captured, Lambda},
     rat::Rat,
     regex::{RegexFlags, RegexProgram},
@@ -95,14 +96,14 @@ pub fn has_bytecode_magic(bytes: &[u8]) -> bool {
 
 /// Deterministically encodes a verified [`Lambda`] with an empty host-globals
 /// list into `.kkb` v2 bytes with a 32-byte SHA-256 integrity trailer.
-pub fn encode_lambda(lambda: &Lambda) -> Result<Vec<u8>, String> {
+pub fn encode_lambda(lambda: &Lambda) -> Result<Vec<u8>, BytecodeError> {
     encode_host_bytecode(lambda, &[])
 }
 
 /// Decodes, integrity-verifies (SHA-256), and CFG-verifies
 /// ([`Lambda::verify_detailed`]) a `.kkb` v2 bytecode buffer into an immutable
 /// `Arc<Lambda>`.
-pub fn decode_lambda(bytes: &[u8]) -> Result<Arc<Lambda>, String> {
+pub fn decode_lambda(bytes: &[u8]) -> Result<Arc<Lambda>, BytecodeError> {
     let (lambda, _) = decode_host_bytecode(bytes)?;
     Ok(lambda)
 }
@@ -110,17 +111,20 @@ pub fn decode_lambda(bytes: &[u8]) -> Result<Arc<Lambda>, String> {
 /// Deterministically encodes a verified [`Lambda`] together with its sorted
 /// `expected_globals` host fingerprint into `.kkb` v2 bytes with a SHA-256
 /// integrity trailer.
-pub fn encode_host_bytecode(lambda: &Lambda, expected_globals: &[String]) -> Result<Vec<u8>, String> {
+pub fn encode_host_bytecode(
+    lambda: &Lambda,
+    expected_globals: &[String],
+) -> Result<Vec<u8>, BytecodeError> {
     lambda
         .verify_detailed()
-        .map_err(|e| format!("Cannot serialize unverified bytecode: {}", e))?;
+        .map_err(|e| BytecodeError::new(format!("Cannot serialize unverified bytecode: {}", e)))?;
 
     if expected_globals.len() > MAX_GLOBALS {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             "Bytecode expected_globals count {} exceeds maximum {}",
             expected_globals.len(),
             MAX_GLOBALS
-        ));
+        )));
     }
 
     // Collect deduplicated sources across the entire lambda tree so `prelude.kk`
@@ -146,12 +150,12 @@ pub fn encode_host_bytecode(lambda: &Lambda, expected_globals: &[String]) -> Res
     let total_len = HEADER_LEN
         .checked_add(payload.len())
         .and_then(|n| n.checked_add(SHA256_LEN))
-        .ok_or_else(|| "Encoded bytecode size overflow".to_string())?;
+        .ok_or_else(|| BytecodeError::new("Encoded bytecode size overflow"))?;
     if total_len > MAX_BYTECODE_BYTES {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             "Encoded bytecode size {} exceeds maximum {} bytes",
             total_len, MAX_BYTECODE_BYTES
-        ));
+        )));
     }
 
     let mut out = Vec::with_capacity(total_len);
@@ -176,74 +180,81 @@ struct DecodeCtx<'a> {
 /// [`EffectId`]s (`>= 100`) to fresh per-load IDs, and runs full
 /// [`Lambda::verify_detailed`] verification before returning
 /// `(Arc<Lambda>, expected_globals)`.
-pub fn decode_host_bytecode(bytes: &[u8]) -> Result<(Arc<Lambda>, Vec<String>), String> {
+pub fn decode_host_bytecode(bytes: &[u8]) -> Result<(Arc<Lambda>, Vec<String>), BytecodeError> {
     decode_host_bytecode_with_policy(bytes, true)
 }
 
 /// Like [`decode_host_bytecode`], additionally rejecting any reserved built-in
 /// `std.*` [`EffectId`] (`< 100`, other than core `Condition` and `Warning`) so
 /// untrusted `.kkb` v2 payloads cannot forge authenticated capability tokens.
-pub fn decode_host_bytecode_untrusted(bytes: &[u8]) -> Result<(Arc<Lambda>, Vec<String>), String> {
+pub fn decode_host_bytecode_untrusted(
+    bytes: &[u8],
+) -> Result<(Arc<Lambda>, Vec<String>), BytecodeError> {
     decode_host_bytecode_with_policy(bytes, false)
 }
 
 fn decode_host_bytecode_with_policy(
     bytes: &[u8],
     allow_builtin_std_effects: bool,
-) -> Result<(Arc<Lambda>, Vec<String>), String> {
+) -> Result<(Arc<Lambda>, Vec<String>), BytecodeError> {
     if bytes.len() < HEADER_LEN + SHA256_LEN {
-        return Err("Truncated .kkb bytecode buffer".to_string());
+        return Err(BytecodeError::new("Truncated .kkb bytecode buffer"));
     }
     if bytes.len() > MAX_BYTECODE_BYTES {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             ".kkb bytecode buffer length {} exceeds maximum {} bytes",
             bytes.len(),
             MAX_BYTECODE_BYTES
-        ));
+        )));
     }
     if bytes[0..4] != BYTECODE_MAGIC {
-        return Err("Invalid .kkb bytecode magic header".to_string());
+        return Err(BytecodeError::new("Invalid .kkb bytecode magic header"));
     }
     let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if version != BYTECODE_VERSION {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             "Unsupported .kkb bytecode version {} (expected {})",
             version, BYTECODE_VERSION
-        ));
+        )));
     }
     let flags = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     if flags != 0 {
-        return Err(format!("Unsupported .kkb bytecode flags 0x{:08x}", flags));
+        return Err(BytecodeError::new(format!(
+            "Unsupported .kkb bytecode flags 0x{:08x}",
+            flags
+        )));
     }
     let payload_len = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     let expected_total = HEADER_LEN
         .checked_add(payload_len)
         .and_then(|n| n.checked_add(SHA256_LEN))
-        .ok_or_else(|| "Corrupted .kkb payload length".to_string())?;
+        .ok_or_else(|| BytecodeError::new("Corrupted .kkb payload length"))?;
     if expected_total != bytes.len() {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             "Corrupted .kkb length: header declares {} payload bytes (total {}), buffer has {} bytes",
             payload_len,
             expected_total,
             bytes.len()
-        ));
+        )));
     }
 
     let body_end = HEADER_LEN + payload_len;
     let computed = Sha256::digest_bytes(&bytes[..body_end]);
     let trailer = &bytes[body_end..];
     if !ct_eq_32(&computed, trailer) {
-        return Err("SHA-256 integrity check failed on .kkb bytecode".to_string());
+        return Err(BytecodeError::new(
+            "SHA-256 integrity check failed on .kkb bytecode",
+        ));
     }
 
     let mut cur = Cursor::new(&bytes[HEADER_LEN..body_end]);
 
     let globals_len = cur.read_u32()? as usize;
     if globals_len > MAX_GLOBALS {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             ".kkb expected_globals count {} exceeds maximum {}",
             globals_len, MAX_GLOBALS
-        ));
+        )));
     }
     let mut expected_globals = Vec::with_capacity(globals_len.min(MAX_PREALLOC));
     for _ in 0..globals_len {
@@ -252,10 +263,10 @@ fn decode_host_bytecode_with_policy(
 
     let src_len = cur.read_u32()? as usize;
     if src_len > MAX_SOURCES {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             ".kkb source table size {} exceeds maximum {}",
             src_len, MAX_SOURCES
-        ));
+        )));
     }
     let mut sources: Vec<Arc<Source>> = Vec::with_capacity(src_len.min(MAX_PREALLOC));
     for _ in 0..src_len {
@@ -272,15 +283,15 @@ fn decode_host_bytecode_with_policy(
     };
     let lambda = decode_lambda_body(&mut cur, &mut ctx, 0)?;
     if !cur.is_eof() {
-        return Err(format!(
+        return Err(BytecodeError::new(format!(
             ".kkb payload has {} unexpected trailing byte(s)",
             cur.remaining()
-        ));
+        )));
     }
 
     lambda
         .verify_detailed()
-        .map_err(|e| format!("Decoded .kkb bytecode failed verification: {}", e))?;
+        .map_err(|e| BytecodeError::new(format!("Decoded .kkb bytecode failed verification: {}", e)))?;
 
     Ok((Arc::new(lambda), expected_globals))
 }
@@ -583,7 +594,7 @@ fn encode_data(
         }
         Data::Effect(eff) => {
             out.push(TAG_EFFECT);
-            write_u64(out, eff.0 .0);
+            write_u64(out, eff.0.raw());
             write_str(out, &eff.1)?;
         }
         Data::Kind(k) => {
@@ -932,7 +943,7 @@ fn decode_data(
         TAG_EFFECT => {
             let raw_id = cur.read_u64()?;
             let name = cur.read_str(256)?;
-            let id = EffectId(raw_id);
+            let id = EffectId::from_raw_unchecked(raw_id);
             let final_id = if raw_id < 100 {
                 // Core Condition/Warning must match their exact canonical names;
                 // reserved built-in std.* capability IDs are permitted only when
@@ -1114,7 +1125,7 @@ mod tests {
         v1_frame[4..8].copy_from_slice(&1u32.to_be_bytes());
         v1_frame.extend_from_slice(&Sha256::digest_bytes(&v1_frame));
         let v1_err = decode_host_bytecode(&v1_frame).expect_err("v1 .kkb must be rejected");
-        assert!(v1_err.contains("Unsupported .kkb bytecode version 1"));
+        assert!(v1_err.message().contains("Unsupported .kkb bytecode version 1"));
 
         // Flip 1 bit anywhere in header, payload, or digest -> SHA-256 must reject.
         for idx in [0, 4, 15, 20, bytes_a.len() / 2, bytes_a.len() - 1] {
@@ -1160,7 +1171,7 @@ mod tests {
         frame.extend_from_slice(&Sha256::digest_bytes(&frame));
 
         let err = decode_lambda(&frame).expect_err("bogus reserved EffectId must be rejected");
-        assert!(err.contains("Invalid reserved EffectId"));
+        assert!(err.message().contains("Invalid reserved EffectId"));
 
         // Crafted huge collection count with valid SHA-256 must fail on EOF, never OOM.
         let mut bomb = Vec::new();

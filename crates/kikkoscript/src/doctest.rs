@@ -249,7 +249,7 @@ pub struct DocCommentBlock {
 
 impl DocCommentBlock {
     /// Joins the stripped doc lines into trimmed Markdown prose.
-    pub fn as_markdown(&self) -> String {
+    pub fn to_markdown(&self) -> String {
         self.lines.join("\n").trim().to_string()
     }
 }
@@ -503,7 +503,7 @@ fn handle_doctest_effect(effect: &mut RaisedEffect, out: &mut String) -> Option<
 
 fn check_doctest(
     source: alloc::sync::Arc<Source>,
-) -> Result<Option<HashSet<(usize, usize, usize)>>, String> {
+) -> Result<Option<HashSet<crate::common::span::SpanKey>>, String> {
     let (_, float_spans) =
         typecheck_with_prelude_and_floats(source).map_err(|e| e.to_string())?;
     Ok(Some(float_spans))
@@ -511,7 +511,7 @@ fn check_doctest(
 
 fn execute_doctest_source(
     source: alloc::sync::Arc<Source>,
-    float_spans: Option<HashSet<(usize, usize, usize)>>,
+    float_spans: Option<HashSet<crate::common::span::SpanKey>>,
 ) -> Result<Data, String> {
     let mut session = Session::with_prelude().map_err(|e| e.to_string())?;
     let mut captured = String::new();

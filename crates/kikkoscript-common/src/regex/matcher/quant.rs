@@ -7,7 +7,7 @@ use alloc::{
 use super::{Mark, MatchSignal, Matcher, MAX_CPS_DEPTH};
 use crate::regex::{
     ast::{node_has_internal_backtracking, QuantMode, RxNode},
-    types::{RegexRuntimeError, TraceEvent},
+    types::{RegexRuntimeError, TraceEvent, TraceEventKind},
 };
 
 impl<'a> Matcher<'a> {
@@ -308,7 +308,7 @@ impl<'a> Matcher<'a> {
                 if idx < checkpoints.len() - 1 && self.record_trace {
                     let caps = self.current_trace_captures();
                     self.push_trace(TraceEvent {
-                        kind: "backtrack",
+                        kind: TraceEventKind::Backtrack,
                         rule: "<quant>".to_string(),
                         depth,
                         offset: cp_pos,

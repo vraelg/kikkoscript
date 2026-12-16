@@ -7,7 +7,7 @@ use alloc::{
 use super::{LtmScore, MatchSignal, Matcher, MAX_CPS_DEPTH};
 use crate::regex::{
     ast::{builtin_class_name, BuiltinClass, RuleArg, RxNode},
-    types::{RegexRuntimeError, SpanNode, TraceEvent},
+    types::{RegexRuntimeError, SpanNode, TraceEvent, TraceEventKind},
 };
 
 impl<'a> Matcher<'a> {
@@ -405,7 +405,7 @@ impl<'a> Matcher<'a> {
 
         if self.record_trace && !silent {
             self.push_trace(TraceEvent {
-                kind: "enter",
+                kind: TraceEventKind::Enter,
                 rule: rule_name.to_string(),
                 depth: depth + 1,
                 offset: pos,
@@ -533,7 +533,7 @@ impl<'a> Matcher<'a> {
                         .map(|(k, &(s, e))| (k.clone(), self.input[s..e].to_string()))
                         .collect();
                     self.push_trace(TraceEvent {
-                        kind: "match",
+                        kind: TraceEventKind::Match,
                         rule: rule_name.to_string(),
                         depth: depth + 1,
                         offset: node_start,
@@ -563,7 +563,7 @@ impl<'a> Matcher<'a> {
                         format!("expected {}", sub_furthest_expected.join(" or "))
                     };
                     self.push_trace(TraceEvent {
-                        kind: "fail",
+                        kind: TraceEventKind::Fail,
                         rule: rule_name.to_string(),
                         depth: depth + 1,
                         offset: pos,
@@ -848,7 +848,7 @@ impl<'a> Matcher<'a> {
                     let (w_decl, w_lit, w_idx) = ranked[0];
                     let caps = self.current_trace_captures();
                     self.push_trace(TraceEvent {
-                        kind: "ltm",
+                        kind: TraceEventKind::Ltm,
                         rule: "<ltm>".to_string(),
                         depth,
                         offset: pos,
@@ -869,7 +869,7 @@ impl<'a> Matcher<'a> {
                     if rank_pos > 0 && self.record_trace {
                         let caps = self.current_trace_captures();
                         self.push_trace(TraceEvent {
-                            kind: "backtrack",
+                            kind: TraceEventKind::Backtrack,
                             rule: "<ltm>".to_string(),
                             depth,
                             offset: pos,

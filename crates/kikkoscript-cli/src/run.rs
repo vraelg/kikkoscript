@@ -124,6 +124,7 @@ pub fn run(opts: RunOpts) -> Result<i32, String> {
     }
 }
 
+#[cfg(test)]
 pub fn run_with_writer(opts: RunOpts, writer: &mut dyn io::Write) -> Result<Data, String> {
     let mut stderr = Vec::new();
     match run_with_streams(opts, writer, &mut stderr, None)? {
@@ -323,9 +324,10 @@ pub fn run_with_streams<'a>(
             let raw = fs::read(&opts.path)
                 .map_err(|e| format!("Unable to read '{}': {}", opts.path.display(), e))?;
             let bc = if opts.sandbox {
-                kikkoscript::HostBytecode::from_bytes_untrusted(&raw)?
+                kikkoscript::HostBytecode::from_bytes_untrusted(&raw)
+                    .map_err(|e| e.to_string())?
             } else {
-                kikkoscript::HostBytecode::from_bytes(&raw)?
+                kikkoscript::HostBytecode::from_bytes(&raw).map_err(|e| e.to_string())?
             };
             host.run_bytecode(bc)
         } else {
@@ -334,7 +336,7 @@ pub fn run_with_streams<'a>(
     } else {
         let (manifest, root) = Manifest::package(&opts.path)?;
         if let Some(ref ed) = manifest.package.edition {
-            host = host.with_edition(kikkoscript::Edition::parse(ed)?);
+            host = host.with_edition(kikkoscript::Edition::parse(ed).map_err(|e| e.to_string())?);
         }
         let module = deps::load_package_module(root, &manifest, allow_fetch)?;
         host.eval_module(&module)

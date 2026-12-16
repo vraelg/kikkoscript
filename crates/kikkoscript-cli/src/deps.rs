@@ -89,6 +89,7 @@ impl Lockfile {
 
     /// Looks up the first locked package matching `name` (convenience helper
     /// when a package name appears once in the lockfile).
+    #[cfg(test)]
     pub fn find_by_name(&self, name: &str) -> Option<&LockedPackage> {
         self.packages.values().find(|p| p.name == name)
     }
@@ -1022,6 +1023,7 @@ fn resolve_in_memory_children(
 /// Computes a deterministic `sha256:<64-hex>` checksum over `Umibudo.toml`
 /// and every `.kk` file under `src/` in canonical relative-path order,
 /// failing closed on any symlink, depth overflow, or IO error.
+#[cfg(test)]
 pub fn compute_package_sha256(pkg_root: &Path) -> Result<String, String> {
     let (_, _, checksum) = load_and_hash_package_in_memory(pkg_root, true)?;
     Ok(checksum)

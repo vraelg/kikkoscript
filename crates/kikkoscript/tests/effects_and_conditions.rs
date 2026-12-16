@@ -28,6 +28,7 @@ result
     let mut output = Vec::new();
     let value = run_with_handler(closure, |mut eff| {
         kernel::handle_io(&mut eff, &mut output)
+            .map(|r| r.map_err(|e| e.to_string()))
             .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
     })
     .expect("should execute effects");
@@ -180,6 +181,7 @@ end
     let mut host_out = Vec::new();
     let got = run_with_handler(closure, |mut eff| {
         kernel::handle_io(&mut eff, &mut host_out)
+            .map(|r| r.map_err(|e| e.to_string()))
             .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
     })
     .unwrap();
@@ -557,6 +559,7 @@ end
             assert_eq!(eff.restarts(), &["use-value".to_string(), "use-default".to_string()]);
         }
         Step::Done(v) => panic!("expected condition, got {:?}", v),
+        other => panic!("expected condition, got {:?}", other),
     }
 
     // Move suspended Fiber with nested PendingResume::Restart frames to another OS thread

@@ -38,11 +38,14 @@ use crate::{
 };
 
 /// Error produced while compiling or evaluating a snippet inside a [`Session`].
-#[derive(Debug)]
+#[non_exhaustive]
+#[derive(Debug, Clone)]
 pub enum SessionError {
     Syntax(Syntax),
     Trace(Trace),
 }
+
+const _: () = assert!(core::mem::size_of::<SessionError>() <= 16);
 
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -53,7 +56,14 @@ impl fmt::Display for SessionError {
     }
 }
 
-impl core::error::Error for SessionError {}
+impl core::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            SessionError::Syntax(s) => Some(s),
+            SessionError::Trace(t) => Some(t),
+        }
+    }
+}
 
 impl From<Syntax> for SessionError {
     fn from(s: Syntax) -> Self {
@@ -473,7 +483,7 @@ impl Session {
         source: Arc<Source>,
         step_budget: usize,
         max_frames: usize,
-        float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
+        float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
         mut on_effect: F,
     ) -> Result<Data, SessionError>
     where
@@ -486,7 +496,7 @@ impl Session {
         &mut self,
         source: Arc<Source>,
         limits: Option<(usize, usize)>,
-        float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
+        float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
@@ -654,7 +664,7 @@ impl Session {
         source: Arc<Source>,
         tokens: Spanned<crate::construct::token::Tokens>,
         limits: Option<(usize, usize)>,
-        float_spans: Option<Arc<HashSet<(usize, usize, usize)>>>,
+        float_spans: Option<Arc<HashSet<crate::common::span::SpanKey>>>,
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tree = Reader::read(tokens)?;
@@ -1161,7 +1171,7 @@ impl Session {
                             .keys()
                             .map(|k| {
                                 let sym = intern_sym(symbols, k);
-                                (k.clone(), Spanned::new(sym, span.clone()))
+                                (k.to_string(), Spanned::new(sym, span.clone()))
                             })
                             .collect();
                         spec.items = UseItems::Named(entries);

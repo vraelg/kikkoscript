@@ -59,6 +59,7 @@ a * 10 + b
     match fiber.resume(None).unwrap() {
         Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
         Step::Done(v) => panic!("expected first Ask effect, got {:?}", v),
+        other => panic!("unexpected step {:?}", other),
     }
 
     // Move live suspended `Fiber` to OS thread #2, answer first Ask with 4,
@@ -67,6 +68,7 @@ a * 10 + b
         match fiber.resume(Some(Data::Integer(4))).unwrap() {
             Step::Effect(eff) => assert_eq!(eff.name(), "Ask"),
             Step::Done(v) => panic!("expected second Ask effect, got {:?}", v),
+            other => panic!("unexpected step {:?}", other),
         }
         fiber
     })
@@ -77,6 +79,7 @@ a * 10 + b
     match fiber.resume(Some(Data::Integer(2))).unwrap() {
         Step::Done(val) => assert_eq!(val, Data::Integer(42)),
         Step::Effect(eff) => panic!("unexpected effect {:?}", eff),
+        other => panic!("unexpected step {:?}", other),
     }
 
     // Verify `?` ergonomics into `Box<dyn std::error::Error + Send + Sync>`
@@ -1031,7 +1034,7 @@ ws = str-words "  foo\tbar\nbaz\r\nqux\u{00A0}end  "
         let res = Module::new_from_dir(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         let msg = res.expect_err("symlink directory cycle must return Err");
-        assert!(msg.contains("Cyclic"), "expected cycle error, got: {}", msg);
+        assert!(msg.message().contains("Cyclic"), "expected cycle error, got: {}", msg);
     }
 }
 

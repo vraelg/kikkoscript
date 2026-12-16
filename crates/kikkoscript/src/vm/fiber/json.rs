@@ -16,14 +16,42 @@ use crate::{common::data::Data, compat::*};
 pub const MAX_JSON_DEPTH: usize = 64;
 
 /// Failure mode for native JSON parsing/serialization.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonError {
     /// Syntax or domain error surfaced as `Err msg` from `std.json.parse`.
-    Syntax(String),
+    Syntax(Box<String>),
     /// Fiber memory budget exceeded (surfaced as a fatal `Resource` trace).
     MemoryLimit(usize),
     /// Invalid runtime value passed to `json-stringify` (not a `Json` ADT).
-    Type(String),
+    Type(Box<String>),
 }
+
+const _: () = assert!(core::mem::size_of::<JsonError>() <= 16);
+
+impl JsonError {
+    pub fn syntax(msg: String) -> Self {
+        JsonError::Syntax(Box::new(msg))
+    }
+
+    pub fn type_error(msg: String) -> Self {
+        JsonError::Type(Box::new(msg))
+    }
+}
+
+impl core::fmt::Display for JsonError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            JsonError::Syntax(msg) => write!(f, "JSON syntax error: {}", msg),
+            JsonError::MemoryLimit(limit) => {
+                write!(f, "JSON memory budget exceeded (limit {} bytes)", limit)
+            }
+            JsonError::Type(msg) => write!(f, "JSON type error: {}", msg),
+        }
+    }
+}
+
+impl core::error::Error for JsonError {}
 
 struct JsonParser<'a> {
     src: &'a [u8],
@@ -75,14 +103,14 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self, depth: usize) -> Result<Data, JsonError> {
         self.steps = self.steps.saturating_add(1);
         if depth > self.max_depth {
-            return Err(JsonError::Syntax(format!(
+            return Err(JsonError::syntax(format!(
                 "JSON nesting depth limit ({}) exceeded",
                 self.max_depth
             )));
         }
         self.skip_ws();
         let Some(b) = self.peek() else {
-            return Err(JsonError::Syntax("Unexpected end of JSON input".into()));
+            return Err(JsonError::syntax("Unexpected end of JSON input".into()));
         };
         match b {
             b'"' => {
@@ -98,7 +126,7 @@ impl<'a> JsonParser<'a> {
             b'-' | b'0'..=b'9' => self.parse_number(),
             other => {
                 let ch = self.char_at(self.pos).unwrap_or(other as char);
-                Err(JsonError::Syntax(format!(
+                Err(JsonError::syntax(format!(
                     "Unexpected character `{}` in JSON input",
                     ch
                 )))
@@ -116,7 +144,7 @@ impl<'a> JsonParser<'a> {
             self.charge(core::mem::size_of::<Data>())?;
             Ok(val)
         } else {
-            Err(JsonError::Syntax(format!(
+            Err(JsonError::syntax(format!(
                 "Invalid JSON token at byte offset {}",
                 self.pos
             )))
@@ -125,7 +153,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
         if self.pos + 4 > self.src.len() {
-            return Err(JsonError::Syntax(
+            return Err(JsonError::syntax(
                 "Incomplete \\uXXXX Unicode escape in JSON string".into(),
             ));
         }
@@ -137,7 +165,7 @@ impl<'a> JsonParser<'a> {
                 b'a'..=b'f' => (b - b'a' + 10) as u16,
                 b'A'..=b'F' => (b - b'A' + 10) as u16,
                 _ => {
-                    return Err(JsonError::Syntax(format!(
+                    return Err(JsonError::syntax(format!(
                         "Invalid hex digit `{}` in \\uXXXX JSON escape",
                         b as char
                     )));
@@ -159,7 +187,7 @@ impl<'a> JsonParser<'a> {
             let b = self.src[self.pos];
             if b == b'"' {
                 let tail = core::str::from_utf8(&self.src[chunk_start..self.pos])
-                    .map_err(|_| JsonError::Syntax("Invalid UTF-8 in JSON string".into()))?;
+                    .map_err(|_| JsonError::syntax("Invalid UTF-8 in JSON string".into()))?;
                 self.charge(tail.len())?;
                 out.push_str(tail);
                 self.steps = self.steps.saturating_add(out.len());
@@ -167,19 +195,19 @@ impl<'a> JsonParser<'a> {
                 return Ok(out);
             }
             if b < 0x20 {
-                return Err(JsonError::Syntax(format!(
+                return Err(JsonError::syntax(format!(
                     "Unescaped control character 0x{:02x} in JSON string",
                     b
                 )));
             }
             if b == b'\\' {
                 let chunk = core::str::from_utf8(&self.src[chunk_start..self.pos])
-                    .map_err(|_| JsonError::Syntax("Invalid UTF-8 in JSON string".into()))?;
+                    .map_err(|_| JsonError::syntax("Invalid UTF-8 in JSON string".into()))?;
                 self.charge(chunk.len())?;
                 out.push_str(chunk);
                 self.pos += 1;
                 let Some(esc) = self.peek() else {
-                    return Err(JsonError::Syntax(
+                    return Err(JsonError::syntax(
                         "Unterminated JSON escape sequence".into(),
                     ));
                 };
@@ -222,7 +250,7 @@ impl<'a> JsonParser<'a> {
                         let ch = if (0xD800..=0xDBFF).contains(&code) {
                             // High surrogate: must be immediately followed by `\u` + low surrogate.
                             if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(JsonError::Syntax(format!(
+                                return Err(JsonError::syntax(format!(
                                     "Unpaired high UTF-16 surrogate \\u{:04X} in JSON string",
                                     code
                                 )));
@@ -230,7 +258,7 @@ impl<'a> JsonParser<'a> {
                             self.pos += 2;
                             let low = self.parse_hex4()?;
                             if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(JsonError::Syntax(format!(
+                                return Err(JsonError::syntax(format!(
                                     "Invalid low UTF-16 surrogate \\u{:04X} following \\u{:04X}",
                                     low, code
                                 )));
@@ -239,16 +267,16 @@ impl<'a> JsonParser<'a> {
                                 + (((code as u32) - 0xD800) << 10)
                                 + ((low as u32) - 0xDC00);
                             char::from_u32(cp).ok_or_else(|| {
-                                JsonError::Syntax("Invalid Unicode surrogate pair".into())
+                                JsonError::syntax("Invalid Unicode surrogate pair".into())
                             })?
                         } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(JsonError::Syntax(format!(
+                            return Err(JsonError::syntax(format!(
                                 "Unpaired low UTF-16 surrogate \\u{:04X} in JSON string",
                                 code
                             )));
                         } else {
                             char::from_u32(code as u32).ok_or_else(|| {
-                                JsonError::Syntax(format!(
+                                JsonError::syntax(format!(
                                     "Invalid Unicode scalar \\u{:04X} in JSON string",
                                     code
                                 ))
@@ -258,7 +286,7 @@ impl<'a> JsonParser<'a> {
                         out.push(ch);
                     }
                     other => {
-                        return Err(JsonError::Syntax(format!(
+                        return Err(JsonError::syntax(format!(
                             "Unsupported JSON escape sequence \\{}",
                             other as char
                         )));
@@ -269,7 +297,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        Err(JsonError::Syntax("Unterminated JSON string literal".into()))
+        Err(JsonError::syntax("Unterminated JSON string literal".into()))
     }
 
     fn parse_number(&mut self) -> Result<Data, JsonError> {
@@ -283,7 +311,7 @@ impl<'a> JsonParser<'a> {
             Some(b'0') => {
                 self.pos += 1;
                 if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(JsonError::Syntax(
+                    return Err(JsonError::syntax(
                         "Invalid JSON number: leading zeros are not permitted".into(),
                     ));
                 }
@@ -295,7 +323,7 @@ impl<'a> JsonParser<'a> {
                 }
             }
             _ => {
-                return Err(JsonError::Syntax(format!(
+                return Err(JsonError::syntax(format!(
                     "Invalid JSON number at byte offset {}",
                     start
                 )));
@@ -305,7 +333,7 @@ impl<'a> JsonParser<'a> {
             has_frac_or_exp = true;
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(JsonError::Syntax(
+                return Err(JsonError::syntax(
                     "Invalid JSON number: expected digits after decimal point".into(),
                 ));
             }
@@ -320,7 +348,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(JsonError::Syntax(
+                return Err(JsonError::syntax(
                     "Invalid JSON number: expected digits in exponent".into(),
                 ));
             }
@@ -330,7 +358,7 @@ impl<'a> JsonParser<'a> {
         }
 
         let raw = core::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| JsonError::Syntax("Invalid UTF-8 in JSON number".into()))?;
+            .map_err(|_| JsonError::syntax("Invalid UTF-8 in JSON number".into()))?;
         self.steps = self.steps.saturating_add(raw.len());
         self.charge(core::mem::size_of::<Data>() + 16)?;
 
@@ -341,11 +369,11 @@ impl<'a> JsonParser<'a> {
         }
         match raw.parse::<f64>() {
             Ok(f) if f.is_finite() => Ok(Data::label("Json-Num", Data::Float(f))),
-            Ok(_) => Err(JsonError::Syntax(format!(
+            Ok(_) => Err(JsonError::syntax(format!(
                 "JSON number `{}` overflows finite IEEE 754 Float range",
                 raw
             ))),
-            Err(_) => Err(JsonError::Syntax(format!("Invalid JSON number `{}`", raw))),
+            Err(_) => Err(JsonError::syntax(format!("Invalid JSON number `{}`", raw))),
         }
     }
 
@@ -353,7 +381,7 @@ impl<'a> JsonParser<'a> {
         debug_assert_eq!(self.peek(), Some(b'['));
         self.pos += 1;
         if depth > self.max_depth {
-            return Err(JsonError::Syntax(format!(
+            return Err(JsonError::syntax(format!(
                 "JSON nesting depth limit ({}) exceeded",
                 self.max_depth
             )));
@@ -380,7 +408,7 @@ impl<'a> JsonParser<'a> {
                     return Ok(Data::label("Json-Arr", Data::list(items)));
                 }
                 _ => {
-                    return Err(JsonError::Syntax(
+                    return Err(JsonError::syntax(
                         "Expected `,` or `]` in JSON array".into(),
                     ));
                 }
@@ -392,7 +420,7 @@ impl<'a> JsonParser<'a> {
         debug_assert_eq!(self.peek(), Some(b'{'));
         self.pos += 1;
         if depth > self.max_depth {
-            return Err(JsonError::Syntax(format!(
+            return Err(JsonError::syntax(format!(
                 "JSON nesting depth limit ({}) exceeded",
                 self.max_depth
             )));
@@ -407,14 +435,14 @@ impl<'a> JsonParser<'a> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(JsonError::Syntax(
+                return Err(JsonError::syntax(
                     "Expected string key in JSON object".into(),
                 ));
             }
             let key = self.parse_string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(JsonError::Syntax(format!(
+                return Err(JsonError::syntax(format!(
                     "Expected `:` after JSON object key `{}`",
                     key
                 )));
@@ -434,7 +462,7 @@ impl<'a> JsonParser<'a> {
                     return Ok(Data::label("Json-Obj", Data::map(map)));
                 }
                 _ => {
-                    return Err(JsonError::Syntax(
+                    return Err(JsonError::syntax(
                         "Expected `,` or `}` in JSON object".into(),
                     ));
                 }
@@ -456,7 +484,7 @@ pub(super) fn parse_json(
     parser.skip_ws();
     if parser.pos < parser.src.len() {
         let ch = parser.char_at(parser.pos).unwrap_or('?');
-        return Err(JsonError::Syntax(format!(
+        return Err(JsonError::syntax(format!(
             "Trailing character `{}` after JSON value",
             ch
         )));
@@ -552,7 +580,7 @@ pub(super) fn stringify_json(
             }
             Task::Val(val, level) => {
                 let Data::Label(lbl) = val else {
-                    return Err(JsonError::Type(format!(
+                    return Err(JsonError::type_error(format!(
                         "`json-stringify` expects a `Json` value, found '{}'",
                         val.format_preview(128)
                     )));
@@ -563,7 +591,7 @@ pub(super) fn stringify_json(
                         Data::Boolean(true) => push_checked(&mut out, "true", max_bytes)?,
                         Data::Boolean(false) => push_checked(&mut out, "false", max_bytes)?,
                         ref other => {
-                            return Err(JsonError::Type(format!(
+                            return Err(JsonError::type_error(format!(
                                 "`Json-Bool` expects a Bool payload, found '{}'",
                                 other.format_preview(128)
                             )));
@@ -576,7 +604,7 @@ pub(super) fn stringify_json(
                             push_checked(&mut out, &buf, max_bytes)?;
                         }
                         ref other => {
-                            return Err(JsonError::Type(format!(
+                            return Err(JsonError::type_error(format!(
                                 "`Json-Int` expects an Int payload, found '{}'",
                                 other.format_preview(128)
                             )));
@@ -600,7 +628,7 @@ pub(super) fn stringify_json(
                             push_checked(&mut out, &buf, max_bytes)?;
                         }
                         ref other => {
-                            return Err(JsonError::Type(format!(
+                            return Err(JsonError::type_error(format!(
                                 "`Json-Num` expects a Float payload, found '{}'",
                                 other.format_preview(128)
                             )));
@@ -612,7 +640,7 @@ pub(super) fn stringify_json(
                             push_escaped_json_str(&mut out, s.as_str(), max_bytes)?;
                         }
                         other => {
-                            return Err(JsonError::Type(format!(
+                            return Err(JsonError::type_error(format!(
                                 "`Json-Str` expects a String payload, found '{}'",
                                 other.format_preview(128)
                             )));
@@ -649,7 +677,7 @@ pub(super) fn stringify_json(
                             }
                         }
                         other => {
-                            return Err(JsonError::Type(format!(
+                            return Err(JsonError::type_error(format!(
                                 "`Json-Arr` expects a List payload, found '{}'",
                                 other.format_preview(128)
                             )));
@@ -665,7 +693,7 @@ pub(super) fn stringify_json(
                                     .iter()
                                     .map(|(k, v)| match k {
                                         Data::String(ks) => Ok((ks.as_str(), v)),
-                                        other => Err(JsonError::Type(format!(
+                                        other => Err(JsonError::type_error(format!(
                                             "`Json-Obj` expects String keys, found '{}'",
                                             other.format_preview(128)
                                         ))),
@@ -695,14 +723,14 @@ pub(super) fn stringify_json(
                             }
                         }
                         other => {
-                            return Err(JsonError::Type(format!(
+                            return Err(JsonError::type_error(format!(
                                 "`Json-Obj` expects a Map payload, found '{}'",
                                 other.format_preview(128)
                             )));
                         }
                     },
                     other => {
-                        return Err(JsonError::Type(format!(
+                        return Err(JsonError::type_error(format!(
                             "`json-stringify` encountered unknown `Json` constructor `{}`",
                             other
                         )));

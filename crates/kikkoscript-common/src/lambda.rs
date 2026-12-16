@@ -6,7 +6,12 @@ use alloc::{
 };
 use core::fmt;
 
-use crate::{data::Data, opcode::Opcode, span::Span};
+use crate::{
+    data::Data,
+    error::{BytecodeError, VerifyError},
+    opcode::Opcode,
+    span::Span,
+};
 
 /// Maximum number of local slots, constants, captures, or collection elements
 /// addressable by 16-bit fixed-width bytecode operands (`u16::MAX`).
@@ -151,22 +156,22 @@ impl Lambda {
     ///
     /// Returns `Ok(max_stack_height)` when valid, or `Err(reason)` describing
     /// the exact bytecode or stack-height invariant violation.
-    pub fn verify_detailed(&self) -> Result<usize, String> {
-        self.verify_graph(true)
+    pub fn verify_detailed(&self) -> Result<usize, VerifyError> {
+        self.verify_graph(true).map_err(VerifyError::new)
     }
 
     /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
     /// bytecode (entry stack height `self.arity`, matching captured upvalue
     /// count `captures_len`, plus all nested child lambdas).
-    pub fn verify_callable_detailed(&self, captures_len: usize) -> Result<usize, String> {
+    pub fn verify_callable_detailed(&self, captures_len: usize) -> Result<usize, VerifyError> {
         if self.captures.len() != captures_len {
-            return Err(alloc::format!(
+            return Err(VerifyError::new(alloc::format!(
                 "closure expects {} capture(s), but runtime closure holds {}",
                 self.captures.len(),
                 captures_len
-            ));
+            )));
         }
-        self.verify_graph(false)
+        self.verify_graph(false).map_err(VerifyError::new)
     }
 
     /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
@@ -175,12 +180,12 @@ impl Lambda {
         &self,
         captures_len: usize,
         partial_args_len: usize,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, VerifyError> {
         if self.arity == 0 || partial_args_len >= self.arity as usize {
-            return Err(alloc::format!(
+            return Err(VerifyError::new(alloc::format!(
                 "closure holds {} partial arg(s), which must be strictly less than arity {}",
                 partial_args_len, self.arity
-            ));
+            )));
         }
         self.verify_callable_detailed(captures_len)
     }
@@ -354,6 +359,24 @@ impl Lambda {
             }
         };
 
+        let read_u8 = |offset: usize, opcode: Opcode, op_pc: usize| -> Result<u8, String> {
+            self.read_u8_at(offset).ok_or_else(|| {
+                alloc::format!("truncated u8 operand for {:?} at pc {}", opcode, op_pc)
+            })
+        };
+        let read_u16 = |offset: usize, opcode: Opcode, op_pc: usize| -> Result<usize, String> {
+            self.read_u16_at(offset).map(usize::from).ok_or_else(|| {
+                alloc::format!("truncated u16 operand for {:?} at pc {}", opcode, op_pc)
+            })
+        };
+        let read_u32 = |offset: usize, opcode: Opcode, op_pc: usize| -> Result<usize, String> {
+            self.read_u32_at(offset)
+                .map(|v| v as usize)
+                .ok_or_else(|| {
+                    alloc::format!("truncated u32 operand for {:?} at pc {}", opcode, op_pc)
+                })
+        };
+
         let mut index = 0usize;
         while index < self.code.len() {
             let op_pc = index;
@@ -406,7 +429,7 @@ impl Lambda {
 
                 // 1-byte u8 argc
                 Opcode::CallN | Opcode::CallSelfN => {
-                    let argc = self.read_u8_at(op_pc + 1).unwrap() as usize;
+                    let argc = read_u8(op_pc + 1, opcode, op_pc)? as usize;
                     if argc == 0 {
                         return Err(alloc::format!(
                             "{:?} argc must be >= 1 at pc {}",
@@ -418,7 +441,7 @@ impl Lambda {
 
                 // 2-byte u16 LE operand
                 Opcode::Con => {
-                    let c = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let c = read_u16(op_pc + 1, opcode, op_pc)?;
                     check_const(c, opcode, op_pc)?;
                     if let Some(Data::Lambda(child)) = self.constants.get(c) {
                         if !child.captures.is_empty() {
@@ -434,7 +457,7 @@ impl Lambda {
                     op1 = c;
                 }
                 Opcode::Closure => {
-                    let c = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let c = read_u16(op_pc + 1, opcode, op_pc)?;
                     if !matches!(self.constants.get(c), Some(Data::Lambda(_))) {
                         return Err(alloc::format!(
                             "Closure operand {} at pc {} does not point to Data::Lambda",
@@ -445,12 +468,12 @@ impl Lambda {
                     op1 = c;
                 }
                 Opcode::Capture | Opcode::Save | Opcode::Load | Opcode::Move => {
-                    let slot = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let slot = read_u16(op_pc + 1, opcode, op_pc)?;
                     check_local(slot, opcode, op_pc)?;
                     op1 = slot;
                 }
                 Opcode::SaveCap | Opcode::LoadCap => {
-                    let cap = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let cap = read_u16(op_pc + 1, opcode, op_pc)?;
                     if cap >= self.captures.len() {
                         return Err(alloc::format!(
                             "capture operand {} out of bounds (len {}) for {:?} at pc {}",
@@ -463,7 +486,7 @@ impl Lambda {
                     op1 = cap;
                 }
                 Opcode::Return | Opcode::TailCall | Opcode::TailCallSelf => {
-                    let locals = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let locals = read_u16(op_pc + 1, opcode, op_pc)?;
                     op1 = locals;
                 }
                 Opcode::Tuple
@@ -473,19 +496,19 @@ impl Lambda {
                 | Opcode::UnTuple
                 | Opcode::UnList
                 | Opcode::UnListSlice => {
-                    op1 = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    op1 = read_u16(op_pc + 1, opcode, op_pc)?;
                 }
 
                 // 3-byte (argc: u8, locals: u16)
                 Opcode::TailCallN | Opcode::TailCallSelfN => {
-                    let argc = self.read_u8_at(op_pc + 1).unwrap() as usize;
+                    let argc = read_u8(op_pc + 1, opcode, op_pc)? as usize;
                     if argc == 0 {
                         return Err(alloc::format!(
                             "{:?} argc must be >= 1 at pc {}",
                             opcode, op_pc
                         ));
                     }
-                    let locals = self.read_u16_at(op_pc + 2).unwrap() as usize;
+                    let locals = read_u16(op_pc + 2, opcode, op_pc)?;
                     op1 = argc;
                     op2 = locals;
                 }
@@ -496,7 +519,7 @@ impl Lambda {
                 | Opcode::TryUnData
                 | Opcode::TryUnLabel
                 | Opcode::TryRecordField => {
-                    let target = self.read_u32_at(op_pc + 1).unwrap() as usize;
+                    let target = read_u32(op_pc + 1, opcode, op_pc)?;
                     check_target(target, opcode, op_pc)?;
                     jump_targets.push((op_pc, target));
                     jump_target = Some(target);
@@ -504,15 +527,15 @@ impl Lambda {
 
                 // 4-byte (u16, u16)
                 Opcode::FieldAt => {
-                    let slot = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let key_con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    let slot = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let key_con = read_u16(op_pc + 3, opcode, op_pc)?;
                     check_str_const(key_con, opcode, op_pc)?;
                     op1 = slot;
                     op2 = key_con;
                 }
                 Opcode::LoadAdd | Opcode::LoadSub => {
-                    let a = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let b = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    let a = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let b = read_u16(op_pc + 3, opcode, op_pc)?;
                     check_local(a, opcode, op_pc)?;
                     check_local(b, opcode, op_pc)?;
                     op1 = a;
@@ -522,16 +545,16 @@ impl Lambda {
                 | Opcode::LoadSubCon
                 | Opcode::MoveAddCon
                 | Opcode::MoveSubCon => {
-                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    let local = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let con = read_u16(op_pc + 3, opcode, op_pc)?;
                     check_local(local, opcode, op_pc)?;
                     check_const(con, opcode, op_pc)?;
                     op1 = local;
                     op2 = con;
                 }
                 Opcode::LoadField => {
-                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let key_con = self.read_u16_at(op_pc + 3).unwrap() as usize;
+                    let local = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let key_con = read_u16(op_pc + 3, opcode, op_pc)?;
                     check_local(local, opcode, op_pc)?;
                     check_str_const(key_con, opcode, op_pc)?;
                     op1 = local;
@@ -540,14 +563,14 @@ impl Lambda {
 
                 // 6-byte operands
                 Opcode::TryTupleLen => {
-                    let target = self.read_u32_at(op_pc + 3).unwrap() as usize;
+                    let target = read_u32(op_pc + 3, opcode, op_pc)?;
                     check_target(target, opcode, op_pc)?;
                     jump_targets.push((op_pc, target));
                     jump_target = Some(target);
                 }
                 Opcode::LoadJumpIfFalse => {
-                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let target = self.read_u32_at(op_pc + 3).unwrap() as usize;
+                    let local = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let target = read_u32(op_pc + 3, opcode, op_pc)?;
                     check_local(local, opcode, op_pc)?;
                     check_target(target, opcode, op_pc)?;
                     jump_targets.push((op_pc, target));
@@ -555,9 +578,9 @@ impl Lambda {
                     jump_target = Some(target);
                 }
                 Opcode::LoadFieldAt => {
-                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let slot = self.read_u16_at(op_pc + 3).unwrap() as usize;
-                    let key_con = self.read_u16_at(op_pc + 5).unwrap() as usize;
+                    let local = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let slot = read_u16(op_pc + 3, opcode, op_pc)?;
+                    let key_con = read_u16(op_pc + 5, opcode, op_pc)?;
                     check_local(local, opcode, op_pc)?;
                     check_str_const(key_con, opcode, op_pc)?;
                     op1 = local;
@@ -566,14 +589,14 @@ impl Lambda {
 
                 // 7-byte operands
                 Opcode::TryListLen => {
-                    let exact = self.read_u8_at(op_pc + 3).unwrap();
+                    let exact = read_u8(op_pc + 3, opcode, op_pc)?;
                     if exact > 1 {
                         return Err(alloc::format!(
                             "invalid TryListLen exact flag {} at pc {}",
                             exact, op_pc
                         ));
                     }
-                    let target = self.read_u32_at(op_pc + 4).unwrap() as usize;
+                    let target = read_u32(op_pc + 4, opcode, op_pc)?;
                     check_target(target, opcode, op_pc)?;
                     jump_targets.push((op_pc, target));
                     jump_target = Some(target);
@@ -585,9 +608,9 @@ impl Lambda {
                 | Opcode::LoadConLeJump
                 | Opcode::LoadConGtJump
                 | Opcode::LoadConGeJump => {
-                    let local = self.read_u16_at(op_pc + 1).unwrap() as usize;
-                    let con = self.read_u16_at(op_pc + 3).unwrap() as usize;
-                    let target = self.read_u32_at(op_pc + 5).unwrap() as usize;
+                    let local = read_u16(op_pc + 1, opcode, op_pc)?;
+                    let con = read_u16(op_pc + 3, opcode, op_pc)?;
+                    let target = read_u32(op_pc + 5, opcode, op_pc)?;
                     check_local(local, opcode, op_pc)?;
                     check_const(con, opcode, op_pc)?;
                     check_target(target, opcode, op_pc)?;
@@ -599,9 +622,9 @@ impl Lambda {
 
                 // Variable-length InitRecGroup(count: u16, locals: [u16; count])
                 Opcode::InitRecGroup => {
-                    let count = self.read_u16_at(op_pc + 1).unwrap() as usize;
+                    let count = read_u16(op_pc + 1, opcode, op_pc)?;
                     for i in 0..count {
-                        let slot = self.read_u16_at(op_pc + 3 + i * 2).unwrap() as usize;
+                        let slot = read_u16(op_pc + 3 + i * 2, opcode, op_pc)?;
                         if slot >= self.decls {
                             return Err(alloc::format!(
                                 "out-of-bounds InitRecGroup slot {} at pc {}",
@@ -866,14 +889,18 @@ impl Lambda {
                 }
                 // Control-flow branches
                 Opcode::Jump => {
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for Jump at pc {}", pc)
+                    })?;
                     push_edge(target, h, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::JumpIfFalse => {
                     if h < 1 {
                         return underflow(1);
                     }
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for JumpIfFalse at pc {}", pc)
+                    })?;
                     push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
@@ -883,7 +910,9 @@ impl Lambda {
                 | Opcode::LoadConLeJump
                 | Opcode::LoadConGtJump
                 | Opcode::LoadConGeJump => {
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for {:?} at pc {}", op.opcode, pc)
+                    })?;
                     push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h, &mut heights, &mut worklist, &mut max_height)?;
                 }
@@ -891,7 +920,9 @@ impl Lambda {
                     if h < 2 {
                         return underflow(2);
                     }
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for TryUnData at pc {}", pc)
+                    })?;
                     push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h - 2, &mut heights, &mut worklist, &mut max_height)?;
                 }
@@ -899,7 +930,9 @@ impl Lambda {
                     if h < 2 {
                         return underflow(2);
                     }
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for TryUnLabel at pc {}", pc)
+                    })?;
                     push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h - 2, &mut heights, &mut worklist, &mut max_height)?;
                 }
@@ -907,7 +940,9 @@ impl Lambda {
                     if h < 1 {
                         return underflow(1);
                     }
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for {:?} at pc {}", op.opcode, pc)
+                    })?;
                     push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
@@ -915,7 +950,9 @@ impl Lambda {
                     if h < 2 {
                         return underflow(2);
                     }
-                    let target = op.jump_target.unwrap();
+                    let target = op.jump_target.ok_or_else(|| {
+                        alloc::format!("missing jump target for TryRecordField at pc {}", pc)
+                    })?;
                     push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
                     push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
@@ -1206,7 +1243,7 @@ impl Lambda {
                 Data::Effect(eff) => {
                     let id = eff.0;
                     let name = eff.1.as_str();
-                    if id.0 < 100 {
+                    if id.raw() < 100 {
                         let valid_reserved = (id == crate::effect::CONDITION_EFFECT_ID
                             && name == "Condition")
                             || (id == crate::effect::WARNING_EFFECT_ID && name == "Warning")
@@ -1214,7 +1251,8 @@ impl Lambda {
                         if !valid_reserved {
                             return Err(alloc::format!(
                                 "invalid reserved EffectId {} for effect `{}` in constant pool",
-                                id.0, name
+                                id.raw(),
+                                name
                             ));
                         }
                     }
@@ -1237,7 +1275,7 @@ impl Lambda {
             match d {
                 Data::Effect(eff) => {
                     let id = eff.0;
-                    if id.0 < 100
+                    if id.raw() < 100
                         && id != crate::effect::CONDITION_EFFECT_ID
                         && id != crate::effect::WARNING_EFFECT_ID
                     {
@@ -1325,31 +1363,64 @@ impl Lambda {
 
     /// Emits `TryTupleLen <expected_len: u16> <fail_target: u32>` and returns
     /// the patch offset of `<fail_target>`.
-    pub fn emit_try_tuple_len(&mut self, expected_len: usize) -> usize {
+    pub fn emit_try_tuple_len(&mut self, expected_len: usize) -> Result<usize, BytecodeError> {
+        let len = u16::try_from(expected_len).map_err(|_| {
+            BytecodeError::new(alloc::format!(
+                "tuple pattern length {} exceeds maximum u16 ({})",
+                expected_len,
+                u16::MAX
+            ))
+        })?;
         self.emit(Opcode::TryTupleLen);
-        let len = u16::try_from(expected_len).expect("tuple pattern length exceeds u16");
         self.emit_u16(len);
         let patch_offset = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
-        patch_offset
+        Ok(patch_offset)
     }
 
     /// Emits `TryListLen <expected_len: u16> <exact: u8> <fail_target: u32>`
     /// and returns the patch offset of `<fail_target>`.
-    pub fn emit_try_list_len(&mut self, expected_len: usize, exact: bool) -> usize {
+    pub fn emit_try_list_len(
+        &mut self,
+        expected_len: usize,
+        exact: bool,
+    ) -> Result<usize, BytecodeError> {
+        let len = u16::try_from(expected_len).map_err(|_| {
+            BytecodeError::new(alloc::format!(
+                "list pattern length {} exceeds maximum u16 ({})",
+                expected_len,
+                u16::MAX
+            ))
+        })?;
         self.emit(Opcode::TryListLen);
-        let len = u16::try_from(expected_len).expect("list pattern length exceeds u16");
         self.emit_u16(len);
         self.code.push(u8::from(exact));
         let patch_offset = self.code.len();
         self.code.extend_from_slice(&0u32.to_le_bytes());
-        patch_offset
+        Ok(patch_offset)
     }
 
     /// Patches a 4-byte jump target at `patch_offset` to the current bytecode length.
-    pub fn patch_jump(&mut self, patch_offset: usize) {
-        let target = u32::try_from(self.code.len()).expect("bytecode length exceeds u32");
-        self.code[patch_offset..patch_offset + 4].copy_from_slice(&target.to_le_bytes());
+    pub fn patch_jump(&mut self, patch_offset: usize) -> Result<(), BytecodeError> {
+        let target = u32::try_from(self.code.len()).map_err(|_| {
+            BytecodeError::new(alloc::format!(
+                "bytecode length {} exceeds maximum u32 ({})",
+                self.code.len(),
+                u32::MAX
+            ))
+        })?;
+        let Some(slot) = patch_offset
+            .checked_add(4)
+            .and_then(|end| self.code.get_mut(patch_offset..end))
+        else {
+            return Err(BytecodeError::new(alloc::format!(
+                "jump patch offset {} out of bounds for bytecode length {}",
+                patch_offset,
+                self.code.len()
+            )));
+        };
+        slot.copy_from_slice(&target.to_le_bytes());
+        Ok(())
     }
 
     /// Emits a series of bytes.
@@ -1545,7 +1616,11 @@ impl fmt::Display for Lambda {
                 | Opcode::Noop => writeln!(f)?,
 
                 Opcode::CallN | Opcode::CallSelfN => {
-                    writeln!(f, "{}", self.read_u8_at(index + 1).unwrap())?;
+                    let Some(argc) = self.read_u8_at(index + 1) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
+                    writeln!(f, "{}", argc)?;
                 }
 
                 Opcode::Con
@@ -1566,12 +1641,20 @@ impl fmt::Display for Lambda {
                 | Opcode::Return
                 | Opcode::TailCall
                 | Opcode::TailCallSelf => {
-                    writeln!(f, "{}", self.read_u16_at(index + 1).unwrap())?;
+                    let Some(v) = self.read_u16_at(index + 1) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
+                    writeln!(f, "{}", v)?;
                 }
 
                 Opcode::TailCallN | Opcode::TailCallSelfN => {
-                    let argc = self.read_u8_at(index + 1).unwrap();
-                    let locals = self.read_u16_at(index + 2).unwrap();
+                    let (Some(argc), Some(locals)) =
+                        (self.read_u8_at(index + 1), self.read_u16_at(index + 2))
+                    else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     writeln!(f, "{}\t{}", argc, locals)?;
                 }
 
@@ -1580,7 +1663,11 @@ impl fmt::Display for Lambda {
                 | Opcode::TryUnData
                 | Opcode::TryUnLabel
                 | Opcode::TryRecordField => {
-                    writeln!(f, "{}", self.read_u32_at(index + 1).unwrap())?;
+                    let Some(target) = self.read_u32_at(index + 1) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
+                    writeln!(f, "{}", target)?;
                 }
 
                 Opcode::FieldAt
@@ -1591,28 +1678,46 @@ impl fmt::Display for Lambda {
                 | Opcode::MoveAddCon
                 | Opcode::MoveSubCon
                 | Opcode::LoadField => {
-                    let a = self.read_u16_at(index + 1).unwrap();
-                    let b = self.read_u16_at(index + 3).unwrap();
+                    let (Some(a), Some(b)) =
+                        (self.read_u16_at(index + 1), self.read_u16_at(index + 3))
+                    else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     writeln!(f, "{}\t{}", a, b)?;
                 }
 
                 Opcode::TryTupleLen | Opcode::LoadJumpIfFalse => {
-                    let a = self.read_u16_at(index + 1).unwrap();
-                    let target = self.read_u32_at(index + 3).unwrap();
+                    let (Some(a), Some(target)) =
+                        (self.read_u16_at(index + 1), self.read_u32_at(index + 3))
+                    else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     writeln!(f, "{}\t{}", a, target)?;
                 }
 
                 Opcode::LoadFieldAt => {
-                    let local = self.read_u16_at(index + 1).unwrap();
-                    let slot = self.read_u16_at(index + 3).unwrap();
-                    let key_con = self.read_u16_at(index + 5).unwrap();
+                    let (Some(local), Some(slot), Some(key_con)) = (
+                        self.read_u16_at(index + 1),
+                        self.read_u16_at(index + 3),
+                        self.read_u16_at(index + 5),
+                    ) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     writeln!(f, "{}\t{}\t{}", local, slot, key_con)?;
                 }
 
                 Opcode::TryListLen => {
-                    let len = self.read_u16_at(index + 1).unwrap();
-                    let exact = self.read_u8_at(index + 3).unwrap();
-                    let target = self.read_u32_at(index + 4).unwrap();
+                    let (Some(len), Some(exact), Some(target)) = (
+                        self.read_u16_at(index + 1),
+                        self.read_u8_at(index + 3),
+                        self.read_u32_at(index + 4),
+                    ) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     writeln!(f, "{}\t{}\t{}", len, exact, target)?;
                 }
 
@@ -1621,17 +1726,34 @@ impl fmt::Display for Lambda {
                 | Opcode::LoadConLeJump
                 | Opcode::LoadConGtJump
                 | Opcode::LoadConGeJump => {
-                    let local = self.read_u16_at(index + 1).unwrap();
-                    let con = self.read_u16_at(index + 3).unwrap();
-                    let target = self.read_u32_at(index + 5).unwrap();
+                    let (Some(local), Some(con), Some(target)) = (
+                        self.read_u16_at(index + 1),
+                        self.read_u16_at(index + 3),
+                        self.read_u32_at(index + 5),
+                    ) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     writeln!(f, "{}\t{}\t{}", local, con, target)?;
                 }
 
                 Opcode::InitRecGroup => {
-                    let count = self.read_u16_at(index + 1).unwrap() as usize;
+                    let Some(count) = self.read_u16_at(index + 1).map(usize::from) else {
+                        writeln!(f, "<truncated>")?;
+                        break;
+                    };
                     let mut slots = Vec::with_capacity(count);
+                    let mut truncated = false;
                     for i in 0..count {
-                        slots.push(self.read_u16_at(index + 3 + i * 2).unwrap().to_string());
+                        let Some(slot) = self.read_u16_at(index + 3 + i * 2) else {
+                            truncated = true;
+                            break;
+                        };
+                        slots.push(slot.to_string());
+                    }
+                    if truncated {
+                        writeln!(f, "<truncated>")?;
+                        break;
                     }
                     writeln!(f, "{}\t[{}]", count, slots.join(", "))?;
                 }
@@ -1685,6 +1807,7 @@ mod tests {
         assert!(
             l5.verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack underflow"),
             "Add on empty stack must fail with stack underflow"
         );
@@ -1703,14 +1826,15 @@ mod tests {
         l6.emit_u16(1);
         let j_end = l6.emit_jump(Opcode::Jump);
         // else branch pushes 1 value (h = 1)
-        l6.patch_jump(j_else);
+        l6.patch_jump(j_else).unwrap();
         l6.emit(Opcode::Con);
         l6.emit_u16(1);
-        l6.patch_jump(j_end); // merge mismatch: 2 vs 1
+        l6.patch_jump(j_end).unwrap(); // merge mismatch: 2 vs 1
         l6.emit(Opcode::Noop);
         assert!(
             l6.verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height mismatch"),
             "branch height mismatch must fail CFG verifier"
         );
@@ -1725,6 +1849,7 @@ mod tests {
         assert!(
             l7.verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height 2"),
             "root lambda leaving 2 values on stack must fail"
         );
@@ -1737,7 +1862,10 @@ mod tests {
         l8.emit(Opcode::Return);
         l8.emit_u16(0);
         assert!(
-            l8.verify_detailed().unwrap_err().contains("root lambda"),
+            l8.verify_detailed()
+                .unwrap_err()
+                .message()
+                .contains("root lambda"),
             "Return inside root lambda must fail"
         );
 
@@ -1755,6 +1883,7 @@ mod tests {
         assert!(
             l9.verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("out of parent decls"),
             "out-of-bounds closure capture must fail"
         );
@@ -1767,7 +1896,10 @@ mod tests {
         l10.emit(Opcode::Closure);
         l10.emit_u16(0);
         assert!(
-            l10.verify_detailed().unwrap_err().contains("falls off EOF"),
+            l10.verify_detailed()
+                .unwrap_err()
+                .message()
+                .contains("falls off EOF"),
             "callable lambda falling off EOF without Return must fail"
         );
 
@@ -1784,6 +1916,7 @@ mod tests {
         assert!(
             l11.verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("discards 1 locals"),
             "Return discarding wrong local count must fail"
         );
@@ -1799,6 +1932,7 @@ mod tests {
         assert!(
             l12.verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("does not point to Data::String"),
             "FieldAt with Int key constant must fail"
         );
@@ -1813,6 +1947,7 @@ mod tests {
             bad_self_n
                 .verify_callable_detailed(0)
                 .unwrap_err()
+                .message()
                 .contains("does not match lambda arity 2")
         );
 
@@ -1840,6 +1975,7 @@ mod tests {
             loop_leak
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height mismatch"),
             "backward loop leaking stack slot must fail merge check"
         );
@@ -1854,7 +1990,7 @@ mod tests {
         let j_exit = loop_ok.emit_jump(Opcode::JumpIfFalse); // both arms h = 0
         loop_ok.emit(Opcode::Jump);
         loop_ok.emit_u32(loop_head as u32); // back-edge h = 0 == 0
-        loop_ok.patch_jump(j_exit);
+        loop_ok.patch_jump(j_exit).unwrap();
         loop_ok.emit(Opcode::Con);
         loop_ok.emit_u16(1); // exit h = 1
         assert!(loop_ok.verify_detailed().is_ok());
@@ -1871,14 +2007,15 @@ mod tests {
         // match path: h = 1; jump to merge
         let j_merge = bad_try_label.emit_jump(Opcode::Jump);
         // fail path: h = 0; forget to push a replacement -> merge sees 0 vs 1
-        bad_try_label.patch_jump(j_fail);
-        bad_try_label.patch_jump(j_merge);
+        bad_try_label.patch_jump(j_fail).unwrap();
+        bad_try_label.patch_jump(j_merge).unwrap();
         bad_try_label.emit(Opcode::Con);
         bad_try_label.emit_u16(0);
         assert!(
             bad_try_label
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height mismatch"),
             "TryUnLabel branch height mismatch must fail"
         );
@@ -1888,14 +2025,15 @@ mod tests {
         bad_tuple_len.constants.push(Data::Unit);
         bad_tuple_len.emit(Opcode::Con);
         bad_tuple_len.emit_u16(0); // h = 1
-        let patch_tl = bad_tuple_len.emit_try_tuple_len(2);
+        let patch_tl = bad_tuple_len.emit_try_tuple_len(2).unwrap();
         // fallthrough h = 1, fail target h = 0 -> landing at same instruction mismatches
-        bad_tuple_len.patch_jump(patch_tl);
+        bad_tuple_len.patch_jump(patch_tl).unwrap();
         bad_tuple_len.emit(Opcode::Noop);
         assert!(
             bad_tuple_len
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height mismatch"),
             "TryTupleLen fallthrough vs fail merge mismatch must fail"
         );
@@ -1904,13 +2042,14 @@ mod tests {
         bad_list_len.constants.push(Data::Unit);
         bad_list_len.emit(Opcode::Con);
         bad_list_len.emit_u16(0); // h = 1
-        let patch_ll = bad_list_len.emit_try_list_len(1, true);
-        bad_list_len.patch_jump(patch_ll);
+        let patch_ll = bad_list_len.emit_try_list_len(1, true).unwrap();
+        bad_list_len.patch_jump(patch_ll).unwrap();
         bad_list_len.emit(Opcode::Noop);
         assert!(
             bad_list_len
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height mismatch"),
             "TryListLen fallthrough vs fail merge mismatch must fail"
         );
@@ -1923,12 +2062,13 @@ mod tests {
         bad_rec_field.emit(Opcode::Con);
         bad_rec_field.emit_u16(1); // h = 2
         let j_rf = bad_rec_field.emit_jump(Opcode::TryRecordField); // match h = 2, fail h = 1
-        bad_rec_field.patch_jump(j_rf);
+        bad_rec_field.patch_jump(j_rf).unwrap();
         bad_rec_field.emit(Opcode::Del); // merge sees 2 vs 1
         assert!(
             bad_rec_field
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("stack height mismatch"),
             "TryRecordField fallthrough vs fail merge mismatch must fail"
         );
@@ -1948,7 +2088,7 @@ mod tests {
             ("JumpIfFalse at h=0", {
                 let mut l = Lambda::empty();
                 let j = l.emit_jump(Opcode::JumpIfFalse);
-                l.patch_jump(j);
+                l.patch_jump(j).unwrap();
                 l
             }),
             ("UnTuple at h=0", {
@@ -2033,7 +2173,7 @@ mod tests {
                 l.emit(Opcode::Con);
                 l.emit_u16(0);
                 let j = l.emit_jump(Opcode::TryUnData);
-                l.patch_jump(j);
+                l.patch_jump(j).unwrap();
                 l
             }),
             ("Return at h=0 in callable after Del", {
@@ -2053,7 +2193,7 @@ mod tests {
                 .verify_detailed()
                 .expect_err(&alloc::format!("{} must fail verification", label));
             assert!(
-                err.contains("stack underflow") || err.contains("stack height 0"),
+                err.message().contains("stack underflow") || err.message().contains("stack height 0"),
                 "case `{}` returned unexpected error: {}",
                 label,
                 err
@@ -2078,6 +2218,7 @@ mod tests {
             root_c1
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("out of parent captures"),
             "Captured::Nonlocal(0) against 0-capture root must fail"
         );
@@ -2111,6 +2252,7 @@ mod tests {
             root_c2
                 .verify_detailed()
                 .unwrap_err()
+                .message()
                 .contains("out of parent captures"),
             "grandchild Nonlocal(1) out of child captures(1) must fail"
         );

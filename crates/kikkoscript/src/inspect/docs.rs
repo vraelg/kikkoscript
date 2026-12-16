@@ -447,7 +447,7 @@ pub(super) fn partition_doc_comments(contents: &str) -> (Option<String>, HashMap
         .unwrap_or(0);
 
     for (idx, block) in blocks.into_iter().enumerate() {
-        let md = block.as_markdown();
+        let md = block.to_markdown();
         if md.is_empty() {
             continue;
         }

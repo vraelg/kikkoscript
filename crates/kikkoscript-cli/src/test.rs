@@ -121,7 +121,7 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
     let mut captured_out = Vec::new();
     let eval_res = session.eval_source(Arc::clone(&source), |mut eff, _| {
         if let Some(res) = kernel::handle_io(&mut eff, &mut captured_out) {
-            return res.map(ResumeSignal::Value);
+            return res.map(ResumeSignal::Value).map_err(|e| e.to_string());
         }
         Err(format_condition_failure(&eff))
     });
@@ -188,12 +188,13 @@ pub fn run_test_source(label: &str, source: Arc<Source>) -> Vec<TestCaseResult> 
                                     input = Some(ResumeSignal::Value(val));
                                     continue;
                                 }
-                                Err(msg) => break Err(msg),
+                                Err(msg) => break Err(msg.to_string()),
                             }
                         }
                         break Err(format_condition_failure(&eff));
                     }
                     Err(trace) => break Err(trace.to_string()),
+                    Ok(_) => break Err("unexpected VM fiber step".to_string()),
                 }
             };
 
@@ -271,12 +272,13 @@ fn run_test_closure(
                             input = Some(ResumeSignal::Value(val));
                             continue;
                         }
-                        Err(msg) => break Err(msg),
+                        Err(msg) => break Err(msg.to_string()),
                     }
                 }
                 break Err(format_condition_failure(&eff));
             }
             Err(trace) => break Err(trace.to_string()),
+            Ok(_) => break Err("unexpected VM fiber step".to_string()),
         }
     };
 
@@ -346,12 +348,13 @@ fn run_test_source_with_siblings(
                                 input = Some(ResumeSignal::Value(val));
                                 continue;
                             }
-                            Err(msg) => break Err(msg),
+                            Err(msg) => break Err(msg.to_string()),
                         }
                     }
                     break Err(format_condition_failure(&eff));
                 }
                 Err(trace) => break Err(trace.to_string()),
+                Ok(_) => break Err("unexpected VM fiber step".to_string()),
             }
         };
         results.push(match outcome {
@@ -403,12 +406,13 @@ fn run_test_source_with_siblings(
                                 input = Some(ResumeSignal::Value(val));
                                 continue;
                             }
-                            Err(msg) => break Err(msg),
+                            Err(msg) => break Err(msg.to_string()),
                         }
                     }
                     break Err(format_condition_failure(&eff));
                 }
                 Err(trace) => break Err(trace.to_string()),
+                Ok(_) => break Err("unexpected VM fiber step".to_string()),
             }
         };
         let collected = match eval_res {

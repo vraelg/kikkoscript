@@ -274,7 +274,7 @@ fn sec_04_untrusted_bytecode_effect_isolation_and_prelude_guard() {
     let untrusted_err = HostBytecode::from_bytes_untrusted(&forged_bytes)
         .expect_err("untrusted loader must reject forged reserved std EffectId");
     assert!(
-        untrusted_err.contains("Invalid reserved EffectId"),
+        untrusted_err.message().contains("Invalid reserved EffectId"),
         "unexpected error: {}",
         untrusted_err
     );
@@ -299,9 +299,10 @@ fn sec_04_untrusted_bytecode_effect_isolation_and_prelude_guard() {
     let mut user_eff = Lambda::empty();
     user_eff.arity = 0;
     user_eff.decls = 0;
+    let user_id = EffectId::from_user_raw(777).expect("user id >= 100");
     emit_con(
         &mut user_eff,
-        Data::Effect(Box::new((EffectId(777), String::from("Custom")))),
+        Data::Effect(Box::new((user_id, String::from("Custom")))),
     );
     let user_bytes = encode_host_bytecode(&user_eff, &[]).unwrap();
     let (lam1, _) = decode_host_bytecode(&user_bytes).unwrap();
@@ -314,7 +315,7 @@ fn sec_04_untrusted_bytecode_effect_isolation_and_prelude_guard() {
         Data::Effect(inner) => inner.0,
         other => panic!("expected Data::Effect, got {:?}", other),
     };
-    assert_ne!(id1, EffectId(777), "decoded user EffectId must be remapped");
+    assert_ne!(id1, user_id, "decoded user EffectId must be remapped");
     assert_ne!(
         id1, id2,
         "separate loads of user bytecode must receive distinct generative EffectIds"
@@ -416,7 +417,7 @@ fn sec_07_and_sec_18_verifier_rejects_root_load_self_and_bad_partial_builtin() {
     let self_err = root_self
         .verify_detailed()
         .expect_err("LoadSelf in root lambda must be rejected");
-    assert!(self_err.contains("LoadSelf"), "got: {}", self_err);
+    assert!(self_err.message().contains("LoadSelf"), "got: {}", self_err);
 
     // 2. PartialBuiltin with 0 args or >= arity args must fail verification.
     for bad_args in [
@@ -433,7 +434,7 @@ fn sec_07_and_sec_18_verifier_rejects_root_load_self_and_bad_partial_builtin() {
         let err = bad_pb
             .verify_detailed()
             .expect_err("invalid PartialBuiltin arity must fail verification");
-        assert!(err.contains("PartialBuiltin"), "got: {}", err);
+        assert!(err.message().contains("PartialBuiltin"), "got: {}", err);
     }
 }
 
@@ -704,7 +705,7 @@ fn sec_14_term_negative_timeout_and_write_size_cap() {
     let neg_err = posix
         .read_event(-1)
         .expect_err("negative timeout_ms must be rejected");
-    assert!(neg_err.contains("non-negative"), "got: {}", neg_err);
+    assert!(neg_err.message().contains("non-negative"), "got: {}", neg_err);
 
     // 2. `Term-Write` enforces `MAX_EXEC_OUTPUT_BYTES` even on `MockTermDriver`.
     let mut driver = MockTermDriver::new(80, 24, []);

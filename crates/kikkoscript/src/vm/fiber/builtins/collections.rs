@@ -387,7 +387,7 @@ impl Fiber {
                 }
                 let cap = left.len().min(right.len());
                 self.charge_bytes(cap.saturating_mul(core::mem::size_of::<Data>() + 24))?;
-                let out: BTreeSet<Data> = left.intersection(&right).cloned().collect();
+                let out: BTreeSet<Data> = left.0.intersection(&right.0).cloned().collect();
                 Ok(Data::set(out))
             }
             Builtin::SetDiff => {
@@ -422,7 +422,7 @@ impl Fiber {
                 Data::Record(rec) => {
                     self.charge_work_steps(rec.len())?;
                     self.charge_bytes(rec.len().saturating_mul(core::mem::size_of::<Data>() + 16))?;
-                    Ok(Data::list(rec.keys().cloned().map(Data::string).collect()))
+                    Ok(Data::list(rec.keys().map(Data::string).collect()))
                 }
                 other => Err(type_err(span, &format!(
                     "`record-keys` expects a Record, found '{}'",

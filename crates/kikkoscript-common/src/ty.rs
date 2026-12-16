@@ -255,6 +255,7 @@ impl SingletonTy {
 }
 
 /// Static KikkoScript value type.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Unit,

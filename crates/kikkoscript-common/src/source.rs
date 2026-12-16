@@ -3,14 +3,7 @@ use alloc::{
     sync::Arc,
 };
 #[cfg(feature = "std")]
-use std::{
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-};
-
-// TODO: make path optional
-// TODO: represent a hierarchy of sources
+use std::{fs::File, io::Read, path::Path};
 
 /// Private provenance tag distinguishing trusted built-in standard-library
 /// sources compiled into KikkoScript from caller-supplied user sources.
@@ -30,13 +23,10 @@ enum SourceOrigin {
 /// serving as the source's name. Source files without a
 /// path point to `./source`, though this behaviour might
 /// change in the future.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub contents: String,
-    #[cfg(feature = "std")]
-    pub path: PathBuf,
-    #[cfg(not(feature = "std"))]
-    pub path: String,
+    path: String,
     origin: SourceOrigin,
 }
 
@@ -51,7 +41,7 @@ impl Source {
     pub fn new(source: &str, path: &Path) -> Arc<Source> {
         Arc::new(Source {
             contents: source.to_string(),
-            path: path.to_owned(),
+            path: path.to_string_lossy().into_owned(),
             origin: SourceOrigin::User,
         })
     }
@@ -61,9 +51,6 @@ impl Source {
     pub fn named(source: &str, name: &str) -> Arc<Source> {
         Arc::new(Source {
             contents: source.to_string(),
-            #[cfg(feature = "std")]
-            path: PathBuf::from(name),
-            #[cfg(not(feature = "std"))]
             path: name.to_string(),
             origin: SourceOrigin::User,
         })
@@ -75,9 +62,6 @@ impl Source {
     pub fn builtin_std(source: &str, name: &str) -> Arc<Source> {
         Arc::new(Source {
             contents: source.to_string(),
-            #[cfg(feature = "std")]
-            path: PathBuf::from(name),
-            #[cfg(not(feature = "std"))]
             path: name.to_string(),
             origin: SourceOrigin::BuiltinStd,
         })
@@ -91,27 +75,38 @@ impl Source {
         self.origin == SourceOrigin::BuiltinStd
     }
 
+    /// Returns this source's path/name as a borrowed `&str` uniformly across
+    /// both `std` and `no_std` builds.
+    #[inline]
+    pub fn path_str(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns this source's path as a [`Path`] (additive `std` helper).
+    #[cfg(feature = "std")]
+    #[inline]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+
     /// Returns a human-readable display string for this source's path/name.
     pub fn path_display(&self) -> String {
-        #[cfg(feature = "std")]
-        {
-            self.path.to_string_lossy().into_owned()
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            self.path.clone()
-        }
+        self.path.clone()
     }
 
     /// Build a `Source` from a path.
-    /// This will read a file to create a new source.
+    /// Reads the file directly into `Source::contents` with zero extra copy.
     #[cfg(feature = "std")]
     pub fn path(path: &Path) -> std::io::Result<Arc<Source>> {
-        let mut source = String::new();
+        let mut contents = String::new();
         let mut file = File::open(path)?;
-        file.read_to_string(&mut source)?;
+        file.read_to_string(&mut contents)?;
 
-        Ok(Source::new(&source, path))
+        Ok(Arc::new(Source {
+            contents,
+            path: path.to_string_lossy().into_owned(),
+            origin: SourceOrigin::User,
+        }))
     }
 
     /// Build an empty `Source` containing just a string.

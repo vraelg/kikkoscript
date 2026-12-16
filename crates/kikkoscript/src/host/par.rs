@@ -553,11 +553,19 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     }
     match func {
         Data::Closure(c) => {
-            if let Err(msg) = c
+            if let Err(err) = c
                 .lambda
                 .verify_closure_detailed(c.captures.len(), c.partial_args.len())
             {
-                return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
+                return (
+                    Err(HostError::Runtime(Trace::error(
+                        "Bytecode",
+                        err.message(),
+                        vec![],
+                    ))),
+                    0,
+                    0,
+                );
             }
         }
         Data::Lambda(l) => {
@@ -572,8 +580,16 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
                     0,
                 );
             }
-            if let Err(msg) = l.verify_callable_detailed(0) {
-                return (Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![]))), 0, 0);
+            if let Err(err) = l.verify_callable_detailed(0) {
+                return (
+                    Err(HostError::Runtime(Trace::error(
+                        "Bytecode",
+                        err.message(),
+                        vec![],
+                    ))),
+                    0,
+                    0,
+                );
             }
         }
         Data::HostFn(_)
@@ -584,10 +600,10 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
         Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {}
         other => {
             return (
-                Err(HostError::TypeMismatch {
-                    expected: "Function (Closure, HostFn, Builtin, or bare Label)",
-                    actual: other.clone(),
-                }),
+                Err(HostError::type_mismatch(
+                    "Function (Closure, HostFn, Builtin, or bare Label)",
+                    other.clone(),
+                )),
                 0,
                 0,
             );

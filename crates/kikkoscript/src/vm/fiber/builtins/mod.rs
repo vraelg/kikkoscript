@@ -218,6 +218,11 @@ impl Fiber {
             | Builtin::SmartMatch => self
                 .call_builtin_json_pred(builtin, arg, &span)
                 .map(BuiltinOutcome::Value),
+            other => Err(Trace::error(
+                "Bytecode",
+                &alloc::format!("Unsupported builtin `{:?}`", other),
+                alloc::vec![span],
+            )),
         }
     }
 }

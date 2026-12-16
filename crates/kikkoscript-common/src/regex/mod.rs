@@ -42,7 +42,8 @@ pub use grammar::{
 };
 pub use matcher::DEFAULT_MAX_RULE_DEPTH;
 pub use types::{
-    GrammarOptions, ParseError, ParseNode, RegexMatch, RegexRuntimeError, SpanNode, TraceEvent,
+    GrammarOptions, ParseError, ParseErrorKind, ParseNode, RegexMatch, RegexRuntimeError, SpanNode,
+    TraceEvent, TraceEventKind,
 };
 
 #[cfg(test)]

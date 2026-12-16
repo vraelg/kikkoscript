@@ -143,22 +143,6 @@ impl<'a> Matcher<'a> {
                     }
                 }
             }
-            RxNode::Builtin(cls)
-                if *cls != BuiltinClass::Ws && self.grammar.contains_key(builtin_class_name(*cls)) =>
-            {
-                let name = builtin_class_name(*cls);
-                if depth >= self.max_depth {
-                    return Err(RegexRuntimeError::MaxDepthExceeded);
-                }
-                let prog = self.grammar.get(name).unwrap().clone();
-                let prev_flags = self.flags;
-                self.flags = prog.flags;
-                self.param_stack.push(Vec::new());
-                let res = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
-                self.param_stack.pop();
-                self.flags = prev_flags;
-                res
-            }
             RxNode::AnyChar
             | RxNode::LogicalNewline
             | RxNode::NotNewline
@@ -168,6 +152,24 @@ impl<'a> Matcher<'a> {
             | RxNode::Class(_)
             | RxNode::CompositeClass(_)
             | RxNode::SigSpace => {
+                if let RxNode::Builtin(cls) = node {
+                    if *cls != BuiltinClass::Ws {
+                        let name = builtin_class_name(*cls);
+                        if let Some(prog) = self.grammar.get(name).cloned() {
+                            if depth >= self.max_depth {
+                                return Err(RegexRuntimeError::MaxDepthExceeded);
+                            }
+                            let prev_flags = self.flags;
+                            self.flags = prog.flags;
+                            self.param_stack.push(Vec::new());
+                            let res =
+                                self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
+                            self.param_stack.pop();
+                            self.flags = prev_flags;
+                            return res;
+                        }
+                    }
+                }
                 let m = self.mark();
                 let sig = self.match_node(node, pos, depth)?;
                 self.rewind(m);

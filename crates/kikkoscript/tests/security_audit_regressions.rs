@@ -198,7 +198,7 @@ fn c4_deep_regex_named_capture_rejected_and_closure_chain_drops_safely() {
     let deep_rx = "$<a>=".repeat(300) + "x";
     let err = RegexProgram::compile(&deep_rx, Default::default()).unwrap_err();
     assert!(
-        err.contains("maximum parser depth"),
+        err.message().contains("maximum parser depth"),
         "expected nesting depth error, got: {}",
         err
     );
@@ -241,10 +241,7 @@ fn c5_deep_dag_debug_unhandled_condition_host_error_and_io_stay_bounded() {
     );
 
     // 2. `HostError::TypeMismatch` Display must truncate via `format_preview`.
-    let mismatch = HostError::TypeMismatch {
-        expected: "i64",
-        actual: dag.clone(),
-    };
+    let mismatch = HostError::type_mismatch("i64", dag.clone());
     let rendered = mismatch.to_string();
     assert!(
         rendered.len() < 1024,
@@ -279,7 +276,7 @@ raise :big-dag (mk 40)
 
     // 4. `kernel::handle_io` must bound `Show` and `Write` instead of OOMing.
     let mut show_eff = kikkoscript::common::effect::Effect::new(
-        kikkoscript::common::effect::EffectId(1),
+        kikkoscript::common::effect::EffectId::fresh(),
         "Show",
         dag.clone(),
     );
@@ -288,7 +285,7 @@ raise :big-dag (mk 40)
     assert!(res.is_err(), "Show on depth-40 DAG must fail bounded limit");
 
     let mut write_eff = kikkoscript::common::effect::Effect::new(
-        kikkoscript::common::effect::EffectId(2),
+        kikkoscript::common::effect::EffectId::fresh(),
         "Write",
         dag,
     );
@@ -408,7 +405,7 @@ fn h6_verifier_rejects_not_init_and_compiler_gen_handles_trait_impl() {
     bad.emit(Opcode::NotInit);
     let err = bad.verify_detailed().unwrap_err();
     assert!(
-        err.contains("NotInit"),
+        err.message().contains("NotInit"),
         "expected NotInit rejection, got: {}",
         err
     );
@@ -712,7 +709,10 @@ regex-find-all /''/ s
         &mut tiny_budget,
         false,
     );
-    assert_eq!(lr_res.unwrap_err().kind, "Step-Budget");
+    assert_eq!(
+        lr_res.unwrap_err().kind,
+        kikkoscript::ParseErrorKind::StepBudget
+    );
 
     // P0-4: `opaque record` cannot be forged via `RecordMerge` or `RecordUpdate`.
     let opaque_merge_exploit = r#"

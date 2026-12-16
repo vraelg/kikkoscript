@@ -104,28 +104,27 @@ impl Prec {
     /// parse as `(a + b) + c`.
     /// By default, the parser associates right.
     ///
-    /// Panics if you try to associate left on `Prec::End`,
-    /// as this is the highest precedence.
-    pub fn left(&self) -> Prec {
+    /// Returns `None` when already at `Prec::End` (the highest precedence).
+    pub fn left(&self) -> Option<Prec> {
         match self {
-            Prec::None => Prec::Assign,
-            Prec::Assign => Prec::Pair,
-            Prec::Pair => Prec::Or,
-            Prec::Or => Prec::And,
-            Prec::And => Prec::Compose,
-            Prec::Compose => Prec::Lambda,
-            Prec::Lambda => Prec::Logic,
-            Prec::Logic => Prec::AddSub,
-            Prec::AddSub => Prec::MulDiv,
-            Prec::MulDiv => Prec::Pow,
-            Prec::Pow => Prec::Is,
-            Prec::Is => Prec::Union,
-            Prec::Union => Prec::Inter,
-            Prec::Inter => Prec::As,
-            Prec::As => Prec::Call,
-            Prec::Call => Prec::Field,
-            Prec::Field => Prec::End,
-            Prec::End => panic!("Can not associate further left"),
+            Prec::None => Some(Prec::Assign),
+            Prec::Assign => Some(Prec::Pair),
+            Prec::Pair => Some(Prec::Or),
+            Prec::Or => Some(Prec::And),
+            Prec::And => Some(Prec::Compose),
+            Prec::Compose => Some(Prec::Lambda),
+            Prec::Lambda => Some(Prec::Logic),
+            Prec::Logic => Some(Prec::AddSub),
+            Prec::AddSub => Some(Prec::MulDiv),
+            Prec::MulDiv => Some(Prec::Pow),
+            Prec::Pow => Some(Prec::Is),
+            Prec::Is => Some(Prec::Union),
+            Prec::Union => Some(Prec::Inter),
+            Prec::Inter => Some(Prec::As),
+            Prec::As => Some(Prec::Call),
+            Prec::Call => Some(Prec::Field),
+            Prec::Field => Some(Prec::End),
+            Prec::End => None,
         }
     }
 }
@@ -1100,8 +1099,13 @@ impl Parser {
             if trees.len() == 1 {
                 if let TokenTree::Op(op) = &trees[0].item {
                     if op == "&" || op == "|" {
+                        let reduce_op = if op == "&" {
+                            crate::construct::tree::TypeReduceOp::Intersection
+                        } else {
+                            crate::construct::tree::TypeReduceOp::Union
+                        };
                         return Ok(Spanned::new(
-                            AST::Sugar(Sugar::TypeReduce(op == "&")),
+                            AST::Sugar(Sugar::TypeReduce(reduce_op)),
                             span.clone(),
                         ));
                     }
@@ -1393,9 +1397,9 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let kw_str = if is_and { "and" } else { "or" };
         let rhs_prec = if is_and {
-            Prec::And.left()
+            Prec::And.left().unwrap_or(Prec::End)
         } else {
-            Prec::Or.left()
+            Prec::Or.left().unwrap_or(Prec::End)
         };
         let mut operands = vec![left];
         let mut kw_spans = Vec::new();
@@ -1658,7 +1662,7 @@ impl Parser {
         match &tree.item {
             TokenTree::Op(name) if self.in_type_expr && name == "|" => {
                 cur.idx += 1;
-                let right = self.expr(cur, Prec::Union.left())?;
+                let right = self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))?;
                 let combined = Span::combine(&left.span, &right.span);
                 Ok(Spanned::new(
                     AST::Sugar(Sugar::TypeUnion(Box::new(left), Box::new(right))),
@@ -1667,7 +1671,7 @@ impl Parser {
             }
             TokenTree::Op(name) if self.in_type_expr && name == "&" => {
                 cur.idx += 1;
-                let right = self.expr(cur, Prec::Inter.left())?;
+                let right = self.expr(cur, Prec::Inter.left().unwrap_or(Prec::End))?;
                 let combined = Span::combine(&left.span, &right.span);
                 Ok(Spanned::new(
                     AST::Sugar(Sugar::TypeIntersection(Box::new(left), Box::new(right))),
@@ -1712,7 +1716,7 @@ impl Parser {
                                 &tree.span,
                             ))
                         } else {
-                            let right = self.expr(cur, Prec::Pair.left());
+                            let right = self.expr(cur, Prec::Pair.left().unwrap_or(Prec::End));
                             right.map(|r| {
                                 let combined = Span::combine(&left.span, &r.span);
                                 Spanned::new(AST::Sugar(Sugar::is(left, r)), combined)

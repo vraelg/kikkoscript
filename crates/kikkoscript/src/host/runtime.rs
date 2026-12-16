@@ -46,8 +46,12 @@ impl<'a> Host<'a> {
     }
 
     pub(super) fn build_fiber(&self, closure: Closure, pass_globals: bool) -> Result<Fiber, HostError> {
-        if let Err(msg) = closure.lambda.verify_detailed() {
-            return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+        if let Err(err) = closure.lambda.verify_detailed() {
+            return Err(HostError::Runtime(Trace::error(
+                "Bytecode",
+                err.message(),
+                vec![],
+            )));
         }
         let mut remaining_steps = self.step_budget;
         let mut remaining_mem = self.memory_budget;
@@ -69,10 +73,10 @@ impl<'a> Host<'a> {
                     Data::Closure(c) => *c,
                     Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
                     other => {
-                        return Err(HostError::TypeMismatch {
-                            expected: "Compiled global-wrapper Closure",
-                            actual: other,
-                        })
+                        return Err(HostError::type_mismatch(
+                            "Compiled global-wrapper Closure",
+                            other,
+                        ))
                     }
                 };
                 if remaining_steps.is_some() {
@@ -192,10 +196,10 @@ impl<'a> Host<'a> {
     pub fn run_bytecode(&mut self, bytecode: HostBytecode) -> Result<Data, HostError> {
         let actual = self.global_names();
         if bytecode.expected_globals != actual {
-            return Err(HostError::GlobalMismatch {
-                expected: bytecode.expected_globals,
+            return Err(HostError::global_mismatch(
+                bytecode.expected_globals,
                 actual,
-            });
+            ));
         }
         if !self.use_prelude && bytecode.lambda.contains_builtin_std_effect() {
             return Err(HostError::Runtime(Trace::error(
@@ -234,11 +238,15 @@ impl<'a> Host<'a> {
     pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
         match func {
             Data::Closure(c) => {
-                if let Err(msg) = c
+                if let Err(err) = c
                     .lambda
                     .verify_closure_detailed(c.captures.len(), c.partial_args.len())
                 {
-                    return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+                    return Err(HostError::Runtime(Trace::error(
+                        "Bytecode",
+                        err.message(),
+                        vec![],
+                    )));
                 }
                 let span = c.lambda.index_span(0);
                 let mut fiber = Fiber::init_call((**c).clone(), arg, span)
@@ -252,8 +260,12 @@ impl<'a> Host<'a> {
                 self.run_fiber_inner(fiber, None)
             }
             Data::Lambda(l) if l.captures.is_empty() => {
-                if let Err(msg) = l.verify_callable_detailed(0) {
-                    return Err(HostError::Runtime(Trace::error("Bytecode", &msg, vec![])));
+                if let Err(err) = l.verify_callable_detailed(0) {
+                    return Err(HostError::Runtime(Trace::error(
+                        "Bytecode",
+                        err.message(),
+                        vec![],
+                    )));
                 }
                 let span = l.index_span(0);
                 let mut fiber = Fiber::init_call(Closure::wrap(Arc::clone(l)), arg, span)
@@ -302,10 +314,10 @@ impl<'a> Host<'a> {
                 }
                 Ok(Data::label(lbl.0.clone(), arg))
             }
-            other => Err(HostError::TypeMismatch {
-                expected: "Function (Closure, HostFn, Builtin, or bare Label)",
-                actual: other.clone(),
-            }),
+            other => Err(HostError::type_mismatch(
+                "Function (Closure, HostFn, Builtin, or bare Label)",
+                other.clone(),
+            )),
         }
     }
 
@@ -337,10 +349,10 @@ impl<'a> Host<'a> {
                 ))
             })?,
             other => {
-                return Err(HostError::TypeMismatch {
-                    expected: "Record (module exports)",
-                    actual: other.clone(),
-                })
+                return Err(HostError::type_mismatch(
+                    "Record (module exports)",
+                    other.clone(),
+                ))
             }
         };
         self.call_fn(&func, arg)

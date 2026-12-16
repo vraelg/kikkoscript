@@ -107,24 +107,19 @@ impl Manifest {
 
     pub fn package(mut path: &Path) -> Result<(Manifest, &Path), String> {
         let mut source = String::new();
-        let mut file = None;
-
         // Search up parent directories for `Umibudo.toml`.
-        while file.is_none() {
+        let mut file = loop {
             match File::open(path.join(MANIFEST)) {
+                Ok(f) => break f,
                 Err(_) => {
                     path = path
                         .parent()
                         .ok_or("The manifest file could not be found")?;
                 }
-                Ok(f) => {
-                    file = Some(f);
-                }
-            };
-        }
+            }
+        };
 
-        file.unwrap()
-            .read_to_string(&mut source)
+        file.read_to_string(&mut source)
             .map_err(|e| format!("The manifest file could not be read: {}", e))?;
 
         let manifest = Manifest::parse(&source)?;
@@ -148,7 +143,7 @@ impl Manifest {
             return Err("Package `version` in manifest cannot be empty or contain control characters".to_string());
         }
         if let Some(ref edition) = self.package.edition {
-            kikkoscript::Edition::parse(edition)?;
+            kikkoscript::Edition::parse(edition).map_err(|e| e.to_string())?;
         }
         for (dep_name, spec) in &self.dependencies {
             if !is_valid_dep_name(dep_name) {

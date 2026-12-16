@@ -5,9 +5,10 @@ use crate::{
     construct::token::{Delim, Token, TokenTree, TokenTrees, Tokens},
 };
 
+#[derive(Debug)]
 pub struct Reader {
-    tokens: Spanned<Tokens>,
-    index: usize,
+    root_span: Span,
+    tokens: core::iter::Peekable<alloc::vec::IntoIter<Spanned<Token>>>,
     // stack of nested groupings
     opening: Vec<Spanned<Delim>>,
 }
@@ -15,15 +16,14 @@ pub struct Reader {
 impl Reader {
     pub fn read(tokens: Spanned<Tokens>) -> Result<Spanned<TokenTree>, Syntax> {
         let mut reader = Reader {
-            tokens,
-            index: 0,
+            root_span: tokens.span,
+            tokens: tokens.item.into_iter().peekable(),
             opening: vec![],
         };
 
         let result = reader.block(false)?;
 
-        if !reader.opening.is_empty() {
-            let still_opened = reader.opening.last().unwrap();
+        if let Some(still_opened) = reader.opening.last() {
             Err(Syntax::error(
                 &format!("Unclosed opening {}", still_opened.item),
                 &still_opened.span,
@@ -34,35 +34,27 @@ impl Reader {
     }
 
     fn next_token(&mut self) -> Option<Spanned<Token>> {
-        if self.index < self.tokens.item.len() {
-            let token = &self.tokens.item[self.index];
-            self.index += 1;
-            Some(token.clone())
-        } else {
-            None
-        }
+        self.tokens.next()
     }
 
-    fn peek_token(&self) -> Option<&Token> {
-        self.tokens.item.get(self.index).map(|t| &t.item)
+    fn peek_token(&mut self) -> Option<&Token> {
+        self.tokens.peek().map(|t| &t.item)
     }
 
     fn trivial(token: Token) -> Option<TokenTree> {
-        let token = match token {
-            Token::Iden(iden) => TokenTree::Iden(iden),
-            Token::Label(label) => TokenTree::Label(label),
-            Token::Op(op) => TokenTree::Op(op),
-            Token::Lit(lit) => TokenTree::Lit(lit),
-            _ => panic!(),
-        };
-
-        Some(token)
+        match token {
+            Token::Iden(iden) => Some(TokenTree::Iden(iden)),
+            Token::Label(label) => Some(TokenTree::Label(label)),
+            Token::Op(op) => Some(TokenTree::Op(op)),
+            Token::Lit(lit) => Some(TokenTree::Lit(lit)),
+            _ => None,
+        }
     }
 
     /// Returns `true` when `Token::Iden("do")` opens a `do ... end` code block
     /// rather than acting as a field name (`.do`, `{ do = ... }`, `record { do :: ... }`,
     /// or grammar rule name `token do { ... }`).
-    fn is_do_opener(&self, prev: Option<&TokenTree>) -> bool {
+    fn is_do_opener(&mut self, prev: Option<&TokenTree>) -> bool {
         if let Some(TokenTree::Op(op)) = prev {
             if op == "." {
                 return false;
@@ -90,7 +82,7 @@ impl Reader {
     /// Returns `true` when `Token::Iden("end")` closes a `do ... end` code block
     /// rather than acting as a field name (`.end`, `info.end`, `Span-Node { end = ... }`,
     /// `record Span-Node = { end :: Int }`, or grammar rule name `token end { ... }`).
-    fn is_end_closer(&self, prev: Option<&TokenTree>) -> bool {
+    fn is_end_closer(&mut self, prev: Option<&TokenTree>) -> bool {
         if let Some(TokenTree::Op(op)) = prev {
             if op == "." {
                 return false;
@@ -124,7 +116,7 @@ impl Reader {
                 None => {
                     return Err(Syntax::error(
                         "Unexpected end of source while parsing form",
-                        &Spanned::build(&tokens).unwrap_or_else(|| self.tokens.span.clone()),
+                        &Spanned::build(&tokens).unwrap_or_else(|| self.root_span.clone()),
                     ));
                 }
             };
@@ -172,7 +164,7 @@ impl Reader {
                 None => {
                     return Err(Syntax::error(
                         "Unexpected end of source while parsing list",
-                        &Spanned::build(&tokens).unwrap_or_else(|| self.tokens.span.clone()),
+                        &Spanned::build(&tokens).unwrap_or_else(|| self.root_span.clone()),
                     ));
                 }
             };
@@ -277,7 +269,7 @@ impl Reader {
         let entire_span = loop {
             let token = match self.next_token() {
                 Some(t) => t,
-                None => break self.tokens.span.clone(),
+                None => break self.root_span.clone(),
             };
 
             let span = token.span;

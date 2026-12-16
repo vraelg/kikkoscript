@@ -72,7 +72,7 @@ pub(crate) struct ExternalCheckOptions<'a> {
 /// Output of [`Unifier::check_with_external_deps`].
 pub(crate) struct ExternalCheckOutput {
     pub inferred: InferredType,
-    pub float_spans: HashSet<(usize, usize, usize)>,
+    pub float_spans: HashSet<crate::common::span::SpanKey>,
     pub trait_plan: TraitPlan,
     pub next_synthetic_sym: usize,
     pub module_interface: Option<ModuleInterface>,

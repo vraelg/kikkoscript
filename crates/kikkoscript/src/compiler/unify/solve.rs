@@ -482,6 +482,7 @@ impl Unifier {
                 }
                 Ok(())
             }
+            _ => Ok(()),
         }
     }
 
@@ -588,6 +589,7 @@ impl Unifier {
                 }
                 Ok(())
             }
+            _ => Ok(()),
         }
     }
 

@@ -33,6 +33,7 @@ pub mod bytecode;
 pub mod closure;
 pub mod data;
 pub mod effect;
+pub mod error;
 pub mod inject;
 pub mod lambda;
 pub mod lit;
@@ -55,11 +56,42 @@ pub use data::{
     KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
+pub use error::{
+    BytecodeError, InvalidOpcodeError, ModuleLoadError, RegexCompileError, VerifyError,
+};
 pub use inject::Inject;
-pub use module::Module;
+pub use module::{Module, PackageEntry};
 pub use rat::Rat;
-pub use regex::{ParseNode, RegexFlags, RegexMatch, RegexProgram, RegexRuntimeError, TraceEvent};
+pub use regex::{
+    ParseError, ParseErrorKind, ParseNode, RegexFlags, RegexMatch, RegexProgram,
+    RegexRuntimeError, TraceEvent, TraceEventKind,
+};
 pub use source::Source;
-pub use span::{MacroOrigin, Span, Spanned};
+pub use span::{MacroOrigin, Span, SpanKey, Spanned};
 pub use sync::{lock_unpoisoned, Lock, LockGuard};
 pub use ty::{EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind};
+
+#[cfg(feature = "std")]
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    const fn assert_error<T: core::error::Error + Send + Sync + 'static>() {}
+
+    assert_send_sync::<Data>();
+    assert_send_sync::<Closure>();
+    assert_send_sync::<lambda::Lambda>();
+    assert_send_sync::<Source>();
+    assert_send_sync::<Span>();
+    assert_send_sync::<SpanKey>();
+    assert_send_sync::<Module>();
+    assert_send_sync::<Ty>();
+    assert_send_sync::<Effect>();
+    assert_send_sync::<RegexProgram>();
+
+    assert_error::<BytecodeError>();
+    assert_error::<VerifyError>();
+    assert_error::<ModuleLoadError>();
+    assert_error::<RegexCompileError>();
+    assert_error::<InvalidOpcodeError>();
+    assert_error::<RegexRuntimeError>();
+    assert_error::<ParseError>();
+};

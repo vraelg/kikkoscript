@@ -540,9 +540,9 @@ pub(super) fn is_user_span(span: &Span, user_source: &Arc<Source>) -> bool {
 }
 
 fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<DiagnosticInfo> {
-    if err.notes.is_empty() {
+    if err.notes().is_empty() {
         return vec![DiagnosticInfo {
-            message: err.reason.clone(),
+            message: err.reason().to_string(),
             range: TextRange {
                 start_line: 0,
                 start_col: 0,
@@ -556,8 +556,8 @@ fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<Diagnos
         }];
     }
 
-    let mut out = Vec::with_capacity(err.notes.len());
-    for note in &err.notes {
+    let mut out = Vec::with_capacity(err.notes().len());
+    for note in err.notes() {
         let trace: Vec<MacroTraceFrame> = note
             .span
             .macro_trace()
@@ -588,7 +588,7 @@ fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<Diagnos
             Span::point(user_source, 0)
         };
 
-        let mut msg = err.reason.clone();
+        let mut msg = err.reason().to_string();
         if let Some(ref hint) = note.hint {
             msg.push_str("\nnote: ");
             msg.push_str(hint);

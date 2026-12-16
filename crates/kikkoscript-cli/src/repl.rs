@@ -16,8 +16,7 @@ fn is_balanced(input: &str) -> bool {
     let mut prev_word: Option<&str> = None;
     let mut expect_grammar_body = false;
 
-    while i < bytes.len() {
-        let ch = input[i..].chars().next().unwrap();
+    while let Some(ch) = input[i..].chars().next() {
         let cl = ch.len_utf8();
 
         if ch == '\n' {
@@ -96,8 +95,7 @@ fn is_balanced(input: &str) -> bool {
         if ch.is_alphabetic() || ch == '_' {
             let start = i;
             i += cl;
-            while i < bytes.len() {
-                let c = input[i..].chars().next().unwrap();
+            while let Some(c) = input[i..].chars().next() {
                 if c.is_alphanumeric() || c == '_' || c == '-' {
                     i += c.len_utf8();
                 } else {
@@ -226,11 +224,11 @@ impl ReplSession {
             .session
             .eval_source(Source::source(input), |mut eff, snap| {
                 if let Some(res) = kernel::handle_io(&mut eff, out) {
-                    return res.map(ResumeSignal::Value);
+                    return res.map(ResumeSignal::Value).map_err(|e| e.to_string());
                 }
                 if allow_shell {
                     if let Some(res) = kernel::handle_shell(&mut eff) {
-                        return res.map(ResumeSignal::Value);
+                        return res.map(ResumeSignal::Value).map_err(|e| e.to_string());
                     }
                 } else if matches!(eff.name(), "Exec-Shell" | "Exec" | "Exec-Proc") {
                     return Err(format!(

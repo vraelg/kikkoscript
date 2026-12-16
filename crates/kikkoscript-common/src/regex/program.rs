@@ -4,6 +4,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use crate::error::RegexCompileError;
 use super::{
     ast::{RegexFlags, RegexProgram},
     matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
@@ -15,7 +16,7 @@ use super::{
 
 impl RegexProgram {
     /// Parses and compiles a Raku-style regex pattern with optional adverbs.
-    pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Self, String> {
+    pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Self, RegexCompileError> {
         Self::compile_with_sym(pattern, flags, None)
     }
 
@@ -25,7 +26,7 @@ impl RegexProgram {
         pattern: &str,
         flags: RegexFlags,
         sym_literal: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RegexCompileError> {
         let mut parser = RxParser {
             src: pattern,
             pos: 0,
@@ -34,14 +35,14 @@ impl RegexProgram {
             sym_literal,
             in_capture_markers: 0,
         };
-        let root = parser.parse_alt(None)?;
+        let root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
         parser.skip_ws_and_comments();
         if parser.pos < parser.src.len() {
-            return Err(format!(
+            return Err(RegexCompileError::new(format!(
                 "Unexpected token `{}` at byte {} in regex",
                 &parser.src[parser.pos..],
                 parser.pos
-            ));
+            )));
         }
         Ok(RegexProgram {
             source: pattern.to_string(),

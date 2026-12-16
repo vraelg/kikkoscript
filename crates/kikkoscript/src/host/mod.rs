@@ -72,8 +72,8 @@ mod types;
 
 pub use module::HostModule;
 pub use types::{
-    Edition, EffectEvent, EffectTrace, HostBytecode, HostError, SANDBOX_MAX_FRAMES,
-    SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, HostBytecode, HostError,
+    TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
 };
 
 #[cfg(feature = "std")]
@@ -124,6 +124,23 @@ pub struct Host<'a> {
     fallback_effect_handlers: Vec<EffectHandler<'a>>,
     condition_handlers: Vec<ConditionHandler<'a>>,
     warning_handler: Option<WarningHandler<'a>>,
+}
+
+impl<'a> core::fmt::Debug for Host<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Host")
+            .field("edition", &self.edition)
+            .field("use_prelude", &self.use_prelude)
+            .field("typecheck", &self.typecheck)
+            .field("strict_effects", &self.strict_effects)
+            .field("allow_macros", &self.allow_macros)
+            .field("max_frames", &self.max_frames)
+            .field("step_budget", &self.step_budget)
+            .field("memory_budget", &self.memory_budget)
+            .field("globals_len", &self.globals.len())
+            .field("named_effect_handlers_len", &self.named_effect_handlers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Default for Host<'a> {

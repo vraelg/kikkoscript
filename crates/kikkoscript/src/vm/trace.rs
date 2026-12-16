@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     string::{String, ToString},
     vec::Vec,
 };
@@ -108,7 +109,28 @@ impl From<&str> for TraceKind {
 impl From<String> for TraceKind {
     #[inline]
     fn from(kind: String) -> Self {
-        Self::from_name(&kind)
+        match kind.as_str() {
+            "Arithmetic" => Self::Arithmetic,
+            "Budget" => Self::Budget,
+            "Bytecode" => Self::Bytecode,
+            "Call" => Self::Call,
+            "Concurrency" => Self::Concurrency,
+            "Condition" => Self::Condition,
+            "Effect" => Self::Effect,
+            "Field" => Self::Field,
+            "HostFn" => Self::HostFn,
+            "Indexing" => Self::Indexing,
+            "Parallel" => Self::Parallel,
+            "Pattern Matching" => Self::PatternMatching,
+            "Record" => Self::Record,
+            "Reference" => Self::Reference,
+            "Resource" => Self::Resource,
+            "Restart" => Self::Restart,
+            "StackOverflow" => Self::StackOverflow,
+            "Type" => Self::Type,
+            "Warning" => Self::Warning,
+            _ => Self::Other(kind),
+        }
     }
 }
 
@@ -118,58 +140,66 @@ impl fmt::Display for TraceKind {
     }
 }
 
-/// Represents a runtime error with a typed [`TraceKind`] and source call stack.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Trace {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraceInner {
     kind: TraceKind,
     message: String,
     spans: Vec<Span>,
 }
 
+/// Represents a runtime error with a typed [`TraceKind`] and source call stack.
+///
+/// Boxed behind a thin pointer (`<= 8` bytes) so `Result<T, Trace>` stays
+/// compact on hot VM `step()` and builtin dispatch paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trace(Box<TraceInner>);
+
+const _: () = assert!(core::mem::size_of::<Trace>() <= 8);
+
 impl Trace {
     /// Creates a new traceback.
     pub fn error(kind: impl Into<TraceKind>, message: &str, spans: Vec<Span>) -> Trace {
-        Trace {
+        Trace(Box::new(TraceInner {
             kind: kind.into(),
             message: message.to_string(),
             spans,
-        }
+        }))
     }
 
     /// Appends an enclosing call-site [`Span`] while unwinding the stack.
     pub fn add_context(&mut self, span: Span) {
-        self.spans.push(span);
+        self.0.spans.push(span);
     }
 
     /// Returns the error category string (e.g. `"Budget"`, `"Resource"`, `"Type"`).
     #[inline]
     pub fn kind(&self) -> &str {
-        self.kind.as_str()
+        self.0.kind.as_str()
     }
 
     /// Returns the typed [`TraceKind`] category.
     #[inline]
     pub fn kind_enum(&self) -> &TraceKind {
-        &self.kind
+        &self.0.kind
     }
 
     /// Returns `true` if this error is an uncatchable sandbox limit (`Budget`
     /// or `Resource`).
     #[inline]
     pub fn is_uncatchable(&self) -> bool {
-        self.kind.is_uncatchable()
+        self.0.kind.is_uncatchable()
     }
 
     /// Returns the human-readable error message.
     #[inline]
     pub fn message(&self) -> &str {
-        &self.message
+        &self.0.message
     }
 
     /// Returns the stack of source [`Span`]s from innermost to outermost.
     #[inline]
     pub fn spans(&self) -> &[Span] {
-        &self.spans
+        &self.0.spans
     }
 }
 
@@ -177,11 +207,11 @@ impl fmt::Display for Trace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Traceback, most recent call last:")?;
 
-        for span in self.spans.iter().rev() {
+        for span in self.0.spans.iter().rev() {
             fmt::Display::fmt(span, f)?;
         }
 
-        write!(f, "Runtime {} Error: {}", self.kind, self.message)
+        write!(f, "Runtime {} Error: {}", self.0.kind, self.0.message)
     }
 }
 

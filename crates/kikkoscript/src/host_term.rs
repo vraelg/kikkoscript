@@ -9,6 +9,7 @@
 
 use std::{
     collections::VecDeque,
+    fmt,
     io::{self, Read, Write},
     process::Command,
     sync::mpsc::{self, Receiver, RecvTimeoutError},
@@ -18,45 +19,81 @@ use std::{
 
 use crate::kernel::{TermEvent, TermKey};
 
+/// Thin, boxed `Send + Sync` error returned by [`TermDriver`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermError(Box<String>);
+
+const _: () = assert!(core::mem::size_of::<TermError>() <= 8);
+
+impl TermError {
+    pub fn new(message: impl Into<String>) -> Self {
+        TermError(Box::new(message.into()))
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TermError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TermError {}
+
+impl From<String> for TermError {
+    fn from(s: String) -> Self {
+        TermError::new(s)
+    }
+}
+
+impl From<&str> for TermError {
+    fn from(s: &str) -> Self {
+        TermError::new(s)
+    }
+}
+
 /// Pluggable terminal backend trait for `std.term` effects (`#![forbid(unsafe_code)]`).
 pub trait TermDriver: Send {
-    fn enter_raw(&mut self) -> Result<(), String>;
-    fn exit_raw(&mut self) -> Result<(), String>;
-    fn enter_alt(&mut self) -> Result<(), String>;
-    fn exit_alt(&mut self) -> Result<(), String>;
-    fn hide_cursor(&mut self) -> Result<(), String>;
-    fn show_cursor(&mut self) -> Result<(), String>;
-    fn size(&mut self) -> Result<(i64, i64), String>;
-    fn write(&mut self, data: &str) -> Result<(), String>;
-    fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, String>;
+    fn enter_raw(&mut self) -> Result<(), TermError>;
+    fn exit_raw(&mut self) -> Result<(), TermError>;
+    fn enter_alt(&mut self) -> Result<(), TermError>;
+    fn exit_alt(&mut self) -> Result<(), TermError>;
+    fn hide_cursor(&mut self) -> Result<(), TermError>;
+    fn show_cursor(&mut self) -> Result<(), TermError>;
+    fn size(&mut self) -> Result<(i64, i64), TermError>;
+    fn write(&mut self, data: &str) -> Result<(), TermError>;
+    fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, TermError>;
 }
 
 impl<T: TermDriver + ?Sized> TermDriver for &mut T {
-    fn enter_raw(&mut self) -> Result<(), String> {
+    fn enter_raw(&mut self) -> Result<(), TermError> {
         (**self).enter_raw()
     }
-    fn exit_raw(&mut self) -> Result<(), String> {
+    fn exit_raw(&mut self) -> Result<(), TermError> {
         (**self).exit_raw()
     }
-    fn enter_alt(&mut self) -> Result<(), String> {
+    fn enter_alt(&mut self) -> Result<(), TermError> {
         (**self).enter_alt()
     }
-    fn exit_alt(&mut self) -> Result<(), String> {
+    fn exit_alt(&mut self) -> Result<(), TermError> {
         (**self).exit_alt()
     }
-    fn hide_cursor(&mut self) -> Result<(), String> {
+    fn hide_cursor(&mut self) -> Result<(), TermError> {
         (**self).hide_cursor()
     }
-    fn show_cursor(&mut self) -> Result<(), String> {
+    fn show_cursor(&mut self) -> Result<(), TermError> {
         (**self).show_cursor()
     }
-    fn size(&mut self) -> Result<(i64, i64), String> {
+    fn size(&mut self) -> Result<(i64, i64), TermError> {
         (**self).size()
     }
-    fn write(&mut self, data: &str) -> Result<(), String> {
+    fn write(&mut self, data: &str) -> Result<(), TermError> {
         (**self).write(data)
     }
-    fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, String> {
+    fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, TermError> {
         (**self).read_event(timeout_ms)
     }
 }
@@ -88,46 +125,46 @@ impl MockTermDriver {
 }
 
 impl TermDriver for MockTermDriver {
-    fn enter_raw(&mut self) -> Result<(), String> {
+    fn enter_raw(&mut self) -> Result<(), TermError> {
         self.raw_mode = true;
         Ok(())
     }
 
-    fn exit_raw(&mut self) -> Result<(), String> {
+    fn exit_raw(&mut self) -> Result<(), TermError> {
         self.raw_mode = false;
         Ok(())
     }
 
-    fn enter_alt(&mut self) -> Result<(), String> {
+    fn enter_alt(&mut self) -> Result<(), TermError> {
         self.alt_screen = true;
         Ok(())
     }
 
-    fn exit_alt(&mut self) -> Result<(), String> {
+    fn exit_alt(&mut self) -> Result<(), TermError> {
         self.alt_screen = false;
         Ok(())
     }
 
-    fn hide_cursor(&mut self) -> Result<(), String> {
+    fn hide_cursor(&mut self) -> Result<(), TermError> {
         self.cursor_hidden = true;
         Ok(())
     }
 
-    fn show_cursor(&mut self) -> Result<(), String> {
+    fn show_cursor(&mut self) -> Result<(), TermError> {
         self.cursor_hidden = false;
         Ok(())
     }
 
-    fn size(&mut self) -> Result<(i64, i64), String> {
+    fn size(&mut self) -> Result<(i64, i64), TermError> {
         Ok((self.cols, self.rows))
     }
 
-    fn write(&mut self, data: &str) -> Result<(), String> {
+    fn write(&mut self, data: &str) -> Result<(), TermError> {
         self.frames.push(data.to_string());
         Ok(())
     }
 
-    fn read_event(&mut self, _timeout_ms: i64) -> Result<TermEvent, String> {
+    fn read_event(&mut self, _timeout_ms: i64) -> Result<TermEvent, TermError> {
         Ok(self.events.pop_front().unwrap_or(TermEvent::Eof))
     }
 }
@@ -142,6 +179,18 @@ pub struct PosixTermDriver {
     cursor_hidden: bool,
     rx: Option<Receiver<Option<u8>>>,
     buf: VecDeque<u8>,
+}
+
+impl fmt::Debug for PosixTermDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PosixTermDriver")
+            .field("in_raw", &self.in_raw)
+            .field("in_alt", &self.in_alt)
+            .field("cursor_hidden", &self.cursor_hidden)
+            .field("reader_started", &self.rx.is_some())
+            .field("buffered_bytes", &self.buf.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PosixTermDriver {
@@ -289,7 +338,7 @@ impl Drop for PosixTermDriver {
 }
 
 impl TermDriver for PosixTermDriver {
-    fn enter_raw(&mut self) -> Result<(), String> {
+    fn enter_raw(&mut self) -> Result<(), TermError> {
         if self.in_raw {
             return Ok(());
         }
@@ -300,7 +349,7 @@ impl TermDriver for PosixTermDriver {
         Ok(())
     }
 
-    fn exit_raw(&mut self) -> Result<(), String> {
+    fn exit_raw(&mut self) -> Result<(), TermError> {
         if !self.in_raw {
             return Ok(());
         }
@@ -310,10 +359,10 @@ impl TermDriver for PosixTermDriver {
             Self::run_stty(&["sane"]).map(|_| ())
         };
         self.in_raw = false;
-        res
+        res.map_err(TermError::from)
     }
 
-    fn enter_alt(&mut self) -> Result<(), String> {
+    fn enter_alt(&mut self) -> Result<(), TermError> {
         if !self.in_alt {
             Self::write_stdout("\x1B[?1049h")?;
             self.in_alt = true;
@@ -321,7 +370,7 @@ impl TermDriver for PosixTermDriver {
         Ok(())
     }
 
-    fn exit_alt(&mut self) -> Result<(), String> {
+    fn exit_alt(&mut self) -> Result<(), TermError> {
         if self.in_alt {
             Self::write_stdout("\x1B[?1049l")?;
             self.in_alt = false;
@@ -329,7 +378,7 @@ impl TermDriver for PosixTermDriver {
         Ok(())
     }
 
-    fn hide_cursor(&mut self) -> Result<(), String> {
+    fn hide_cursor(&mut self) -> Result<(), TermError> {
         if !self.cursor_hidden {
             Self::write_stdout("\x1B[?25l")?;
             self.cursor_hidden = true;
@@ -337,7 +386,7 @@ impl TermDriver for PosixTermDriver {
         Ok(())
     }
 
-    fn show_cursor(&mut self) -> Result<(), String> {
+    fn show_cursor(&mut self) -> Result<(), TermError> {
         if self.cursor_hidden {
             Self::write_stdout("\x1B[?25h")?;
             self.cursor_hidden = false;
@@ -345,7 +394,7 @@ impl TermDriver for PosixTermDriver {
         Ok(())
     }
 
-    fn size(&mut self) -> Result<(i64, i64), String> {
+    fn size(&mut self) -> Result<(i64, i64), TermError> {
         if let Ok(out) = Self::run_stty(&["size"]) {
             let mut parts = out.split_whitespace();
             if let (Some(r), Some(c)) = (parts.next(), parts.next()) {
@@ -369,15 +418,15 @@ impl TermDriver for PosixTermDriver {
         Ok((cols, rows))
     }
 
-    fn write(&mut self, data: &str) -> Result<(), String> {
-        Self::write_stdout(data)
+    fn write(&mut self, data: &str) -> Result<(), TermError> {
+        Self::write_stdout(data).map_err(TermError::from)
     }
 
-    fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, String> {
+    fn read_event(&mut self, timeout_ms: i64) -> Result<TermEvent, TermError> {
         if timeout_ms < 0 {
-            return Err(
-                "Term-Read-Event timeout-ms must be non-negative (capped at 60000 ms)".to_string(),
-            );
+            return Err(TermError::new(
+                "Term-Read-Event timeout-ms must be non-negative (capped at 60000 ms)",
+            ));
         }
         let deadline =
             Some(Instant::now() + Duration::from_millis(timeout_ms.min(60_000) as u64));

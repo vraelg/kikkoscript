@@ -47,7 +47,7 @@ impl Lit {
         Lit::Decimal(Box::new((r, f)))
     }
 
-    pub fn to_data(self) -> Data {
+    pub fn into_data(self) -> Data {
         match self {
             Lit::Float(f) => Data::Float(f),
             Lit::Rat(r) => Data::Rat(r),
@@ -59,6 +59,13 @@ impl Lit {
             Lit::Unit => Data::Unit,
             Lit::Boolean(b) => Data::Boolean(b),
         }
+    }
+}
+
+impl From<Lit> for Data {
+    #[inline]
+    fn from(lit: Lit) -> Self {
+        lit.into_data()
     }
 }
 

@@ -6,6 +6,7 @@ use crate::{
     common::{
         data::Data,
         effect::Effect as RaisedEffect,
+        error::BytecodeError,
         inject::Inject,
         lambda::Lambda,
     },
@@ -21,8 +22,24 @@ pub const SANDBOX_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 /// Default maximum readable file size (4 MiB) enforced by [`Host::with_read_root`].
 pub const SANDBOX_MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 
+/// Payload for [`HostError::TypeMismatch`], boxed to keep [`HostError`] thin.
+#[derive(Debug, Clone)]
+pub struct TypeMismatchError {
+    pub expected: &'static str,
+    pub actual: Data,
+}
+
+/// Payload for [`HostError::GlobalMismatch`], boxed to keep [`HostError`] thin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalMismatchError {
+    pub expected: Vec<String>,
+    pub actual: Vec<String>,
+}
+
 /// Unified error type returned by [`Host`] compilation, sandboxing, and
-/// execution methods. Implements `std::error::Error + Send + Sync`.
+/// execution methods. Implements `core::error::Error + Send + Sync` and stays
+/// compact (`<= 16` bytes) on hot paths.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum HostError {
     /// Compile-time lex/read/expand/parse/hoist/type error.
@@ -35,22 +52,35 @@ pub enum HostError {
     Io(io::Error),
     /// Script returned a value that did not deserialize into the requested Rust
     /// [`Inject`] type.
-    TypeMismatch {
-        expected: &'static str,
-        actual: Data,
-    },
+    TypeMismatch(Box<TypeMismatchError>),
     /// Recorded [`EffectTrace`] replay diverged from the script's actual
     /// yielded effect sequence.
-    ReplayDivergence(String),
+    ReplayDivergence(Box<String>),
     /// Pre-compiled [`HostBytecode`] was executed on a [`Host`] whose registered
     /// lexical globals do not match the globals it was compiled against.
-    GlobalMismatch {
-        expected: Vec<String>,
-        actual: Vec<String>,
-    },
+    GlobalMismatch(Box<GlobalMismatchError>),
     /// Script cleanly terminated via `Exit` (`std.io.exit`) after unwinding all
     /// active lexical `defer` cleanups in LIFO order.
     Exit(i32),
+}
+
+const _: () = assert!(core::mem::size_of::<HostError>() <= 16);
+
+impl HostError {
+    /// Constructs a [`HostError::TypeMismatch`].
+    pub fn type_mismatch(expected: &'static str, actual: Data) -> Self {
+        HostError::TypeMismatch(Box::new(TypeMismatchError { expected, actual }))
+    }
+
+    /// Constructs a [`HostError::ReplayDivergence`].
+    pub fn replay_divergence(msg: impl Into<String>) -> Self {
+        HostError::ReplayDivergence(Box::new(msg.into()))
+    }
+
+    /// Constructs a [`HostError::GlobalMismatch`].
+    pub fn global_mismatch(expected: Vec<String>, actual: Vec<String>) -> Self {
+        HostError::GlobalMismatch(Box::new(GlobalMismatchError { expected, actual }))
+    }
 }
 
 /// Pre-compiled immutable bytecode paired with the exact sorted host global
@@ -76,14 +106,14 @@ impl HostBytecode {
     /// Serializes this verified [`HostBytecode`] (including its sorted
     /// `expected_globals` fingerprint) into deterministic `.kkb` v2 bytes with
     /// a 32-byte FIPS 180-4 SHA-256 integrity trailer.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, BytecodeError> {
         crate::common::bytecode::encode_host_bytecode(&self.lambda, &self.expected_globals)
     }
 
     /// Decodes, SHA-256 verifies, remaps generative user effect IDs, and runs
     /// full bytecode/CFG verification (`Lambda::verify_detailed`) on `.kkb` v2
     /// bytes into a [`HostBytecode`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BytecodeError> {
         let (lambda, expected_globals) = crate::common::bytecode::decode_host_bytecode(bytes)?;
         Ok(HostBytecode {
             lambda,
@@ -93,9 +123,9 @@ impl HostBytecode {
 
     /// Like [`HostBytecode::from_bytes`], additionally rejecting any reserved
     /// built-in `std.*` [`EffectId`](crate::common::effect::EffectId) (`< 100`,
-    /// other than core `Condition` / `Warning`) so untrusted `.kkb` payloads
+    /// other than core `Condition` / `Warning`) so untrusted `.kkb` v2 payloads
     /// cannot forge authenticated host capability tokens.
-    pub fn from_bytes_untrusted(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes_untrusted(bytes: &[u8]) -> Result<Self, BytecodeError> {
         let (lambda, expected_globals) =
             crate::common::bytecode::decode_host_bytecode_untrusted(bytes)?;
         Ok(HostBytecode {
@@ -154,17 +184,17 @@ impl fmt::Display for HostError {
             HostError::Runtime(trace) => write!(f, "{}", trace),
             #[cfg(feature = "std")]
             HostError::Io(err) => write!(f, "Host IO error: {}", err),
-            HostError::TypeMismatch { expected, actual } => write!(
+            HostError::TypeMismatch(err) => write!(
                 f,
                 "Host type mismatch: expected Rust `{}` but script evaluated to `{}`",
-                expected,
-                actual.format_preview(256)
+                err.expected,
+                err.actual.format_preview(256)
             ),
             HostError::ReplayDivergence(msg) => write!(f, "Effect replay divergence: {}", msg),
-            HostError::GlobalMismatch { expected, actual } => write!(
+            HostError::GlobalMismatch(err) => write!(
                 f,
                 "Host bytecode global mismatch: compiled with globals {:?} but host provides {:?}",
-                expected, actual
+                err.expected, err.actual
             ),
             HostError::Exit(code) => write!(f, "Process exited with status {}", code),
         }
@@ -178,9 +208,9 @@ impl Error for HostError {
             HostError::Runtime(trace) => Some(trace),
             #[cfg(feature = "std")]
             HostError::Io(err) => Some(err),
-            HostError::TypeMismatch { .. }
+            HostError::TypeMismatch(_)
             | HostError::ReplayDivergence(_)
-            | HostError::GlobalMismatch { .. }
+            | HostError::GlobalMismatch(_)
             | HostError::Exit(_) => None,
         }
     }
@@ -212,8 +242,29 @@ pub(super) type ConditionHandler<'a> =
 pub(super) type WarningHandler<'a> = Box<dyn FnMut(&RaisedEffect) -> Result<ResumeSignal, String> + 'a>;
 
 
+/// Failure parsing a KikkoScript language edition string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditionError(Box<String>);
+
+const _: () = assert!(core::mem::size_of::<EditionError>() <= 8);
+
+impl EditionError {
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EditionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for EditionError {}
+
 /// Language edition selector for forward-compatible syntax and semantics
 /// (`[package] edition = "2026"` in `Umibudo.toml` or [`Host::with_edition`]).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Edition {
     /// KikkoScript 2026 edition (current v2.x surface syntax and semantics).
@@ -223,13 +274,13 @@ pub enum Edition {
 
 impl Edition {
     /// Parses a manifest edition string (currently `"2026"`).
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, EditionError> {
         match raw.trim() {
             "2026" => Ok(Edition::E2026),
-            other => Err(format!(
+            other => Err(EditionError(Box::new(format!(
                 "Unsupported KikkoScript edition `{}` (supported editions: \"2026\")",
                 other
-            )),
+            )))),
         }
     }
 
@@ -261,9 +312,6 @@ pub(super) fn normalize_exit_code(code: i64) -> i32 {
 
 pub(super) fn deserialize_as<T: Inject>(data: Data) -> Result<T, HostError> {
     let preview = data.clone();
-    T::deserialize(data).ok_or(HostError::TypeMismatch {
-        expected: type_name::<T>(),
-        actual: preview,
-    })
+    T::deserialize(data).ok_or_else(|| HostError::type_mismatch(type_name::<T>(), preview))
 }
 

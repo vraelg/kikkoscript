@@ -481,8 +481,13 @@ pub(crate) fn compile_module_unit(
     let parsed = Parser::parse_with_symbols(expanded, &mut symbols)?;
     let parsed_span = parsed.span.clone();
 
+    let visibility = if as_file_module {
+        crate::construct::tree::ModuleVisibility::PrivateByDefault
+    } else {
+        crate::construct::tree::ModuleVisibility::PublicByDefault
+    };
     let module_ast = Spanned::new(
-        AST::Base(Base::Module(Box::new(parsed), as_file_module)),
+        AST::Base(Base::Module(Box::new(parsed), visibility)),
         parsed_span.clone(),
     );
 
@@ -839,7 +844,7 @@ pub(crate) fn typecheck_unit_with_deps<'a>(
     host_global_names: &[String],
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
-) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>), Syntax> {
     let (wrapped_ast, _active, external_shapes, external_deps, has_outer) =
         build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
     let cst = Desugarer::desugar(wrapped_ast)?;

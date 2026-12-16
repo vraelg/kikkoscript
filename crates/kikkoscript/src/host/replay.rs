@@ -58,11 +58,11 @@ impl<'a> Host<'a> {
         });
 
         if let Some(msg) = divergence {
-            return Err(HostError::ReplayDivergence(msg));
+            return Err(HostError::replay_divergence(msg));
         }
         let val = res?;
         if cursor != trace.events.len() {
-            return Err(HostError::ReplayDivergence(format!(
+            return Err(HostError::replay_divergence(format!(
                 "Script completed after {} effect(s), leaving {} unconsumed event(s) in trace",
                 cursor,
                 trace.events.len() - cursor
@@ -424,7 +424,7 @@ fn replay_data_eq_budgeted(
             (Data::Effect(ea), Data::Effect(eb)) => {
                 // Generative user EffectIds (>= 100) differ across runs; match
                 // reserved ids strictly and generative effects by effect name.
-                if ea.0 .0 < 100 || eb.0 .0 < 100 {
+                if ea.0.raw() < 100 || eb.0.raw() < 100 {
                     if ea.0 != eb.0 || ea.1 != eb.1 {
                         return false;
                     }
@@ -510,7 +510,9 @@ fn replay_data_eq_budgeted(
                             return false;
                         }
                         if let (Data::Effect(ea), Data::Effect(eb)) = (xa, xb) {
-                            if ea.1 != eb.1 || ((ea.0 .0 < 100 || eb.0 .0 < 100) && ea.0 != eb.0) {
+                            if ea.1 != eb.1
+                                || ((ea.0.raw() < 100 || eb.0.raw() < 100) && ea.0 != eb.0)
+                            {
                                 return false;
                             }
                         }

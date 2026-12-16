@@ -120,7 +120,7 @@ impl Parser {
         left: Spanned<AST>,
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let argument = self.expr(cur, Prec::Call.left())?;
+        let argument = self.expr(cur, Prec::Call.left().unwrap_or(Prec::End))?;
         let combined = Span::combine(&left.span, &argument.span);
 
         let mut form = match left.item {
@@ -146,7 +146,11 @@ impl Parser {
         make_ast: impl Fn(Spanned<T>, Spanned<AST>) -> AST,
     ) -> Result<Spanned<AST>, Syntax> {
         let prec = Parser::op_prec(op);
-        let prec = if is_left { prec.left() } else { prec };
+        let prec = if is_left {
+            prec.left().unwrap_or(Prec::End)
+        } else {
+            prec
+        };
         cur.idx += 1; // move on from operator
         let right = self.expr(cur, prec)?;
 
@@ -262,7 +266,7 @@ impl Parser {
             ));
         }
 
-        let lhs = self.expr(cur, Prec::Assign.left())?;
+        let lhs = self.expr(cur, Prec::Assign.left().unwrap_or(Prec::End))?;
         let pattern = self.ast_to_pattern(lhs)?;
         if !pattern_binds_symbol(&pattern.item) {
             return Err(Syntax::error(

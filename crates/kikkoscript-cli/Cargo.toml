@@ -11,7 +11,8 @@ description = "The KikkoScript CLI (`kk`) and Umibudo package manager."
 kikkoscript = { version = "0.1.0", path = "../kikkoscript" }
 
 [features]
-no_color = []
+default = ["color"]
+color = []
 
 [[bin]]
 name = "kk"

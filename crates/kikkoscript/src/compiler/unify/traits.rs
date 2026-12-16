@@ -94,16 +94,16 @@ pub enum ContractKind {
 pub struct TraitPlan {
     /// Maps `(span.key(), sym)` of a trait method reference (e.g.
     /// `describe`) to `(method_name, dict_expr)`.
-    pub method_sites: HashMap<((usize, usize, usize), UniqueSymbol), (String, DictExpr)>,
+    pub method_sites: HashMap<(crate::common::span::SpanKey, UniqueSymbol), (String, DictExpr)>,
     /// Maps `span.key()` of a qualified module trait method access
     /// (`m.describe`) to `(method_name, dict_expr)`.
-    pub field_method_sites: HashMap<(usize, usize, usize), (String, DictExpr)>,
+    pub field_method_sites: HashMap<crate::common::span::SpanKey, (String, DictExpr)>,
     /// Maps `(span.key(), sym)` of a constrained polymorphic binding
     /// reference (e.g. `shout`) to the dictionary arguments to pass at that site.
-    pub call_sites: HashMap<((usize, usize, usize), UniqueSymbol), Vec<DictExpr>>,
+    pub call_sites: HashMap<(crate::common::span::SpanKey, UniqueSymbol), Vec<DictExpr>>,
     /// Maps `span.key()` of a qualified module constrained function
     /// access (`m.shout`) to the dictionary arguments to pass at that site.
-    pub field_call_sites: HashMap<(usize, usize, usize), Vec<DictExpr>>,
+    pub field_call_sites: HashMap<crate::common::span::SpanKey, Vec<DictExpr>>,
     /// Maps a constrained polymorphic binding's `UniqueSymbol` to its ordered
     /// synthetic dictionary parameter symbols.
     pub fn_dict_params: HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
@@ -118,24 +118,24 @@ pub struct TraitPlan {
     /// Maps a boundary contract declaration's `check_sym` to its [`ContractKind`].
     pub contract_defs: HashMap<UniqueSymbol, ContractKind>,
     /// Maps `span.key()` of a `Base::TypeAscribe` node to its boundary checks.
-    pub contract_ascribe_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    pub contract_ascribe_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps `pat.span.key()` of a `Base::Assign` node to RHS boundary checks.
-    pub contract_assign_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    pub contract_assign_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps `span.key()` of a `Base::Call(Label, arg)` ADT constructor site to arg boundary checks.
-    pub contract_ctor_arg_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    pub contract_ctor_arg_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps `span.key()` of a first-class `Base::Label` ADT constructor value to arg boundary checks.
-    pub contract_ctor_fn_sites: HashMap<(usize, usize, usize), (String, Vec<(String, DictAccess)>)>,
+    pub contract_ctor_fn_sites: HashMap<crate::common::span::SpanKey, (String, Vec<(String, DictAccess)>)>,
     /// Maps `span.key()` of an `SST::ScopedLambda` node to return-value boundary checks.
-    pub contract_return_sites: HashMap<(usize, usize, usize), Vec<(String, DictAccess)>>,
+    pub contract_return_sites: HashMap<crate::common::span::SpanKey, Vec<(String, DictAccess)>>,
     /// Maps a bound parameter or pattern `UniqueSymbol` to its entry boundary checks.
     pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
     /// Maps `span.key()` of a `lhs ~~ rhs` smartmatch expression dispatched through
     /// the static `Accepts` trait to its resolved dictionary expression.
-    pub smartmatch_sites: HashMap<(usize, usize, usize), DictExpr>,
+    pub smartmatch_sites: HashMap<crate::common::span::SpanKey, DictExpr>,
     /// Statically verified alphabetical slot indices (`RecordData::Small`
     /// index) for closed/nominal record field accesses (`Base::Field`), used
     /// by `Compiler` to emit guarded `Opcode::FieldAt` / `Opcode::LoadFieldAt`.
-    pub field_slots: HashMap<(usize, usize, usize), u16>,
+    pub field_slots: HashMap<crate::common::span::SpanKey, u16>,
 }
 
 impl TraitPlan {

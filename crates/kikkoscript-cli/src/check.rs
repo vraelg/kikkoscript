@@ -145,7 +145,7 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
         ),
         CheckFailure::Syntax(syn) => {
             let mut notes = String::from("[");
-            for (idx, note) in syn.notes.iter().enumerate() {
+            for (idx, note) in syn.notes().iter().enumerate() {
                 if idx > 0 {
                     notes.push(',');
                 }
@@ -184,7 +184,7 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
             format!(
                 "{{\"ok\":false,\"checker\":{},\"error\":{{\"reason\":{},\"formatted\":{},\"notes\":{}}}}}",
                 json_escape(checker),
-                json_escape(&syn.reason),
+                json_escape(syn.reason()),
                 json_escape(&syn.to_string()),
                 notes
             )
@@ -195,8 +195,13 @@ fn format_json_err(checker: &str, failure: &CheckFailure) -> String {
 /// Runs static type checking on a single `.kk` file or Umibudo package and
 /// prints its inferred type.
 /// When `json` is `true`, prints structured JSON diagnostics to stdout and
-/// returns `Err(String::new())` on failure so `main` exits non-zero silently.
-pub fn check(path: PathBuf, json: bool, strict_effects: bool) -> Result<(), String> {
+/// returns `Err(CliError::SilentExit(1))` on failure so `main` exits non-zero
+/// without duplicating diagnostics.
+pub fn check(
+    path: PathBuf,
+    json: bool,
+    strict_effects: bool,
+) -> Result<(), crate::error::CliError> {
     let checker = "hybrid";
     match run_check(&path, strict_effects) {
         Ok(ok) => {
@@ -225,11 +230,13 @@ pub fn check(path: PathBuf, json: bool, strict_effects: bool) -> Result<(), Stri
         Err(failure) => {
             if json {
                 println!("{}", format_json_err(checker, &failure));
-                Err(String::new())
+                Err(crate::error::CliError::SilentExit(1))
             } else {
                 match failure {
-                    CheckFailure::Syntax(syn) => Err(syn.to_string()),
-                    CheckFailure::Io(msg) => Err(msg),
+                    CheckFailure::Syntax(syn) => {
+                        Err(crate::error::CliError::Message(syn.to_string()))
+                    }
+                    CheckFailure::Io(msg) => Err(crate::error::CliError::Message(msg)),
                 }
             }
         }

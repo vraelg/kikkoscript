@@ -1311,6 +1311,37 @@ pub(crate) fn run_proc_bounded_with_timeout(
     })
 }
 
+/// Thin, boxed `Send + Sync` error returned by [`handle_shell`] and
+/// [`handle_io`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelError(alloc::boxed::Box<String>);
+
+const _: () = assert!(core::mem::size_of::<KernelError>() <= 8);
+
+impl KernelError {
+    pub fn new(message: impl Into<String>) -> Self {
+        KernelError(alloc::boxed::Box::new(message.into()))
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl core::fmt::Display for KernelError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for KernelError {}
+
+impl From<String> for KernelError {
+    fn from(s: String) -> Self {
+        KernelError::new(s)
+    }
+}
+
 /// Handles authenticated built-in `Exec-Shell` (via `/bin/sh -c`), `Exec`
 /// (direct argv, zero shell), and `Exec-Proc` (backtick / structured shell-free
 /// subprocesses) when a `std` host or CLI session explicitly grants subprocess
@@ -1326,7 +1357,7 @@ pub(crate) fn run_proc_bounded_with_timeout(
 ///   terminates only the direct child PID; detached grandchild processes holding
 ///   inherited stdio descriptors are not killed across process groups.
 #[cfg(feature = "std")]
-pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
+pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, KernelError>> {
     use crate::common::effect as eff_ids;
     use crate::common::Inject as _;
     use std::{fs, path::Path, process::Command, time::Duration};
@@ -1337,7 +1368,7 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
     if let Some(ExecShell(cmd)) = effect.matches_builtin::<ExecShell>(eff_ids::EXEC_SHELL_EFFECT_ID)
     {
         if cmd.bytes().any(|b| b == 0) {
-            return Some(Err("Exec-Shell command contains NUL byte".to_string()));
+            return Some(Err(KernelError::new("Exec-Shell command contains NUL byte")));
         }
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(&cmd);
@@ -1352,18 +1383,19 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
                 MAX_EXEC_OUTPUT_BYTES,
                 Some(DEFAULT_SHELL_TIMEOUT),
             )
-            .map(Data::string),
+            .map(Data::string)
+            .map_err(KernelError::from),
         );
     }
 
     if let Some(Exec(argv)) = effect.matches_builtin::<Exec>(eff_ids::EXEC_EFFECT_ID) {
         let Some((prog, args)) = argv.split_first() else {
-            return Some(Err(
-                "Exec expects a non-empty argv list `[program, ...]`".to_string(),
-            ));
+            return Some(Err(KernelError::new(
+                "Exec expects a non-empty argv list `[program, ...]`",
+            )));
         };
         if argv.iter().any(|a| a.bytes().any(|b| b == 0)) {
-            return Some(Err("Exec argv contains NUL byte".to_string()));
+            return Some(Err(KernelError::new("Exec argv contains NUL byte")));
         }
         let mut c = Command::new(prog);
         c.args(args);
@@ -1375,7 +1407,8 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
                 MAX_EXEC_OUTPUT_BYTES,
                 Some(DEFAULT_SHELL_TIMEOUT),
             )
-            .map(Data::string),
+            .map(Data::string)
+            .map_err(KernelError::from),
         );
     }
 
@@ -1472,27 +1505,30 @@ pub fn handle_shell(effect: &mut RaisedEffect) -> Option<Result<Data, String>> {
 /// `Write` payloads to `writer`. Returns `None` if `effect` is not one of the
 /// standard kernel effects so a host can chain its own custom handlers.
 #[cfg(feature = "std")]
-pub fn handle_io(effect: &mut RaisedEffect, writer: &mut dyn io::Write) -> Option<Result<Data, String>> {
+pub fn handle_io(
+    effect: &mut RaisedEffect,
+    writer: &mut dyn io::Write,
+) -> Option<Result<Data, KernelError>> {
     if let Some(Write(data)) = effect.matches::<Write>() {
         return Some(match data.format_bounded(MAX_EXEC_OUTPUT_BYTES) {
             Ok(rendered) => writer
                 .write_all(rendered.as_bytes())
                 .map(|()| Data::Unit)
-                .map_err(|e| format!("Write effect IO error: {}", e)),
-            Err(()) => Err(format!(
+                .map_err(|e| KernelError::new(format!("Write effect IO error: {}", e))),
+            Err(()) => Err(KernelError::new(format!(
                 "Write effect output exceeded maximum limit of {} bytes",
                 MAX_EXEC_OUTPUT_BYTES
-            )),
+            ))),
         });
     }
 
     if let Some(Show(data)) = effect.matches::<Show>() {
         return Some(match data.format_bounded(MAX_EXEC_OUTPUT_BYTES) {
             Ok(rendered) => Ok(Data::string(rendered)),
-            Err(()) => Err(format!(
+            Err(()) => Err(KernelError::new(format!(
                 "Show effect output exceeded maximum limit of {} bytes",
                 MAX_EXEC_OUTPUT_BYTES
-            )),
+            ))),
         });
     }
 

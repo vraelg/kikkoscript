@@ -21,6 +21,11 @@ pub struct MacroOrigin {
     pub call_site: Span,
 }
 
+/// Collision-free typed span identity key distinguishing spans across separate
+/// [`Source`] buffers (e.g. `<prelude>` vs user code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpanKey(usize, usize, usize);
+
 /// A `Span` refers to a section of a source,
 /// much like a `&str`, but with a reference to a `Source`
 /// rather than a `String`. A `Span` is  meant to be paired
@@ -36,7 +41,9 @@ pub struct Span {
 
 impl PartialEq for Span {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source && self.offset == other.offset && self.length == other.length
+        self.offset == other.offset
+            && self.length == other.length
+            && (Arc::ptr_eq(&self.source, &other.source) || self.source == other.source)
     }
 }
 
@@ -82,9 +89,15 @@ impl Span {
         self.offset + self.length
     }
 
-    #[allow(clippy::len_without_is_empty)]
+    #[inline]
     pub fn len(&self) -> usize {
         self.length
+    }
+
+    /// Returns `true` when this span has zero byte length.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
     }
 
     /// Attaches a shared [`MacroOrigin`] provenance frame to a copy of this
@@ -131,27 +144,24 @@ impl Span {
         trace
     }
 
-    /// Returns a collision-free identity tuple `(source_ptr, offset, length)`
-    /// distinguishing spans across separate sources (e.g. `<prelude>` vs user code).
-    pub fn key(&self) -> (usize, usize, usize) {
-        (Arc::as_ptr(&self.source) as usize, self.offset, self.length)
+    /// Returns a collision-free typed identity key distinguishing spans across
+    /// separate sources (e.g. `<prelude>` vs user code).
+    #[inline]
+    pub fn key(&self) -> SpanKey {
+        SpanKey(Arc::as_ptr(&self.source) as usize, self.offset, self.length)
     }
 
     /// Returns `true` if both spans originate from the same [`Source`].
+    #[inline]
     pub fn same_source(&self, other: &Span) -> bool {
-        self.source == other.source
+        Arc::ptr_eq(&self.source, &other.source) || self.source == other.source
     }
 
-    /// Creates a new `Span` which spans the space of the
-    /// previous two. ```plain
-    /// hello this is cool
-    /// ^^^^^              | Span a
-    ///            ^^      | Span b
-    /// ^^^^^^^^^^^^^      | combined
-    /// ```
-    pub fn combine(a: &Span, b: &Span) -> Span {
-        if a.source != b.source {
-            panic!("Can't combine two Spans with separate sources");
+    /// Fallibly combines two `Span`s originating from the same [`Source`],
+    /// returning `None` if their sources differ.
+    pub fn try_combine(a: &Span, b: &Span) -> Option<Span> {
+        if !a.same_source(b) {
+            return None;
         }
 
         let offset = a.offset.min(b.offset);
@@ -170,12 +180,24 @@ impl Span {
             (None, None) => None,
         };
 
-        Span {
+        Some(Span {
             source: Arc::clone(&a.source),
             offset,
             length,
             macro_origin,
-        }
+        })
+    }
+
+    /// Creates a new `Span` which spans the space of the
+    /// previous two. ```plain
+    /// hello this is cool
+    /// ^^^^^              | Span a
+    ///            ^^      | Span b
+    /// ^^^^^^^^^^^^^      | combined
+    /// ```
+    pub fn combine(a: &Span, b: &Span) -> Span {
+        Self::try_combine(a, b)
+            .expect("Can't combine two Spans with separate sources")
     }
 
     /// Combines a set of `Span`s (fold over [`Span::combine`]), returning
@@ -187,15 +209,20 @@ impl Span {
             combined = Span::combine(&combined, &span)
         }
 
-        return Some(combined);
+        Some(combined)
     }
 
-    /// Returns the contents of a `Span`.
-    /// This indexes into the source file,
-    /// so if the `Span` is along an invalid byte boundary
-    /// or is empty, the program will panic.
+    /// Returns the borrowed source slice covered by this `Span`, or `None` if
+    /// its offsets are out of bounds or not on UTF-8 character boundaries.
+    #[inline]
+    pub fn as_str(&self) -> Option<&str> {
+        self.source.contents.get(self.offset..self.end())
+    }
+
+    /// Returns the contents of a `Span` as an owned `String` (empty string if
+    /// the span offsets are invalid).
     pub fn contents(&self) -> String {
-        self.source.as_ref().contents[self.offset..self.end()].to_string()
+        self.as_str().unwrap_or("").to_string()
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -254,7 +281,7 @@ impl Span {
 impl Debug for Span {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Span")
-            .field("contents", &self.contents())
+            .field("contents", &self.as_str().unwrap_or("<invalid span>"))
             .field("start", &self.offset)
             .field("end", &self.end())
             .finish()
@@ -356,6 +383,7 @@ impl Display for Span {
 /// Contains information about where the span is from,
 /// and where in the text it starts and ends
 /// relative to the lines in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormattedSpan {
     pub path: String,
     pub start: usize,

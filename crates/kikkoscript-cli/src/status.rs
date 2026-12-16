@@ -1,11 +1,9 @@
-use std::io::IsTerminal;
+use std::{io::IsTerminal, sync::OnceLock};
 
-/// Returns `true` when ANSI color styling should be emitted to stderr/stdout.
-/// Respects the `no_color` Cargo feature, the standard `NO_COLOR` environment
-/// variable (<https://no-color.org/>), `CLICOLOR=0`, `TERM=dumb`, and TTY
-/// detection (overridable via `CLICOLOR_FORCE=1`).
-pub fn color_enabled() -> bool {
-    if cfg!(feature = "no_color") {
+static COLOR_ENABLED_CACHE: OnceLock<bool> = OnceLock::new();
+
+fn detect_color_enabled() -> bool {
+    if !cfg!(feature = "color") {
         return false;
     }
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
@@ -24,6 +22,15 @@ pub fn color_enabled() -> bool {
         return false;
     }
     std::io::stderr().is_terminal() || std::io::stdout().is_terminal()
+}
+
+/// Returns `true` when ANSI color styling should be emitted to stderr/stdout.
+/// Respects the additive `color` Cargo feature (enabled by default), the
+/// standard `NO_COLOR` environment variable (<https://no-color.org/>),
+/// `CLICOLOR=0`, `TERM=dumb`, and TTY detection (overridable via
+/// `CLICOLOR_FORCE=1`). Result is cached once per process.
+pub fn color_enabled() -> bool {
+    *COLOR_ENABLED_CACHE.get_or_init(detect_color_enabled)
 }
 
 /// Wraps `text` with an ANSI SGR sequence (`\x1b[<code>m...\x1b[0m`) when

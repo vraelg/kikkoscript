@@ -946,7 +946,8 @@ doubled = with-double 20
     .unwrap();
 
     // Run package binary entrypoint (`src/main.kk`).
-    let bin_mod = Module::new_package_from_dir(&src, false).expect("load package bin");
+    let bin_mod = Module::new_package_from_dir(&src, kikkoscript::PackageEntry::Binary)
+        .expect("load package bin");
     let (cl, _ty) = compile_module_with_prelude_checked(&bin_mod)
         .expect("v2.1 @pub package must typecheck and compile");
     assert_eq!(
@@ -963,7 +964,7 @@ doubled = with-double 20
 
     // 2. External consumer mounting `src/lib.kk` as dependency `mylib`:
     //    sees ONLY `lib.kk`'s `@pub` exports, never internal `config`, `db`, or `net.tls`.
-    let dep_mod = Module::new_package_from_dir(&src, true)
+    let dep_mod = Module::new_package_from_dir(&src, kikkoscript::PackageEntry::Library)
         .expect("load package lib")
         .with_name("mylib");
     let consumer_ok = Module::from_parts(

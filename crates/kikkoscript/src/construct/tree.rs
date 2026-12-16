@@ -316,6 +316,31 @@ pub enum UnaryOp {
     Neg,
 }
 
+/// Default export visibility for a `mod` block or file module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModuleVisibility {
+    /// Inline `mod do ... end`: top-level bindings are exported unless `@pub` is used.
+    PublicByDefault,
+    /// File module: bindings are private unless explicitly exported via `@pub`.
+    PrivateByDefault,
+}
+
+/// Prefix type reduction operator (`[&]` intersection or `[|]` union).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeReduceOp {
+    Intersection,
+    Union,
+}
+
+impl TypeReduceOp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TypeReduceOp::Intersection => "[&]",
+            TypeReduceOp::Union => "[|]",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Base<T, S> {
     Wildcard,
@@ -336,9 +361,9 @@ pub enum Base<T, S> {
     /// Declared nominal record update (`Server-Cfg { ..base, port = 443 }`).
     NominalRecordUpdate(String, Box<T>, Vec<(String, T)>),
     Field(Box<T>, String),
-    /// `mod do ... end` (`private_by_default = false`) or a compiled file module
-    /// (`private_by_default = true`, exporting only items declared via `@pub`).
-    Module(Box<T>, bool),
+    /// `mod do ... end` (`PublicByDefault`) or a compiled file module
+    /// (`PrivateByDefault`, exporting only items declared via `@pub`).
+    Module(Box<T>, ModuleVisibility),
     Use(Box<UseImport<S>>),
     /// Explicit module export directive: `@pub { Name, local as exported, ... }`.
     Pub(Box<Vec<(Spanned<String>, Spanned<String>)>>),
@@ -433,11 +458,11 @@ impl<T, S> Base<T, S> {
     }
 
     pub fn module(module: T) -> Self {
-        Base::Module(Box::new(module), false)
+        Base::Module(Box::new(module), ModuleVisibility::PublicByDefault)
     }
 
     pub fn file_module(module: T) -> Self {
-        Base::Module(Box::new(module), true)
+        Base::Module(Box::new(module), ModuleVisibility::PrivateByDefault)
     }
 
     pub fn field(record: T, name: String) -> Self {
@@ -458,7 +483,7 @@ pub enum Sugar<T> {
     TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
     TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
-    TypeReduce(bool), // `[&]` (`true`) or `[|]` (`false`) prefix reduction in type position
+    TypeReduce(TypeReduceOp), // `[&]` or `[|]` prefix reduction in type position
     TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` in type annotation position
     EffectRow(TypeEffectRow),  // `can ()`, `can Ask`, `can (Ask, ..e)` in type position
     Is(Box<T>, Box<T>),    // expr, type
@@ -786,48 +811,51 @@ impl TypeExpr {
                 "Never" => TypeExpr::Never,
                 _ => TypeExpr::Named(name, Vec::new()),
             },
-            AST::Sugar(Sugar::TypeReduce(is_inter)) => {
-                let op = if is_inter { "[&]" } else { "[|]" };
+            AST::Sugar(Sugar::TypeReduce(op)) => {
+                let op_str = op.as_str();
                 return Err((
                     format!(
                         "Type reduction `{}` requires at least one operand type (e.g. `{} (Int -> Bool) (String -> Bool)`)",
-                        op, op
+                        op_str, op_str
                     ),
                     span,
                 ));
             }
-            AST::Sugar(Sugar::Form(mut items)) => {
-                if items.is_empty() {
+            AST::Sugar(Sugar::Form(items)) => {
+                let mut iter = items.into_iter();
+                let Some(head) = iter.next() else {
                     return Err(("Empty type application".into(), span));
-                }
-                let head = items.remove(0);
+                };
                 match head.item {
                     AST::Base(Base::Label(_, name)) => {
-                        let mut args = Vec::with_capacity(items.len());
-                        for item in items {
+                        let mut args = Vec::with_capacity(iter.len());
+                        for item in iter {
                             args.push(TypeExpr::try_from_ast(item)?);
                         }
                         TypeExpr::Named(name, args)
                     }
-                    AST::Sugar(Sugar::TypeReduce(is_inter)) => {
-                        if items.is_empty() {
-                            let op = if is_inter { "[&]" } else { "[|]" };
+                    AST::Sugar(Sugar::TypeReduce(op)) => {
+                        if iter.len() == 0 {
                             return Err((
-                                format!("Type reduction `{}` requires at least one operand type", op),
+                                format!(
+                                    "Type reduction `{}` requires at least one operand type",
+                                    op.as_str()
+                                ),
                                 head.span,
                             ));
                         }
-                        let mut args = Vec::with_capacity(items.len());
-                        for item in items {
+                        let mut args = Vec::with_capacity(iter.len());
+                        for item in iter {
                             args.push(TypeExpr::try_from_ast(item)?);
                         }
                         if args.len() == 1 {
-                            return Ok(args.pop().unwrap());
+                            if let Some(single) = args.pop() {
+                                return Ok(single);
+                            }
                         }
-                        if is_inter {
-                            TypeExpr::Intersection(args)
-                        } else {
-                            TypeExpr::Union(args)
+                        match op {
+                            TypeReduceOp::Intersection => TypeExpr::Intersection(args),
+                            TypeReduceOp::Union => TypeExpr::Union(args),
                         }
                     }
                     _ => {

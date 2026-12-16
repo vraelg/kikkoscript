@@ -172,12 +172,45 @@ impl Default for GrammarOptions {
     }
 }
 
+/// Machine-readable category of a grammar [`ParseError`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParseErrorKind {
+    ParseError,
+    StepBudget,
+    OutputLimit,
+    MaxDepth,
+    InputTooLarge,
+    MissingRule,
+    LeftRecursion,
+}
+
+impl ParseErrorKind {
+    /// Returns the canonical KikkoScript diagnostic kind string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ParseErrorKind::ParseError => "Parse-Error",
+            ParseErrorKind::StepBudget => "Step-Budget",
+            ParseErrorKind::OutputLimit => "Output-Limit",
+            ParseErrorKind::MaxDepth => "Max-Depth",
+            ParseErrorKind::InputTooLarge => "Input-Too-Large",
+            ParseErrorKind::MissingRule => "Missing-Rule",
+            ParseErrorKind::LeftRecursion => "Left-Recursion",
+        }
+    }
+}
+
+impl fmt::Display for ParseErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured diagnostic returned on grammar parse failure or resource limit hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
-    /// Machine-readable error category (`"Parse-Error"`, `"Max-Depth"`,
-    /// `"Step-Budget"`, `"Input-Too-Large"`, `"Missing-Rule"`, `"Left-Recursion"`).
-    pub kind: &'static str,
+    /// Machine-readable error category.
+    pub kind: ParseErrorKind,
     /// 0-based byte offset of the deepest (or committed) failure.
     pub offset: usize,
     /// 1-based line number at `offset`.
@@ -196,11 +229,49 @@ pub struct ParseError {
     pub message: String,
 }
 
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for ParseError {}
+
+/// Event category recorded in a grammar [`TraceEvent`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TraceEventKind {
+    Enter,
+    Match,
+    Fail,
+    Backtrack,
+    Ltm,
+}
+
+impl TraceEventKind {
+    /// Returns the canonical KikkoScript trace kind string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TraceEventKind::Enter => "enter",
+            TraceEventKind::Match => "match",
+            TraceEventKind::Fail => "fail",
+            TraceEventKind::Backtrack => "backtrack",
+            TraceEventKind::Ltm => "ltm",
+        }
+    }
+}
+
+impl fmt::Display for TraceEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Single trace event recorded by `grammar-trace` (backing `@jnthn`-style TUI
 /// step-through debugging in `kk debug-grammar`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEvent {
-    pub kind: &'static str,
+    pub kind: TraceEventKind,
     pub rule: String,
     pub depth: usize,
     pub offset: usize,
@@ -210,6 +281,7 @@ pub struct TraceEvent {
 }
 
 /// Runtime failure while executing a regex or grammar.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegexRuntimeError {
     StepBudgetExceeded,
@@ -219,6 +291,8 @@ pub enum RegexRuntimeError {
     MissingRule(String),
     LeftRecursion(Vec<String>),
 }
+
+impl core::error::Error for RegexRuntimeError {}
 
 impl fmt::Display for RegexRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -335,12 +409,12 @@ pub(super) fn runtime_err_to_parse_error(
 ) -> ParseError {
     let (line, col) = line_col_at(input, offset);
     let kind = match err {
-        RegexRuntimeError::StepBudgetExceeded => "Step-Budget",
-        RegexRuntimeError::OutputLimitExceeded(_) => "Output-Limit",
-        RegexRuntimeError::MaxDepthExceeded => "Max-Depth",
-        RegexRuntimeError::InputTooLarge(_) => "Input-Too-Large",
-        RegexRuntimeError::MissingRule(_) => "Missing-Rule",
-        RegexRuntimeError::LeftRecursion(_) => "Left-Recursion",
+        RegexRuntimeError::StepBudgetExceeded => ParseErrorKind::StepBudget,
+        RegexRuntimeError::OutputLimitExceeded(_) => ParseErrorKind::OutputLimit,
+        RegexRuntimeError::MaxDepthExceeded => ParseErrorKind::MaxDepth,
+        RegexRuntimeError::InputTooLarge(_) => ParseErrorKind::InputTooLarge,
+        RegexRuntimeError::MissingRule(_) => ParseErrorKind::MissingRule,
+        RegexRuntimeError::LeftRecursion(_) => ParseErrorKind::LeftRecursion,
     };
     let rule = match err {
         RegexRuntimeError::MissingRule(r) => r.clone(),

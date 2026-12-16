@@ -177,7 +177,7 @@ fn raku_s05_ltm_longest_token_literal_specificity_declarative_prefix_and_ratchet
     assert_eq!(root.children.len(), 1);
     assert_eq!(root.children[0].rule, "kw");
     assert!(
-        events.iter().any(|ev| ev.kind == "ltm"),
+        events.iter().any(|ev| ev.kind == TraceEventKind::Ltm),
         "trace must record LTM decision event"
     );
 
@@ -225,7 +225,7 @@ fn raku_s05_ltm_longest_token_literal_specificity_declarative_prefix_and_ratchet
     assert!(ok_node.is_some());
     let pair_match = ok_events
         .iter()
-        .find(|e| e.kind == "match" && e.rule == "pair")
+        .find(|e| e.kind == TraceEventKind::Match && e.rule == "pair")
         .expect("pair match event");
     assert_eq!(pair_match.captures.get("k").map(String::as_str), Some("port"));
     assert_eq!(pair_match.captures.get("v").map(String::as_str), Some("8080"));
@@ -235,7 +235,7 @@ fn raku_s05_ltm_longest_token_literal_specificity_declarative_prefix_and_ratchet
     assert!(fail_node.is_none());
     let pair_fail = fail_events
         .iter()
-        .find(|e| e.kind == "fail" && e.rule == "pair")
+        .find(|e| e.kind == TraceEventKind::Fail && e.rule == "pair")
         .expect("pair fail event");
     assert_eq!(pair_fail.end, 7, "must pinpoint byte 7 where <digit> failed");
     assert!(
@@ -414,7 +414,7 @@ fn kikko_alpha_custom_ws_ascii_cut_lookahead_params_large_linear_and_bounds() {
         &mut budget,
         false,
     );
-    assert_eq!(depth_err.unwrap_err().kind, "Max-Depth");
+    assert_eq!(depth_err.unwrap_err().kind, ParseErrorKind::MaxDepth);
 
     let (bytes_err, _) = parse_grammar_spans(
         &g,
@@ -427,7 +427,7 @@ fn kikko_alpha_custom_ws_ascii_cut_lookahead_params_large_linear_and_bounds() {
         &mut budget,
         false,
     );
-    assert_eq!(bytes_err.unwrap_err().kind, "Input-Too-Large");
+    assert_eq!(bytes_err.unwrap_err().kind, ParseErrorKind::InputTooLarge);
 
     // Left-recursion check catches `ws: rx:rule{ 'a'? 'b' }` nullable-prefix self-cycle statically,
     // while allowing `ws: rx:rule{ 'a' 'b' }` which consumes `'a'` before `<ws>`.

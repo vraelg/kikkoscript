@@ -299,7 +299,7 @@ fn span_node_to_parse_adt_data(
 
 fn parse_error_to_data(err: ParseError) -> Data {
     let mut fields = BTreeMap::new();
-    fields.insert("kind".into(), Data::string(err.kind));
+    fields.insert("kind".into(), Data::string(err.kind.as_str()));
     fields.insert("offset".into(), Data::Integer(err.offset as i64));
     fields.insert("line".into(), Data::Integer(err.line as i64));
     fields.insert("col".into(), Data::Integer(err.col as i64));
@@ -350,7 +350,7 @@ fn extract_grammar_opts(
 
 fn trace_event_to_data(ev: TraceEvent) -> Data {
     let mut fields = BTreeMap::new();
-    fields.insert("kind".into(), Data::string(ev.kind));
+    fields.insert("kind".into(), Data::string(ev.kind.as_str()));
     fields.insert("rule".into(), Data::string(ev.rule));
     fields.insert("depth".into(), Data::Integer(ev.depth as i64));
     fields.insert("offset".into(), Data::Integer(ev.offset as i64));
@@ -399,6 +399,11 @@ pub(in super::super) fn regex_err_to_outcome(err: RegexRuntimeError, op: &str, s
             op,
             format!("Grammar input exceeded max_bytes limit ({} bytes)", limit),
         ))),
+        other => Ok(BuiltinOutcome::Condition(simple_condition(
+            "std/grammar-error",
+            op,
+            other.to_string(),
+        ))),
     }
 }
 
@@ -411,28 +416,29 @@ fn grammar_fatal_err_to_outcome(
     op: &str,
     span: &Span,
 ) -> Option<Result<BuiltinOutcome, Trace>> {
+    use crate::common::regex::ParseErrorKind;
     match err.kind {
-        "Step-Budget" => Some(regex_err_to_outcome(
+        ParseErrorKind::StepBudget => Some(regex_err_to_outcome(
             RegexRuntimeError::StepBudgetExceeded,
             op,
             span,
         )),
-        "Output-Limit" => Some(regex_err_to_outcome(
+        ParseErrorKind::OutputLimit => Some(regex_err_to_outcome(
             RegexRuntimeError::OutputLimitExceeded(max_out),
             op,
             span,
         )),
-        "Max-Depth" => Some(regex_err_to_outcome(
+        ParseErrorKind::MaxDepth => Some(regex_err_to_outcome(
             RegexRuntimeError::MaxDepthExceeded,
             op,
             span,
         )),
-        "Missing-Rule" => Some(regex_err_to_outcome(
+        ParseErrorKind::MissingRule => Some(regex_err_to_outcome(
             RegexRuntimeError::MissingRule(err.rule),
             op,
             span,
         )),
-        "Left-Recursion" => Some(regex_err_to_outcome(
+        ParseErrorKind::LeftRecursion => Some(regex_err_to_outcome(
             RegexRuntimeError::LeftRecursion(
                 err.message
                     .strip_prefix("Left-recursive grammar cycle detected: ")
@@ -484,7 +490,7 @@ impl Fiber {
             if let Err(lr_err) = lr_res {
                 return Ok((
                     Err(ParseError {
-                        kind: "Left-Recursion",
+                        kind: crate::common::regex::ParseErrorKind::LeftRecursion,
                         offset: 0,
                         line: 1,
                         col: 1,
@@ -558,9 +564,13 @@ impl Fiber {
 
         if let Err(err) = lr_res {
             let kind = match err {
-                RegexRuntimeError::StepBudgetExceeded => "Step-Budget",
-                RegexRuntimeError::LeftRecursion(_) => "Left-Recursion",
-                _ => "Parse-Error",
+                RegexRuntimeError::StepBudgetExceeded => {
+                    crate::common::regex::ParseErrorKind::StepBudget
+                }
+                RegexRuntimeError::LeftRecursion(_) => {
+                    crate::common::regex::ParseErrorKind::LeftRecursion
+                }
+                _ => crate::common::regex::ParseErrorKind::ParseError,
             };
             return Ok((
                 Err(ParseError {
@@ -795,14 +805,17 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(out))
                     }
                     Err(err) => {
-                        if err.kind == "Step-Budget" && outer_cap && budget == 0 {
+                        if err.kind == crate::common::regex::ParseErrorKind::StepBudget
+                            && outer_cap
+                            && budget == 0
+                        {
                             return Err(Trace::error(
                                 "Budget",
                                 &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
                                 vec![span.clone()],
                             ));
                         }
-                        if err.kind == "Output-Limit" {
+                        if err.kind == crate::common::regex::ParseErrorKind::OutputLimit {
                             return Err(Trace::error(
                                 "Resource",
                                 &format!(
@@ -851,14 +864,17 @@ impl Fiber {
                         Ok(BuiltinOutcome::Value(out))
                     }
                     Err(err) => {
-                        if err.kind == "Step-Budget" && outer_cap && budget == 0 {
+                        if err.kind == crate::common::regex::ParseErrorKind::StepBudget
+                            && outer_cap
+                            && budget == 0
+                        {
                             return Err(Trace::error(
                                 "Budget",
                                 &format!("`{}` exceeded Fiber step budget (possible pathological backtracking)", op),
                                 vec![span.clone()],
                             ));
                         }
-                        if err.kind == "Output-Limit" {
+                        if err.kind == crate::common::regex::ParseErrorKind::OutputLimit {
                             return Err(Trace::error(
                                 "Resource",
                                 &format!(

@@ -15,6 +15,20 @@ use crate::{
     compiler::syntax::Syntax,
 };
 
+/// Whether a list-pattern length check matches an exact length or a prefix with spread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ListLenMatch {
+    Exact,
+    AtLeast,
+}
+
+impl ListLenMatch {
+    #[inline]
+    pub(super) const fn is_exact(self) -> bool {
+        matches!(self, ListLenMatch::Exact)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct LabelId(pub u32);
 
@@ -73,7 +87,7 @@ pub(super) enum IrOp {
     TryUnData(LabelId),
     TryUnLabel(LabelId),
     TryTupleLen(u16, LabelId),
-    TryListLen(u16, bool, LabelId),
+    TryListLen(u16, ListLenMatch, LabelId),
     TryRecordField(LabelId),
     MatchFail,
     LoadSelf,
@@ -503,10 +517,10 @@ impl CodeBuf {
                     lambda.emit_u16(len);
                     lambda.emit_u32(label_offsets[lbl.0 as usize]);
                 }
-                IrOp::TryListLen(len, exact, lbl) => {
+                IrOp::TryListLen(len, mode, lbl) => {
                     lambda.emit(Opcode::TryListLen);
                     lambda.emit_u16(len);
-                    lambda.emit_u8(u8::from(exact));
+                    lambda.emit_u8(u8::from(mode.is_exact()));
                     lambda.emit_u32(label_offsets[lbl.0 as usize]);
                 }
                 IrOp::TryRecordField(lbl) => {

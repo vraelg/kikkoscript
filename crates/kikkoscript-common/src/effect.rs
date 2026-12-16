@@ -146,8 +146,12 @@ static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(100);
 /// Two unrelated `effect Read` declarations in different modules (or different
 /// instantiations of a parameterized module) receive distinct `EffectId`s and
 /// never collide when matched by an in-language `handle` block.
+///
+/// Reserved built-in IDs (`< 100`) are constructed strictly via the named
+/// constants in this module; external callers cannot forge reserved capability
+/// IDs through raw integer construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EffectId(pub u64);
+pub struct EffectId(u64);
 
 impl EffectId {
     /// Allocates a globally unique monotonic [`EffectId`].
@@ -155,10 +159,35 @@ impl EffectId {
         EffectId(NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Returns the raw numeric discriminant of this [`EffectId`].
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Constructs a user-range [`EffectId`] (`>= 100`), returning `None` if
+    /// `raw` falls inside the reserved built-in range (`< 100`).
+    #[inline]
+    pub const fn from_user_raw(raw: u64) -> Option<EffectId> {
+        if raw >= 100 {
+            Some(EffectId(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Internal constructor used strictly by bytecode decoding after reserved-ID
+    /// authentication against [`builtin_std_effect_id`].
+    #[inline]
+    pub(crate) const fn from_raw_unchecked(raw: u64) -> EffectId {
+        EffectId(raw)
+    }
+
     /// Returns `true` if this id belongs to the built-in Condition / Warning
     /// protocol.
-    pub fn is_condition(self) -> bool {
-        self == CONDITION_EFFECT_ID || self == WARNING_EFFECT_ID
+    #[inline]
+    pub const fn is_condition(self) -> bool {
+        self.0 == CONDITION_EFFECT_ID.0 || self.0 == WARNING_EFFECT_ID.0
     }
 }
 
@@ -286,7 +315,7 @@ impl Effect {
     pub fn format_unhandled(&self) -> String {
         if self.is_condition() {
             let mut msg = match self.data() {
-                Some(Data::Tuple(elems)) if elems.len() == 2 => {
+                Some(val @ Data::Tuple(elems)) if elems.len() == 2 => {
                     if let Data::Keyword(tag) = &elems[0] {
                         let inner = &elems[1];
                         match inner {
@@ -322,10 +351,7 @@ impl Effect {
                             ),
                         }
                     } else {
-                        format!(
-                            "Unhandled condition: {}",
-                            self.data().unwrap().format_preview(256)
-                        )
+                        format!("Unhandled condition: {}", val.format_preview(256))
                     }
                 }
                 Some(Data::Label(lbl)) => {

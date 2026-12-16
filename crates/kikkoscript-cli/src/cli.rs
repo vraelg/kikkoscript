@@ -4,14 +4,16 @@ use std::{
     path::{Component, PathBuf},
 };
 
-pub fn package_dir(path: &OsStr) -> PathBuf {
+pub fn package_dir(path: &OsStr) -> Result<PathBuf, crate::error::CliError> {
     let pb = PathBuf::from(path);
     if path == "." || pb.file_name().is_none() {
         let base = if pb.is_absolute() {
             pb
         } else {
             current_dir()
-                .expect("Can not determine package directory")
+                .map_err(|err| {
+                    crate::error::CliError::io("Cannot determine current working directory", err)
+                })?
                 .join(pb)
         };
         let mut normalized = PathBuf::new();
@@ -24,9 +26,9 @@ pub fn package_dir(path: &OsStr) -> PathBuf {
                 other => normalized.push(other.as_os_str()),
             }
         }
-        normalized
+        Ok(normalized)
     } else {
-        pb
+        Ok(pb)
     }
 }
 
@@ -451,7 +453,7 @@ fn parse_new(args: &[String]) -> Result<Cli, String> {
         i += 1;
     }
     Ok(Cli::New(NewOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
         lib,
         name,
     }))
@@ -474,7 +476,8 @@ fn parse_package(cmd: &str, args: &[String]) -> Result<Option<Package>, String> 
         }
         path = Some(arg.clone());
     }
-    let resolved = package_dir(OsStr::new(path.as_deref().unwrap_or(".")));
+    let resolved =
+        package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?;
     Ok(Some(Package { path: resolved }))
 }
 
@@ -499,7 +502,7 @@ fn parse_check(args: &[String]) -> Result<Cli, String> {
         }
     }
     Ok(Cli::Check(CheckOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
         json,
         strict_effects,
     }))
@@ -875,7 +878,8 @@ fn parse_run(args: &[String]) -> Result<Cli, String> {
     if opts.forbid_net && !opts.allow_tcp.is_empty() {
         return Err("Cannot combine `--forbid-net` with `--allow-tcp` on `kk run`".to_string());
     }
-    opts.path = package_dir(OsStr::new(path.as_deref().unwrap_or(".")));
+    opts.path =
+        package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?;
     Ok(Cli::Run(opts))
 }
 
@@ -935,7 +939,7 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
         i += 1;
     }
     Ok(Cli::Build(BuildOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
         output,
         mode: mode.unwrap_or(BuildMode::Standalone),
         no_typecheck,
@@ -984,7 +988,7 @@ fn parse_fmt(args: &[String]) -> Result<Cli, String> {
     }
     Ok(Cli::Fmt(FmtOpts {
         check,
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
     }))
 }
 
@@ -1023,7 +1027,7 @@ fn parse_doc(args: &[String]) -> Result<Cli, String> {
         i += 1;
     }
     Ok(Cli::Doc(DocOpts {
-        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))),
+        path: package_dir(OsStr::new(path.as_deref().unwrap_or("."))).map_err(|e| e.to_string())?,
         output,
     }))
 }

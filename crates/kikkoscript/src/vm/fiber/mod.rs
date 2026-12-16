@@ -18,7 +18,7 @@ use crate::{
 mod builtins;
 mod effects;
 mod grapheme;
-mod json;
+pub(crate) mod json;
 mod ops;
 
 /// Default maximum non-tail call-frame depth before a [`Fiber`] raises a clean
@@ -81,6 +81,7 @@ pub(crate) fn enter_host_callback_reentrancy(
 }
 
 /// Control signal fed into a suspended [`Fiber`] via [`Fiber::resume_signal`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResumeSignal {
     /// Normal value resumption (e.g. `resume 42`).
@@ -196,6 +197,7 @@ enum PromptKind {
 
 /// Result of advancing a [`Fiber`] until it either completes or raises an
 /// algebraic [`Effect`] to its host scheduler.
+#[non_exhaustive]
 #[derive(Debug, PartialEq)]
 pub enum Step {
     Done(Data),
@@ -972,6 +974,11 @@ impl Fiber {
             Opcode::LoadField => self.load_field(),
             Opcode::LoadFieldAt => self.load_field_at(),
             Opcode::Noop => self.done().map(|()| Tick::Continue),
+            other => Err(Trace::error(
+                "Bytecode",
+                &format!("Unsupported bytecode opcode `{:?}`", other),
+                vec![self.closure.lambda.index_span(self.ip)],
+            )),
         }
     }
 
@@ -1341,8 +1348,8 @@ impl Fiber {
                 CleanupItem::AbortedCont(handle) => {
                     // Only abort if no returned closure (such as `run-state` or a
                     // generator coroutine) still holds a live `resume` reference.
-                    if Arc::strong_count(&handle.0) == 1 {
-                        if let Some(boxed) = lock_unpoisoned(&handle.0.slot).take() {
+                    if handle.strong_count() == 1 {
+                        if let Some(boxed) = handle.take_vm_box() {
                             let cont = *boxed
                                 .downcast::<Continuation>()
                                 .expect("ContinuationHandle must contain a Continuation");

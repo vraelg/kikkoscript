@@ -7,7 +7,10 @@ use alloc::{
 };
 use super::{
     ast::{describe_expected_atom, Anchor, BuiltinClass, RegexFlags, RegexProgram, RxNode},
-    types::{format_found_at, line_col_at, ParseError, RegexRuntimeError, SpanNode, TraceEvent},
+    types::{
+        format_found_at, line_col_at, ParseError, ParseErrorKind, RegexRuntimeError, SpanNode,
+        TraceEvent,
+    },
     unicode::{eq_char, is_word_char, is_ws_char, push_unicode_casefold},
 };
 
@@ -319,7 +322,7 @@ impl<'a> Matcher<'a> {
             )
         };
         ParseError {
-            kind: "Parse-Error",
+            kind: ParseErrorKind::ParseError,
             offset,
             line,
             col,

@@ -129,12 +129,17 @@ pub(super) fn expect_set(span: &Span, d: Data, op: &str) -> Result<SharedSet, Tr
 
 pub(super) fn expect_tuple2(span: &Span, d: Data, op: &str) -> Result<(Data, Data), Trace> {
     match d {
-        Data::Tuple(elems) if elems.len() == 2 => {
-            let mut elems = elems.into_vec();
-            let b = elems.pop().unwrap();
-            let a = elems.pop().unwrap();
-            Ok((a, b))
-        }
+        Data::Tuple(elems) => match <[Data; 2]>::try_from(elems.into_vec()) {
+            Ok([a, b]) => Ok((a, b)),
+            Err(v) => Err(type_err(
+                span,
+                &format!(
+                    "`{}` expects a 2-tuple, found '{}'",
+                    op,
+                    Data::tuple(v).format_preview(256)
+                ),
+            )),
+        },
         other => Err(type_err(
             span,
             &format!(
@@ -152,13 +157,17 @@ pub(super) fn expect_tuple3(
     op: &str,
 ) -> Result<(Data, Data, Data), Trace> {
     match d {
-        Data::Tuple(elems) if elems.len() == 3 => {
-            let mut elems = elems.into_vec();
-            let c = elems.pop().unwrap();
-            let b = elems.pop().unwrap();
-            let a = elems.pop().unwrap();
-            Ok((a, b, c))
-        }
+        Data::Tuple(elems) => match <[Data; 3]>::try_from(elems.into_vec()) {
+            Ok([a, b, c]) => Ok((a, b, c)),
+            Err(v) => Err(type_err(
+                span,
+                &format!(
+                    "`{}` expects a 3-tuple, found '{}'",
+                    op,
+                    Data::tuple(v).format_preview(256)
+                ),
+            )),
+        },
         other => Err(type_err(
             span,
             &format!(
@@ -176,14 +185,17 @@ pub(super) fn expect_tuple4(
     op: &str,
 ) -> Result<(Data, Data, Data, Data), Trace> {
     match d {
-        Data::Tuple(elems) if elems.len() == 4 => {
-            let mut elems = elems.into_vec();
-            let d = elems.pop().unwrap();
-            let c = elems.pop().unwrap();
-            let b = elems.pop().unwrap();
-            let a = elems.pop().unwrap();
-            Ok((a, b, c, d))
-        }
+        Data::Tuple(elems) => match <[Data; 4]>::try_from(elems.into_vec()) {
+            Ok([a, b, c, d]) => Ok((a, b, c, d)),
+            Err(v) => Err(type_err(
+                span,
+                &format!(
+                    "`{}` expects a 4-tuple, found '{}'",
+                    op,
+                    Data::tuple(v).format_preview(256)
+                ),
+            )),
+        },
         other => Err(type_err(
             span,
             &format!(

@@ -13,6 +13,7 @@ use crate::{
 
 const MAX_DESUGAR_DEPTH: usize = 256;
 
+#[derive(Debug)]
 pub struct Desugarer {
     depth: usize,
 }
@@ -351,11 +352,14 @@ impl Desugarer {
                 "Type negation `not T` is only valid inside type annotations",
                 &inner.span,
             )),
-            Sugar::TypeReduce(is_inter) => Err(Syntax::error(
-                if is_inter {
-                    "Type reduction `[&]` is only valid inside type annotations"
-                } else {
-                    "Type reduction `[|]` is only valid inside type annotations"
+            Sugar::TypeReduce(op) => Err(Syntax::error(
+                match op {
+                    crate::construct::tree::TypeReduceOp::Intersection => {
+                        "Type reduction `[&]` is only valid inside type annotations"
+                    }
+                    crate::construct::tree::TypeReduceOp::Union => {
+                        "Type reduction `[|]` is only valid inside type annotations"
+                    }
                 },
                 span,
             )),

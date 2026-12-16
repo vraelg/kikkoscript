@@ -95,7 +95,7 @@ pub struct HoistMeta {
 
 /// Transient O(1) lexical name index maintained per active scope on [`Hoister`]
 /// (never stored on [`Scope`] or [`SST`], keeping `SST` compact).
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 struct ScopeNameIndex {
     locals_by_name: HashMap<SharedSymbol, Vec<UniqueSymbol>>,
     nonlocals_by_name: HashMap<SharedSymbol, Vec<UniqueSymbol>>,
@@ -143,7 +143,7 @@ impl ScopeNameIndex {
 /// 1. Local and nonlocal variables in each scope.
 /// 2. All variables declared.
 /// 3. Variables that have been used but not declared.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Hoister {
     /// The unique local symbols in the current scope.
     scopes: Vec<Scope>,
@@ -469,8 +469,8 @@ impl Hoister {
                 self.hoist_if(*cond, *then_branch, *else_branch)?
             }
             CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
-            CST::Base(Base::Module(body, private_by_default)) => {
-                self.module(body, private_by_default)?
+            CST::Base(Base::Module(body, visibility)) => {
+                self.module(body, visibility)?
             }
             CST::Base(Base::Use(spec)) => self.use_import(spec, tree.span.clone())?,
             CST::Base(Base::Pub(entries)) => self.pub_decl(entries, tree.span.clone())?,
@@ -1440,7 +1440,13 @@ impl Hoister {
     /// Inline `mod do ... end` blocks without `@pub` retain all-local export
     /// (skipping compiler-internal `#mod` slots) for functors and vaults.
     #[inline(never)]
-    fn module(&mut self, body: Box<Spanned<CST>>, private_by_default: bool) -> Result<SST, Syntax> {
+    fn module(
+        &mut self,
+        body: Box<Spanned<CST>>,
+        visibility: crate::construct::tree::ModuleVisibility,
+    ) -> Result<SST, Syntax> {
+        let private_by_default =
+            visibility == crate::construct::tree::ModuleVisibility::PrivateByDefault;
         self.enter_scope();
         let depth = self.scopes.len();
         self.module_pub_stack.push(ModulePubContext {

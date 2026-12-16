@@ -155,6 +155,7 @@ impl MacroModule {
     }
 }
 
+#[derive(Debug)]
 pub struct Expander {
     /// Stack of lexically scoped macro definitions (`macro name = fn`).
     scopes: Vec<HashMap<String, MacroEntry>>,
@@ -2247,12 +2248,16 @@ fn apply_hygiene(
         } => {
             if is_macro_origin && binders.contains(&name) {
                 TokenTree::Iden(format!("{}#m{}", name, expansion_id))
-            } else if is_macro_origin
-                && !in_pattern
-                && qualify.is_some_and(|(_, exports)| exports.contains(&name))
-            {
-                let (path, _) = qualify.unwrap();
-                TokenTree::Form(build_qualified_tokens(path, name, false, &span))
+            } else if is_macro_origin && !in_pattern {
+                if let Some((path, exports)) = qualify {
+                    if exports.contains(&name) {
+                        TokenTree::Form(build_qualified_tokens(path, name, false, &span))
+                    } else {
+                        TokenTree::Iden(name)
+                    }
+                } else {
+                    TokenTree::Iden(name)
+                }
             } else {
                 TokenTree::Iden(name)
             }
@@ -2261,12 +2266,16 @@ fn apply_hygiene(
             name,
             is_macro_origin,
         } => {
-            if is_macro_origin
-                && !in_pattern
-                && qualify.is_some_and(|(_, exports)| exports.contains(&name))
-            {
-                let (path, _) = qualify.unwrap();
-                TokenTree::Form(build_qualified_tokens(path, name, true, &span))
+            if is_macro_origin && !in_pattern {
+                if let Some((path, exports)) = qualify {
+                    if exports.contains(&name) {
+                        TokenTree::Form(build_qualified_tokens(path, name, true, &span))
+                    } else {
+                        TokenTree::Label(name)
+                    }
+                } else {
+                    TokenTree::Label(name)
+                }
             } else {
                 TokenTree::Label(name)
             }
@@ -2329,15 +2338,16 @@ fn apply_hygiene_brace(
                             ));
                             continue;
                         }
-                        if !in_pattern
-                            && qualify.is_some_and(|(_, exports)| exports.contains(name))
-                        {
-                            let (path, _) = qualify.unwrap();
-                            let sp = entry[0].span.clone();
-                            out.push(Spanned::new(TokenTree::Iden(name.clone()), sp.clone()));
-                            out.push(Spanned::new(TokenTree::Op("=".to_string()), sp.clone()));
-                            out.extend(build_qualified_tokens(path, name.clone(), false, &sp));
-                            continue;
+                        if !in_pattern {
+                            if let Some((path, exports)) = qualify {
+                                if exports.contains(name) {
+                                    let sp = entry[0].span.clone();
+                                    out.push(Spanned::new(TokenTree::Iden(name.clone()), sp.clone()));
+                                    out.push(Spanned::new(TokenTree::Op("=".to_string()), sp.clone()));
+                                    out.extend(build_qualified_tokens(path, name.clone(), false, &sp));
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }

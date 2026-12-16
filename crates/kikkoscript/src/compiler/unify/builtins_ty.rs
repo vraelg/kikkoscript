@@ -776,6 +776,7 @@ impl Unifier {
                 let ret = self.fresh_ty_var(VarKind::Any);
                 curried_fn(self, vec![Ty::Keyword, arg, ret.clone()], ret, None)
             }
+            _ => self.fresh_ty_var(VarKind::Any),
         }
     }
 

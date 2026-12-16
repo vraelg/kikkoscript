@@ -281,7 +281,7 @@ impl<'a> Host<'a> {
         if let Some(out_writer) = streams.stdout_writer.as_deref_mut() {
             if !effect.is_warning() {
                 if let Some(res) = kernel::handle_io(effect, out_writer) {
-                    return Some(res.map(ResumeSignal::Value));
+                    return Some(res.map(ResumeSignal::Value).map_err(|e| e.to_string()));
                 }
             }
         }
@@ -344,37 +344,67 @@ impl<'a> Host<'a> {
                 .matches_builtin::<TermEnterRaw>(eff_ids::TERM_ENTER_RAW_EFFECT_ID)
                 .is_some()
             {
-                return Some(driver.enter_raw().map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .enter_raw()
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if effect
                 .matches_builtin::<TermExitRaw>(eff_ids::TERM_EXIT_RAW_EFFECT_ID)
                 .is_some()
             {
-                return Some(driver.exit_raw().map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .exit_raw()
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if effect
                 .matches_builtin::<TermEnterAlt>(eff_ids::TERM_ENTER_ALT_EFFECT_ID)
                 .is_some()
             {
-                return Some(driver.enter_alt().map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .enter_alt()
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if effect
                 .matches_builtin::<TermExitAlt>(eff_ids::TERM_EXIT_ALT_EFFECT_ID)
                 .is_some()
             {
-                return Some(driver.exit_alt().map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .exit_alt()
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if effect
                 .matches_builtin::<TermHideCursor>(eff_ids::TERM_HIDE_CURSOR_EFFECT_ID)
                 .is_some()
             {
-                return Some(driver.hide_cursor().map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .hide_cursor()
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if effect
                 .matches_builtin::<TermShowCursor>(eff_ids::TERM_SHOW_CURSOR_EFFECT_ID)
                 .is_some()
             {
-                return Some(driver.show_cursor().map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .show_cursor()
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if effect
                 .matches_builtin::<TermSize>(eff_ids::TERM_SIZE_EFFECT_ID)
@@ -383,7 +413,8 @@ impl<'a> Host<'a> {
                 return Some(
                     driver
                         .size()
-                        .map(|sz| ResumeSignal::Value(<(i64, i64)>::serialize(sz))),
+                        .map(|sz| ResumeSignal::Value(<(i64, i64)>::serialize(sz)))
+                        .map_err(|e| e.to_string()),
                 );
             }
             if let Some(TermWrite(frame)) =
@@ -395,7 +426,12 @@ impl<'a> Host<'a> {
                         crate::kernel::MAX_EXEC_OUTPUT_BYTES
                     )));
                 }
-                return Some(driver.write(&frame).map(|()| ResumeSignal::Value(Data::Unit)));
+                return Some(
+                    driver
+                        .write(&frame)
+                        .map(|()| ResumeSignal::Value(Data::Unit))
+                        .map_err(|e| e.to_string()),
+                );
             }
             if let Some(TermReadEvent(timeout_ms)) =
                 effect.matches_builtin::<TermReadEvent>(eff_ids::TERM_READ_EVENT_EFFECT_ID)
@@ -403,7 +439,8 @@ impl<'a> Host<'a> {
                 return Some(
                     driver
                         .read_event(timeout_ms)
-                        .map(|ev| ResumeSignal::Value(TermEvent::serialize(ev))),
+                        .map(|ev| ResumeSignal::Value(TermEvent::serialize(ev)))
+                        .map_err(|e| e.to_string()),
                 );
             }
         }

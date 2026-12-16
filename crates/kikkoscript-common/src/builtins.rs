@@ -40,6 +40,7 @@ macro_rules! define_builtins {
         ),* $(,)?
     ) => {
         /// Built-in Vaporized pure VM primitives (first-class callable values).
+        #[non_exhaustive]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum Builtin {
             $(

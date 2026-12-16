@@ -19,7 +19,7 @@ bad-add 41
         rendered
     );
     assert!(
-        err.notes
+        err.notes()
             .iter()
             .any(|n| n.span.macro_trace().iter().any(|(m, _)| m == "bad-add")),
         "expected structured MacroOrigin trace on diagnostic note"

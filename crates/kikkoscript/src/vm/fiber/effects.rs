@@ -6,7 +6,6 @@ use crate::{
         data::{ContinuationHandle, Data},
         effect::{Effect, EffectId, CONDITION_EFFECT_ID},
         opcode::Opcode,
-        sync::lock_unpoisoned,
     },
     compat::*,
     vm::{slot::Suspend, trace::Trace},
@@ -222,12 +221,12 @@ impl Fiber {
 
                     let original_effect = effect.clone();
                     let restarts_vec = effect.restarts().to_vec();
-                    let restarts_arc = Arc::new(restarts_vec.clone());
+                    let restarts_arc: Arc<[String]> = Arc::from(restarts_vec.as_slice());
                     let available_restarts =
                         Data::list(restarts_vec.into_iter().map(Data::keyword).collect());
                     let raised_eff = Data::effect(effect.id(), effect.name().to_owned());
                     let payload = effect.into_data();
-                    let cont = ContinuationHandle::new(Box::new(Continuation {
+                    let cont = ContinuationHandle::from_vm_box(Box::new(Continuation {
                         segment,
                         dispatch: dispatch.clone(),
                         span,
@@ -1303,7 +1302,7 @@ impl Fiber {
                 }
                 Data::Continuation(handle) => {
                     let arg = self.stack.pop_data();
-                    let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
+                    let boxed = handle.take_vm_box().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "One-shot continuation `resume` has already been invoked",
@@ -1422,7 +1421,7 @@ impl Fiber {
                 }
                 Data::Decliner(handle) => {
                     let _arg = self.stack.pop_data();
-                    let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
+                    let boxed = handle.take_vm_box().ok_or_else(|| {
                         Trace::error(
                             "Effect",
                             "Cannot `decline`: continuation has already been invoked",
@@ -1724,7 +1723,7 @@ impl Fiber {
         extra_argc: u8,
         static_tail_locals: Option<usize>,
     ) -> Result<Tick, Trace> {
-        let boxed = lock_unpoisoned(&handle.0.slot).take().ok_or_else(|| {
+        let boxed = handle.take_vm_box().ok_or_else(|| {
             Trace::error(
                 "Effect",
                 "One-shot continuation has already been invoked or declined",

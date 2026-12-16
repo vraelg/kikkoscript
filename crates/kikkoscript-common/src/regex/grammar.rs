@@ -9,8 +9,8 @@ use super::{
     ast::{builtin_class_name, BuiltinClass, RegexProgram, RuleArg, RxNode},
     matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     types::{
-        runtime_err_to_parse_error, GrammarOptions, ParseError, ParseNode, RegexRuntimeError,
-        SpanNode, TraceEvent,
+        runtime_err_to_parse_error, GrammarOptions, ParseError, ParseErrorKind, ParseNode,
+        RegexRuntimeError, SpanNode, TraceEvent, TraceEventKind,
     },
 };
 
@@ -471,7 +471,7 @@ fn parse_grammar_spans_inner(
     if input.len() > options.max_bytes {
         return (
             Err(ParseError {
-                kind: "Input-Too-Large",
+                kind: ParseErrorKind::InputTooLarge,
                 offset: 0,
                 line: 1,
                 col: 1,
@@ -530,7 +530,7 @@ fn parse_grammar_spans_inner(
     );
     if record_trace {
         matcher.trace.push(TraceEvent {
-            kind: "enter",
+            kind: TraceEventKind::Enter,
             rule: start_rule.to_string(),
             depth: 0,
             offset: 0,
@@ -562,7 +562,7 @@ fn parse_grammar_spans_inner(
                     .map(|(k, &(s, e))| (k.clone(), input[s..e].to_string()))
                     .collect();
                 matcher.trace.push(TraceEvent {
-                    kind: "match",
+                    kind: TraceEventKind::Match,
                     rule: start_rule.to_string(),
                     depth: 0,
                     offset: m_start,
@@ -586,7 +586,7 @@ fn parse_grammar_spans_inner(
             let err = matcher.build_parse_error(start_rule);
             if record_trace {
                 matcher.trace.push(TraceEvent {
-                    kind: "fail",
+                    kind: TraceEventKind::Fail,
                     rule: start_rule.to_string(),
                     depth: 0,
                     offset: 0,
@@ -625,12 +625,14 @@ pub fn parse_grammar(
     match res {
         Ok(span_node) => Ok((Some(span_node.materialize(input)), trace)),
         Err(err) => match err.kind {
-            "Step-Budget" => Err(RegexRuntimeError::StepBudgetExceeded),
-            "Output-Limit" => Err(RegexRuntimeError::OutputLimitExceeded(opts.max_alloc_bytes)),
-            "Max-Depth" => Err(RegexRuntimeError::MaxDepthExceeded),
-            "Input-Too-Large" => Err(RegexRuntimeError::InputTooLarge(opts.max_bytes)),
-            "Missing-Rule" => Err(RegexRuntimeError::MissingRule(err.rule)),
-            "Left-Recursion" => {
+            ParseErrorKind::StepBudget => Err(RegexRuntimeError::StepBudgetExceeded),
+            ParseErrorKind::OutputLimit => {
+                Err(RegexRuntimeError::OutputLimitExceeded(opts.max_alloc_bytes))
+            }
+            ParseErrorKind::MaxDepth => Err(RegexRuntimeError::MaxDepthExceeded),
+            ParseErrorKind::InputTooLarge => Err(RegexRuntimeError::InputTooLarge(opts.max_bytes)),
+            ParseErrorKind::MissingRule => Err(RegexRuntimeError::MissingRule(err.rule)),
+            ParseErrorKind::LeftRecursion => {
                 // Re-extract cycle list from formatted message cleanly.
                 let cycle = err
                     .message

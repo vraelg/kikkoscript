@@ -70,13 +70,54 @@ impl RecGroup {
     /// Drops any replaced value *after* releasing the lock guard so custom
     /// `Drop` hooks cannot re-enter the same `Lock`.
     pub fn store_stripped(self_arc: &Arc<RecGroup>, slot: usize, mut data: Data) {
-        let mut budget = 16_384usize;
-        Self::strip_rec_group(&mut data, self_arc, 0, &mut budget);
+        let mut scan_budget = 16_384usize;
+        if Self::contains_closure(&data, 0, &mut scan_budget) {
+            let mut budget = 16_384usize;
+            Self::strip_rec_group(&mut data, self_arc, 0, &mut budget);
+        }
         let old = {
             let mut guard = lock_unpoisoned(&self_arc.slots);
-            core::mem::replace(&mut guard[slot], Some(data))
+            if let Some(entry) = guard.get_mut(slot) {
+                core::mem::replace(entry, Some(data))
+            } else {
+                None
+            }
         };
         drop(old);
+    }
+
+    fn contains_closure(data: &Data, depth: usize, budget: &mut usize) -> bool {
+        if depth > 64 || *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match data {
+            Data::Closure(_) => true,
+            Data::Label(lbl) => Self::contains_closure(&lbl.1, depth + 1, budget),
+            Data::Tuple(elems) => elems
+                .iter()
+                .any(|item| Self::contains_closure(item, depth + 1, budget)),
+            Data::List(items) => items
+                .as_slice()
+                .iter()
+                .any(|item| Self::contains_closure(item, depth + 1, budget)),
+            Data::Record(rec) => rec
+                .iter()
+                .any(|(_, v)| Self::contains_closure(v, depth + 1, budget)),
+            Data::Map(entries) => entries.iter().any(|(k, v)| {
+                Self::contains_closure(k, depth + 1, budget)
+                    || Self::contains_closure(v, depth + 1, budget)
+            }),
+            Data::Set(items) => items
+                .iter()
+                .any(|item| Self::contains_closure(item, depth + 1, budget)),
+            Data::PartialBuiltin(pb) => pb
+                .0
+                .args
+                .iter()
+                .any(|item| Self::contains_closure(item, depth + 1, budget)),
+            _ => false,
+        }
     }
 
     fn strip_rec_group(
@@ -97,59 +138,113 @@ impl RecGroup {
                 }
             }
             Data::Label(lbl) => {
-                let mut inner = lbl.1.clone();
-                Self::strip_rec_group(&mut inner, self_arc, depth + 1, budget);
-                *data = Data::label(lbl.0.clone(), inner);
+                let mut scan = *budget;
+                if Self::contains_closure(&lbl.1, depth + 1, &mut scan) {
+                    Self::strip_rec_group(lbl.payload_mut(), self_arc, depth + 1, budget);
+                }
             }
             Data::Tuple(elems) => {
-                let mut v = elems.to_vec();
-                for item in &mut v {
-                    Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                let mut scan = *budget;
+                if elems
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    for item in Arc::make_mut(&mut elems.0) {
+                        Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                    }
                 }
-                *data = Data::tuple(v);
             }
             Data::List(items) => {
-                let mut v = items.to_vec();
-                for item in &mut v {
-                    Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                let mut scan = *budget;
+                if items
+                    .as_slice()
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    if let Some(slice) = items.as_mut_slice_if_unique() {
+                        for item in slice {
+                            Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                        }
+                    } else {
+                        let mut v = items.to_vec();
+                        for item in &mut v {
+                            Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                        }
+                        *data = Data::list(v);
+                    }
                 }
-                *data = Data::list(v);
             }
             Data::Record(rec) => {
-                let mut map = alloc::collections::BTreeMap::new();
-                for (k, v) in rec.iter() {
-                    let mut cloned = v.clone();
-                    Self::strip_rec_group(&mut cloned, self_arc, depth + 1, budget);
-                    map.insert(k.clone(), cloned);
+                let mut scan = *budget;
+                if rec
+                    .iter()
+                    .any(|(_, v)| Self::contains_closure(v, depth + 1, &mut scan))
+                {
+                    match Arc::make_mut(rec) {
+                        crate::data::RecordData::Small(v) => {
+                            for (_, val) in v {
+                                Self::strip_rec_group(val, self_arc, depth + 1, budget);
+                            }
+                        }
+                        crate::data::RecordData::Large(m) => {
+                            for val in m.values_mut() {
+                                Self::strip_rec_group(val, self_arc, depth + 1, budget);
+                            }
+                        }
+                    }
                 }
-                *data = Data::record(map);
             }
             Data::Map(entries) => {
-                let mut map = alloc::collections::BTreeMap::new();
-                for (k, v) in entries.iter() {
-                    let mut kc = k.clone();
-                    let mut vc = v.clone();
-                    Self::strip_rec_group(&mut kc, self_arc, depth + 1, budget);
-                    Self::strip_rec_group(&mut vc, self_arc, depth + 1, budget);
-                    map.insert(kc, vc);
+                let mut scan = *budget;
+                let key_has = entries
+                    .iter()
+                    .any(|(k, _)| Self::contains_closure(k, depth + 1, &mut scan));
+                let val_has = entries
+                    .iter()
+                    .any(|(_, v)| Self::contains_closure(v, depth + 1, &mut scan));
+                if key_has {
+                    let mut map = alloc::collections::BTreeMap::new();
+                    for (k, v) in entries.iter() {
+                        let mut kc = k.clone();
+                        let mut vc = v.clone();
+                        Self::strip_rec_group(&mut kc, self_arc, depth + 1, budget);
+                        Self::strip_rec_group(&mut vc, self_arc, depth + 1, budget);
+                        map.insert(kc, vc);
+                    }
+                    *data = Data::map(map);
+                } else if val_has {
+                    for v in entries.make_mut().values_mut() {
+                        Self::strip_rec_group(v, self_arc, depth + 1, budget);
+                    }
                 }
-                *data = Data::map(map);
             }
             Data::Set(items) => {
-                let mut set = alloc::collections::BTreeSet::new();
-                for item in items.iter() {
-                    let mut ic = item.clone();
-                    Self::strip_rec_group(&mut ic, self_arc, depth + 1, budget);
-                    set.insert(ic);
+                let mut scan = *budget;
+                if items
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    let mut set = alloc::collections::BTreeSet::new();
+                    for item in items.iter() {
+                        let mut ic = item.clone();
+                        Self::strip_rec_group(&mut ic, self_arc, depth + 1, budget);
+                        set.insert(ic);
+                    }
+                    *data = Data::set(set);
                 }
-                *data = Data::set(set);
             }
             Data::PartialBuiltin(pb) => {
-                let mut args = pb.0.args.clone();
-                for item in &mut args {
-                    Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                let mut scan = *budget;
+                if pb
+                    .0
+                    .args
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    for item in &mut Arc::make_mut(&mut pb.0).args {
+                        Self::strip_rec_group(item, self_arc, depth + 1, budget);
+                    }
                 }
-                *data = Data::partial_builtin(pb.0.builtin, args);
             }
             _ => {}
         }
@@ -160,9 +255,14 @@ impl RecGroup {
     /// so the caller keeps the group alive for as long as the closure remains
     /// reachable.
     pub fn load_with_owner(self_arc: &Arc<RecGroup>, slot: usize) -> Option<Data> {
-        let mut data = lock_unpoisoned(&self_arc.slots)[slot].clone()?;
-        let mut budget = 16_384usize;
-        Self::retain_rec_group_in_data(&mut data, self_arc, 0, &mut budget);
+        let mut data = lock_unpoisoned(&self_arc.slots)
+            .get(slot)
+            .and_then(|opt| opt.clone())?;
+        let mut scan_budget = 16_384usize;
+        if Self::contains_closure(&data, 0, &mut scan_budget) {
+            let mut budget = 16_384usize;
+            Self::retain_rec_group_in_data(&mut data, self_arc, 0, &mut budget);
+        }
         Some(data)
     }
 
@@ -184,59 +284,113 @@ impl RecGroup {
                 }
             }
             Data::Label(lbl) => {
-                let mut inner = lbl.1.clone();
-                Self::retain_rec_group_in_data(&mut inner, self_arc, depth + 1, budget);
-                *data = Data::label(lbl.0.clone(), inner);
+                let mut scan = *budget;
+                if Self::contains_closure(&lbl.1, depth + 1, &mut scan) {
+                    Self::retain_rec_group_in_data(lbl.payload_mut(), self_arc, depth + 1, budget);
+                }
             }
             Data::Tuple(elems) => {
-                let mut v = elems.to_vec();
-                for item in &mut v {
-                    Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                let mut scan = *budget;
+                if elems
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    for item in Arc::make_mut(&mut elems.0) {
+                        Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                    }
                 }
-                *data = Data::tuple(v);
             }
             Data::List(items) => {
-                let mut v = items.to_vec();
-                for item in &mut v {
-                    Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                let mut scan = *budget;
+                if items
+                    .as_slice()
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    if let Some(slice) = items.as_mut_slice_if_unique() {
+                        for item in slice {
+                            Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                        }
+                    } else {
+                        let mut v = items.to_vec();
+                        for item in &mut v {
+                            Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                        }
+                        *data = Data::list(v);
+                    }
                 }
-                *data = Data::list(v);
             }
             Data::Record(rec) => {
-                let mut map = alloc::collections::BTreeMap::new();
-                for (k, v) in rec.iter() {
-                    let mut cloned = v.clone();
-                    Self::retain_rec_group_in_data(&mut cloned, self_arc, depth + 1, budget);
-                    map.insert(k.clone(), cloned);
+                let mut scan = *budget;
+                if rec
+                    .iter()
+                    .any(|(_, v)| Self::contains_closure(v, depth + 1, &mut scan))
+                {
+                    match Arc::make_mut(rec) {
+                        crate::data::RecordData::Small(v) => {
+                            for (_, val) in v {
+                                Self::retain_rec_group_in_data(val, self_arc, depth + 1, budget);
+                            }
+                        }
+                        crate::data::RecordData::Large(m) => {
+                            for val in m.values_mut() {
+                                Self::retain_rec_group_in_data(val, self_arc, depth + 1, budget);
+                            }
+                        }
+                    }
                 }
-                *data = Data::record(map);
             }
             Data::Map(entries) => {
-                let mut map = alloc::collections::BTreeMap::new();
-                for (k, v) in entries.iter() {
-                    let mut kc = k.clone();
-                    let mut vc = v.clone();
-                    Self::retain_rec_group_in_data(&mut kc, self_arc, depth + 1, budget);
-                    Self::retain_rec_group_in_data(&mut vc, self_arc, depth + 1, budget);
-                    map.insert(kc, vc);
+                let mut scan = *budget;
+                let key_has = entries
+                    .iter()
+                    .any(|(k, _)| Self::contains_closure(k, depth + 1, &mut scan));
+                let val_has = entries
+                    .iter()
+                    .any(|(_, v)| Self::contains_closure(v, depth + 1, &mut scan));
+                if key_has {
+                    let mut map = alloc::collections::BTreeMap::new();
+                    for (k, v) in entries.iter() {
+                        let mut kc = k.clone();
+                        let mut vc = v.clone();
+                        Self::retain_rec_group_in_data(&mut kc, self_arc, depth + 1, budget);
+                        Self::retain_rec_group_in_data(&mut vc, self_arc, depth + 1, budget);
+                        map.insert(kc, vc);
+                    }
+                    *data = Data::map(map);
+                } else if val_has {
+                    for v in entries.make_mut().values_mut() {
+                        Self::retain_rec_group_in_data(v, self_arc, depth + 1, budget);
+                    }
                 }
-                *data = Data::map(map);
             }
             Data::Set(items) => {
-                let mut set = alloc::collections::BTreeSet::new();
-                for item in items.iter() {
-                    let mut ic = item.clone();
-                    Self::retain_rec_group_in_data(&mut ic, self_arc, depth + 1, budget);
-                    set.insert(ic);
+                let mut scan = *budget;
+                if items
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    let mut set = alloc::collections::BTreeSet::new();
+                    for item in items.iter() {
+                        let mut ic = item.clone();
+                        Self::retain_rec_group_in_data(&mut ic, self_arc, depth + 1, budget);
+                        set.insert(ic);
+                    }
+                    *data = Data::set(set);
                 }
-                *data = Data::set(set);
             }
             Data::PartialBuiltin(pb) => {
-                let mut args = pb.0.args.clone();
-                for item in &mut args {
-                    Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                let mut scan = *budget;
+                if pb
+                    .0
+                    .args
+                    .iter()
+                    .any(|item| Self::contains_closure(item, depth + 1, &mut scan))
+                {
+                    for item in &mut Arc::make_mut(&mut pb.0).args {
+                        Self::retain_rec_group_in_data(item, self_arc, depth + 1, budget);
+                    }
                 }
-                *data = Data::partial_builtin(pb.0.builtin, args);
             }
             _ => {}
         }

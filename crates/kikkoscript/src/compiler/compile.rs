@@ -108,6 +108,7 @@ impl ConstKey {
 
 /// Compiler is a bytecode generator that walks an SST and produces
 /// verified fixed-width bytecode with Vaporization-safe peephole fusion.
+#[derive(Debug)]
 pub struct Compiler {
     /// The previous compiler (when compiling nested scopes).
     enclosing: Option<Box<Compiler>>,
@@ -132,10 +133,10 @@ pub struct Compiler {
     sym_visit_count: usize,
     /// Span keys `(source_ptr, offset, len)` of `Lit::Decimal` literals that
     /// type-inference constrained to `Ty::Float` (all others lower to exact `Rat`).
-    decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
+    decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
     /// Statically verified closed/nominal record field slots (`span_key -> slot`)
     /// for guarded `FieldAt` / `LoadFieldAt` emission.
-    field_slots: Arc<HashMap<(usize, usize, usize), u16>>,
+    field_slots: Arc<HashMap<crate::common::span::SpanKey, u16>>,
 }
 
 impl Compiler {
@@ -151,7 +152,7 @@ impl Compiler {
     pub fn compile_with_float_spans(
         tree: Spanned<SST>,
         scope: Scope,
-        decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
+        decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
     ) -> Result<Arc<Lambda>, Syntax> {
         Self::compile_with_hints(tree, scope, decimal_float_spans, Arc::new(HashMap::new()))
     }
@@ -159,8 +160,8 @@ impl Compiler {
     pub fn compile_with_hints(
         mut tree: Spanned<SST>,
         scope: Scope,
-        decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
-        field_slots: Arc<HashMap<(usize, usize, usize), u16>>,
+        decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
+        field_slots: Arc<HashMap<crate::common::span::SpanKey, u16>>,
     ) -> Result<Arc<Lambda>, Syntax> {
         uncurry_sst(&mut tree);
         let mut compiler = Compiler::base_with_hints(scope, decimal_float_spans, field_slots)?;
@@ -181,8 +182,8 @@ impl Compiler {
     /// Construct a new `Compiler`.
     fn base_with_hints(
         scope: Scope,
-        decimal_float_spans: Arc<HashSet<(usize, usize, usize)>>,
-        field_slots: Arc<HashMap<(usize, usize, usize), u16>>,
+        decimal_float_spans: Arc<HashSet<crate::common::span::SpanKey>>,
+        field_slots: Arc<HashMap<crate::common::span::SpanKey, u16>>,
     ) -> Result<Compiler, Syntax> {
         let decls = scope.locals.len();
         let _ = checked_u16(decls, "Local variable count", None)?;
@@ -456,7 +457,7 @@ impl Compiler {
 
     /// Takes a `Lit` leaf and produces bytecode to load the constant.
     fn lit(&mut self, lit: Lit) -> Result<(), Syntax> {
-        let idx = self.intern_const(lit.to_data())?;
+        let idx = self.intern_const(lit.into_data())?;
         self.code_buf.push(IrOp::Con(idx));
         Ok(())
     }
@@ -472,7 +473,7 @@ impl Compiler {
                     Data::rat(pair.0)
                 }
             }
-            other => other.clone().to_data(),
+            other => other.clone().into_data(),
         };
         let idx = self.intern_const(data)?;
         self.code_buf.push(IrOp::Con(idx));
@@ -893,12 +894,16 @@ impl Compiler {
             }
             Pattern::List { head, rest } => {
                 let head_len = checked_u16(head.len(), "List pattern length", Some(&pattern.span))?;
-                let exact = rest.is_none();
+                let len_match = if rest.is_none() {
+                    crate::compiler::peephole::ListLenMatch::Exact
+                } else {
+                    crate::compiler::peephole::ListLenMatch::AtLeast
+                };
                 let fail_lbl = self.code_buf.new_label();
                 let ok_lbl = self.code_buf.new_label();
                 self.code_buf.push(IrOp::Copy);
                 self.code_buf
-                    .push(IrOp::TryListLen(head_len, exact, fail_lbl));
+                    .push(IrOp::TryListLen(head_len, len_match, fail_lbl));
                 self.code_buf.push(IrOp::Del);
                 self.code_buf.push(IrOp::Jump(ok_lbl));
                 self.code_buf.bind_label(fail_lbl);
@@ -987,9 +992,13 @@ impl Compiler {
             }
             Pattern::List { head, rest } => {
                 let head_len = checked_u16(head.len(), "List pattern length", Some(&pattern.span))?;
-                let exact = rest.is_none();
+                let len_match = if rest.is_none() {
+                    crate::compiler::peephole::ListLenMatch::Exact
+                } else {
+                    crate::compiler::peephole::ListLenMatch::AtLeast
+                };
                 self.code_buf
-                    .push(IrOp::TryListLen(head_len, exact, fail_label));
+                    .push(IrOp::TryListLen(head_len, len_match, fail_label));
 
                 let inner_fail = self.code_buf.new_label();
                 let mut has_inner = false;

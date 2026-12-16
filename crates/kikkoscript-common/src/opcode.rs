@@ -2,7 +2,8 @@
 /// Under the hood, it's just a byte.
 /// This allows non-opcode bytes to be inserted in bytecode streams.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Opcode {
     /// Load a constant.
     Con = 0,
@@ -184,15 +185,16 @@ pub enum Opcode {
     Noop = 76,
 }
 
-impl Opcode {
-    /// Convert a raw byte to an opcode.
-    /// Panics if the byte does not correspond to a valid opcode.
-    #[inline]
-    pub fn from_byte(byte: u8) -> Opcode {
-        Opcode::from_byte_safe(byte)
-            .unwrap_or_else(|| panic!("invalid opcode byte: {}", byte))
-    }
+impl TryFrom<u8> for Opcode {
+    type Error = crate::error::InvalidOpcodeError;
 
+    #[inline]
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+        Opcode::from_byte_safe(byte).ok_or(crate::error::InvalidOpcodeError(byte))
+    }
+}
+
+impl Opcode {
     /// Convert a raw byte to an opcode safely, returning `None` if out of range.
     #[inline]
     pub fn from_byte_safe(byte: u8) -> Option<Opcode> {

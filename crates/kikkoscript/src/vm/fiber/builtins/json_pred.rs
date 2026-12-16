@@ -33,7 +33,7 @@ impl Fiber {
                     Err(super::super::json::JsonError::Syntax(msg)) => {
                         self.charge_work_steps(s.len())?;
                         self.charge_bytes(msg.len())?;
-                        Ok(Data::label("Err", Data::string(msg)))
+                        Ok(Data::label("Err", Data::string(*msg)))
                     }
                     Err(super::super::json::JsonError::MemoryLimit(limit)) => {
                         if let Some(budget) = self.memory_budget {

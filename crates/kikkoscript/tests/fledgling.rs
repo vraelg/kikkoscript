@@ -785,6 +785,7 @@ say "b"
     let mut out = Vec::new();
     run_with_handler(closure, |mut eff| {
         kernel::handle_io(&mut eff, &mut out)
+            .map(|r| r.map_err(|e| e.to_string()))
             .unwrap_or_else(|| Err(format!("Unhandled effect `{}`", eff.name())))
     })
     .unwrap();

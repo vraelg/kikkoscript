@@ -485,7 +485,8 @@ where
         | Ty::Union(_)
         | Ty::Never
         | Ty::Neg(_)
-        | Ty::Intersection(_) => None,
+        | Ty::Intersection(_)
+        | _ => None,
     }
 }
 

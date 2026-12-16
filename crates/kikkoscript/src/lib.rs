@@ -106,9 +106,14 @@ pub use common::{
     closure::Closure,
     data::{Bytes, FloatArray, HostFnHandle, RecordData, UserDataHandle},
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
+    error::{
+        BytecodeError, InvalidOpcodeError, ModuleLoadError, RegexCompileError, VerifyError,
+    },
     lambda::Lambda,
+    module::PackageEntry,
     rat::Rat,
-    span::{MacroOrigin, Span},
+    regex::{ParseError, ParseErrorKind, RegexRuntimeError, TraceEvent, TraceEventKind},
+    span::{MacroOrigin, Span, SpanKey},
     ty::{EffectRow, EffectTag, FieldRow, InferredType, Scheme, Ty, VarKind},
     Data, EffectType, Inject, Module, Source,
 };
@@ -118,10 +123,9 @@ pub use compiler::{
     compile_source,
     compile_source_checked,
     interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface},
-    syntax::Syntax,
+    syntax::{Note, Syntax},
     typecheck_module_tree,
     typecheck_source,
-    // TODO:
     Compiler,
     Desugarer,
     Expander,
@@ -135,11 +139,13 @@ pub use compiler::{
 };
 pub use format::{escape_kk_string, format_kk_string_literal, format_source};
 pub use host::{
-    Edition, EffectEvent, EffectTrace, Host, HostBytecode, HostError, HostModule,
-    SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES, SANDBOX_MEMORY_BUDGET,
+    Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, Host, HostBytecode,
+    HostError, HostModule, TypeMismatchError, SANDBOX_MAX_FRAMES, SANDBOX_MAX_READ_BYTES,
+    SANDBOX_MEMORY_BUDGET,
 };
 #[cfg(feature = "std")]
-pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver};
+pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver, TermError};
+pub use kernel::KernelError;
 pub use docgen::{
     extract_module_doc, extract_module_doc_in_module, render_module_markdown,
     render_package_markdown, ModuleDoc,
@@ -164,7 +170,7 @@ pub use prelude::{
 };
 pub use session::{Session, SessionError};
 pub use vm::{
-    fiber::{Fiber, ResumeSignal, Step},
+    fiber::{json::JsonError, Fiber, ResumeSignal, Step},
     trace::Trace,
 };
 
@@ -220,3 +226,34 @@ where
     let mut fiber = Fiber::init(closure);
     fiber.eval_with_handler(handler)
 }
+
+#[cfg(feature = "std")]
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
+    const fn assert_error<T: core::error::Error + Send + Sync + 'static>() {}
+
+    assert_send::<Fiber>();
+    assert_send::<Session>();
+    assert_send_sync::<HostBytecode>();
+    assert_send_sync::<Edition>();
+    assert_send_sync::<ModuleInterface>();
+    assert_send_sync::<CompiledModule>();
+
+    assert_error::<Syntax>();
+    assert_error::<Trace>();
+    assert_error::<HostError>();
+    assert_error::<SessionError>();
+    assert_error::<EditionError>();
+    assert_error::<KernelError>();
+    assert_error::<TermError>();
+    assert_error::<vm::fiber::json::JsonError>();
+
+    assert!(core::mem::size_of::<Syntax>() <= 8);
+    assert!(core::mem::size_of::<Trace>() <= 8);
+    assert!(core::mem::size_of::<HostError>() <= 16);
+    assert!(core::mem::size_of::<SessionError>() <= 16);
+    assert!(core::mem::size_of::<EditionError>() <= 8);
+    assert!(core::mem::size_of::<KernelError>() <= 8);
+    assert!(core::mem::size_of::<TermError>() <= 8);
+};

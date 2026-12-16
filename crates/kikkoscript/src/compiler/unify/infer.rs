@@ -1195,10 +1195,10 @@ impl Unifier {
                 self.level += 1;
             }
             self.push_ann_scope(HashMap::new());
-            let (ann_ty, explicit_bounds) = match ty_ann {
+            let (ann_spec, explicit_bounds) = match ty_ann {
                 Some(ann) => {
                     let (t, bounds) = self.resolve_maybe_constrained_type(ann)?;
-                    (Some(t), bounds)
+                    (Some((t, ann)), bounds)
                 }
                 None => (None, Vec::new()),
             };
@@ -1230,8 +1230,9 @@ impl Unifier {
             self.wanted_stack.push(Vec::new());
 
             let placeholder = if is_self_rec {
-                let v = ann_ty
-                    .clone()
+                let v = ann_spec
+                    .as_ref()
+                    .map(|(t, _)| t.clone())
                     .unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
                 self.env.insert(sym, Scheme::mono(v.clone()));
                 Some(v)
@@ -1239,32 +1240,34 @@ impl Unifier {
                 None
             };
 
-            let bidirectional_union = ann_ty.as_ref().is_some_and(|t| {
-                self.ty_needs_bidirectional(t)
-                    || (matches!(self.prune_ty(t), Ty::Int | Ty::Bool | Ty::String)
-                        && matches!(
-                            &expr.item,
-                            SST::Base(
-                                Base::Block(_) | Base::If(..) | Base::Match(..) | Base::List(_)
-                            ) | SST::ScopedHandle(_)
-                                | SST::ScopedRestart(_)
-                        ))
-            });
+            let bidirectional_target: Option<(Ty, &Spanned<TypeExpr>)> =
+                ann_spec.as_ref().and_then(|(t, ann)| {
+                    let needs = self.ty_needs_bidirectional(t)
+                        || (matches!(self.prune_ty(t), Ty::Int | Ty::Bool | Ty::String)
+                            && matches!(
+                                &expr.item,
+                                SST::Base(
+                                    Base::Block(_)
+                                        | Base::If(..)
+                                        | Base::Match(..)
+                                        | Base::List(_)
+                                ) | SST::ScopedHandle(_)
+                                    | SST::ScopedRestart(_)
+                            ));
+                    needs.then(|| (t.clone(), *ann))
+                });
 
             // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
             let infer_rhs_res: Result<(Ty, Option<super::ModuleExports>), Syntax> =
-                if bidirectional_union {
-                    let target_ann = ann_ty.clone().unwrap();
+                if let Some((target_ann, ann)) = bidirectional_target.as_ref() {
                     let prev_spans = self.pending_inter_arm_spans.take();
-                    if let Some(ann) = ty_ann {
-                        if let TypeExpr::Intersection(arm_exprs) = &ann.item {
-                            self.pending_inter_arm_spans =
-                                Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
-                        }
+                    if let TypeExpr::Intersection(arm_exprs) = &ann.item {
+                        self.pending_inter_arm_spans =
+                            Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
                     }
                     let res = self
-                        .check_expr(expr, &target_ann, eff)
-                        .map(|()| (target_ann, None));
+                        .check_expr(expr, target_ann, eff)
+                        .map(|()| (target_ann.clone(), None));
                     self.pending_inter_arm_spans = prev_spans;
                     res
                 } else {
@@ -1295,13 +1298,13 @@ impl Unifier {
             let rhs_wanted = self.wanted_stack.pop().unwrap_or_default();
 
             let unify_res: Result<Ty, Syntax> = (|| {
-                let final_ty = if !bidirectional_union {
-                    if let Some(ann) = ann_ty {
+                let final_ty = if bidirectional_target.is_none() {
+                    if let Some((ann, ann_node)) = ann_spec {
                         if self.ty_needs_bidirectional(&rhs_ty) {
-                            self.check_subtype(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                            self.check_subtype(&rhs_ty, &ann, &ann_node.span)?;
                             ann
                         } else {
-                            self.unify(&rhs_ty, &ann, &ty_ann.unwrap().span)?;
+                            self.unify(&rhs_ty, &ann, &ann_node.span)?;
                             ann
                         }
                     } else {

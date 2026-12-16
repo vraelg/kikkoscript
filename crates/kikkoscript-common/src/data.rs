@@ -85,41 +85,50 @@ impl Drop for PartialBuiltin {
     }
 }
 
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub type VmContinuationBox = Box<dyn Any + Send>;
+#[cfg(not(feature = "std"))]
+#[doc(hidden)]
+pub type VmContinuationBox = Box<dyn Any>;
+
 /// Inner storage for [`ContinuationHandle`], pairing the one-shot slot with a
 /// deterministic monotonic ID so `Ord` never depends on ASLR heap addresses.
-#[cfg(feature = "std")]
-pub struct ContinuationInner {
+struct ContinuationInner {
     id: u64,
-    pub slot: Lock<Option<Box<dyn Any + Send>>>,
+    slot: Lock<Option<VmContinuationBox>>,
 }
 
-/// Inner storage for [`ContinuationHandle`] in single-threaded `no_std`.
-#[cfg(not(feature = "std"))]
-pub struct ContinuationInner {
-    id: u64,
-    pub slot: Lock<Option<Box<dyn Any>>>,
+impl Debug for ContinuationInner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.debug_struct("ContinuationInner")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Opaque handle to a one-shot delimited continuation captured by an
 /// in-language `handle` block (downcast inside `Fiber`).
 #[derive(Clone)]
-pub struct ContinuationHandle(pub Arc<ContinuationInner>);
+pub struct ContinuationHandle(Arc<ContinuationInner>);
 
 impl ContinuationHandle {
-    #[cfg(feature = "std")]
-    pub fn new(value: Box<dyn Any + Send>) -> Self {
+    #[doc(hidden)]
+    pub fn from_vm_box(value: VmContinuationBox) -> Self {
         ContinuationHandle(Arc::new(ContinuationInner {
             id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
             slot: Lock::new(Some(value)),
         }))
     }
 
-    #[cfg(not(feature = "std"))]
-    pub fn new(value: Box<dyn Any>) -> Self {
-        ContinuationHandle(Arc::new(ContinuationInner {
-            id: NEXT_HANDLE_ID.fetch_add(1, AtomicOrdering::Relaxed),
-            slot: Lock::new(Some(value)),
-        }))
+    #[doc(hidden)]
+    pub fn take_vm_box(&self) -> Option<VmContinuationBox> {
+        crate::sync::lock_unpoisoned(&self.0.slot).take()
+    }
+
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 
     #[inline]
@@ -160,6 +169,15 @@ pub struct UserDataInner {
     id: u64,
     type_name: &'static str,
     value: Box<dyn Any + Send + Sync>,
+}
+
+impl Debug for UserDataInner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.debug_struct("UserDataInner")
+            .field("id", &self.id)
+            .field("type_name", &self.type_name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Safe, opaque, `Send + Sync` handle to an arbitrary Rust value (`DBPool`,
@@ -228,6 +246,16 @@ pub struct HostFnInner {
     name: String,
     is_pure: bool,
     func: Box<dyn Fn(Data) -> core::result::Result<Data, String> + Send + Sync>,
+}
+
+impl Debug for HostFnInner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.debug_struct("HostFnInner")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("is_pure", &self.is_pure)
+            .finish_non_exhaustive()
+    }
 }
 
 /// First-class native Rust function callable directly inline from KikkoScript
@@ -449,9 +477,9 @@ impl RecordData {
         }
     }
 
-    /// Returns a sorted iterator over `&String` field names.
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.iter().map(|(k, _)| k)
+    /// Returns a sorted iterator over `&str` field names.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.iter().map(|(k, _)| k.as_str())
     }
 
     /// Returns a new [`RecordData`] containing every field of `self` whose key
@@ -490,6 +518,7 @@ impl RecordData {
 }
 
 /// Deterministic sorted iterator over [`RecordData`] entries.
+#[derive(Debug)]
 pub enum RecordIter<'a> {
     Small(core::slice::Iter<'a, (String, Data)>),
     Large(alloc::collections::btree_map::Iter<'a, String, Data>),
@@ -1196,6 +1225,17 @@ impl ListSlice {
             self.offset = 0;
         }
     }
+
+    /// Returns a mutable slice view when this list is uniquely owned at offset
+    /// `0`, allowing in-place element updates without cloning.
+    #[inline]
+    pub fn as_mut_slice_if_unique(&mut self) -> Option<&mut [Data]> {
+        if self.offset == 0 && Arc::strong_count(&self.data) == 1 {
+            Some(Arc::make_mut(&mut self.data).as_mut_slice())
+        } else {
+            None
+        }
+    }
 }
 
 impl Deref for ListSlice {
@@ -1367,6 +1407,41 @@ impl SharedMap {
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, key: &Data) -> Option<&Data> {
+        self.0.get(key)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &Data) -> bool {
+        self.0.contains_key(key)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> alloc::collections::btree_map::Iter<'_, Data, Data> {
+        self.0.iter()
+    }
+
+    #[inline]
+    pub fn keys(&self) -> alloc::collections::btree_map::Keys<'_, Data, Data> {
+        self.0.keys()
+    }
+
+    #[inline]
+    pub fn values(&self) -> alloc::collections::btree_map::Values<'_, Data, Data> {
+        self.0.values()
+    }
+
+    #[inline]
     pub fn make_mut(&mut self) -> &mut BTreeMap<Data, Data> {
         Arc::make_mut(&mut self.0)
     }
@@ -1377,14 +1452,6 @@ impl SharedMap {
         } else {
             (*self.0).clone()
         }
-    }
-}
-
-impl Deref for SharedMap {
-    type Target = BTreeMap<Data, Data>;
-    #[inline]
-    fn deref(&self) -> &BTreeMap<Data, Data> {
-        &self.0
     }
 }
 
@@ -1429,6 +1496,26 @@ impl SharedSet {
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, value: &Data) -> bool {
+        self.0.contains(value)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> alloc::collections::btree_set::Iter<'_, Data> {
+        self.0.iter()
+    }
+
+    #[inline]
     pub fn make_mut(&mut self) -> &mut BTreeSet<Data> {
         Arc::make_mut(&mut self.0)
     }
@@ -1439,14 +1526,6 @@ impl SharedSet {
         } else {
             (*self.0).clone()
         }
-    }
-}
-
-impl Deref for SharedSet {
-    type Target = BTreeSet<Data>;
-    #[inline]
-    fn deref(&self) -> &BTreeSet<Data> {
-        &self.0
     }
 }
 
@@ -1477,6 +1556,11 @@ impl LabelBox {
         LabelBox {
             inner: Box::new((name, payload)),
         }
+    }
+
+    #[inline]
+    pub fn payload_mut(&mut self) -> &mut Data {
+        &mut self.inner.1
     }
 
     pub fn into_parts(mut self) -> (String, Data) {
@@ -1605,6 +1689,7 @@ pub fn drain_drop_stack(mut stack: Vec<Data>) {
 /// every `Data` value compact (`<= 24` bytes in 100% `#![forbid(unsafe_code)]`
 /// Rust) with O(1) cloning and iterative stack-safe `Eq`, `Ord`, `Display`, and
 /// `Drop`.
+#[non_exhaustive]
 #[derive(Clone)]
 pub enum Data {
     // KikkoScript Data (Atomic)
@@ -1655,7 +1740,7 @@ pub enum Data {
 
     /// Callable bound to `has-restart` inside a `handle` arm; checks whether a
     /// named restart is active on the live stack.
-    RestartChecker(Arc<Vec<String>>),
+    RestartChecker(Arc<[String]>),
 
     /// Callable bound to `decline` inside a `handle` arm; forwards the active
     /// effect/condition (preserving its live restarts) to enclosing handlers.
@@ -2384,7 +2469,7 @@ impl Data {
                             Ordering::Equal
                         }
                         (Data::Effect(a), Data::Effect(b)) => {
-                            a.0 .0.cmp(&b.0 .0).then_with(|| a.1.cmp(&b.1))
+                            a.0.raw().cmp(&b.0.raw()).then_with(|| a.1.cmp(&b.1))
                         }
                         (Data::Builtin(a), Data::Builtin(b)) => a.cmp(b),
                         (Data::PartialBuiltin(a), Data::PartialBuiltin(b)) => {
@@ -2467,7 +2552,7 @@ impl Data {
                                         return Err(());
                                     }
                                 }
-                                a.as_slice().cmp(b.as_slice())
+                                a.as_ref().cmp(b.as_ref())
                             }
                         }
                         (Data::UserData(a), Data::UserData(b)) => a.cmp(b),
@@ -2809,7 +2894,7 @@ impl Debug for Data {
                     }
                     write!(f, "])")
                 }
-                Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0 .0, eff.1),
+                Data::Effect(eff) => write!(f, "Effect({}, {:?})", eff.0.raw(), eff.1),
                 Data::Continuation(_) => write!(f, "Continuation(...)"),
                 Data::RestartInvoker(_) => write!(f, "RestartInvoker(...)"),
                 Data::RestartChecker(r) => write!(f, "RestartChecker({:?})", r),
@@ -2931,7 +3016,7 @@ mod tests {
         }
         assert!(matches!(rec, RecordData::Large(_)));
         assert_eq!(rec.len(), 18);
-        let keys: Vec<String> = rec.keys().cloned().collect();
+        let keys: Vec<String> = rec.keys().map(String::from).collect();
         let expected_keys: Vec<String> = expected.keys().cloned().collect();
         assert_eq!(keys, expected_keys);
         assert_eq!(rec, RecordData::Large(expected));

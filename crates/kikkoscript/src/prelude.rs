@@ -1393,7 +1393,7 @@ pub(crate) fn check_source_with_full_options(
     global_names: &[String],
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
-) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>), Syntax> {
     let user_tokens = Lexer::lex(source)?;
     let std_needs = if use_prelude {
         tokens_std_needs(&user_tokens)
@@ -1502,7 +1502,7 @@ pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::ty::Sc
 /// the inferred type and any `Lit::Decimal` span keys resolved to `Ty::Float`.
 pub(crate) fn typecheck_with_prelude_and_floats(
     source: Arc<Source>,
-) -> Result<(InferredType, HashSet<(usize, usize, usize)>), Syntax> {
+) -> Result<(InferredType, HashSet<crate::common::span::SpanKey>), Syntax> {
     check_source_with_full_options(source, true, true, &[], &BTreeMap::new(), &BTreeMap::new())
 }
 
