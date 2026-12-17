@@ -576,7 +576,9 @@ impl Unifier {
                 }
                 Ok(())
             }
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+            (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                if self.named_types_match(&n1, &n2) && a1.len() == a2.len() =>
+            {
                 let variances = self.adt_param_variances(&n1);
                 for ((x, y), var) in a1.iter().zip(a2.iter()).zip(variances) {
                     match var {
@@ -616,11 +618,15 @@ impl Unifier {
     /// Prevents the textbook soundness hole where `type Sink a = | Sink (a -> Int)`
     /// would falsely treat `Sink Int` as a subtype of `Sink (Int | String)`.
     fn adt_param_variances(&self, adt_name: &str) -> Vec<Variance> {
+        let target_key = self
+            .lookup_canonical_type_def(adt_name)
+            .map(|d| d.qualified_name().to_string())
+            .unwrap_or_else(|| adt_name.to_string());
         let mut table: HashMap<String, Vec<Variance>> = HashMap::new();
-        for (name, def) in &self.scopes.type_defs {
+        for (qname, def) in &self.scopes.canonical_type_defs {
             match def {
                 TypeDef::Adt(adt) => {
-                    table.insert(name.clone(), vec![Variance::Bivariant; adt.param_count]);
+                    table.insert(qname.clone(), vec![Variance::Bivariant; adt.param_count]);
                 }
                 TypeDef::Alias {
                     param_count,
@@ -632,10 +638,10 @@ impl Unifier {
                     is_opaque: true,
                     ..
                 } => {
-                    table.insert(name.clone(), vec![Variance::Bivariant; *param_count]);
+                    table.insert(qname.clone(), vec![Variance::Bivariant; *param_count]);
                 }
                 TypeDef::Record(rec) if rec.is_opaque => {
-                    table.insert(name.clone(), vec![Variance::Bivariant; rec.param_count]);
+                    table.insert(qname.clone(), vec![Variance::Bivariant; rec.param_count]);
                 }
                 _ => {}
             }
@@ -643,7 +649,7 @@ impl Unifier {
         let max_iters = table.len().saturating_mul(4).saturating_add(4);
         for _ in 0..max_iters {
             let mut changed = false;
-            for (name, def) in &self.scopes.type_defs {
+            for (qname, def) in &self.scopes.canonical_type_defs {
                 let next = match def {
                     TypeDef::Adt(adt) => {
                         let mut v = vec![Variance::Bivariant; adt.param_count];
@@ -705,8 +711,8 @@ impl Unifier {
                     }
                     _ => continue,
                 };
-                if table.get(name) != Some(&next) {
-                    table.insert(name.clone(), next);
+                if table.get(qname) != Some(&next) {
+                    table.insert(qname.clone(), next);
                     changed = true;
                 }
             }
@@ -714,7 +720,7 @@ impl Unifier {
                 break;
             }
         }
-        table.remove(adt_name).unwrap_or_default()
+        table.remove(&target_key).unwrap_or_default()
     }
 
     fn collect_portable_type_expr_variance(
@@ -786,11 +792,16 @@ impl Unifier {
                 );
                 self.collect_portable_type_expr_variance(ret, polarity, table, out, depth + 1);
             }
-            PortableTypeExpr::Named(name, args) => match self.scopes.type_defs.get(name) {
-                Some(TypeDef::Adt(_))
-                | Some(TypeDef::Alias { is_opaque: true, .. })
-                | Some(TypeDef::Contract { is_opaque: true, .. }) => {
-                    if let Some(vars) = table.get(name) {
+            PortableTypeExpr::Named(name, args) => match self
+                .scopes
+                .canonical_type_defs
+                .get(name)
+                .or_else(|| self.scopes.type_defs.get(name))
+            {
+                Some(def @ TypeDef::Adt(_))
+                | Some(def @ TypeDef::Alias { is_opaque: true, .. })
+                | Some(def @ TypeDef::Contract { is_opaque: true, .. }) => {
+                    if let Some(vars) = table.get(def.qualified_name()) {
                         for (arg, &v) in args.iter().zip(vars.iter()) {
                             let composed = Variance::compose(polarity, v);
                             if composed != Variance::Bivariant {
@@ -806,7 +817,7 @@ impl Unifier {
                     }
                 }
                 Some(TypeDef::Record(rec)) if rec.is_opaque => {
-                    if let Some(vars) = table.get(name) {
+                    if let Some(vars) = table.get(&rec.qualified_name) {
                         for (arg, &v) in args.iter().zip(vars.iter()) {
                             let composed = Variance::compose(polarity, v);
                             if composed != Variance::Bivariant {

@@ -1,3 +1,4 @@
+use alloc::sync::Weak;
 use core::{any::type_name, error::Error, fmt};
 #[cfg(feature = "std")]
 use std::io;
@@ -171,9 +172,31 @@ pub struct EffectEvent {
 /// [`HostModule::with_fn`], or [`HostModule::with_raw_fn`] execute inline
 /// outside the algebraic effect log and are **not** captured in `EffectTrace`.
 /// See the `# Determinism & Replay Safety` section on [`Host::with_fn`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct EffectTrace {
     pub events: Vec<EffectEvent>,
+    /// Weak handles to frozen `UpvalueCell`s allocated when snapshotting
+    /// `EffectEvent.payload` / `EffectEvent.response`, allowing [`Drop`] to
+    /// break isolated cyclic `mut` closure cycles deterministically.
+    pub(super) frozen_upvalues: Vec<Weak<crate::common::UpvalueCell>>,
+}
+
+impl PartialEq for EffectTrace {
+    fn eq(&self, other: &Self) -> bool {
+        self.events == other.events
+    }
+}
+
+impl Drop for EffectTrace {
+    fn drop(&mut self) {
+        if self.frozen_upvalues.is_empty() {
+            return;
+        }
+        self.events.clear();
+        crate::vm::fiber::reclaim_isolated_upvalue_cycles(core::mem::take(
+            &mut self.frozen_upvalues,
+        ));
+    }
 }
 
 

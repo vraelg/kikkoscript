@@ -126,7 +126,9 @@ impl Unifier {
             (Ty::Record(r1), Ty::Record(r2)) => self.unify_field_row(&r1, &r2, false, span),
             (Ty::Variant(r1), Ty::Variant(r2)) => self.unify_field_row(&r1, &r2, true, span),
 
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+            (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                if self.named_types_match(&n1, &n2) && a1.len() == a2.len() =>
+            {
                 for (x, y) in a1.iter().zip(a2.iter()) {
                     self.unify(x, y, span)?;
                 }
@@ -313,7 +315,7 @@ impl Unifier {
         variant_row: &FieldRow,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let Some(TypeDef::Adt(adt_def)) = self.scopes.type_defs.get(adt_name).cloned() else {
+        let Some(TypeDef::Adt(adt_def)) = self.lookup_canonical_type_def(adt_name).cloned() else {
             return Err(Syntax::error(
                 &format!(
                     "Type mismatch: cannot unify `{}` with `{}`",
@@ -391,7 +393,8 @@ impl Unifier {
         let b = self.prune_ty(host_ty);
         match (a, b) {
             (Ty::Named(rname, rargs), Ty::Record(host_row)) => {
-                if let Some(TypeDef::Record(rdef)) = self.scopes.type_defs.get(&rname).cloned() {
+                if let Some(TypeDef::Record(rdef)) = self.lookup_canonical_type_def(&rname).cloned()
+                {
                     if !(rdef.is_opaque && rdef.sealed)
                         && rdef.contract.is_none()
                         && rdef.param_count == rargs.len()
@@ -446,13 +449,66 @@ impl Unifier {
                 }
                 self.unify(&Ty::Named(rname, rargs), &Ty::Record(host_row), span)
             }
+            (Ty::Record(script_row), Ty::Named(rname, rargs))
+                if !rname.contains(crate::common::NOMINAL_PROVENANCE_SEP) =>
+            {
+                if let Some(TypeDef::Record(rdef)) = self.lookup_canonical_type_def(&rname).cloned()
+                {
+                    if !rdef.is_opaque
+                        && !rdef.sealed
+                        && rdef.contract.is_none()
+                        && rdef.param_count == rargs.len()
+                    {
+                        let mut host_fields = BTreeMap::new();
+                        for (fname, fte) in &rdef.fields {
+                            let ft = self.resolve_portable_type_expr(fte, &rargs, None, span)?;
+                            host_fields.insert(fname.clone(), ft);
+                        }
+                        let (script_fields, script_tail) = self.flatten_field_row(&script_row);
+                        for (hk, hv) in &host_fields {
+                            let Some(sv) = script_fields.get(hk) else {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Type mismatch: record is missing field `{}` required by `{}`",
+                                        hk,
+                                        self.resolve_ty(&Ty::Named(rname, rargs))
+                                    ),
+                                    span,
+                                ));
+                            };
+                            self.unify_host_boundary_ty(sv, hv, allow_open_record, span)?;
+                        }
+                        if !allow_open_record {
+                            for sk in script_fields.keys() {
+                                if !host_fields.contains_key(sk) {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Type mismatch: unexpected field `{}` not declared on `{}`",
+                                            sk,
+                                            self.resolve_ty(&Ty::Named(rname, rargs))
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                            if let Some(rv) = script_tail {
+                                self.unify_field_row(&FieldRow::Var(rv), &FieldRow::Empty, false, span)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                self.unify(&Ty::Record(script_row), &Ty::Named(rname, rargs), span)
+            }
             (Ty::Named(n, args), Ty::Variant(row)) => {
                 self.unify_named_with_variant(&n, &args, &row, span)
             }
             (Ty::Variant(row), Ty::Named(n, args)) => {
                 self.unify_named_with_variant(&n, &args, &row, span)
             }
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+            (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                if self.named_types_match(&n1, &n2) && a1.len() == a2.len() =>
+            {
                 for (x, y) in a1.iter().zip(a2.iter()) {
                     self.unify_host_boundary_ty(x, y, allow_open_record, span)?;
                 }

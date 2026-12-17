@@ -243,6 +243,12 @@ impl Effect {
         self.id.is_condition()
     }
 
+    /// Returns `true` strictly for serious conditions (`CONDITION_EFFECT_ID`),
+    /// excluding advisory warnings (`WARNING_EFFECT_ID`).
+    pub fn is_serious_condition(&self) -> bool {
+        self.id == CONDITION_EFFECT_ID
+    }
+
     pub fn is_warning(&self) -> bool {
         self.id == WARNING_EFFECT_ID
     }
@@ -255,6 +261,76 @@ impl Effect {
     /// first).
     pub fn restarts(&self) -> &[String] {
         &self.restarts
+    }
+
+    /// Returns `true` if a live `restart` scope on the suspended stack offers
+    /// a recovery arm named `name` (omitting the leading `:`).
+    pub fn has_restart(&self, name: &str) -> bool {
+        self.restarts.iter().any(|r| r == name)
+    }
+
+    /// If this effect is a `Condition` or `Warning` carrying a canonical
+    /// `(:ns/tag, payload)` 2-tuple (the shape produced by `raise :ns/tag ...`,
+    /// `warn :ns/tag ...`, and `ResumeSignal::raise_condition`), returns
+    /// `(tag, payload)` with `tag` omitting the leading `:`. Returns `None`
+    /// for non-condition effects, bare keywords without a payload tuple, or
+    /// untagged condition values.
+    pub fn condition_tag_and_payload(&self) -> Option<(&str, &Data)> {
+        if !self.is_condition() {
+            return None;
+        }
+        match self.data()? {
+            Data::Tuple(elems) if elems.len() == 2 => {
+                if let Data::Keyword(tag) = &elems[0] {
+                    Some((tag.as_str(), &elems[1]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the condition/warning keyword tag (without leading `:`) for
+    /// either a canonical `(:ns/tag, payload)` 2-tuple or a bare `:ns/tag`
+    /// keyword.
+    pub fn condition_tag(&self) -> Option<&str> {
+        if !self.is_condition() {
+            return None;
+        }
+        match self.data()? {
+            Data::Tuple(elems) if elems.len() == 2 => match &elems[0] {
+                Data::Keyword(tag) => Some(tag.as_str()),
+                _ => None,
+            },
+            Data::Keyword(tag) => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Matches a condition or warning tagged with `expected_tag` (omitting the
+    /// leading `:`) and deserializes its payload via [`Inject`] (treating bare
+    /// `:ns/tag` keywords as `Data::Unit`), leaving the effect's underlying
+    /// payload untouched if the tag does not match or deserialization fails.
+    pub fn condition_payload_as<T: Inject>(&self, expected_tag: &str) -> Option<T> {
+        if !self.is_condition() {
+            return None;
+        }
+        match self.data()? {
+            Data::Tuple(elems) if elems.len() == 2 => {
+                if let Data::Keyword(tag) = &elems[0] {
+                    if tag.as_str() == expected_tag {
+                        T::deserialize(elems[1].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Data::Keyword(tag) if tag.as_str() == expected_tag => T::deserialize(Data::Unit),
+            _ => None,
+        }
     }
 
     /// Appends outer restart names while preserving innermost-first priority.
@@ -378,5 +454,58 @@ impl Effect {
         } else {
             format!("Unhandled effect `{}`", self.name)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec};
+
+    use super::*;
+
+    #[test]
+    fn condition_helpers_match_tagged_tuples_and_bare_keywords() {
+        let mut cond = Effect::condition(Data::tuple(vec![
+            Data::keyword("vault/not-found"),
+            Data::string("db-pass"),
+        ]));
+        cond.add_restarts(&[String::from("use-value"), String::from("retry")]);
+
+        assert!(cond.is_condition());
+        assert!(cond.is_serious_condition());
+        assert!(!cond.is_warning());
+        assert!(cond.has_restart("use-value"));
+        assert!(cond.has_restart("retry"));
+        assert!(!cond.has_restart("abort"));
+        assert_eq!(cond.condition_tag(), Some("vault/not-found"));
+        assert_eq!(
+            cond.condition_tag_and_payload(),
+            Some(("vault/not-found", &Data::string("db-pass")))
+        );
+        assert_eq!(
+            cond.condition_payload_as::<String>("vault/not-found"),
+            Some(String::from("db-pass"))
+        );
+        assert_eq!(cond.condition_payload_as::<i64>("vault/not-found"), None);
+        assert_eq!(cond.condition_payload_as::<String>("vault/other"), None);
+
+        let bare = Effect::warning(Data::keyword("tap/value"));
+        assert!(bare.is_condition());
+        assert!(!bare.is_serious_condition());
+        assert!(bare.is_warning());
+        assert_eq!(bare.condition_tag(), Some("tap/value"));
+        assert_eq!(bare.condition_tag_and_payload(), None);
+        assert_eq!(bare.condition_payload_as::<()>("tap/value"), Some(()));
+
+        let regular = Effect::new(
+            EffectId::fresh(),
+            "Custom-Effect",
+            Data::tuple(vec![Data::keyword("fake/tag"), Data::Integer(1)]),
+        );
+        assert!(!regular.is_condition());
+        assert!(!regular.is_serious_condition());
+        assert_eq!(regular.condition_tag_and_payload(), None);
+        assert_eq!(regular.condition_tag(), None);
+        assert_eq!(regular.condition_payload_as::<i64>("fake/tag"), None);
     }
 }

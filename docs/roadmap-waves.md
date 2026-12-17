@@ -78,15 +78,15 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 - [x] **Preserved untouched**: Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `N >= 3`) and `${= ... =}` custom delimiters.
 
 ### Wave 2 — `RaiseCondition`, `EffectTrace` & Rust FFI Adversarial Hardening
-- [ ] Freeze `EffectEvent.response` via `freeze_replay_data` in `crates/kikkoscript/src/host/runtime.rs` (preventing `mut`-upvalue replay corruption).
-- [ ] Register `E::ty()` argument type validation in `Host::on_effect_signal` (`crates/kikkoscript/src/host/mod.rs`) and audit/document static `Condition` effect-row semantics for `ResumeSignal::RaiseCondition`.
-- [ ] Guard `rearm_declined_prompts()` ping-pong under unbudgeted `Host::new()`.
-- [ ] Add pathological regression tests for:
+- [x] Freeze `EffectEvent.response` via `freeze_replay_data` in `crates/kikkoscript/src/host/runtime.rs` (preventing `mut`-upvalue replay corruption).
+- [x] Register `E::ty()` argument type validation in `Host::on_effect_signal` (`crates/kikkoscript/src/host/mod.rs`) and audit/document static `Condition` effect-row semantics for `ResumeSignal::RaiseCondition`.
+- [x] Guard `rearm_declined_prompts()` ping-pong under unbudgeted `Host::new()`.
+- [x] Add pathological regression tests for:
   - `PromptKind::OverApply` + `RaiseCondition` (resume, abort, and restart paths)
   - `RaiseCondition` inside `defer` cleanups (`FinishReturn`, `exit_with_defers`, `abort_with_defers`)
   - `Host::eval_str_async` + `RaiseCondition`
   - Generic `#[inject(nominal = "...")]` structs and enums across modules
-- [ ] Add crate-author convenience helpers on `RaisedEffect` (`crates/kikkoscript-common/src/effect.rs`), such as `condition_tag_and_payload()` for `(:ns/tag, payload)` matching.
+- [x] Add crate-author convenience helpers on `RaisedEffect` (`crates/kikkoscript-common/src/effect.rs`), such as `condition_tag_and_payload()` for `(:ns/tag, payload)` matching.
 
 ### Wave 3 — Clojure Value/Data Standard Library, Prelude Macros & Data-Driven `std.spec`
 - [ ] Zero-parser-cost `prelude.kk` macros: `if-let` / `when-match` (with `else` support), `comment`, `when-pipe` (`cond->>`), `|?>` / `some-pipe` (`some->>`), and `tap` (built on `warn :tap/value`).

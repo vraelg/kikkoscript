@@ -332,6 +332,7 @@ impl PortableTypeExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortableAdtDef {
     pub name: String,
+    pub qualified_name: String,
     pub param_count: usize,
     pub constructors: BTreeMap<String, Option<PortableTypeExpr>>,
     pub ctor_order: Vec<String>,
@@ -343,6 +344,7 @@ pub struct PortableAdtDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortableRecordDef {
     pub name: String,
+    pub qualified_name: String,
     pub param_count: usize,
     pub fields: Vec<(String, PortableTypeExpr)>,
     pub is_opaque: bool,
@@ -357,12 +359,16 @@ pub enum PortableTypeDef {
     Adt(PortableAdtDef),
     Record(PortableRecordDef),
     Alias {
+        name: String,
+        qualified_name: String,
         param_count: usize,
         target: PortableTypeExpr,
         is_opaque: bool,
         sealed: bool,
     },
     Contract {
+        name: String,
+        qualified_name: String,
         param_count: usize,
         base: PortableTypeExpr,
         is_opaque: bool,

@@ -159,6 +159,7 @@ struct ModuleImportCtx {
 #[derive(Debug, Clone)]
 struct AdtDef {
     name: String,
+    qualified_name: String,
     param_count: usize,
     constructors: BTreeMap<String, Option<PortableTypeExpr>>,
     ctor_order: Vec<String>,
@@ -169,6 +170,7 @@ struct AdtDef {
 #[derive(Debug, Clone)]
 struct RecordDef {
     name: String,
+    qualified_name: String,
     param_count: usize,
     fields: Vec<(String, PortableTypeExpr)>,
     is_opaque: bool,
@@ -181,12 +183,16 @@ enum TypeDef {
     Adt(AdtDef),
     Record(RecordDef),
     Alias {
+        name: String,
+        qualified_name: String,
         param_count: usize,
         target: PortableTypeExpr,
         is_opaque: bool,
         sealed: bool,
     },
     Contract {
+        name: String,
+        qualified_name: String,
         param_count: usize,
         base: PortableTypeExpr,
         is_opaque: bool,
@@ -195,6 +201,18 @@ enum TypeDef {
         check_field_name: String,
         kind: ContractKind,
     },
+}
+
+impl TypeDef {
+    #[inline]
+    pub(super) fn qualified_name(&self) -> &str {
+        match self {
+            TypeDef::Adt(adt) => &adt.qualified_name,
+            TypeDef::Record(rec) => &rec.qualified_name,
+            TypeDef::Alias { qualified_name, .. } => qualified_name,
+            TypeDef::Contract { qualified_name, .. } => qualified_name,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -388,8 +406,18 @@ struct TypeEnv {
     ann_var_scopes: Vec<HashMap<SharedSymbol, Ty>>,
     /// Scoped effect-row variable bindings for inline annotations (e.g. `(a -> b / e, [a]) -> [b] / e`).
     ann_eff_scopes: Vec<HashMap<SharedSymbol, RowVarId>>,
-    /// Named algebraic data types and transparent type aliases declared via `type`.
+    /// Named algebraic data types and transparent type aliases declared via `type`
+    /// keyed by lexical binding name in the active scope.
     type_defs: HashMap<String, TypeDef>,
+    /// Deterministic provenance-qualified registry of every nominal `TypeDef`
+    /// declared or imported during compilation (`qualified_name -> TypeDef`).
+    canonical_type_defs: BTreeMap<String, TypeDef>,
+    /// Provenance prefix stamped onto newly declared nominal types in the
+    /// current module (`""` for built-in `prelude`/`std.*`, hex `ModuleId` for
+    /// user file modules, `"root"` or `"<parent>.m<idx>"` for inline modules).
+    module_provenance_prefix: String,
+    /// Monotonic counter generating distinct provenance tags for inline `mod` blocks.
+    next_local_mod_id: usize,
     /// Stack of type names declared inside each active `mod do ... end` body so
     /// opaque sealing and private-type restoration remain exact even when a
     /// module shadows a prelude or outer-scope type name (`Option`, `Result`, etc.).
@@ -523,6 +551,9 @@ impl Unifier {
                 ann_var_scopes: vec![HashMap::new()],
                 ann_eff_scopes: vec![HashMap::new()],
                 type_defs: HashMap::new(),
+                canonical_type_defs: BTreeMap::new(),
+                module_provenance_prefix: String::from("root"),
+                next_local_mod_id: 0,
                 local_declared_types_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
                 mut_sym_contracts: HashMap::new(),
@@ -1400,7 +1431,7 @@ impl Unifier {
                     field_row_map,
                     eff_row_map,
                 );
-                if self.scopes.type_defs.contains_key("Option") {
+                if self.scopes.canonical_type_defs.contains_key("Option") {
                     Ty::Named(name.clone(), vec![inner])
                 } else {
                     self.option_ty(inner)
@@ -1421,7 +1452,7 @@ impl Unifier {
                     field_row_map,
                     eff_row_map,
                 );
-                if self.scopes.type_defs.contains_key("Result") {
+                if self.scopes.canonical_type_defs.contains_key("Result") {
                     Ty::Named(name.clone(), vec![ok, err])
                 } else {
                     let mut variants = BTreeMap::new();
@@ -1434,7 +1465,7 @@ impl Unifier {
                 }
             }
             Ty::Named(name, args) if name == "Tcp-Read" && args.is_empty() => {
-                if self.scopes.type_defs.contains_key("Tcp-Read") {
+                if self.scopes.canonical_type_defs.contains_key("Tcp-Read") {
                     Ty::Named(name.clone(), Vec::new())
                 } else {
                     let mut variants = BTreeMap::new();
@@ -1448,8 +1479,8 @@ impl Unifier {
                     ))
                 }
             }
-            Ty::Record(row) if open_records => {
-                let (fields, _) = row.flatten();
+            Ty::Record(row) => {
+                let (fields, tail) = row.flatten();
                 let mut out = BTreeMap::new();
                 for (k, v) in fields {
                     out.insert(
@@ -1463,8 +1494,121 @@ impl Unifier {
                         ),
                     );
                 }
-                Ty::Record(FieldRow::from_fields(out, Some(self.fresh_field_row_var())))
+                let refreshed_tail = if open_records {
+                    Some(self.fresh_field_row_var())
+                } else {
+                    tail.map(|id| {
+                        if id == RowVarId(0) {
+                            self.fresh_field_row_var()
+                        } else {
+                            *field_row_map
+                                .entry(id)
+                                .or_insert_with(|| self.fresh_field_row_var())
+                        }
+                    })
+                };
+                Ty::Record(FieldRow::from_fields(out, refreshed_tail))
             }
+            Ty::Named(name, args) => Ty::Named(
+                name.clone(),
+                args.iter()
+                    .map(|a| {
+                        self.refresh_host_effect_ty_inner(
+                            a,
+                            open_records,
+                            ty_map,
+                            field_row_map,
+                            eff_row_map,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ty::Tuple(xs) => Ty::Tuple(
+                xs.iter()
+                    .map(|x| {
+                        self.refresh_host_effect_ty_inner(
+                            x,
+                            open_records,
+                            ty_map,
+                            field_row_map,
+                            eff_row_map,
+                        )
+                    })
+                    .collect(),
+            ),
+            Ty::List(x) => Ty::List(Box::new(self.refresh_host_effect_ty_inner(
+                x,
+                open_records,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+            ))),
+            Ty::Set(x) => Ty::Set(Box::new(self.refresh_host_effect_ty_inner(
+                x,
+                open_records,
+                ty_map,
+                field_row_map,
+                eff_row_map,
+            ))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.refresh_host_effect_ty_inner(
+                    k,
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                )),
+                Box::new(self.refresh_host_effect_ty_inner(
+                    v,
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                )),
+            ),
+            Ty::Variant(row) => {
+                let (fields, tail) = row.flatten();
+                let mut out = BTreeMap::new();
+                for (k, v) in fields {
+                    out.insert(
+                        k,
+                        self.refresh_host_effect_ty_inner(
+                            &v,
+                            open_records,
+                            ty_map,
+                            field_row_map,
+                            eff_row_map,
+                        ),
+                    );
+                }
+                let refreshed_tail = tail.map(|id| {
+                    if id == RowVarId(0) {
+                        self.fresh_field_row_var()
+                    } else {
+                        *field_row_map
+                            .entry(id)
+                            .or_insert_with(|| self.fresh_field_row_var())
+                    }
+                });
+                Ty::Variant(FieldRow::from_fields(out, refreshed_tail))
+            }
+            Ty::Function { arg, ret, effect } => Ty::Function {
+                arg: Box::new(self.refresh_host_effect_ty_inner(
+                    arg,
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                )),
+                ret: Box::new(self.refresh_host_effect_ty_inner(
+                    ret,
+                    open_records,
+                    ty_map,
+                    field_row_map,
+                    eff_row_map,
+                )),
+                effect: self.refresh_template_effect_row(effect, eff_row_map),
+            },
             other => self.refresh_template_ty(other, ty_map, field_row_map, eff_row_map),
         }
     }
@@ -2180,7 +2324,7 @@ impl Unifier {
                 u16::try_from(pos).ok()
             }
             Ty::Named(name, _) => {
-                let TypeDef::Record(rdef) = self.scopes.type_defs.get(&name)? else {
+                let TypeDef::Record(rdef) = self.lookup_canonical_type_def(&name)? else {
                     return None;
                 };
                 if rdef.fields.len() > SMALL_RECORD_LIMIT {

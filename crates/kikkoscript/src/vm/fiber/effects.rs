@@ -55,14 +55,54 @@ impl Fiber {
         self.done()
     }
 
-    /// Resets any `declined` handler flags on live prompts once an outer
-    /// handler or host resumes execution.
+    /// Resets any `declined` handler flags (and their `raise_rearms` counters)
+    /// on live prompts once an outer handler or host resolves a yield with
+    /// real progress (`Value`, `InvokeRestart`, or warning auto-resume).
     pub(super) fn rearm_declined_prompts(&mut self) {
         for prompt in &mut self.prompts {
-            if let PromptKind::Handler { declined, .. } = &mut prompt.kind {
+            if let PromptKind::Handler {
+                declined,
+                raise_rearms,
+                ..
+            } = &mut prompt.kind
+            {
                 *declined = false;
+                *raise_rearms = 0;
             }
         }
+    }
+
+    /// Re-arms `declined` handler prompts for a host [`ResumeSignal::RaiseCondition`]
+    /// while incrementing each declined prompt's per-prompt `raise_rearms` counter,
+    /// halting cleanly if any prompt exceeds [`super::MAX_CONSECUTIVE_HOST_RAISES`]
+    /// (defeating bypasses where a declining `on-raise` arm calls `warn` or runs
+    /// a local `handle`/`restart` before `err.decline ()`).
+    pub(super) fn rearm_declined_prompts_for_raise(&mut self) -> Result<(), Trace> {
+        let limit = super::MAX_CONSECUTIVE_HOST_RAISES;
+        for prompt in &mut self.prompts {
+            if let PromptKind::Handler {
+                declined,
+                raise_rearms,
+                ..
+            } = &mut prompt.kind
+            {
+                if *declined {
+                    *declined = false;
+                    *raise_rearms += 1;
+                    if *raise_rearms > limit {
+                        return Err(Trace::error(
+                            "Condition",
+                            &format!(
+                                "Exceeded maximum consecutive host RaiseCondition re-entries ({}): possible infinite condition/decline loop",
+                                limit
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Splices a detached [`StackSegment`] back onto this fiber's live call
@@ -176,8 +216,13 @@ impl Fiber {
                     let mut inner_prompts = self.prompts.split_off(idx + 1);
                     let handler_prompt = self.prompts.pop().unwrap();
                     let base_frame = handler_prompt.base_frame;
-                    let (dispatch, span) = match handler_prompt.kind {
-                        PromptKind::Handler { dispatch, span, .. } => (dispatch, span),
+                    let (dispatch, span, raise_rearms) = match handler_prompt.kind {
+                        PromptKind::Handler {
+                            dispatch,
+                            span,
+                            raise_rearms,
+                            ..
+                        } => (dispatch, span, raise_rearms),
                         _ => unreachable!(),
                     };
 
@@ -229,6 +274,7 @@ impl Fiber {
                         dispatch: dispatch.clone(),
                         span,
                         original_effect,
+                        raise_rearms,
                     }));
                     let mut cap_fields = BTreeMap::new();
                     cap_fields.insert("decline".into(), Data::Decliner(cont.clone()));
@@ -273,6 +319,7 @@ impl Fiber {
     /// matching recovery arm.
     pub(super) fn dispatch_restart(&mut self, name: String, arg: Data) -> Result<Tick, Trace> {
         self.rearm_declined_prompts();
+        self.consecutive_host_raises = 0;
         let found_idx = self.prompts.iter().rposition(|p| match &p.kind {
             PromptKind::Restart { names, .. } => names.iter().any(|n| n == &name),
             _ => false,
@@ -431,6 +478,7 @@ impl Fiber {
                 dispatch,
                 span,
                 declined: false,
+                raise_rearms: 0,
             },
         });
         self.enter_closure(body_thunk, Data::Unit, None)?;
@@ -1324,8 +1372,14 @@ impl Fiber {
 
                     // Re-arm any previously declined prompts inside the resumed segment.
                     for p in &mut cont.segment.prompts {
-                        if let PromptKind::Handler { declined, .. } = &mut p.kind {
+                        if let PromptKind::Handler {
+                            declined,
+                            raise_rearms,
+                            ..
+                        } = &mut p.kind
+                        {
                             *declined = false;
+                            *raise_rearms = 0;
                         }
                     }
                     // Tail-resumptive handler optimization: when `resume` is in
@@ -1344,9 +1398,11 @@ impl Fiber {
                             dispatch: cont.dispatch,
                             span: cont.span,
                             declined: false,
+                            raise_rearms: 0,
                         },
                     });
                     self.splice_segment(cont.segment)?;
+                    self.consecutive_host_raises = 0;
                     return self.deliver_resume_value(arg);
                 }
                 Data::RestartInvoker(handle) => {
@@ -1455,6 +1511,7 @@ impl Fiber {
                             dispatch: cont.dispatch,
                             span: cont.span,
                             declined: true,
+                            raise_rearms: cont.raise_rearms,
                         },
                     });
                     self.splice_segment(cont.segment)?;
@@ -1627,6 +1684,9 @@ impl Fiber {
             .is_some_and(|e| e.frame_depth == cur_frame)
         {
             let exit = self.frame_exits.pop().unwrap();
+            if exit.owned_cont.is_some() {
+                self.consecutive_host_raises = 0;
+            }
             let mut exec_order = Vec::new();
             Self::drain_frame_exit_defers(exit, &mut exec_order);
             if !exec_order.is_empty() {
@@ -1757,6 +1817,7 @@ impl Fiber {
                 dispatch: cont.dispatch,
                 span: cont.span,
                 declined: false,
+                raise_rearms: 0,
             },
         });
         self.splice_segment(cont.segment)?;

@@ -641,6 +641,10 @@ impl Unifier {
                             _ => {}
                         }
                     }
+                    self.scopes.canonical_type_defs.insert(
+                        imported_def.qualified_name().to_string(),
+                        imported_def.clone(),
+                    );
                     self.scopes.type_defs.insert(local_name.clone(), imported_def);
                     for (ctor, _adt) in ctors {
                         self.scopes.ctor_to_adt.insert(ctor.clone(), local_name.clone());
@@ -1561,18 +1565,34 @@ impl Unifier {
         let prev_traits = self.traits.trait_defs.clone();
         let prev_impls_len = self.traits.impl_defs.len();
         let prev_type_defs = self.scopes.type_defs.clone();
+        let prev_canonical_type_defs = self.scopes.canonical_type_defs.clone();
         let prev_ctor_to_adt = self.scopes.ctor_to_adt.clone();
+        let prev_provenance = if self.scopes.module_provenance_prefix.is_empty() {
+            None
+        } else {
+            let idx = self.scopes.next_local_mod_id;
+            self.scopes.next_local_mod_id += 1;
+            let next_prov = format!("{}.m{}", self.scopes.module_provenance_prefix, idx);
+            Some(core::mem::replace(
+                &mut self.scopes.module_provenance_prefix,
+                next_prov,
+            ))
+        };
         self.scopes.local_declared_types_stack.push(HashSet::new());
         self.traits.wanted_stack.push(Vec::new());
         let prev_root = core::mem::replace(&mut self.effects.in_root_block, true);
         let body_res = self.infer(&sm.body, eff);
         self.effects.in_root_block = prev_root;
+        if let Some(prev) = prev_provenance {
+            self.scopes.module_provenance_prefix = prev;
+        }
         let mod_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
         let local_declared_types = self.scopes.local_declared_types_stack.pop().unwrap_or_default();
         if let Err(err) = body_res {
             self.traits.trait_defs = prev_traits;
             self.traits.impl_defs.truncate(prev_impls_len);
             self.scopes.type_defs = prev_type_defs;
+            self.scopes.canonical_type_defs = prev_canonical_type_defs;
             self.scopes.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
@@ -1580,6 +1600,7 @@ impl Unifier {
             self.traits.trait_defs = prev_traits;
             self.traits.impl_defs.truncate(prev_impls_len);
             self.scopes.type_defs = prev_type_defs;
+            self.scopes.canonical_type_defs = prev_canonical_type_defs;
             self.scopes.ctor_to_adt = prev_ctor_to_adt;
             return Err(err);
         }
@@ -1646,6 +1667,11 @@ impl Unifier {
                     }
                 }
             }
+            let sealed_snapshot = tdef.clone();
+            self.scopes.canonical_type_defs.insert(
+                sealed_snapshot.qualified_name().to_string(),
+                sealed_snapshot,
+            );
         }
 
         let mut record_fields = BTreeMap::new();

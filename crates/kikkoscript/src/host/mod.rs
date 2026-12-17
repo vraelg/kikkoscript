@@ -715,11 +715,37 @@ impl<'a> Host<'a> {
     /// ordered innermost-first) currently installed on the suspended fiber,
     /// returning a full [`ResumeSignal`] (`Value`, `InvokeRestart`, or
     /// `RaiseCondition`).
+    ///
+    /// # Static Typing & `Condition` Effect-Row Semantics
+    ///
+    /// - **Argument validation**: Registers `(E::ty(), Ty::Var(_))` in this
+    ///   host's static effect signature table so passing a mistyped argument to
+    ///   `effect E` fails at compile time while keeping the return type
+    ///   polymorphic across `Value`, `InvokeRestart`, and `RaiseCondition`.
+    /// - **Dynamic `Condition` injection**: Returning
+    ///   [`ResumeSignal::RaiseCondition`] injects a serious condition
+    ///   dynamically at the suspended `E` call site (visible to enclosing
+    ///   in-script `restart` and `on-raise` blocks, then [`Host::on_condition`]).
+    ///   It does **not** automatically add `Condition` to `E`'s static
+    ///   `can ...` effect row: pure functions (empty effect row) cannot
+    ///   trigger `on_effect_signal` or its `RaiseCondition`, while effectful
+    ///   callers declaring `can E` delegate condition signaling to the host
+    ///   handler of `E`. If you want `Condition` tracked explicitly in
+    ///   KikkoScript function signatures (and statically checked return types),
+    ///   prefer [`Host::on_effect`] returning `Result<T, Err>` paired with a
+    ///   thin `.kk` shim that calls `raise`.
+    /// - **Resume value discipline**: When an `on-raise` arm calls `err.resume`
+    ///   or [`Host::on_condition`] returns `ResumeSignal::Value(val)`, `val`
+    ///   resumes directly into the suspended `E` call site; ensure `val`
+    ///   matches the expected type at that call site (or invoke a live typed
+    ///   `restart`).
     pub fn on_effect_signal<E, F>(mut self, mut handler: F) -> Self
     where
         E: EffectType,
         F: FnMut(E, &[String]) -> Result<ResumeSignal, String> + 'a,
     {
+        self.effect_sigs
+            .insert(String::from(E::NAME), (E::ty(), Ty::Var(TyVarId(0))));
         self.handlers.named.insert(
             E::NAME,
             Box::new(move |effect| {

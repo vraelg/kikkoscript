@@ -174,7 +174,7 @@ impl Unifier {
                         for arg in args {
                             resolved.push(self.resolve_type_expr(arg)?);
                         }
-                        Ok(Ty::Named(name.clone(), resolved))
+                        Ok(Ty::Named(adt.qualified_name.clone(), resolved))
                     }
                     TypeDef::Record(rec) => {
                         if args.len() != rec.param_count {
@@ -193,7 +193,7 @@ impl Unifier {
                             resolved.push(self.resolve_type_expr(arg)?);
                         }
                         if rec.is_opaque {
-                            return Ok(Ty::Named(name.clone(), resolved));
+                            return Ok(Ty::Named(rec.qualified_name.clone(), resolved));
                         }
                         if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
@@ -219,6 +219,7 @@ impl Unifier {
                         res
                     }
                     TypeDef::Alias {
+                        qualified_name,
                         param_count,
                         target,
                         is_opaque,
@@ -240,7 +241,7 @@ impl Unifier {
                             resolved.push(self.resolve_type_expr(arg)?);
                         }
                         if is_opaque {
-                            return Ok(Ty::Named(name.clone(), resolved));
+                            return Ok(Ty::Named(qualified_name, resolved));
                         }
                         if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
@@ -258,6 +259,7 @@ impl Unifier {
                         res
                     }
                     TypeDef::Contract {
+                        qualified_name,
                         param_count,
                         base,
                         is_opaque,
@@ -279,7 +281,7 @@ impl Unifier {
                             resolved.push(self.resolve_type_expr(arg)?);
                         }
                         if is_opaque {
-                            return Ok(Ty::Named(name.clone(), resolved));
+                            return Ok(Ty::Named(qualified_name, resolved));
                         }
                         if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
@@ -490,33 +492,40 @@ impl Unifier {
                 })
             }
             PortableTypeExpr::Named(name, args) => {
-                let def = self.scopes.type_defs.get(name).cloned().ok_or_else(|| {
-                    if name == "True" || name == "False" {
-                        let lower = if name == "True" { "true" } else { "false" };
-                        Syntax::error(
-                            &format!(
-                                "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
-                                name, lower
-                            ),
-                            span,
-                        )
-                    } else {
-                        Syntax::error(
-                            &format!(
-                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
-                                name, name, name
-                            ),
-                            span,
-                        )
-                    }
-                })?;
+                let def = self
+                    .scopes
+                    .canonical_type_defs
+                    .get(name)
+                    .or_else(|| self.scopes.type_defs.get(name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        let display = crate::common::nominal_display_name(name);
+                        if display == "True" || display == "False" {
+                            let lower = if display == "True" { "true" } else { "false" };
+                            Syntax::error(
+                                &format!(
+                                    "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
+                                    display, lower
+                                ),
+                                span,
+                            )
+                        } else {
+                            Syntax::error(
+                                &format!(
+                                    "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                    display, display, display
+                                ),
+                                span,
+                            )
+                        }
+                    })?;
                 match def {
                     TypeDef::Adt(adt) => {
                         if args.len() != adt.param_count {
                             return Err(Syntax::error(
                                 &format!(
                                     "Type `{}` expects {} type argument(s), found {}",
-                                    name,
+                                    adt.name,
                                     adt.param_count,
                                     args.len()
                                 ),
@@ -529,14 +538,14 @@ impl Unifier {
                                 arg, param_tys, extra_vars, extra_effs, span,
                             )?);
                         }
-                        Ok(Ty::Named(name.clone(), resolved))
+                        Ok(Ty::Named(adt.qualified_name.clone(), resolved))
                     }
                     TypeDef::Record(rec) => {
                         if args.len() != rec.param_count {
                             return Err(Syntax::error(
                                 &format!(
                                     "Record `{}` expects {} type argument(s), found {}",
-                                    name,
+                                    rec.name,
                                     rec.param_count,
                                     args.len()
                                 ),
@@ -550,13 +559,13 @@ impl Unifier {
                             )?);
                         }
                         if rec.is_opaque {
-                            return Ok(Ty::Named(name.clone(), resolved));
+                            return Ok(Ty::Named(rec.qualified_name.clone(), resolved));
                         }
                         if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
                                     "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
-                                    name, name
+                                    rec.name, rec.name
                                 ),
                                 span,
                             ));
@@ -576,6 +585,8 @@ impl Unifier {
                         res
                     }
                     TypeDef::Alias {
+                        name: alias_name,
+                        qualified_name,
                         param_count,
                         target,
                         is_opaque,
@@ -585,7 +596,7 @@ impl Unifier {
                             return Err(Syntax::error(
                                 &format!(
                                     "Type alias `{}` expects {} type argument(s), found {}",
-                                    name,
+                                    alias_name,
                                     param_count,
                                     args.len()
                                 ),
@@ -599,13 +610,13 @@ impl Unifier {
                             )?);
                         }
                         if is_opaque {
-                            return Ok(Ty::Named(name.clone(), resolved));
+                            return Ok(Ty::Named(qualified_name, resolved));
                         }
                         if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
                                 &format!(
                                     "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
-                                    name, name
+                                    alias_name, alias_name
                                 ),
                                 span,
                             ));
@@ -616,6 +627,8 @@ impl Unifier {
                         res
                     }
                     TypeDef::Contract {
+                        name: contract_name,
+                        qualified_name,
                         param_count,
                         base,
                         is_opaque,
@@ -625,7 +638,7 @@ impl Unifier {
                             return Err(Syntax::error(
                                 &format!(
                                     "Contract type `{}` expects {} type argument(s), found {}",
-                                    name,
+                                    contract_name,
                                     param_count,
                                     args.len()
                                 ),
@@ -639,11 +652,11 @@ impl Unifier {
                             )?);
                         }
                         if is_opaque {
-                            return Ok(Ty::Named(name.clone(), resolved));
+                            return Ok(Ty::Named(qualified_name, resolved));
                         }
                         if self.limits.alias_depth >= 32 {
                             return Err(Syntax::error(
-                                &format!("Cyclic contract type `{}` detected", name),
+                                &format!("Cyclic contract type `{}` detected", contract_name),
                                 span,
                             ));
                         }
@@ -706,11 +719,90 @@ impl Unifier {
         }
     }
 
-    /// If `name` is an unsealed `opaque type` alias or contract (i.e. we are
-    /// currently inside its defining module), resolves and returns its
-    /// underlying representation type. Returns `None` once sealed outside `mod`.
+    /// Builds the provenance-qualified canonical identifier for a type declared
+    /// in the active module (`"Name"` for built-in `prelude`/`std.*`, or
+    /// `"Name\x1f<module_provenance_prefix>"` for user modules and inline `mod`s).
+    pub(super) fn qualify_type_name(&self, name: &str) -> String {
+        if self.scopes.module_provenance_prefix.is_empty() {
+            String::from(name)
+        } else {
+            format!(
+                "{}{}{}",
+                name,
+                crate::common::NOMINAL_PROVENANCE_SEP,
+                self.scopes.module_provenance_prefix
+            )
+        }
+    }
+
+    /// Deterministically looks up a [`TypeDef`] from a `Ty::Named` identifier:
+    /// - Qualified KK identifiers (`"Name\x1f<origin>"`) perform an exact O(log N)
+    ///   lookup in `canonical_type_defs` with zero cross-module shadowing.
+    /// - Unqualified identifiers (built-in `prelude`/`std.*` or Rust FFI
+    ///   `#[inject(nominal = "Name")]`) resolve cleanly when exact-matched as a
+    ///   built-in or when strictly unambiguous across `canonical_type_defs`,
+    ///   failing closed (`None`) if two distinct definitions share the bare name.
+    pub(super) fn lookup_canonical_type_def(&self, name: &str) -> Option<&TypeDef> {
+        if let Some(exact) = self.scopes.canonical_type_defs.get(name) {
+            return Some(exact);
+        }
+        if name.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+            return None;
+        }
+        let mut matched: Option<&TypeDef> = None;
+        for (qname, def) in &self.scopes.canonical_type_defs {
+            if crate::common::nominal_display_name(qname) == name {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(def);
+            }
+        }
+        matched
+    }
+
+    /// Returns `true` when `n1` and `n2` refer to the same nominal type:
+    /// - Identical strings always match.
+    /// - Two distinct provenance-qualified KK types NEVER match.
+    /// - One unqualified Rust FFI `#[inject(nominal = "Name")]` matches a
+    ///   provenance-qualified KK type ONLY when their display names match and
+    ///   no competing definition shares that bare name in `canonical_type_defs`.
+    pub(super) fn named_types_match(&self, n1: &str, n2: &str) -> bool {
+        if n1 == n2 {
+            return true;
+        }
+        let sep = crate::common::NOMINAL_PROVENANCE_SEP;
+        let q1 = n1.contains(sep);
+        let q2 = n2.contains(sep);
+        if q1 == q2 {
+            return false;
+        }
+        let (bare, qual) = if q1 { (n2, n1) } else { (n1, n2) };
+        if crate::common::nominal_display_name(qual) != bare {
+            return false;
+        }
+        let mut count = 0usize;
+        let mut saw_qual = false;
+        for qname in self.scopes.canonical_type_defs.keys() {
+            if crate::common::nominal_display_name(qname) == bare {
+                count += 1;
+                if qname == qual {
+                    saw_qual = true;
+                }
+                if count > 1 {
+                    return false;
+                }
+            }
+        }
+        saw_qual && count == 1
+    }
+
+    /// If `name` is an unsealed `opaque type` alias, contract, or `opaque record`
+    /// (i.e. we are currently inside its defining module), resolves and returns
+    /// its underlying representation type. Returns `None` once sealed outside
+    /// its defining `mod`, and NEVER unseals non-opaque records.
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
-        let def = self.scopes.type_defs.get(name)?.clone();
+        let def = self.lookup_canonical_type_def(name)?.clone();
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
         match def {
             TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
@@ -740,6 +832,7 @@ impl Unifier {
                 target,
                 is_opaque: true,
                 sealed: false,
+                ..
             } => (param_count, target),
             TypeDef::Contract {
                 param_count,
@@ -791,7 +884,7 @@ impl Unifier {
                 _ => false,
             }
         }
-        match self.scopes.type_defs.get(name) {
+        match self.lookup_canonical_type_def(name) {
             Some(TypeDef::Alias {
                 target,
                 is_opaque: true,
@@ -873,13 +966,19 @@ impl Unifier {
         if depth >= 8 {
             return;
         }
-        match self.scopes.type_defs.get(name) {
+        match self
+            .scopes
+            .canonical_type_defs
+            .get(name)
+            .or_else(|| self.scopes.type_defs.get(name))
+        {
             Some(TypeDef::Alias {
                 is_opaque: false,
                 target,
                 ..
             }) => self.collect_contract_chain_portable(target, check_opaque, depth + 1, out),
             Some(TypeDef::Contract {
+                name: contract_name,
                 base,
                 is_opaque,
                 sealed,
@@ -890,8 +989,8 @@ impl Unifier {
                     return;
                 }
                 self.collect_contract_chain_portable(base, check_opaque, depth + 1, out);
-                if !out.iter().any(|(n, _)| n == name) {
-                    out.push((name.to_string(), check_access.clone()));
+                if !out.iter().any(|(n, _)| n == contract_name) {
+                    out.push((contract_name.clone(), check_access.clone()));
                 }
             }
             Some(TypeDef::Record(rec)) => {
@@ -899,8 +998,8 @@ impl Unifier {
                     if rec.is_opaque && (!check_opaque || rec.sealed) {
                         return;
                     }
-                    if !out.iter().any(|(n, _)| n == name) {
-                        out.push((name.to_string(), check_access.clone()));
+                    if !out.iter().any(|(n, _)| n == &rec.name) {
+                        out.push((rec.name.clone(), check_access.clone()));
                     }
                 }
             }
@@ -918,6 +1017,67 @@ impl Unifier {
         }
     }
 
+    fn qualify_portable_type_expr(
+        &self,
+        pte: PortableTypeExpr,
+        self_decl: (&str, &str),
+    ) -> PortableTypeExpr {
+        match pte {
+            PortableTypeExpr::Named(name, args) => {
+                let qargs = args
+                    .into_iter()
+                    .map(|a| self.qualify_portable_type_expr(a, self_decl))
+                    .collect();
+                let qname = if name == self_decl.0 {
+                    String::from(self_decl.1)
+                } else if let Some(def) = self.scopes.type_defs.get(&name) {
+                    def.qualified_name().to_string()
+                } else {
+                    name
+                };
+                PortableTypeExpr::Named(qname, qargs)
+            }
+            PortableTypeExpr::List(inner) => {
+                PortableTypeExpr::List(Box::new(self.qualify_portable_type_expr(*inner, self_decl)))
+            }
+            PortableTypeExpr::Tuple(xs) => PortableTypeExpr::Tuple(
+                xs.into_iter()
+                    .map(|x| self.qualify_portable_type_expr(x, self_decl))
+                    .collect(),
+            ),
+            PortableTypeExpr::Record { fields, open } => PortableTypeExpr::Record {
+                fields: fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.qualify_portable_type_expr(v, self_decl)))
+                    .collect(),
+                open,
+            },
+            PortableTypeExpr::Function { arg, ret, effects } => PortableTypeExpr::Function {
+                arg: Box::new(self.qualify_portable_type_expr(*arg, self_decl)),
+                ret: Box::new(self.qualify_portable_type_expr(*ret, self_decl)),
+                effects,
+            },
+            PortableTypeExpr::Union(xs) => PortableTypeExpr::Union(
+                xs.into_iter()
+                    .map(|x| self.qualify_portable_type_expr(x, self_decl))
+                    .collect(),
+            ),
+            PortableTypeExpr::Intersection(xs) => PortableTypeExpr::Intersection(
+                xs.into_iter()
+                    .map(|x| self.qualify_portable_type_expr(x, self_decl))
+                    .collect(),
+            ),
+            PortableTypeExpr::Neg(inner) => {
+                PortableTypeExpr::Neg(Box::new(self.qualify_portable_type_expr(*inner, self_decl)))
+            }
+            PortableTypeExpr::Constrained { constraints, ty } => PortableTypeExpr::Constrained {
+                constraints,
+                ty: Box::new(self.qualify_portable_type_expr(*ty, self_decl)),
+            },
+            other => other,
+        }
+    }
+
     pub(super) fn register_type_decl(
         &mut self,
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
@@ -932,81 +1092,93 @@ impl Unifier {
         if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
             frame.insert(td.name.clone());
         }
-        match &td.body {
+        let qualified_name = self.qualify_type_name(&td.name);
+        let self_decl = (td.name.as_str(), qualified_name.as_str());
+        let def = match &td.body {
             TypeDeclBody::Adt(variants) => {
                 let mut constructors = BTreeMap::new();
                 let mut ctor_order = Vec::with_capacity(variants.len());
                 for v in variants {
-                    let portable = v
-                        .payload
-                        .as_ref()
-                        .map(|p| PortableTypeExpr::from_spanned(p, &td.params));
+                    let portable = v.payload.as_ref().map(|p| {
+                        self.qualify_portable_type_expr(
+                            PortableTypeExpr::from_spanned(p, &td.params),
+                            self_decl,
+                        )
+                    });
                     constructors.insert(v.name.clone(), portable);
                     ctor_order.push(v.name.clone());
                     self.scopes.ctor_to_adt.insert(v.name.clone(), td.name.clone());
                 }
-                self.scopes.type_defs.insert(
-                    td.name.clone(),
-                    TypeDef::Adt(AdtDef {
-                        name: td.name.clone(),
-                        param_count: td.params.len(),
-                        constructors,
-                        ctor_order,
-                        is_opaque: td.is_opaque,
-                        sealed: false,
-                    }),
-                );
+                TypeDef::Adt(AdtDef {
+                    name: td.name.clone(),
+                    qualified_name: qualified_name.clone(),
+                    param_count: td.params.len(),
+                    constructors,
+                    ctor_order,
+                    is_opaque: td.is_opaque,
+                    sealed: false,
+                })
             }
-            TypeDeclBody::Alias(target) => {
-                self.scopes.type_defs.insert(
-                    td.name.clone(),
-                    TypeDef::Alias {
-                        param_count: td.params.len(),
-                        target: PortableTypeExpr::from_spanned(target, &td.params),
-                        is_opaque: td.is_opaque,
-                        sealed: false,
-                    },
-                );
-            }
+            TypeDeclBody::Alias(target) => TypeDef::Alias {
+                name: td.name.clone(),
+                qualified_name: qualified_name.clone(),
+                param_count: td.params.len(),
+                target: self.qualify_portable_type_expr(
+                    PortableTypeExpr::from_spanned(target, &td.params),
+                    self_decl,
+                ),
+                is_opaque: td.is_opaque,
+                sealed: false,
+            },
             TypeDeclBody::Contract {
                 base,
                 check_sym,
                 check_field_name,
                 ..
-            } => {
-                self.scopes.type_defs.insert(
-                    td.name.clone(),
-                    TypeDef::Contract {
-                        param_count: td.params.len(),
-                        base: PortableTypeExpr::from_spanned(base, &td.params),
-                        is_opaque: td.is_opaque,
-                        sealed: false,
-                        check_access: DictAccess::Local(*check_sym),
-                        check_field_name: check_field_name.clone(),
-                        kind: ContractKind::Fn,
-                    },
-                );
-            }
+            } => TypeDef::Contract {
+                name: td.name.clone(),
+                qualified_name: qualified_name.clone(),
+                param_count: td.params.len(),
+                base: self.qualify_portable_type_expr(
+                    PortableTypeExpr::from_spanned(base, &td.params),
+                    self_decl,
+                ),
+                is_opaque: td.is_opaque,
+                sealed: false,
+                check_access: DictAccess::Local(*check_sym),
+                check_field_name: check_field_name.clone(),
+                kind: ContractKind::Fn,
+            },
             TypeDeclBody::Record { fields, contract } => {
                 let portable_fields = fields
                     .iter()
-                    .map(|(k, fte)| (k.clone(), PortableTypeExpr::from_spanned(fte, &td.params)))
+                    .map(|(k, fte)| {
+                        (
+                            k.clone(),
+                            self.qualify_portable_type_expr(
+                                PortableTypeExpr::from_spanned(fte, &td.params),
+                                self_decl,
+                            ),
+                        )
+                    })
                     .collect();
-                self.scopes.type_defs.insert(
-                    td.name.clone(),
-                    TypeDef::Record(super::RecordDef {
-                        name: td.name.clone(),
-                        param_count: td.params.len(),
-                        fields: portable_fields,
-                        is_opaque: td.is_opaque,
-                        sealed: false,
-                        contract: contract.as_ref().map(|c| {
-                            (DictAccess::Local(c.check_sym), c.check_field_name.clone())
-                        }),
+                TypeDef::Record(super::RecordDef {
+                    name: td.name.clone(),
+                    qualified_name: qualified_name.clone(),
+                    param_count: td.params.len(),
+                    fields: portable_fields,
+                    is_opaque: td.is_opaque,
+                    sealed: false,
+                    contract: contract.as_ref().map(|c| {
+                        (DictAccess::Local(c.check_sym), c.check_field_name.clone())
                     }),
-                );
+                })
             }
-        }
+        };
+        self.scopes
+            .canonical_type_defs
+            .insert(qualified_name, def.clone());
+        self.scopes.type_defs.insert(td.name.clone(), def);
         Ok(())
     }
 
@@ -1301,8 +1473,22 @@ impl Unifier {
         };
 
         self.traits.trait_plan.contract_defs.insert(*check_sym, kind);
-        if let Some(TypeDef::Contract { kind: ref mut k, .. }) = self.scopes.type_defs.get_mut(&td.name) {
+        let mut contract_qname: Option<String> = None;
+        if let Some(TypeDef::Contract {
+            qualified_name,
+            kind: ref mut k,
+            ..
+        }) = self.scopes.type_defs.get_mut(&td.name)
+        {
             *k = kind;
+            contract_qname = Some(qualified_name.clone());
+        }
+        if let Some(qname) = contract_qname {
+            if let Some(TypeDef::Contract { kind: ref mut k, .. }) =
+                self.scopes.canonical_type_defs.get_mut(&qname)
+            {
+                *k = kind;
+            }
         }
         // Bind `check_sym` so module export records include `__contract_*` cleanly.
         self.scopes.env.insert(*check_sym, Scheme::mono(Ty::Unit));
@@ -1359,7 +1545,7 @@ impl Unifier {
         }
         let struct_ty = Ty::Record(FieldRow::from_fields(field_map.clone(), None));
         let result_ty = if rec.is_opaque {
-            Ty::Named(rec.name.clone(), fresh_args)
+            Ty::Named(rec.qualified_name.clone(), fresh_args)
         } else {
             struct_ty.clone()
         };
@@ -1408,7 +1594,7 @@ impl Unifier {
         };
         Ok(Some((
             payload_ty,
-            Ty::Named(adt.name, param_tys),
+            Ty::Named(adt.qualified_name, param_tys),
             is_nullary,
         )))
     }
@@ -1422,7 +1608,7 @@ impl Unifier {
         adt_name: &str,
         type_args: &[Ty],
     ) -> Option<Vec<(String, Ty, bool)>> {
-        let adt = match self.scopes.type_defs.get(adt_name) {
+        let adt = match self.lookup_canonical_type_def(adt_name) {
             Some(TypeDef::Adt(def)) => def.clone(),
             _ => return None,
         };

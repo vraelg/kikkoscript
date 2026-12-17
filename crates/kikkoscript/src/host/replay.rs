@@ -1,3 +1,5 @@
+use alloc::sync::Weak;
+
 use crate::{
     common::{
         Closure,
@@ -5,6 +7,7 @@ use crate::{
         Source,
     },
     compat::*,
+    vm::fiber::ResumeSignal,
 };
 
 use super::{EffectTrace, Host, HostError};
@@ -22,6 +25,7 @@ impl<'a> Host<'a> {
         let mut fiber = self.build_fiber(closure, true)?;
         let mut cursor = 0usize;
         let mut divergence: Option<String> = None;
+        let mut replay_upvalues: Vec<Weak<crate::common::UpvalueCell>> = Vec::new();
 
         let res = fiber.eval_with_signal_handler(|effect| {
             let actual_name = effect.name().to_string();
@@ -54,8 +58,15 @@ impl<'a> Host<'a> {
                 return Some(Err(msg));
             }
             cursor += 1;
-            Some(Ok(expected.response.clone()))
+            match freeze_replay_signal(&expected.response, &mut replay_upvalues) {
+                Ok(frozen) => Some(Ok(frozen)),
+                Err(msg) => {
+                    divergence.get_or_insert_with(|| msg.clone());
+                    Some(Err(msg))
+                }
+            }
         });
+        fiber.track_frozen_upvalues(replay_upvalues);
 
         if let Some(msg) = divergence {
             return Err(HostError::replay_divergence(msg));
@@ -137,11 +148,25 @@ pub(super) fn data_has_strong_upvalue(root: &Data) -> bool {
         }
         match d {
             Data::Closure(c) => {
-                if c.captures
-                    .iter()
-                    .any(|u| matches!(u, Upvalue::Strong(_)))
-                {
-                    return true;
+                for up in &c.captures {
+                    match up {
+                        Upvalue::Strong(_) => return true,
+                        Upvalue::WeakGroup { group, .. } => {
+                            if let Some(grp) = group.upgrade() {
+                                if visited_groups.insert(Arc::as_ptr(&grp) as usize) {
+                                    let slot_vals: Vec<Data> = lock_unpoisoned(&grp.slots)
+                                        .iter()
+                                        .filter_map(|opt| opt.clone())
+                                        .collect();
+                                    for v in slot_vals {
+                                        if !is_primitive_scalar(&v) {
+                                            stack.push(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 for arg in &c.partial_args {
                     if !is_primitive_scalar(arg) {
@@ -240,144 +265,381 @@ pub(super) fn is_primitive_scalar(d: &Data) -> bool {
     )
 }
 
-/// Snapshots any `Data::Closure` `Upvalue::Strong` cells inside an effect
-/// payload when recording an [`EffectTrace`] so later `mut` mutations in the
-/// script never corrupt previously recorded `EffectEvent.payload` snapshots.
-pub(super) fn freeze_replay_data(root: &Data) -> Data {
+/// Maximum unique heap nodes snapshotted during a single `freeze_replay_data`
+/// call (DAG sharing is memoized in O(unique nodes), so shared diamond DAGs
+/// count each unique container once while oversized distinct graphs fail closed).
+const MAX_FREEZE_NODES: usize = 200_000;
+
+/// Iteratively snapshots any `Data::Closure` `Upvalue::Strong` cells and
+/// `RecGroup` slots inside an effect payload or response while preserving DAG
+/// sharing in O(unique nodes), avoiding Rust stack recursion (no depth-64
+/// bypass), failing closed if `MAX_FREEZE_NODES` is exceeded, and recording
+/// weak handles to newly allocated `UpvalueCell`s for deterministic cycle
+/// reclamation on drop.
+pub(super) fn freeze_replay_data(
+    root: &Data,
+    tracked_upvalues: &mut Vec<Weak<crate::common::UpvalueCell>>,
+) -> Result<Data, String> {
     if !data_has_strong_upvalue(root) {
-        return root.clone();
+        return Ok(root.clone());
     }
-    use crate::common::{
-        Upvalue,
-        sync::lock_unpoisoned,
-    };
-    fn freeze_rec_group(
-        grp: &Arc<crate::common::RecGroup>,
-        cells: &mut HashMap<usize, Arc<crate::common::UpvalueCell>>,
-        groups: &mut HashMap<usize, Arc<crate::common::RecGroup>>,
-        depth: usize,
-    ) -> Arc<crate::common::RecGroup> {
-        let ptr = Arc::as_ptr(grp) as usize;
-        if let Some(existing) = groups.get(&ptr) {
-            return Arc::clone(existing);
-        }
-        let slot_vals: Vec<Option<Data>> = lock_unpoisoned(&grp.slots).clone();
-        let frozen_grp = crate::common::RecGroup::new(slot_vals.len());
-        groups.insert(ptr, Arc::clone(&frozen_grp));
-        let mut frozen_slots = Vec::with_capacity(slot_vals.len());
-        for opt in slot_vals {
-            frozen_slots.push(opt.map(|inner| freeze_inner(&inner, cells, groups, depth + 1)));
-        }
-        *lock_unpoisoned(&frozen_grp.slots) = frozen_slots;
-        frozen_grp
+    use crate::common::{sync::lock_unpoisoned, Builtin, RecGroup, Upvalue, UpvalueCell};
+
+    enum Frame {
+        Visit(Data),
+        BuildList {
+            id: Option<(u8, usize, usize)>,
+            len: usize,
+        },
+        BuildTuple {
+            id: Option<(u8, usize, usize)>,
+            len: usize,
+        },
+        BuildRecord {
+            id: Option<(u8, usize, usize)>,
+            keys: Vec<String>,
+        },
+        BuildMap {
+            id: Option<(u8, usize, usize)>,
+            len: usize,
+        },
+        BuildSet {
+            id: Option<(u8, usize, usize)>,
+            len: usize,
+        },
+        BuildLabel {
+            id: Option<(u8, usize, usize)>,
+            tag: String,
+        },
+        BuildPartialBuiltin {
+            id: Option<(u8, usize, usize)>,
+            builtin: Builtin,
+            len: usize,
+        },
+        BuildClosure {
+            id: Option<(u8, usize, usize)>,
+            lambda: Arc<crate::common::lambda::Lambda>,
+            captures: Vec<Upvalue>,
+            rec_groups: Vec<Arc<RecGroup>>,
+            partial_len: usize,
+        },
     }
 
-    fn freeze_inner(
-        d: &Data,
-        cells: &mut HashMap<usize, Arc<crate::common::UpvalueCell>>,
-        groups: &mut HashMap<usize, Arc<crate::common::RecGroup>>,
-        depth: usize,
-    ) -> Data {
-        if depth > 64 || is_primitive_scalar(d) {
-            return d.clone();
+    struct FreezeCtx<'a> {
+        memo: HashMap<(u8, usize, usize), Data>,
+        cells: HashMap<usize, Arc<UpvalueCell>>,
+        groups: HashMap<usize, Arc<RecGroup>>,
+        pending_cells: Vec<(Arc<UpvalueCell>, Data)>,
+        pending_groups: Vec<(Arc<RecGroup>, Vec<Option<Data>>)>,
+        tracked_upvalues: &'a mut Vec<Weak<UpvalueCell>>,
+        visited_nodes: usize,
+    }
+
+    impl<'a> FreezeCtx<'a> {
+        fn get_or_alloc_cell(&mut self, cell: &Arc<UpvalueCell>) -> Arc<UpvalueCell> {
+            let ptr = Arc::as_ptr(cell) as usize;
+            if let Some(existing) = self.cells.get(&ptr) {
+                return Arc::clone(existing);
+            }
+            let frozen_cell = UpvalueCell::new(None);
+            self.cells.insert(ptr, Arc::clone(&frozen_cell));
+            self.tracked_upvalues.push(Arc::downgrade(&frozen_cell));
+            if let Some(inner) = lock_unpoisoned(&cell.slot).clone() {
+                self.pending_cells.push((Arc::clone(&frozen_cell), inner));
+            }
+            frozen_cell
         }
-        match d {
-            Data::Closure(c) => {
-                let mut new_caps = Vec::with_capacity(c.captures.len());
-                for up in &c.captures {
-                    match up {
-                        Upvalue::Strong(cell) => {
-                            let ptr = Arc::as_ptr(cell) as usize;
-                            if let Some(existing) = cells.get(&ptr) {
-                                new_caps.push(Upvalue::Strong(Arc::clone(existing)));
-                            } else {
-                                let frozen_cell = crate::common::UpvalueCell::new(None);
-                                cells.insert(ptr, Arc::clone(&frozen_cell));
-                                let current = lock_unpoisoned(&cell.slot).clone();
-                                let snapped = current.map(|inner| {
-                                    freeze_inner(&inner, cells, groups, depth + 1)
-                                });
-                                *lock_unpoisoned(&frozen_cell.slot) = snapped;
-                                new_caps.push(Upvalue::Strong(frozen_cell));
+
+        fn get_or_alloc_group(&mut self, grp: &Arc<RecGroup>) -> Arc<RecGroup> {
+            let ptr = Arc::as_ptr(grp) as usize;
+            if let Some(existing) = self.groups.get(&ptr) {
+                return Arc::clone(existing);
+            }
+            let slot_vals: Vec<Option<Data>> = lock_unpoisoned(&grp.slots).clone();
+            let frozen_grp = RecGroup::new(slot_vals.len());
+            self.groups.insert(ptr, Arc::clone(&frozen_grp));
+            self.pending_groups
+                .push((Arc::clone(&frozen_grp), slot_vals));
+            frozen_grp
+        }
+
+        fn freeze_one(&mut self, root: &Data) -> Result<Data, String> {
+            let mut work: Vec<Frame> = vec![Frame::Visit(root.clone())];
+            let mut results: Vec<Data> = Vec::new();
+
+            while let Some(frame) = work.pop() {
+                match frame {
+                    Frame::Visit(d) => {
+                        if is_primitive_scalar(&d) {
+                            results.push(d);
+                            continue;
+                        }
+                        let id = d.value_identity();
+                        if let Some(key) = id {
+                            if let Some(cached) = self.memo.get(&key) {
+                                results.push(cached.clone());
+                                continue;
                             }
                         }
-                        Upvalue::WeakGroup { group, slot, .. } => {
-                            if let Some(strong) = group.upgrade() {
-                                let frozen = freeze_rec_group(&strong, cells, groups, depth + 1);
-                                new_caps.push(Upvalue::WeakGroup {
-                                    group_id: frozen.id(),
-                                    group: Arc::downgrade(&frozen),
-                                    slot: *slot,
+                        self.visited_nodes = self.visited_nodes.saturating_add(1);
+                        if self.visited_nodes > MAX_FREEZE_NODES {
+                            return Err(format!(
+                                "EffectTrace replay snapshot exceeded maximum graph node budget ({})",
+                                MAX_FREEZE_NODES
+                            ));
+                        }
+                        match d {
+                            Data::Closure(c) => {
+                                let mut new_caps = Vec::with_capacity(c.captures.len());
+                                for up in &c.captures {
+                                    match up {
+                                        Upvalue::Strong(cell) => {
+                                            new_caps
+                                                .push(Upvalue::Strong(self.get_or_alloc_cell(cell)));
+                                        }
+                                        Upvalue::WeakGroup { group, slot, .. } => {
+                                            if let Some(strong) = group.upgrade() {
+                                                let frozen = self.get_or_alloc_group(&strong);
+                                                new_caps.push(Upvalue::WeakGroup {
+                                                    group_id: frozen.id(),
+                                                    group: Arc::downgrade(&frozen),
+                                                    slot: *slot,
+                                                });
+                                            } else {
+                                                new_caps.push(up.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                let new_rec_groups: Vec<Arc<RecGroup>> = c
+                                    .rec_groups
+                                    .iter()
+                                    .map(|g| self.get_or_alloc_group(g))
+                                    .collect();
+                                let partial_len = c.partial_args.len();
+                                let lambda = Arc::clone(&c.lambda);
+                                work.push(Frame::BuildClosure {
+                                    id,
+                                    lambda,
+                                    captures: new_caps,
+                                    rec_groups: new_rec_groups,
+                                    partial_len,
                                 });
-                            } else {
-                                new_caps.push(up.clone());
+                                for arg in c.partial_args.iter().rev() {
+                                    work.push(Frame::Visit(arg.clone()));
+                                }
+                            }
+                            Data::List(xs) => {
+                                let len = xs.len();
+                                work.push(Frame::BuildList { id, len });
+                                for x in xs.iter().rev() {
+                                    work.push(Frame::Visit(x.clone()));
+                                }
+                            }
+                            Data::Tuple(xs) => {
+                                let len = xs.len();
+                                work.push(Frame::BuildTuple { id, len });
+                                for x in xs.iter().rev() {
+                                    work.push(Frame::Visit(x.clone()));
+                                }
+                            }
+                            Data::Record(r) => {
+                                let mut keys = Vec::with_capacity(r.len());
+                                let mut vals = Vec::with_capacity(r.len());
+                                for (k, v) in r.iter() {
+                                    keys.push(k.clone());
+                                    vals.push(v.clone());
+                                }
+                                work.push(Frame::BuildRecord { id, keys });
+                                for v in vals.into_iter().rev() {
+                                    work.push(Frame::Visit(v));
+                                }
+                            }
+                            Data::Map(m) => {
+                                let len = m.len();
+                                let entries: Vec<(Data, Data)> =
+                                    m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                work.push(Frame::BuildMap { id, len });
+                                for (k, v) in entries.into_iter().rev() {
+                                    work.push(Frame::Visit(v));
+                                    work.push(Frame::Visit(k));
+                                }
+                            }
+                            Data::Set(s) => {
+                                let len = s.len();
+                                let elems: Vec<Data> = s.iter().cloned().collect();
+                                work.push(Frame::BuildSet { id, len });
+                                for x in elems.into_iter().rev() {
+                                    work.push(Frame::Visit(x));
+                                }
+                            }
+                            Data::Label(l) => {
+                                let tag = l.0.clone();
+                                let inner = l.1.clone();
+                                work.push(Frame::BuildLabel { id, tag });
+                                work.push(Frame::Visit(inner));
+                            }
+                            Data::PartialBuiltin(pb) => {
+                                let builtin = pb.builtin();
+                                let args = pb.args().to_vec();
+                                let len = args.len();
+                                work.push(Frame::BuildPartialBuiltin { id, builtin, len });
+                                for x in args.into_iter().rev() {
+                                    work.push(Frame::Visit(x));
+                                }
+                            }
+                            other => {
+                                results.push(other);
                             }
                         }
                     }
+                    Frame::BuildList { id, len } => {
+                        let start = results.len() - len;
+                        let built = Data::list(results.split_off(start));
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildTuple { id, len } => {
+                        let start = results.len() - len;
+                        let built = Data::tuple(results.split_off(start));
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildRecord { id, keys } => {
+                        let start = results.len() - keys.len();
+                        let vals = results.split_off(start);
+                        let built = Data::record(keys.into_iter().zip(vals).collect());
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildMap { id, len } => {
+                        let start = results.len() - len * 2;
+                        let flat = results.split_off(start);
+                        let mut map = BTreeMap::new();
+                        let mut it = flat.into_iter();
+                        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                            map.insert(k, v);
+                        }
+                        let built = Data::map(map);
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildSet { id, len } => {
+                        let start = results.len() - len;
+                        let elems = results.split_off(start);
+                        let built = Data::set(elems.into_iter().collect());
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildLabel { id, tag } => {
+                        let inner = results.pop().unwrap_or(Data::Unit);
+                        let built = Data::label(tag, inner);
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildPartialBuiltin { id, builtin, len } => {
+                        let start = results.len() - len;
+                        let built = Data::partial_builtin(builtin, results.split_off(start));
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
+                    Frame::BuildClosure {
+                        id,
+                        lambda,
+                        captures,
+                        rec_groups,
+                        partial_len,
+                    } => {
+                        let start = results.len() - partial_len;
+                        let partial_args = results.split_off(start);
+                        let built = Data::Closure(Box::new(Closure {
+                            lambda,
+                            captures,
+                            rec_groups,
+                            partial_args,
+                        }));
+                        if let Some(key) = id {
+                            self.memo.insert(key, built.clone());
+                        }
+                        results.push(built);
+                    }
                 }
-                let new_rec_groups = c
-                    .rec_groups
-                    .iter()
-                    .map(|g| freeze_rec_group(g, cells, groups, depth + 1))
-                    .collect();
-                let new_partial_args = c
-                    .partial_args
-                    .iter()
-                    .map(|arg| freeze_inner(arg, cells, groups, depth + 1))
-                    .collect();
-                Data::Closure(Box::new(Closure {
-                    lambda: Arc::clone(&c.lambda),
-                    captures: new_caps,
-                    rec_groups: new_rec_groups,
-                    partial_args: new_partial_args,
-                }))
             }
-            Data::List(xs) => Data::list(
-                xs.iter()
-                    .map(|x| freeze_inner(x, cells, groups, depth + 1))
-                    .collect(),
-            ),
-            Data::Tuple(xs) => Data::tuple(
-                xs.iter()
-                    .map(|x| freeze_inner(x, cells, groups, depth + 1))
-                    .collect(),
-            ),
-            Data::Record(r) => Data::record(
-                r.iter()
-                    .map(|(k, v)| (k.clone(), freeze_inner(v, cells, groups, depth + 1)))
-                    .collect(),
-            ),
-            Data::Map(m) => Data::map(
-                m.iter()
-                    .map(|(k, v)| {
-                        (
-                            freeze_inner(k, cells, groups, depth + 1),
-                            freeze_inner(v, cells, groups, depth + 1),
-                        )
-                    })
-                    .collect(),
-            ),
-            Data::Set(s) => Data::set(
-                s.iter()
-                    .map(|x| freeze_inner(x, cells, groups, depth + 1))
-                    .collect(),
-            ),
-            Data::Label(l) => {
-                Data::label(l.0.clone(), freeze_inner(&l.1, cells, groups, depth + 1))
+            Ok(results.pop().unwrap_or(Data::Unit))
+        }
+
+        fn drain_pending(&mut self) -> Result<(), String> {
+            while !self.pending_cells.is_empty() || !self.pending_groups.is_empty() {
+                while let Some((frozen_cell, inner)) = self.pending_cells.pop() {
+                    let snapped = self.freeze_one(&inner)?;
+                    *lock_unpoisoned(&frozen_cell.slot) = Some(snapped);
+                }
+                while let Some((frozen_grp, slots)) = self.pending_groups.pop() {
+                    let mut frozen_slots = Vec::with_capacity(slots.len());
+                    for opt in slots {
+                        let next = match opt {
+                            Some(v) => Some(self.freeze_one(&v)?),
+                            None => None,
+                        };
+                        frozen_slots.push(next);
+                    }
+                    *lock_unpoisoned(&frozen_grp.slots) = frozen_slots;
+                }
             }
-            Data::PartialBuiltin(pb) => Data::partial_builtin(
-                pb.builtin(),
-                pb.args()
-                    .iter()
-                    .map(|x| freeze_inner(x, cells, groups, depth + 1))
-                    .collect(),
-            ),
-            other => other.clone(),
+            Ok(())
         }
     }
-    let mut cells = HashMap::new();
-    let mut groups = HashMap::new();
-    freeze_inner(root, &mut cells, &mut groups, 0)
+
+    let mut ctx = FreezeCtx {
+        memo: HashMap::new(),
+        cells: HashMap::new(),
+        groups: HashMap::new(),
+        pending_cells: Vec::new(),
+        pending_groups: Vec::new(),
+        tracked_upvalues,
+        visited_nodes: 0,
+    };
+    let frozen_root = ctx.freeze_one(root)?;
+    ctx.drain_pending()?;
+    Ok(frozen_root)
+}
+
+/// Snapshots any `Upvalue::Strong` cells carried inside a [`ResumeSignal`]
+/// (`Value`, `InvokeRestart`, or `RaiseCondition`) so subsequent `mut`
+/// mutations never corrupt recorded `EffectEvent.response` snapshots (and
+/// repeated replays of an immutable `&EffectTrace` stay isolated).
+pub(super) fn freeze_replay_signal(
+    signal: &ResumeSignal,
+    tracked_upvalues: &mut Vec<Weak<crate::common::UpvalueCell>>,
+) -> Result<ResumeSignal, String> {
+    match signal {
+        ResumeSignal::Value(data) => Ok(ResumeSignal::Value(freeze_replay_data(
+            data,
+            tracked_upvalues,
+        )?)),
+        ResumeSignal::InvokeRestart(name, arg) => Ok(ResumeSignal::InvokeRestart(
+            name.clone(),
+            freeze_replay_data(arg, tracked_upvalues)?,
+        )),
+        ResumeSignal::RaiseCondition(cond) => Ok(ResumeSignal::RaiseCondition(freeze_replay_data(
+            cond,
+            tracked_upvalues,
+        )?)),
+    }
 }
 
 /// Structural equality helper for [`EffectTrace`] replay that compares

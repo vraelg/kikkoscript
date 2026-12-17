@@ -153,7 +153,7 @@ pub use prelude::{
 };
 pub use session::{is_balanced_input, Session, SessionError};
 pub use vm::{
-    fiber::{json::JsonError, Fiber, ResumeSignal, Step},
+    fiber::{json::JsonError, Fiber, ResumeSignal, Step, MAX_CONSECUTIVE_HOST_RAISES},
     trace::{Trace, TraceKind},
 };
 

@@ -1190,7 +1190,7 @@ impl Unifier {
             if self.traits.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
-            let matched = match_impl_target(
+            let matched = self.match_impl_target(
                 &self.traits.impl_defs[idx].target_template,
                 self.traits.impl_defs[idx].param_count,
                 self.traits.impl_defs[idx].effect_param_count,
@@ -1327,7 +1327,7 @@ impl Unifier {
             if self.traits.impl_defs[idx].trait_name != trait_name {
                 continue;
             }
-            if let Some((bindings, matched_effs)) = match_impl_target(
+            if let Some((bindings, matched_effs)) = self.match_impl_target(
                 &self.traits.impl_defs[idx].target_template,
                 self.traits.impl_defs[idx].param_count,
                 self.traits.impl_defs[idx].effect_param_count,
@@ -1466,7 +1466,7 @@ impl Unifier {
                     continue;
                 }
                 if let Some(partial_binds) =
-                    match_impl_partial(&tmpl_elems[0], imp.param_count, &pat)
+                    self.match_impl_partial(&tmpl_elems[0], imp.param_count, &pat)
                 {
                     candidates.push((idx, partial_binds));
                 }
@@ -1498,13 +1498,14 @@ impl Unifier {
         let target_tuple = Ty::Tuple(vec![pat.clone(), val.clone()]);
         let matches_any_impl = self.traits.impl_defs.iter().any(|imp| {
             imp.trait_name == "Accepts"
-                && match_impl_target(
-                    &imp.target_template,
-                    imp.param_count,
-                    imp.effect_param_count,
-                    &target_tuple,
-                )
-                .is_some()
+                && self
+                    .match_impl_target(
+                        &imp.target_template,
+                        imp.param_count,
+                        imp.effect_param_count,
+                        &target_tuple,
+                    )
+                    .is_some()
         });
         if !matches_any_impl {
             return Ok(false);
@@ -1948,67 +1949,40 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
 /// Pure, side-effect-free pattern match of a concrete/Skolem `target` type
 /// against an `ImplDef`'s `template` (`TyVarId(0..param_count)` and
 /// `RowVarId(0..eff_param_count)`).
-fn match_impl_target(
-    template: &Ty,
-    param_count: usize,
-    eff_param_count: usize,
-    target: &Ty,
-) -> Option<(Vec<Ty>, Vec<Option<EffectRow>>)> {
-    let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
-    let mut eff_bindings: Vec<Option<EffectRow>> = vec![None; eff_param_count];
-    fn go(
-        tmpl: &Ty,
-        target: &Ty,
-        bindings: &mut [Option<Ty>],
-        eff_bindings: &mut [Option<EffectRow>],
-    ) -> bool {
-        match (tmpl, target) {
-            (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
-                Some(prev) => prev == actual,
-                None => {
-                    bindings[id.0] = Some(actual.clone());
-                    true
-                }
-            },
-            (Ty::Unit, Ty::Unit)
-            | (Ty::Int, Ty::Int)
-            | (Ty::Float, Ty::Float)
-            | (Ty::Rat, Ty::Rat)
-            | (Ty::Bool, Ty::Bool)
-            | (Ty::String, Ty::String)
-            | (Ty::Keyword, Ty::Keyword)
-            | (Ty::Bytes, Ty::Bytes)
-            | (Ty::FloatArray, Ty::FloatArray)
-            | (Ty::Regex, Ty::Regex) => true,
-            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
-                go(a, b, bindings, eff_bindings)
+impl Unifier {
+    fn tys_match_nominal(&self, a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) => {
+                self.named_types_match(n1, n2)
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| self.tys_match_nominal(x, y))
+            }
+            (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) | (Ty::Neg(x), Ty::Neg(y)) => {
+                self.tys_match_nominal(x, y)
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                go(k1, k2, bindings, eff_bindings) && go(v1, v2, bindings, eff_bindings)
+                self.tys_match_nominal(k1, k2) && self.tys_match_nominal(v1, v2)
             }
-            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
-                .iter()
-                .zip(ys.iter())
-                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
-                .iter()
-                .zip(a2.iter())
-                .all(|(x, y)| go(x, y, bindings, eff_bindings)),
-            (Ty::Record(r1), Ty::Record(r2)) => {
+            (Ty::Tuple(xs), Ty::Tuple(ys))
+            | (Ty::Union(xs), Ty::Union(ys))
+            | (Ty::Intersection(xs), Ty::Intersection(ys)) => {
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys.iter())
+                        .all(|(x, y)| self.tys_match_nominal(x, y))
+            }
+            (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
                 let (f1, t1) = r1.flatten();
                 let (f2, t2) = r2.flatten();
-                if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
-                    return false;
-                }
-                for (k, v1) in &f1 {
-                    let Some(v2) = f2.get(k) else {
-                        return false;
-                    };
-                    if !go(v1, v2, bindings, eff_bindings) {
-                        return false;
-                    }
-                }
-                true
+                t1 == t2
+                    && f1.len() == f2.len()
+                    && f1
+                        .iter()
+                        .all(|(k, v1)| f2.get(k).is_some_and(|v2| self.tys_match_nominal(v1, v2)))
             }
             (
                 Ty::Function {
@@ -2021,90 +1995,199 @@ fn match_impl_target(
                     ret: r2,
                     effect: e2,
                 },
-            ) => {
-                if !go(a1, a2, bindings, eff_bindings) || !go(r1, r2, bindings, eff_bindings) {
-                    return false;
+            ) => e1 == e2 && self.tys_match_nominal(a1, a2) && self.tys_match_nominal(r1, r2),
+            (
+                Ty::EffectHandle {
+                    tag: t1,
+                    arg: a1,
+                    ret: r1,
+                },
+                Ty::EffectHandle {
+                    tag: t2,
+                    arg: a2,
+                    ret: r2,
+                },
+            ) => t1 == t2 && self.tys_match_nominal(a1, a2) && self.tys_match_nominal(r1, r2),
+            _ => a == b,
+        }
+    }
+
+    /// Matches a concrete (resolved) target type against a polymorphic `impl`
+    /// template whose bound parameters use `Ty::Var(TyVarId(0..param_count))` (and
+    /// whose bound effect-row parameters use `EffectRow::Var(RowVarId(0..eff_param_count))`).
+    pub(super) fn match_impl_target(
+        &self,
+        template: &Ty,
+        param_count: usize,
+        eff_param_count: usize,
+        target: &Ty,
+    ) -> Option<(Vec<Ty>, Vec<Option<EffectRow>>)> {
+        let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
+        let mut eff_bindings: Vec<Option<EffectRow>> = vec![None; eff_param_count];
+        fn go(
+            u: &Unifier,
+            tmpl: &Ty,
+            target: &Ty,
+            bindings: &mut [Option<Ty>],
+            eff_bindings: &mut [Option<EffectRow>],
+        ) -> bool {
+            match (tmpl, target) {
+                (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
+                    Some(prev) => u.tys_match_nominal(prev, actual),
+                    None => {
+                        bindings[id.0] = Some(actual.clone());
+                        true
+                    }
+                },
+                (Ty::Unit, Ty::Unit)
+                | (Ty::Int, Ty::Int)
+                | (Ty::Float, Ty::Float)
+                | (Ty::Rat, Ty::Rat)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::String, Ty::String)
+                | (Ty::Keyword, Ty::Keyword)
+                | (Ty::Bytes, Ty::Bytes)
+                | (Ty::FloatArray, Ty::FloatArray)
+                | (Ty::Regex, Ty::Regex) => true,
+                (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
+                    go(u, a, b, bindings, eff_bindings)
                 }
-                if let EffectRow::Var(rv) = e1 {
-                    if rv.0 < eff_bindings.len() {
-                        match &eff_bindings[rv.0] {
-                            Some(prev) => return prev == e2,
-                            None => eff_bindings[rv.0] = Some(e2.clone()),
+                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                    go(u, k1, k2, bindings, eff_bindings) && go(u, v1, v2, bindings, eff_bindings)
+                }
+                (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| go(u, x, y, bindings, eff_bindings)),
+                (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                    if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
+                {
+                    a1.iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| go(u, x, y, bindings, eff_bindings))
+                }
+                (Ty::Record(r1), Ty::Record(r2)) => {
+                    let (f1, t1) = r1.flatten();
+                    let (f2, t2) = r2.flatten();
+                    if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
+                        return false;
+                    }
+                    for (k, v1) in &f1 {
+                        let Some(v2) = f2.get(k) else {
+                            return false;
+                        };
+                        if !go(u, v1, v2, bindings, eff_bindings) {
+                            return false;
                         }
                     }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    if !go(template, target, &mut bindings, &mut eff_bindings) {
-        return None;
-    }
-    let ty_vec: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<_>>>()?;
-    Some((ty_vec, eff_bindings))
-}
-
-/// Partial template match for one component of a multi-parameter `impl` target
-/// (allows unreferenced parameters from other components to stay `None`).
-fn match_impl_partial(template: &Ty, param_count: usize, target: &Ty) -> Option<Vec<Option<Ty>>> {
-    let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
-    fn go(tmpl: &Ty, target: &Ty, bindings: &mut [Option<Ty>]) -> bool {
-        match (tmpl, target) {
-            (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
-                Some(prev) => prev == actual,
-                None => {
-                    bindings[id.0] = Some(actual.clone());
                     true
                 }
-            },
-            (Ty::Unit, Ty::Unit)
-            | (Ty::Int, Ty::Int)
-            | (Ty::Float, Ty::Float)
-            | (Ty::Rat, Ty::Rat)
-            | (Ty::Bool, Ty::Bool)
-            | (Ty::String, Ty::String)
-            | (Ty::Keyword, Ty::Keyword)
-            | (Ty::Bytes, Ty::Bytes)
-            | (Ty::FloatArray, Ty::FloatArray)
-            | (Ty::Regex, Ty::Regex) => true,
-            (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => go(a, b, bindings),
-            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => go(k1, k2, bindings) && go(v1, v2, bindings),
-            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-                xs.iter().zip(ys.iter()).all(|(x, y)| go(x, y, bindings))
-            }
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
-                a1.iter().zip(a2.iter()).all(|(x, y)| go(x, y, bindings))
-            }
-            (Ty::Record(r1), Ty::Record(r2)) => {
-                let (f1, t1) = r1.flatten();
-                let (f2, t2) = r2.flatten();
-                if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
-                    return false;
-                }
-                for (k, v1) in &f1 {
-                    let Some(v2) = f2.get(k) else {
-                        return false;
-                    };
-                    if !go(v1, v2, bindings) {
+                (
+                    Ty::Function {
+                        arg: a1,
+                        ret: r1,
+                        effect: e1,
+                    },
+                    Ty::Function {
+                        arg: a2,
+                        ret: r2,
+                        effect: e2,
+                    },
+                ) => {
+                    if !go(u, a1, a2, bindings, eff_bindings)
+                        || !go(u, r1, r2, bindings, eff_bindings)
+                    {
                         return false;
                     }
+                    if let EffectRow::Var(rv) = e1 {
+                        if rv.0 < eff_bindings.len() {
+                            match &eff_bindings[rv.0] {
+                                Some(prev) => return prev == e2,
+                                None => eff_bindings[rv.0] = Some(e2.clone()),
+                            }
+                        }
+                    }
+                    true
                 }
-                true
+                _ => false,
             }
-            (
-                Ty::Function {
-                    arg: a1, ret: r1, ..
-                },
-                Ty::Function {
-                    arg: a2, ret: r2, ..
-                },
-            ) => go(a1, a2, bindings) && go(r1, r2, bindings),
-            _ => false,
         }
+
+        if !go(self, template, target, &mut bindings, &mut eff_bindings) {
+            return None;
+        }
+        let ty_vec: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<_>>>()?;
+        Some((ty_vec, eff_bindings))
     }
-    go(template, target, &mut bindings).then_some(bindings)
+    /// Partial template match for one component of a multi-parameter `impl` target
+    /// (allows unreferenced parameters from other components to stay `None`).
+    fn match_impl_partial(
+        &self,
+        template: &Ty,
+        param_count: usize,
+        target: &Ty,
+    ) -> Option<Vec<Option<Ty>>> {
+        let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
+        fn go(u: &Unifier, tmpl: &Ty, target: &Ty, bindings: &mut [Option<Ty>]) -> bool {
+            match (tmpl, target) {
+                (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
+                    Some(prev) => u.tys_match_nominal(prev, actual),
+                    None => {
+                        bindings[id.0] = Some(actual.clone());
+                        true
+                    }
+                },
+                (Ty::Unit, Ty::Unit)
+                | (Ty::Int, Ty::Int)
+                | (Ty::Float, Ty::Float)
+                | (Ty::Rat, Ty::Rat)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::String, Ty::String)
+                | (Ty::Keyword, Ty::Keyword)
+                | (Ty::Bytes, Ty::Bytes)
+                | (Ty::FloatArray, Ty::FloatArray)
+                | (Ty::Regex, Ty::Regex) => true,
+                (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => go(u, a, b, bindings),
+                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                    go(u, k1, k2, bindings) && go(u, v1, v2, bindings)
+                }
+                (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                    xs.iter().zip(ys.iter()).all(|(x, y)| go(u, x, y, bindings))
+                }
+                (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                    if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
+                {
+                    a1.iter().zip(a2.iter()).all(|(x, y)| go(u, x, y, bindings))
+                }
+                (Ty::Record(r1), Ty::Record(r2)) => {
+                    let (f1, t1) = r1.flatten();
+                    let (f2, t2) = r2.flatten();
+                    if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
+                        return false;
+                    }
+                    for (k, v1) in &f1 {
+                        let Some(v2) = f2.get(k) else {
+                            return false;
+                        };
+                        if !go(u, v1, v2, bindings) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                (
+                    Ty::Function {
+                        arg: a1, ret: r1, ..
+                    },
+                    Ty::Function {
+                        arg: a2, ret: r2, ..
+                    },
+                ) => go(u, a1, a2, bindings) && go(u, r1, r2, bindings),
+                _ => false,
+            }
+        }
+        go(self, template, target, &mut bindings).then_some(bindings)
+    }
 }
 
 /// Coherence overlap check: returns `true` if there exists ANY substitution of

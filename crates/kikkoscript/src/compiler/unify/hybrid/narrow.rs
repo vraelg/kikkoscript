@@ -574,6 +574,16 @@ impl Unifier {
 
             // Case 3: Concrete literal or structural pattern matching member(s) of `remaining`.
             let matched_members = self.filter_union_for_pattern(&remaining, &arm.pattern.item);
+            let matched_opaque_named: Option<Vec<Ty>> = matched_members.as_ref().and_then(|ms| {
+                if !ms.is_empty()
+                    && matches!(arm.pattern.item, Pattern::Record { name: Some(_), .. })
+                    && ms.iter().all(|m| matches!(self.prune_ty(m), Ty::Named(_, _)))
+                {
+                    Some(ms.clone())
+                } else {
+                    None
+                }
+            });
             let target_ty = if let Some(matched) = matched_members {
                 if matched.is_empty() {
                     return Err(Syntax::error(
@@ -620,8 +630,23 @@ impl Unifier {
                 self.unify(&result_ty, &body_ty, &arm.body.span)?;
             }
 
-            guard_kinds.push(ArmGuardKind::Normal);
-            if arm.guard.is_none() {
+            let arm_kind = if let Some(opaque_ms) = matched_opaque_named {
+                let irrefutable = arm.guard.is_none()
+                    && opaque_ms
+                        .iter()
+                        .all(|m| self.is_irrefutable_for_ty(&arm.pattern.item, m));
+                if irrefutable {
+                    ArmGuardKind::PureTypeGuard(opaque_ms)
+                } else {
+                    ArmGuardKind::PartialTypeGuard(opaque_ms)
+                }
+            } else {
+                ArmGuardKind::Normal
+            };
+            let contributes = matches!(arm_kind, ArmGuardKind::PureTypeGuard(_))
+                || (matches!(arm_kind, ArmGuardKind::Normal) && arm.guard.is_none());
+            guard_kinds.push(arm_kind);
+            if contributes {
                 covered_arm_indices.push(arm_idx);
                 remaining = self.recompute_remaining_union(
                     &initial_resolved,
@@ -671,6 +696,17 @@ impl Unifier {
         })
     }
 
+    fn pat_record_matches_named(&self, pat_rec_name: Option<&str>, ty_name: &str) -> bool {
+        let Some(pn) = pat_rec_name else {
+            return false;
+        };
+        if let Some(def) = self.scopes.type_defs.get(pn) {
+            self.named_types_match(def.qualified_name(), ty_name)
+        } else {
+            self.named_types_match(pn, ty_name)
+        }
+    }
+
     /// Filters `remaining` union members to those structurally compatible with
     /// `pat`, returning `None` only for wildcard/symbol/unclassified patterns.
     pub(in crate::compiler::unify) fn filter_union_for_pattern(
@@ -690,7 +726,9 @@ impl Unifier {
                 let matched = remaining
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
-                        Ty::Named(n, _) => pat_rec_name.as_deref() == Some(n.as_str()),
+                        Ty::Named(n, _) => {
+                            self.pat_record_matches_named(pat_rec_name.as_deref(), &n)
+                        }
                         Ty::Record(row) => {
                             let (rec_fields, tail) = self.flatten_field_row(&row);
                             req_fields.iter().all(|(k, p)| match rec_fields.get(*k) {
@@ -740,7 +778,7 @@ impl Unifier {
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
                         Ty::Named(adt_name, _) => matches!(
-                            self.scopes.type_defs.get(&adt_name),
+                            self.lookup_canonical_type_def(&adt_name),
                             Some(TypeDef::Adt(adt)) if adt.constructors.contains_key(tag)
                         ),
                         Ty::Variant(row) => {
@@ -1370,7 +1408,7 @@ impl Unifier {
     ///
     /// Crucially, `Pattern::Lit(Lit::Unit)` is irrefutable ONLY against `Ty::Unit`,
     /// never against a union like `Int | ()`.
-    pub(in crate::compiler::unify) fn is_irrefutable_for_ty(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
+    pub(in crate::compiler::unify) fn is_irrefutable_for_ty(&mut self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
         let pruned = self.prune_ty(ty);
         if let Some(exact) = pattern_exact_ty(pat) {
             if exact == pruned {
@@ -1388,8 +1426,8 @@ impl Unifier {
                 _ => false,
             },
             Pattern::Record {
+                name: pat_rec_name,
                 fields: pat_fields,
-                ..
             } => match pruned {
                 Ty::Record(row) => {
                     let (rec_fields, _) = self.flatten_field_row(&row);
@@ -1398,6 +1436,25 @@ impl Unifier {
                             .get(k)
                             .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
                     })
+                }
+                Ty::Named(ref n, ref args) => {
+                    if !self.pat_record_matches_named(pat_rec_name.as_deref(), n) {
+                        return false;
+                    }
+                    let Some(unsealed) = self.unseal_opaque_alias_ty(n, args) else {
+                        return false;
+                    };
+                    match self.prune_ty(&unsealed) {
+                        Ty::Record(row) => {
+                            let (rec_fields, _) = self.flatten_field_row(&row);
+                            pat_fields.iter().all(|(k, p)| {
+                                rec_fields
+                                    .get(k)
+                                    .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
+                            })
+                        }
+                        _ => false,
+                    }
                 }
                 _ => false,
             },

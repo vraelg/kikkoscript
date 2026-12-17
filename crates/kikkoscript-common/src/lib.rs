@@ -69,9 +69,9 @@ pub use span::{FormattedSpan, MacroOrigin, Span, SpanKey, Spanned};
 #[doc(hidden)]
 pub use sync::{lock_unpoisoned, Lock, LockGuard};
 pub use ty::{
-    builtin_type_arity, builtin_type_from_name, is_reserved_builtin_type_name, EffectRow,
-    EffectTag, FieldRow, InferredType, RowVarId, Scheme, SingletonTy, TraitBound, Ty, TyVarId,
-    VarKind, BUILTIN_TYPE_NAMES,
+    builtin_type_arity, builtin_type_from_name, is_reserved_builtin_type_name, nominal_display_name,
+    EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, SingletonTy, TraitBound, Ty,
+    TyVarId, VarKind, BUILTIN_TYPE_NAMES, NOMINAL_PROVENANCE_SEP,
 };
 
 #[cfg(feature = "std")]

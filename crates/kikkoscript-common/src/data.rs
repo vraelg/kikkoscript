@@ -2916,12 +2916,13 @@ impl Data {
         }
     }
 
-    /// Returns a stable `(kind_tag, ptr_addr, len)` identity for heap-allocated
-    /// container variants so traversals (such as host memory accounting) can
-    /// deduplicate shared DAG subgraphs without double-counting or hanging.
+    /// Returns a stable `(kind_tag, ptr_addr, len)` identity strictly for
+    /// `Arc`-shared heap container variants so traversals (such as host memory
+    /// accounting, `EffectTrace` snapshotting, and structural replay equality)
+    /// can deduplicate shared DAG subgraphs without ABA pointer reuse on
+    /// uniquely-owned `Box` variants (`Data::Label`, `Data::Closure`).
     pub fn heap_identity(&self) -> Option<(u8, usize, usize)> {
         match self {
-            Data::Label(lbl) => Some((1, core::ptr::from_ref(lbl.as_ref()) as usize, 0)),
             Data::Tuple(t) => Some((2, Arc::as_ptr(&t.0) as usize, t.len())),
             Data::List(ls) => Some((3, ls.as_slice().as_ptr() as usize, ls.len())),
             Data::Record(rec) => Some((4, Arc::as_ptr(rec) as usize, rec.len())),

@@ -25,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    replay::freeze_replay_data,
+    replay::{freeze_replay_data, freeze_replay_signal},
     types::{deserialize_as, normalize_exit_code},
     EffectEvent, EffectTrace, Host, HostBytecode, HostError,
 };
@@ -427,17 +427,31 @@ impl<'a> Host<'a> {
                     return Ok(val);
                 }
                 Step::Effect(mut effect) => {
-                    let meta = record.as_ref().map(|_| {
-                        (
+                    let meta = if let Some(trace) = record.as_deref_mut() {
+                        let frozen_payload = match effect.data() {
+                            Some(d) => match freeze_replay_data(d, &mut trace.frozen_upvalues) {
+                                Ok(v) => v,
+                                Err(msg) => {
+                                    let spans = vec![fiber
+                                        .closure
+                                        .lambda
+                                        .index_span(fiber.ip.saturating_sub(1))];
+                                    let t = Trace::error("Resource", &msg, spans);
+                                    step = fiber.abort_with_defers(t)?;
+                                    continue;
+                                }
+                            },
+                            None => Data::Unit,
+                        };
+                        Some((
                             effect.name().to_string(),
                             effect.is_condition(),
                             effect.is_warning(),
-                            effect
-                                .data()
-                                .map(freeze_replay_data)
-                                .unwrap_or(Data::Unit),
-                        )
-                    });
+                            frozen_payload,
+                        ))
+                    } else {
+                        None
+                    };
 
                     #[cfg(feature = "std")]
                     let is_par_map = effect.id() == crate::common::effect::PAR_MAP_EFFECT_ID;
@@ -509,12 +523,25 @@ impl<'a> Host<'a> {
                         Some(Ok(sig)),
                     ) = (record.as_deref_mut(), meta, outcome.as_ref())
                     {
+                        let frozen_response =
+                            match freeze_replay_signal(sig, &mut trace.frozen_upvalues) {
+                                Ok(r) => r,
+                                Err(msg) => {
+                                    let spans = vec![fiber
+                                        .closure
+                                        .lambda
+                                        .index_span(fiber.ip.saturating_sub(1))];
+                                    let t = Trace::error("Resource", &msg, spans);
+                                    step = fiber.abort_with_defers(t)?;
+                                    continue;
+                                }
+                            };
                         trace.events.push(EffectEvent {
                             name,
                             is_condition,
                             is_warning,
                             payload,
-                            response: sig.clone(),
+                            response: frozen_response,
                         });
                     }
 

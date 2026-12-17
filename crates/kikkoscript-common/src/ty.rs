@@ -762,6 +762,17 @@ pub fn concrete_strict_subtype(sub: &Ty, sup: &Ty) -> bool {
     )
 }
 
+/// Internal separator delimiting a nominal type's user-facing display name
+/// from its defining module provenance suffix (`"Secret\x1f<origin>"`).
+pub const NOMINAL_PROVENANCE_SEP: char = '\x1f';
+
+/// Strips any internal defining-module provenance suffix from a [`Ty::Named`]
+/// identifier, returning the user-facing display name.
+#[inline]
+pub fn nominal_display_name(raw: &str) -> &str {
+    raw.split(NOMINAL_PROVENANCE_SEP).next().unwrap_or(raw)
+}
+
 /// Returns `true` when two concrete non-variable types have provably empty
 /// intersection at runtime.
 pub fn concrete_types_disjoint(a: &Ty, b: &Ty) -> bool {
@@ -786,7 +797,19 @@ pub fn concrete_types_disjoint(a: &Ty, b: &Ty) -> bool {
                     .zip(ys.iter())
                     .any(|(x, y)| concrete_types_disjoint(x, y))
         }
-        (Ty::Named(n1, _), Ty::Named(n2, _)) => n1 != n2,
+        (Ty::Named(n1, _), Ty::Named(n2, _)) => {
+            if n1 == n2 {
+                false
+            } else {
+                let q1 = n1.contains(NOMINAL_PROVENANCE_SEP);
+                let q2 = n2.contains(NOMINAL_PROVENANCE_SEP);
+                if q1 == q2 {
+                    true
+                } else {
+                    nominal_display_name(n1) != nominal_display_name(n2)
+                }
+            }
+        }
         _ => ty_head_tag(a) != ty_head_tag(b),
     }
 }
@@ -1418,8 +1441,9 @@ impl PrettyPrinter {
                 }
             }
             Ty::Named(name, args) => {
+                let display = nominal_display_name(name);
                 if args.is_empty() {
-                    name.clone()
+                    String::from(display)
                 } else {
                     let parts: Vec<String> = args
                         .iter()
@@ -1441,7 +1465,7 @@ impl PrettyPrinter {
                             }
                         })
                         .collect();
-                    format!("{} {}", name, parts.join(" "))
+                    format!("{} {}", display, parts.join(" "))
                 }
             }
             Ty::EffectHandle { tag, arg, ret } => {

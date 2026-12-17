@@ -81,6 +81,13 @@ pub(crate) fn enter_host_callback_reentrancy(
     }
 }
 
+/// Maximum number of consecutive host [`ResumeSignal::RaiseCondition`]
+/// re-entries without normal execution progress (`Value`, `InvokeRestart`,
+/// in-script `resume`/`restart`, or an aborting handler returning a value).
+/// Guards against infinite `rearm_declined_prompts()` / host `on_condition`
+/// ping-pong loops even under an unbudgeted [`Host::new`](crate::Host::new).
+pub const MAX_CONSECUTIVE_HOST_RAISES: usize = 128;
+
 /// Control signal fed into a suspended [`Fiber`] via [`Fiber::resume_signal`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +101,40 @@ pub enum ResumeSignal {
     /// site (dispatched first to live in-script `on-raise` / `handle` blocks
     /// with active `restart`s intact, and bubbling out to `Host::on_condition`
     /// if unhandled in-script).
+    ///
+    /// Note on static effect rows: `RaiseCondition` is injected dynamically by
+    /// the host handler of an effect `E` already in the caller's `can ...` row,
+    /// rather than adding `Condition` to `E`'s static effect row automatically.
+    /// Pure functions (empty effect row) cannot trigger `on_effect_signal` or
+    /// its `RaiseCondition`.
     RaiseCondition(Data),
+}
+
+impl ResumeSignal {
+    /// Constructs a [`ResumeSignal::Value`] from a typed [`Inject`](crate::common::Inject) value.
+    pub fn value<T: crate::common::Inject>(val: T) -> Self {
+        ResumeSignal::Value(T::serialize(val))
+    }
+
+    /// Constructs a [`ResumeSignal::RaiseCondition`] carrying the canonical
+    /// `(:ns/tag, payload)` tuple matched by KikkoScript `on-raise` arms and
+    /// [`Effect::condition_tag_and_payload`](crate::common::effect::Effect::condition_tag_and_payload).
+    /// Pass `tag` without the leading `:` (for example `"vault/not-found"`).
+    pub fn raise_condition<T: crate::common::Inject>(
+        tag: impl Into<crate::common::SharedString>,
+        payload: T,
+    ) -> Self {
+        ResumeSignal::RaiseCondition(Data::tuple(vec![
+            Data::keyword(tag),
+            T::serialize(payload),
+        ]))
+    }
+
+    /// Constructs a [`ResumeSignal::InvokeRestart`] targeting `name` (without
+    /// leading `:`) with a serialized [`Inject`](crate::common::Inject) payload.
+    pub fn invoke_restart<T: crate::common::Inject>(name: impl Into<String>, arg: T) -> Self {
+        ResumeSignal::InvokeRestart(name.into(), T::serialize(arg))
+    }
 }
 
 /// Self-contained, 0-based relocatable continuation stack slice captured when
@@ -122,6 +162,10 @@ struct Continuation {
     /// Exact original effect/condition (including active `restarts`) so
     /// `decline ()` and handler fallthrough forward it losslessly.
     original_effect: Effect,
+    /// Preserved per-prompt host `RaiseCondition` re-arm count carried across
+    /// `decline ()` so inner `warn` or local `handle`/`restart` blocks inside a
+    /// declining arm cannot reset the ping-pong guard.
+    raise_rearms: usize,
 }
 
 #[derive(Debug)]
@@ -181,6 +225,10 @@ enum PromptKind {
         /// current yield to bypass this handler on its way outward. Reset to
         /// `false` as soon as an outer handler/host resumes.
         declined: bool,
+        /// Counts consecutive times this prompt was re-armed after declining
+        /// solely due to a host [`ResumeSignal::RaiseCondition`]. Reset only
+        /// when real progress resumes or unwinds this prompt.
+        raise_rearms: usize,
     },
     Restart {
         names: Vec<String>,
@@ -261,6 +309,10 @@ pub struct Fiber {
     pub(crate) stack: Stack,
     pub(crate) ip: usize,
     awaiting_effect: bool,
+    /// Counts consecutive host `ResumeSignal::RaiseCondition` re-entries without
+    /// execution progress to prevent unbounded `rearm_declined_prompts()` /
+    /// `on_condition` ping-pong even when `step_budget` is `None`.
+    consecutive_host_raises: usize,
     prompts: Vec<Prompt>,
     frame_exits: Vec<FrameExit>,
     budgets: SandboxBudgets,
@@ -310,6 +362,7 @@ impl Fiber {
             stack: Stack::init(),
             ip: 0,
             awaiting_effect: false,
+            consecutive_host_raises: 0,
             prompts: Vec::new(),
             frame_exits: Vec::new(),
             budgets: SandboxBudgets::default(),
@@ -331,6 +384,27 @@ impl Fiber {
                 shared_step_workers: 1,
                 ..ParallelBudget::default()
             }))
+    }
+
+    /// Registers freshly cloned `UpvalueCell` weak handles (for example from
+    /// offline `EffectTrace` replay) so `Fiber::Drop` reclaims any isolated
+    /// cyclic `mut` closures deterministically.
+    pub(crate) fn track_frozen_upvalues(&mut self, cells: Vec<Weak<UpvalueCell>>) {
+        if cells.is_empty() {
+            return;
+        }
+        if self.allocated_upvalues.len().saturating_add(cells.len())
+            >= self.upvalue_compact_threshold
+        {
+            self.allocated_upvalues.retain(|w| w.strong_count() > 0);
+            self.upvalue_compact_threshold = self
+                .allocated_upvalues
+                .len()
+                .saturating_add(cells.len())
+                .saturating_mul(2)
+                .max(256);
+        }
+        self.allocated_upvalues.extend(cells);
     }
 
     #[inline]
@@ -1089,11 +1163,12 @@ impl Fiber {
 
         if self.awaiting_effect {
             self.awaiting_effect = false;
-            self.rearm_declined_prompts();
             let signal = input.unwrap_or(ResumeSignal::Value(Data::Unit));
 
             match signal {
                 ResumeSignal::Value(val) => {
+                    self.rearm_declined_prompts();
+                    self.consecutive_host_raises = 0;
                     if let Err(trace) = self.charge_host_value(&val) {
                         pending_error = Some(trace);
                     } else {
@@ -1116,22 +1191,38 @@ impl Fiber {
                         }
                     }
                 }
-                ResumeSignal::InvokeRestart(name, arg) => match self.dispatch_restart(name, arg) {
-                    Ok(Tick::Continue) => {}
-                    Ok(Tick::Yield(effect)) => {
-                        self.awaiting_effect = true;
-                        return Ok(Step::Effect(effect));
+                ResumeSignal::InvokeRestart(name, arg) => {
+                    self.rearm_declined_prompts();
+                    self.consecutive_host_raises = 0;
+                    match self.dispatch_restart(name, arg) {
+                        Ok(Tick::Continue) => {}
+                        Ok(Tick::Yield(effect)) => {
+                            self.awaiting_effect = true;
+                            return Ok(Step::Effect(effect));
+                        }
+                        Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
+                        Err(trace) => pending_error = Some(trace),
                     }
-                    Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
-                    Err(trace) => pending_error = Some(trace),
-                },
+                }
                 ResumeSignal::RaiseCondition(cond_data) => {
                     let step_err = self.charge_single_step();
                     if let Err(trace) = step_err {
                         pending_error = Some(trace);
+                    } else if self.consecutive_host_raises >= MAX_CONSECUTIVE_HOST_RAISES {
+                        pending_error = Some(Trace::error(
+                            "Condition",
+                            &format!(
+                                "Exceeded maximum consecutive host RaiseCondition re-entries ({}): possible infinite condition/decline loop",
+                                MAX_CONSECUTIVE_HOST_RAISES
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    } else if let Err(trace) = self.rearm_declined_prompts_for_raise() {
+                        pending_error = Some(trace);
                     } else if let Err(trace) = self.charge_host_value(&cond_data) {
                         pending_error = Some(trace);
                     } else {
+                        self.consecutive_host_raises += 1;
                         let eff = Effect::condition(cond_data);
                         let start = self.prompts.len();
                         match self.dispatch_yield(eff, start) {
@@ -2033,10 +2124,22 @@ impl Drop for Fiber {
         self.stack.frames.clear();
         self.closure = Closure::wrap(Arc::new(Lambda::empty()));
 
+        reclaim_isolated_upvalue_cycles(core::mem::take(&mut self.allocated_upvalues));
+    }
+}
+
+/// Deterministically breaks and reclaims isolated cyclic `Upvalue::Strong`
+/// closure reference cycles owned solely by a dropped [`Fiber`] or
+/// [`EffectTrace`](crate::EffectTrace), without touching cells that escaped to
+/// external roots.
+pub(crate) fn reclaim_isolated_upvalue_cycles(weak_cells: Vec<Weak<UpvalueCell>>) {
+        if weak_cells.is_empty() {
+            return;
+        }
         // 2. Collect every still-alive `Upvalue::Strong` cell allocated by this
-        // fiber, deduplicated by heap pointer identity.
+        // owner, deduplicated by heap pointer identity.
         let mut cells: BTreeMap<usize, Arc<UpvalueCell>> = BTreeMap::new();
-        for weak in core::mem::take(&mut self.allocated_upvalues) {
+        for weak in weak_cells {
             if let Some(strong) = weak.upgrade() {
                 let id = Arc::as_ptr(&strong) as usize;
                 cells.entry(id).or_insert(strong);
@@ -2467,5 +2570,4 @@ impl Drop for Fiber {
         if !garbage.is_empty() {
             drain_drop_stack(garbage);
         }
-    }
 }

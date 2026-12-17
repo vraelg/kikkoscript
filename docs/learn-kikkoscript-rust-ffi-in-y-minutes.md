@@ -197,47 +197,38 @@ Integrating a Rust crate cleanly works in **both directions**:
 
 When an unhandled `raise :ns/tag payload` bubbles out of a script, `Host` invokes registered `.on_condition(|eff| ...)` callbacks in order. Each [`RaisedEffect`](../crates/kikkoscript-common/src/effect.rs) exposes:
 
-- `eff.data()` — for canonical `:ns/name` conditions, `Some(Data::Tuple([Data::Keyword(tag), payload]))`.
-- `eff.restarts()` — slice of live restart names on the suspended stack, ordered innermost-first (e.g. `["use-key", "retry", "use-value"]`).
+- `eff.condition_tag_and_payload()` — matches canonical `(:ns/tag, payload)` envelopes directly, returning `Option<(&str, &Data)>` with the tag omitting the leading `:`.
+- `eff.condition_tag()` and `eff.condition_payload_as::<T>("ns/tag")` — match canonical `(:ns/tag, payload)` envelopes (and bare `:ns/tag` keywords) and deserialize typed payloads in one step via `Inject`.
+- `eff.restarts()` and `eff.has_restart("use-value")` — inspect live restart names on the suspended stack, ordered innermost-first (e.g. `["use-key", "retry", "use-value"]`).
+- `eff.is_serious_condition()` / `eff.is_warning()` — distinguish fatal `raise` conditions from advisory `warn` notifications.
 
 Your handler returns:
-- `Some(Ok(ResumeSignal::InvokeRestart(name, arg)))` — jump directly into a live script restart without unwinding caller frames.
+- `Some(Ok(ResumeSignal::invoke_restart(name, arg)))` (or `ResumeSignal::InvokeRestart(name, data)`) — jump directly into a live script restart without unwinding caller frames.
 - `Some(Ok(ResumeSignal::Value(val)))` — resume directly at the `raise` expression with `val`.
+- `Some(Ok(ResumeSignal::raise_condition(tag, payload)))` — translate and re-signal a condition (guarded against infinite condition/decline ping-pong loops up to `MAX_CONSECUTIVE_HOST_RAISES` even under unbudgeted `Host::new()`).
 - `Some(Err(msg))` — abort the script with a `Trace` error (still running all lexical `defer` cleanups in LIFO order).
 - `None` — decline cleanly to the next outer `.on_condition` policy (matching in-script `err.decline ()`).
 
 ```rust
-use kikkoscript::{Data, Host, RaisedEffect, ResumeSignal};
-
-/// Helper crate authors can ship to match canonical `(:ns/tag, payload)` envelopes.
-pub fn split_condition<'a>(eff: &'a RaisedEffect) -> Option<(&'a str, &'a Data)> {
-    match eff.data()? {
-        Data::Tuple(elems) if elems.len() == 2 => match &elems[0] {
-            Data::Keyword(tag) => Some((tag.as_str(), &elems[1])),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+use kikkoscript::{Data, Host, ResumeSignal};
 
 /// Reusable Rust-side recovery policy a crate can expose to embedding applications.
 pub fn attach_dev_fallback<'a>(host: Host<'a>, fallback_secret: String) -> Host<'a> {
     host.on_warning(|eff| {
         // Observe advisory `warn :vault/deprecated-key ...` without halting execution.
-        let _ = eff.data();
+        let _ = eff.condition_tag_and_payload();
         Ok(ResumeSignal::Value(Data::Unit))
     })
     .on_condition(move |eff| {
-        let (tag, _payload) = split_condition(eff)?;
-        match tag {
-            "vault/not-found" if eff.restarts().iter().any(|r| r == "use-value") => {
-                Some(Ok(ResumeSignal::InvokeRestart(
-                    "use-value".into(),
-                    Data::string(fallback_secret.clone()),
+        match eff.condition_tag()? {
+            "vault/not-found" if eff.has_restart("use-value") => {
+                Some(Ok(ResumeSignal::invoke_restart(
+                    "use-value",
+                    fallback_secret.clone(),
                 )))
             }
-            "vault/rate-limited" if eff.restarts().iter().any(|r| r == "retry") => {
-                Some(Ok(ResumeSignal::InvokeRestart("retry".into(), Data::Unit)))
+            "vault/rate-limited" if eff.has_restart("retry") => {
+                Some(Ok(ResumeSignal::invoke_restart("retry", ())))
             }
             // Decline anything this crate policy does not own.
             _ => None,
@@ -256,14 +247,11 @@ async fn run_with_async_operator(
     script: &str,
 ) -> Result<Data, HostError> {
     host.eval_str_async(script, |eff| async move {
-        if eff.is_condition() && eff.restarts().iter().any(|r| r == "use-value") {
+        if eff.is_serious_condition() && eff.has_restart("use-value") {
             // Pause the script cleanly across `.await` while consulting an
             // external approval service, secret store, or operator prompt.
             let approved = String::from("approved-fallback-token");
-            Some(Ok(ResumeSignal::InvokeRestart(
-                "use-value".into(),
-                Data::string(approved),
-            )))
+            Some(Ok(ResumeSignal::invoke_restart("use-value", approved)))
         } else {
             None
         }
@@ -386,7 +374,9 @@ Notice what this tie-in gives both ecosystems simultaneously:
 
 ### 5C. Inspecting Active Restarts & Direct Signaling (`Host::on_effect_signal`)
 
-`Host::on_effect_signal` receives both the deserialized effect payload `E` and the live restart slice `restarts: &[String]` (ordered innermost-first). A Rust handler can therefore steer into an installed restart when present, or fall back to `ResumeSignal::RaiseCondition` when no matching restart is on the stack:
+`Host::on_effect_signal` registers `E::ty()` for static argument-type verification at compile time (leaving the return type polymorphic so handlers may answer with `Value`, `InvokeRestart`, or `RaiseCondition`) and receives both the deserialized effect payload `E` and the live restart slice `restarts: &[String]` (ordered innermost-first).
+
+> **Static `Condition` Effect-Row Semantics**: Returning `ResumeSignal::RaiseCondition` injects a serious condition dynamically at the suspended `E` call site (visible to active in-script `restart` and `on-raise` blocks, then `Host::on_condition`), rather than automatically adding `Condition` to `E`'s static `can ...` row. Pure functions (empty effect row) cannot trigger `on_effect_signal` or its `RaiseCondition` (only recoverable VM traps such as division by zero can still reach `Host::on_condition`). When you want `Condition` tracked statically in function signatures (and statically typed return values), use `Host::on_effect::<E, Result<T, Err>, _>` paired with a `.kk` companion shim as in Section 5B.
 
 ```rust
 use kikkoscript::{Data, Effect, Host, ResumeSignal};
@@ -401,14 +391,11 @@ fn attach_best_effort_metrics<'a>(host: Host<'a>, collector_up: bool) -> Host<'a
             Ok(ResumeSignal::Value(Data::string(format!("sent:{}", name))))
         } else if restarts.iter().any(|r| r == "skip-metric") {
             // Caller installed `:skip-metric`; steer directly into it.
-            Ok(ResumeSignal::InvokeRestart("skip-metric".into(), Data::Unit))
+            Ok(ResumeSignal::invoke_restart("skip-metric", ()))
         } else {
             // No local restart: raise a real KikkoScript condition so an outer
             // `on-raise` or Rust `Host::on_condition` policy can decide.
-            Ok(ResumeSignal::RaiseCondition(Data::tuple(vec![
-                Data::keyword("metrics/offline"),
-                Data::string(name),
-            ])))
+            Ok(ResumeSignal::raise_condition("metrics/offline", name))
         }
     })
 }

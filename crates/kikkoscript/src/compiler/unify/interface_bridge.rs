@@ -91,6 +91,7 @@ impl TypeDef {
         match self {
             TypeDef::Adt(adt) => PortableTypeDef::Adt(PortableAdtDef {
                 name: adt.name.clone(),
+                qualified_name: adt.qualified_name.clone(),
                 param_count: adt.param_count,
                 constructors: adt.constructors.clone(),
                 ctor_order: adt.ctor_order.clone(),
@@ -99,6 +100,7 @@ impl TypeDef {
             }),
             TypeDef::Record(rec) => PortableTypeDef::Record(PortableRecordDef {
                 name: rec.name.clone(),
+                qualified_name: rec.qualified_name.clone(),
                 param_count: rec.param_count,
                 fields: rec.fields.clone(),
                 is_opaque: rec.is_opaque,
@@ -106,17 +108,23 @@ impl TypeDef {
                 contract_field_name: rec.contract.as_ref().map(|(_, f)| f.clone()),
             }),
             TypeDef::Alias {
+                name,
+                qualified_name,
                 param_count,
                 target,
                 is_opaque,
                 sealed,
             } => PortableTypeDef::Alias {
+                name: name.clone(),
+                qualified_name: qualified_name.clone(),
                 param_count: *param_count,
                 target: target.clone(),
                 is_opaque: *is_opaque,
                 sealed: *sealed,
             },
             TypeDef::Contract {
+                name,
+                qualified_name,
                 param_count,
                 base,
                 is_opaque,
@@ -125,6 +133,8 @@ impl TypeDef {
                 kind,
                 ..
             } => PortableTypeDef::Contract {
+                name: name.clone(),
+                qualified_name: qualified_name.clone(),
                 param_count: *param_count,
                 base: base.clone(),
                 is_opaque: *is_opaque,
@@ -147,6 +157,7 @@ impl TypeDef {
         match p {
             PortableTypeDef::Adt(adt) => TypeDef::Adt(AdtDef {
                 name: adt.name.clone(),
+                qualified_name: adt.qualified_name.clone(),
                 param_count: adt.param_count,
                 constructors: adt.constructors.clone(),
                 ctor_order: adt.ctor_order.clone(),
@@ -155,6 +166,7 @@ impl TypeDef {
             }),
             PortableTypeDef::Record(rec) => TypeDef::Record(RecordDef {
                 name: rec.name.clone(),
+                qualified_name: rec.qualified_name.clone(),
                 param_count: rec.param_count,
                 fields: rec.fields.clone(),
                 is_opaque: rec.is_opaque,
@@ -165,17 +177,23 @@ impl TypeDef {
                     .map(|f| (make_access(f), f.clone())),
             }),
             PortableTypeDef::Alias {
+                name,
+                qualified_name,
                 param_count,
                 target,
                 is_opaque,
                 sealed,
             } => TypeDef::Alias {
+                name: name.clone(),
+                qualified_name: qualified_name.clone(),
                 param_count: *param_count,
                 target: target.clone(),
                 is_opaque: *is_opaque,
                 sealed: *sealed,
             },
             PortableTypeDef::Contract {
+                name,
+                qualified_name,
                 param_count,
                 base,
                 is_opaque,
@@ -183,6 +201,8 @@ impl TypeDef {
                 check_field_name,
                 kind,
             } => TypeDef::Contract {
+                name: name.clone(),
+                qualified_name: qualified_name.clone(),
                 param_count: *param_count,
                 base: base.clone(),
                 is_opaque: *is_opaque,
@@ -315,6 +335,22 @@ impl Unifier {
     ) -> ExternalCheckRaw {
         let mut unifier = Unifier::new(meta);
         unifier.effects.module_id = opts.module_id;
+        unifier.scopes.module_provenance_prefix =
+            if opts.extract_module.as_ref().is_some_and(|s| s.is_builtin_std) {
+                String::new()
+            } else if let Some(mid) = opts
+                .module_id
+                .or_else(|| opts.extract_module.as_ref().map(|s| s.id))
+            {
+                let mut hex = String::with_capacity(16);
+                for b in &mid.0[..8] {
+                    use core::fmt::Write as _;
+                    let _ = write!(&mut hex, "{:02x}", b);
+                }
+                hex
+            } else {
+                String::from("root")
+            };
         if opts.enable_side_table {
             unifier.enable_side_table();
         }
@@ -645,16 +681,22 @@ impl Unifier {
             traits.contracts.insert(cname.clone(), cinfo.clone());
         }
         for (tname, (ptdef, ctors)) in &iface.trait_exports.types {
-            traits.types.insert(
-                tname.clone(),
-                (TypeDef::from_portable(ptdef, root_sym, path), ctors.clone()),
-            );
+            let tdef = TypeDef::from_portable(ptdef, root_sym, path);
+            self.scopes
+                .canonical_type_defs
+                .insert(tdef.qualified_name().to_string(), tdef.clone());
+            traits.types.insert(tname.clone(), (tdef, ctors.clone()));
         }
         // Also ensure top-level `type_exports` are present on `traits.types`.
         for (tname, (ptdef, ctors)) in &iface.type_exports {
-            traits.types.entry(tname.clone()).or_insert_with(|| {
-                (TypeDef::from_portable(ptdef, root_sym, path), ctors.clone())
-            });
+            let tdef = TypeDef::from_portable(ptdef, root_sym, path);
+            self.scopes
+                .canonical_type_defs
+                .insert(tdef.qualified_name().to_string(), tdef.clone());
+            traits
+                .types
+                .entry(tname.clone())
+                .or_insert_with(|| (tdef, ctors.clone()));
         }
 
         let mut nested = HashMap::new();
@@ -705,6 +747,9 @@ impl Unifier {
                 ));
             }
             let tdef = TypeDef::from_portable(ptdef, root_sym, &[]);
+            self.scopes
+                .canonical_type_defs
+                .insert(tdef.qualified_name().to_string(), tdef.clone());
             self.scopes.type_defs.insert(tname.clone(), tdef);
             for (ctor, adt) in ctors {
                 self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());

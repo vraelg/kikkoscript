@@ -1858,9 +1858,9 @@ impl Hoister {
         };
         match pat {
             Pattern::Symbol(sym) => is_synth_sym(sym),
-            Pattern::Tuple(elems) if !elems.is_empty() => elems.iter().all(|e| {
-                matches!(&e.item, Pattern::Symbol(sym) if is_synth_sym(sym))
-            }),
+            Pattern::Tuple(elems) if !elems.is_empty() => elems
+                .iter()
+                .all(|e| self.is_synthetic_wrapper_pattern(&e.item)),
             _ => false,
         }
     }

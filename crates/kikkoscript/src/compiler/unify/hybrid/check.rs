@@ -1108,7 +1108,7 @@ impl Unifier {
         ctor: &str,
         span: &Span,
     ) -> Result<Option<Ty>, Syntax> {
-        let def = match self.scopes.type_defs.get(adt_name).cloned() {
+        let def = match self.lookup_canonical_type_def(adt_name).cloned() {
             Some(TypeDef::Adt(adt)) => adt,
             _ => return Ok(None),
         };
