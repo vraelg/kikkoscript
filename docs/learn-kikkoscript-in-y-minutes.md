@@ -17,19 +17,24 @@ kk test docs/learn-kikkoscript-in-y-minutes.md
 
 ---
 
-## 1. Comments, Numbers, Booleans, Keywords & Strings
+## 1. Comments, `#_` Discard, Numbers, Booleans, Strict Operators, Keywords & Strings
 
 ```kk
-; Line comments start with `;` (trailing) or `;;` (standalone).
+; Line comments start with `;` (trailing) or `;;` (standalone) — including inside
+; `/regex/` literals and `grammar` blocks (quote literal `;` as `';'`, `\;`, or `<[;]>`).
 ; Doc-comments start with `;;;` (declaration) or `;;;;` (file/module header).
+; Clojure-style `#_` structurally discards the immediately following balanced form
+; (in expressions, lists, maps, sets, or blocks) and stacks as `#_#_`.
 ; Values and record fields use `kebab-case`; types, records, labels, grammars,
 ; and effects use `Title-Kebab`; keywords use `:kebab-case` or `:ns/name`.
+
+assert-eq [1, #_ 999, 2, #_#_ 'drop-a' 'drop-b' 3] [1, 2, 3]
 
 ; Numbers: 64-bit `Int`, IEEE-754 `Float`, and Raku-inspired exact `Rat`.
 ; Decimal literals (`0.1`) default to exact `Rat` and coerce to `Float` when
 ; required; scientific notation (`1.5e2`) produces an explicit `Float`.
 assert-eq (40 + 2) 42
-assert-eq (0.1 + 0.2, is-rat 0.1, is-float 1.5e2) (0.3, True, True)
+assert-eq (0.1 + 0.2, is-rat 0.1, is-float 1.5e2) (0.3, true, true)
 assert-eq (round (sqrt 81.0)) 9
 
 ; `/` on `Int` is truncating integer division (`0`) so `/` stays unambiguous in
@@ -38,22 +43,39 @@ assert-eq (1 / 3 + 1 / 6) 0
 assert-eq (rat 1 3 + rat 1 6) 0.5
 assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 
-; Booleans and built-in short-circuiting infix `and` / `or`
-assert-eq (False and (1 / 0 == 0)) False
-assert-eq (True or (1 / 0 == 0)) True
+; Strict, non-automagic operator roles & whitespace-sensitive spacing:
+; - `+` and `-` (binary and unary `+x`/`-x`) are strictly numeric (`Num a =>`).
+; - Prefix unary `-x`, `+x`, and `.field` attach tightly to their operand and
+;   bind at `Prec::Field` (tighter than calls and `**`):
+;   `add -5 +3` -> `(add (-5)) (+3)`, `-2 ** 2 == 4`, `-(2 ** 2) == -4`.
+; - `~` is strictly binary `String -> String -> String` (no unary `~`, no auto-coercion).
+; - `++` is strictly binary sequence concatenation (`[a] ++ [a]`, `Bytes ++ Bytes`).
+; - Purely binary ops accept symmetric spacing (`a ~ b` or `a~b`, multiline `a ~\n b`)
+;   and reject asymmetric spacing typos (`a ~b`, `a~ b`, `a* b`).
+sum-two = a b -> a + b
+assert-eq (sum-two -5 +3, -2 ** 2, -(2 ** 2)) (-2, 4, -4)
+assert-eq ('kikko' ~ '-' ~ 'script', 'a'~'b') ('kikko-script', 'ab')
+assert-eq ([1, 2] ++ [3, 4], bytes-from-str 'hi' ++ bytes-from-str 'ok' |> bytes-to-hex) ([1, 2, 3, 4], '68696f6b')
+
+; Lowercase booleans (`true` / `false`; type `Bool` stays capitalized) and
+; built-in short-circuiting infix `and` / `or`
+assert-eq (false and (1 / 0 == 0)) false
+assert-eq (true or (1 / 0 == 0)) true
 
 ; First-class interned `:keyword` and namespaced `:ns/name` atoms
 ; (`is-keyword`, `keyword-ns`, `keyword-name` returning the local segment after `/`)
-assert-eq (is-keyword :prod, keyword-ns :prod, keyword-name :prod) (True, None, 'prod')
+assert-eq (is-keyword :prod, keyword-ns :prod, keyword-name :prod) (true, None, 'prod')
 assert-eq (keyword-ns :net.tls/verify, keyword-name :net.tls/verify) (Some 'net.tls', 'verify')
 
 ; Strings: `"..."` supports recursive `${expr}` / `${= expr =}` interpolation,
-; plus `\xHH` and `\u{...}` escapes. Escape literal `${` as `\${`; bare `$5`
-; stays literal.
+; lowering via single-pass `str-concat` + prelude's static `To-String` trait (`to-string`),
+; plus `\xHH` and `\u{...}` escapes. Escape literal `${` as `\${`; bare `$5` stays literal.
 ; Raku-style `'...'` is verbatim (zero interpolation; only `\'` and `\\` escape).
+; Universal bounded DAG-safe diagnostic rendering uses `inspect :: a -> String`.
 host = 'kikko'
 port = 8080
 assert-eq "${host}:${port + 1}" 'kikko:8081'
+assert-eq (to-string 42, inspect 'hi', inspect [1, 2]) ('42', "\"hi\"", '[1, 2]')
 assert-eq "price: $5, #tag" 'price: $5, #tag'
 assert-eq "v=${= :n { :n 42 } |> option-or 0 =}" 'v=42'
 assert-eq 'don\'t interpolate ${host} or \n' "don't interpolate \${host} or \\n"
@@ -75,6 +97,12 @@ assert-eq raw "\"raw\" {nested} \${verbatim} '''triple'''"
 ; Explicit UTF-8 layers (no ambiguous `.len()`): bytes, scalars, UAX #29 graphemes.
 family = "👨‍👩‍👧‍👦"
 assert-eq (count (str-scalars family), count (str-graphemes family)) (7, 1)
+```
+
+Using `+` on non-numeric types (strings or lists) fails at compile time with an explicit hint to use `~` or `++`:
+
+```kk,compile_fail
+"hello " + "world"
 ```
 
 ---
@@ -166,9 +194,9 @@ active-names-typed :: [{ active :: Bool, name :: String, .. }] -> [String]
 active-names-typed = users -> users |> filter .active |> map .name
 
 add-ten = add 10
-ada = User { name = 'Ada', active = True, role = 'admin' }
-bob = User { name = 'Bob', active = False, role = 'guest' }
-assert-eq (add-ten 32, add-int 10 32) (42, 42)
+ada = User { name = 'Ada', active = true, role = 'admin' }
+bob = User { name = 'Bob', active = false, role = 'guest' }
+assert-eq (add-ten 32, add-int 10 32, add -5 +3) (42, 42, -2)
 assert-eq (active-names [ada, bob]) ['Ada']
 assert-eq (active-names-typed [ada]) ['Ada']
 
@@ -204,7 +232,7 @@ fact n = n * fact (n - 1)
 classify-num n if n < 0 = :negative
 classify-num 0          = :zero
 classify-num _          = :positive
-assert-eq (fact 5, classify-num (-3), classify-num 0, classify-num 7) (120, :negative, :zero, :positive)
+assert-eq (fact 5, classify-num -3, classify-num 0, classify-num +7) (120, :negative, :zero, :positive)
 
 ; Point-free `match do | ... end` lambda directly inside pipelines
 unwrapped = [Some 10, None, Some 32] |> map (match do
@@ -224,28 +252,30 @@ assert-eq (lazy-answer (), lazy-block ()) (42, 42)
 
 ---
 
-## 4. Lists, Tuples, Nominal `record`s, `:keywords`, Bare `{ :k v }` Maps & `#{...}` Sets
+## 4. Lists, Tuples, Nominal `record`s, `:keywords`, `{ :k v }` / `#:ns{...}` Maps & `#{...}` Sets
 
 KikkoScript gives each data shape its own distinct type: ordered lists
-(`[1, 2, 3]`, with commas optional across newlines), fixed-size tuples
-(`(1, 'a')`), declared nominal records (`record Server-Cfg = { host :: String, port :: Int }`),
-first-class interned `:keyword` and `:ns/name` atoms (`:host`, `:db/host`), bare `{ ... }`
-persistent `Map` literals (`{ :host 'db', :port 5432 }`), and `#{...}` persistent `Set`
-literals (`#{:dev, :prod}`, directly callable as membership predicates). Every collection
-is immutable — updating one returns a new value and
-never silently mutates someone else's copy. When the compiler proves nobody
-else will read the old copy again, it automatically reuses the memory in place
-(Perceus FBIP), so immutable code stays fast without extra copies.
+(`[1, 2, 3]`, with commas optional across newlines and concatenation via `++`),
+fixed-size tuples (`(1, 'a')`), declared nominal records
+(`record Server-Cfg = { host :: String, port :: Int }`), first-class interned
+`:keyword` and `:ns/name` atoms (`:host`, `:db/host`), bare `{ ... }` and
+auto-namespaced `#:ns{ :k v, :_/opt-out v }` persistent `Map` literals, and
+`#{...}` persistent `Set` literals (`#{:dev, :prod}`, with compile-time
+duplicate-literal detection and direct callable membership predicates). Every
+collection is immutable — updating one returns a new value and never silently
+mutates someone else's copy. When the compiler proves nobody else will read the
+old copy again, it automatically reuses the memory in place (Perceus FBIP), so
+immutable code stays fast without extra copies.
 
 ```kk
-; Lists (O(1) slices, commas optional across newlines) and tuples
+; Lists (O(1) slices, commas optional across newlines, concatenated with `++`) and tuples
 nums = [
     10
     20
     30
 ]
 [first-item, ..tail-items] = nums
-assert-eq (first-item, tail-items, nth 1 tail-items) (10, [20, 30], 30)
+assert-eq (first-item, tail-items, nth 1 tail-items, nums ++ [40]) (10, [20, 30], 30, [10, 20, 30, 40])
 
 ; Declared nominal records: construction, field punning, FBIP update, and `.field` access.
 record Server-Cfg = {
@@ -255,12 +285,12 @@ record Server-Cfg = {
     workers :: Int,
 }
 
-with-tls = cfg -> Server-Cfg { ..cfg, tls = True, port = 443 }
+with-tls = cfg -> Server-Cfg { ..cfg, tls = true, port = 443 }
 
 host = 'kikko.local'
-base-cfg = Server-Cfg { host, port = 80, tls = False, workers = 4 }
+base-cfg = Server-Cfg { host, port = 80, tls = false, workers = 4 }
 prod = base-cfg |> with-tls
-assert-eq (prod.host, prod.port, prod.tls, prod.workers) ('kikko.local', 443, True, 4)
+assert-eq (prod.host, prod.port, prod.tls, prod.workers) ('kikko.local', 443, true, 4)
 
 ; Record destructuring (`Name { field, .. }`) & postfix whole-pattern `as` aliases:
 ; `Name { host, .. } as cfg` binds both the full value and its destructured fields
@@ -278,13 +308,18 @@ redacted = redact (Secret-Cfg { secret = 'tok-99', host = 'api.local', port = 44
 assert-eq (redacted.secret, redacted.host) ('REDACTED', 'api.local')
 assert-eq (cfg.host, h, p) ('kikko.local', 'kikko.local', 443)
 
-; First-class `:keyword` atoms and bare `{ ... }` persistent `Map` literals
+; First-class `:keyword` atoms, bare `{ ... }` persistent `Map` literals, and
+; Clojure-style `#:ns{ :k v, :_/opt-out v }` auto-namespaced map literals
 ; (commas inline, optional across newlines, spread via `{ ..base, :k v }`).
 defaults = {
     :host 'db.local'
     :port '5432'
 }
 overridden = { ..defaults, :port '6432', :user 'admin' }
+; Auto-namespaced map: qualifies `:host`/`:port` to `:db/host`/`:db/port`,
+; keeps already-qualified `:net/region` untouched, and strips `:_/` on `:_/env` -> `:env`
+db-map = #:db{ :host 'pg.local', :port '5432', :net/region 'us-east', :_/env 'prod' }
+assert-eq (:db/host db-map, :net/region db-map, :env db-map) (Some 'pg.local', Some 'us-east', Some 'prod')
 ; Keywords are callable pure lookup functions (`:key m -> Option v`)
 assert-eq (:port overridden, :missing overridden) (Some '6432', None)
 assert-eq ([defaults, overridden] |> map :port) [Some '5432', Some '6432']
@@ -301,17 +336,23 @@ assert-eq (:port sel.selected |> option-or '') '5432'
 assert-eq sel.missing [:db]
 assert-eq (map-keys sel.excess) [:extra]
 
-; `#{...}` set literals (spread via `#{ ..base, x }`, newline-optional commas)
-; and callable `Set a :: a -> Bool` membership predicates
+; `#{...}` set literals (spread via `#{ ..base, x }`, newline-optional commas,
+; compile-time duplicate-literal detection) and callable `Set a :: a -> Bool` predicates
 base-envs = #{:dev, :staging}
 allowed-envs = #{ ..base-envs, :prod }
 assert-eq ([:dev, :qa, :prod] |> filter allowed-envs) [:dev, :prod]
-assert-eq (#{1, 2, 3} 2, #{1, 2, 3} 9) (True, False)
+assert-eq (#{1, 2, 3} 2, #{1, 2, 3} 9) (true, false)
 
 ; Record <-> Map bridge (statically requires homogeneous values unless union-typed)
 record Db-Env = { host :: String, user :: String }
 env-map = record-to-map (Db-Env { host = 'db.local', user = 'admin' })
 assert-eq (map-get 'user' env-map) (Some 'admin')
+```
+
+Duplicate literals inside `#{...}` sets (such as `#{:prod, :prod}` or `#{1, +1}`) are rejected at compile time:
+
+```kk,compile_fail
+#{:prod, :prod}
 ```
 
 Nominal `record` patterns support `Name { field, .. }` discard only — binding a
@@ -381,33 +422,41 @@ end
 assert-eq (eval (Mul (Num 6, Add (Num 3, Num 4)))) 42
 
 ; Explicit `@pub` encapsulation inside `mod do ... end` + `use ... as ...` + static traits
-fmt = mod do
-    @pub { Show, show, bracket }
+fmt-demo = mod do
+    @pub { Describe, describe, bracket }
 
-    ; Private helper: inaccessible to importers outside `fmt`
+    ; Private helper: inaccessible to importers outside `fmt-demo`
     wrap-pair = l r s -> "${l}${s}${r}"
 
-    trait Show a = do
-        show :: a -> String
+    trait Describe a = do
+        describe :: a -> String
     end
-    impl Show for Int do
-        show = n -> "Int(${n})"
+    impl Describe for Int do
+        describe = n -> "Int(${n})"
     end
-    impl Show for String do
-        show = s -> "Str(${s})"
+    impl Describe for String do
+        describe = s -> "Str(${s})"
     end
     bracket = s -> wrap-pair '[' ']' s
 end
-use fmt.{ Show, show, bracket as wrap-brackets }
+use fmt-demo.{ Describe, describe, bracket as wrap-brackets }
 
-impl Show for [a] where Show a do
-    show = xs -> wrap-brackets (str-join ', ' (map show xs))
+impl Describe for [a] where Describe a do
+    describe = xs -> wrap-brackets (str-join ', ' (map describe xs))
 end
 
-; Standalone constrained signatures (`Show a => ...`) are optional
-shout :: Show a => a -> String
-shout = x -> str-upper (show x)
+; Standalone constrained signatures (`Describe a => ...`) are optional
+shout :: Describe a => a -> String
+shout = x -> str-upper (describe x)
 assert-eq (shout [1, 2]) '[INT(1), INT(2)]'
+
+; Implementing prelude's `To-String` powers `"${expr}"` interpolation, `std.io`, and `std.fmt`
+; (while sealed `opaque` types refuse interpolation unless they implement `To-String`)
+record Tag = { label :: String }
+impl To-String for Tag do
+    to-string = t -> "#${t.label}"
+end
+assert-eq "tag=${Tag { label = 'edge' }}" 'tag=#edge'
 
 ; Or pass a plain record-of-functions dictionary explicitly (zero trait machinery)
 record Renderer a = { render :: a -> String }
@@ -443,15 +492,15 @@ type Fact-Val = Bool | Int | String | [String]
 cfg :: Map Keyword Fact-Val = {
     :host 'kikko.local'
     :port 443
-    :tls True
+    :tls true
     :tags ['nix', 'edge']
 }
 
 ; Flow-sensitive narrowing (`is-*`, `not`, `and`) + Castagna structural subtraction:
 ; no dummy `_` catch-all needed because the checker proves every union member is handled.
 render-fact = (v :: Fact-Val) -> match v do
-    | True             -> 'true'
-    | False            -> 'false'
+    | true             -> 'true'
+    | false            -> 'false'
     | [..xs]           -> str-join ',' xs
     | n if is-int n    -> to-string n
     | s if is-string s -> s
@@ -488,7 +537,7 @@ bad
 ```kk,compile_fail
 pick :: Bool -> Int | String
 pick = flag -> if flag then 42 else "oops"
-(pick False) + 1
+(pick false) + 1
 ```
 
 ---
@@ -531,16 +580,16 @@ staged-svc :: Svc = base-svc
     |> map-assoc :http/port (8443 :: Svc-Val)
     |> map-dissoc :svc/weight
 assert-eq (:svc/env base-svc, :svc/env staged-svc) (Some :env/prod, Some :env/staging)
-assert-eq (map-has :svc/weight base-svc, map-has :svc/weight staged-svc) (True, False)
+assert-eq (map-has :svc/weight base-svc, map-has :svc/weight staged-svc) (true, false)
 ; Structural value equality: independently built maps with the same entries are `==`
 expected-staged :: Svc = { :svc/name 'edge-api', :svc/env :env/staging, :http/port 8443 }
 assert-eq staged-svc expected-staged
 
 ; 2. Nominal-to-open bridge: closed typed `record` lifted cleanly into an open `Map`
 record Endpoint = { host :: String, port :: Int, tls :: Bool }
-ep = Endpoint { host = 'api.internal', port = 443, tls = True }
+ep = Endpoint { host = 'api.internal', port = 443, tls = true }
 ep-map :: Map String (String | Int | Bool) = record-to-map ep
-assert-eq (record-has 'tls' ep, count (record-keys ep), map-get 'port' ep-map) (True, 3, Some 443)
+assert-eq (record-has 'tls' ep, count (record-keys ep), map-get 'port' ep-map) (true, 3, Some 443)
 
 ; 3. Open persistent maps + callable `#{...}` sets + single-pass `std.stream` transducers
 services :: [Svc] = [
@@ -555,7 +604,7 @@ services :: [Svc] = [
 live-envs = #{:env/prod, :env/staging}
 is-live = (svc :: Svc) -> match :svc/env svc do
     | Some env if is-keyword env -> live-envs env
-    | _                          -> False
+    | _                          -> false
 end
 
 service-weight = (svc :: Svc) -> match :svc/weight svc do
@@ -721,7 +770,7 @@ end
 
 ---
 
-## 9. Algebraic Effects (`effect`, `on-effect`, `handler`, Shell-Free Backticks)
+## 9. Algebraic Effects (`effect`, `on-effect`, `handler`, Shell-Free `std.os.cmd`)
 
 Algebraic effects are the heart of KikkoScript — they replace ambient IO,
 global mutable state, dependency injection frameworks, and `async` coloring with
@@ -732,7 +781,7 @@ one mechanism: **a typed, resumable exception**.
 3. Binding `k` exposes an explicit capability record `{ resume, restart, try-restart, has-restart, restarts, decline }`. Calling **`k.resume value`** jumps right back into the suspended call site with `value`; omitting it aborts cleanly and unwinds inner `defer`s LIFO.
 4. **`handler [k] do ... end`** builds a first-class reusable handler value (`(() -> a can (Handled, ..e)) -> a can e`) that composes with `-> do ... end` thunks, `|>`, and `then-handle`.
 5. The type checker tracks every unhandled effect in the function's **effect row** (`() -> String can Ask-Config` vs. pure `() -> String`). Handling an effect removes it from the row. Reusable effect groups can be named structurally with `effect Net-IO = (Tcp-Open, Tcp-Write, Tcp-Close)`.
-6. **Shell-free backticks** (`` `rg ${pat} ${file}` ``) desugar directly to `Exec-Proc (Proc-Req { argv = ["rg", to-string pat, to-string file], cwd = None, stdin = bytes-empty (), env = None })` — zero `/bin/sh -c`, each `${expr}` occupies 1 exact `argv` slot, sealed by default in `Host::sandbox`, and mockable via `on-effect`.
+6. **Shell-free subprocess macros (`std.os.cmd` / `std.os.cmd-in`)** expand directly to `Exec-Proc (Proc-Req { argv = [...], cwd = ..., stdin = bytes-empty (), env = None, timeout-ms = None })` — converting each list element via static `To-String` (preserving `..spread` lists), using zero `/bin/sh -c`, sealed by default in `Host::sandbox`, and mockable via `on-effect`.
 
 ```kk
 ; 1. Dependency injection & capability mocking:
@@ -781,18 +830,27 @@ assert-eq both 42
 end)
 assert-eq (total, final-state) (40, 31)
 
-; 4. Shell-free backticks desugar directly to `Exec-Proc (Proc-Req { argv, ... })`:
-; zero `/bin/sh -c`, sealed by default in `Host::sandbox`, mockable via `on-effect`,
-; and each `${expr}` stays in 1 exact `argv` slot (immune to shell injection).
+; 4. Hygienic shell-free subprocesses (`std.os.cmd` / `std.os.cmd-in`) expand directly
+; to `Exec-Proc (Proc-Req { argv, cwd, ... })`: zero `/bin/sh -c`, sealed by default
+; in `Host::sandbox`, mockable via `on-effect`, and immune to shell injection.
+use std.os.{ cmd, cmd-in }
 arg = "a'b; echo injected"
-argv = do
+captured = do
     on-effect do
-        | Exec-Proc req -> req.argv
+        | Exec-Proc req -> (req.argv, req.cwd)
     end
-    _ = `echo ${arg}`
-    []
+    _ = cmd ['echo', arg, 42]
+    ([], None)
 end
-assert-eq argv ['echo', "a'b; echo injected"]
+captured-in = do
+    on-effect do
+        | Exec-Proc req -> (req.argv, req.cwd)
+    end
+    _ = cmd-in '/tmp' ['ls', '-la']
+    ([], None)
+end
+assert-eq captured (['echo', "a'b; echo injected", '42'], None)
+assert-eq captured-in (['ls', '-la'], Some '/tmp')
 ```
 
 ---
@@ -945,16 +1003,21 @@ assert-eq tmp 32
 ```
 
 ```kk
-; Ad-hoc Raku `/regex/` literals (with inline `:adverbs` and `'...'` literals avoiding `\/` escapes);
+; Ad-hoc Raku `/regex/` literals (with inline `:adverbs`, `;` line comments, and
+; `'...'` literals avoiding `\/` escapes; quote literal `;` as `';'`, `\;`, or `<[;]>`).
 ; Ruby whitespace disambiguation keeps `a / b` division distinct from `regex-match /pat/ s`.
-assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text) (Some 'CAT')
+assert-eq (regex-match /:i cat ; case-insensitive/ 'CAT' |> map-option .text) (Some 'CAT')
 assert-eq (regex-match /^'/nix/store/' <[a..z0..9]>+/ '/nix/store/abc123' |> map-option .text) (Some '/nix/store/abc123')
 
 ; Zero-dep Raku `grammar Name do ... end` blocks (`token` = ratchet, `rule` = ratchet + sigspace,
-; `regex` = backtracking, `:a` strict ASCII, S05 LTM `|` vs. `||`, `::` cuts, custom `<ws>`,
-; parameterized rules), `include` multi-mixin composition, `Name.rule` exports, and pure `Actions`.
+; `regex` = backtracking, `;` line comments, `:a` strict ASCII, S05 LTM `|` vs. `||`, `::` cuts,
+; custom `<ws>`, parameterized rules), `include` multi-mixin composition, `Name.rule` exports,
+; and pure `Actions`.
 grammar Base-Ini do
-    rule:a pair { $<k>=<ident> '=' :: $<v>=<digit>+ }
+    rule:a pair {
+        ; Match `key = digits` with cut after `=`
+        $<k>=<ident> '=' :: $<v>=<digit>+
+    }
     rule:a top  { ^ <pair>+ $ }
 end
 
@@ -977,8 +1040,8 @@ record Ini-Actions = {
 }
 
 actions = Ini-Actions {
-    pair = ctx -> (ctx.captures |> map-get 'k' |> unwrap-or '') + '=' + (ctx.captures |> map-get 'v' |> unwrap-or ''),
-    hdr = ctx -> '[' + (ctx.captures |> map-get 'name' |> unwrap-or '') + ']',
+    pair = ctx -> (ctx.captures |> map-get 'k' |> unwrap-or '') ~ '=' ~ (ctx.captures |> map-get 'v' |> unwrap-or ''),
+    hdr = ctx -> '[' ~ (ctx.captures |> map-get 'name' |> unwrap-or '') ~ ']',
     top = ctx -> ctx.children-made |> map ((_, v) -> v) |> str-join ' ',
 }
 use std.grammar.{ grammar-parse-with-result }
@@ -996,11 +1059,11 @@ Once you know the language, if you are already familiar with embedding Lua via
 
 | Concept | Lua (`mlua`) | KikkoScript (`kikkoscript`) |
 |---|---|---|
-| Comments | `-- line`, `--[[ block ]]` | `;` / `;;` line, `;;;` / `;;;;` doc-comment |
+| Comments | `-- line`, `--[[ block ]]` | `;` / `;;` line (including inside `/regex/` & `grammar`), `;;;` / `;;;;` doc-comment, `#_` discard |
 | Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable), `mut x = 1` and `x := 2` |
 | Blocks | `do ... end`, `function ... end` | `do ... end` everywhere; `-> do ... end` thunks |
 | Indexing | 1-based (`t[1]`) | 0-based (`nth 0 xs`) |
-| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `[a]`, `record Name = { ... }`, `{ :k v }` `Map`, `Set a`, `:keyword` |
+| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `[a]`, `record Name = { ... }`, `{ :k v }` / `#:ns{...}` `Map`, `#{...}` `Set`, `:keyword` |
 | Nil / Errors | `nil`, `error()`, `pcall()` (stack unwound) | `Some`/`None`, `Ok`/`Err`, `raise`/`on-restart`/`on-raise` |
 | Sandbox Model | `Lua::new()` then strip `os`/`io`/`debug` | `Host::sandbox(steps)` starts sealed; grant effects explicitly |
 | Rust FFI Typing | Runtime `FromLua` checks | Compile-time `Inject::ty()` + `#[derive(Effect)]` checks |
@@ -1098,16 +1161,16 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Bindings & Mutability** | `let x = 1;`, `let mut y = 2; y = 3;` | `x = 1`, `mut y = 2`, `y := 3` |
 | **Numbers** | `i8..i128`, `u8..u128`, `f32`, `f64` | 64-bit `Int`, wrapping `u64-*`, `Float`, exact 128-bit `Rat` (`0.1 + 0.2 == 0.3`) |
 | **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; optional standalone `::` signatures |
-| **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { ... }` with FBIP `Name { ..r, k = v }` and `Name { k, .. }`, plus `:ns/name` keywords, `#{...}` sets, and `{ :k v }` persistent `Map`s |
+| **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { ... }` with FBIP `Name { ..r, k = v }` and `Name { k, .. }`, plus `:ns/name` keywords, `#{...}` sets (duplicate-literal checked), `{ :k v }` / `#:ns{...}` persistent `Map`s, and `#_` discard |
 | **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions + `:prod \| :dev` singletons + `[&]` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` / `opaque record` + Nickel/Raku `where` boundary contracts (predicates or `/regex/`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (`:ns/name` conditions, `:keyword` restarts, row-typed `can raise :tag`) |
-| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free backticks |
+| **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free `std.os.cmd` / `cmd-in` / `exec-proc` |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single- and multi-parameter `trait`/`impl` with effect-row capture |
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `mod do ... end` for functors and single-file `opaque` vaults |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
-| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` interpolation, strict `+` & `str-concat`, `std.fmt` (`Show`), trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` (`Regex <: String -> Bool`) + `grammar Name do ... end` |
+| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` / `${= expr =}` interpolation via prelude `To-String` (`to-string`), strict `~` (strings) / `++` (sequences) / `+`,`-` (numeric) with whitespace-sensitive spacing, `str-concat`, universal `inspect`, `std.fmt` builders, trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` (`;` comments, `Regex <: String -> Bool`) + `grammar Name do ... end` |
 | **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, lazy `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` v2 executables |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 

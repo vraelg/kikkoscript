@@ -138,13 +138,24 @@ impl Unifier {
             }
             TypeExpr::Named(name, args) => {
                 let def = self.scopes.type_defs.get(name).cloned().ok_or_else(|| {
-                    Syntax::error(
-                        &format!(
-                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
-                            name, name, name
-                        ),
-                        &te.span,
-                    )
+                    if name == "True" || name == "False" {
+                        let lower = if name == "True" { "true" } else { "false" };
+                        Syntax::error(
+                            &format!(
+                                "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
+                                name, lower
+                            ),
+                            &te.span,
+                        )
+                    } else {
+                        Syntax::error(
+                            &format!(
+                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                name, name, name
+                            ),
+                            &te.span,
+                        )
+                    }
                 })?;
                 match def {
                     TypeDef::Adt(adt) => {
@@ -480,13 +491,24 @@ impl Unifier {
             }
             PortableTypeExpr::Named(name, args) => {
                 let def = self.scopes.type_defs.get(name).cloned().ok_or_else(|| {
-                    Syntax::error(
-                        &format!(
-                            "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
-                            name, name, name
-                        ),
-                        span,
-                    )
+                    if name == "True" || name == "False" {
+                        let lower = if name == "True" { "true" } else { "false" };
+                        Syntax::error(
+                            &format!(
+                                "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
+                                name, lower
+                            ),
+                            span,
+                        )
+                    } else {
+                        Syntax::error(
+                            &format!(
+                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                name, name, name
+                            ),
+                            span,
+                        )
+                    }
                 })?;
                 match def {
                     TypeDef::Adt(adt) => {

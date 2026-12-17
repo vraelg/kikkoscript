@@ -1,11 +1,11 @@
 ; action: run
 ; outcome: success
-; expect: True
+; expect: true
 
-b = False -> True
+b = false -> true
 
 ; is the same as (x, y) = (a, (b.c))
 ; not (x, y) = ((a, b) . c)
-x, y = "Hello", False |> b
+x, y = "Hello", false |> b
 
 y

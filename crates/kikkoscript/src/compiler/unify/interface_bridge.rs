@@ -542,7 +542,7 @@ impl Unifier {
         })
     }
 
-    fn new_import_ctx(iface: &ModuleInterface) -> ModuleImportCtx {
+    pub(super) fn new_import_ctx(iface: &ModuleInterface) -> ModuleImportCtx {
         ModuleImportCtx {
             free_ty: HashMap::new(),
             free_field_row: HashMap::new(),
@@ -614,7 +614,7 @@ impl Unifier {
         Ok(Ty::Record(FieldRow::from_fields(fields, None)))
     }
 
-    fn import_module_interface_exports(
+    pub(super) fn import_module_interface_exports(
         &mut self,
         iface: &ModuleInterface,
         root_sym: Option<UniqueSymbol>,

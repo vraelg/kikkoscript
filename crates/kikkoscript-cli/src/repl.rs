@@ -52,7 +52,7 @@ impl ReplSession {
                     .session
                     .values()
                     .get(&name)
-                    .map(|v| v.format_preview(64))
+                    .map(|v| v.format_inspect_preview(64))
                     .unwrap_or_else(|| "<unknown>".to_string()),
             };
             lines.push(format!("{}{} :: {}", mut_prefix, name, ty_str));
@@ -254,7 +254,7 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
         });
 
         match eval_res {
-            Ok(Some(val)) => println!("= {}", val),
+            Ok(Some(val)) => println!("= {}", val.format_inspect_preview(4096)),
             Ok(None) => {}
             Err(err) => eprintln!("{}", err),
         }
@@ -281,15 +281,16 @@ mod tests {
         assert!(is_balanced("\"hello ${\"world\"}\""));
         assert!(!is_balanced("\"hello ${\"world\""));
         assert!(!is_balanced("\"hello ${1 + (2\""));
-        // Multi-quote strings (`"""..."""`, `'''...'''`), `${= expr =}`, `/regex/`, backticks
+        // Multi-quote strings (`"""..."""`, `'''...'''`), `${= expr =}`, `/regex/`, `#:ns{...}`
         assert!(!is_balanced("doc = '''\n    line 1\n"));
         assert!(is_balanced("doc = '''\n    line 1\n    '''\n"));
         assert!(!is_balanced("doc = \"\"\"\n    val = ${1 + 2}\n"));
         assert!(is_balanced("doc = \"\"\"\n    val = ${1 + 2}\n    \"\"\"\n"));
         assert!(!is_balanced("s = \"\"\"\" line 1\n"));
         assert!(is_balanced("s = \"\"\"\" line 1\n\"\"\"\""));
-        assert!(!is_balanced("cmd = `echo hi"));
-        assert!(is_balanced("cmd = `echo ${name}`"));
+        assert!(!is_balanced("cfg = #:db{ :host \"a\"\n"));
+        assert!(is_balanced("cfg = #:db{ :host \"a\"\n :port 5432 }"));
+        assert!(is_balanced("xs = [1, #_(2 + 3), 4]"));
         assert!(!is_balanced("pat = /:i cat"));
         assert!(is_balanced("pat = /:i cat/"));
         assert!(!is_balanced("\"x=${= { :a 1 }\""));
@@ -339,9 +340,14 @@ mod tests {
             Some(Data::list(vec![Data::Integer(6), Data::Integer(8)]))
         );
         assert_eq!(
-            session.eval("when True do 42 end", &mut out2).unwrap(),
+            session.eval("if-not false 42 0", &mut out2).unwrap(),
             Some(Data::Integer(42))
         );
+        assert_eq!(
+            session.eval("when true do Write \"ok\" end", &mut out2).unwrap(),
+            None
+        );
+        assert_eq!(String::from_utf8(out2.clone()).unwrap(), "ok");
 
         // Unhandled `warn` auto-resumes with `()` and does not break the session,
         // while unhandled conditions report their structured message + restarts.
@@ -470,10 +476,10 @@ mod tests {
             step_err
         );
 
-        // Backtick `Exec-Proc` must be rejected cleanly in `--sandbox` mode.
+        // `std.os.cmd` (`Exec-Proc`) must be rejected cleanly in `--sandbox` mode.
         let proc_err = session
-            .eval("`echo nope`", &mut out)
-            .expect_err("backtick Exec-Proc must be denied in REPL sandbox");
+            .eval("use std.os.{ cmd }\ncmd [\"echo\", \"nope\"]", &mut out)
+            .expect_err("std.os.cmd Exec-Proc must be denied in REPL sandbox");
         assert!(
             proc_err.contains("Exec-Proc"),
             "expected Exec-Proc denial, got: {}",
@@ -489,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn repl_backtick_exec_proc_and_grammar_rule_balance() {
+    fn repl_std_os_cmd_exec_proc_and_grammar_rule_balance() {
         // Grammar rule with Raku negated character class containing `"` must balance cleanly.
         assert!(is_balanced(
             "grammar Q = do\n    token TOP { '\"' <-[\"]>* '\"' }\nend"
@@ -498,21 +504,21 @@ mod tests {
             "grammar Q = do\n    token TOP { '\"' <-[\"]>*"
         ));
 
-        // Default REPL denies `Exec-Proc` backticks clearly.
+        // Default REPL denies `Exec-Proc` (`std.os.cmd`) clearly.
         let mut restricted = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
         let err = restricted
-            .eval("`echo hello`", &mut out)
-            .expect_err("backticks must be denied without --allow-shell");
+            .eval("use std.os.{ cmd }\ncmd [\"echo\", \"hello\"]", &mut out)
+            .expect_err("std.os.cmd must be denied without --allow-shell");
         assert!(err.contains("Exec-Proc"), "got: {}", err);
 
-        // `--allow-shell` REPL handles `Exec-Proc` backticks end-to-end.
+        // `--allow-shell` REPL handles `std.os.cmd` (`Exec-Proc`) end-to-end.
         #[cfg(unix)]
         {
             let mut shell_repl = ReplSession::new(false, true).unwrap();
             let res = shell_repl
-                .eval("match `echo ok` do | Ok o -> unwrap (bytes-to-str o.stdout) | Err _ -> \"err\" end", &mut out)
-                .expect("backtick Exec-Proc must succeed under --allow-shell");
+                .eval("use std.os.{ cmd }\nmatch cmd [\"echo\", \"ok\"] do | Ok o -> unwrap (bytes-to-str o.stdout) | Err _ -> \"err\" end", &mut out)
+                .expect("std.os.cmd Exec-Proc must succeed under --allow-shell");
             assert_eq!(res, Some(Data::string("ok\n")));
         }
     }

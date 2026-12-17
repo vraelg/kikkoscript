@@ -71,6 +71,8 @@ pub(super) enum IrOp {
     UnRecord,
     Add,
     Sub,
+    Concat,
+    SeqConcat,
     Neg,
     Mul,
     Div,
@@ -134,6 +136,8 @@ impl IrOp {
             | IrOp::UnRecord
             | IrOp::Add
             | IrOp::Sub
+            | IrOp::Concat
+            | IrOp::SeqConcat
             | IrOp::Neg
             | IrOp::Mul
             | IrOp::Div
@@ -485,6 +489,8 @@ impl CodeBuf {
                 IrOp::UnRecord => lambda.emit(Opcode::UnRecord),
                 IrOp::Add => lambda.emit(Opcode::Add),
                 IrOp::Sub => lambda.emit(Opcode::Sub),
+                IrOp::Concat => lambda.emit(Opcode::Concat),
+                IrOp::SeqConcat => lambda.emit(Opcode::SeqConcat),
                 IrOp::Neg => lambda.emit(Opcode::Neg),
                 IrOp::Mul => lambda.emit(Opcode::Mul),
                 IrOp::Div => lambda.emit(Opcode::Div),

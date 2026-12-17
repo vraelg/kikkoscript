@@ -5,13 +5,14 @@ mod decls;
 use crate::{
     common::{
         Lit,
+        Rat,
         Span, Spanned,
     },
     compat::*,
     compiler::syntax::Syntax,
     construct::{
         symbol::SharedSymbol,
-        token::{ResIden, ResOp, TokenTree},
+        token::{OpSpacing, ResIden, ResOp, TokenTree},
         tree::{
             Base, BinOp, Lambda, Pattern, Sugar, TypeEffectRow, TypeEffectTail, TypeExpr, UnaryOp,
             AST,
@@ -431,12 +432,12 @@ impl Parser {
         {
             return None;
         }
-        if !matches!(&tokens[1].item, TokenTree::Op(op) if op == "::") {
+        if !matches!(&tokens[1].item, TokenTree::Op(op, _) if op == "::") {
             return None;
         }
         if tokens[2..]
             .iter()
-            .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "=" || op == ":="))
+            .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "=" || op == ":="))
         {
             return None;
         }
@@ -446,14 +447,14 @@ impl Parser {
     fn line_binds_name(tokens: &[Spanned<TokenTree>], name: &str) -> bool {
         if tokens.len() >= 3
             && matches!(&tokens[0].item, TokenTree::Iden(s) if s == name)
-            && matches!(&tokens[1].item, TokenTree::Op(op) if op == "=")
+            && matches!(&tokens[1].item, TokenTree::Op(op, _) if op == "=")
         {
             return true;
         }
         if tokens.len() >= 4
             && matches!(&tokens[0].item, TokenTree::Iden(s) if s == "mut")
             && matches!(&tokens[1].item, TokenTree::Iden(s) if s == name)
-            && matches!(&tokens[2].item, TokenTree::Op(op) if op == "=")
+            && matches!(&tokens[2].item, TokenTree::Op(op, _) if op == "=")
         {
             return true;
         }
@@ -490,14 +491,14 @@ impl Parser {
         }
         if matches!(
             &tokens[1].item,
-            TokenTree::Op(op) if matches!(op.as_str(), "=" | ":=" | "::" | ",")
+            TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "::" | ",")
         ) || matches!(&tokens[1].item, TokenTree::Iden(s) if s == "as")
         {
             return None;
         }
         let eq_idx = tokens
             .iter()
-            .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "="))?;
+            .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="))?;
         if eq_idx < 2 || eq_idx + 1 >= tokens.len() {
             return None;
         }
@@ -516,7 +517,12 @@ impl Parser {
         };
         for tok in pat_slice {
             match &tok.item {
-                TokenTree::Op(op) if op != "-" => return None,
+                TokenTree::Op(op, spacing)
+                    if !((op == "-" || op == "+")
+                        && (spacing.is_prefix() || spacing.is_synthetic())) =>
+                {
+                    return None
+                }
                 TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "then" | "else") => {
                     return None
                 }
@@ -679,7 +685,7 @@ impl Parser {
         let mut entries = Vec::new();
         let mut start = 0;
         for (idx, tok) in tokens.iter().enumerate() {
-            if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+            if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
                 if idx > start {
                     entries.push(&tokens[start..idx]);
                 }
@@ -709,7 +715,7 @@ impl Parser {
 
         let is_open_tail = entries
             .last()
-            .is_some_and(|last| last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op) if op == ".."));
+            .is_some_and(|last| last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op, _) if op == ".."));
         let field_entries = if is_open_tail {
             &entries[..entries.len() - 1]
         } else {
@@ -720,7 +726,7 @@ impl Parser {
         for entry in field_entries {
             if entry.len() < 3
                 || !matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
-                || !matches!(&entry[1].item, TokenTree::Op(op) if op == "::")
+                || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "::")
             {
                 let esp = Spanned::build(entry).unwrap_or_else(|| span.clone());
                 return Err(Syntax::error(
@@ -753,16 +759,20 @@ impl Parser {
         Ok(Spanned::new(node, span.clone()))
     }
 
-    /// Parses bare `{ ... }` exclusively as a persistent `Map` literal:
-    /// - `{}` -> `map-empty ()`
+    /// Parses bare `{ ... }` or Clojure-style namespaced `#:ns{ ... }` as a
+    /// persistent `Map` literal:
+    /// - `{}` / `#:ns{}` -> `map-empty ()`
     /// - `{ :host "kikko.local", :ports [80, 443] }` (commas inline, optional across newlines)
     ///   -> `map-from [(:host, "kikko.local"), (:ports, [80, 443])]`
+    /// - `#:db{ :host "localhost", :_/debug true, :other/k 1 }`
+    ///   -> `map-from [(:db/host, "localhost"), (:debug, true), (:other/k, 1)]`
     /// - `{ ..base, :port 8443 }` / `{ ..m1, ..m2, :k v }`
     ///   -> `map-merge` / `map-assoc` chain (rightmost entries override earlier ones).
     fn parse_map_literal(
         &mut self,
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         span: &Span,
+        default_ns: Option<&str>,
     ) -> Result<Spanned<AST>, Syntax> {
         let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
         for line in lines {
@@ -782,7 +792,7 @@ impl Parser {
         }
 
         let is_spread = |entry: &[Spanned<TokenTree>]| {
-            entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op) if op == "..")
+            entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op, _) if op == "..")
         };
 
         let parse_kv_entry = |p: &mut Self,
@@ -795,7 +805,7 @@ impl Parser {
                     &esp,
                 ));
             }
-            if matches!(&entry[1].item, TokenTree::Op(op) if op == "=" || op == "::") {
+            if matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=" || op == "::") {
                 return Err(Syntax::error(
                     "Anonymous record literals are not permitted; declare `record Name = { ... }` and construct `Name { field = value }`, or write a map `{ :key value }`",
                     &esp,
@@ -803,13 +813,22 @@ impl Parser {
             }
             let mut key_idx = 0;
             let mut key_idx_cur = Cursor::at(entry, key_idx);
-            let key = p.expr(&mut key_idx_cur, Prec::Field)?;
+            let mut key = p.expr(&mut key_idx_cur, Prec::Field)?;
             key_idx = key_idx_cur.idx;
             if key_idx >= entry.len() {
                 return Err(Syntax::error(
                     "Expected a value expression after map key inside `{ ... }`",
                     &key.span,
                 ));
+            }
+            if let Some(ns) = default_ns {
+                if let AST::Base(Base::Lit(Lit::Keyword(kw))) = &mut key.item {
+                    if let Some(unqualified) = kw.strip_prefix("_/") {
+                        *kw = unqualified.to_string();
+                    } else if !kw.contains('/') {
+                        *kw = format!("{}/{}", ns, kw);
+                    }
+                }
             }
             let mut val_idx = key_idx;
             let mut val_idx_cur = Cursor::at(entry, val_idx);
@@ -883,9 +902,12 @@ impl Parser {
             });
         };
 
+        let mut spread_count = 0usize;
+        let mut had_kv = false;
         for entry in entries {
             if is_spread(entry) {
                 flush_pairs(&mut acc, &mut pending_pairs, span);
+                spread_count += 1;
                 let mut i = 1;
                 let mut i_cur = Cursor::at(entry, i);
                 let mixin = self.expr(&mut i_cur, Prec::None)?;
@@ -914,19 +936,44 @@ impl Parser {
                     }
                 });
             } else {
+                had_kv = true;
                 let (k, v) = parse_kv_entry(self, entry)?;
                 let pair_span = Span::combine(&k.span, &v.span);
                 pending_pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
             }
         }
         flush_pairs(&mut acc, &mut pending_pairs, span);
-        Ok(acc.unwrap())
+        let result = acc.unwrap();
+        if spread_count == 1 && !had_kv {
+            let empty_fn = Spanned::new(
+                AST::Base(Base::Builtin(crate::common::Builtin::MapEmpty)),
+                span.clone(),
+            );
+            let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone());
+            let empty_map = Spanned::new(
+                AST::Base(Base::Call(Box::new(empty_fn), Box::new(unit))),
+                span.clone(),
+            );
+            let merge_fn = Spanned::new(
+                AST::Base(Base::Builtin(crate::common::Builtin::MapMerge)),
+                span.clone(),
+            );
+            let partial = Spanned::new(
+                AST::Base(Base::Call(Box::new(merge_fn), Box::new(result))),
+                span.clone(),
+            );
+            return Ok(Spanned::new(
+                AST::Base(Base::Call(Box::new(partial), Box::new(empty_map))),
+                span.clone(),
+            ));
+        }
+        Ok(result)
     }
 
     fn is_record_field_entry(entry: &[Spanned<TokenTree>]) -> bool {
         let is_eq = entry.len() >= 3
             && matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
-            && matches!(&entry[1].item, TokenTree::Op(op) if op == "=");
+            && matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=");
         let is_pun = entry.len() == 1
             && matches!(
                 &entry[0].item,
@@ -951,10 +998,10 @@ impl Parser {
             return false;
         }
         let is_spread = |e: &[Spanned<TokenTree>]| {
-            e.len() >= 2 && matches!(&e[0].item, TokenTree::Op(op) if op == "..")
+            e.len() >= 2 && matches!(&e[0].item, TokenTree::Op(op, _) if op == "..")
         };
         let is_open_dots = |e: &[Spanned<TokenTree>]| {
-            e.len() == 1 && matches!(&e[0].item, TokenTree::Op(op) if op == "..")
+            e.len() == 1 && matches!(&e[0].item, TokenTree::Op(op, _) if op == "..")
         };
 
         // Functional update: `Name { ..base, field = val, punned }`
@@ -990,10 +1037,10 @@ impl Parser {
         }
 
         let is_spread = |e: &[Spanned<TokenTree>]| {
-            e.len() >= 2 && matches!(&e[0].item, TokenTree::Op(op) if op == "..")
+            e.len() >= 2 && matches!(&e[0].item, TokenTree::Op(op, _) if op == "..")
         };
         let is_open_dots = |e: &[Spanned<TokenTree>]| {
-            e.len() == 1 && matches!(&e[0].item, TokenTree::Op(op) if op == "..")
+            e.len() == 1 && matches!(&e[0].item, TokenTree::Op(op, _) if op == "..")
         };
 
         let parse_field = |p: &mut Self,
@@ -1100,7 +1147,7 @@ impl Parser {
 
         if self.in_type_expr && !trees.is_empty() {
             if trees.len() == 1 {
-                if let TokenTree::Op(op) = &trees[0].item {
+                if let TokenTree::Op(op, _) = &trees[0].item {
                     if op == "&" || op == "|" {
                         let reduce_op = if op == "&" {
                             crate::construct::tree::TypeReduceOp::Intersection
@@ -1132,7 +1179,7 @@ impl Parser {
         let mut items = Vec::with_capacity(slices.len());
         for slice in slices {
             if let Some(first) = slice.first() {
-                if matches!(&first.item, TokenTree::Op(op) if op == "..") {
+                if matches!(&first.item, TokenTree::Op(op, _) if op == "..") {
                     if slice.len() < 2 {
                         return Err(Syntax::error(
                             "Expected a pattern after `..`",
@@ -1185,8 +1232,39 @@ impl Parser {
         let is_spread = |slice: &[Spanned<TokenTree>]| {
             slice
                 .first()
-                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == ".."))
+                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == ".."))
         };
+        let mut seen_literals: HashSet<SetLitKey> = HashSet::new();
+        let mut seen_float_bits: HashSet<u64> = HashSet::new();
+        let mut seen_decimal_float_bits: HashSet<u64> = HashSet::new();
+        let mut check_dup_lit = |item: &Spanned<AST>| -> Result<(), Syntax> {
+            if let Some(key) = SetLitKey::from_ast(item) {
+                let cross_float_dup = match &key {
+                    SetLitKey::FloatBits(bits) => {
+                        seen_float_bits.insert(*bits);
+                        seen_decimal_float_bits.contains(bits)
+                    }
+                    SetLitKey::Decimal(rat) => {
+                        let f = rat.to_f64();
+                        let bits = if f == 0.0 { 0.0_f64 } else { f }.to_bits();
+                        seen_decimal_float_bits.insert(bits);
+                        seen_float_bits.contains(&bits)
+                    }
+                    _ => false,
+                };
+                if !seen_literals.insert(key.clone()) || cross_float_dup {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Duplicate literal `{}` inside `#{{...}}` set literal",
+                            key
+                        ),
+                        &item.span,
+                    ));
+                }
+            }
+            Ok(())
+        };
+
         let has_spread = slices.iter().any(|s| is_spread(s));
         if !has_spread {
             let mut items = Vec::with_capacity(slices.len());
@@ -1201,6 +1279,7 @@ impl Parser {
                         &slice[idx].span,
                     ));
                 }
+                check_dup_lit(&item)?;
                 items.push(item);
             }
             let list_ast = Spanned::new(AST::Base(Base::List(items)), span.clone());
@@ -1286,6 +1365,7 @@ impl Parser {
                         &slice[idx].span,
                     ));
                 }
+                check_dup_lit(&item)?;
                 pending.push(item);
             }
         }
@@ -1312,7 +1392,7 @@ impl Parser {
     pub(super) fn rule_prefix(&mut self, token_tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
         let result = match &token_tree.item {
             TokenTree::Lit(_) => self.literal(token_tree)?,
-            TokenTree::Op(name) => {
+            TokenTree::Op(name, _) => {
                 return Err(Syntax::error(
                     &format!("Unexpected operator `{}`", name),
                     &token_tree.span,
@@ -1340,8 +1420,17 @@ impl Parser {
                 if self.in_type_expr {
                     self.parse_type_record_brace(lines, &token_tree.span)?
                 } else {
-                    self.parse_map_literal(lines, &token_tree.span)?
+                    self.parse_map_literal(lines, &token_tree.span, None)?
                 }
+            }
+            TokenTree::NsBrace(ns, lines) => {
+                if self.in_type_expr {
+                    return Err(Syntax::error(
+                        "Namespaced map literal `#:ns{...}` is not valid in a type annotation",
+                        &token_tree.span,
+                    ));
+                }
+                self.parse_map_literal(lines, &token_tree.span, Some(ns))?
             }
             TokenTree::Set(trees) => self.parse_set(trees, &token_tree.span)?,
             TokenTree::List(trees) => self.parse_list(trees, &token_tree.span)?,
@@ -1518,7 +1607,7 @@ impl Parser {
                             | "mod"
                     )
             ) || (matches!(cur.trees.get(1).map(|t| &t.item), Some(TokenTree::Iden(_) | TokenTree::Label(_)))
-                && matches!(cur.trees.get(2).map(|t| &t.item), Some(TokenTree::Op(op)) if op == "=" || op == "::")))
+                && matches!(cur.trees.get(2).map(|t| &t.item), Some(TokenTree::Op(op, _)) if op == "=" || op == "::")))
         {
             Err(Syntax::error(
                 "KikkoScript does not use a `pub` prefix on declarations; declare module exports with `@pub { Name, ... }` or `@pub use ...`",
@@ -1575,7 +1664,8 @@ impl Parser {
         prec: Prec,
     ) -> Result<Spanned<AST>, Syntax> {
 
-        let mut left = if let TokenTree::Op(name) = &cur.trees[cur.idx].item {
+        let mut left = if let TokenTree::Op(name, spacing) = &cur.trees[cur.idx].item {
+            let spacing = *spacing;
             if !self.in_type_expr && name == "->" {
                 // Promoted zero-argument thunk shorthand: `-> expr` or `-> do ... end`
                 let arrow_span = cur.trees[cur.idx].span.clone();
@@ -1589,19 +1679,61 @@ impl Parser {
                 && matches!(cur.trees.get(cur.idx + 1).map(|t| &t.item), Some(TokenTree::Iden(s)) if s == "pub")
             {
                 self.parse_pub(cur)?
-            } else if let ResOp::Sub = Parser::to_op(name, &cur.trees[cur.idx].span)? {
-                let op_span = cur.trees[cur.idx].span.clone();
-                cur.idx += 1;
-                let neg_prec = if self.in_type_expr {
-                    Prec::Field
+            } else if name == "-" {
+                if spacing.is_prefix() || spacing.is_synthetic() {
+                    let op_span = cur.trees[cur.idx].span.clone();
+                    cur.idx += 1;
+                    let operand = self.expr(cur, Prec::Field)?;
+                    let span = Span::combine(&op_span, &operand.span);
+                    Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
+                } else if spacing == OpSpacing::Spaced {
+                    return Err(Syntax::error(
+                        "Unary `-` must be attached directly to its operand without whitespace (write `-x` instead of `- x`)",
+                        &cur.trees[cur.idx].span,
+                    ));
                 } else {
-                    Prec::Pow
-                };
-                let operand = self.expr(cur, neg_prec)?;
-                let span = Span::combine(&op_span, &operand.span);
-                Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
+                    return Err(Syntax::error(
+                        "Unexpected operator `-` without a left-hand operand",
+                        &cur.trees[cur.idx].span,
+                    ));
+                }
+            } else if name == "+" {
+                if spacing.is_prefix() || spacing.is_synthetic() {
+                    let op_span = cur.trees[cur.idx].span.clone();
+                    cur.idx += 1;
+                    let operand = self.expr(cur, Prec::Field)?;
+                    let span = Span::combine(&op_span, &operand.span);
+                    Spanned::new(AST::Base(Base::unary_op(UnaryOp::Pos, operand)), span)
+                } else if spacing == OpSpacing::Spaced {
+                    return Err(Syntax::error(
+                        "Unary `+` must be attached directly to its operand without whitespace (write `+x` instead of `+ x`)",
+                        &cur.trees[cur.idx].span,
+                    ));
+                } else {
+                    return Err(Syntax::error(
+                        "Unexpected operator `+` without a left-hand operand",
+                        &cur.trees[cur.idx].span,
+                    ));
+                }
             } else if !self.in_type_expr && name == "." {
-                self.parse_field_section(cur)?
+                if spacing.is_prefix() || spacing.is_synthetic() {
+                    self.parse_field_section(cur)?
+                } else if spacing == OpSpacing::Spaced {
+                    return Err(Syntax::error(
+                        "Prefix field accessor `.` must be attached directly to its field name without whitespace (write `.field` instead of `. field`)",
+                        &cur.trees[cur.idx].span,
+                    ));
+                } else {
+                    return Err(Syntax::error(
+                        "Unexpected operator `.` without a left-hand operand",
+                        &cur.trees[cur.idx].span,
+                    ));
+                }
+            } else if name == "~" {
+                return Err(Syntax::error(
+                    "KikkoScript has no unary `~`; use `to-string x` for string conversion or `a ~ b` for string concatenation",
+                    &cur.trees[cur.idx].span,
+                ));
             } else {
                 return Err(Syntax::error(
                     &format!("Unexpected operator `{}`", name),
@@ -1663,7 +1795,7 @@ impl Parser {
         use ResOp::*;
         let tree: &Spanned<TokenTree> = &cur.trees[cur.idx];
         match &tree.item {
-            TokenTree::Op(name) if self.in_type_expr && name == "|" => {
+            TokenTree::Op(name, _) if self.in_type_expr && name == "|" => {
                 cur.idx += 1;
                 let right = self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))?;
                 let combined = Span::combine(&left.span, &right.span);
@@ -1672,7 +1804,7 @@ impl Parser {
                     combined,
                 ))
             }
-            TokenTree::Op(name) if self.in_type_expr && name == "&" => {
+            TokenTree::Op(name, _) if self.in_type_expr && name == "&" => {
                 cur.idx += 1;
                 let right = self.expr(cur, Prec::Inter.left().unwrap_or(Prec::End))?;
                 let combined = Span::combine(&left.span, &right.span);
@@ -1681,7 +1813,7 @@ impl Parser {
                     combined,
                 ))
             }
-            TokenTree::Op(name) if self.in_type_expr && name == "=>" => {
+            TokenTree::Op(name, _) if self.in_type_expr && name == "=>" => {
                 cur.idx += 1;
                 let right = self.expr(cur, Prec::Compose)?;
                 let combined = Span::combine(&left.span, &right.span);
@@ -1690,140 +1822,198 @@ impl Parser {
                     combined,
                 ))
             }
-            TokenTree::Op(name) => match Parser::to_op(name, &tree.span)? {
-                // Pattern-based
-                Assign => self.assign(left, cur),
-                MutAssign => self.mut_assign(left, cur),
-                Lambda => self.lambda(left, cur),
+            TokenTree::Op(name, spacing) => {
+                let spacing = *spacing;
+                let res_op = Parser::to_op(name, &tree.span)?;
+                match res_op {
+                    // Structural operators keep their natural spacing rules.
+                    Assign => self.assign(left, cur),
+                    MutAssign => self.mut_assign(left, cur),
+                    Lambda => self.lambda(left, cur),
+                    Is => {
+                        let prev = self.in_type_expr;
+                        let has_assign_ahead = !prev
+                            && cur.trees[cur.idx + 1..]
+                                .iter()
+                                .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="));
+                        self.in_type_expr = true;
+                        let res = if prev || has_assign_ahead {
+                            // Top-level binding annotation (`raw :: Port -> Int = ...`,
+                            // `make :: Int -> Port can Condition = ...`) or record type
+                            // field (`{ f :: Int -> Int, g :: Bool }`): allow `=>`, `->`,
+                            // `can`, `|`, `&` directly without mandatory outer parens.
+                            cur.idx += 1;
+                            if cur.idx >= cur.trees.len() {
+                                Err(Syntax::error(
+                                    "Expected a type expression after `::`",
+                                    &tree.span,
+                                ))
+                            } else {
+                                let right =
+                                    self.expr(cur, Prec::Pair.left().unwrap_or(Prec::End));
+                                right.map(|r| {
+                                    let combined = Span::combine(&left.span, &r.span);
+                                    Spanned::new(AST::Sugar(Sugar::is(left, r)), combined)
+                                })
+                            }
+                        } else {
+                            self.binop(left, cur, true, Is, |l, r| AST::Sugar(Sugar::is(l, r)))
+                        };
+                        self.in_type_expr = prev;
+                        res
+                    }
+                    Pair => {
+                        // no expressions left to build
+                        // handle the trailing comma
+                        if cur.trees.len() == cur.idx + 1 {
+                            cur.idx += 1;
+                            return Ok(left);
+                        }
 
-                // Simple binops
-                Compose => self.binop(left, cur, true, Compose, |l, r| {
-                    AST::Sugar(Sugar::comp(l, r))
-                }),
-                Is => {
-                    let prev = self.in_type_expr;
-                    let has_assign_ahead = !prev
-                        && cur.trees[cur.idx + 1..]
-                            .iter()
-                            .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "="));
-                    self.in_type_expr = true;
-                    let res = if prev || has_assign_ahead {
-                        // Top-level binding annotation (`raw: Port -> Int = ...`,
-                        // `make: Int -> Port can Condition = ...`) or record type
-                        // field (`{ f: Int -> Int, g: Bool }`): allow `=>`, `->`,
-                        // `can`, `|`, `&` directly without mandatory outer parens.
+                        self.binop(left, cur, true, Pair, |l, r| {
+                            let mut tuple = match l.item {
+                                AST::Base(Base::Tuple(t)) => t,
+                                _ => vec![l],
+                            };
+                            tuple.push(r);
+                            AST::Base(Base::Tuple(tuple))
+                        })
+                    }
+
+                    // Dual-use unary/binary operators (`+`, `-`, `.`):
+                    // space/open-delim before + tight after -> unary prefix argument (`f -5`, `f +3`, `map .name xs`).
+                    Add | Sub if spacing.is_prefix() => self.call(left, cur),
+                    Add | Sub if spacing.is_postfix() => Err(Syntax::error(
+                        &format!(
+                            "Asymmetric whitespace around `{0}`: write `a {0} b` (or `a{0}b`) for binary `{0}`, or `a {0}b` for unary prefix `{0}`",
+                            name
+                        ),
+                        &tree.span,
+                    )),
+                    Add => self.binop(left, cur, true, Add, |l, r| {
+                        AST::Base(Base::binop(BinOp::Add, l, r))
+                    }),
+                    Sub => self.binop(left, cur, true, Sub, |l, r| {
+                        AST::Base(Base::binop(BinOp::Sub, l, r))
+                    }),
+
+                    Field if !self.in_type_expr && spacing.is_prefix() => self.call(left, cur),
+                    Field if spacing == OpSpacing::Spaced => Err(Syntax::error(
+                        "Field access `.` cannot have spaces around it; write `rec.field` (or prefix `.field` as an accessor)",
+                        &tree.span,
+                    )),
+                    Field if spacing.is_postfix() => Err(Syntax::error(
+                        "Unexpected space after `.`; write `rec.field` without spaces",
+                        &tree.span,
+                    )),
+                    Field if spacing.is_prefix() => Err(Syntax::error(
+                        "Unexpected space before `.` in type path; write `mod.Type` without spaces",
+                        &tree.span,
+                    )),
+                    Field => {
+                        let dot_span = tree.span.clone();
                         cur.idx += 1;
                         if cur.idx >= cur.trees.len() {
+                            return Err(Syntax::error(
+                                "Expected a field name after `.`",
+                                &dot_span,
+                            ));
+                        }
+                        let field_tok = &cur.trees[cur.idx];
+                        let field_name = match &field_tok.item {
+                            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                            other => {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Expected a field identifier after `.`, found {}",
+                                        other
+                                    ),
+                                    &field_tok.span,
+                                ))
+                            }
+                        };
+                        let span = Span::combine(&left.span, &field_tok.span);
+                        cur.idx += 1;
+                        Ok(Spanned::new(
+                            AST::Base(Base::field(left, field_name)),
+                            span,
+                        ))
+                    }
+
+                    // Purely binary operators: accept symmetric spacing (`a op b` or `a`+`op`+`b`),
+                    // reject asymmetric spacing (`a op`+`b` or `a`+`op b`) with fix-it hints.
+                    Concat if !spacing.is_symmetric() => {
+                        if spacing.is_prefix() {
                             Err(Syntax::error(
-                                "Expected a type expression after `::`",
+                                "Asymmetric whitespace around `~` (KikkoScript has no unary `~`): write `a ~ b` (or tight `a~b`) for string concatenation, or `a (to-string b)`",
                                 &tree.span,
                             ))
                         } else {
-                            let right = self.expr(cur, Prec::Pair.left().unwrap_or(Prec::End));
-                            right.map(|r| {
-                                let combined = Span::combine(&left.span, &r.span);
-                                Spanned::new(AST::Sugar(Sugar::is(left, r)), combined)
-                            })
-                        }
-                    } else {
-                        self.binop(left, cur, true, Is, |l, r| {
-                            AST::Sugar(Sugar::is(l, r))
-                        })
-                    };
-                    self.in_type_expr = prev;
-                    res
-                }
-                Field if !self.in_type_expr && is_prefix_dot(&tree.span) => {
-                    self.call(left, cur)
-                }
-                Field => {
-                    let dot_span = tree.span.clone();
-                    cur.idx += 1;
-                    if cur.idx >= cur.trees.len() {
-                        return Err(Syntax::error("Expected a field name after `.`", &dot_span));
-                    }
-                    let field_tok = &cur.trees[cur.idx];
-                    let field_name = match &field_tok.item {
-                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                        other => {
-                            return Err(Syntax::error(
-                                &format!("Expected a field identifier after `.`, found {}", other),
-                                &field_tok.span,
+                            Err(Syntax::error(
+                                "Asymmetric whitespace around binary operator `~`: put spaces on both sides (`a ~ b`) or neither side (`a~b`)",
+                                &tree.span,
                             ))
                         }
-                    };
-                    let span = Span::combine(&left.span, &field_tok.span);
-                    cur.idx += 1;
-                    Ok(Spanned::new(
-                        AST::Base(Base::field(left, field_name)),
-                        span,
-                    ))
-                }
-
-                // Tuples
-                Pair => {
-                    // no expressions left to build
-                    // handle the trailing comma
-                    if cur.trees.len() == cur.idx + 1 {
-                        cur.idx += 1;
-                        return Ok(left);
+                    }
+                    other_bin if !spacing.is_symmetric() => {
+                        let _ = other_bin;
+                        Err(Syntax::error(
+                            &format!(
+                                "Asymmetric whitespace around binary operator `{0}`: put spaces on both sides (`a {0} b`) or neither side (`a{0}b`)",
+                                name
+                            ),
+                            &tree.span,
+                        ))
                     }
 
-                    self.binop(left, cur, true, Pair, |l, r| {
-                        let mut tuple = match l.item {
-                            AST::Base(Base::Tuple(t)) => t,
-                            _ => vec![l],
-                        };
-                        tuple.push(r);
-                        AST::Base(Base::Tuple(tuple))
-                    })
+                    Compose => self.binop(left, cur, true, Compose, |l, r| {
+                        AST::Sugar(Sugar::comp(l, r))
+                    }),
+                    Concat => self.binop(left, cur, true, Concat, |l, r| {
+                        AST::Base(Base::binop(BinOp::Concat, l, r))
+                    }),
+                    SeqConcat => self.binop(left, cur, true, SeqConcat, |l, r| {
+                        AST::Base(Base::binop(BinOp::SeqConcat, l, r))
+                    }),
+                    Mul => self.binop(left, cur, true, Mul, |l, r| {
+                        AST::Base(Base::binop(BinOp::Mul, l, r))
+                    }),
+                    Div if self.in_type_expr => Err(Syntax::error(
+                        "Legacy `/` effect-row syntax was removed; use `can` (e.g. `Int -> String can Io` or `Int -> Int can ()`)",
+                        &tree.span,
+                    )),
+                    Div => self.binop(left, cur, true, Div, |l, r| {
+                        AST::Base(Base::binop(BinOp::Div, l, r))
+                    }),
+                    Rem => self.binop(left, cur, true, Rem, |l, r| {
+                        AST::Base(Base::binop(BinOp::Rem, l, r))
+                    }),
+                    Pow => self.binop(left, cur, false, Pow, |l, r| {
+                        AST::Base(Base::binop(BinOp::Pow, l, r))
+                    }),
+                    Equal => self.binop(left, cur, true, Equal, |l, r| {
+                        AST::Base(Base::binop(BinOp::Equal, l, r))
+                    }),
+                    NotEqual => self.binop(left, cur, true, NotEqual, |l, r| {
+                        AST::Base(Base::binop(BinOp::NotEqual, l, r))
+                    }),
+                    Less => self.binop(left, cur, true, Less, |l, r| {
+                        AST::Base(Base::binop(BinOp::Less, l, r))
+                    }),
+                    Greater => self.binop(left, cur, true, Greater, |l, r| {
+                        AST::Base(Base::binop(BinOp::Greater, l, r))
+                    }),
+                    LessEqual => self.binop(left, cur, true, LessEqual, |l, r| {
+                        AST::Base(Base::binop(BinOp::LessEqual, l, r))
+                    }),
+                    GreaterEqual => self.binop(left, cur, true, GreaterEqual, |l, r| {
+                        AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
+                    }),
+                    SmartMatch => self.binop(left, cur, true, SmartMatch, |l, r| {
+                        AST::Base(Base::binop(BinOp::SmartMatch, l, r))
+                    }),
                 }
-
-                // Builtins
-                Add => self.binop(left, cur, true, Add, |l, r| {
-                    AST::Base(Base::binop(BinOp::Add, l, r))
-                }),
-                Sub => self.binop(left, cur, true, Sub, |l, r| {
-                    AST::Base(Base::binop(BinOp::Sub, l, r))
-                }),
-                Mul => self.binop(left, cur, true, Mul, |l, r| {
-                    AST::Base(Base::binop(BinOp::Mul, l, r))
-                }),
-                Div if self.in_type_expr => Err(Syntax::error(
-                    "Legacy `/` effect-row syntax was removed; use `can` (e.g. `Int -> String can Io` or `Int -> Int can ()`)",
-                    &tree.span,
-                )),
-                Div => self.binop(left, cur, true, Div, |l, r| {
-                    AST::Base(Base::binop(BinOp::Div, l, r))
-                }),
-                Rem => self.binop(left, cur, true, Rem, |l, r| {
-                    AST::Base(Base::binop(BinOp::Rem, l, r))
-                }),
-                Pow => self.binop(left, cur, false, Pow, |l, r| {
-                    AST::Base(Base::binop(BinOp::Pow, l, r))
-                }),
-                Equal => self.binop(left, cur, true, Equal, |l, r| {
-                    AST::Base(Base::binop(BinOp::Equal, l, r))
-                }),
-                NotEqual => self.binop(left, cur, true, NotEqual, |l, r| {
-                    AST::Base(Base::binop(BinOp::NotEqual, l, r))
-                }),
-                Less => self.binop(left, cur, true, Less, |l, r| {
-                    AST::Base(Base::binop(BinOp::Less, l, r))
-                }),
-                Greater => self.binop(left, cur, true, Greater, |l, r| {
-                    AST::Base(Base::binop(BinOp::Greater, l, r))
-                }),
-                LessEqual => self.binop(left, cur, true, LessEqual, |l, r| {
-                    AST::Base(Base::binop(BinOp::LessEqual, l, r))
-                }),
-                GreaterEqual => self.binop(left, cur, true, GreaterEqual, |l, r| {
-                    AST::Base(Base::binop(BinOp::GreaterEqual, l, r))
-                }),
-                SmartMatch => self.binop(left, cur, true, SmartMatch, |l, r| {
-                    AST::Base(Base::binop(BinOp::SmartMatch, l, r))
-                }),
-            },
+            }
 
             TokenTree::Iden(name) if self.in_type_expr && name == "can" => {
                 self.parse_can_effect_row(left, cur)
@@ -1912,7 +2102,7 @@ impl Parser {
                 "Use `can ()` (or omit `can`) for pure functions instead of `can {}`",
                 &start_span,
             )),
-            TokenTree::Op(op) if op == ".." => {
+            TokenTree::Op(op, _) if op == ".." => {
                 if !allow_open {
                     return Err(Syntax::error(
                         "Effect alias cannot contain an open `..` tail; list concrete effects instead",
@@ -2016,7 +2206,7 @@ impl Parser {
                         ));
                     }
                     match &items[i].item {
-                        TokenTree::Op(op) if op == ".." => {
+                        TokenTree::Op(op, _) if op == ".." => {
                             if !allow_open {
                                 return Err(Syntax::error(
                                     "Effect alias cannot contain an open `..` tail; list concrete effects instead",
@@ -2042,7 +2232,7 @@ impl Parser {
                                 ));
                             }
                         }
-                        TokenTree::Op(op) if op == "|" => {
+                        TokenTree::Op(op, _) if op == "|" => {
                             if !allow_open {
                                 return Err(Syntax::error(
                                     "Effect alias cannot contain an open row tail",
@@ -2062,7 +2252,7 @@ impl Parser {
                                     tail = TypeEffectTail::OpenVar(sym);
                                     i += 1;
                                 }
-                                Some(TokenTree::Op(op)) if op == ".." => {
+                                Some(TokenTree::Op(op, _)) if op == ".." => {
                                     return Err(Syntax::error(
                                         "Anonymous `..` is not permitted in `can` effect rows; use a closed row (`can Io`, which subtypes covariantly) or a named effect variable (`can e` or `can (Io, ..e)`)",
                                         &items[i].span,
@@ -2117,9 +2307,9 @@ impl Parser {
                         }
                     }
                     if i < items.len() {
-                        if matches!(&items[i].item, TokenTree::Op(op) if op == ",") {
+                        if matches!(&items[i].item, TokenTree::Op(op, _) if op == ",") {
                             i += 1;
-                        } else if !matches!(&items[i].item, TokenTree::Op(op) if op == "|") {
+                        } else if !matches!(&items[i].item, TokenTree::Op(op, _) if op == "|") {
                             return Err(Syntax::error(
                                 &format!(
                                     "Expected `,` between items in effect list, found {}",
@@ -2179,7 +2369,7 @@ impl Parser {
                             }
                         }
                         if j < inner.len() {
-                            if matches!(&inner[j].item, TokenTree::Op(op) if op == ",") {
+                            if matches!(&inner[j].item, TokenTree::Op(op, _) if op == ",") {
                                 j += 1;
                             } else {
                                 return Err(Syntax::error(
@@ -2229,7 +2419,7 @@ impl Parser {
             ResOp::Compose => Prec::Compose,
             ResOp::Is => Prec::Is,
 
-            ResOp::Add | ResOp::Sub => Prec::AddSub,
+            ResOp::Add | ResOp::Sub | ResOp::Concat | ResOp::SeqConcat => Prec::AddSub,
             ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
 
             ResOp::Equal
@@ -2259,18 +2449,26 @@ impl Parser {
             | TokenTree::Lit(_)
             | TokenTree::Block(_)
             | TokenTree::Brace(_)
+            | TokenTree::NsBrace(_, _)
             | TokenTree::Set(_)
             | TokenTree::List(_)
             | TokenTree::Form(_) => Prec::Call,
 
             // Infix ops
-            TokenTree::Op(name) if self.in_type_expr && name == "|" => Prec::Union,
-            TokenTree::Op(name) if self.in_type_expr && name == "&" => Prec::Inter,
-            TokenTree::Op(name) if self.in_type_expr && name == "=>" => Prec::Compose,
-            TokenTree::Op(name) if !self.in_type_expr && name == "." && is_prefix_dot(&tree.span) => {
+            TokenTree::Op(name, _) if self.in_type_expr && name == "|" => Prec::Union,
+            TokenTree::Op(name, _) if self.in_type_expr && name == "&" => Prec::Inter,
+            TokenTree::Op(name, _) if self.in_type_expr && name == "=>" => Prec::Compose,
+            TokenTree::Op(name, spacing)
+                if (name == "-" || name == "+") && spacing.is_prefix() =>
+            {
                 Prec::Call
             }
-            TokenTree::Op(name) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
+            TokenTree::Op(name, spacing)
+                if !self.in_type_expr && name == "." && spacing.is_prefix() =>
+            {
+                Prec::Call
+            }
+            TokenTree::Op(name, _) => Parser::op_prec(Parser::to_op(name, &tree.span)?),
         };
 
         Ok(result)
@@ -2317,8 +2515,10 @@ impl Parser {
 
         // Chain immediately adjacent `.sub` projections inside the same section (`.db.port`).
         while cur.idx + 1 < cur.trees.len()
-            && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op) if op == ".")
-            && !is_prefix_dot(&cur.trees[cur.idx].span)
+            && matches!(
+                &cur.trees[cur.idx].item,
+                TokenTree::Op(op, spacing) if op == "." && (spacing.is_tight() || spacing.is_synthetic())
+            )
         {
             cur.idx += 1; // consume `.`
             let seg_tok = &cur.trees[cur.idx];
@@ -2346,21 +2546,128 @@ impl Parser {
     }
 }
 
-/// Returns `true` when a `.` operator token begins a prefix field-accessor
-/// section (preceded by start-of-source, whitespace, or an opening delimiter/comma)
-/// rather than postfix field projection (`rec.field`, `(f x).field`, `$rec.field`).
-fn is_prefix_dot(dot_span: &Span) -> bool {
-    if dot_span.is_empty() || dot_span.macro_origin().is_some() {
-        return false;
+/// Canonical literal key used to catch compile-time duplicate literals inside
+/// `#{ ... }` set expressions (e.g. `#{:prod, :prod}` or `#{1, +1}`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SetLitKey {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    FloatBits(u64),
+    Rat(Rat),
+    Decimal(Rat),
+    String(String),
+    Keyword(String),
+    Label(String, Option<Box<SetLitKey>>),
+    Tuple(Vec<SetLitKey>),
+    List(Vec<SetLitKey>),
+}
+
+impl SetLitKey {
+    fn from_ast(node: &Spanned<AST>) -> Option<Self> {
+        match &node.item {
+            AST::Sugar(Sugar::Group(inner)) => Self::from_ast(inner),
+            AST::Base(Base::Lit(lit)) => match lit {
+                Lit::Unit => Some(SetLitKey::Unit),
+                Lit::Boolean(b) => Some(SetLitKey::Bool(*b)),
+                Lit::Integer(i) => Some(SetLitKey::Int(*i)),
+                Lit::Float(f) => {
+                    if f.is_nan() {
+                        None
+                    } else {
+                        let canon = if *f == 0.0 { 0.0_f64 } else { *f };
+                        Some(SetLitKey::FloatBits(canon.to_bits()))
+                    }
+                }
+                Lit::Rat(r) => Some(SetLitKey::Rat(**r)),
+                Lit::Decimal(pair) => Some(SetLitKey::Decimal(pair.0)),
+                Lit::String(s) => Some(SetLitKey::String(s.clone())),
+                Lit::Keyword(k) => Some(SetLitKey::Keyword(k.clone())),
+                Lit::Regex(_) => None,
+            },
+            AST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match Self::from_ast(inner)? {
+                key @ (SetLitKey::Int(_)
+                | SetLitKey::FloatBits(_)
+                | SetLitKey::Rat(_)
+                | SetLitKey::Decimal(_)) => Some(key),
+                _ => None,
+            },
+            AST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match Self::from_ast(inner)? {
+                SetLitKey::Int(i) => i.checked_neg().map(SetLitKey::Int),
+                SetLitKey::FloatBits(bits) => {
+                    let f = -f64::from_bits(bits);
+                    let canon = if f == 0.0 { 0.0_f64 } else { f };
+                    Some(SetLitKey::FloatBits(canon.to_bits()))
+                }
+                SetLitKey::Rat(r) => r.checked_neg().map(SetLitKey::Rat),
+                SetLitKey::Decimal(r) => r.checked_neg().map(SetLitKey::Decimal),
+                _ => None,
+            },
+            AST::Base(Base::Label(_, name)) => Some(SetLitKey::Label(name.clone(), None)),
+            AST::Sugar(Sugar::Form(items)) if items.len() == 2 => match &items[0].item {
+                AST::Base(Base::Label(_, name)) => {
+                    Some(SetLitKey::Label(name.clone(), Some(Box::new(Self::from_ast(&items[1])?))))
+                }
+                _ => None,
+            },
+            AST::Base(Base::Call(callee, arg)) => match &callee.item {
+                AST::Base(Base::Label(_, name)) => {
+                    Some(SetLitKey::Label(name.clone(), Some(Box::new(Self::from_ast(arg)?))))
+                }
+                _ => None,
+            },
+            AST::Base(Base::Tuple(elems)) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(Self::from_ast(elem)?);
+                }
+                Some(SetLitKey::Tuple(out))
+            }
+            AST::Base(Base::List(elems)) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    out.push(Self::from_ast(elem)?);
+                }
+                Some(SetLitKey::List(out))
+            }
+            _ => None,
+        }
     }
-    let start = dot_span.start();
-    if start == 0 {
-        return true;
-    }
-    let bytes = dot_span.source().contents.as_bytes();
-    match bytes.get(start - 1) {
-        None => true,
-        Some(b) => b.is_ascii_whitespace() || matches!(b, b'(' | b'[' | b'{' | b',' | b';'),
+}
+
+impl core::fmt::Display for SetLitKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SetLitKey::Unit => f.write_str("()"),
+            SetLitKey::Bool(b) => f.write_str(if *b { "true" } else { "false" }),
+            SetLitKey::Int(i) => write!(f, "{}", i),
+            SetLitKey::FloatBits(bits) => write!(f, "{}", f64::from_bits(*bits)),
+            SetLitKey::Rat(r) | SetLitKey::Decimal(r) => write!(f, "{}", r),
+            SetLitKey::String(s) => write!(f, "{:?}", s),
+            SetLitKey::Keyword(k) => write!(f, ":{}", k),
+            SetLitKey::Label(name, None) => f.write_str(name),
+            SetLitKey::Label(name, Some(inner)) => write!(f, "{} {}", name, inner),
+            SetLitKey::Tuple(elems) => {
+                f.write_str("(")?;
+                for (idx, e) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", e)?;
+                }
+                f.write_str(")")
+            }
+            SetLitKey::List(elems) => {
+                f.write_str("[")?;
+                for (idx, e) in elems.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", e)?;
+                }
+                f.write_str("]")
+            }
+        }
     }
 }
 

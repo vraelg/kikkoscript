@@ -31,7 +31,7 @@ std = mod do
             selected = reduce (
                 acc key -> match map-get key coll do
                     | Some value -> map-assoc key value acc
-                    | None       -> acc
+                    | None -> acc
                 end
             ) spec.defaults (set-to-list allowed)
             missing = filter (key -> not (map-has key selected)) spec.required

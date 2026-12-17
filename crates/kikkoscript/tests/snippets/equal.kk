@@ -1,5 +1,5 @@
 ; action: run
 ; outcome: success
-; expect: False
+; expect: false
 
 "Banana" == "Nice"

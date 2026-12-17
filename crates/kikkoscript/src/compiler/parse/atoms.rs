@@ -286,7 +286,7 @@ impl Parser {
         }
 
         if cur.idx >= cur.trees.len()
-            || !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op) if op == "=")
+            || !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "=")
         {
             let err_span = cur.trees
                 .get(cur.idx)

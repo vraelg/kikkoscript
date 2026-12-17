@@ -74,7 +74,7 @@ pub enum TypeExpr {
     Named(String, Vec<Spanned<TypeExpr>>),
     /// Uninhabited bottom type (`Never`).
     Never,
-    /// Singleton boolean literal type (`True`, `False`).
+    /// Singleton boolean literal type (`true`, `false`).
     LitBool(bool),
     /// Singleton integer literal type (`0`, `-1`, `42`).
     LitInt(i64),
@@ -292,6 +292,8 @@ pub struct UseImport<S> {
 pub enum BinOp {
     Add,
     Sub,
+    Concat,
+    SeqConcat,
     Mul,
     Div,
     Rem,
@@ -308,6 +310,7 @@ pub enum BinOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
+    Pos,
 }
 
 /// Default export visibility for a `mod` block or file module.
@@ -567,6 +570,17 @@ impl Pattern<SharedSymbol> {
                     ))
                 }
             },
+            AST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match inner.item {
+                AST::Base(Base::Lit(
+                    lit @ (Lit::Integer(_) | Lit::Float(_) | Lit::Rat(_) | Lit::Decimal(_)),
+                )) => Pattern::Lit(lit),
+                _ => {
+                    return Err((
+                        "Unary `+` inside a pattern is only valid on numeric literals".into(),
+                        span,
+                    ))
+                }
+            },
             AST::Base(Base::Label(_, name)) => Pattern::Label(
                 name,
                 Box::new(Spanned::new(Pattern::Lit(Lit::Unit), span.clone())),
@@ -786,6 +800,16 @@ impl TypeExpr {
                 _ => {
                     return Err((
                         "Unary `-` in type annotations is only valid on integer literal singletons (e.g. `-1`)"
+                            .into(),
+                        span,
+                    ))
+                }
+            },
+            AST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match inner.item {
+                AST::Base(Base::Lit(Lit::Integer(n))) => TypeExpr::LitInt(n),
+                _ => {
+                    return Err((
+                        "Unary `+` in type annotations is only valid on integer literal singletons (e.g. `+1`)"
                             .into(),
                         span,
                     ))

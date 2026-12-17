@@ -46,8 +46,8 @@ effect Pledge
 effect Apply-Privacy-Policy
 
 mac-policy-to-json = pol -> match pol do
-    | Keep-Mac      -> Json-Str "keep"
-    | Random-Mac    -> Json-Str "random"
+    | Keep-Mac -> Json-Str "keep"
+    | Random-Mac -> Json-Str "random"
     | Fixed-Mac mac -> Json-Obj {
         "mode" (Json-Str "fixed")
         "address" (Json-Str mac)
@@ -60,7 +60,7 @@ switch-to-json = match do
 end
 
 ram-wipe-to-json = match do
-    | No-Ram-Wipe      -> Json-Str "none"
+    | No-Ram-Wipe -> Json-Str "none"
     | Zero-On-Shutdown -> Json-Str "zero-on-shutdown"
 end
 

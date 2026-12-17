@@ -157,7 +157,32 @@ impl Fiber {
                         vec![self.current_span()],
                     )
                 }),
+            (l, r) => Err(Trace::error(
+                "Type",
+                &format!(
+                    "Cannot add '{}' and '{}' (expected Int, Float, or Rat)",
+                    l.format_preview(256),
+                    r.format_preview(256)
+                ),
+                vec![self.current_span()],
+            )),
+        }
+    }
+
+    pub(super) fn add(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = self.add_values(left, right)?;
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    #[inline]
+    pub(super) fn concat_values(&mut self, left: Data, right: Data) -> Result<Data, Trace> {
+        match (left, right) {
             (Data::String(mut l), Data::String(r)) => {
+                // Functional-but-in-place CoW: appends in-place when `l` is
+                // uniquely owned (`Opcode::Move`).
                 let needed = l.push_str_heap_delta(r.len());
                 if needed > 0 {
                     self.charge_work_steps(needed)?;
@@ -168,6 +193,29 @@ impl Fiber {
                 l.push_str(r.as_str());
                 Ok(Data::String(l))
             }
+            (l, r) => Err(Trace::error(
+                "Type",
+                &format!(
+                    "Cannot concatenate '{}' and '{}' with `~` (expected String and String)",
+                    l.format_preview(256),
+                    r.format_preview(256)
+                ),
+                vec![self.current_span()],
+            )),
+        }
+    }
+
+    pub(super) fn concat(&mut self) -> Result<(), Trace> {
+        let right = self.stack.pop_data();
+        let left = self.stack.pop_data();
+        let result = self.concat_values(left, right)?;
+        self.stack.push_data(result);
+        self.done()
+    }
+
+    #[inline]
+    pub(super) fn seq_concat_values(&mut self, left: Data, right: Data) -> Result<Data, Trace> {
+        match (left, right) {
             (Data::Bytes(mut l), Data::Bytes(r)) => {
                 let needed = if Arc::strong_count(&l) == 1 {
                     r.len()
@@ -182,9 +230,8 @@ impl Fiber {
             }
             (Data::List(mut l), Data::List(r)) => {
                 // Functional-but-in-place CoW: appends in-place when `l` is
-                // uniquely owned at offset 0 (enabled by static `Opcode::Move`
-                // / `Opcode::MoveAddCon`) and moves RHS elements without
-                // cloning when `r` is also uniquely owned.
+                // uniquely owned at offset 0 (enabled by static `Opcode::Move`)
+                // and moves RHS elements without cloning when `r` is also uniquely owned.
                 let needed_elems = if l.offset() == 0 && l.strong_count() == 1 {
                     r.len()
                 } else {
@@ -198,7 +245,7 @@ impl Fiber {
             (l, r) => Err(Trace::error(
                 "Type",
                 &format!(
-                    "Cannot add '{}' and '{}'",
+                    "Cannot concatenate '{}' and '{}' with `++` (expected matching lists or Bytes)",
                     l.format_preview(256),
                     r.format_preview(256)
                 ),
@@ -207,10 +254,10 @@ impl Fiber {
         }
     }
 
-    pub(super) fn add(&mut self) -> Result<(), Trace> {
+    pub(super) fn seq_concat(&mut self) -> Result<(), Trace> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
-        let result = self.add_values(left, right)?;
+        let result = self.seq_concat_values(left, right)?;
         self.stack.push_data(result);
         self.done()
     }

@@ -204,10 +204,10 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
         });
     }
     for kw in [
-        "if", "then", "else", "match", "type", "record", "opaque", "trait", "impl", "for", "where",
-        "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect", "handle", "handler",
-        "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as", "@pub", "mut",
-        "macro", "quote", "grammar", "include",
+        "true", "false", "if", "then", "else", "match", "type", "record", "opaque", "trait",
+        "impl", "for", "where", "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect",
+        "handle", "handler", "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as",
+        "@pub", "mut", "macro", "quote", "grammar", "include",
     ] {
         out.push(CompletionEntry {
             label: kw.to_string(),

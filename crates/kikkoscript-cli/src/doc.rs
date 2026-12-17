@@ -404,7 +404,7 @@ double = n -> n * 2
         .unwrap();
         fs::write(
             base.join("src/b.kk"),
-            ";;;; Beta helpers.\n\n;;; Greets a name.\ngreet = name -> \"hi \" + name\n",
+            ";;;; Beta helpers.\n\n;;; Greets a name.\ngreet = name -> \"hi \" ~ name\n",
         )
         .unwrap();
 
@@ -492,7 +492,7 @@ offset-port = base delta -> base + delta
 
         assert!(md.contains("```kk,ignore"), "expected kk,ignore signature fences:\n{}", md);
         assert!(
-            md.contains("offset-port :: Add a => a -> a -> a"),
+            md.contains("offset-port :: Num a => a -> a -> a"),
             "expected polymorphic inferred signature, got:\n{}",
             md
         );

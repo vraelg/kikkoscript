@@ -95,7 +95,7 @@ __grammar-group-made = children-made -> do
         | [(kr, kv), ..rest] -> do
             prev = match map-get kr acc do
                 | Some vs -> vs
-                | None    -> []
+                | None -> []
             end
             acc2 = map-dissoc kr acc
             go (map-assoc kr [..prev, kv] acc2, rest)
@@ -110,7 +110,7 @@ __grammar-group-made-aliased = entries -> do
     push-key = (acc, key, val) -> do
         prev = match map-get key acc do
             | Some vs -> vs
-            | None    -> []
+            | None -> []
         end
         acc2 = map-dissoc key acc
         map-assoc key [..prev, val] acc2
@@ -121,7 +121,7 @@ __grammar-group-made-aliased = entries -> do
             acc1 = push-key (acc, kr, kv)
             acc2 = match alias-opt do
                 | Some a if a != kr -> push-key (acc1, a, kv)
-                | _                 -> acc1
+                | _ -> acc1
             end
             go (acc2, rest)
         end
@@ -161,7 +161,7 @@ std = mod do
         span-capture = input key node -> match node do
             | Span-Node info -> match map-get key info.captures do
                 | Some (s, e) -> Some (str-byte-slice s e input)
-                | None        -> None
+                | None -> None
             end
         end
 
@@ -188,7 +188,7 @@ std = mod do
                     }
                     match map-get info.rule action-map do
                         | Some act -> act ctx
-                        | None     -> fallback ctx
+                        | None -> fallback ctx
                     end
                 end
             end
@@ -203,7 +203,7 @@ std = mod do
         grammar-parse-with = grammar start-rule actions fallback input ->
             match grammar-parse-tree grammar start-rule input do
                 | Some root -> Some (grammar-reduce-tree actions fallback root)
-                | None      -> None
+                | None -> None
             end
 
         ;;; Short alias for `grammar-parse-with`.
@@ -253,7 +253,7 @@ std = mod do
                     }
                     match map-get info.rule action-map do
                         | Some act -> act ctx
-                        | None     -> fallback ctx
+                        | None -> fallback ctx
                     end
                 end
             end
@@ -288,7 +288,7 @@ std = mod do
                     }
                     match map-get info.rule action-map do
                         | Some act -> act ctx
-                        | None     -> fallback ctx
+                        | None -> fallback ctx
                     end
                 end
             end

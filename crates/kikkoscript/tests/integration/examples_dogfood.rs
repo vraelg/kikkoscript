@@ -31,7 +31,7 @@ doc = match parse raw do
 end
 
 name = get-field "name" doc |> option-and-then as-string |> option-or ""
-ok = get-field "ok" doc |> option-and-then as-bool |> option-or False
+ok = get-field "ok" doc |> option-and-then as-bool |> option-or false
 n = get-field "count" doc |> option-and-then as-num |> option-or 0.0
 tag1 = get-field "tags" doc |> option-and-then (get-index 1) |> option-and-then as-string |> option-or ""
 bad-idx = get-field "tags" doc |> option-and-then (get-index 9) |> is-none
@@ -40,7 +40,7 @@ miss = get-in ["nested", "absent", "deep"] doc |> is-none
 digest-ok = sha256-hex (bytes-from-list [0xff, 0x00, 0xfe, 0x01]) == bytes-to-hex (sha256-bytes (bytes-from-list [0xff, 0x00, 0xfe, 0x01]))
 roundtrip = match parse (stringify-pretty doc) do
     | Ok j2 -> stringify j2 == stringify doc
-    | Err _ -> False
+    | Err _ -> false
 end
 ((name, ok, n, roundtrip), (tag1, bad-idx, rev, miss and digest-ok))
 "#;

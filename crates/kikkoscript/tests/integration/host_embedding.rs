@@ -191,7 +191,7 @@ fn host_sandbox_typed_effects_kebab_records_and_restarts() {
 
     fs::write(
         pkg_dir.join("helpers.kk"),
-        "@pub { format-banner }\nformat-banner = name -> \"[\" + name + \"]\"\n",
+        "@pub { format-banner }\nformat-banner = name -> \"[\" ~ name ~ \"]\"\n",
     )
     .unwrap();
     fs::write(
@@ -246,7 +246,7 @@ Log (Log-Entry { level = "info", message = "starting-kikko" })
 warn :deprecated-flag (Dep-Flag { flag = "old-mode" })
 
 ; Nominal record with extra field passed into `Fetch-Pkg` (extra `extra-tag` tolerated by Inject)
-info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-tag = True })
+info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-tag = true })
 
 env-hit = env "KIKKO_ENV"
 env-miss = env "SECRET_UNLISTED"
@@ -387,7 +387,7 @@ hang
     let oom_err = mem_sandbox
         .eval_str(
             r#"
-blow = (n, s) -> if n == 0 then s else blow (n - 1, s + s)
+blow = (n, s) -> if n == 0 then s else blow (n - 1, s ~ s)
 blow (30, "AAAA")
 "#,
         )
@@ -417,7 +417,7 @@ str-replace "x" big big
     );
 
     // 2c. Compile-time macro sandboxing: macros CANNOT invoke `Exec-Shell`,
-    //     `Exec`, backticks (`Exec-Proc`), host IO (`Write`), exceed `MAX_MACRO_MEMORY_BYTES`,
+    //     `Exec`, `std.os.cmd` (`Exec-Proc`), host IO (`Write`), exceed `MAX_MACRO_MEMORY_BYTES`,
     //     or bypass `MAX_TOTAL_MACRO_STEPS` across repeated calls — even on a host with
     //     runtime shell/exec capabilities enabled.
     let mut privileged_host = Host::new()
@@ -540,7 +540,7 @@ make-and-run = -> do
     impl Show-Node Node = do
         show-node = n -> match n do
             | Tip x -> to-string x
-            | Fork kids -> "[" + str-join "," (map show-node kids) + "]"
+            | Fork kids -> "[" ~ str-join "," (map show-node kids) ~ "]"
         end
     end
     fn-ref = (x :: Node) -> show-node x
@@ -595,10 +595,10 @@ env-tag = option-or "dev" (env "APP_ENV")
 r1 = Random ()
 r2 = Random ()
 warn :audit-note (Audit-Step { step = 1 })
-recovered = restart (raise :missing-rate (Rate-Key { key = "usd" })) with do
+recovered :: Int = restart (raise :missing-rate (Rate-Key { key = "usd" })) with do
     | :use-value v -> v
 end
-Write (env-tag + ":" + to-string recovered)
+Write (env-tag ~ ":" ~ to-string recovered)
 (env-tag, r1, r2, recovered)
 "#;
 
@@ -735,10 +735,10 @@ type Deploy-Action =
 
 mod do
     make-config = name -> Service-Config {
-        host-name = metrics.prefix + "-" + slugify name,
+        host-name = metrics.prefix ~ "-" ~ slugify name,
         port-num = 8000 + metrics.bump (metrics.registry, 5),
     }
-    plan-action = cfg -> Configure (Configure-Payload { target-env = cfg.host-name, dry-run = False })
+    plan-action = cfg -> Configure (Configure-Payload { target-env = cfg.host-name, dry-run = false })
     quick-restart = svc -> Restart (slugify svc)
 end
 "#;
@@ -810,7 +810,7 @@ end
 effect Async-Lookup
 a = Async-Lookup "alpha"
 b = Async-Lookup "beta"
-a + ":" + b
+a ~ ":" ~ b
 "#;
     let mut async_host = Host::sandbox(100_000);
     let async_res: String = block_on_ready(async_host.eval_str_async_as(async_script, |eff| async move {
@@ -922,7 +922,7 @@ build (500, map-empty ())
     assert!(compile_with_prelude(Source::source(&deep_parens)).is_err());
     let flat_unary = format!("{}1", "- ".repeat(200));
     assert!(compile_with_prelude(Source::source(&flat_unary)).is_err());
-    let flat_and = format!("{}True", "True and ".repeat(200));
+    let flat_and = format!("{}true", "true and ".repeat(200));
     assert!(compile_with_prelude(Source::source(&flat_and)).is_err());
     let deep_interp = format!("{}1{}", "\"${".repeat(80), "}\"".repeat(80));
     assert!(compile_with_prelude(Source::source(&deep_interp)).is_err());
@@ -1209,10 +1209,10 @@ fn rounds_9_and_10_type_soundness_and_host_ffi_derive() {
     use kikkoscript::{typecheck_with_prelude, Data, Host, Inject, Source};
 
     // 1. Round 9 (#19): bare label unified as function closes its variant tail
-    //    so a multi-variant value (`if True { None } else { Some 42 }`) cannot
+    //    so a multi-variant value (`if true then None else Some 42`) cannot
     //    be called as a constructor and crash at runtime.
     let bad_label_call = r#"
-x = if True then None else Some 42
+x = if true then None else Some 42
 map x [1, 2]
 "#;
     assert!(
@@ -1927,7 +1927,7 @@ end
 
 ; Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
 tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} }}) do
-    | Err e -> "err:" + e
+    | Err e -> "err:" ~ e
     | Ok sock -> do
         defer do Tcp-Close sock end
         _ = Tcp-Write (Tcp-Write-Req {{ handle = sock, data = "HI\n" }})
@@ -1935,12 +1935,12 @@ tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} 
             if n <= 0 then acc
             else match Tcp-Try-Read (Tcp-Read-Req {{ handle = sock, max-bytes = 128 }}) do
                 | Tcp-Data chunk -> do
-                    next = acc + chunk
+                    next = acc ~ chunk
                     if str-contains "\n" next then next else read-all next (n - 1)
                 end
                 | Tcp-Eof -> acc
                 | Tcp-Would-Block -> read-all acc (n - 1)
-                | Tcp-Err m -> "err:" + m
+                | Tcp-Err m -> "err:" ~ m
             end
         str-trim (read-all "" 64)
     end
@@ -2290,7 +2290,7 @@ fallback = fetch-secret "Missing_Key"
 ; 3. Explicit `#[inject(nominal = "Audit-Decision")]` enum matches nominal ADT.
 audit-msg = match vault.audit-key "prod-db" do
     | Allow              -> "ok"
-    | Require-Review key -> "review:" + key
+    | Require-Review key -> "review:" ~ key
 end
 ; 4a. `on_effect_signal` inspects active `restarts` and steers into `:skip-metric`.
 metric-restarted = restart do
@@ -2302,7 +2302,7 @@ end
 ;     and an in-script `on-raise` catches and resumes directly at the effect call site.
 metric-caught = do
     on-raise err do
-        | (:metrics/offline, name) -> err.resume ("queued:" + name)
+        | (:metrics/offline, name) -> err.resume ("queued:" ~ name)
     end
     Emit-Metric "vault.write"
 end

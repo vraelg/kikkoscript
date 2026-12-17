@@ -743,7 +743,7 @@ assert-eq (inc 41) 42
 ```
 
 ```kk
-val :: Int | String = if True then 10 else "ten"
+val :: Int | String = if true then 10 else "ten"
 assert (is-int val) "should be int"
 ```
 

@@ -22,9 +22,10 @@ pub struct MacroOrigin {
 }
 
 /// Collision-free typed span identity key distinguishing spans across separate
-/// [`Source`] buffers (e.g. `<prelude>` vs user code).
+/// [`Source`] buffers (e.g. `<prelude>` vs user code) and distinct macro-expanded
+/// syntax nodes that share a call-site source span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SpanKey(usize, usize, usize);
+pub struct SpanKey(usize, usize, usize, u32);
 
 /// A `Span` refers to a section of a source,
 /// much like a `&str`, but with a reference to a `Source`
@@ -37,6 +38,10 @@ pub struct Span {
     offset: usize,
     length: usize,
     macro_origin: Option<Arc<MacroOrigin>>,
+    /// Deterministic per-expansion node discriminator (`0` for direct source tokens)
+    /// preventing `SpanKey` collisions when a macro synthesizes multiple nodes
+    /// (e.g. multiple trait-method calls or float literals) with the same call-site span.
+    synthetic_id: u32,
 }
 
 impl PartialEq for Span {
@@ -60,6 +65,7 @@ impl Span {
             offset,
             length,
             macro_origin: None,
+            synthetic_id: 0,
         }
     }
 
@@ -71,6 +77,7 @@ impl Span {
             offset,
             length: 0,
             macro_origin: None,
+            synthetic_id: 0,
         }
     }
 
@@ -120,6 +127,20 @@ impl Span {
             offset: self.offset,
             length: self.length,
             macro_origin: next_origin,
+            synthetic_id: self.synthetic_id,
+        }
+    }
+
+    /// Returns a copy of this `Span` tagged with a deterministic macro-node
+    /// discriminator so distinct synthesized nodes never collide in `SpanKey` maps.
+    #[inline]
+    pub fn with_synthetic_id(&self, synthetic_id: u32) -> Span {
+        Span {
+            source: Arc::clone(&self.source),
+            offset: self.offset,
+            length: self.length,
+            macro_origin: self.macro_origin.clone(),
+            synthetic_id,
         }
     }
 
@@ -148,7 +169,12 @@ impl Span {
     /// separate sources (e.g. `<prelude>` vs user code).
     #[inline]
     pub fn key(&self) -> SpanKey {
-        SpanKey(Arc::as_ptr(&self.source) as usize, self.offset, self.length)
+        SpanKey(
+            Arc::as_ptr(&self.source) as usize,
+            self.offset,
+            self.length,
+            self.synthetic_id,
+        )
     }
 
     /// Returns `true` if both spans originate from the same [`Source`].
@@ -180,11 +206,22 @@ impl Span {
             (None, None) => None,
         };
 
+        let synthetic_id = if a.synthetic_id == 0 && b.synthetic_id == 0 {
+            0
+        } else {
+            let mixed = a
+                .synthetic_id
+                .wrapping_mul(0x9E37_79B1)
+                ^ b.synthetic_id.wrapping_add(1);
+            if mixed == 0 { 1 } else { mixed }
+        };
+
         Some(Span {
             source: Arc::clone(&a.source),
             offset,
             length,
             macro_origin,
+            synthetic_id,
         })
     }
 
@@ -328,6 +365,7 @@ fn append_outer_origin(
             offset: inner.call_site.offset,
             length: inner.call_site.length,
             macro_origin: Some(Arc::clone(outer)),
+            synthetic_id: inner.call_site.synthetic_id,
         },
         Some(next) => {
             if chain_contains_arc(outer, next) {
@@ -336,6 +374,7 @@ fn append_outer_origin(
                     offset: inner.call_site.offset,
                     length: inner.call_site.length,
                     macro_origin: Some(Arc::clone(outer)),
+                    synthetic_id: inner.call_site.synthetic_id,
                 }
             } else {
                 let appended = append_outer_origin(next, outer, depth + 1);
@@ -344,6 +383,7 @@ fn append_outer_origin(
                     offset: inner.call_site.offset,
                     length: inner.call_site.length,
                     macro_origin: Some(appended),
+                    synthetic_id: inner.call_site.synthetic_id,
                 }
             }
         }

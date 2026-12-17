@@ -37,26 +37,26 @@ doubled scale
 #[test]
 fn raku_multi_sub_literal_dispatch_in_castagna_intersection() {
     let ok_src = r#"
-a :: ([&] ('monday' -> True) ('tuesday' -> False) ('wednesday' -> True)) = day -> match day do
-    | 'monday'    -> True
-    | 'tuesday'   -> False
-    | 'wednesday' -> True
+a :: ([&] ('monday' -> true) ('tuesday' -> false) ('wednesday' -> true)) = day -> match day do
+    | 'monday'    -> true
+    | 'tuesday'   -> false
+    | 'wednesday' -> true
 end
-m :: True = a 'monday'
-t :: False = a 'tuesday'
-w :: True = a 'wednesday'
+m :: true = a 'monday'
+t :: false = a 'tuesday'
+w :: true = a 'wednesday'
 d :: 'monday' | 'wednesday' = 'monday'
-r :: True = a d
+r :: true = a d
 (m, t, w, r)
 "#;
     let out: (bool, bool, bool, bool) = Host::sandbox(500_000).eval_str_as(ok_src).unwrap();
     assert_eq!(out, (true, false, true, true));
 
     let bad_src = r#"
-a :: ([&] ('monday' -> True) ('tuesday' -> False) ('wednesday' -> True)) = day -> match day do
-    | 'monday'    -> True
-    | 'tuesday'   -> False
-    | 'wednesday' -> True
+a :: ([&] ('monday' -> true) ('tuesday' -> false) ('wednesday' -> true)) = day -> match day do
+    | 'monday'    -> true
+    | 'tuesday'   -> false
+    | 'wednesday' -> true
 end
 a 'thursday'
 "#;
@@ -95,8 +95,8 @@ s = set-empty () |> set-conj a |> set-conj b
 fn c2_regex_replace_amplification_halts_at_memory_budget_and_ws_is_budgeted() {
     let amp_src = r#"
 big = "abcdefghij"
-rep = big + big + big + big + big + big + big + big + big + big
-r1 = rep + rep + rep + rep + rep + rep + rep + rep + rep + rep
+rep = big ~ big ~ big ~ big ~ big ~ big ~ big ~ big ~ big ~ big
+r1 = rep ~ rep ~ rep ~ rep ~ rep ~ rep ~ rep ~ rep ~ rep ~ rep
 regex-replace /""/ r1 "01234567890123456789012345678901234567890123456789"
 "#;
     let err = Host::sandbox(500_000)
@@ -308,8 +308,8 @@ fn c6_lexer_unclosed_raku_interpolation_bomb_finishes_fast() {
 fn h1_mutually_recursive_closures_inside_map_and_set_do_not_panic() {
     let src = r#"
 make-pair = () -> do
-    is-even = n -> if n == 0 then True else is-odd (n - 1)
-    is-odd  = n -> if n == 0 then False else is-even (n - 1)
+    is-even = n -> if n == 0 then true else is-odd (n - 1)
+    is-odd  = n -> if n == 0 then false else is-even (n - 1)
     m = map-empty () |> map-assoc "even" is-even |> map-assoc "odd" is-odd
     s = set-empty () |> set-conj is-even |> set-conj is-odd
     (m, set-count s)
@@ -317,7 +317,7 @@ end
 (m, sc) = make-pair ()
 f = match map-get "even" m do
     | Some g -> g
-    | None -> (_ -> False)
+    | None -> (_ -> false)
 end
 (f 10, f 7, sc)
 "#;
@@ -538,12 +538,12 @@ fn v1_proportional_builtin_step_charging_halts_large_work_under_tiny_budget() {
     // proportional step charging (`units / 64`) must stop CPU amplification cleanly.
     let src = r#"
 s1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-s2 = s1 + s1 + s1 + s1 + s1 + s1 + s1 + s1
-s3 = s2 + s2 + s2 + s2 + s2 + s2 + s2 + s2
-s4 = s3 + s3 + s3 + s3 + s3 + s3 + s3 + s3
+s2 = s1 ~ s1 ~ s1 ~ s1 ~ s1 ~ s1 ~ s1 ~ s1
+s3 = s2 ~ s2 ~ s2 ~ s2 ~ s2 ~ s2 ~ s2 ~ s2
+s4 = s3 ~ s3 ~ s3 ~ s3 ~ s3 ~ s3 ~ s3 ~ s3
 str-replace "a" "b" s4
 "#;
-    let err = Host::sandbox(400).eval_str(src).unwrap_err();
+    let err = Host::sandbox(400).with_prelude(false).eval_str(src).unwrap_err();
     match err {
         HostError::Runtime(trace) => assert_eq!(trace.kind(), "Budget", "got: {}", trace),
         other => panic!("expected Budget error from proportional step charge, got: {:?}", other),
@@ -567,7 +567,7 @@ twice 21
     );
 
     // Built-in prelude macros (`when`, `unless`) still work when `use_prelude` is true.
-    let prelude_mac = "mut x = 0\nwhen True do x := 42 end\nx";
+    let prelude_mac = "mut x = 0\nwhen true do x := 42 end\nx";
     let out: i64 = Host::sandbox(500_000)
         .with_macros(false)
         .eval_str_as(prelude_mac)
@@ -1356,7 +1356,7 @@ grammar g do
     token:a item { \w+ ','? }
 end
 big = str-join "," (map to-string (range 0 120))
-res = par-map (txt -> match grammar-parse-result g "TOP" txt do | Ok _ -> True | Err _ -> False end) [big, big]
+res = par-map (txt -> match grammar-parse-result g "TOP" txt do | Ok _ -> true | Err _ -> false end) [big, big]
 res
 "#,
         )
@@ -1969,6 +1969,7 @@ x
 
     // 17. MED-7: Large string equality charges proportional step budget.
     let eq_budget_err = Host::sandbox(200)
+        .with_prelude(false)
         .with_value("a", "x".repeat(40_000))
         .with_value("b", "x".repeat(40_000))
         .eval_str("a == b")
@@ -2039,7 +2040,7 @@ end
         "Session::with_allow_macros(false) must reject user macros"
     );
     let mem_err = sess
-        .eval_str("grow = n s -> if n == 0 then s else grow (n - 1) (s + s)\ngrow 18 \"x\"")
+        .eval_str("grow = n s -> if n == 0 then s else grow (n - 1) (s ~ s)\ngrow 18 \"x\"")
         .expect_err("Session::with_memory_budget must catch exponential string growth");
     assert!(
         mem_err.to_string().contains("Memory budget exceeded"),
@@ -2179,7 +2180,7 @@ is-ok (dir-mkdir 504 out "exact-mode")
 use std.os.{ dir-read-file }
 match (dir-read-file cap "a.txt") do
     | Err msg -> str-contains "changed concurrently" msg
-    | Ok _ -> False
+    | Ok _ -> false
 end
 "#,
             )
@@ -2200,7 +2201,7 @@ use std.os.{ mktemp-dir }
 loop = n -> if n == 0 then
     match (mktemp-dir "over") do
         | Err msg -> str-contains "limit" msg
-        | Ok _ -> False
+        | Ok _ -> false
     end
 else do
     _ = mktemp-dir "ok"
@@ -2247,9 +2248,9 @@ use std.net.{{ tcp-open, tcp-close }}
 match tcp-open "127.0.0.1" {} do
     | Ok h -> do
         _ = tcp-close h
-        True
+        true
     end
-    | Err _ -> False
+    | Err _ -> false
 end
 "#,
         allowed_port
@@ -2345,7 +2346,7 @@ use std.json.{ parse, parse-exact, stringify, stringify-pretty, as-string, as-in
 ; Surrogate pair `\uD83D\uDE00` -> U+1F600 grinning face + `\u0041` -> "A"
 emoji-ok = match parse "\"\\u0041\\uD83D\\uDE00\"" do
     | Ok (Json-Str s) -> s == "A😀"
-    | _ -> False
+    | _ -> false
 end
 
 ; Lone high/low surrogates, unescaped control char, leading zero rejected.
@@ -2358,7 +2359,7 @@ trailing-comma-err = is-err (parse "[1, 2,]")
 ; Control chars below 0x20 serialized as valid RFC 8259 escapes and round-trip.
 ctrl-rt = match parse (stringify (Json-Str "a\x01\x08\x0c\n\r\tb")) do
     | Ok (Json-Str s) -> s == "a\x01\x08\x0c\n\r\tb"
-    | _ -> False
+    | _ -> false
 end
 
 ; Lossless 64-bit integer via `parse-exact` (precision beyond 2^53).
@@ -2367,9 +2368,9 @@ big-int-ok = match parse-exact "{\"id\": 9007199254740993, \"f\": 1.5}" do
         | (Some 9007199254740993, Some (Json-Num 1.5)) ->
             str-contains "9007199254740993" (stringify doc)
             and str-contains "9007199254740993" (stringify-pretty doc)
-        | _ -> False
+        | _ -> false
     end
-    | Err _ -> False
+    | Err _ -> false
 end
 
 [emoji-ok, lone-hi-err, lone-lo-err, ctrl-err, lead-zero-err, trailing-comma-err, ctrl-rt, big-int-ok]
@@ -2391,7 +2392,7 @@ c4 = compare-num nan 0.0 == 1
 sorted = sort-with compare-float [3.0, nan, 1.0, 2.0]
 c5 = match sorted do
     | [1.0, 2.0, 3.0, last] -> not (last <= last)
-    | _ -> False
+    | _ -> false
 end
 [c1, c2, c3, c4, c5]
 "#,
@@ -2410,10 +2411,10 @@ use std.concurrency.{
 }
 
 ; (a) `race` cancels losing branch AND all child tasks spawned by losing branch (LIFO defer).
-mut child-cleaned = False
+mut child-cleaned = false
 winner = race (sa -> do
     _ = fork sa (-> do
-        defer do child-cleaned := True end
+        defer do child-cleaned := true end
         yield sa
         yield sa
         yield sa
@@ -2491,8 +2492,8 @@ end)
     );
 
     // MED-1: tiny step budget (< 4 * 256 spawn penalty) rejects multi-thread spawn cleanly.
-    let mut tiny_par = Host::sandbox(500).with_par().with_max_parallel_threads(4);
-    let id_fn = tiny_par.eval_str("x -> x").unwrap();
+    let id_fn = Host::new().eval_str("x -> x").unwrap();
+    let tiny_par = Host::sandbox(500).with_par().with_max_parallel_threads(4);
     let spawn_err: Result<Vec<i64>, HostError> = tiny_par.par_call(&id_fn, vec![1i64, 2, 3, 4]);
     assert!(
         spawn_err
@@ -2601,9 +2602,9 @@ ok4 = handle do
             "done"
         end),
     ]
-    False
+    false
 end with do
-    | raise :std/supervisor-intensity-exceeded _ -> True
+    | raise :std/supervisor-intensity-exceeded _ -> true
 end
 
 [ok1, ok2, ok3, ok4]

@@ -48,12 +48,12 @@ std = mod do
         compare-rat :: Rat -> Rat -> Int
         compare-rat = a b -> if a < b then -1 else if a > b then 1 else 0
 
-        ;;; Total ordering comparator on `Bool` (`False < True`).
+        ;;; Total ordering comparator on `Bool` (`false < true`).
         compare-bool :: Bool -> Bool -> Int
         compare-bool = a b -> match (a, b) do
-            | (False, True) -> -1
-            | (True, False) -> 1
-            | _             -> 0
+            | (false, true) -> -1
+            | (true, false) -> 1
+            | _ -> 0
         end
 
         ;;; Lexicographic UTF-8 comparator on `String`.
@@ -110,23 +110,23 @@ std = mod do
 
             clamp = lo hi x ->
                 if spec.compare x lo < 0 then
-                    lo
-                else if spec.compare x hi > 0 then
-                    hi
-                else
-                    x
+                lo
+            else if spec.compare x hi > 0 then
+                hi
+            else
+                x
 
             sort = coll -> list-sort-by (a b -> spec.compare a b <= 0) coll
 
             is-sorted = coll -> match coll do
-                | [] -> True
+                | [] -> true
                 | [first-item, ..rest-items] -> do
                     go = (prev, remaining) -> match remaining do
-                        | [] -> True
+                        | [] -> true
                         | [next-item, ..tail] -> if spec.compare prev next-item <= 0 then
                             go (next-item, tail)
                         else
-                            False
+                            false
                     end
                     go (first-item, rest-items)
                 end

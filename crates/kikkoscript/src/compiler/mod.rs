@@ -291,6 +291,7 @@ pub(crate) fn compile_session_wrapper(
     mut symbols: HashMap<String, SharedSymbol>,
     global_tys: &BTreeMap<String, crate::common::Ty>,
     env_schemes: &HashMap<String, crate::common::Scheme>,
+    env_std_bundle: Option<&interface::ModuleInterface>,
     float_spans: Option<Arc<HashSet<crate::common::SpanKey>>>,
 ) -> Result<(Arc<Lambda>, Vec<String>), Syntax> {
     let build_lambda = |mut stmts: Vec<Spanned<AST>>,
@@ -362,7 +363,7 @@ pub(crate) fn compile_session_wrapper(
         &check_sst,
         &check_meta,
         global_tys,
-        Some(("__repl_env", env_schemes)),
+        Some(("__repl_env", env_schemes, env_std_bundle)),
     )?;
 
     let constrained_set: HashSet<String> = check_plan
@@ -395,7 +396,7 @@ pub(crate) fn compile_session_wrapper(
             &final_sst,
             &final_meta,
             global_tys,
-            Some(("__repl_env", env_schemes)),
+            Some(("__repl_env", env_schemes, env_std_bundle)),
         )?;
     let mut combined = float_spans.map(|s| (*s).clone()).unwrap_or_default();
     combined.extend(resolved_floats);
@@ -675,7 +676,7 @@ fn collect_top_level_uses_from_tree(tree: &Spanned<TokenTree>) -> Vec<(String, S
                     uses.push((root.clone(), line.span.clone()));
                 }
             } else if line.item.len() >= 4
-                && matches!(&line.item[0].item, TokenTree::Op(op) if op == "@")
+                && matches!(&line.item[0].item, TokenTree::Op(op, _) if op == "@")
                 && matches!(&line.item[1].item, TokenTree::Iden(s) if s == "pub")
                 && matches!(&line.item[2].item, TokenTree::Iden(s) if s == "use")
             {

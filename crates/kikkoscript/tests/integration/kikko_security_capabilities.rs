@@ -108,7 +108,7 @@ false-code = match (exec-proc (Proc-Req { ..default-proc, argv = [false-bin] }))
 end
 ls-err = match (exec-proc (Proc-Req { ..default-proc, argv = [ls-bin, "definitely-missing-kikko-file"], cwd = Some work-dir })) do
     Ok out -> (out.exit-code != 0, bytes-len out.stderr > 0)
-    Err _ -> (False, False)
+    Err _ -> (false, false)
 end
 clean-env = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin] })) do
     Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
@@ -123,12 +123,12 @@ cwd-out = match (exec-proc (Proc-Req { ..default-proc, argv = [pwd-bin], cwd = S
     Err _ -> "ERR"
 end
 denied-prog = match (exec-proc (Proc-Req { ..default-proc, argv = ["/bin/sh", "-c", "echo pwn"] })) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 denied-env = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "BAD=KEY" "1" } })) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 ((cat-res, false-code, ls-err), (clean-env, explicit-env, cwd-out, denied-prog and denied-env))
 "#;
@@ -181,8 +181,8 @@ end
             r#"
 use std.os.{ exec-proc, default-proc }
 match (exec-proc (Proc-Req { ..default-proc, argv = [sleep-bin, "5"] })) do
-    Err (Proc-Timeout _) -> True
-    _ -> False
+    Err (Proc-Timeout _) -> true
+    _ -> false
 end
 "#,
         )
@@ -204,8 +204,8 @@ blocked = match (exec-proc (Proc-Req {
     argv = [env-bin],
     env = Some { "LD_PRELOAD" "/tmp/pwn.so" },
 })) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 allowed = match (exec-proc (Proc-Req {
     ..default-proc,
@@ -253,28 +253,28 @@ raw-ok = match (read-bytes "baseline.bin") do
     Err _ -> (0, "")
 end
 utf8-err = match (read-file "baseline.bin") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 st-file = match (lstat "baseline.bin") do
     Ok s -> (s.kind == Fs-File, s.size == 8)
-    Err _ -> (False, False)
+    Err _ -> (false, false)
 end
 st-dir = match (lstat "subdir") do
     Ok s -> s.kind == Fs-Dir
-    Err _ -> False
+    Err _ -> false
 end
 st-link = match (lstat "link.bin") do
     Ok s -> s.kind == Fs-Symlink
-    Err _ -> False
+    Err _ -> false
 end
 link-read-denied = match (read-bytes "link.bin") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 escape-denied = match (read-bytes "../etc/passwd") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 ((raw-ok, utf8-err), (st-file, st-dir and st-link, link-read-denied and escape-denied))
 "#;
@@ -299,11 +299,11 @@ end
 use std.os.{ lstat, read-bytes }
 is-fifo = match (lstat "trap.fifo") do
     Ok s -> s.kind == Fs-Fifo
-    Err _ -> False
+    Err _ -> false
 end
 read-denied = match (read-bytes "trap.fifo") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 (is-fifo, read-denied)
 "#,
@@ -355,79 +355,79 @@ ro-read = match (dir-read-file repo "a.txt") do
     Err _ -> ""
 end
 ro-write-denied = match (dir-write-bytes repo "evil.txt" (bytes-from-str "x")) do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 ro-mkdir-denied = match (dir-mkdir 448 repo "sub") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 ro-escape-denied = match (dir-read-file repo "escape-dir/secret.txt") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 
 ;; Read-write out checks: mkdir 0700, atomic write 0600 / 0644 / 0755, chmod 0640, symlink & setuid defenses, remove.
 mk-ok = match (dir-mkdir 448 out "staged") do
-    Ok () -> True
-    Err _ -> False
+    Ok () -> true
+    Err _ -> false
 end
 wr-ok = match (dir-write-bytes out "staged/manifest.bin" (bytes-from-list [1, 2, 3, 255])) do
-    Ok () -> True
-    Err _ -> False
+    Ok () -> true
+    Err _ -> false
 end
 wr-644-ok = match (dir-write-bytes-mode 420 out "staged/options.nix" (bytes-from-str "{}\n")) do
     Ok () -> match (dir-lstat out "staged/options.nix") do
         Ok s -> s.mode == 420
-        Err _ -> False
+        Err _ -> false
     end
-    Err _ -> False
+    Err _ -> false
 end
 wr-755-ok = match (dir-write-bytes-mode 493 out "staged/run.sh" (bytes-from-str "echo ok\n")) do
     Ok () -> match (dir-lstat out "staged/run.sh") do
         Ok s -> s.mode == 493
-        Err _ -> False
+        Err _ -> false
     end
-    Err _ -> False
+    Err _ -> false
 end
 setuid-denied = match (dir-write-bytes-mode 2541 out "staged/suid" (bytes-from-str "x")) do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 init-mode = match (dir-lstat out "staged/manifest.bin") do
     Ok s -> (s.kind == Fs-File, s.mode)
-    Err _ -> (False, -1)
+    Err _ -> (false, -1)
 end
 ch-ok = match (dir-chmod 416 out "staged/manifest.bin") do
-    Ok () -> True
-    Err _ -> False
+    Ok () -> true
+    Err _ -> false
 end
 new-mode = match (dir-lstat out "staged/manifest.bin") do
     Ok s -> s.mode
     Err _ -> -1
 end
 chmod-link-denied = match (dir-chmod 384 out "link-out.txt") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 write-link-denied = match (dir-write-bytes-mode 420 out "link-out.txt" (bytes-from-str "clobber")) do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 bad-mode-denied = match (dir-chmod (-1) out "staged/manifest.bin") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 rm-root-denied = match (dir-remove out ".") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
-rm-file-ok = (match (dir-remove out "staged/manifest.bin") do | Ok () -> True | Err _ -> False end)
-    and (match (dir-remove out "staged/options.nix") do | Ok () -> True | Err _ -> False end)
-    and (match (dir-remove out "staged/run.sh") do | Ok () -> True | Err _ -> False end)
+rm-file-ok = (match (dir-remove out "staged/manifest.bin") do | Ok () -> true | Err _ -> false end)
+    and (match (dir-remove out "staged/options.nix") do | Ok () -> true | Err _ -> false end)
+    and (match (dir-remove out "staged/run.sh") do | Ok () -> true | Err _ -> false end)
 rm-dir-ok = match (dir-remove out "staged") do
-    Ok () -> True
-    Err _ -> False
+    Ok () -> true
+    Err _ -> false
 end
 
 ((entries, ro-read, ro-write-denied and ro-mkdir-denied and ro-escape-denied),
@@ -475,7 +475,7 @@ fn csprng_uid_umask_mktemp_dir_json_get_in_and_forbid_net_kikko_pipeline() {
 use std.os.{ uid }
 match (uid ()) do
     Ok u -> u.uid == 0 or u.euid == 0
-    Err _ -> False
+    Err _ -> false
 end
 "#,
         )
@@ -490,14 +490,14 @@ use std.os.{ uid, csprng-bytes, dir-read-file, dir-read-bytes, dir-write-bytes-m
 ;; Check non-root identity + umask + JSON nested lookup + CSPRNG + SHA-256 + atomic 0700 mktemp.
 uid-ok = match (uid ()) do
     Ok u -> u.uid >= 0 and u.euid >= 0
-    Err _ -> False
+    Err _ -> false
 end
 rand-raw = match (csprng-bytes 4) do
     Ok b -> b
     Err _ -> bytes-empty ()
 end
 host-id = str-slice 0 8 (bytes-to-hex rand-raw)
-csprng-bounds-ok = (match (csprng-bytes (-1)) do | Err _ -> True | Ok _ -> False end) and (match (csprng-bytes 70000) do | Err _ -> True | Ok _ -> False end)
+csprng-bounds-ok = (match (csprng-bytes (-1)) do | Err _ -> true | Ok _ -> false end) and (match (csprng-bytes 70000) do | Err _ -> true | Ok _ -> false end)
 
 lock-text = match (dir-read-file repo "flake.lock") do
     Ok s -> s
@@ -512,19 +512,19 @@ rev = match (parse lock-text) do
 end
 
 bad-prefix = match (mktemp-dir "../escape") do
-    Err _ -> True
-    Ok _ -> False
+    Err _ -> true
+    Ok _ -> false
 end
 stage-ok = match (mktemp-dir "kikko-stage") do
     Ok stage -> do
         mode-ok = match (dir-lstat stage.dir ".") do
             Ok s -> s.kind == Fs-Dir and s.mode == 448
-            Err _ -> False
+            Err _ -> false
         end
-        body = bytes-from-str (rev + ":" + host-id)
+        body = bytes-from-str (rev ~ ":" ~ host-id)
         wrote = match (dir-write-bytes-mode 420 stage.dir "PROVENANCE.txt" body) do
-            Ok () -> True
-            Err _ -> False
+            Ok () -> true
+            Err _ -> false
         end
         digest = match (dir-read-bytes stage.dir "PROVENANCE.txt") do
             Ok b -> sha256-hex b
@@ -532,7 +532,7 @@ stage-ok = match (mktemp-dir "kikko-stage") do
         end
         (mode-ok and wrote, digest == sha256-hex body)
     end
-    Err _ -> (False, False)
+    Err _ -> (false, false)
 end
 
 ((uid-ok, csprng-bounds-ok, bad-prefix), (rev, str-len host-id, stage-ok))

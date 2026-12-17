@@ -117,8 +117,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
         let end = t.span.end();
         let start = end.saturating_sub(t.span.len());
         let text = &body_str[start..end];
-        // Interpolated strings (`"hi ${name}"`, `"""..."""`) and shell-free
-        // backtick commands (`` `rg ${pat}` ``) lex into a synthetic
+        // Interpolated strings (`"hi ${name}"`, `"""..."""`) lex into a synthetic
         // parenthesized stream whose opening `(` span covers the opening
         // delimiter rather than a literal `(`. Collapse them back verbatim.
         if matches!(t.item, Token::Open(Delim::Paren)) && text != "(" {
@@ -282,13 +281,12 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         }
     }
 
-    // Track line state for spacing, unary `-`, and continuation indent.
+    // Track line state for spacing, unary `-`/`+`, and continuation indent.
     let mut at_line_start = true;
     let mut current_line_indent: usize = 0;
     let mut prev_on_line: Option<&RawToken<'_>> = None;
-    let mut prev_was_unary_minus = false;
+    let mut prev_was_unary_sign = false;
     let mut prev_line_last_tok: Option<&RawToken<'_>> = None;
-    let mut prev_token_in_expr: Option<&RawToken<'_>> = None;
 
     for (idx, tok) in tokens.iter().enumerate() {
         let gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
@@ -312,17 +310,10 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         &delim_stack,
                         /* after_push */ true,
                     );
-                if delim_stack
-                    .last()
-                    .is_none_or(|d| matches!(d.delim, Delim::Curly | Delim::DoEnd))
-                {
-                    // Newline is a statement separator at top-level or inside `do ... end` / `{ ... }`.
-                    prev_token_in_expr = None;
-                }
                 out.push('\n');
                 at_line_start = true;
                 prev_on_line = None;
-                prev_was_unary_minus = false;
+                prev_was_unary_sign = false;
 
                 // Strip leading blank lines right after an opening delimiter.
                 let start = if delim_just_opened_on_prev_line
@@ -383,14 +374,17 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             push_indent(&mut out, current_line_indent);
             at_line_start = false;
         } else if let Some(prev) = prev_on_line {
-            if needs_space_between(prev, tok, prev_was_unary_minus, delim_stack.last()) {
+            if needs_space_between(prev, tok, prev_was_unary_sign, delim_stack.last()) {
                 out.push(' ');
             }
         }
 
-        // Determine whether this token is a unary `-` (for spacing with the following token).
-        let is_unary_minus = matches!(&tok.token, Token::Op(op) if op == "-")
-            && is_prefix_position(prev_on_line.or(prev_token_in_expr));
+        // Preserve exact unary `-` / `+` spacing from the lexer so expressions
+        // like `add -5 +3` stay semantically intact and idempotent.
+        let is_unary_sign = matches!(
+            &tok.token,
+            Token::Op(op, spacing) if (op == "-" || op == "+") && spacing.is_prefix()
+        );
 
         // Update delimiter stack.
         match tok.token {
@@ -425,8 +419,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             out.push_str(tok.text);
         }
         prev_on_line = Some(tok);
-        prev_token_in_expr = Some(tok);
-        prev_was_unary_minus = is_unary_minus;
+        prev_was_unary_sign = is_unary_sign;
     }
 
     // Trailing inline and standalone comments after the last token.
@@ -472,7 +465,7 @@ fn is_do_open_token(
     }
     if idx > 0 {
         match &tokens[idx - 1].token {
-            Token::Op(op) if op == "." => return false,
+            Token::Op(op, _) if op == "." => return false,
             Token::Iden(s)
                 if matches!(s.as_str(), "token" | "rule" | "regex")
                     && tokens.get(idx + 1).is_some_and(|n| {
@@ -493,10 +486,10 @@ fn is_do_open_token(
     } else {
         delim_stack.last()
     };
-    if enclosing.is_some_and(|d| d.delim == Delim::Curly)
+    if enclosing.is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)))
         && tokens
             .get(idx + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op) if op == "=" || op == "::"))
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
     {
         return false;
     }
@@ -509,7 +502,7 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
     }
     if idx > 0 {
         match &tokens[idx - 1].token {
-            Token::Op(op) if op == "." => return false,
+            Token::Op(op, _) if op == "." => return false,
             Token::Iden(s)
                 if matches!(s.as_str(), "token" | "rule" | "regex")
                     && tokens.get(idx + 1).is_some_and(|n| {
@@ -525,10 +518,12 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
             _ => {}
         }
     }
-    if delim_stack.last().is_some_and(|d| d.delim == Delim::Curly)
+    if delim_stack
+        .last()
+        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)))
         && tokens
             .get(idx + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op) if op == "=" || op == "::"))
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
     {
         return false;
     }
@@ -607,7 +602,7 @@ fn count_leading_closes(
 fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
     matches!(
         &tok.token,
-        Token::Op(op)
+        Token::Op(op, _)
             if matches!(
                 op.as_str(),
                 "=" | ":="
@@ -615,6 +610,8 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | "|>"
                     | "+"
                     | "-"
+                    | "~"
+                    | "++"
                     | "*"
                     | "/"
                     | "%"
@@ -641,72 +638,46 @@ fn should_continuation_indent(
             return true;
         }
     }
-    if matches!(&curr.token, Token::Op(op) if op == "|>") {
+    if matches!(&curr.token, Token::Op(op, _) if op == "|>") {
         return true;
     }
     // Multi-line leading `and` / `or` / `with` continuations (excluding record keys).
     if matches!(&curr.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
-        && !next.is_some_and(|n| matches!(&n.token, Token::Op(op) if op == "=" || op == "::"))
+        && !next.is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
     {
         return true;
     }
     // Multi-line ADT variants outside `{ ... }` (`type Tree a =\n    | Leaf a\n    | Branch ...`).
-    if delim_stack.is_empty() && matches!(&curr.token, Token::Op(op) if op == "|") {
+    if delim_stack.is_empty() && matches!(&curr.token, Token::Op(op, _) if op == "|") {
         return true;
     }
     false
 }
 
-fn is_prefix_position(prev: Option<&RawToken<'_>>) -> bool {
-    match prev {
-        None => true,
-        Some(t) => match &t.token {
-            Token::Open(_) | Token::Op(_) => true,
-            Token::Iden(name) => matches!(
-                name.as_str(),
-                "if" | "then"
-                    | "else"
-                    | "and"
-                    | "or"
-                    | "with"
-                    | "do"
-                    | "match"
-                    | "raise"
-                    | "warn"
-                    | "defer"
-                    | "handle"
-                    | "handler"
-                    | "restart"
-                    | "on-restart"
-                    | "on-raise"
-                    | "on-warn"
-                    | "on-effect"
-                    | "mut"
-                    | "in"
-            ),
-            _ => false,
-        },
-    }
-}
-
 fn needs_space_between(
     prev: &RawToken<'_>,
     curr: &RawToken<'_>,
-    prev_was_unary_minus: bool,
+    prev_was_unary_sign: bool,
     enclosing: Option<&OpenDelim>,
 ) -> bool {
+    // Clojure-style `#_` structural discard attaches directly to its target form
+    // (`#_foo`, `#_[1, 2]`, `#_#_a`).
+    if matches!(prev.token, Token::Discard) {
+        return false;
+    }
+
     // Never glue two adjacent operator tokens together (except `,`), because
     // concatenating `: :`, `- >`, `. .`, or `$ $` would re-lex as a single
     // merged operator (`::`, `->`, `..`, `$$`) and break formatter idempotency.
-    if matches!(&prev.token, Token::Op(_))
-        && matches!(&curr.token, Token::Op(op) if op != ",")
+    if matches!(&prev.token, Token::Op(_, _))
+        && matches!(&curr.token, Token::Op(op, _) if op != ",")
     {
         return true;
     }
 
-    // Tight unary `-` (`-1`, `-x`, `(-42)`), except before `:keyword`, `/regex/`,
-    // or `#{set}` where `-:`, `-/`, or `-#` would re-lex as a merged operator.
-    if prev_was_unary_minus
+    // Tight unary `-` / `+` (`-1`, `+3`, `-x`, `(-42)`), except before `:keyword`,
+    // `/regex/`, or `#{set}` where `-:`, `-/`, or `-#` would re-lex as a merged operator.
+    if prev_was_unary_sign
         && !matches!(
             &curr.token,
             Token::Lit(
@@ -718,15 +689,18 @@ fn needs_space_between(
     }
 
     // Tight directive prefix `@pub`.
-    if matches!(&prev.token, Token::Op(op) if op == "@")
+    if matches!(&prev.token, Token::Op(op, _) if op == "@")
         && matches!(&curr.token, Token::Iden(s) if s == "pub")
     {
         return false;
     }
 
-    // Empty braces `{}` and empty set literals `#{}` have no interior space.
-    if matches!(prev.token, Token::Open(Delim::Curly | Delim::Set))
-        && matches!(curr.token, Token::Close(Delim::Curly))
+    // Empty braces `{}`, empty namespaced maps `#:ns{}`, and empty set literals
+    // `#{}` have no interior space.
+    if matches!(
+        prev.token,
+        Token::Open(Delim::Curly | Delim::NsCurly(_) | Delim::Set)
+    ) && matches!(curr.token, Token::Close(Delim::Curly))
     {
         return false;
     }
@@ -745,7 +719,7 @@ fn needs_space_between(
     }
 
     // Tight `,` before, space after (already handled when `prev` is `,`).
-    if matches!(&curr.token, Token::Op(op) if op == ",") {
+    if matches!(&curr.token, Token::Op(op, _) if op == ",") {
         return false;
     }
 
@@ -759,25 +733,27 @@ fn needs_space_between(
 
     // Tight field/module access `.`, while preserving leading space before
     // prefix field-accessor sections (`filter .active`, `= .host`, `map .db.port`).
-    if matches!(&prev.token, Token::Op(op) if op == ".") {
+    if matches!(&prev.token, Token::Op(op, _) if op == ".") {
         return false;
     }
-    if matches!(&curr.token, Token::Op(op) if op == ".") {
-        if matches!(prev.token, Token::Op(_)) {
-            return true;
+    if let Token::Op(op, spacing) = &curr.token {
+        if op == "." {
+            if matches!(prev.token, Token::Op(_, _)) {
+                return true;
+            }
+            return spacing.is_prefix();
         }
-        return prev.end < curr.start;
     }
 
     // Spread/rest `..` attaches tightly to following identifier, label, group, or `$`.
-    if matches!(&prev.token, Token::Op(op) if op == "..") {
+    if matches!(&prev.token, Token::Op(op, _) if op == "..") {
         let attaches = matches!(&curr.token, Token::Iden(_) | Token::Label(_) | Token::Open(_))
-            || matches!(&curr.token, Token::Op(op) if op == "$");
+            || matches!(&curr.token, Token::Op(op, _) if op == "$");
         return !attaches;
     }
 
     // Macro splice `$`, `..$`, and `$$` attach tightly to their operand (`$name`, `..$xs`, `$$x`).
-    if matches!(&prev.token, Token::Op(op) if op == "$" || op == "..$" || op == "$$") {
+    if matches!(&prev.token, Token::Op(op, _) if op == "$" || op == "..$" || op == "$$") {
         return false;
     }
 
@@ -868,7 +844,7 @@ total = items
         assert_eq!(once, twice, "formatting prelude.kk must be idempotent");
 
         // Verify the formatted prelude still compiles and typechecks cleanly.
-        let src = Source::named(&once, "formatted-prelude.kk");
+        let src = Source::builtin_std(&once, "<formatted-prelude>");
         compile_source(Arc::clone(&src)).expect("formatted prelude should compile");
         typecheck_with_prelude(Source::named("1 + 2", "probe.kk"))
             .expect("probe typechecks");
@@ -946,10 +922,16 @@ doc = '''
 
 envs = #{:env/dev, :env/prod}
 is-allowed = match do
-    | :env/dev -> True
-    | :env/prod -> True
-    | _ -> False
+    | :env/dev -> true
+    | :env/prod -> true
+    | _ -> false
 end
+
+cfg = #:db{ :host \"localhost\", :_/debug true }
+empty-ns = #:db{}
+sum = add -5 +3
+joined = \"a\" ~ \"b\"
+merged = [1, 2] ++ #_[99] [3]
 
 fact 0 = 1
 fact n = n * fact (n - 1)

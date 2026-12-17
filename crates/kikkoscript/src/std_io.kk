@@ -22,16 +22,20 @@ std = mod do
         }
 
         ;;; Writes a value to standard output without a trailing newline.
+        print :: To-String a => a -> () can Write
         print = val -> Write (to-string val)
 
         ;;; Writes a value to standard output followed by a newline.
-        println = val -> Write ((to-string val) + "\n")
+        println :: To-String a => a -> () can Write
+        println = val -> Write (to-string val ~ "\n")
 
         ;;; Writes a value to standard error without a trailing newline.
+        eprint :: To-String a => a -> () can Write-Err
         eprint = val -> Write-Err (to-string val)
 
         ;;; Writes a value to standard error followed by a newline.
-        eprintln = val -> Write-Err ((to-string val) + "\n")
+        eprintln :: To-String a => a -> () can Write-Err
+        eprintln = val -> Write-Err (to-string val ~ "\n")
 
         ;;; Flushes standard output and standard error buffers.
         flush :: () -> () can Flush
@@ -49,7 +53,7 @@ std = mod do
         read-stdin-bytes :: () -> Result Bytes String can Read-Stdin-Bytes
         read-stdin-bytes = () -> Read-Stdin-Bytes ()
 
-        ;;; Returns `True` if `:stdin`, `:stdout`, or `:stderr` is attached to an interactive TTY.
+        ;;; Returns `true` if `:stdin`, `:stdout`, or `:stderr` is attached to an interactive TTY.
         is-tty :: Keyword -> Bool can Is-Tty
         is-tty = stream -> Is-Tty stream
 
@@ -65,11 +69,11 @@ std = mod do
                 on-effect k do
                     | Write s -> state -> do
                         (lines, out, err) = state
-                        (k.resume ()) (lines, out + (to-string s), err)
+                        (k.resume ()) (lines, out ~ to-string s, err)
                     end
                     | Write-Err s -> state -> do
                         (lines, out, err) = state
-                        (k.resume ()) (lines, out, err + (to-string s))
+                        (k.resume ()) (lines, out, err ~ to-string s)
                     end
                     | Flush () -> state -> (k.resume ()) state
                     | Read-Line () -> state -> do
@@ -87,7 +91,7 @@ std = mod do
                         (lines, out, err) = state
                         (k.resume (Ok (bytes-from-str (str-join "\n" lines)))) ([], out, err)
                     end
-                    | Is-Tty _ -> state -> (k.resume False) state
+                    | Is-Tty _ -> state -> (k.resume false) state
                 end
                 res = thunk ()
                 state -> do

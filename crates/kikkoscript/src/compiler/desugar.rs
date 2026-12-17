@@ -95,19 +95,19 @@ impl Desugarer {
             chunks.push(Spanned::new(CST::Base(Base::List(current)), chunk_span));
         }
 
-        // Start from `[] + chunk` if there is only a single spread `[..xs]`
+        // Start from `[] ++ chunk` if there is only a single spread `[..xs]`
         // so the runtime still validates that `xs` is a list.
         if chunks.len() == 1 {
             let only = chunks.pop().unwrap();
             let empty = Spanned::new(CST::Base(Base::List(vec![])), list_span.clone());
-            return Ok(Base::binop(BinOp::Add, empty, only));
+            return Ok(Base::binop(BinOp::SeqConcat, empty, only));
         }
 
         let mut iter = chunks.into_iter();
         let mut acc = iter.next().unwrap();
         for next in iter {
             let combined = Span::combine(&acc.span, &next.span);
-            acc = Spanned::new(CST::Base(Base::binop(BinOp::Add, acc, next)), combined);
+            acc = Spanned::new(CST::Base(Base::binop(BinOp::SeqConcat, acc, next)), combined);
         }
 
         match acc.item {

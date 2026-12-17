@@ -48,7 +48,7 @@ defer (eprintln "defer-cleaned")
 
 match parse-env-args spec do
     | Cli-Ok p -> do
-        println ("hello " + (get-opt-or "greet" "anon" p))
+        println ("hello " ~ (get-opt-or "greet" "anon" p))
         exit 13
     end
     | Cli-Help txt -> do

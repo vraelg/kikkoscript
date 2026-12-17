@@ -171,7 +171,7 @@ r7 = do
         | Boom () -> k.restart :recover 99
     end
     id (x -> do
-        defer do log := log + ["inner"] end
+        defer do log := log ++ ["inner"] end
         Boom ()
     end) 1 2
 end
@@ -214,9 +214,9 @@ Get-Host-Fn () 41
 fn wave_e_uncurry_preserves_partial_side_effects_and_contracts() {
     // Side effect between outer and inner lambda MUST fire on partial application.
     let src = r#"
-mut fired = False
+mut fired = false
 mk = a -> do
-    fired := True
+    fired := true
     b -> a + b
 end
 f = mk 10
@@ -290,14 +290,31 @@ open-x = r -> r.x
 
 #[test]
 fn wave_e_move_add_con_preserves_vaporization_cow_linearity() {
+    // 1. Dead-local numeric `acc + 1` fuses to `Opcode::MoveAddCon`.
+    let add_src = r#"
+count-up = n acc -> if n == 0 then acc else count-up (n - 1) (acc + 1)
+count-up 4000 0
+"#;
+    let (add_lambda, _) = compile_source_checked(Source::source(add_src)).expect("compile add");
+    assert!(
+        add_lambda.count_opcode(Opcode::MoveAddCon) >= 1,
+        "dead-local `acc + 1` must fuse to MoveAddCon"
+    );
+    let total: i64 = Host::sandbox(2_000_000)
+        .with_max_frames(32)
+        .eval_str_as(add_src)
+        .expect("MoveAddCon numeric loop must run inside 32 frames");
+    assert_eq!(total, 4000);
+
+    // 2. Dead-local string `acc ~ "a"` emits `Move` + `Concat`, preserving FBIP CoW linearity.
     let src = r#"
-build = n acc -> if n == 0 then acc else build (n - 1) (acc + "a")
+build = n acc -> if n == 0 then acc else build (n - 1) (acc ~ "a")
 str-len (build 4000 "")
 "#;
     let (lambda, _) = compile_source_checked(Source::source(src)).expect("compile");
     assert!(
-        lambda.count_opcode(Opcode::MoveAddCon) >= 1,
-        "dead-local `acc + \"a\"` must fuse to MoveAddCon preserving FBIP CoW"
+        lambda.count_opcode(Opcode::Move) >= 1 && lambda.count_opcode(Opcode::Concat) >= 1,
+        "dead-local `acc ~ \"a\"` must emit Move + Concat preserving FBIP CoW"
     );
 
     // O(N) memory budget (~64 KiB): O(N^2) cloning over 4,000 iterations would need ~8 MiB.
@@ -305,7 +322,7 @@ str-len (build 4000 "")
         .with_max_frames(32)
         .with_memory_budget(64 * 1024)
         .eval_str_as(src)
-        .expect("MoveAddCon FBIP CoW must run inside 64 KiB budget");
+        .expect("Move + Concat FBIP CoW must run inside 64 KiB budget");
     assert_eq!(len, 4000);
 }
 

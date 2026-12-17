@@ -130,8 +130,8 @@ effect Audit
 trait Describe a = do describe :: a -> String end
 impl Describe for Shape do
     describe = s -> match s do
-        | Circle r -> "circle:" + to-string r
-        | Rect (w, h) -> "rect:" + to-string w + "x" + to-string h
+        | Circle r -> "circle:" ~ to-string r
+        | Rect (w, h) -> "rect:" ~ to-string w ~ "x" ~ to-string h
         | Point -> "point"
     end
 end
@@ -139,9 +139,9 @@ inspect-val :: Int | String -> String
 inspect-val = v -> if is-int v then to-string (v + 1) else v
 run-check :: Config -> String can Audit
 run-check = cfg -> do
-    Audit (cfg.host + ":" + to-string cfg.port)
+    Audit (cfg.host ~ ":" ~ to-string cfg.port)
     s = describe (Rect (3.0, 4.0))
-    s + "/" + inspect-val cfg.retries
+    s ~ "/" ~ inspect-val cfg.retries
 end
 run-check (Config { host = "127.0.0.1", port = 8443, retries = 3 })
 "#,
@@ -240,7 +240,7 @@ sum-to (50000, 0)
     let cow_unique_bc = host
         .compile_bytecode(Source::source(
             r#"
-build = (n, xs) -> if n <= 0 then xs else build (n - 1, xs + [n])
+build = (n, xs) -> if n <= 0 then xs else build (n - 1, xs ++ [n])
 count (build (5000, []))
 "#,
         ))

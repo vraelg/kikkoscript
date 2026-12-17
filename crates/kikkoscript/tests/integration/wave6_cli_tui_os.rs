@@ -147,8 +147,8 @@ deploy-cmd = Cmd-Spec (Cmd-Info {
             name = "env",
             short = Some "e",
             value-name = "ENV",
-            required = True,
-            multiple = False,
+            required = true,
+            multiple = false,
             default = None,
             help = "Target environment",
         },
@@ -156,8 +156,8 @@ deploy-cmd = Cmd-Spec (Cmd-Info {
             name = "tag",
             short = Some "t",
             value-name = "TAG",
-            required = False,
-            multiple = True,
+            required = false,
+            multiple = true,
             default = None,
             help = "Attach release tag",
         },
@@ -165,13 +165,13 @@ deploy-cmd = Cmd-Spec (Cmd-Info {
             name = "retries",
             short = None,
             value-name = "N",
-            required = False,
-            multiple = False,
+            required = false,
+            multiple = false,
             default = Some "3",
             help = "Retry count",
         },
     ],
-    args = [arg-spec "TARGET" True "Target cluster name"],
+    args = [arg-spec "TARGET" true "Target cluster name"],
     subcommands = [],
 })
 
@@ -195,32 +195,32 @@ c1 = match parse-env-args root-cmd do
         and get-opts "tag" p == ["alpha", "beta"]
         and get-arg 0 p == Some "cluster-1"
         and p.rest == ["--extra-raw", "pos"]
-    | _ -> False
+    | _ -> false
 end
 
 c2 = match parse-args root-cmd ["--help"] do
     | Cli-Help txt -> str-contains "kikko-ctl" txt and str-contains "deploy" txt
-    | _ -> False
+    | _ -> false
 end
 
 c3 = match parse-args root-cmd ["--version"] do
     | Cli-Version v -> str-contains "2.2.0" v
-    | _ -> False
+    | _ -> false
 end
 
 c4 = match parse-args root-cmd ["deploy", "--env", "staging"] do
     | Cli-Err msg -> str-contains "TARGET" msg
-    | _ -> False
+    | _ -> false
 end
 
 c5 = match parse-args root-cmd ["deploy", "cluster-1"] do
     | Cli-Err msg -> str-contains "--env" msg
-    | _ -> False
+    | _ -> false
 end
 
 c6 = match parse-args root-cmd ["deploy", "--unknown"] do
     | Cli-Err msg -> str-contains "--unknown" msg
-    | _ -> False
+    | _ -> false
 end
 
 c7 = str-contains "--verbose" (format-help deploy-cmd)
@@ -245,8 +245,8 @@ with-io-buffer ["alice", "bob"] (-> do
     b = option-or "" (read-line ())
     eof = read-line ()
     tty = is-tty :stdout
-    print ("hi " + a)
-    println (" & " + b)
+    print ("hi " ~ a)
+    println (" & " ~ b)
     eprintln "tty=${tty}"
     flush ()
     match eof do
@@ -259,7 +259,7 @@ end)
         .expect("pure with-io-buffer must succeed");
     assert_eq!(res, "eof-ok");
     assert_eq!(out, "hi alice & bob\n");
-    assert_eq!(err, "tty=False\n");
+    assert_eq!(err, "tty=false\n");
 
     // 2. Host-backed stdout, stderr, bounded stdin, and deterministic TTY.
     let mut stdout_buf = Vec::new();
@@ -364,7 +364,7 @@ use std.term.{
     Ev-Key (Key-Char "q"),
 ] (-> with-tui (-> do
     (cols, _rows) = term-size ()
-    view = sel -> str-join "\n" (render-list True sel cols ["Inbox", "Sent", "Drafts"])
+    view = sel -> str-join "\n" (render-list true sel cols ["Inbox", "Sent", "Drafts"])
     update = sel ev -> match ev do
         | Ev-Key Key-Down -> Some (min 2 (sel + 1))
         | Ev-Key Key-Up   -> Some (max 0 (sel - 1))
@@ -375,11 +375,11 @@ use std.term.{
 end))
 
 nc-ok = no-color-active (Some "1") and not (no-color-active (Some "")) and not (no-color-active None)
-style-ok = style-bold True "hi" == "hi" and str-contains "\x1B[1m" (style-bold False "hi")
+style-ok = style-bold true "hi" == "hi" and str-contains "\x1B[1m" (style-bold false "hi")
 trunc-ok = truncate-width 5 "日本語abc" == "日本" and str-display-width (pad-right 6 "日本") == 6
 box-ok = count (str-lines (draw-box 12 "Info" ["ok"])) == 3
 tbl-ok = count (render-table ["Host", "State"] [8, 6] [["alpha", "up"]]) == 3
-bar-ok = str-display-width (render-status-bar True 20 "Kikko" "v2") == 20
+bar-ok = str-display-width (render-status-bar true 20 "Kikko" "v2") == 20
 prog-ok = render-progress 4 2 4 == "[██░░] 50%"
 
 (final-state, count frames, nc-ok and style-ok and trunc-ok and box-ok and tbl-ok and bar-ok and prog-ok)
@@ -475,12 +475,12 @@ c-which = is-some (which "sh")
 
 ; Per-call Proc-Req.timeout-ms fires Proc-Timeout and rejects non-positive values.
 c-timeout = match exec-proc (Proc-Req { ..default-proc, argv = [sleep-bin, "5"], timeout-ms = Some 50 }) do
-    | Err (Proc-Timeout _) -> True
-    | _ -> False
+    | Err (Proc-Timeout _) -> true
+    | _ -> false
 end
 c-bad-timeout = match exec-proc (Proc-Req { ..default-proc, argv = [sleep-bin, "0"], timeout-ms = Some 0 }) do
-    | Err (Proc-Denied _) -> True
-    | _ -> False
+    | Err (Proc-Denied _) -> true
+    | _ -> false
 end
 
 ; Extended Dir-Cap ops: dir-path, dir-mkdir-all, dir-write-file, dir-lstat (uid/gid),
@@ -492,7 +492,7 @@ c-rename = is-ok (dir-rename rw "deep/nested/tree/a.txt" "deep/nested/tree/b.txt
 c-read = dir-read-file rw "deep/nested/tree/b.txt" == Ok "payload-1"
 c-stat = match dir-lstat rw "deep/nested/tree/b.txt" do
     | Ok st -> st.kind == Fs-File and st.size == 9 and st.uid >= 0 and st.gid >= 0
-    | Err _ -> False
+    | Err _ -> false
 end
 c-sym = is-ok (dir-symlink rw "b.txt" "deep/nested/tree/link-b")
     and dir-readlink rw "deep/nested/tree/link-b" == Ok "b.txt"
@@ -545,7 +545,7 @@ fn session_lazily_loads_path_io_cli_and_term_without_clobbering() {
 
     let cli_res = sess
         .eval_str(
-            "use std.cli.{ default-cmd, parse-args }\nmatch parse-args (default-cmd \"t\" \"d\") [\"--help\"] do | Cli-Help _ -> True | _ -> False end",
+            "use std.cli.{ default-cmd, parse-args }\nmatch parse-args (default-cmd \"t\" \"d\") [\"--help\"] do | Cli-Help _ -> true | _ -> false end",
         )
         .expect("Session loads std.cli (and transitive std.os)");
     assert_eq!(cli_res, Data::Boolean(true));
@@ -582,7 +582,7 @@ use std.io.{ with-io-buffer, println }
 use std.cli.{ default-cmd, format-help }
 use std.term.{ render-progress }
 use std.path.{ relative }
-use std.fmt.{ show, fmt-kv }
+use std.fmt.{ to-string, fmt-kv }
 use std.pred.{ in-range, matches }
 
 _ = (par-map, tcp-open, default-opts, default-supervisor-opts)
@@ -597,7 +597,7 @@ io-ok = out == "ok\n"
 cli-ok = str-contains "demo" (format-help (default-cmd "demo" "help"))
 term-ok = render-progress 2 2 2 == "[██] 100%"
 path-ok = relative "/a/b" "/a/c/d" == "../c/d"
-fmt-ok = show [1, 2] == "[1, 2]" and fmt-kv "n" 7 == "n = 7"
+fmt-ok = to-string [1, 2] == "[1, 2]" and fmt-kv "n" 7 == "n = 7"
 pred-ok = matches (in-range 1 10) 5 and (5 ~~ in-range 1 10)
 c-ok and j-ok and o-ok and s-ok and ord-ok and m-ok and io-ok and cli-ok and term-ok and path-ok and fmt-ok and pred-ok
 "#,

@@ -414,7 +414,7 @@ use std.os.{{ uid, dir-read-bytes, csprng-bytes, exec-proc, dir-write-bytes-mode
 
 uid-ok = match (uid ()) do
     Ok u -> u.uid >= 0
-    Err _ -> False
+    Err _ -> false
 end
 raw = match (dir-read-bytes repo "input.bin") do
     Ok b -> b
@@ -429,15 +429,15 @@ cat-hash = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin
     Err _ -> ""
 end
 wrote = match (dir-write-bytes-mode 420 out "digest.txt" (bytes-from-str cat-hash)) do
-    Ok () -> True
-    Err _ -> False
+    Ok () -> true
+    Err _ -> false
 end
 staged = match (mktemp-dir "stage") do
     Ok s -> match (dir-lstat s.dir ".") do
         Ok st -> st.mode == 448
-        Err _ -> False
+        Err _ -> false
     end
-    Err _ -> False
+    Err _ -> false
 end
 (uid-ok, str-len rand, wrote and staged, cat-hash == sha256-hex raw)
 "#,
@@ -597,7 +597,7 @@ exit 42
         assert_eq!(outcome, RunOutcome::Exit(42));
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "hello-stdin:--mode,fast:True\n"
+            "hello-stdin:--mode,fast:true\n"
         );
         assert_eq!(String::from_utf8(err_out).unwrap(), "cleanup-ran\n");
 

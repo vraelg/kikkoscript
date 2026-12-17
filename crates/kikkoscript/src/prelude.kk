@@ -57,27 +57,31 @@ record Contract-Fail a = {
 type Token-Tree =
     | Block [[Token-Tree]]
     | Brace [[Token-Tree]]
+    | Ns-Brace (String, [[Token-Tree]])
     | List [Token-Tree]
     | Set [Token-Tree]
     | Form [Token-Tree]
     | Iden String
     | Label String
     | Op String
+    | Op-Prefix String
+    | Op-Tight String
+    | Op-Postfix String
     | Lit (Int | Float | Rat | String | Keyword | Bool | () | Regex)
 
 ; --- Standard Hygienic Control & Logic Macros --------------------------------
 
-;;; Evaluates `body` when `cond` is `True`, otherwise yields `()`.
+;;; Evaluates `body` when `cond` is `true`, otherwise yields `()`.
 macro when = [cond, body] -> Form [
     Iden "if", cond, Iden "then", body, Iden "else", Lit (),
 ]
 
-;;; Evaluates `body` when `cond` is `False`, otherwise yields `()`.
+;;; Evaluates `body` when `cond` is `false`, otherwise yields `()`.
 macro unless = [cond, body] -> Form [
     Iden "if", cond, Iden "then", Lit (), Iden "else", body,
 ]
 
-;;; Inverted conditional expression: evaluates `then-branch` when `cond` is `False`.
+;;; Inverted conditional expression: evaluates `then-branch` when `cond` is `false`.
 macro if-not = [cond, then-branch, else-branch] -> Form [
     Iden "if", cond, Iden "then", else-branch, Iden "else", then-branch,
 ]
@@ -94,7 +98,7 @@ constantly = value _ -> value
 flip = func first-arg second-arg -> func second-arg first-arg
 
 ;;; Boolean negation.
-not = flag -> if flag then False else True
+not = flag -> if flag then false else true
 
 ;;; Negates a predicate function (`complement pred value == not (pred value)`).
 complement = pred value -> not (pred value)
@@ -108,18 +112,18 @@ inc = n -> n + 1
 ;;; Subtracts `1` from `n`.
 dec = n -> n - 1
 
-;;; Returns `True` when `n` is divisible by `2`.
+;;; Returns `true` when `n` is divisible by `2`.
 is-even = n -> n % 2 == 0
 
-;;; Returns `True` when `n` is not divisible by `2`.
+;;; Returns `true` when `n` is not divisible by `2`.
 is-odd = n -> n % 2 != 0
 
 ; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
 
-;;; Returns `True` when list `coll` has zero elements.
+;;; Returns `true` when list `coll` has zero elements.
 is-empty = coll -> match coll do
-    | [] -> True
-    | _  -> False
+    | [] -> true
+    | _ -> false
 end
 
 ;;; Returns the length of list `coll` in O(1) time.
@@ -131,7 +135,7 @@ reverse = coll -> list-reverse coll
 ;;; Tail-recursive left fold over `coll` starting from `init`.
 reduce = step init coll -> do
     go = (acc, remaining) -> match remaining do
-        | []                   -> acc
+        | [] -> acc
         | [item, ..tail-items] -> go (step acc item, tail-items)
     end
     go (init, coll)
@@ -143,7 +147,7 @@ reduce-right = step init coll -> reduce (acc item -> step item acc) init (list-r
 ;;; Maps `transform` over every element of `coll` in O(N) time.
 map = transform coll -> do
     go = (acc, remaining) -> match remaining do
-        | []                   -> acc
+        | [] -> acc
         | [item, ..tail-items] -> go ([..acc, transform item], tail-items)
     end
     go ([], coll)
@@ -152,7 +156,7 @@ end
 ;;; Keeps only elements of `coll` satisfying `pred`.
 filter = pred coll -> do
     go = (acc, remaining) -> match remaining do
-        | []                   -> acc
+        | [] -> acc
         | [item, ..tail-items] -> if pred item then
             go ([..acc, item], tail-items)
         else
@@ -167,10 +171,10 @@ remove = pred coll -> filter (complement pred) coll
 ;;; Maps `transform :: a -> Option b` over `coll`, keeping `Some` payloads.
 keep = transform coll -> do
     go = (acc, remaining) -> match remaining do
-        | []                   -> acc
+        | [] -> acc
         | [item, ..tail-items] -> match transform item do
             | Some kept -> go ([..acc, kept], tail-items)
-            | None      -> go (acc, tail-items)
+            | None -> go (acc, tail-items)
         end
     end
     go ([], coll)
@@ -179,41 +183,41 @@ end
 ;;; Maps `transform :: a -> [b]` over `coll` and concatenates results.
 flat-map = transform coll -> do
     go = (acc, remaining) -> match remaining do
-        | []                   -> acc
-        | [item, ..tail-items] -> go (acc + transform item, tail-items)
+        | [] -> acc
+        | [item, ..tail-items] -> go (acc ++ transform item, tail-items)
     end
     go ([], coll)
 end
 
 ;;; Concatenates a list of lists into a single list.
-concat = colls -> reduce (acc coll -> acc + coll) [] colls
+concat = colls -> reduce (acc coll -> acc ++ coll) [] colls
 
 ;;; Inserts `sep` between adjacent elements of `coll`.
 interpose = sep coll -> match coll do
-    | []                         -> []
+    | [] -> []
     | [first-item, ..rest-items] -> do
         go = (acc, remaining) -> match remaining do
-            | []                   -> acc
+            | [] -> acc
             | [item, ..tail-items] -> go ([..acc, sep, item], tail-items)
         end
         go ([first-item], rest-items)
     end
 end
 
-;;; Returns `True` if any element of `coll` satisfies `pred` (short-circuiting).
+;;; Returns `true` if any element of `coll` satisfies `pred` (short-circuiting).
 any = pred coll -> do
     go = remaining -> match remaining do
-        | []                   -> False
-        | [item, ..tail-items] -> if pred item then True else go tail-items
+        | [] -> false
+        | [item, ..tail-items] -> if pred item then true else go tail-items
     end
     go coll
 end
 
-;;; Returns `True` if every element of `coll` satisfies `pred` (short-circuiting).
+;;; Returns `true` if every element of `coll` satisfies `pred` (short-circuiting).
 all = pred coll -> do
     go = remaining -> match remaining do
-        | []                   -> True
-        | [item, ..tail-items] -> if pred item then go tail-items else False
+        | [] -> true
+        | [item, ..tail-items] -> if pred item then go tail-items else false
     end
     go coll
 end
@@ -221,7 +225,7 @@ end
 ;;; Returns `Some item` for the first element matching `pred`, or `None`.
 find = pred coll -> do
     go = remaining -> match remaining do
-        | []                   -> None
+        | [] -> None
         | [item, ..tail-items] -> if pred item then Some item else go tail-items
     end
     go coll
@@ -233,7 +237,7 @@ take = limit coll -> do
         acc
     else
         match remaining do
-            | []                   -> acc
+            | [] -> acc
             | [item, ..tail-items] -> go (rem - 1, [..acc, item], tail-items)
         end
     go (limit, [], coll)
@@ -245,7 +249,7 @@ drop = limit coll -> do
         remaining
     else
         match remaining do
-            | []                -> []
+            | [] -> []
             | [_, ..tail-items] -> go (rem - 1, tail-items)
         end
     go (limit, coll)
@@ -285,7 +289,7 @@ first = coll -> do
     end
     match coll do
         | [item, .._] -> item
-        | []          -> raise :std/empty-list (Op-Cond {
+        | [] -> raise :std/empty-list (Op-Cond {
             op = "first",
             message = "Cannot take `first` of an empty list",
         })
@@ -299,7 +303,7 @@ rest = coll -> do
     end
     match coll do
         | [_, ..tail-items] -> tail-items
-        | []                -> raise :std/empty-list (Op-Cond {
+        | [] -> raise :std/empty-list (Op-Cond {
             op = "rest",
             message = "Cannot take `rest` of an empty list",
         })
@@ -332,40 +336,40 @@ end
 
 ; --- Option & Result Predicates & Helpers ------------------------------------
 
-;;; Returns `True` when `opt` is `Some _`.
+;;; Returns `true` when `opt` is `Some _`.
 is-some = opt -> match opt do
-    | Some _ -> True
-    | None   -> False
+    | Some _ -> true
+    | None -> false
 end
 
-;;; Returns `True` when `opt` is `None`.
+;;; Returns `true` when `opt` is `None`.
 is-none = opt -> match opt do
-    | None   -> True
-    | Some _ -> False
+    | None -> true
+    | Some _ -> false
 end
 
-;;; Returns `True` when `res` is `Ok _`.
+;;; Returns `true` when `res` is `Ok _`.
 is-ok = res -> match res do
-    | Ok _  -> True
-    | Err _ -> False
+    | Ok _ -> true
+    | Err _ -> false
 end
 
-;;; Returns `True` when `res` is `Err _`.
+;;; Returns `true` when `res` is `Err _`.
 is-err = res -> match res do
-    | Err _ -> True
-    | Ok _  -> False
+    | Err _ -> true
+    | Ok _ -> false
 end
 
 ;;; Extracts the payload of `Some`, or returns `fallback` on `None`.
 option-or = fallback opt -> match opt do
     | Some inner -> inner
-    | None       -> fallback
+    | None -> fallback
 end
 
 ;;; Extracts the payload of `Ok`, or returns `fallback` on `Err`.
 ok-or = fallback res -> match res do
     | Ok inner -> inner
-    | Err _    -> fallback
+    | Err _ -> fallback
 end
 
 ;;; Unwraps `Some`, raising `:std/unwrap-none` with `:use-value` restart on `None`.
@@ -375,7 +379,7 @@ option-unwrap = opt -> do
     end
     match opt do
         | Some inner -> inner
-        | None       -> raise :std/unwrap-none (Cond-Msg {
+        | None -> raise :std/unwrap-none (Cond-Msg {
             message = "Called `option-unwrap` on `None`",
         })
     end
@@ -387,7 +391,7 @@ ok-unwrap = res -> do
         | :use-value replacement -> replacement
     end
     match res do
-        | Ok inner   -> inner
+        | Ok inner -> inner
         | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
             error = reason,
             message = "Called `ok-unwrap` on `Err`",
@@ -399,9 +403,9 @@ end
 unwrap-or :: a -> ([&] (Option a -> a) (Result a e -> a))
 unwrap-or = fallback value -> match value do
     | Some inner -> inner
-    | Ok inner   -> inner
-    | None       -> fallback
-    | Err _      -> fallback
+    | Ok inner -> inner
+    | None -> fallback
+    | Err _ -> fallback
 end
 
 ;;; Intersection-typed unwrap across `Option a` and `Result a e` with `:use-value` restart.
@@ -412,8 +416,8 @@ unwrap = value -> do
     end
     match value do
         | Some inner -> inner
-        | Ok inner   -> inner
-        | None       -> raise :std/unwrap-none (Cond-Msg {
+        | Ok inner -> inner
+        | None -> raise :std/unwrap-none (Cond-Msg {
             message = "Called `unwrap` on `None`",
         })
         | Err reason -> raise :std/unwrap-err (Unwrap-Err-Cond {
@@ -426,32 +430,32 @@ end
 ;;; Maps `transform` over the payload of `Some`, preserving `None`.
 map-option = transform opt -> match opt do
     | Some inner -> Some (transform inner)
-    | None       -> None
+    | None -> None
 end
 
 ;;; Flat-maps `transform :: a -> Option b` over `opt`.
 option-and-then = transform opt -> match opt do
     | Some inner -> transform inner
-    | None       -> None
+    | None -> None
 end
 
 ;;; Maps `transform` over the payload of `Ok`, preserving `Err`.
 map-ok = transform res -> match res do
-    | Ok inner   -> Ok (transform inner)
+    | Ok inner -> Ok (transform inner)
     | Err reason -> Err reason
 end
 
 ;;; Flat-maps `transform :: a -> Result b e` over `res`.
 result-and-then = transform res -> match res do
-    | Ok inner   -> transform inner
+    | Ok inner -> transform inner
     | Err reason -> Err reason
 end
 
 ;;; Stable pure O(N log N) merge sort parameterized by a curried `<=` predicate `a -> a -> Bool`.
 list-sort-by = lte coll -> do
     merge = (xs, ys, acc) -> match (xs, ys) do
-        | ([], _)                -> acc + ys
-        | (_, [])                -> acc + xs
+        | ([], _) -> acc ++ ys
+        | (_, []) -> acc ++ xs
         | ([x, ..rx], [y, ..ry]) -> if lte x y then
             merge (rx, ys, [..acc, x])
         else
@@ -541,8 +545,8 @@ modify-state = update -> State-Put (update (State-Get ()))
 run-state = init thunk -> do
     runner = do
         on-effect k do
-            | State-Get ()         -> state -> (k.resume state) state
-            | State-Put next-state -> _     -> (k.resume ()) next-state
+            | State-Get () -> state -> (k.resume state) state
+            | State-Put next-state -> _ -> (k.resume ()) next-state
         end
         result = thunk ()
         state -> (result, state)
@@ -569,25 +573,110 @@ map-map = transform coll -> map-from (map ((key, value) -> (key, transform value
 map-select-keys = keys coll -> reduce (
     acc key -> match map-get key coll do
         | Some value -> map-assoc key value acc
-        | None       -> acc
+        | None -> acc
     end
 ) {} keys
 
-;;; Returns `True` when every element of `candidate` is in `superset`
+;;; Returns `true` when every element of `candidate` is in `superset`
 ;;; (`candidate |> set-is-subset superset`).
 set-is-subset = superset candidate -> all (item -> set-has item superset) (set-to-list candidate)
 
-; --- Pure UTF-8 String Helpers -----------------------------------------------
+; --- Pure UTF-8 String Helpers & Static `To-String` Trait --------------------
 
-;;; Returns `True` when `text` has zero Unicode scalar values.
+;;; Returns `true` when `text` has zero Unicode scalar values.
 str-is-empty = text -> str-len text == 0
 
 ;;; Splits `text` into lines, normalizing `\r\n` to `\n` and returning `[]` for `""`.
 str-lines = text -> if str-len text == 0 then [] else str-split "\n" (str-replace "\r\n" "\n" text)
 
+;;; Static user-facing string conversion trait used by string interpolation
+;;; (`"${expr}"`), `std.io` (`print`/`println`), and `std.fmt`.
+;;; Implement `impl To-String for My-Type do to-string = ... end` for custom types;
+;;; sealed `opaque` types refuse interpolation and `to-string` unless explicitly implemented.
+;;; For universal bounded diagnostic/debug rendering, use `inspect`.
+trait To-String a = do
+    to-string :: a -> String
+end
+
+impl To-String for () do
+    to-string = _ -> "()"
+end
+
+impl To-String for Bool do
+    to-string = b -> if b then "true" else "false"
+end
+
+impl To-String for Int do
+    to-string = n -> __prim-to-string n
+end
+
+impl To-String for Float do
+    to-string = x -> __prim-to-string x
+end
+
+impl To-String for Rat do
+    to-string = r -> __prim-to-string r
+end
+
+impl To-String for String do
+    to-string = s -> s
+end
+
+impl To-String for Keyword do
+    to-string = k -> __prim-to-string k
+end
+
+impl To-String for Bytes do
+    to-string = b -> __prim-to-string b
+end
+
+impl To-String for [a] where To-String a do
+    to-string = xs -> "[" ~ str-join ", " (map to-string xs) ~ "]"
+end
+
+impl To-String for Option a where To-String a do
+    to-string = opt -> match opt do
+        | Some x -> "Some " ~ to-string x
+        | None -> "None"
+    end
+end
+
+impl To-String for Result a e where (To-String a, To-String e) do
+    to-string = res -> match res do
+        | Ok x -> "Ok " ~ to-string x
+        | Err err -> "Err " ~ to-string err
+    end
+end
+
+impl To-String for Set a where To-String a do
+    to-string = s -> "#{" ~ str-join ", " (map to-string (set-to-list s)) ~ "}"
+end
+
+impl To-String for Map k v where (To-String k, To-String v) do
+    to-string = m -> do
+        entries = map-entries m
+        if is-empty entries then
+            "{}"
+        else
+            "{ " ~ str-join ", " (map ((k, v) -> to-string k ~ " " ~ to-string v) entries) ~ " }"
+    end
+end
+
+impl To-String for (a, b) where (To-String a, To-String b) do
+    to-string = (x, y) -> "(" ~ to-string x ~ ", " ~ to-string y ~ ")"
+end
+
+impl To-String for (a, b, c) where (To-String a, To-String b, To-String c) do
+    to-string = (x, y, z) -> "(" ~ to-string x ~ ", " ~ to-string y ~ ", " ~ to-string z ~ ")"
+end
+
+impl To-String for (a, b, c, d) where (To-String a, To-String b, To-String c, To-String d) do
+    to-string = (w, x, y, z) -> "(" ~ to-string w ~ ", " ~ to-string x ~ ", " ~ to-string y ~ ", " ~ to-string z ~ ")"
+end
+
 ; --- Condition-Powered Testing Assertions ------------------------------------
 
-;;; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `False`.
+;;; Signals `:std/assertion-failed` (with a `:continue` restart) if `cond` is `false`.
 assert = cond message -> when (not cond) do
     on-restart do
         | :continue -> ()
@@ -613,10 +702,10 @@ end
 assert-raises = thunk message -> do
     caught = do
         on-raise do
-            | _ -> True
+            | _ -> true
         end
         thunk ()
-        False
+        false
     end
     assert caught message
 end

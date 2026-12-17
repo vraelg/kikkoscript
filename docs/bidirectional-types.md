@@ -29,8 +29,8 @@ Unions are flattened, deduplicated, and canonically sorted (`A | B == B | A`,
 - **Zero implicit widening**: Without an explicit union annotation, branch
   mismatches (`if flag then 443 else "8080"`) always fail in synthesis mode
   at the definition site.
-- **Static Single-Parameter Traits (`trait` / `impl`)**: Traits (`trait Describe a = do ... end`)
-  and constrained implementations (`impl Describe for (Tree a) where Describe a do ... end`)
+- **Static Single- and Multi-Parameter Traits (`trait` / `impl`)**: Traits (`trait To-String a = do ... end`, `trait Accepts pat val can e = do ... end`)
+  and constrained implementations (`impl To-String for [a] where To-String a do ... end`)
   are checked statically for coherence (rejecting duplicate/overlapping impls)
   and rigid Skolem parametricity, then elaborated at compile time into plain
   immutable records of functions with zero VM opcodes and zero mutable global state.
@@ -66,9 +66,9 @@ and checks `S <: T`):
 | `handle b with [k] do arms end` / `restart b with do arms end` (and `on-*` phasers) | Checks `b <= T` and every arm body `<= T` (with optional `k.resume` / `k.decline` / `k.restart` returning `T`, plus `if` guard checks `<= Bool`) |
 | `p -> b <= A -> R can Ef` | Binds `p :: A`, checks `b <= R can Ef` |
 | `[e1, ...] <= [A]` | Checks each `ei <= A` |
-| `l + r <= [A]` | Checks `l <= [A]` and `r <= [A]` |
+| `l ++ r <= [A]` | Checks `l <= [A]` and `r <= [A]` |
 | `(e1, ..., en) <= (A1, ..., An)` | Checks each `ei <= Ai` |
-| `{ :k v, ... } <= Map K V` | Desugars through `map-from` / `map-assoc`; direct bidirectional checking propagates `K` and `V` (including nested maps and union values) into every key-value pair |
+| `{ :k v, ... } <= Map K V` / `#:ns{ :k v, ... } <= Map K V` | Desugars through `map-from` / `map-assoc`; direct bidirectional checking propagates `K` and `V` (including nested maps and union values) into every key-value pair |
 | `#{ e1, ... } <= Set A` | Desugars through `set-from` / `set-union`; checks each element `ei <= A` |
 | `Name { f = v, ... } <= T` / `Name { ..base, f = v } <= T` | Instantiates declared `record Name`, checks each field against its declared type (running any `where` contract under `can Condition`), and checks `Name <: T` |
 | `Ctor e <= Adt A...` / `Tag e <= [Tag A \| r]` | Instantiates constructor payload type `P`, checks `e <= P` |
@@ -88,7 +88,7 @@ and checks `S <: T`):
     `is-bool x` on `Int | String`) is a static error.
   - `not (is-* x)` swaps the narrowed `then` and `else` sets.
   - `is-* x and c2` narrows `x` inside both `c2` and `then`, while keeping
-    `else` unnarrowed (sound because `c2` may evaluate to `False`).
+    `else` unnarrowed (sound because `c2` may evaluate to `false`).
 - **Unified Maranget Castagna subtraction in `match`**:
   - Both standard HM `match` and Hybrid B `Ty::Union` `match` share one Maranget
     pattern-matrix engine (`exhaust.rs`) that splits `Ty::Union` columns by
@@ -96,7 +96,7 @@ and checks `S <: T`):
     `Option (Bool | ()) | String`, `(Int | (), Int)`, singleton `:prod | :dev`).
   - Pure `is-*` / `not (is-*)` guarded arms participate directly in the matrix
     alongside structural arms, catching unreachable dead guards and reporting
-    exact concrete missing witnesses (e.g., `(True, False)` or `:dev`).
+    exact concrete missing witnesses (e.g., `(true, false)` or `:dev`).
   - Multi-member structural patterns (`(a, b)` over `(Int, Int) | (Int, String)`,
     `[h, ..t]` over `[Int] | [String]`) synthesize component-wise union bindings
     cleanly.
@@ -105,23 +105,24 @@ and checks `S <: T`):
 ; Live-verified check of key bidirectional & Castagna rules
 type Val = Bool | Int | String | Keyword
 
-; Bidirectional checking across handle, list +, bare `{ :k v }` maps, and `record-to-map`
+; Bidirectional checking across handle, list `++`, bare `{ :k v }` / `#:ns{...}` maps, and `record-to-map`
 effect Flag
 chosen :: Val = handle do
     if Flag () then 42 else "from-body"
 end with do
     | Flag () -> "from-handler"
 end
-items :: [Val] = [1] + ["two"] + [True] + [:ok]
-kw-cfg :: Map Keyword Val = { :port 443, :host "kikko", :tls True, :env :prod }
+items :: [Val] = [1] ++ ["two"] ++ [true] ++ [:ok]
+kw-cfg :: Map Keyword Val = { :port 443, :host "kikko", :tls true, :env :prod }
+ns-cfg :: Map Keyword Val = #:srv{ :port 443, :tls true, :_/env :prod }
 
 record Raw-Cfg = { port :: Int, host :: String, tls :: Bool }
-str-cfg :: Map String Val = record-to-map (Raw-Cfg { port = 443, host = "kikko", tls = True })
+str-cfg :: Map String Val = record-to-map (Raw-Cfg { port = 443, host = "kikko", tls = true })
 
 ; Occurrence narrowing with `and` / `not`, `is-keyword`, and multi-member structural match
 describe-val = (v :: Val) -> match v do
-    | True  -> "true"
-    | False -> "false"
+    | true  -> "true"
+    | false -> "false"
     | s if is-string s and str-len s > 0 -> s
     | n if is-int n -> to-string n
     | k if is-keyword k -> keyword-name k
@@ -135,7 +136,8 @@ end
 assert-eq (describe-val chosen) "from-handler"
 assert-eq (describe-val :prod) "prod"
 assert-eq (count items) 4
-assert-eq (map-count kw-cfg, map-count str-cfg) (4, 3)
+assert-eq (map-count kw-cfg, map-count ns-cfg, map-count str-cfg) (4, 3, 3)
+assert-eq (map-option describe-val (:srv/port ns-cfg), map-option describe-val (:env ns-cfg)) (Some "443", Some "prod")
 assert-eq (pair-sum (10, 32)) 42
 assert-eq (pair-sum (10, "hi")) 12
 
@@ -150,7 +152,7 @@ end
 use net.{ make, raw }
 
 show-port :: Port -> String
-show-port = p -> ":" + to-string (raw p)
+show-port = p -> ":" ~ to-string (raw p)
 assert-eq (show-port (make 443)) ":443"
 
 type Zip = String where /^ \d ** 5 $/

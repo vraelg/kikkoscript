@@ -11,7 +11,7 @@ effect Show
 effect Choice
 
 println = item -> do
-    string = Show item + "\n"
+    string = Show item ~ "\n"
     Write string
 end
 
@@ -57,7 +57,7 @@ end
 
 ; Aborting handler (try/catch style)
 res_abort = handle (Fail "boom" + 999) with do
-    | Fail msg -> "caught: " + msg
+    | Fail msg -> "caught: " ~ msg
 end
 
 ; Mocking `Write` purely in-language with stateful log accumulation
@@ -254,7 +254,7 @@ end
 parse-all = items -> restart do
     loop = xs -> match xs do
         | [] -> []
-        | [head, ..tail] -> [parse-entry head] + loop tail
+        | [head, ..tail] -> [parse-entry head] ++ loop tail
     end
     loop items
 end with do
@@ -280,8 +280,8 @@ end
 
 ; Policy 4: dynamically inspect active restarts (innermost first)
 mut observed-restarts = []
-mut has-skip = False
-mut has-nope = True
+mut has-skip = false
+mut has-nope = true
 with-introspect = handle (parse-all entries) with k do
     | raise :malformed-entry _ -> do
         observed-restarts := k.restarts
@@ -367,7 +367,7 @@ result = handle (
         end
     ) with k do
         | raise :bad-input (Seen-Err { seen = s }) -> do
-            audit-log := audit-log + [s]
+            audit-log := audit-log ++ [s]
             k.decline ()
         end
     end
@@ -421,7 +421,7 @@ warning-filter = handle (
         raise :serious 9
     end with k do
         | warn w -> do
-            seen-warnings := seen-warnings + [w]
+            seen-warnings := seen-warnings ++ [w]
             k.resume ()
         end
     end
@@ -636,7 +636,7 @@ v-res = v 41
 
 ; 4. Branch-scoped shadowing in `if` and `match` never leaks out
 base = 100
-from-if = if True then do
+from-if = if true then do
     base = 200
     base
 end else do
@@ -666,7 +666,7 @@ shadow-not-mutate = () -> do
 end
 inc ()
 shadowed-count = shadow-not-mutate ()
-if True then do count := count + 1 end
+if true then do count := count + 1 end
 mut (a, b) = (10, 20)
 (a, b) := (b, a)
 
@@ -769,10 +769,10 @@ end)
 fn standard_prelude_lists_conditions_state_and_macros() {
     let src = r#"
 ; Short-circuiting infix `and` / `or` & prelude macros (must NOT trigger 1 / 0)
-sc-and = False and (1 / 0 == 0)
-sc-or  = True or (1 / 0 == 0)
-w-val  = when True do 7 end
-u-val  = unless False do 8 end
+sc-and = false and (1 / 0 == 0)
+sc-or  = true or (1 / 0 == 0)
+w-val  = when true do 7 end
+u-val  = unless false do 8 end
 
 ; Combinators & tail-recursive immutable list ops (Curried Data-Last)
 nums = range 1 6
@@ -912,7 +912,7 @@ end)
     );
     let main_m = Module::from_parts(
         Source::new(
-            "use util.{sum-evens}\nwhen True do sum-evens (range 1 7) end\n",
+            "use util.{sum-evens}\nwhen true do sum-evens (range 1 7) end\n",
             &PathBuf::from("src/main.kk"),
         ),
         vec![util],
@@ -1223,18 +1223,18 @@ hetero = scope (s -> do
         Write "from-B,"
         "hello"
     end)
-    t-rec = fork s (() -> Task-Rec { ok = True, n = 7 })
+    t-rec = fork s (() -> Task-Rec { ok = true, n = 7 })
     (await s t-int, await s t-str, (await s t-rec).n)
 end)
 
 ; 2. Trio nursery lifetime guarantee: child finishes BEFORE `scope` exits even
 ;    when the main body returns early without calling `await`
-mut bg-done = False
+mut bg-done = false
 early-ret = scope (s -> do
     _ = fork s (() -> do
         yield s
         yield s
-        bg-done := True
+        bg-done := true
         ()
     end)
     "parent-done"
@@ -1471,10 +1471,10 @@ fn trio_concurrency_edge_cases_and_session_defer_and_type_history() {
 use std.concurrency.{..}
 
 ; (a) Cancel task BEFORE its first tick, then `await` it
-mut never-started = True
+mut never-started = true
 cancel-before-start = handle (scope (s -> do
     t = fork s (() -> do
-        never-started := False
+        never-started := false
         "not-cancelled"
     end)
     cancel-task s t
@@ -1525,11 +1525,11 @@ end)) with do
 end
 
 ; (e) `fork` inside `defer` during sibling crash cancellation cleans up cleanly
-mut cleanup-ran = False
+mut cleanup-ran = false
 defer-fork = handle (scope (s -> do
     _ = fork s (() -> do
         defer do
-            cleanup-ran := True
+            cleanup-ran := true
             _ = fork s (() -> 1)
             ()
         end
@@ -1668,7 +1668,7 @@ probe = (s, host, port) -> match (Tcp-Open (Tcp-Target {{ host = host, port = po
                 read-loop ()
             end
             | Tcp-Data chunk -> do
-                acc := acc + chunk
+                acc := acc ~ chunk
                 read-loop ()
             end
             | Tcp-Eof () -> Ok acc
@@ -2277,13 +2277,13 @@ end)
 
 ; Polymorphic reuse of a single `handler` value at TWO different return types (`Int` and `String`)
 r3 = (-> Ask 1 + 41) |> with-ask 0
-r4 = (-> to-string (Ask 1) + "-ok") |> with-ask 7
+r4 = (-> to-string (Ask 1) ~ "-ok") |> with-ask 7
 
 ; Zero magic shadowing: omitting `k` leaves local `resume` and `decline` untouched
 resume = "local-resume"
 decline = "local-decline"
 r5 = handle (raise :oops 1) with do
-    | raise :oops -> resume + ":" + decline
+    | raise :oops -> resume ~ ":" ~ decline
 end
 
 ; Context-sensitive `do` and `with` remain valid record keys and variable names
@@ -2356,7 +2356,7 @@ only-port-handled
 
     let both_handled = r#"
 both = flag -> if flag then raise :invalid-port "x" else first []
-handle (both True) with do
+handle (both true) with do
     | raise :invalid-port   -> 80
     | raise :std/empty-list -> 0
 end
@@ -2486,7 +2486,7 @@ load-config = lines -> do
     go = (idx, remaining, acc) -> match remaining do
         | [] -> acc
         | [line, ..rest] -> match parse-line (idx, line) do
-            | Some entry -> go (idx + 1, rest, acc + [entry])
+            | Some entry -> go (idx + 1, rest, acc ++ [entry])
             | None       -> go (idx + 1, rest, acc)
         end
     end
@@ -2549,7 +2549,7 @@ end
 effect Ask-Config
 eff-val = do
     on-effect k do
-        | Ask-Config key -> k.resume (key + ":ok")
+        | Ask-Config key -> k.resume (key ~ ":ok")
     end
     Ask-Config "db"
 end

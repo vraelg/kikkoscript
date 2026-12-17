@@ -270,7 +270,7 @@ sorted-checks = (str-ops.is-sorted sorted-strs, str-ops.is-sorted ["b", "a"])
 prim-cmps = (
     compare-float 1.5e0 2.5e0,
     compare-rat (rat 1 3) (rat 1 2),
-    compare-bool False True,
+    compare-bool false true,
 )
 
 ; 2. Multi-key lexicographic tie-breaking with `.field` sections + `then-ord` + `reverse-ord`

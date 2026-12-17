@@ -41,31 +41,31 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 ## 3. Group A — Core Feature, Syntax & Tooling Waves
 
 ### Wave 1 — Surface Syntax, Operators, `true`/`false`, `To-String` & `inspect` Cohesion
-- [ ] **Lowercase booleans (`True`/`False` -> `true`/`false`)**:
+- [x] **Lowercase booleans (`True`/`False` -> `true`/`false`)**:
   - Move boolean literal matching from uppercase `Label` to lowercase `Iden` in `crates/kikkoscript/src/compiler/lex.rs`.
   - Keep `Bool` capitalized as the type name; lowercase `true`/`false` in `Data::Boolean` / `Lit::Boolean` display (`crates/kikkoscript-common/src/{data,lit}.rs`), singleton `LitBool` type formatting, `kk fmt`, `prelude.kk`, all `std_*.kk`, docs, editor grammars, and tests.
   - Emit a helpful compile-time migration hint if an unbound `True` or `False` label is referenced (*"Did you mean `true` / `false`?"*).
-- [ ] **Unify regex & grammar comments (`#` -> `;`)**:
+- [x] **Unify regex & grammar comments (`#` -> `;`)**:
   - Switch regex/grammar line comments from `#` to `;` in `crates/kikkoscript-common/src/regex/parser.rs` and `crates/kikkoscript/src/compiler/lex.rs`.
   - Preserve all Raku S05 operators (`|`, `||`, `::`, `:::`, `%`, `%%`, `<<`, `>>`, `<(...)>`, `<?before>`, `<!before>`, `$<name>=...`); literal `;` stays quoted (`';'`, `\;`, `<[;]>`).
-- [ ] **Delete backticks `` `...` ``**:
+- [x] **Delete backticks `` `...` ``**:
   - Remove ~360 LOC of backtick lexing and hardcoded `Exec-Proc`/`Proc-Req`/`bytes-empty` AST synthesis from `crates/kikkoscript/src/compiler/lex.rs`.
   - Ship ergonomic hygienic `cmd` and `cmd-in` macros in `crates/kikkoscript/src/std_os.kk` alongside `std.os.exec`.
-- [ ] **Clojure `#` data-family upgrades**:
+- [x] **Clojure `#` data-family upgrades**:
   - Add compile-time duplicate-literal detection on `#{...}` sets (e.g., `#{:prod, :prod}`).
   - Add Clojure `#_` structural expression discard in `crates/kikkoscript/src/compiler/read.rs` (works in expressions, lists, maps, sets, and blocks).
   - Add `#:ns{ :k v, :_/opt-out v }` auto-namespaced map literals.
-- [ ] **Prelude `trait To-String` (`to-string`) + universal `inspect`**:
+- [x] **Prelude `trait To-String` (`to-string`) + universal `inspect`**:
   - Hoist `trait To-String a = do to-string :: a -> String end` + core built-in impls (`()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `Bytes`, `[a]`, `Option a`, `Result a e`, `Set a`, `Map k v`, tuples) into `crates/kikkoscript/src/prelude.kk`, replacing Haskell-named `Show` in `crates/kikkoscript/src/std_fmt.kk` (re-exporting `To-String` and `to-string` from `std.fmt`).
   - Lower `"prefix ${expr} suffix"` string interpolation via `str-concat` + `to-string` (single pre-allocated pass, respects custom `impl To-String`, refuses `opaque` types without `impl To-String`).
   - Update `std.io` (`print`, `println`, `eprint`, `eprintln`) to `To-String a => a -> () can Write`.
   - Remove the leaky unconstrained dynamic `to-string :: a -> String` builtin from the public prelude and expose **`inspect :: a -> String`** as the bounded, DAG-safe universal diagnostic/debug formatter (quotes strings as `"hi"`, shows record fields, `<fn>` for closures; used by REPLs and `std.supervisor`).
-- [ ] **Strict, non-automagic operator roles**:
+- [x] **Strict, non-automagic operator roles**:
   - **`+` and `-`**: strictly numeric (`Numeric a => a -> a -> a`), deleting `VarKind::Addable` from `crates/kikkoscript/src/compiler/unify/` completely; add explicit diagnostic when `+` is used on `String` (*"use `~`"*) or `[a]`/`Bytes` (*"use `++`"*).
   - **Unary `+x` and `-x`**: pure static `Numeric a => a -> a` (`UnaryOp::Pos` identity and `UnaryOp::Neg` negation).
   - **`~`**: strictly binary `String -> String -> String` (no unary `~`, no automagic coercion), moving FBIP CoW in-place `push_str` into `Opcode::Concat`.
   - **`++`**: binary sequence concatenation (`[a] ++ [a] -> [a]` and `Bytes ++ Bytes -> Bytes`), preserving FBIP CoW in-place append optimization.
-- [ ] **Language-wide whitespace-sensitive operator lexing & tight unary precedence**:
+- [x] **Language-wide whitespace-sensitive operator lexing & tight unary precedence**:
   - Record operator spacing cleanly on lexed `Token::Op` so macro `quote do ... end` templates preserve exact spacing as well.
   - Dual-use unary/binary operators (`-`, `+`, `.`):
     - `a op b` (spaced both sides) or `a`+`op`+`b` (tight both sides; `foo-bar` remains a kebab-case identifier) -> binary infix (for `.`, `a . b` is a syntax error).
@@ -75,7 +75,7 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
     - Accept `a op b` (including multiline `a ~\n    b`) or `a`+`op`+`b` (`foo~bar`, `1+2`, `xs++ys`).
     - Reject asymmetric spacing typos (`a ~b`, `a~ b`, `a ==b`, `a* b`) with explicit hints.
   - Structural tokens (`,`, `=`, `:=`, `::`, `->`) keep their natural rules (`a, b` and zero-arg thunk `-> expr`).
-- [ ] **Preserved untouched**: Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `N >= 3`) and `${= ... =}` custom delimiters.
+- [x] **Preserved untouched**: Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `N >= 3`) and `${= ... =}` custom delimiters.
 
 ### Wave 2 — `RaiseCondition`, `EffectTrace` & Rust FFI Adversarial Hardening
 - [ ] Freeze `EffectEvent.response` via `freeze_replay_data` in `crates/kikkoscript/src/host/runtime.rs` (preventing `mut`-upvalue replay corruption).

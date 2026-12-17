@@ -1,52 +1,116 @@
-// Tree-sitter grammar for KikkoScript (.kk) v2.1
+// Tree-sitter grammar for KikkoScript (.kk)
 // Build with `tree-sitter generate` inside this directory.
+
+const sep = (rule) => optional(seq(rule, repeat(seq(',', rule)), optional(',')));
 
 module.exports = grammar({
   name: 'kikkoscript',
 
   extras: $ => [
-    /[ \t\r\n]/,
+    /[ \t\r]/,
     $.comment,
   ],
 
   word: $ => $.identifier,
 
   conflicts: $ => [
-    [$.type_union, $.type_intersection],
+    [$.impl_declaration, $.type_primary],
+    [$.use_list],
+    [$.nominal_record_literal],
+    [$.tuple_or_group],
+    [$.type_primary],
+    [$._statement],
+    [$._primary_expression, $.pattern],
+    [$._primary_expression, $.nominal_record_literal, $.pattern],
+    [$.type_signature, $.pattern],
+    [$._discard_form, $.nominal_record_literal],
+    [$.use_statement],
+    [$.field_section],
+    [$.tuple_or_group, $.pattern],
+    [$.list_literal, $.pattern],
+    [$._primary_expression, $.nominal_record_literal],
+    [$.when_unless_expression, $._primary_expression],
+    [$.match_expression, $.block],
+    [$.nominal_record_literal, $.pattern],
+    [$.record_field, $.pattern],
+    [$.handle_arm, $.pattern],
+    [$.handle_arm, $._primary_expression, $.pattern],
+    [$._expression, $.handle_arm],
+    [$._effect_row],
+    [$.pattern],
+    [$._primary_expression, $.record_field],
+    [$.lambda, $.handle_arm],
+    [$.lambda, $.pattern],
   ],
 
   rules: {
-    source_file: $ => repeat($._statement),
+    source_file: $ => seq(
+      optional($.shebang),
+      repeat(choice('\n', $._statement)),
+    ),
 
-    comment: $ => token(seq(';', /.*/)),
+    shebang: _ => token(seq('#!', /.*/)),
 
-    _statement: $ => choice(
-      $.pub_declaration,
-      $.type_declaration,
-      $.record_declaration,
-      $.grammar_declaration,
-      $.trait_declaration,
-      $.impl_declaration,
-      $.effect_declaration,
-      $.macro_declaration,
-      $.use_statement,
-      $.block_phaser,
-      $.type_signature,
-      $.mut_declaration,
-      $.assignment,
-      $.mut_assignment,
-      $._expression,
+    comment: _ => token(seq(';', /.*/)),
+
+    discard: $ => choice(
+      seq('#_', repeat('\n'), $._discard_form),
+      seq('#_', repeat('\n'), $.discard, repeat('\n'), $._discard_form),
+    ),
+
+    _discard_form: $ => choice(
+      $.identifier,
+      $.keyword,
+      $.boolean,
+      $.number,
+      $.multiline_string,
+      $.string,
+      $.multiline_single_string,
+      $.single_string,
+      $.regex_literal,
+      $.field_section,
+      $.nominal_record_literal,
+      $.label,
+      $.list_literal,
+      $.set_literal,
+      $.namespaced_map_literal,
+      $.map_literal,
+      $.tuple_or_group,
+      $.block,
+      seq(choice('-', '+', '..', '@'), $._discard_form),
+    ),
+
+    _statement: $ => seq(
+      choice(
+        $.discard,
+        $.pub_declaration,
+        $.type_declaration,
+        $.record_declaration,
+        $.grammar_declaration,
+        $.trait_declaration,
+        $.impl_declaration,
+        $.effect_declaration,
+        $.macro_declaration,
+        $.use_statement,
+        $.block_phaser,
+        $.type_signature,
+        $.mut_declaration,
+        $.assignment,
+        $.mut_assignment,
+        $._expression,
+      ),
+      repeat('\n'),
     ),
 
     pub_declaration: $ => choice(
-      seq('@pub', '{', repeat(seq($.use_item, optional(','))), '}'),
+      seq('@pub', '{', repeat(choice('\n', seq($.use_item, optional(',')))), '}'),
       seq('@pub', $.use_statement),
     ),
 
     block_phaser: $ => choice(
-      seq('on-restart', 'do', repeat($.match_arm), 'end'),
-      seq(choice('on-raise', 'on-warn'), optional($.identifier), 'do', repeat($.match_arm), 'end'),
-      seq('on-effect', optional($.identifier), 'do', repeat($.handle_arm), 'end'),
+      seq('on-restart', 'do', repeat(choice('\n', $.match_arm)), 'end'),
+      seq(choice('on-raise', 'on-warn'), optional($.identifier), 'do', repeat(choice('\n', $.match_arm)), 'end'),
+      seq('on-effect', optional($.identifier), 'do', repeat(choice('\n', $.handle_arm)), 'end'),
     ),
 
     type_declaration: $ => seq(
@@ -55,6 +119,7 @@ module.exports = grammar({
       $.label,
       repeat($.identifier),
       '=',
+      repeat('\n'),
       $._type_body,
     ),
 
@@ -65,7 +130,7 @@ module.exports = grammar({
       repeat($.identifier),
       '=',
       '{',
-      repeat(seq($.identifier, '::', $._type_expr, optional(','))),
+      repeat(choice('\n', seq($.identifier, '::', $._type_expr, optional(',')))),
       '}',
       optional(seq('where', $._expression)),
     ),
@@ -75,17 +140,39 @@ module.exports = grammar({
       optional($.label),
       'do',
       repeat(choice(
+        '\n',
+        $.discard,
         seq('include', $.label),
         seq(
+          optional(choice('proto', 'multi')),
           choice('token', 'rule', 'regex'),
-          repeat(seq(':', /[a-z]+/)),
+          repeat($.grammar_adverb),
           $.identifier,
-          '{',
-          repeat(choice(/\\./, /[^{}\\]+/)),
-          '}',
+          optional($.grammar_sym),
+          $.grammar_rule_body,
         ),
       )),
       'end',
+    ),
+
+    grammar_adverb: _ => token.immediate(seq(':', /[a-zA-Z]+/)),
+
+    grammar_sym: _ => token.immediate(seq(':sym<', /[^>]+/, '>')),
+
+    grammar_rule_body: $ => seq(
+      '{',
+      repeat(choice(
+        '\n',
+        $.comment,
+        $.grammar_rule_body,
+        /\\./,
+        /'(?:\\.|[^'\\])*'/,
+        /"(?:\\.|[^"\\])*"/,
+        /<-?\[[^\]]*\]>/,
+        /[^{}\\"';<\n]+/,
+        /</,
+      )),
+      '}',
     ),
 
     _type_body: $ => choice(
@@ -96,7 +183,7 @@ module.exports = grammar({
     trait_declaration: $ => seq(
       'trait',
       $.label,
-      $.identifier,
+      repeat1($.identifier),
       optional(seq('can', $.identifier)),
       optional('='),
       $.block,
@@ -127,6 +214,7 @@ module.exports = grammar({
       'macro',
       $.identifier,
       '=',
+      repeat('\n'),
       $._expression,
     ),
 
@@ -139,10 +227,12 @@ module.exports = grammar({
 
     use_list: $ => seq(
       '{',
+      repeat('\n'),
       optional(choice(
         '..',
-        seq($.use_item, repeat(seq(',', $.use_item)), optional(',')),
+        seq($.use_item, repeat(seq(optional(','), repeat('\n'), $.use_item)), optional(',')),
       )),
+      repeat('\n'),
       '}',
     ),
 
@@ -153,16 +243,17 @@ module.exports = grammar({
 
     type_signature: $ => seq($.identifier, '::', $._type_expr),
 
-    mut_declaration: $ => seq('mut', $.pattern, '=', $._expression),
+    mut_declaration: $ => seq('mut', $.pattern, '=', repeat('\n'), $._expression),
 
-    assignment: $ => seq(
+    assignment: $ => prec.right(0, seq(
       $.pattern,
       optional(seq('::', $._type_expr)),
       '=',
+      repeat('\n'),
       $._expression,
-    ),
+    )),
 
-    mut_assignment: $ => seq($.identifier, ':=', $._expression),
+    mut_assignment: $ => prec.right(0, seq($.identifier, ':=', repeat('\n'), $._expression)),
 
     _expression: $ => choice(
       $.lambda,
@@ -186,16 +277,20 @@ module.exports = grammar({
       $._primary_expression,
     ),
 
-    lambda: $ => prec.right(1, seq($.pattern, '->', $._expression)),
+    lambda: $ => prec.dynamic(2, prec.right(1, seq(repeat1($.pattern), '->', repeat('\n'), $._expression))),
 
-    thunk: $ => prec.right(1, seq('->', $._expression)),
+    thunk: $ => prec.right(1, seq('->', repeat('\n'), $._expression)),
 
     if_expression: $ => prec.right(2, seq(
       'if',
       $._expression,
+      repeat('\n'),
       'then',
+      repeat('\n'),
       $._expression,
+      repeat('\n'),
       'else',
+      repeat('\n'),
       $._expression,
     )),
 
@@ -209,7 +304,7 @@ module.exports = grammar({
       'match',
       optional($._expression),
       'do',
-      repeat($.match_arm),
+      repeat(choice('\n', $.match_arm)),
       'end',
     ),
 
@@ -218,6 +313,7 @@ module.exports = grammar({
       $.pattern,
       optional(seq('if', $._expression)),
       '->',
+      repeat('\n'),
       $._expression,
     ),
 
@@ -227,7 +323,7 @@ module.exports = grammar({
       'with',
       optional($.identifier),
       'do',
-      repeat($.handle_arm),
+      repeat(choice('\n', $.handle_arm)),
       'end',
     ),
 
@@ -235,7 +331,7 @@ module.exports = grammar({
       'handler',
       optional($.identifier),
       'do',
-      repeat($.handle_arm),
+      repeat(choice('\n', $.handle_arm)),
       'end',
     ),
 
@@ -246,6 +342,7 @@ module.exports = grammar({
       optional($.pattern),
       optional(seq('if', $._expression)),
       '->',
+      repeat('\n'),
       $._expression,
     ),
 
@@ -254,13 +351,23 @@ module.exports = grammar({
       $._expression,
       'with',
       'do',
-      repeat($.match_arm),
+      repeat(choice('\n', $.match_arm)),
       'end',
     ),
 
     module_expression: $ => seq('mod', $.block),
 
-    quote_expression: $ => seq('quote', choice($.block, $.map_literal, $.tuple_or_group, $.list_literal)),
+    quote_expression: $ => seq(
+      'quote',
+      choice(
+        $.block,
+        $.map_literal,
+        $.namespaced_map_literal,
+        $.set_literal,
+        $.tuple_or_group,
+        $.list_literal,
+      ),
+    ),
 
     raise_expression: $ => prec.right(3, seq('raise', $._expression)),
 
@@ -268,20 +375,28 @@ module.exports = grammar({
 
     defer_expression: $ => prec.right(3, seq('defer', $._expression)),
 
-    pipeline_expression: $ => prec.left(4, seq($._expression, '|>', $._expression)),
+    pipeline_expression: $ => prec.left(4, seq($._expression, choice('|>', token(seq(repeat1(/[ \t]*\r?\n[ \t]*/), '|>'))), repeat('\n'), $._expression)),
 
     binary_expression: $ => choice(
-      prec.left(5, seq($._expression, choice('or', 'and'), $._expression)),
-      prec.left(6, seq($._expression, choice('==', '!=', '<', '<=', '>', '>='), $._expression)),
-      prec.left(7, seq($._expression, choice('+', '-', '~'), $._expression)),
-      prec.left(8, seq($._expression, choice('*', '/', '%'), $._expression)),
+      prec.left(5, seq($._expression, 'or', repeat('\n'), $._expression)),
+      prec.left(6, seq($._expression, 'and', repeat('\n'), $._expression)),
+      prec.left(7, seq($._expression, choice('==', '!=', '<', '<=', '>', '>=', '~~'), repeat('\n'), $._expression)),
+      prec.left(8, seq($._expression, choice('+', '-', '~', '++'), repeat('\n'), $._expression)),
+      prec.left(9, seq($._expression, choice('*', '/', '%'), repeat('\n'), $._expression)),
+      prec.right(10, seq($._expression, '**', repeat('\n'), $._expression)),
     ),
 
-    unary_expression: $ => prec(9, seq(choice('-', 'not'), $._expression)),
+    unary_expression: $ => prec(12, seq(
+      choice('-', '+'),
+      choice($.unary_expression, $.field_expression, $._primary_expression),
+    )),
 
-    call_expression: $ => prec.left(10, seq($._expression, $._primary_expression)),
+    call_expression: $ => prec.left(11, seq(
+      $._expression,
+      $._primary_expression,
+    )),
 
-    field_expression: $ => prec.left(11, seq($._expression, '.', $.identifier)),
+    field_expression: $ => prec.left(12, seq($._expression, '.', $.identifier)),
 
     field_section: $ => seq('.', $.identifier, repeat(seq('.', $.identifier))),
 
@@ -293,50 +408,89 @@ module.exports = grammar({
       $.field_section,
       $.boolean,
       $.number,
+      $.multiline_string,
       $.string,
+      $.multiline_single_string,
       $.single_string,
-      $.backtick_command,
       $.regex_literal,
       $.list_literal,
       $.set_literal,
+      $.namespaced_map_literal,
       $.map_literal,
       $.tuple_or_group,
       $.block,
     ),
 
-    block: $ => seq('do', repeat($._statement), 'end'),
+    block: $ => seq('do', repeat(choice('\n', $._statement)), 'end'),
 
     tuple_or_group: $ => seq(
       '(',
-      optional(seq($._expression, repeat(seq(',', $._expression)), optional(','))),
+      repeat('\n'),
+      optional(seq(
+        repeat(choice('\n', $.discard)),
+        $._expression,
+        repeat(seq(optional(','), repeat(choice('\n', $.discard)), $._expression)),
+        repeat(choice('\n', $.discard)),
+        optional(','),
+      )),
+      repeat('\n'),
       ')',
     ),
 
     list_literal: $ => seq(
       '[',
-      repeat(seq($._expression, optional(','))),
+      repeat(choice(
+        '\n',
+        seq($.discard, optional(',')),
+        seq(optional('..'), $._expression, optional(',')),
+      )),
       ']',
     ),
 
     set_literal: $ => seq(
       '#{',
-      optional(seq('..', $._expression, optional(','))),
-      repeat(seq($._expression, optional(','))),
+      repeat(choice(
+        '\n',
+        seq($.discard, optional(',')),
+        seq(optional('..'), $._expression, optional(',')),
+      )),
       '}',
     ),
 
+    namespaced_map_literal: $ => seq(
+      $.map_namespace_open,
+      repeat(choice(
+        '\n',
+        seq($.discard, optional(',')),
+        seq('..', $._expression, optional(',')),
+        seq($._expression, $._expression, optional(',')),
+      )),
+      '}',
+    ),
+
+    map_namespace_open: _ => token(seq(
+      '#:',
+      /[a-zA-Z_][a-zA-Z0-9_-]*(?:\.[a-zA-Z_][a-zA-Z0-9_-]*)*/,
+      '{',
+    )),
+
     map_literal: $ => seq(
       '{',
-      optional(seq('..', $._expression, optional(','))),
-      repeat(seq($._expression, $._expression, optional(','))),
+      repeat(choice(
+        '\n',
+        seq($.discard, optional(',')),
+        seq('..', $._expression, optional(',')),
+        seq($._expression, $._expression, optional(',')),
+      )),
       '}',
     ),
 
     nominal_record_literal: $ => seq(
       $.label,
       '{',
+      repeat('\n'),
       optional(seq('..', $._expression, optional(','))),
-      repeat(seq($.record_field, optional(','))),
+      repeat(choice('\n', seq($.discard, optional(',')), seq($.record_field, optional(',')))),
       '}',
     ),
 
@@ -347,22 +501,29 @@ module.exports = grammar({
       $.identifier,
       $.keyword,
       $.boolean,
+      seq(choice('-', '+'), $.number),
       $.number,
       $.string,
       $.single_string,
       prec.left(2, seq($.pattern, 'as', $.identifier)),
-      seq($.label, '{', repeat(seq($.identifier, optional(seq('=', $.pattern)), optional(','))), optional('..'), '}'),
+      seq($.label, '{', repeat(choice('\n', seq($.identifier, optional(seq('=', $.pattern)), optional(',')))), optional('..'), repeat('\n'), '}'),
       seq($.label, optional($.pattern)),
-      seq('(', optional(seq($.pattern, repeat(seq(',', $.pattern)))), ')'),
-      seq('[', optional(seq($.pattern, repeat(seq(',', $.pattern)), optional(seq('..', $.pattern)))), ']'),
+      seq('(', repeat('\n'), sep($.pattern), repeat('\n'), ')'),
+      seq('[', repeat('\n'), optional(seq($.pattern, repeat(seq(',', repeat('\n'), $.pattern)), optional(seq(',', repeat('\n'), '..', $.pattern)), optional(','))), repeat('\n'), ']'),
     ),
 
     _type_expr: $ => choice(
+      $.type_constraint,
       $.type_function,
       $.type_union,
       $.type_intersection,
+      $.type_application,
       $.type_primary,
     ),
+
+    type_constraint: $ => prec.right(0, seq($._type_expr, '=>', $._type_expr)),
+
+    type_application: $ => prec.left(4, seq($._type_expr, $.type_primary)),
 
     type_function: $ => prec.right(1, seq(
       $._type_expr,
@@ -388,14 +549,15 @@ module.exports = grammar({
       $.label,
       $.identifier,
       $.keyword,
+      $.boolean,
       $.single_string,
       $.number,
       seq('[', $._type_expr, ']'),
       seq('(', optional(seq($._type_expr, repeat(seq(',', $._type_expr)))), ')'),
-      seq('{', repeat(seq($.identifier, '::', $._type_expr, optional(','))), optional('..'), '}'),
+      seq('{', repeat(choice('\n', seq($.identifier, '::', $._type_expr, optional(',')))), optional('..'), repeat('\n'), '}'),
     ),
 
-    boolean: _ => choice('True', 'False'),
+    boolean: _ => choice('true', 'false'),
 
     keyword: _ => token(seq(':', /[a-zA-Z_][a-zA-Z0-9_.-]*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)?/)),
 
@@ -406,6 +568,19 @@ module.exports = grammar({
       /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?/,
       /[0-9][0-9_]*/,
     )),
+
+    multiline_string: $ => seq(
+      '"""',
+      repeat(choice(
+        $.string_interpolation,
+        /\\./,
+        /[^"\\$]+/,
+        /"[^"]/,
+        /""[^"]/,
+        /\$[^{"]/,
+      )),
+      '"""',
+    ),
 
     string: $ => seq(
       '"',
@@ -418,24 +593,30 @@ module.exports = grammar({
       '"',
     ),
 
-    string_interpolation: $ => seq('${', $._expression, '}'),
+    string_interpolation: $ => choice(
+      seq('${=', $._expression, '=}'),
+      seq('${', $._expression, '}'),
+    ),
+
+    multiline_single_string: _ => token(seq(
+      "'''",
+      repeat(choice(/[^']+/, /'[^']/, /''[^']/)),
+      "'''",
+    )),
 
     single_string: _ => token(seq("'", repeat(choice(/\\./, /[^'\\]/)), "'")),
 
-    backtick_command: $ => seq(
-      '`',
-      repeat(choice(
-        $.string_interpolation,
-        /\\./,
-        /[^`\\$]+/,
-        /\$[^{`]/,
-      )),
-      '`',
-    ),
-
     regex_literal: _ => token(seq(
       '/',
-      repeat1(choice(/\\./, /[^/\\]/)),
+      repeat1(choice(
+        /\\./,
+        /'(?:\\.|[^'\\])*'/,
+        /"(?:\\.|[^"\\])*"/,
+        /<-?\[[^\]]*\]>/,
+        /;[^/\n]*/,
+        /[^/\\"';<\n]/,
+        /</,
+      )),
       '/',
     )),
 

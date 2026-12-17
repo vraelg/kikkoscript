@@ -27,9 +27,9 @@ record Transformed-Config = {
 
 tier-replicas :: [&] ('prod' -> 3) ('staging' -> 2) ('dev' -> 1)
 tier-replicas = match do
-    | 'prod'    -> 3
+    | 'prod' -> 3
     | 'staging' -> 2
-    | 'dev'     -> 1
+    | 'dev' -> 1
 end
 
 parse-csv-rows = raw -> do
@@ -46,7 +46,7 @@ build-service = row -> match row do
     | [name, raw-host, raw-port] -> do
         host :: Host-Name = raw-host
         port :: Port = match parse-int raw-port do
-            | Ok p  -> p
+            | Ok p -> p
             | Err _ -> raise :config/invalid-port raw-port
         end
         Service-Spec { name = name, host = host, port = port }
@@ -66,17 +66,17 @@ service-to-nix = replicas svc ->
 
 render-config = raw-csv base-json -> do
     base = match parse base-json do
-        | Ok j  -> j
+        | Ok j -> j
         | Err e -> raise :config/bad-base-json e
     end
     env-name = match get-field "env" base |> option-and-then as-string do
         | Some s -> s
-        | None   -> "dev"
+        | None -> "dev"
     end
     replicas :: Int = match env-name do
-        | 'prod'    -> tier-replicas 'prod'
+        | 'prod' -> tier-replicas 'prod'
         | 'staging' -> tier-replicas 'staging'
-        | _         -> tier-replicas 'dev'
+        | _ -> tier-replicas 'dev'
     end
     svcs = parse-csv-rows raw-csv |> map build-service
     json-doc = Json-Obj {

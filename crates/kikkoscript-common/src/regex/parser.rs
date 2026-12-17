@@ -50,7 +50,7 @@ impl<'a> RxParser<'a> {
                     break;
                 }
             }
-            if self.peek() == Some('#') {
+            if self.peek() == Some(';') {
                 while let Some(c) = self.bump() {
                     if c == '\n' {
                         break;

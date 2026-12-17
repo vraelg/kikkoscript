@@ -440,7 +440,7 @@ pub struct ModuleInterface {
     /// Standalone value/function schemes (quantified vars preserved with
     /// `trait_bounds`; unquantified free vars shared across this module's exports).
     pub value_schemes: BTreeMap<String, Scheme>,
-    /// Constraint kinds (`Addable`, `Numeric`, `Fractional`) for any unquantified
+    /// Constraint kinds (`Seq`, `Numeric`, `Fractional`) for any unquantified
     /// module-shared free type variables referenced in `value_schemes`.
     pub(crate) free_var_kinds: BTreeMap<TyVarId, VarKind>,
     /// Homogeneity constraints for any unquantified module-shared free field row vars.
@@ -495,6 +495,10 @@ impl ModuleInterface {
         if !self.trait_exports.traits.is_empty()
             || !self.trait_exports.impls.is_empty()
             || !self.trait_exports.contracts.is_empty()
+            || self
+                .value_schemes
+                .values()
+                .any(|sch| !sch.trait_bounds.is_empty())
             || self.type_exports.values().any(|(td, _)| match td {
                 PortableTypeDef::Contract { .. } => true,
                 PortableTypeDef::Record(r) => r.contract_field_name.is_some(),

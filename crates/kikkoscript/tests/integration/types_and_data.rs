@@ -93,21 +93,21 @@ fn hm_type_inference_polymorphism_and_constrained_operators() {
     use kikkoscript::{compile_checked, typecheck};
 
     // 1. Polymorphic functions, direct recursion, mutual recursion, and
-    //    constrained `Add` / `Num` operators all infer cleanly without annotations.
+    //    constrained `Num` operators all infer cleanly without annotations.
     let src = r#"
 id = x -> x
 add = (a, b) -> a + b
 sq = x -> x * x
 fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
-even = n -> if n == 0 then True else odd (n - 1)
-odd  = n -> if n == 0 then False else even (n - 1)
+even = n -> if n == 0 then true else odd (n - 1)
+odd  = n -> if n == 0 then false else even (n - 1)
 
 (
     id 1,
     id "hi",
     add (1, 2),
-    add ("a", "b"),
-    add ([1], [2]),
+    "a" ~ "b",
+    [1] ++ [2],
     sq 5,
     sq 2.5,
     fib 6,
@@ -139,7 +139,7 @@ odd  = n -> if n == 0 then False else even (n - 1)
     // Constrained operator schemes pretty-print cleanly.
     assert_eq!(
         typecheck(Source::source("(a, b) -> a + b")).unwrap().to_string(),
-        "Add a => (a, a) -> a"
+        "Num a => (a, a) -> a"
     );
     assert_eq!(
         typecheck(Source::source("x -> x * x")).unwrap().to_string(),
@@ -148,10 +148,11 @@ odd  = n -> if n == 0 then False else even (n - 1)
 
     // 2. Static type errors caught BEFORE execution
     assert!(typecheck(Source::source("1 + \"hi\"")).is_err());
-    assert!(typecheck(Source::source("True + False")).is_err());
+    assert!(typecheck(Source::source("true + false")).is_err());
+    assert!(typecheck(Source::source("\"a\" + \"b\"")).is_err());
     assert!(typecheck(Source::source("\"a\" - \"b\"")).is_err());
     assert!(typecheck(Source::source("if 123 then 1 else 2")).is_err());
-    assert!(typecheck(Source::source("if True then 1 else \"no\"")).is_err());
+    assert!(typecheck(Source::source("if true then 1 else \"no\"")).is_err());
     assert!(typecheck(Source::source("(1, 2) == (1, 2, 3)")).is_err());
 
     // 3. Occurs check catches unguarded infinite type (`x -> x x`)
@@ -198,11 +199,11 @@ end
 opts = [Some 1, None]
 
 (
-    get-x (Point-Extra { x = 10, y = 20, extra = True }),
+    get-x (Point-Extra { x = 10, y = 20, extra = true }),
     get-x (Open-Other { x = "open", other = 99 }),
     m.id 42,
     m.id "poly",
-    id True,
+    id true,
     id [1, 2],
     describe (Not-Found (Not-Found-Info { item-id = 404, url = "/x" })),
     describe (Ok-Result 200),
@@ -529,7 +530,7 @@ record User-Info = { name :: String, age :: Int, active :: Bool }
 record Point = { x :: Int, y :: Int }
 
 ; Open structural record annotation `{ name :: String, .. }` accepts extra fields.
-greet = (user :: { name :: String, .. }) -> "Hi, " + user.name
+greet = (user :: { name :: String, .. }) -> "Hi, " ~ user.name
 
 ; Exact closed record annotation `{ x :: Int, y :: Int }`
 origin :: { x :: Int, y :: Int } = Point { x = 0, y = 0 }
@@ -552,7 +553,7 @@ end
     answer,
     counter,
     swap-pair (1, "ok"),
-    greet (User-Info { name = "Ada", age = 36, active = True }),
+    greet (User-Info { name = "Ada", age = 36, active = true }),
     origin.x,
     apply-twice (n -> n + 3, 10),
     safe-run (() -> first []),
@@ -596,9 +597,13 @@ end
         "record Extra-Rec = { x :: Int, extra :: Int }\nr :: { x :: Int, .. } = Extra-Rec { x = 1, extra = 2 }\nr.x"
     ))
     .is_ok());
-    // Type annotation restricting `Add a` to `Int` rejects `String`
+    // Type annotation restricting `Num a` to `Int` rejects `String` and `Rat`
     assert!(typecheck(Source::source(
         "add-ints = (a :: Int, b :: Int) -> a + b\nadd-ints (\"a\", \"b\")"
+    ))
+    .is_err());
+    assert!(typecheck(Source::source(
+        "add-ints = (a :: Int, b :: Int) -> a + b\nadd-ints (1.5, 2.5)"
     ))
     .is_err());
     // Prelude assertion helpers also type-check cleanly
@@ -613,7 +618,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
     };
 
     // 1. Static bytecode proof: dead last-use locals emit `Opcode::Move`
-    let dead_append = compile(Source::source("xs = [1, 2]\nxs + [3]")).unwrap();
+    let dead_append = compile(Source::source("xs = [1, 2]\nxs ++ [3]")).unwrap();
     assert!(dead_append.lambda.verify());
     assert_eq!(dead_append.lambda.count_opcode(Opcode::Move), 1);
     assert_eq!(dead_append.lambda.count_opcode(Opcode::Load), 0);
@@ -624,7 +629,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
 
     // 2. Aliasing safety proof: live `xs` uses `Load` first, `Move` at final read;
     //    immutable value semantics are 100% preserved.
-    let aliased = compile(Source::source("xs = [1, 2]\nys = xs + [3]\n(xs, ys)")).unwrap();
+    let aliased = compile(Source::source("xs = [1, 2]\nys = xs ++ [3]\n(xs, ys)")).unwrap();
     assert!(aliased.lambda.verify());
     assert_eq!(aliased.lambda.count_opcode(Opcode::Load), 1); // first `xs`
     assert_eq!(aliased.lambda.count_opcode(Opcode::Move), 2); // final `xs` and `ys`
@@ -637,7 +642,7 @@ fn vaporization_last_use_moves_fbip_and_record_updates() {
     );
 
     // 3. Captured locals are NEVER moved (always `Load`)
-    let captured = compile(Source::source("xs = [1, 2]\nf = () -> xs\n(xs + [3], f ())")).unwrap();
+    let captured = compile(Source::source("xs = [1, 2]\nf = () -> xs\n(xs ++ [3], f ())")).unwrap();
     assert!(captured.lambda.verify());
     assert_eq!(
         run(captured).unwrap(),
@@ -658,8 +663,8 @@ user = User { name = "Ada", age = 36 }
 older = User { ..user, age = user.age + 1 }
 
 ; Aliased record update preserves original immutably (CoW copy)
-cfg = Server-Cfg { host = "localhost", port = 8080, tls = False }
-prod = Server-Cfg { ..cfg, port = 443, tls = True }
+cfg = Server-Cfg { host = "localhost", port = 8080, tls = false }
+prod = Server-Cfg { ..cfg, port = 443, tls = true }
 
 ; Branch liveness: `xs` moved in BOTH branches when dead after `if`,
 ; and preserved in BOTH branches when live after `if`.
@@ -671,10 +676,10 @@ end
 
 ; `mut` kill-set Vaporization: each `:=` kills previous `s`, moving `s` in-place.
 mut s = "kikko"
-s := s + "-"
-s := s + "script"
+s := s ~ "-"
+s := s ~ "script"
 
-(older, cfg.port, prod.port, prod.tls, pick (True, [0]), keep (False, [0]), s)
+(older, cfg.port, prod.port, prod.tls, pick (true, [0]), keep (false, [0]), s)
 "#;
     let (rec_closure, rec_ty) =
         compile_checked(Source::source(rec_src)).expect("record update program must type-check");
@@ -816,7 +821,7 @@ sample-tree = Branch [Leaf 10, Branch leaves]
 doubled-tree = tree-map (n -> n * 2) sample-tree
 
 sample-json = J-Obj [
-    ("ok", J-Bool True),
+    ("ok", J-Bool true),
     ("items", J-Arr [J-Null, J-Int 7, J-Str "hi"]),
 ]
 
@@ -863,11 +868,11 @@ sample-json = J-Obj [
     );
 
     // 2. Compile-time exhaustiveness checks with concrete counterexamples:
-    let bool_err = typecheck(Source::source("match True do | True -> 1 end"))
-        .expect_err("missing False arm must fail");
+    let bool_err = typecheck(Source::source("match true do | true -> 1 end"))
+        .expect_err("missing false arm must fail");
     assert!(
         bool_err.to_string().contains("Non-exhaustive match")
-            && bool_err.to_string().contains("False"),
+            && bool_err.to_string().contains("false"),
         "got:\n{}",
         bool_err
     );
@@ -884,11 +889,11 @@ sample-json = J-Obj [
     );
 
     let nested_adt_err = typecheck(Source::source(
-        "type Tree a = | Leaf a | Branch [Tree a]\nf = t -> match t do | Leaf True -> 1 | Branch _ -> 0 end\n",
+        "type Tree a = | Leaf a | Branch [Tree a]\nf = t -> match t do | Leaf true -> 1 | Branch _ -> 0 end\n",
     ))
-    .expect_err("missing Leaf False must fail");
+    .expect_err("missing Leaf false must fail");
     assert!(
-        nested_adt_err.to_string().contains("Leaf False"),
+        nested_adt_err.to_string().contains("Leaf false"),
         "got:\n{}",
         nested_adt_err
     );
@@ -902,21 +907,21 @@ sample-json = J-Obj [
     );
 
     let tuple_err = typecheck(Source::source(
-        "f = p -> match p do | (True, True) -> 1 | (True, False) -> 2 | (False, False) -> 3 end",
+        "f = p -> match p do | (true, true) -> 1 | (true, false) -> 2 | (false, false) -> 3 end",
     ))
-    .expect_err("missing (False, True) must fail");
+    .expect_err("missing (false, true) must fail");
     assert!(
-        tuple_err.to_string().contains("(False, True)"),
+        tuple_err.to_string().contains("(false, true)"),
         "got:\n{}",
         tuple_err
     );
 
     let rec_err = typecheck(Source::source(
-        "record Status = { ok :: Bool }\nf = r -> match r do | Status { ok = True } -> 1 end",
+        "record Status = { ok :: Bool }\nf = r -> match r do | Status { ok = true } -> 1 end",
     ))
-    .expect_err("missing { ok = False } must fail");
+    .expect_err("missing { ok = false } must fail");
     assert!(
-        rec_err.to_string().contains("{ ok = False }"),
+        rec_err.to_string().contains("{ ok = false }"),
         "got:\n{}",
         rec_err
     );
@@ -932,7 +937,7 @@ sample-json = J-Obj [
     // 3. Compile-time redundancy / unreachable arm checks:
     for (label, bad_src) in [
         ("arm after wildcard", "match 5 do | _ -> 1 | 5 -> 2 end"),
-        ("duplicate Bool", "match True do | True -> 1 | True -> 2 | False -> 3 end"),
+        ("duplicate Bool", "match true do | true -> 1 | true -> 2 | false -> 3 end"),
         ("duplicate Int literal", "match 1 do | 1 -> \"a\" | 1 -> \"b\" | _ -> \"c\" end"),
         (
             "narrow list after cons",
@@ -1196,8 +1201,8 @@ fn static_traits_dictionary_elaboration_coherence_lifecycle_and_record_dicts() {
     let src = r#"
 ; Option A: explicit plain record-of-functions dictionary (zero magic)
 record Int-Renderer = { render :: Int -> String }
-render-with = (dict, x) -> "<" + dict.render x + ">"
-int-renderer = Int-Renderer { render = n -> "raw:" + to-string n }
+render-with = (dict, x) -> "<" ~ dict.render x ~ ">"
+int-renderer = Int-Renderer { render = n -> "raw:" ~ to-string n }
 opt-a = render-with (int-renderer, 7)
 
 ; Option B: static single-parameter traits + constrained impls
@@ -1211,11 +1216,11 @@ fmt-mod = mod do
     end
 
     impl Describe Int = do
-        describe = n -> "Int(" + to-string n + ")"
+        describe = n -> "Int(" ~ to-string n ~ ")"
     end
 
     impl Describe String = do
-        describe = s -> "Str(" + s + ")"
+        describe = s -> "Str(" ~ s ~ ")"
     end
 
     shout-mod = x -> str-upper (describe x)
@@ -1230,36 +1235,36 @@ end
 
 ; Constrained impl for lists
 impl Describe a => Describe [a] = do
-    describe = xs -> "[" + str-join ", " (map describe xs) + "]"
+    describe = xs -> "[" ~ str-join ", " (map describe xs) ~ "]"
 end
 
 ; Recursive constrained impl over a parametric ADT
 impl Describe a => Describe (Tree a) = do
     describe = node -> match node do
-        | Leaf v -> "Leaf(" + describe v + ")"
-        | Branch kids -> "Branch[" + str-join ", " (map describe kids) + "]"
+        | Leaf v -> "Leaf(" ~ describe v ~ ")"
+        | Branch kids -> "Branch[" ~ str-join ", " (map describe kids) ~ "]"
     end
 end
 
 ; Multi-constraint impl over tuples
 impl (Describe a, Describe b) => Describe (a, b) = do
-    describe = (x, y) -> "(" + describe x + ", " + describe y + ")"
+    describe = (x, y) -> "(" ~ describe x ~ ", " ~ describe y ~ ")"
 end
 
 ; Explicit constrained type annotation
-banner :: (Describe a => a -> String) = x -> "<<" + describe x + ">>"
+banner :: (Describe a => a -> String) = x -> "<<" ~ describe x ~ ">>"
 
 ; Inferred constrained function with context reduction (`Describe [a]` -> `Describe a`)
 wrap-desc = x -> describe [x]
 
 ; Directly self-recursive constrained polymorphic function
 repeat-desc = (n, x) ->
-    if n <= 1 then describe x else describe x + "|" + repeat-desc (n - 1, x)
+    if n <= 1 then describe x else describe x ~ "|" ~ repeat-desc (n - 1, x)
 
 ; Nested constrained function referencing both outer and inner dictionaries
 outer-inner = x -> do
-    inner = y -> describe x + ":" + describe y
-    inner True
+    inner = y -> describe x ~ ":" ~ describe y
+    inner true
 end
 
 tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
@@ -1268,7 +1273,7 @@ tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
     opt-a,
     describe 42,
     describe "kikko",
-    describe True,
+    describe true,
     describe tree,
     describe (1, "ok"),
     map describe [1, 2],
@@ -1288,7 +1293,7 @@ tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
             Data::String("<raw:7>".into()),
             Data::String("Int(42)".into()),
             Data::String("Str(kikko)".into()),
-            Data::String("True".into()),
+            Data::String("true".into()),
             Data::String(
                 "Branch[Leaf(Int(1)), Branch[Leaf(Int(2)), Leaf(Int(3))]]".into()
             ),
@@ -1301,7 +1306,7 @@ tree = Branch [Leaf 1, Branch [Leaf 2, Leaf 3]]
             Data::String("<<Int(9)>>".into()),
             Data::String("[Str(z)]".into()),
             Data::String("Int(5)|Int(5)|Int(5)".into()),
-            Data::String("Int(42):True".into()),
+            Data::String("Int(42):true".into()),
         ])
     );
 
@@ -1324,24 +1329,24 @@ end
 
 impl Lifecycle Db-Pool = do
     start = Db-Pool cfg -> do
-        Write ("start:db:" + cfg.url + ",")
-        Db-Pool (Db-Cfg { ..cfg, connected = True })
+        Write ("start:db:" ~ cfg.url ~ ",")
+        Db-Pool (Db-Cfg { ..cfg, connected = true })
     end
-    stop = Db-Pool cfg -> Write ("stop:db:" + cfg.url + ",")
+    stop = Db-Pool cfg -> Write ("stop:db:" ~ cfg.url ~ ",")
 end
 
 impl Lifecycle Http-Server = do
     start = Http-Server cfg -> do
-        Write ("start:http:" + to-string cfg.port + ",")
-        Http-Server (Http-Cfg { ..cfg, listening = True })
+        Write ("start:http:" ~ to-string cfg.port ~ ",")
+        Http-Server (Http-Cfg { ..cfg, listening = true })
     end
-    stop = Http-Server cfg -> Write ("stop:http:" + to-string cfg.port + ",")
+    stop = Http-Server cfg -> Write ("stop:http:" ~ to-string cfg.port ~ ",")
 end
 
 boot = () -> do
-    db = start (Db-Pool (Db-Cfg { url = "pg://local", connected = False }))
+    db = start (Db-Pool (Db-Cfg { url = "pg://local", connected = false }))
     defer (stop db)
-    srv = start (Http-Server (Http-Cfg { port = 8080, listening = False }))
+    srv = start (Http-Server (Http-Cfg { port = 8080, listening = false }))
     defer (stop srv)
     match srv do
         | Http-Server cfg -> cfg.port
@@ -1423,7 +1428,7 @@ boot ()
         .eval_str("trait Render a = do render :: a -> String end")
         .unwrap();
     session
-        .eval_str("impl Render Int = do render = n -> \"#\" + to-string n end")
+        .eval_str("impl Render Int = do render = n -> \"#\" ~ to-string n end")
         .unwrap();
     assert_eq!(
         session.eval_str("render 7").unwrap(),
@@ -1435,7 +1440,7 @@ boot ()
             .is_err(),
         "duplicate impl across Session prompts must be rejected by coherence"
     );
-    session.eval_str("wrap = x -> \"[\" + render x + \"]\"").unwrap();
+    session.eval_str("wrap = x -> \"[\" ~ render x ~ \"]\"").unwrap();
     assert_eq!(
         session.eval_str("wrap 42").unwrap(),
         Data::String("[#42]".into())
@@ -1580,10 +1585,10 @@ zero-recovered = handle (rat 1 0) with do
     | raise :std/zero-div _ -> rat-from-int 0
 end
 
-; 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `+`
+; 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `++`
 hdr :: Bytes = bytes-write-u32-be 0x12345678
 body = bytes-from-str "hi"
-frame = hdr + body
+frame = hdr ++ body
 u32-back = bytes-read-u32-be 0 frame
 u64-buf = bytes-write-u64-be 9876543210123
 u64-back = bytes-read-u64-be 0 u64-buf
@@ -1747,19 +1752,19 @@ end
         ])
     );
 
-    // 3. Shared DAG `to-string` bomb halts cleanly at the memory budget instead of OOMing.
+    // 3. Shared DAG `inspect` bomb halts cleanly at the memory budget instead of OOMing.
     let dag_bomb = r#"
 type Tree =
     | Leaf String
     | Node (Tree, Tree)
 dup = (n, x) -> if n == 0 then x else dup (n - 1, Node (x, x))
 boom = dup (30, Leaf "abcdef")
-to-string boom
+inspect boom
 "#;
     let mut strict = Host::sandbox(100_000).with_memory_budget(4096);
     let err = strict
         .eval_str(dag_bomb)
-        .expect_err("to-string on 2^30 DAG must hit memory budget cleanly");
+        .expect_err("inspect on 2^30 DAG must hit memory budget cleanly");
     assert!(
         err.to_string().contains("Memory budget") || err.to_string().contains("Resource"),
         "expected Resource/Memory budget error, got: {}",
@@ -1784,7 +1789,7 @@ record Server-Cfg = {
 record Str-Port-Cfg = { host :: String, port :: String, workers :: Int }
 record Tagged = { tag :: String, id :: Int }
 
-with-tls = cfg -> Server-Cfg { ..cfg, tls = True, port = 443 }
+with-tls = cfg -> Server-Cfg { ..cfg, tls = true, port = 443 }
 with-metrics = cfg -> Server-Cfg { ..cfg, metrics = "/metrics" }
 with-firewall = cfg -> Server-Cfg { ..cfg, firewall = if cfg.tls then [cfg.port] else [80] }
 
@@ -1792,7 +1797,7 @@ base = Server-Cfg {
     host = "kikko.local",
     port = 80,
     workers = 4,
-    tls = False,
+    tls = false,
     metrics = "",
     firewall = [],
 }
@@ -1804,7 +1809,7 @@ str-cfg = retype-port base
 
 ; Conditional branch `if flag then Tagged { ..r, tag = "yes" } else r` requires `r :: Tagged`
 maybe-tag = (flag, r) -> if flag then Tagged { ..r, tag = "yes" } else r
-tagged = maybe-tag (True, Tagged { tag = "init", id = 1 })
+tagged = maybe-tag (true, Tagged { tag = "init", id = 1 })
 
 (final-cfg.host, final-cfg.port, final-cfg.tls, final-cfg.metrics, final-cfg.workers, final-cfg.firewall, str-cfg.port, str-cfg.host, tagged.tag, tagged.id)
 "#;
@@ -1837,7 +1842,7 @@ tagged = maybe-tag (True, Tagged { tag = "init", id = 1 })
 record Tagged = { tag :: String, id :: Int }
 record Id-Only = { id :: Int }
 maybe-tag = (flag, r) -> if flag then Tagged { ..r, tag = "yes" } else r
-maybe-tag (False, Id-Only { id = 1 })
+maybe-tag (false, Id-Only { id = 1 })
 "#
         ))
         .is_err(),
@@ -1859,7 +1864,7 @@ maybe-tag (False, Id-Only { id = 1 })
             "type Box a = | Box a\ntrait P a = do f :: a -> Int end\nimpl P (Box a) = do f = b -> match b do | Box v -> v + 1 end end",
         ),
         (
-            "impl (a, b) assuming Addable on rigid param",
+            "impl (a, b) assuming Num on rigid param",
             "trait P a = do f :: a -> a end\nimpl P (a, b) = do f = (x, y) -> (x + 1, y) end",
         ),
     ] {
@@ -1912,7 +1917,7 @@ impl Size (Box a) = do size-of = b -> match b do | Box _ -> 1 end end
             r#"
 f = v -> match v do
     | Some n -> n
-    | _ if False -> 0
+    | _ if false -> 0
 end
 f None
 "#
@@ -1972,8 +1977,8 @@ read-x = (f :: ({ x :: Int, .. } -> Int)) -> f (With-X { x = 10, extra = "ok" })
     // 7. Typed self-recursion & mutual recursion (unwrapping `Pattern::Typed` & `TypeAscribe`)
     let rec_src = r#"
 fact :: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)
-is-ev :: (Int -> Bool) = n -> if n == 0 then True else is-od (n - 1)
-is-od :: (Int -> Bool) = n -> if n == 0 then False else is-ev (n - 1)
+is-ev :: (Int -> Bool) = n -> if n == 0 then true else is-od (n - 1)
+is-od :: (Int -> Bool) = n -> if n == 0 then false else is-ev (n - 1)
 (fact 5, is-ev 6, is-od 5)
 "#;
     let (rec_closure, _) = compile_with_prelude_checked(Source::source(rec_src))
@@ -2065,14 +2070,14 @@ f-ok = is-f64-array (f64-zeros 2) and not (is-f64-array [1.0])
 fn castagna_function_intersections_raku_reduce_singletons_negation_and_stress_suite() {
     // 1. Two-arm exact singleton + negation dispatch (`A & B`, `not "a"`).
     let two_arm = r#"
-is-a :: (("a" -> True) & ((String & not "a") -> False)) = s ->
+is-a :: (("a" -> true) & ((String & not "a") -> false)) = s ->
     match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
 
-t :: True = is-a "a"
-f :: False = is-a "b"
+t :: true = is-a "a"
+f :: false = is-a "b"
 apply-str :: ((String -> Bool) -> Bool) = fn -> fn "hello"
 dyn-res :: Bool = apply-str is-a
 (t, f, dyn-res)
@@ -2088,28 +2093,28 @@ dyn-res :: Bool = apply-str is-a
         ])
     );
 
-    // Passing `is-a` where `String -> True` is required must fail.
+    // Passing `is-a` where `String -> true` is required must fail.
     let bad_ho = r#"
-is-a :: (("a" -> True) & ((String & not "a") -> False)) = s ->
+is-a :: (("a" -> true) & ((String & not "a") -> false)) = s ->
     match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
-needs-true :: ((String -> True) -> True) = fn -> fn "hello"
+needs-true :: ((String -> true) -> true) = fn -> fn "hello"
 needs-true is-a
 "#;
     assert!(
         typecheck_with_prelude(Source::source(bad_ho)).is_err(),
-        "passing String -> Bool intersection where String -> True is required must fail"
+        "passing String -> Bool intersection where String -> true is required must fail"
     );
 
     // 2. Andrew's exact 4-arm Raku `[&]` snippet — BUGGY body missing Int handling:
-    //    must fail specifically on arm 4 of 4 `(Int & not 0) -> True` and point
-    //    its span directly at `False` on `| _ -> False`.
-    let buggy_four_arm = r#"is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+    //    must fail specifically on arm 4 of 4 `(Int & not 0) -> true` and point
+    //    its span directly at `false` on `| _ -> false`.
+    let buggy_four_arm = r#"is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
 "#;
     let err = typecheck_with_prelude(Source::source(buggy_four_arm))
@@ -2117,20 +2122,20 @@ needs-true is-a
     let rendered = err.to_string();
     assert!(
         rendered.contains("Intersection arm 4 of 4")
-            && rendered.contains("(Int & not 0) -> True")
+            && rendered.contains("(Int & not 0) -> true")
             && rendered.contains("s : Int & not 0")
-            && rendered.contains("returns `False` instead of expected `True`"),
+            && rendered.contains("returns `false` instead of expected `true`"),
         "expected pinpointed arm-4 diagnostic, got:\n{}",
         rendered
     );
     assert!(
-        rendered.contains("| _   -> False"),
-        "diagnostic span must point directly at the offending `False` branch, got:\n{}",
+        rendered.contains("| _   -> false"),
+        "diagnostic span must point directly at the offending `false` branch, got:\n{}",
         rendered
     );
     assert!(
         rendered.contains("catch-all pattern intercepted `s : Int & not 0`")
-            && rendered.contains("required by intersection arm 4 of 4 `(Int & not 0) -> True`"),
+            && rendered.contains("required by intersection arm 4 of 4 `(Int & not 0) -> true`"),
         "expected multi-span diagnostic notes for catch-all and signature arm, got:\n{}",
         rendered
     );
@@ -2142,21 +2147,21 @@ needs-true is-a
     );
 
     // 3. Fixed 4-arm Raku `[&]` snippet — Idiom A (`| n if is-int n -> n != 0`),
-    //    Idiom B (explicit `| 0 -> False | n if is-int n -> True`), and
+    //    Idiom B (explicit `| 0 -> false | n if is-int n -> true`), and
     //    Idiom C (pure `if` chain with `is-string` and `s == "a"` / `s != 0`).
     let fixed_idiom_a = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | n if is-int n -> n != 0
-        | _   -> False
+        | _   -> false
     end
 
-r1 :: True  = is-a "a"
-r2 :: False = is-a "hello"
-r3 :: False = is-a 0
-r4 :: True  = is-a 42
-r5 :: True  = is-a (-7)
+r1 :: true  = is-a "a"
+r2 :: false = is-a "hello"
+r3 :: false = is-a 0
+r4 :: true  = is-a 42
+r5 :: true  = is-a (-7)
 check-union :: ((Int | String) -> Bool) = u -> is-a u
 (r1, r2, r3, r4, r5, check-union "a", check-union 0, check-union 9)
 "#;
@@ -2177,12 +2182,12 @@ check-union :: ((Int | String) -> Bool) = u -> is-a u
     );
 
     let fixed_idiom_b = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
-        | 0   -> False
-        | n if is-int n -> True
-        | _   -> False
+        | "a" -> true
+        | 0   -> false
+        | n if is-int n -> true
+        | _   -> false
     end
 (is-a "a", is-a "z", is-a 0, is-a 99)
 "#;
@@ -2199,7 +2204,7 @@ is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not
     );
 
     let fixed_idiom_c = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     if is-string s then
         s == "a"
     else
@@ -2220,13 +2225,13 @@ is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not
 
     // Calling outside intersection domain (`Bool`) must fail with clean domain error.
     let bad_call_domain = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | n if is-int n -> n != 0
-        | _   -> False
+        | _   -> false
     end
-is-a True
+is-a true
 "#;
     let dom_err = typecheck_with_prelude(Source::source(bad_call_domain))
         .expect_err("calling is-a with Bool must be rejected")
@@ -2239,13 +2244,13 @@ is-a True
     );
 
     // 4. Stress Test 1 — Wrong constant `n != 1` instead of `n != 0`:
-    //    must reject BOTH arm 3 (`0 != 1` is True) and arm 4 (`Int & not 0` includes 1 -> Bool).
+    //    must reject BOTH arm 3 (`0 != 1` is true) and arm 4 (`Int & not 0` includes 1 -> Bool).
     let wrong_const = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | n if is-int n -> n != 1
-        | _   -> False
+        | _   -> false
     end
 "#;
     let wc_err = typecheck_with_prelude(Source::source(wrong_const))
@@ -2254,7 +2259,7 @@ is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not
     assert!(
         wc_err.contains("Intersection arm 3 of 4")
             && wc_err.contains("Intersection arm 4 of 4")
-            && wc_err.contains("cannot prove value is always `True`"),
+            && wc_err.contains("cannot prove value is always `true`"),
         "expected multi-arm diagnostic with precision hint, got:\n{}",
         wc_err
     );
@@ -2262,11 +2267,11 @@ is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not
     // 5. Stress Test 2 — Swapped polarity `n == 0` instead of `n != 0`:
     //    must fail on both arm 3 and arm 4.
     let swapped_op = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | n if is-int n -> n == 0
-        | _   -> False
+        | _   -> false
     end
 "#;
     let sw_err = typecheck_with_prelude(Source::source(swapped_op))
@@ -2278,35 +2283,35 @@ is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not
         sw_err
     );
 
-    // 6. Stress Test 3 — Off-by-one singleton leak (`| 1 -> False` under `(Int & not 0) -> True`):
+    // 6. Stress Test 3 — Off-by-one singleton leak (`| 1 -> false` under `(Int & not 0) -> true`):
     //    diagnostic must narrow all the way down to `s : 1`.
     let off_by_one = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
-        | 0   -> False
-        | 1   -> False
-        | n if is-int n -> True
-        | _   -> False
+        | "a" -> true
+        | 0   -> false
+        | 1   -> false
+        | n if is-int n -> true
+        | _   -> false
     end
 "#;
     let obo_err = typecheck_with_prelude(Source::source(off_by_one))
-        .expect_err("off-by-one `| 1 -> False` must violate arm 4")
+        .expect_err("off-by-one `| 1 -> false` must violate arm 4")
         .to_string();
     assert!(
         obo_err.contains("Intersection arm 4 of 4")
             && obo_err.contains("s : 1")
-            && obo_err.contains("returns `False` instead of expected `True`"),
+            && obo_err.contains("returns `false` instead of expected `true`"),
         "expected pinpointed `s : 1` counterexample diagnostic, got:\n{}",
         obo_err
     );
 
     // 7. Stress Test 4 — Non-exhaustive match inside an intersection arm:
-    //    forgetting `| _ -> False` leaves `String & not "a"` unhandled.
+    //    forgetting `| _ -> false` leaves `String & not "a"` unhandled.
     let non_exhaustive = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | n if is-int n -> n != 0
     end
 "#;
@@ -2339,13 +2344,13 @@ sign-tag :: ([&] (0 -> "zero") (-1 -> "neg-one") (Int & not 0 & not -1 -> "other
 
 a :: String = flip 42
 b :: Int = flip "hello"
-ok-bool :: Bool & not True = False
+ok-bool :: Bool & not true = false
 ok-union :: ([|] "x" "y" "z") = "y"
 ok-demorgan :: String & not ("a" | "b") = "c"
 t0 :: "zero" = sign-tag 0
 tm1 :: "neg-one" = sign-tag (-1)
 to :: "other" = sign-tag 7
-(a + "?", b + 1, ok-bool, ok-union, ok-demorgan, t0, tm1, to)
+(a ~ "?", b + 1, ok-bool, ok-union, ok-demorgan, t0, tm1, to)
 "#;
     let (cl_m, _) = compile_with_prelude_checked(Source::source(multi_and_neg))
         .expect("multi-dispatch, negative singletons, `[|]`, and De Morgan negation must pass");
@@ -2378,15 +2383,15 @@ to :: "other" = sign-tag 7
     //    calling `f "b"` in `can ()` fails with unhandled `Log`.
     let eff_inter_ok = r#"
 effect Log
-f :: ([&] ("a" -> True can ()) ((String & not "a") -> False can Log)) = s ->
+f :: ([&] ("a" -> true can ()) ((String & not "a") -> false can Log)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | other -> do
             _ = Log other
-            False
+            false
         end
     end
-pure-caller :: (() -> True can ()) = () -> f "a"
+pure-caller :: (() -> true can ()) = () -> f "a"
 pure-caller ()
 "#;
     typecheck_with_prelude(Source::source(eff_inter_ok))
@@ -2394,15 +2399,15 @@ pure-caller ()
 
     let eff_inter_bad_call = r#"
 effect Log
-f :: ([&] ("a" -> True can ()) ((String & not "a") -> False can Log)) = s ->
+f :: ([&] ("a" -> true can ()) ((String & not "a") -> false can Log)) = s ->
     match s do
-        | "a" -> True
+        | "a" -> true
         | other -> do
             _ = Log other
-            False
+            false
         end
     end
-pure-caller :: (() -> False can ()) = () -> f "b"
+pure-caller :: (() -> false can ()) = () -> f "b"
 pure-caller ()
 "#;
     let eff_err = typecheck_with_prelude(Source::source(eff_inter_bad_call))
@@ -2416,11 +2421,11 @@ pure-caller ()
 
     let eff_inter_bad_arm = r#"
 effect Log
-f :: ([&] ("a" -> True can ()) ((String & not "a") -> False can Log)) = s -> do
+f :: ([&] ("a" -> true can ()) ((String & not "a") -> false can Log)) = s -> do
     _ = Log s
     match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
 end
 "#;
@@ -2436,10 +2441,10 @@ end
     // 10. Adversarial Stress Test 7 — Intermediate `let` binding, `mut` escape,
     //     non-exhaustive partial guard (`n > 0`), and tuple-of-singletons dispatch.
     let bad_via_let = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s -> do
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s -> do
     res = match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
     res
 end
@@ -2449,17 +2454,17 @@ end
         .to_string();
     assert!(
         bvl_err.contains("Intersection arm 4 of 4")
-            && bvl_err.contains("returns `False` instead of expected `True`"),
-        "expected sharp `False` vs `True` error through local binding, got:\n{}",
+            && bvl_err.contains("returns `false` instead of expected `true`"),
+        "expected sharp `false` vs `true` error through local binding, got:\n{}",
         bvl_err
     );
 
     let ok_via_let = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s -> do
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s -> do
     res = match s do
-        | "a" -> True
+        | "a" -> true
         | n if is-int n -> n != 0
-        | _   -> False
+        | _   -> false
     end
     res
 end
@@ -2469,27 +2474,27 @@ end
         .expect("valid body routed through local `res` must preserve singleton precision");
 
     let bad_mut_escape = r#"
-bad :: (("a" -> True) & ((String & not "a") -> False)) = _ -> do
-    mut x = True
-    x := False
+bad :: (("a" -> true) & ((String & not "a") -> false)) = _ -> do
+    mut x = true
+    x := false
     x
 end
 "#;
     assert!(
         typecheck_with_prelude(Source::source(bad_mut_escape)).is_err(),
-        "mutable variable cannot unsoundly satisfy singleton True arm"
+        "mutable variable cannot unsoundly satisfy singleton true arm"
     );
 
     let bad_partial_guard = r#"
-is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not 0 -> True)) = s ->
+is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
     match s do
-        | "a" -> True
-        | n if is-int n and n > 0 -> True
-        | _   -> False
+        | "a" -> true
+        | n if is-int n and n > 0 -> true
+        | _   -> false
     end
 "#;
     let pg_err = typecheck_with_prelude(Source::source(bad_partial_guard))
-        .expect_err("partial guard `n > 0` leaks negative ints into `| _ -> False`")
+        .expect_err("partial guard `n > 0` leaks negative ints into `| _ -> false`")
         .to_string();
     assert!(
         pg_err.contains("Intersection arm 4 of 4"),
@@ -2498,13 +2503,13 @@ is-a :: ([&] ("a" -> True) ((String & not "a") -> False) (0 -> False) (Int & not
     );
 
     let tuple_singletons = r#"
-pair-check :: ([&] (("a", 0) -> True) (("a", Int & not 0) -> False)) = pair ->
+pair-check :: ([&] (("a", 0) -> true) (("a", Int & not 0) -> false)) = pair ->
     match pair do
-        | ("a", 0) -> True
-        | _        -> False
+        | ("a", 0) -> true
+        | _        -> false
     end
-t :: True = pair-check ("a", 0)
-f :: False = pair-check ("a", 7)
+t :: true = pair-check ("a", 0)
+f :: false = pair-check ("a", 7)
 (t, f)
 "#;
     let (cl_tp, _) = compile_with_prelude_checked(Source::source(tuple_singletons))
@@ -2515,10 +2520,10 @@ f :: False = pair-check ("a", 7)
     );
 
     let bad_tuple_singletons = r#"
-pair-check :: ([&] (("a", 0) -> True) (("a", Int & not 0) -> False)) = pair ->
+pair-check :: ([&] (("a", 0) -> true) (("a", Int & not 0) -> false)) = pair ->
     match pair do
-        | ("a", 1) -> True
-        | _        -> False
+        | ("a", 1) -> true
+        | _        -> false
     end
 "#;
     let bts_err = typecheck_with_prelude(Source::source(bad_tuple_singletons))
@@ -2535,8 +2540,8 @@ pair-check :: ([&] (("a", 0) -> True) (("a", Int & not 0) -> False)) = pair ->
     let dnf_stress = r#"
 f :: ((("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b") & ("a" | "b")) -> Bool) = s ->
     match s do
-        | "a" -> True
-        | "b" -> False
+        | "a" -> true
+        | "b" -> false
     end
 f "a"
 "#;
@@ -2544,40 +2549,40 @@ f "a"
         .expect("12-way union-intersection distribution must stay bounded and pass");
 
     // 12. Overlapping / Clojure-style diamond ambiguity rejection vs. consistent agreement:
-    //     (a) Conflicting diamond: `("a", 0)` belongs to BOTH `("a", Int) -> True` and
-    //         `(String, 0) -> False`. No body can satisfy both simultaneously.
+    //     (a) Conflicting diamond: `("a", 0)` belongs to BOTH `("a", Int) -> true` and
+    //         `(String, 0) -> false`. No body can satisfy both simultaneously.
     let diamond_conflict_1 = r#"
-collide :: ([&] (("a", Int) -> True) ((String, 0) -> False)) = p ->
+collide :: ([&] (("a", Int) -> true) ((String, 0) -> false)) = p ->
     match p do
-        | ("a", _) -> True
-        | (_, 0)   -> False
+        | ("a", _) -> true
+        | (_, 0)   -> false
     end
 "#;
     let dc1 = typecheck_with_prelude(Source::source(diamond_conflict_1))
-        .expect_err("conflicting diamond returning True for (\"a\", 0) must fail arm 2")
+        .expect_err("conflicting diamond returning true for (\"a\", 0) must fail arm 2")
         .to_string();
     assert!(
         dc1.contains("Intersection arm 2 of 2")
             && dc1.contains("(\"a\", 0)")
-            && dc1.contains("returns `True` instead of expected `False`"),
+            && dc1.contains("returns `true` instead of expected `false`"),
         "expected pinpointed diamond overlap conflict on (\"a\", 0), got:\n{}",
         dc1
     );
 
     let diamond_conflict_2 = r#"
-collide :: ([&] (("a", Int) -> True) ((String, 0) -> False)) = p ->
+collide :: ([&] (("a", Int) -> true) ((String, 0) -> false)) = p ->
     match p do
-        | (_, 0)   -> False
-        | ("a", _) -> True
+        | (_, 0)   -> false
+        | ("a", _) -> true
     end
 "#;
     let dc2 = typecheck_with_prelude(Source::source(diamond_conflict_2))
-        .expect_err("conflicting diamond returning False for (\"a\", 0) must fail arm 1")
+        .expect_err("conflicting diamond returning false for (\"a\", 0) must fail arm 1")
         .to_string();
     assert!(
         dc2.contains("Intersection arm 1 of 2")
             && dc2.contains("(\"a\", 0)")
-            && dc2.contains("returns `False` instead of expected `True`"),
+            && dc2.contains("returns `false` instead of expected `true`"),
         "expected pinpointed diamond overlap conflict on arm 1 for (\"a\", 0), got:\n{}",
         dc2
     );
@@ -2612,12 +2617,12 @@ m1 :: "miss" = collide ("z", 9)
         ])
     );
 
-    //     (c) Subsumed arm conflict (`"a" -> True` & `String -> False`) must reject loudly.
+    //     (c) Subsumed arm conflict (`"a" -> true` & `String -> false`) must reject loudly.
     let subsumed_conflict = r#"
-bad :: (("a" -> True) & (String -> False)) = s ->
+bad :: (("a" -> true) & (String -> false)) = s ->
     match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
 "#;
     let sc_err = typecheck_with_prelude(Source::source(subsumed_conflict))
@@ -2629,20 +2634,20 @@ bad :: (("a" -> True) & (String -> False)) = s ->
         sc_err
     );
 
-    //     (d) Subsumed arm agreement (`"a" -> True` & `String -> Bool`): `True <: Bool`,
-    //         so calling with `"a"` refines to `True` (`True & Bool = True`) while `"b"` is `Bool`.
+    //     (d) Subsumed arm agreement (`"a" -> true` & `String -> Bool`): `true <: Bool`,
+    //         so calling with `"a"` refines to `true` (`true & Bool = true`) while `"b"` is `Bool`.
     let subsumed_agree = r#"
-ok :: (("a" -> True) & (String -> Bool)) = s ->
+ok :: (("a" -> true) & (String -> Bool)) = s ->
     match s do
-        | "a" -> True
-        | _   -> False
+        | "a" -> true
+        | _   -> false
     end
-exact-a :: True = ok "a"
+exact-a :: true = ok "a"
 gen-b :: Bool   = ok "b"
 (exact-a, gen-b)
 "#;
     let (cl_sa, _) = compile_with_prelude_checked(Source::source(subsumed_agree))
-        .expect("subsumed agreeing arms (`True <: Bool`) must pass");
+        .expect("subsumed agreeing arms (`true <: Bool`) must pass");
     assert_eq!(
         run(cl_sa).unwrap(),
         Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)])
@@ -2663,10 +2668,10 @@ record Http-Ok-Body = { body :: String, status :: Int }
 type Http-Resp = | Http-Ok Http-Ok-Body
 
 users = [
-    User-Score { name = "Ada", active = True, score = 10 },
-    User-Score { name = "Bob", active = False, score = 99 },
-    User-Score { name = "Lin", active = True, score = 25 },
-    User-Score { name = "Kai", active = True, score = 7 },
+    User-Score { name = "Ada", active = true, score = 10 },
+    User-Score { name = "Bob", active = false, score = 99 },
+    User-Score { name = "Lin", active = true, score = 25 },
+    User-Score { name = "Kai", active = true, score = 7 },
 ]
 
 top-score = users
@@ -2690,8 +2695,8 @@ sub = a b -> a - b
 mid = 150 |> clamp 0 100
 flipped = 10 |> flip sub 3
 arith = 10 |> (x -> x * 2) |> (x -> x + 1)
-rec-up = Active-User { name = "Ada", active = False }
-    |> (r -> Active-User { ..r, active = True })
+rec-up = Active-User { name = "Ada", active = false }
+    |> (r -> Active-User { ..r, active = true })
     |> (r -> r.active)
 wrapped = "ok" |> (b -> Http-Ok (Http-Ok-Body { body = b, status = 200 }))
 spread = [2, 3] |> (xs -> [1, ..xs])
@@ -2705,8 +2710,8 @@ macro pipe-inc = [expr] -> quote do ($expr) |> inc end
 mac-res = pipe-inc 41
 
 ; Castagna literal singleton precision preserved across pure `|>`
-eq-a :: ([&] (("a", "a") -> True) (("a", String & not "a") -> False)) = (x, y) -> x == y
-lit-pipe :: True = "a" |> (s -> eq-a (s, "a"))
+eq-a :: ([&] (("a", "a") -> true) (("a", String & not "a") -> false)) = (x, y) -> x == y
+lit-pipe :: true = "a" |> (s -> eq-a (s, "a"))
 
 ; Module top-level pipes must not leak synthetic temps as exports
 m = mod do
@@ -2776,7 +2781,7 @@ fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
     let order_src = r#"
 effect Write
 step = tag -> do
-    _ = Write (tag + ";")
+    _ = Write (tag ~ ";")
     tag
 end
 pair = (a, b) -> (a, b)
@@ -2853,14 +2858,14 @@ end else do
 end
 
 mut hit = 0
-if True then do hit := 1 end
+if true then do hit := 1 end
 
 ; `then` and `else` remain legal as record keys and field accesses
-rec = Kw-Rec { cond = True, then = 41, else = 99 }
-rec-cond = if (Ok-Rec { ok = True }).ok then rec.then + 1 else rec.else
+rec = Kw-Rec { cond = true, then = 41, else = 99 }
+rec-cond = if (Ok-Rec { ok = true }).ok then rec.then + 1 else rec.else
 
 ; Inline macros after `if`, `then`, and `else`
-mac-if = (a, b, c, d, e) -> if if-not a False b then if-not c d True else if-not e True False
+mac-if = (a, b, c, d, e) -> if if-not a false b then if-not c d true else if-not e true false
 
 ; Unary minus, pipes, and lambdas directly inside branches
 neg-branch = c -> if c then -1 else -2
@@ -2868,28 +2873,28 @@ pipe-branch = c -> if c then [1, 2] |> map inc else [0]
 lam-branch = c -> if c then x -> x + 1 else x -> x - 1
 
 (
-    (one-liner (Tls-Cfg { tls = True, port = 443 })).open,
-    (one-liner (Tls-Cfg { tls = False, port = 443 })).open,
-    nested-cond (True, False, True),
-    nested-cond (False, False, True),
-    nested-then (True, False),
-    nested-then (False, True),
+    (one-liner (Tls-Cfg { tls = true, port = 443 })).open,
+    (one-liner (Tls-Cfg { tls = false, port = 443 })).open,
+    nested-cond (true, false, true),
+    nested-cond (false, false, true),
+    nested-then (true, false),
+    nested-then (false, true),
     else-if (-5),
     else-if 0,
     else-if 9,
-    ml-layout-1 True,
-    ml-layout-2 False,
-    block-branches True,
-    block-branches False,
+    ml-layout-1 true,
+    ml-layout-2 false,
+    block-branches true,
+    block-branches false,
     hit,
     rec-cond,
-    mac-if (True, True, False, True, False),
-    mac-if (True, False, False, False, False),
-    neg-branch True,
-    neg-branch False,
-    pipe-branch True,
-    (lam-branch True) 10,
-    (lam-branch False) 10,
+    mac-if (true, true, false, true, false),
+    mac-if (true, false, false, false, false),
+    neg-branch true,
+    neg-branch false,
+    pipe-branch true,
+    (lam-branch true) 10,
+    (lam-branch false) 10,
 )
 "#;
     let (if_closure, _) = compile_with_prelude_checked(Source::source(if_src))
@@ -2924,7 +2929,7 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
     );
 
     // 5. Reject block-delimited `if` without `then` and stray `then`/`else` with actionable errors.
-    let legacy_err = typecheck_with_prelude(Source::source("if True do 1 end else do 2 end\n"))
+    let legacy_err = typecheck_with_prelude(Source::source("if true do 1 end else do 2 end\n"))
         .expect_err("block-delimited `if` without `then` must be rejected")
         .to_string();
     assert!(
@@ -2942,13 +2947,13 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
     );
 
     // 6. Formatter idempotence on pure `|>`, ML `if ... then ... else ...`, and infix `and`/`or`.
-    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0\n        and n < 100\n        and -n < 0 then\n        1\n    else\n        -1\n\ntags = Flags {\n    and = True,\n    or = False,\n}\n";
+    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0\n        and n < 100\n        and -n < 0 then\n        1\n    else\n        -1\n\ntags = Flags {\n    and = true,\n    or = false,\n}\n";
     let once = format_source(fmt_src).expect("format pure pipe, ML if, and infix and/or");
     let twice = format_source(&once).expect("format pure pipe, ML if, and infix and/or twice");
     assert_eq!(once, twice, "formatting pure `|>`, ML `if`, and infix `and`/`or` must be idempotent");
     assert!(once.contains("filter (u -> u.active)"));
     assert!(once.contains("and -n < 0 then"));
-    assert!(once.contains("    and = True,"));
+    assert!(once.contains("    and = true,"));
 
     // 7. Comprehensive built-in short-circuiting infix `and` / `or` coverage:
     //    precedence (`or < and < |> < -> < ==`), right-assoc chained occurrence
@@ -2956,10 +2961,10 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
     //    field accesses, macro quote hygiene, and prefix-usage diagnostics.
     let logic_src = r#"
 ; Precedence: `and` binds tighter than `or`, comparisons & `|>` bind tighter than `and`
-prec-1 = True or False and False
-prec-2 = False and True or True
+prec-1 = true or false and false
+prec-2 = false and true or true
 prec-3 = [1, 2, 3] |> any is-even and [2, 4] |> all is-even
-prec-4 = not False and not False
+prec-4 = not false and not false
 prec-5 = 5 > 0 and -5 < 0
 
 ; Contract `where` predicate with zero extra parens
@@ -2974,8 +2979,8 @@ ml-trail = n -> n == 80 or
     n == 443
 
 ; Short-circuiting (must never evaluate division by zero)
-sc-and = False and (1 / 0 == 0)
-sc-or = True or (1 / 0 == 0)
+sc-and = false and (1 / 0 == 0)
+sc-or = true or (1 / 0 == 0)
 
 ; Chained occurrence narrowing through right-associative `and` and `or`
 narrow-and = (x :: Int | String) ->
@@ -2988,7 +2993,7 @@ narrow-or = (x :: Int | String) ->
 
 ; `and` / `or` remain legal as record keys and field accesses
 record Logic-Flags = { and :: Bool, or :: Bool }
-flags = Logic-Flags { and = True, or = False }
+flags = Logic-Flags { and = true, or = false }
 flag-res = flags.and and not flags.or
 
 ; Hygienic `quote` preserves `and` / `or` without alpha-renaming
@@ -3048,7 +3053,7 @@ mac-and = both-pos 3 4
     );
 
     // Actionable diagnostics for legacy prefix `and` / `or` and missing RHS
-    let prefix_and_err = typecheck_with_prelude(Source::source("and True False\n"))
+    let prefix_and_err = typecheck_with_prelude(Source::source("and true false\n"))
         .expect_err("prefix `and` must be rejected")
         .to_string();
     assert!(
@@ -3056,7 +3061,7 @@ mac-and = both-pos 3 4
         "expected actionable infix hint for prefix `and`, got:\n{}",
         prefix_and_err
     );
-    let prefix_or_err = typecheck_with_prelude(Source::source("or True False\n"))
+    let prefix_or_err = typecheck_with_prelude(Source::source("or true false\n"))
         .expect_err("prefix `or` must be rejected")
         .to_string();
     assert!(
@@ -3065,11 +3070,11 @@ mac-and = both-pos 3 4
         prefix_or_err
     );
     assert!(
-        typecheck_with_prelude(Source::source("True and\n")).is_err(),
+        typecheck_with_prelude(Source::source("true and\n")).is_err(),
         "trailing `and` without RHS must fail"
     );
     assert!(
-        typecheck_with_prelude(Source::source("False or\n")).is_err(),
+        typecheck_with_prelude(Source::source("false or\n")).is_err(),
         "trailing `or` without RHS must fail"
     );
 }
@@ -3226,7 +3231,7 @@ record Tagged-Payload = { tag :: String, code :: Int, extra :: Bool }
 record Raw-Payload = { raw :: String }
 
 redact-secret = Api-Cfg { host, .. } -> Redacted-Api { secret = "REDACTED", host }
-cfg = Db-Cfg { secret = "tok-99", host = "db.local", port = 5432, tls = True }
+cfg = Db-Cfg { secret = "tok-99", host = "db.local", port = 5432, tls = true }
 redacted = redact-secret (Api-Cfg { secret = 12345, host = "api.local" })
 
 ; Explicit rename + punning + discard `..` in let binding
@@ -3252,7 +3257,7 @@ end
     redacted.host,
     map-has :db/secret pub-map,
     :db/host pub-map,
-    describe (Tagged-Payload { tag = "ok", code = 200, extra = True }),
+    describe (Tagged-Payload { tag = "ok", code = 200, extra = true }),
     describe (Raw-Payload { raw = "hello" }),
     describe 42,
 )
@@ -3352,9 +3357,9 @@ mut (lo, hi) as whole-pair = (1, 9)
 
 ; 2. Field-accessor sections (`.field` and chained `.a.b`) in pipelines and direct calls
 users = [
-    User-Db { name = 'Ada', active = True, db = Db-Endpoint { host = 'db1', port = 5432 } },
-    User-Db { name = 'Bob', active = False, db = Db-Endpoint { host = 'db2', port = 5433 } },
-    User-Db { name = 'Lin', active = True, db = Db-Endpoint { host = 'db3', port = 5434 } },
+    User-Db { name = 'Ada', active = true, db = Db-Endpoint { host = 'db1', port = 5432 } },
+    User-Db { name = 'Bob', active = false, db = Db-Endpoint { host = 'db2', port = 5433 } },
+    User-Db { name = 'Lin', active = true, db = Db-Endpoint { host = 'db3', port = 5434 } },
 ]
 active-names = users |> filter .active |> map .name
 active-ports = users |> filter .active |> map .db.port
@@ -3377,7 +3382,7 @@ end
 use fmt.{ Show, show }
 
 impl Show for [a] where Show a do
-    show = items -> "[" + str-join ', ' (map show items) + "]"
+    show = items -> "[" ~ str-join ', ' (map show items) ~ "]"
 end
 
 shown-ints = show [1, 2, 3]
@@ -3602,7 +3607,7 @@ impl Render for Peer can Net-IO do
 end
 
 impl Render for [a] can e where Render a can e do
-    render = xs -> "[" + str-join ', ' (map render xs) + "]"
+    render = xs -> "[" ~ str-join ', ' (map render xs) ~ "]"
 end
 
 impl Render for (a, b) can (Audit, ..e) where (Render a can e, Render b can e) do
@@ -3678,10 +3683,10 @@ type Remote-User = | Remote-User String
 trait Render a can e do render :: a -> String can e end
 impl Render for Int do render = n -> to-string n end
 impl Render for Remote-User can Ask-Config do
-    render = u -> match u do | Remote-User s -> "${Ask-Config 'p'}:${s}" end
+    render = u -> match u do | Remote-User s -> "${(Ask-Config 'p') :: String}:${s}" end
 end
 impl Render for [a] can e where Render a can e do
-    render = xs -> "[" + str-join ', ' (map render xs) + "]"
+    render = xs -> "[" ~ str-join ', ' (map render xs) ~ "]"
 end
 impl Render for (a, b) can (Audit, ..e) where (Render a can e, Render b can e) do
     render = (x, y) -> do

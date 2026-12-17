@@ -34,16 +34,16 @@ fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]
     let mut in_type_ann = false;
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.item {
-            TokenTree::Op(op) if op == "::" => {
+            TokenTree::Op(op, _) if op == "::" => {
                 in_type_ann = true;
             }
-            TokenTree::Op(op) if op == "->" => {
+            TokenTree::Op(op, _) if op == "->" => {
                 in_type_ann = false;
             }
             TokenTree::Iden(kw) if kw == "if" => {
                 in_type_ann = false;
             }
-            TokenTree::Op(op) if op == "|" && !in_type_ann => {
+            TokenTree::Op(op, _) if op == "|" && !in_type_ann => {
                 if idx > slice_start {
                     arm_slices.push(&tokens[slice_start..idx]);
                 }
@@ -182,7 +182,7 @@ impl Parser {
 
             for mut slice in arm_slices {
                 if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
                         slice = &slice[..slice.len() - 1];
                     }
                 }
@@ -194,7 +194,7 @@ impl Parser {
                 // a top-level `if` or `where` keyword appearing strictly before the first top-level `->`.
                 let arrow_pos = slice
                     .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"));
+                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
                 let if_pos = arrow_pos.and_then(|arrow| {
                     slice[..arrow]
                         .iter()
@@ -422,7 +422,7 @@ impl Parser {
         for line in lines {
             for mut slice in split_arms_on_bar(&line.item) {
                 if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
                         slice = &slice[..slice.len() - 1];
                     }
                 }
@@ -432,7 +432,7 @@ impl Parser {
 
                 let arrow_idx = slice
                     .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
+                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
                     .ok_or_else(|| {
                         let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                         Syntax::error(
@@ -493,7 +493,10 @@ impl Parser {
                         let mut eff = self.rule_prefix(&head_slice[0])?;
                         let mut pat_start = 1;
                         while pat_start + 1 < head_slice.len()
-                            && matches!(&head_slice[pat_start].item, TokenTree::Op(op) if op == ".")
+                            && matches!(
+                                &head_slice[pat_start].item,
+                                TokenTree::Op(op, spacing) if op == "." && (spacing.is_tight() || spacing.is_synthetic())
+                            )
                         {
                             let field_tok = &head_slice[pat_start + 1];
                             let field_name = match &field_tok.item {
@@ -674,12 +677,16 @@ impl Parser {
                 | TokenTree::Form(_)
                 | TokenTree::List(_)
                 | TokenTree::Brace(_)
+                | TokenTree::NsBrace(_, _)
                 | TokenTree::Set(_)
                 | TokenTree::Block(_) => true,
                 TokenTree::Iden(s) => {
                     !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with" | "as")
                 }
-                TokenTree::Op(op) => op == "-" || op == ".",
+                TokenTree::Op(op, spacing) => {
+                    matches!(op.as_str(), "-" | "+" | ".")
+                        && (spacing.is_prefix() || spacing.is_synthetic())
+                }
             });
             if has_payload {
                 let payload = self.expr(cur, Prec::Lambda)?;
@@ -949,7 +956,7 @@ impl Parser {
         for line in lines {
             for mut slice in split_arms_on_bar(&line.item) {
                 if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
                         slice = &slice[..slice.len() - 1];
                     }
                 }
@@ -959,7 +966,7 @@ impl Parser {
 
                 let arrow_idx = slice
                     .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
+                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
                     .ok_or_else(|| {
                         let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                         Syntax::error(
@@ -1050,7 +1057,7 @@ impl Parser {
         for line in lines {
             for mut slice in split_arms_on_bar(&line.item) {
                 if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op) if op == ",") {
+                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
                         slice = &slice[..slice.len() - 1];
                     }
                 }
@@ -1060,7 +1067,7 @@ impl Parser {
 
                 let arrow_idx = slice
                     .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "->"))
+                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
                     .ok_or_else(|| {
                         let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                         Syntax::error(

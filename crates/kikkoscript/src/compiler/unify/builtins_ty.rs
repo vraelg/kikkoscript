@@ -225,7 +225,7 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, Ty::Tuple(vec![a.clone(), a]), Ty::Bool)
             }
-            Builtin::ToString => {
+            Builtin::Inspect | Builtin::PrimToString => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::String)
             }

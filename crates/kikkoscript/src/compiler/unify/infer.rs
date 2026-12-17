@@ -97,6 +97,16 @@ impl Unifier {
                             });
                         }
                     }
+                    if name == "True" || name == "False" {
+                        let lower = if name == "True" { "true" } else { "false" };
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown constructor `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
+                                name, lower
+                            ),
+                            span,
+                        ));
+                    }
                     Err(Syntax::error(
                         &format!(
                             "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
@@ -276,7 +286,7 @@ impl Unifier {
 
                 Base::BinOp(op, left, right) => self.infer_binop(*op, left, right, eff, span),
 
-                Base::UnaryOp(UnaryOp::Neg, operand) => {
+                Base::UnaryOp(UnaryOp::Neg | UnaryOp::Pos, operand) => {
                     let op_ty = self.infer(operand, eff)?;
                     let num = self.fresh_ty_var(VarKind::Numeric);
                     self.unify(&op_ty, &num, span)?;
@@ -607,6 +617,11 @@ impl Unifier {
         let mod_path = Self::extract_module_path(&module_expr.item);
         if let Some(mt) = self.lookup_module_traits(module_expr) {
             for (orig_name, local_name) in imports {
+                if let Some(tdef) = mt.traits.get(orig_name) {
+                    self.traits
+                        .trait_defs
+                        .insert(local_name.clone(), tdef.clone());
+                }
                 if let Some((tdef, ctors)) = mt.types.get(orig_name) {
                     let mut imported_def = tdef.clone();
                     if let (Some((field_name, _kind)), Some((root_sym, ref segs))) =
@@ -1673,6 +1688,12 @@ impl Unifier {
             let mut keep_local_types: HashSet<String> = HashSet::new();
             for (exported_name, local_name) in type_exports.iter() {
                 keep_local_types.insert(local_name.clone());
+                if let Some(tdef) = self.traits.trait_defs.get(local_name).cloned() {
+                    mod_traits
+                        .traits
+                        .entry(exported_name.clone())
+                        .or_insert(tdef);
+                }
                 if let Some(tdef) = self.scopes.type_defs.get(local_name).cloned() {
                     let ctors: Vec<(String, String)> = match &tdef {
                         super::TypeDef::Adt(adt) if !adt.sealed => adt
@@ -2181,6 +2202,16 @@ impl Unifier {
                 }
                 return Ok(adt_ty);
             }
+            if tag == "True" || tag == "False" {
+                let lower = if tag == "True" { "true" } else { "false" };
+                return Err(Syntax::error(
+                    &format!(
+                        "Unknown constructor `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
+                        tag, lower
+                    ),
+                    &fun.span,
+                ));
+            }
             return Err(Syntax::error(
                 &format!(
                     "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
@@ -2345,17 +2376,24 @@ impl Unifier {
         let rt = self.infer(right, eff)?;
 
         match op {
-            BinOp::Add => {
-                let addable = self.fresh_ty_var(VarKind::Addable);
-                self.unify(&lt, &addable, &left.span)?;
-                self.unify(&rt, &addable, &right.span)?;
-                Ok(addable)
-            }
-            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => {
                 let numeric = self.fresh_ty_var(VarKind::Numeric);
                 self.unify(&lt, &numeric, &left.span)?;
                 self.unify(&rt, &numeric, &right.span)?;
                 Ok(numeric)
+            }
+            BinOp::Concat => {
+                let w_lt = self.widen_singleton_or_refinement(&lt);
+                let w_rt = self.widen_singleton_or_refinement(&rt);
+                self.unify(&w_lt, &Ty::String, &left.span)?;
+                self.unify(&w_rt, &Ty::String, &right.span)?;
+                Ok(Ty::String)
+            }
+            BinOp::SeqConcat => {
+                let seq = self.fresh_ty_var(VarKind::Seq);
+                self.unify(&lt, &seq, &left.span)?;
+                self.unify(&rt, &seq, &right.span)?;
+                Ok(seq)
             }
             BinOp::Less | BinOp::LessEqual | BinOp::Greater | BinOp::GreaterEqual => {
                 let numeric = self.fresh_ty_var(VarKind::Numeric);

@@ -109,7 +109,7 @@ fn opaque_alias_zero_cost_nominal_sealing_and_traits() {
 emails = mod do
     opaque type Email = String
     make :: (String -> Email) = s -> s
-    upper-domain = (e :: Email) -> str-upper (e + ".ok")
+    upper-domain = (e :: Email) -> str-upper (e ~ ".ok")
     raw :: (Email -> String) = e -> e
 end
 use emails.{ make, upper-domain, raw }
@@ -118,10 +118,10 @@ trait Describe a = do
     describe :: a -> String
 end
 impl Describe String = do
-    describe = s -> "str:" + s
+    describe = s -> "str:" ~ s
 end
 impl Describe Email = do
-    describe = e -> "email:" + raw e
+    describe = e -> "email:" ~ raw e
 end
 
 e = make "a@b.c"
@@ -173,18 +173,18 @@ str-len e
         err
     );
 
-    // Using `+` on sealed opaque Email outside `emails` must fail.
+    // Using `~` on sealed opaque Email outside `emails` must fail.
     let bad_add = r#"
 emails = mod do
     opaque type Email = String
     make :: (String -> Email) = s -> s
 end
 e = emails.make "a@b.c"
-e + "x"
+e ~ "x"
 "#;
     assert!(
         typecheck_with_prelude(src(bad_add)).is_err(),
-        "Addable `+` must reject sealed opaque Email outside defining module"
+        "String concatenation `~` must reject sealed opaque Email outside defining module"
     );
 }
 
@@ -298,7 +298,7 @@ type Http-Port = Port
 type Non-Empty-List a = [a] where xs -> count xs > 0
 type Endpoint = | Endpoint Port
 
-connect = (p :: Port) -> "http://localhost:" + to-string p
+connect = (p :: Port) -> "http://localhost:" ~ to-string p
 make-port :: Int -> Port can Condition = n -> n
 curried :: Port -> (Http-Port -> Int can Condition) can Condition = a -> b -> a + b
 first-item = (xs :: Non-Empty-List Int) -> match xs do
@@ -390,7 +390,7 @@ use net.{ make, raw }
 
 ; External consumer of sealed opaque `Port` is strictly pure `can ()` because
 ; every `Port` was already validated inside `net.make`.
-format-port :: (Port -> String can ()) = p -> ":" + to-string (raw p)
+format-port :: (Port -> String can ()) = p -> ":" ~ to-string (raw p)
 
 p = make 8080
 bad-fallback = handle do
@@ -500,7 +500,7 @@ f
     let bad_poly = r#"
 type Non-Empty a = [a] where xs -> match xs do
     | [h, .._] -> h + 1 > 0
-    | [] -> False
+    | [] -> false
 end
 0
 "#;
@@ -573,8 +573,8 @@ cfg = mod do
     from-int :: (Int -> Config-Val) = n -> n
     from-str :: (String -> Config-Val) = s -> s
     render :: (Config-Val -> String) = v -> match v do
-        | n if is-int n -> "int:" + to-string n
-        | s if is-string s -> "str:" + s
+        | n if is-int n -> "int:" ~ to-string n
+        | s if is-string s -> "str:" ~ s
     end
 end
 (cfg.render (cfg.from-int 42), cfg.render (cfg.from-str "hi"))
@@ -607,7 +607,7 @@ valid-port = n -> n >= 1 and n <= 65535
 zip-rx = /^ \d ** 5 $/
 type Port = Int where valid-port
 type Zip = String where zip-rx
-valid-port = n -> False
+valid-port = n -> false
 zip-rx = /^ "never" $/
 
 use-port = (p :: Port) -> p + 1

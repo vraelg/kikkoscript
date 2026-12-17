@@ -97,8 +97,8 @@ pub const STD_TERM_SOURCE: &str = include_str!("std_term.kk");
 /// module (`std.path`), lazily loaded when a script references `std.path`.
 pub const STD_PATH_SOURCE: &str = include_str!("std_path.kk");
 
-/// Source code of KikkoScript's built-in pure-KikkoScript formatting and static
-/// `Show` trait module (`std.fmt`), lazily loaded when a script references `std.fmt`.
+/// Source code of KikkoScript's built-in pure-KikkoScript formatting and
+/// `To-String` re-export module (`std.fmt`), lazily loaded when a script references `std.fmt`.
 pub const STD_FMT_SOURCE: &str = include_str!("std_fmt.kk");
 
 /// Source code of KikkoScript's built-in pure-KikkoScript trait-extensible
@@ -502,7 +502,7 @@ fn tokens_reference_std_submod(tokens: &Spanned<Tokens>, submod: &str) -> bool {
     let toks = &tokens.item;
     for win in toks.windows(3) {
         if matches!(&win[0].item, Token::Iden(a) if a == "std")
-            && matches!(&win[1].item, Token::Op(op) if op == ".")
+            && matches!(&win[1].item, Token::Op(op, _) if op == ".")
             && matches!(&win[2].item, Token::Iden(b) if b == submod)
         {
             return true;
@@ -890,15 +890,16 @@ pub(crate) fn parse_prelude_with_std(
             hit
         } else {
             let mut syms = HashMap::new();
-            let (mut stmts, macros) = parse_prelude(&mut syms)
+            let (mut stmts, mut macros) = parse_prelude(&mut syms)
                 .expect("built-in prelude.kk must always lex, expand, and parse cleanly");
             let std_src = build_combined_std_source(needs);
             let std_tokens =
                 Lexer::lex(std_src).expect("built-in std module must lex cleanly");
             let std_tree =
                 Reader::read(std_tokens).expect("built-in std module must read cleanly");
-            let (std_expanded, _) = Expander::expand_with_env(std_tree, &macros)
+            let (std_expanded, std_macros) = Expander::expand_with_env(std_tree, &macros)
                 .expect("built-in std module must expand cleanly");
+            merge_macro_modules(&mut macros, &std_macros);
             let std_parsed = Parser::parse_with_symbols(std_expanded, &mut syms)
                 .expect("built-in std module must parse cleanly");
             match std_parsed.item {
@@ -917,17 +918,46 @@ pub(crate) fn parse_prelude_with_std(
         return Ok((cached.stmts.clone(), cached.macros.clone()));
     }
 
-    let (mut stmts, macros) = parse_prelude(symbols)?;
+    let (mut stmts, mut macros) = parse_prelude(symbols)?;
     let std_src = build_combined_std_source(needs);
     let std_tokens = Lexer::lex(std_src)?;
     let std_tree = Reader::read(std_tokens)?;
-    let (std_expanded, _) = Expander::expand_with_env(std_tree, &macros)?;
+    let (std_expanded, std_macros) = Expander::expand_with_env(std_tree, &macros)?;
+    merge_macro_modules(&mut macros, &std_macros);
     let std_parsed = Parser::parse_with_symbols(std_expanded, symbols)?;
     match std_parsed.item {
         AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
         other => stmts.push(Spanned::new(other, std_parsed.span)),
     }
     Ok((stmts, macros))
+}
+
+/// Recursively merges exported macros and submodules from `src` into `dst`.
+pub(crate) fn merge_macro_modules(dst: &mut MacroModule, src: &MacroModule) {
+    for (name, mac) in &src.macros {
+        dst.macros.insert(name.clone(), mac.clone());
+    }
+    for (sub_name, sub_mod) in &src.submodules {
+        let entry = dst.submodules.entry(sub_name.clone()).or_default();
+        merge_macro_modules(entry, sub_mod);
+    }
+}
+
+/// Builds the combined inherited [`MacroModule`] from an optional pre-compiled
+/// prelude snapshot and any lazily loaded built-in `std.*` modules.
+pub(crate) fn build_inherited_macros(
+    prelude_mod: Option<&CompiledModule>,
+    std_mods: &[(StdMod, Arc<CompiledModule>)],
+) -> MacroModule {
+    let mut macros = prelude_mod
+        .map(|p| p.interface.macros.clone())
+        .unwrap_or_default();
+    for (_, cm) in std_mods {
+        if !cm.interface.macros.macros.is_empty() || !cm.interface.macros.submodules.is_empty() {
+            merge_macro_modules(&mut macros, &cm.interface.macros);
+        }
+    }
+    macros
 }
 
 /// Expands and parses [`PRELUDE_SOURCE`] into its AST statements and exported
@@ -1329,14 +1359,11 @@ pub(crate) fn compile_source_with_full_options(
         None
     };
 
-    let inherited_macros = prelude_mod
-        .as_ref()
-        .map(|p| &p.interface.macros);
-    let empty_macros = MacroModule::default();
+    let inherited_macros = build_inherited_macros(prelude_mod.as_deref(), &std_mods);
     let user_tree = Reader::read(user_tokens)?;
     let (user_expanded, _) = Expander::expand_with_options(
         user_tree,
-        inherited_macros.unwrap_or(&empty_macros),
+        &inherited_macros,
         false,
         allow_user_macros,
     )?;
@@ -1417,14 +1444,10 @@ pub(crate) fn check_source_with_full_options(
         None
     };
 
-    let empty_macros = MacroModule::default();
-    let inherited_macros = prelude_mod
-        .as_ref()
-        .map(|p| &p.interface.macros)
-        .unwrap_or(&empty_macros);
+    let inherited_macros = build_inherited_macros(prelude_mod.as_deref(), &std_mods);
     let user_tree = Reader::read(user_tokens)?;
     let (user_expanded, _) =
-        Expander::expand_with_options(user_tree, inherited_macros, false, allow_user_macros)?;
+        Expander::expand_with_options(user_tree, &inherited_macros, false, allow_user_macros)?;
     let mut symbols = HashMap::new();
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
 
@@ -1536,7 +1559,8 @@ pub(crate) fn inspect_user_tree_with_prelude(
         None
     };
 
-    let (user_expanded, _) = Expander::expand_with_env(user_tree, &prelude_mod.interface.macros)?;
+    let inherited_macros = build_inherited_macros(Some(prelude_mod.as_ref()), &std_mods);
+    let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
     let mut symbols = HashMap::new();
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
 

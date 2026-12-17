@@ -19,7 +19,7 @@ std = mod do
             relative, path-relative,
         }
 
-        ;;; Returns `True` when `p` begins with `/` (an absolute POSIX path).
+        ;;; Returns `true` when `p` begins with `/` (an absolute POSIX path).
         is-abs :: String -> Bool
         is-abs = p -> str-starts-with "/" p
 
@@ -53,7 +53,7 @@ std = mod do
             segs = collapse-segments (abs, str-split "/" p)
             joined = str-join "/" segs
             if abs then
-                "/" + joined
+                "/" ~ joined
             else if str-is-empty joined then
                 "."
             else
@@ -74,7 +74,7 @@ std = mod do
         else if str-is-empty b then
             normalize a
         else
-            normalize (a + "/" + b)
+            normalize (a ~ "/" ~ b)
 
         ;;; Alias for `join`.
         path-join :: String -> String -> String
@@ -165,7 +165,7 @@ std = mod do
             end
             match go (0, None, chars) do
                 | Some 0 -> None
-                | other  -> other
+                | other -> other
             end
         end
 
@@ -176,7 +176,7 @@ std = mod do
             b = basename p
             match last-dot-index b do
                 | Some idx -> Some (str-slice idx (str-len b) b)
-                | None     -> None
+                | None -> None
             end
         end
 
@@ -190,7 +190,7 @@ std = mod do
             b = basename p
             match last-dot-index b do
                 | Some idx -> str-slice 0 idx b
-                | None     -> b
+                | None -> b
             end
         end
 
@@ -209,14 +209,14 @@ std = mod do
             else if str-starts-with "." new-ext then
                 new-ext
             else
-                "." + new-ext
-            file = base-stem + suffix
+                "." ~ new-ext
+            file = base-stem ~ suffix
             if d == "." and not (str-starts-with "./" p) then
                 file
             else if d == "/" then
-                "/" + file
+                "/" ~ file
             else
-                d + "/" + file
+                d ~ "/" ~ file
         end
 
         ;;; Alias for `with-ext`.
@@ -226,7 +226,7 @@ std = mod do
         ; Drops common leading segments from two normalized segment lists.
         drop-common-prefix = (xs, ys) -> match (xs, ys) do
             | ([a, ..ra], [b, ..rb]) if a == b -> drop-common-prefix (ra, rb)
-            | _                                -> (xs, ys)
+            | _ -> (xs, ys)
         end
 
         ;;; Computes a lexical relative POSIX path from `base` to `target`.
@@ -244,7 +244,7 @@ std = mod do
                     filter (s -> not (str-is-empty s)) (str-split "/" p)
                 (rem-base, rem-target) = drop-common-prefix (to-segs nb, to-segs nt)
                 ups = map (_ -> "..") rem-base
-                all-segs = ups + rem-target
+                all-segs = ups ++ rem-target
                 if is-empty all-segs then "." else str-join "/" all-segs
             end
         end

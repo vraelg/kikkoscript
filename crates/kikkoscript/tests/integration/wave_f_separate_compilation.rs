@@ -124,7 +124,7 @@ outer = mod do
             end
 
             impl Label Int = do
-                label-of = n -> "int:" + (to-string n)
+                label-of = n -> "int:" ~ (to-string n)
             end
 
             type Positive = Int where x -> x > 0
@@ -259,7 +259,7 @@ trait Describe a = do
 end
 
 impl Describe Int = do
-    describe = n -> "n=" + (to-string n)
+    describe = n -> "n=" ~ (to-string n)
 end
 "#,
     );
@@ -415,7 +415,7 @@ end
 fn cross_module_std_combinations_and_authentic_std_spans() {
     // Exercise std.fmt + std.pred + std.json + std.map + std.cli + std.os + std.supervisor + std.concurrency
     let src = r#"
-use std.fmt.{ show }
+use std.fmt.{ to-string }
 use std.pred.{ accepts }
 use std.json.{ parse-exact, stringify, get-in, as-int }
 use std.map.{ map-get-in }
@@ -438,17 +438,17 @@ spec = Cmd-Spec (Cmd-Info {
     about = "demo",
     flags = [Flag-Spec { name = "verbose", short = Some "v", help = "verbose" }],
     opts = [],
-    args = [Arg-Spec { name = "input", required = True, help = "input" }],
+    args = [Arg-Spec { name = "input", required = true, help = "input" }],
     subcommands = [],
 })
 cli-ok = match (parse-args spec ["-v", "pos1"]) do
     | Cli-Ok r -> (has-flag "verbose" r) and (get-arg 0 r == Some "pos1")
-    | _ -> False
+    | _ -> false
 end
 sup-out = supervise default-supervisor-opts [
     child-spec "w" Temporary (_ -> 42)
 ]
-((show 7, nested), (pred-ok, cli-ok), (stringify (Json-Arr [Json-Int 1, Json-Int 2]), sup-out.restarts == 0 and m-nested == Some 9))
+((to-string 7, nested), (pred-ok, cli-ok), (stringify (Json-Arr [Json-Int 1, Json-Int 2]), sup-out.restarts == 0 and m-nested == Some 9))
 "#;
     let out: ((String, Option<i64>), (bool, bool), (String, bool)) = Host::sandbox(5_000_000)
         .eval_str_as(src)
@@ -568,10 +568,10 @@ r3 = current ()
 fn kkb_v2_round_trip_of_separately_compiled_script_with_std_and_globals() {
     let src = r#"
 use std.json.{ stringify }
-use std.fmt.{ show }
+use std.fmt.{ to-string }
 
 payload = Json-Obj { "who" (Json-Str who), "answer" (Json-Int (base + 1)) }
-(show base) + ":" + (stringify payload)
+(to-string base) ~ ":" ~ (stringify payload)
 "#;
     let host = Host::sandbox(1_000_000)
         .with_value("who", "kikko".to_string())

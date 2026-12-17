@@ -18,6 +18,7 @@ mod std_stream_and_ord;
 mod tooling_and_diagnostics;
 mod types_and_data;
 mod v2_syntax_suite;
+mod wave1_surface_syntax;
 mod wave5_raku_completeness;
 mod wave6_cli_tui_os;
 mod wave_e_bytecode_vm;

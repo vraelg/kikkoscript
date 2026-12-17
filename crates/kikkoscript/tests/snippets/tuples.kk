@@ -2,6 +2,6 @@
 ; outcome: success
 
 () ; empty
-(True,) ; unary
-(True, False) ; binary
-(1.0, True, "Hello") ; trinary
+(true,) ; unary
+(true, false) ; binary
+(1.0, true, "Hello") ; trinary

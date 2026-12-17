@@ -992,6 +992,8 @@ impl Fiber {
             Opcode::UnRecord => self.un_record().map(|()| Tick::Continue),
             Opcode::Add => self.add().map(|()| Tick::Continue),
             Opcode::Sub => self.sub().map(|()| Tick::Continue),
+            Opcode::Concat => self.concat().map(|()| Tick::Continue),
+            Opcode::SeqConcat => self.seq_concat().map(|()| Tick::Continue),
             Opcode::Neg => self.neg().map(|()| Tick::Continue),
             Opcode::Mul => self.mul().map(|()| Tick::Continue),
             Opcode::Div => self.div(),

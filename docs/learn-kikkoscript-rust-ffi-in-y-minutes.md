@@ -516,7 +516,7 @@ pub fn production_pipeline(script: &str) -> Result<(Vec<i64>, EffectTrace), Host
 | Stateful/non-parallelizable helpers | `HostModule::with_impure_fn` (blocked inside `std.par` / `par_call`) |
 | IO / stateful / replayable capabilities | `#[derive(Effect)]` + `Host::on_effect` returning `Ok(Result<T, DomainErr>)` |
 | Direct condition signaling / restart steering | `Host::on_effect_signal(\|req, restarts\| ...)` returning `ResumeSignal::InvokeRestart` or `ResumeSignal::RaiseCondition` |
-| Recoverable crate errors with crate-owned restarts | Companion `.kk` shim wrapping `Crate-*` effect in `restart` (`:retry`, `:use-value`, `:skip`) + `raise :crate/<kind> { message, ... }` |
+| Recoverable crate errors with crate-owned restarts | Companion `.kk` shim wrapping `Crate-*` effect in `restart` (`:retry`, `:use-value`, `:skip`) + `raise :crate/<kind> (Error-Info { message, ... })` |
 | Rust-side condition policy / supervision | `Host::on_condition` (sync) or `Host::eval_str_async` (async) inspecting `eff.restarts()` and returning `ResumeSignal::InvokeRestart` |
 | Compile-time capability verification | `Host::with_strict_effects(true)` + `Host::check_str` |
 

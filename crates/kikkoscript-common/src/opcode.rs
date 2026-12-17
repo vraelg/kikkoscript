@@ -43,7 +43,7 @@ pub enum Opcode {
     UnLabel = 17,
     /// Destructures a tuple.
     UnTuple = 18,
-    /// Add two values on the stack (`Int`, `Float`, `Rat`, `String`, `Bytes`, or `List`).
+    /// Add two numeric values on the stack (`Int`, `Float`, or `Rat`).
     Add = 19,
     /// Subtract two numbers on the stack.
     Sub = 20,
@@ -71,7 +71,7 @@ pub enum Opcode {
     GreaterEqual = 31,
     /// Unconditionally jump to a 4-byte little-endian bytecode offset.
     Jump = 32,
-    /// Pop a boolean and jump to a 4-byte little-endian bytecode offset if `False`.
+    /// Pop a boolean and jump to a 4-byte little-endian bytecode offset if `false`.
     JumpIfFalse = 33,
     /// Fallibly match top-of-stack against expected literal; jump to 4-byte offset on mismatch.
     TryUnData = 34,
@@ -107,7 +107,7 @@ pub enum Opcode {
     /// Pops restart dispatch closure, restart names list, and body thunk,
     /// installing a live `restart` scope around the body.
     Restart = 49,
-    /// Pops a value and pushes `True` if it is a Condition or Warning effect.
+    /// Pops a value and pushes `true` if it is a Condition or Warning effect.
     IsCondition = 50,
     /// Moves a local variable onto the stack (clearing the dead slot so
     /// uniquely owned CoW collections stay `Arc::strong_count == 1`).
@@ -181,8 +181,14 @@ pub enum Opcode {
     /// Superinstruction: `Load local; FieldAt(slot, key_con)`
     /// (`<local: u16> <slot: u16> <key_con: u16>`).
     LoadFieldAt = 75,
+    /// Concatenate two `String` values on the stack (`~`), using FBIP CoW in-place
+    /// `push_str` when the left operand is uniquely owned.
+    Concat = 76,
+    /// Concatenate two `[a]` lists or two `Bytes` buffers (`++`), using FBIP CoW
+    /// in-place append when the left operand is uniquely owned.
+    SeqConcat = 77,
     /// Does nothing. Must always be last.
-    Noop = 76,
+    Noop = 78,
 }
 
 impl TryFrom<u8> for Opcode {
@@ -275,7 +281,9 @@ impl Opcode {
             73 => Opcode::LoadConGeJump,
             74 => Opcode::LoadField,
             75 => Opcode::LoadFieldAt,
-            76 => Opcode::Noop,
+            76 => Opcode::Concat,
+            77 => Opcode::SeqConcat,
+            78 => Opcode::Noop,
             _ => return None,
         })
     }
@@ -300,6 +308,8 @@ impl Opcode {
             | Opcode::Add
             | Opcode::Sub
             | Opcode::Neg
+            | Opcode::Concat
+            | Opcode::SeqConcat
             | Opcode::Mul
             | Opcode::Div
             | Opcode::Rem

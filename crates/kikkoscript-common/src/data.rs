@@ -860,6 +860,9 @@ impl KkStr {
     /// UTF-8 bytes via [`KkStr::push_str`].
     #[inline]
     pub fn push_str_heap_delta(&self, extra_len: usize) -> usize {
+        if extra_len == 0 {
+            return 0;
+        }
         match &self.0 {
             KkStrRepr::Inline { len, .. } => {
                 let total = (*len as usize).saturating_add(extra_len);
@@ -1720,7 +1723,7 @@ pub enum Data {
     /// Exact normalized rational number (`i128 / u128`, boxed to stay compact).
     Rat(Box<Rat>),
 
-    /// A boolean (`True` or `False`).
+    /// A boolean (`true` or `false`).
     Boolean(bool),
     /// Copy-on-write UTF-8 encoded string (O(1) clone).
     String(SharedString),
@@ -1970,14 +1973,42 @@ impl Data {
         }
     }
 
-    /// Iterative, streaming, memory-bounded formatter used by `to-string` so
-    /// deeply nested trees or shared `Arc` DAGs never overflow the Rust stack
-    /// or allocate gigabytes before hitting a sandbox `memory_budget`.
+    /// Iterative, streaming, memory-bounded formatter used by `Display` and
+    /// internal primitive stringification so deeply nested trees or shared
+    /// `Arc` DAGs never overflow the Rust stack or allocate gigabytes before
+    /// hitting a sandbox `memory_budget`.
     #[allow(clippy::result_unit_err)]
     pub fn format_bounded(&self, max_bytes: usize) -> core::result::Result<String, ()> {
         let mut out = String::new();
-        self.write_iterative(&mut out, Some(max_bytes))?;
+        self.write_iterative(&mut out, Some(max_bytes), false)?;
         Ok(out)
+    }
+
+    /// Iterative, streaming, memory-bounded diagnostic formatter used by
+    /// `inspect` and REPL output: quotes strings (`"hi"`), displays record
+    /// fields (`{ host = "a" }`), maps (`{ :k "v" }`), sets (`#{1, 2}`), and
+    /// opaque callables (`<fn>`).
+    #[allow(clippy::result_unit_err)]
+    pub fn format_inspect_bounded(&self, max_bytes: usize) -> core::result::Result<String, ()> {
+        let mut out = String::new();
+        self.write_iterative(&mut out, Some(max_bytes), true)?;
+        Ok(out)
+    }
+
+    /// Formats a bounded diagnostic inspect preview (at most `max_bytes` bytes
+    /// plus `"..."`) for REPL output and debugging.
+    pub fn format_inspect_preview(&self, max_bytes: usize) -> String {
+        let mut out = String::new();
+        match self.write_iterative(&mut out, Some(max_bytes), true) {
+            Ok(()) => out,
+            Err(()) => {
+                while out.len() > max_bytes || !out.is_char_boundary(out.len()) {
+                    out.pop();
+                }
+                out.push_str("...");
+                out
+            }
+        }
     }
 
     /// Formats a bounded human-readable preview (at most `max_bytes` bytes plus
@@ -1985,7 +2016,7 @@ impl Data {
     /// huge collections can never DoS error formatting.
     pub fn format_preview(&self, max_bytes: usize) -> String {
         let mut out = String::new();
-        match self.write_iterative(&mut out, Some(max_bytes)) {
+        match self.write_iterative(&mut out, Some(max_bytes), false) {
             Ok(()) => out,
             Err(()) => {
                 while out.len() > max_bytes || !out.is_char_boundary(out.len()) {
@@ -2001,6 +2032,7 @@ impl Data {
         &self,
         out: &mut W,
         max_bytes: Option<usize>,
+        inspect_mode: bool,
     ) -> core::result::Result<(), ()> {
         enum Task<'a> {
             Lit(&'a str),
@@ -2033,8 +2065,32 @@ impl Data {
                     Data::Float(n) => push_str(&format!("{}", n), out)?,
                     Data::Integer(n) => push_str(&format!("{}", n), out)?,
                     Data::Rat(r) => push_str(&format!("{}", r), out)?,
-                    Data::Boolean(b) => push_str(if *b { "True" } else { "False" }, out)?,
-                    Data::String(s) => push_str(s.as_str(), out)?,
+                    Data::Boolean(b) => push_str(if *b { "true" } else { "false" }, out)?,
+                    Data::String(s) => {
+                        if inspect_mode {
+                            push_str("\"", out)?;
+                            for ch in s.as_str().chars() {
+                                match ch {
+                                    '\\' => push_str("\\\\", out)?,
+                                    '"' => push_str("\\\"", out)?,
+                                    '\n' => push_str("\\n", out)?,
+                                    '\r' => push_str("\\r", out)?,
+                                    '\t' => push_str("\\t", out)?,
+                                    '\0' => push_str("\\0", out)?,
+                                    c if c.is_control() => {
+                                        push_str(&format!("\\u{{{:x}}}", c as u32), out)?;
+                                    }
+                                    c => {
+                                        let mut buf = [0u8; 4];
+                                        push_str(c.encode_utf8(&mut buf), out)?;
+                                    }
+                                }
+                            }
+                            push_str("\"", out)?;
+                        } else {
+                            push_str(s.as_str(), out)?;
+                        }
+                    }
                     Data::Keyword(k) => {
                         push_str(":", out)?;
                         push_str(k.as_str(), out)?;
@@ -2068,16 +2124,52 @@ impl Data {
                         }
                         push_str(&format!("{}", rx), out)?;
                     }
-                    Data::Lambda(_) | Data::Closure(_) => push_str("Function", out)?,
-                    Data::Builtin(b) => push_str(&format!("Builtin({})", b.name()), out)?,
-                    Data::PartialBuiltin(pb) => {
-                        push_str(&format!("Builtin({})", pb.0.builtin.name()), out)?
+                    Data::Lambda(_) | Data::Closure(_) => {
+                        push_str(if inspect_mode { "<fn>" } else { "Function" }, out)?
                     }
-                    Data::Effect(eff) => push_str(&format!("Effect({})", eff.1), out)?,
-                    Data::Continuation(_) => push_str("Continuation", out)?,
-                    Data::RestartInvoker(_) => push_str("RestartInvoker", out)?,
-                    Data::RestartChecker(_) => push_str("RestartChecker", out)?,
-                    Data::Decliner(_) => push_str("Decliner", out)?,
+                    Data::Builtin(b) => {
+                        if inspect_mode {
+                            push_str(&format!("<fn {}>", b.name()), out)?
+                        } else {
+                            push_str(&format!("Builtin({})", b.name()), out)?
+                        }
+                    }
+                    Data::PartialBuiltin(pb) => {
+                        if inspect_mode {
+                            push_str(&format!("<fn {}>", pb.0.builtin.name()), out)?
+                        } else {
+                            push_str(&format!("Builtin({})", pb.0.builtin.name()), out)?
+                        }
+                    }
+                    Data::Effect(eff) => {
+                        if inspect_mode {
+                            push_str(&format!("<effect {}>", eff.1), out)?
+                        } else {
+                            push_str(&format!("Effect({})", eff.1), out)?
+                        }
+                    }
+                    Data::Continuation(_) => {
+                        push_str(if inspect_mode { "<continuation>" } else { "Continuation" }, out)?
+                    }
+                    Data::RestartInvoker(_) => push_str(
+                        if inspect_mode {
+                            "<restart-invoker>"
+                        } else {
+                            "RestartInvoker"
+                        },
+                        out,
+                    )?,
+                    Data::RestartChecker(_) => push_str(
+                        if inspect_mode {
+                            "<restart-checker>"
+                        } else {
+                            "RestartChecker"
+                        },
+                        out,
+                    )?,
+                    Data::Decliner(_) => {
+                        push_str(if inspect_mode { "<decliner>" } else { "Decliner" }, out)?
+                    }
                     Data::Kind(n) => push_str(n.as_str(), out)?,
                     Data::Label(lbl) => {
                         if matches!(lbl.1, Data::Unit) {
@@ -2120,56 +2212,80 @@ impl Data {
                         stack.push(Task::Lit("["));
                     }
                     Data::Record(fields) => {
-                        let cap = cap_opt;
-                        let entries: Vec<(&String, &Data)> = match cap {
-                            Some(c) => fields.iter().take(c).collect(),
-                            None => fields.iter().collect(),
-                        };
-                        stack.push(Task::Lit(" }"));
-                        for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
-                            stack.push(Task::Val(v));
-                            stack.push(Task::Lit(": "));
-                            stack.push(Task::Lit(k.as_str()));
-                            if idx > 0 {
-                                stack.push(Task::Lit(", "));
+                        if fields.is_empty() {
+                            push_str("{}", out)?;
+                        } else {
+                            let cap = cap_opt;
+                            let entries: Vec<(&String, &Data)> = match cap {
+                                Some(c) => fields.iter().take(c).collect(),
+                                None => fields.iter().collect(),
+                            };
+                            stack.push(Task::Lit(" }"));
+                            for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                                stack.push(Task::Val(v));
+                                stack.push(Task::Lit(if inspect_mode { " = " } else { ": " }));
+                                stack.push(Task::Lit(k.as_str()));
+                                if idx > 0 {
+                                    stack.push(Task::Lit(", "));
+                                }
                             }
+                            stack.push(Task::Lit("{ "));
                         }
-                        stack.push(Task::Lit("{ "));
                     }
                     Data::Map(entries) => {
-                        let cap = cap_opt;
-                        let items: Vec<(&Data, &Data)> = match cap {
-                            Some(c) => entries.iter().take(c).collect(),
-                            None => entries.iter().collect(),
-                        };
-                        stack.push(Task::Lit(" }"));
-                        for (idx, (k, v)) in items.into_iter().enumerate().rev() {
-                            stack.push(Task::Val(v));
-                            stack.push(Task::Lit(": "));
-                            stack.push(Task::Val(k));
-                            if idx > 0 {
-                                stack.push(Task::Lit(", "));
+                        if entries.is_empty() {
+                            push_str("{}", out)?;
+                        } else {
+                            let cap = cap_opt;
+                            let items: Vec<(&Data, &Data)> = match cap {
+                                Some(c) => entries.iter().take(c).collect(),
+                                None => entries.iter().collect(),
+                            };
+                            stack.push(Task::Lit(" }"));
+                            for (idx, (k, v)) in items.into_iter().enumerate().rev() {
+                                stack.push(Task::Val(v));
+                                stack.push(Task::Lit(if inspect_mode { " " } else { ": " }));
+                                stack.push(Task::Val(k));
+                                if idx > 0 {
+                                    stack.push(Task::Lit(", "));
+                                }
                             }
+                            stack.push(Task::Lit("{ "));
                         }
-                        stack.push(Task::Lit("{ "));
                     }
                     Data::Set(items) => {
-                        let cap = cap_opt;
-                        let elems: Vec<&Data> = match cap {
-                            Some(c) => items.iter().take(c).collect(),
-                            None => items.iter().collect(),
-                        };
-                        stack.push(Task::Lit(" }"));
-                        for (idx, item) in elems.into_iter().enumerate().rev() {
-                            stack.push(Task::Val(item));
-                            if idx > 0 {
-                                stack.push(Task::Lit(", "));
+                        if items.is_empty() {
+                            push_str("#{}", out)?;
+                        } else {
+                            let cap = cap_opt;
+                            let elems: Vec<&Data> = match cap {
+                                Some(c) => items.iter().take(c).collect(),
+                                None => items.iter().collect(),
+                            };
+                            stack.push(Task::Lit(if inspect_mode { "}" } else { " }" }));
+                            for (idx, item) in elems.into_iter().enumerate().rev() {
+                                stack.push(Task::Val(item));
+                                if idx > 0 {
+                                    stack.push(Task::Lit(", "));
+                                }
                             }
+                            stack.push(Task::Lit(if inspect_mode { "#{" } else { "#{ " }));
                         }
-                        stack.push(Task::Lit("#{ "));
                     }
-                    Data::UserData(u) => push_str(&format!("UserData({})", u.type_name()), out)?,
-                    Data::HostFn(hf) => push_str(&format!("HostFn({})", hf.name()), out)?,
+                    Data::UserData(u) => {
+                        if inspect_mode {
+                            push_str(&format!("<userdata {}>", u.type_name()), out)?
+                        } else {
+                            push_str(&format!("UserData({})", u.type_name()), out)?
+                        }
+                    }
+                    Data::HostFn(hf) => {
+                        if inspect_mode {
+                            push_str(&format!("<host-fn {}>", hf.name()), out)?
+                        } else {
+                            push_str(&format!("HostFn({})", hf.name()), out)?
+                        }
+                    }
                 },
             }
         }
@@ -2873,7 +2989,8 @@ impl PartialOrd for Data {
 impl Display for Data {
     /// Iteratively formats KikkoScript [`Data`] without native stack recursion.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        self.write_iterative(f, None).map_err(|_| core::fmt::Error)
+        self.write_iterative(f, None, false)
+            .map_err(|_| core::fmt::Error)
     }
 }
 

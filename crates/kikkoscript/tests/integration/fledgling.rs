@@ -239,11 +239,12 @@ fn arithmetic_negation_concat_and_comparisons() {
         ("10/2 == 5", Data::Boolean(true)),
         ("(-3) % 5", Data::Integer(2)),
         ("x = -4\n(-x)", Data::Integer(4)),
-        ("-2 ** 2", Data::Integer(-4)),
+        ("-2 ** 2", Data::Integer(4)),
+        ("-(2 ** 2)", Data::Integer(-4)),
         ("2 * -3", Data::Integer(-6)),
         ("10\n- 4", Data::Integer(6)),
         ("2 ** 3 ** 2", Data::Integer(512)),
-        ("\"Hello, \" + \"KikkoScript!\"", Data::String("Hello, KikkoScript!".into())),
+        ("\"Hello, \" ~ \"KikkoScript!\"", Data::String("Hello, KikkoScript!".into())),
         ("1 + 2 == 3", Data::Boolean(true)),
         ("1 != 2", Data::Boolean(true)),
         ("2 < 3", Data::Boolean(true)),
@@ -282,7 +283,7 @@ classify = n ->
     else if n == 0 then "zero"
     else "pos"
 
-(classify (-5), classify 0, classify 7, if False then 1)
+(classify (-5), classify 0, classify 7, if false then 1)
 "#;
     let val = run(compile(Source::source(src_if)).unwrap()).unwrap();
     assert_eq!(
@@ -306,8 +307,8 @@ fib 15
 
     // Mutual recursion (even / odd) via hoisting
     let src_mutual = r#"
-even = n -> if n == 0 then True else odd (n - 1)
-odd  = n -> if n == 0 then False else even (n - 1)
+even = n -> if n == 0 then true else odd (n - 1)
+odd  = n -> if n == 0 then false else even (n - 1)
 (even 34, even 35, odd 35)
 "#;
     assert_eq!(
@@ -436,7 +437,7 @@ g2 = make_getter None
 
 #[test]
 fn lists_spread_and_recursive_pattern_matching() {
-    // Construction, multiline trailing comma, `+` concatenation, and symmetric `..spread`
+    // Construction, multiline trailing comma, `++` concatenation, and symmetric `..spread`
     let src_ops = r#"
 xs = [
     1,
@@ -444,7 +445,7 @@ xs = [
     3,
 ]
 ys = [4, 5]
-([0, ..xs, ..ys, 6], [] + [7], [..xs])
+([0, ..xs, ..ys, 6], [] ++ [7], [..xs])
 "#;
     let closure = compile(Source::source(src_ops)).expect("list literals should compile");
     assert!(closure.lambda.verify());
@@ -582,7 +583,7 @@ Point { x = px, y = py } = point
     ops.inc (ops.scale (2, point.x)),
     inspect node,
     inspect (Point { x = 0, y = 7 }),
-    inspect (Point-Extra { x = 3, y = 4, extra = True }),
+    inspect (Point-Extra { x = 3, y = 4, extra = true }),
     inspect (Only-X { only_x = 1 }),
     inspect 99,
 )
@@ -629,8 +630,8 @@ math = mod do
     count = count + 4
     square = n -> n * n
     cube = n -> n * square n
-    even = n -> if n == 0 then True else odd (n - 1)
-    odd  = n -> if n == 0 then False else even (n - 1)
+    even = n -> if n == 0 then true else odd (n - 1)
+    odd  = n -> if n == 0 then false else even (n - 1)
     derived = match x do
         | secret -> secret * 2
     end
@@ -910,7 +911,7 @@ macro rot = [a, b, c] -> Block [
 macro defconst = [name, val] -> Form [name, Op "=", val]
 
 macro or_else = [a, b] -> Form [
-    Iden "if", a, Iden "then", Lit True, Iden "else", b,
+    Iden "if", a, Iden "then", Lit true, Iden "else", b,
 ]
 
 macro sum_all = do
@@ -952,7 +953,7 @@ rot a b c
 defconst answer 42
 
 ; Short-circuiting macro does NOT evaluate `1 / 0`
-short_ok = or_else True (1 / 0)
+short_ok = or_else true (1 / 0)
 
 ; Variadic recursive macro in `=`, `->`, `match`, and `(...)` positions
 total = sum_all 1 2 3 4 5
@@ -1074,8 +1075,8 @@ fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
         // 2. Tier 2 (`RecGroup`): top-level mutual recursion + equality comparison
         (
             r#"
-even = n -> if n == 0 then True else odd (n - 1)
-odd  = n -> if n == 0 then False else even (n - 1)
+even = n -> if n == 0 then true else odd (n - 1)
+odd  = n -> if n == 0 then false else even (n - 1)
 (even 20, odd 21, even == even, even != odd)
 "#,
             Data::tuple(vec![
@@ -1089,8 +1090,8 @@ odd  = n -> if n == 0 then False else even (n - 1)
         (
             r#"
 make_even = -> do
-    even = n -> if n == 0 then True else odd (n - 1)
-    odd  = n -> if n == 0 then False else even (n - 1)
+    even = n -> if n == 0 then true else odd (n - 1)
+    odd  = n -> if n == 0 then false else even (n - 1)
     even
 end
 e = make_even ()
@@ -1102,8 +1103,8 @@ e 34
         (
             r#"
 make_checker = k -> do
-    even = n -> if n == 0 then True else odd (n - 1)
-    odd  = n -> if n == 0 then False else even (n - 1)
+    even = n -> if n == 0 then true else odd (n - 1)
+    odd  = n -> if n == 0 then false else even (n - 1)
     -> even k
 end
 check = make_checker 18
@@ -1126,8 +1127,8 @@ countdown 25
         (
             r#"
 make_parity = -> mod do
-    even = n -> if n == 0 then True else odd (n - 1)
-    odd  = n -> if n == 0 then False else even (n - 1)
+    even = n -> if n == 0 then true else odd (n - 1)
+    odd  = n -> if n == 0 then false else even (n - 1)
 end
 p = make_parity ()
 (p.even 10, p.odd 11)
@@ -1163,8 +1164,8 @@ p = make_parity ()
     // 7. Also verify returning a live recursive closure keeps it alive until dropped.
     let src_live = r#"
 make_even = -> do
-    even = n -> if n == 0 then True else odd (n - 1)
-    odd  = n -> if n == 0 then False else even (n - 1)
+    even = n -> if n == 0 then true else odd (n - 1)
+    odd  = n -> if n == 0 then false else even (n - 1)
     even
 end
 make_even ()
@@ -1280,16 +1281,16 @@ end
 use helpers.{when, unless as if-not, triple}
 
 mut acc = 0
-when True do acc := acc + triple 5 end
-when False do acc := acc + 1000 end
-if-not False do acc := acc + 2 end
-if-not True do acc := acc + 1000 end
+when true do acc := acc + triple 5 end
+when false do acc := acc + 1000 end
+if-not false do acc := acc + 2 end
+if-not true do acc := acc + 1000 end
 
 ; Module alias + wildcard import brings both macros and runtime functions
 alias = helpers
 from-wildcard = do
     use alias.{..}
-    unless False do triple 4 end
+    unless false do triple 4 end
 end
 
 (acc, from-wildcard)
@@ -1313,7 +1314,7 @@ macro when = [cond, body] -> Form [
     Iden "if", cond, Iden "then", body, Iden "else", Lit (),
 ]
 macro or-else = [a, b] -> Form [
-    Iden "if", a, Iden "then", Lit True, Iden "else", b,
+    Iden "if", a, Iden "then", Lit true, Iden "else", b,
 ]
 "#,
             &PathBuf::from("src/ctrl.kk"),
@@ -1330,7 +1331,7 @@ macro add-ten = [expr] -> Form [expr, Op "+", Lit 10]
 
 bump-if = (flag, n) -> do
     mut out = n
-    when (or-else flag False) do
+    when (or-else flag false) do
         out := out + 1
     end
     out
@@ -1346,9 +1347,9 @@ end
 use ctrl.{..}
 use logic.{add-ten, bump-if}
 
-mut total = add-ten (bump-if (True, 5))
-when (or-else False True) do
-    total := total + bump-if (False, 20)
+mut total = add-ten (bump-if (true, 5))
+when (or-else false true) do
+    total := total + bump-if (false, 20)
 end
 total
 "#,

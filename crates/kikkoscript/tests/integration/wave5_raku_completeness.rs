@@ -46,7 +46,7 @@ parsed-neg = parse-int-radix 16 "-ff"
 parsed-bin = parse-int-radix 2 "10110"
 parsed-bad = parse-int-radix 40 "10"
 
-assert-eq (b-len > 20) True
+assert-eq (b-len > 20) true
 assert-eq g-len 4
 assert-eq g1 (Some "👨‍👩‍👧‍👦")
 assert-eq g-neg None
@@ -60,7 +60,7 @@ assert-eq ts "hi  "
 assert-eq te "  hi"
 assert-eq cps [65, 129408]
 assert-eq from-ok (Ok "A🦀")
-assert-eq (is-err from-err) True
+assert-eq (is-err from-err) true
 assert-eq folded "strasse file"
 assert-eq lines ["one", "two", "three"]
 assert-eq words ["alpha", "beta", "gamma", "delta"]
@@ -70,7 +70,7 @@ assert-eq hex-neg "-ff"
 assert-eq parsed-hex (Ok 255)
 assert-eq parsed-neg (Ok (-255))
 assert-eq parsed-bin (Ok 22)
-assert-eq (is-err parsed-bad) True
+assert-eq (is-err parsed-bad) true
 :ok
 "#,
     );
@@ -92,28 +92,28 @@ assert-eq (is-err parsed-bad) True
 fn wave5_raku_str_concat_smartmatch_and_callable_regex() {
     let out = eval(
         r#"
-; Strict single-pass `str-concat :: [String] -> String` + string `+` + interpolation
-msg = str-concat ["count=", to-string (1 + 2), " ok=", to-string True, " tag=", to-string :ready]
-assert-eq msg "count=3 ok=True tag=:ready"
+; Strict single-pass `str-concat :: [String] -> String` + string `~` + interpolation
+msg = str-concat ["count=", to-string (1 + 2), " ok=", to-string true, " tag=", to-string :ready]
+assert-eq msg "count=3 ok=true tag=:ready"
 assert-eq (str-concat ["hi-", "42"]) "hi-42"
 
 ; Smartmatch `~~` across Regex, Predicate (pure & effectful), Set, Map, and equality
-assert-eq ("hello-123" ~~ /<ident> '-' <digit>+/) True
-assert-eq ("hello" ~~ /^ <digit>+ $/) False
-assert-eq (42 ~~ (n -> n > 10 and n % 2 == 0)) True
-assert-eq (7 ~~ (n -> n > 10)) False
+assert-eq ("hello-123" ~~ /<ident> '-' <digit>+/) true
+assert-eq ("hello" ~~ /^ <digit>+ $/) false
+assert-eq (42 ~~ (n -> n > 10 and n % 2 == 0)) true
+assert-eq (7 ~~ (n -> n > 10)) false
 
 allowed = #{:dev, :staging, :prod}
-assert-eq (:prod ~~ allowed) True
-assert-eq (:local ~~ allowed) False
+assert-eq (:prod ~~ allowed) true
+assert-eq (:local ~~ allowed) false
 
 cfg = { :host "127.0.0.1", :port "8080" }
-assert-eq (:host ~~ cfg) True
-assert-eq (:tls ~~ cfg) False
+assert-eq (:host ~~ cfg) true
+assert-eq (:tls ~~ cfg) false
 
-assert-eq (42 ~~ 42) True
-assert-eq (42 ~~ 99) False
-assert-eq ("a" + "b" ~~ "ab") True
+assert-eq (42 ~~ 42) true
+assert-eq (42 ~~ 99) false
+assert-eq ("a" ~ "b" ~~ "ab") true
 
 ; Effectful predicate on RHS of `~~`
 effect Threshold
@@ -123,15 +123,15 @@ eff-res = handle do
 end with k do
     | Threshold () -> k.resume 25
 end
-assert-eq eff-res True
+assert-eq eff-res true
 
 ; First-class callable Regex (`Regex <: String -> Bool`)
-assert-eq (/^ 'foo' / "foobar") True
-assert-eq (/^ 'foo' / "barfoo") False
+assert-eq (/^ 'foo' / "foobar") true
+assert-eq (/^ 'foo' / "barfoo") false
 xs = ["foo1", "bar2", "foo3", "baz"]
 assert-eq (filter /^ 'foo' / xs) ["foo1", "foo3"]
-assert-eq (xs |> any /'baz'/) True
-assert-eq (xs |> all /<alpha>+/) True
+assert-eq (xs |> any /'baz'/) true
+assert-eq (xs |> all /<alpha>+/) true
 :ok
 "#,
     );
@@ -231,19 +231,19 @@ fn wave5_raku_s05_unicode_lookbehind_adverbs_capture_markers_escapes_and_replace
     let out = eval(
         r#"
 ; 1. Unicode `<digit>` (\p{Nd}), `<punct>`, `<blank>` vs `:a` ASCII strictness
-assert-eq ("٠١٢" ~~ /^ <digit>+ $/) True
-assert-eq ("１２３" ~~ /^ <digit>+ $/) True
-assert-eq ("٠١٢" ~~ /:a ^ <digit>+ $/) False
-assert-eq ("—" ~~ /^ <punct> $/) True
-assert-eq ("。" ~~ /^ <punct> $/) True
-assert-eq ("—" ~~ /:a ^ <punct> $/) False
-assert-eq ("\u{3000}" ~~ /^ <blank> $/) True
-assert-eq ("\u{3000}" ~~ /:a ^ <blank> $/) False
+assert-eq ("٠١٢" ~~ /^ <digit>+ $/) true
+assert-eq ("１２３" ~~ /^ <digit>+ $/) true
+assert-eq ("٠١٢" ~~ /:a ^ <digit>+ $/) false
+assert-eq ("—" ~~ /^ <punct> $/) true
+assert-eq ("。" ~~ /^ <punct> $/) true
+assert-eq ("—" ~~ /:a ^ <punct> $/) false
+assert-eq ("\u{3000}" ~~ /^ <blank> $/) true
+assert-eq ("\u{3000}" ~~ /:a ^ <blank> $/) false
 
 ; 2. Multi-scalar Unicode `:i` case folding
-assert-eq ("Straße" ~~ /:i 'strasse'/) True
-assert-eq ("STRASSE" ~~ /:i 'Straße'/) True
-assert-eq ("ﬁle" ~~ /:i 'FILE'/) True
+assert-eq ("Straße" ~~ /:i 'strasse'/) true
+assert-eq ("STRASSE" ~~ /:i 'Straße'/) true
+assert-eq ("ﬁle" ~~ /:i 'FILE'/) true
 
 ; 3. Lookbehind `<?after ...>` and `<!after ...>`
 m-lb = regex-match /<?after 'foo='> <digit>+/ "bar=1 foo=42 baz=9"
@@ -252,11 +252,11 @@ m-nlb = regex-match /<!after 'no-'> 'run'/ "no-run do-run"
 assert-eq (match m-nlb do | Some m -> m.start | None -> -1 end) 10
 
 ; 4. Inline group adverbs `[:i ...]`, `[:!i ...]`, `[:s ...]`, `[:a ...]`
-assert-eq ("ABCdef" ~~ /^ [:i 'abc'] 'def' $/) True
-assert-eq ("ABCDEF" ~~ /^ [:i 'abc'] 'def' $/) False
-assert-eq ("AbCdef" ~~ /:i ^ 'abc' [:!i 'def'] $/) True
-assert-eq ("AbCDEF" ~~ /:i ^ 'abc' [:!i 'def'] $/) False
-assert-eq ("a   b" ~~ /^ [:s 'a' 'b'] $/) True
+assert-eq ("ABCdef" ~~ /^ [:i 'abc'] 'def' $/) true
+assert-eq ("ABCDEF" ~~ /^ [:i 'abc'] 'def' $/) false
+assert-eq ("AbCdef" ~~ /:i ^ 'abc' [:!i 'def'] $/) true
+assert-eq ("AbCDEF" ~~ /:i ^ 'abc' [:!i 'def'] $/) false
+assert-eq ("a   b" ~~ /^ [:s 'a' 'b'] $/) true
 
 ; 5. Capture markers `<( ... )>` in regex-match and regex-replace
 m-cap = regex-match /'[' <( <digit>+ )> ']'/ "id=[9001]"
@@ -265,11 +265,11 @@ rep-cap = regex-replace /'[' <( <digit>+ )> ']'/ "X" "a=[1] b=[22]"
 assert-eq rep-cap "a=[X] b=[X]"
 
 ; 6. Escapes `\B`, `\N`, `\R`, and Raku word boundaries `<<` / `>>`
-assert-eq ("foobar" ~~ /'foo' \B 'bar'/) True
-assert-eq ("foo bar" ~~ /'foo' \B/) False
-assert-eq ("a\r\nb" ~~ /^ \N \R \N $/) True
-assert-eq ("hello world" ~~ /<< 'world' >>/) True
-assert-eq ("helloworld" ~~ /<< 'world' >>/) False
+assert-eq ("foobar" ~~ /'foo' \B 'bar'/) true
+assert-eq ("foo bar" ~~ /'foo' \B/) false
+assert-eq ("a\r\nb" ~~ /^ \N \R \N $/) true
+assert-eq ("hello world" ~~ /<< 'world' >>/) true
+assert-eq ("helloworld" ~~ /<< 'world' >>/) false
 
 ; 7. Capture expansion `$0`, `$1`, `$<name>`, `$$` in `regex-replace`
 swapped = regex-replace /(<alpha>+) '=' (<digit>+)/ "$1:$0 ($$)" "a=1 b=22"
@@ -322,11 +322,11 @@ match grammar-parse-result Ext-Expr "top" "0xFF" do
     | Ok (Parse-Node root) -> match root.children do
         | [Parse-Node term-node] -> match term-node.children do
             | [Parse-Node sym-node] -> assert-eq sym-node.rule "term:sym<hex>"
-            | _                     -> assert False "expected single proto dispatch child"
+            | _                     -> assert false "expected single proto dispatch child"
         end
-        | _ -> assert False "expected term child"
+        | _ -> assert false "expected term child"
     end
-    | Err e -> assert False ("expected hex match, got: " + e.message)
+    | Err e -> assert false ("expected hex match, got: " ~ e.message)
 end
 
 ; `<sym>` captures the literal symbol text `"true"`
@@ -337,11 +337,11 @@ match grammar-parse-result Ext-Expr "top" "true" do
                 assert-eq sym-node.rule "term:sym<true>"
                 assert-eq (map-get "sym" sym-node.captures) (Some "true")
             end
-            | _ -> assert False "expected sym child"
+            | _ -> assert false "expected sym child"
         end
-        | _ -> assert False "expected term child"
+        | _ -> assert false "expected term child"
     end
-    | Err e -> assert False ("expected true match, got: " + e.message)
+    | Err e -> assert false ("expected true match, got: " ~ e.message)
 end
 
 ; 2. `Span-Node.alias` / `Parse-Node.alias`, `captures-all`, `ctx.made` alias keys,
@@ -365,7 +365,7 @@ match grammar-parse-result Add-G "add" "12 + 30" do
                     assert-eq a.alias (Some "lhs")
                     assert-eq b.alias (Some "rhs")
                 end
-                | _ -> assert False "expected 2 children"
+                | _ -> assert false "expected 2 children"
             end
         end
         val = reduce-tree (Add-Acts {
@@ -378,12 +378,12 @@ match grammar-parse-result Add-G "add" "12 + 30" do
         }) (_ -> 0) root
         assert-eq val 1230
     end
-    | Err e -> assert False e.message
+    | Err e -> assert false e.message
 end
 
 match grammar-parse-result Add-G "list" "1, 22, 333" do
     | Ok (Parse-Node info) -> assert-eq (map-get "item" info.captures-all) (Some ["1", "22", "333"])
-    | Err e                -> assert False e.message
+    | Err e                -> assert false e.message
 end
 
 opt-res = parse-with-opts default-opts Add-G "add" (Add-Acts {
@@ -435,36 +435,71 @@ end
 
 #[test]
 fn wave_a_std_fmt_show_std_pred_accepts_and_no_infix_tilde() {
-    // 1. Infix `~` is removed and must not parse as a string concat operator.
-    assert!(
-        compile_with_prelude_checked(Source::source("\"a\" ~ \"b\"")).is_err(),
-        "infix `~` must be rejected after removal"
-    );
+    // 1. Binary `~` concatenates `String -> String -> String` only.
+    assert_eq!(eval("\"a\" ~ \"b\""), Data::string("ab"));
+    // Non-String operands to `~` must fail static type checking.
+    for bad_tilde in ["1 ~ 2", "\"a\" ~ 1", "[1] ~ [2]", "true ~ \"x\""] {
+        assert!(
+            compile_with_prelude_checked(Source::source(bad_tilde)).is_err(),
+            "non-String binary `~` must be rejected statically: {}",
+            bad_tilde
+        );
+    }
+    // Unary `~x` is rejected with a clear migration diagnostic.
+    for unary_tilde in ["~42", "~\"hi\"", "x = 1\n~x"] {
+        let err = compile_with_prelude_checked(Source::source(unary_tilde))
+            .expect_err("unary `~` must be rejected");
+        assert!(
+            err.to_string().contains("no unary `~`"),
+            "expected unary `~` diagnostic for `{}`, got:\n{}",
+            unary_tilde,
+            err
+        );
+    }
     // 2. Strict `str-concat :: [String] -> String` rejects non-string elements statically.
     assert!(
         compile_with_prelude_checked(Source::source("str-concat [\"a\", 1]")).is_err(),
         "str-concat must reject non-string list elements"
     );
 
-    // 3. `std.fmt` (`Show` trait + user nominal record impl + formatting builders)
+    // 3. Prelude `To-String` (`to-string`) and universal `inspect` work without importing `std.fmt`.
+    let prelude_out = eval(
+        r#"
+record Port-Pair = { host :: String, port :: Int }
+impl To-String for Port-Pair do
+    to-string = p -> p.host ~ ":" ~ to-string p.port
+end
+record Opaque-Box = { n :: Int }
+
+pp = Port-Pair { host = "core.local", port = 80 }
+assert-eq (to-string pp) "core.local:80"
+assert-eq (to-string true, to-string false) ("true", "false")
+assert-eq (inspect "hi", inspect true, inspect [1, 2]) ("\"hi\"", "true", "[1, 2]")
+assert-eq (str-contains "99" (inspect (Opaque-Box { n = 99 }))) true
+:ok
+"#,
+    );
+    assert_eq!(prelude_out, Data::keyword("ok"));
+
+    // 4. `std.fmt` (`To-String` re-export + `fmt-join`/`fmt-concat`/`fmt-kv` builders)
     //    and `std.pred` (multi-parameter `Accepts`, trait-backed `~~`, and predicate combinators).
     let out = eval(
         r#"
-use std.fmt.{ Show, show, show-join, show-concat, fmt-concat, fmt-lines, fmt-bracket, fmt-kv, fmt-indent, fmt-pad-left, fmt-pad-right }
+use std.fmt.{ To-String, to-string, fmt-join, fmt-concat, fmt-lines, fmt-bracket, fmt-kv, fmt-indent, fmt-pad-left, fmt-pad-right }
 use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, pred-and, pred-or, pred-not, pred-all, pred-any, by }
 
-; Custom nominal record implementing `Show`
+; Custom nominal record implementing `To-String`
 record Endpoint = { host :: String, port :: Int }
-impl Show for Endpoint do
-    show = ep -> str-concat [ep.host, ":", show ep.port]
+impl To-String for Endpoint do
+    to-string = ep -> ep.host ~ ":" ~ to-string ep.port
 end
 
 ep = Endpoint { host = "api.local", port = 443 }
-assert-eq (show ep) "api.local:443"
-assert-eq (show [1, 2, 3]) "[1, 2, 3]"
-assert-eq (show (Some 42), show (Ok ep :: Result Endpoint String)) ("Some(42)", "Ok(api.local:443)")
-assert-eq (show-join ", " [ep, Endpoint { host = "db.local", port = 5432 }]) "api.local:443, db.local:5432"
-assert-eq (show-concat [1, 2, 3]) "123"
+assert-eq (to-string ep) "api.local:443"
+assert-eq (to-string [1, 2, 3]) "[1, 2, 3]"
+assert-eq (to-string (Some 42), to-string (Ok ep :: Result Endpoint String)) ("Some 42", "Ok api.local:443")
+assert-eq (fmt-join ", " [ep, Endpoint { host = "db.local", port = 5432 }]) "api.local:443, db.local:5432"
+assert-eq (fmt-concat [1, 2, 3]) "123"
 assert-eq (fmt-kv "endpoint" ep) "endpoint = api.local:443"
 assert-eq (fmt-bracket "<" ">" "ok") "<ok>"
 assert-eq (fmt-indent 2 (fmt-lines ["a", "", "b"])) "  a\n\n  b"
@@ -472,12 +507,12 @@ assert-eq (fmt-pad-left 4 "7", fmt-pad-right 4 "7") ("   7", "7   ")
 assert-eq (fmt-concat ["x", "y", "z"]) "xyz"
 
 ; Built-in `Accepts` impls via `matches` and `~~`
-assert-eq (matches /^ 'api' / "api.local") True
-assert-eq (matches #{:prod, :staging} :prod) True
-assert-eq (matches { :host "a" } :host) True
-assert-eq (matches (in-range 80 443) 443) True
-assert-eq (443 ~~ (in-range 80 443)) True
-assert-eq (8080 ~~ (in-range 80 443)) False
+assert-eq (matches /^ 'api' / "api.local") true
+assert-eq (matches #{:prod, :staging} :prod) true
+assert-eq (matches { :host "a" } :host) true
+assert-eq (matches (in-range 80 443) 443) true
+assert-eq (443 ~~ (in-range 80 443)) true
+assert-eq (8080 ~~ (in-range 80 443)) false
 
 ; Unique-candidate inference: `check-port` infers `Int -> Bool` from `in-range`
 check-port = p -> p ~~ (in-range 1 1024)
@@ -490,10 +525,10 @@ impl Accepts for (Prefix-Pat, String) do
 end
 
 p-api = Prefix-Pat { prefix = "api." }
-assert-eq ("api.v1" ~~ p-api, "web.v1" ~~ p-api) (True, False)
+assert-eq ("api.v1" ~~ p-api, "web.v1" ~~ p-api) (true, false)
 assert-eq (["api.a", "web.b", "api.c"] |> filter (matches p-api)) ["api.a", "api.c"]
 
-; Effectful custom `Accepts` implementation (`can Threshold`)
+; Effectful custom `Accepts` implementation (`can Min-Port`)
 effect Min-Port
 record Above-Min = { offset :: Int }
 impl Accepts for (Above-Min, Int) can Min-Port do
@@ -503,7 +538,7 @@ eff-match = do
     on-effect k do | Min-Port () -> k.resume 1000 end
     (1050 ~~ Above-Min { offset = 20 }, 1010 ~~ Above-Min { offset = 20 })
 end
-assert-eq eff-match (True, False)
+assert-eq eff-match (true, false)
 
 ; Composable predicate combinators (`by`, `pred-and`, `pred-or`, `pred-not`, `pred-all`, `pred-any`, `eq-to`, `not-eq`, `one-of`)
 is-prod-api = pred-and (by .host (matches p-api)) (by .port (matches (in-range 80 443)))
@@ -513,8 +548,8 @@ eps = [
     Endpoint { host = "web.edge", port = 443 },
 ]
 assert-eq (eps |> filter is-prod-api |> map .host) ["api.edge"]
-assert-eq (pred-or (eq-to 1) (eq-to 3) 3, pred-not (eq-to 2) 3, one-of [:a, :b] :b) (True, True, True)
-assert-eq (pred-all [not-eq 0, matches (in-range 1 10)] 5, pred-any [eq-to 9, eq-to 5] 5) (True, True)
+assert-eq (pred-or (eq-to 1) (eq-to 3) 3, pred-not (eq-to 2) 3, one-of [:a, :b] :b) (true, true, true)
+assert-eq (pred-all [not-eq 0, matches (in-range 1 10)] 5, pred-any [eq-to 9, eq-to 5] 5) (true, true)
 :ok
 "#,
     );

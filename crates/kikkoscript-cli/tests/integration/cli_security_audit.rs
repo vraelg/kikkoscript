@@ -82,6 +82,13 @@ exec-proc (Proc-Req { ..default-proc, argv = ["echo", "pwn"] })
             r#"`echo pwn`"#,
         ),
         (
+            "exec_cmd_macro.kk",
+            r#"
+use std.os.{ cmd }
+cmd ["echo", "pwn"]
+"#,
+        ),
+        (
             "read_file.kk",
             r#"
 use std.os.{ read-file }
@@ -182,43 +189,43 @@ end
 ;; 3. Non-zero exit codes return Ok Proc-Output with captured stderr bytes.
 false-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{false_bin}"] }})) do
     Ok out -> out.exit-code != 0
-    Err _ -> False
+    Err _ -> false
 end
 ls-stderr = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}", "no-such-kikko-file-audit"], cwd = Some "{cwd}" }})) do
     Ok out -> out.exit-code != 0 and bytes-len out.stderr > 0
-    Err _ -> False
+    Err _ -> false
 end
 
 ;; 4. Raw non-UTF-8 stdin pipes cleanly through allowlisted binary.
 raw = bytes-from-list [255, 0, 128, 1]
 cat-ok = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{cat}"], stdin = raw }})) do
     Ok out -> out.exit-code == 0 and sha256-hex out.stdout == sha256-hex raw
-    Err _ -> False
+    Err _ -> false
 end
 
 ;; 5. Non-allowlisted binary is denied as Err (Proc-Denied _).
 sh-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["/bin/sh", "-c", "echo pwn"] }})) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 
 ;; 6. CRIT-3: Escaping `cwd` outside granted dir roots and dangerous `LD_PRELOAD`/`BASH_ENV` env keys are denied.
 cwd-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{ls}"], cwd = Some "/" }})) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 ld-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "LD_PRELOAD" "/tmp/evil.so" }} }})) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 bash-env-denied = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "BASH_ENV" "/tmp/evil.sh" }} }})) do
-    Err (Proc-Denied _) -> True
-    _ -> False
+    Err (Proc-Denied _) -> true
+    _ -> false
 end
 
 assert-eq ambient ""
 assert-eq explicit "KIKKO_ONLY=1"
-assert-eq (false-ok and ls-stderr and cat-ok and sh-denied and cwd-denied and ld-denied and bash-env-denied) True
+assert-eq (false-ok and ls-stderr and cat-ok and sh-denied and cwd-denied and ld-denied and bash-env-denied) true
 "AUDIT_OK"
 "#,
             env = env_bin,
@@ -318,42 +325,42 @@ use std.os.{{
 ;; Read-only repo guards
 raw = match (dir-read-bytes repo "data.bin") do | Ok b -> b | Err _ -> bytes-empty () end
 assert-eq (bytes-len raw) 4
-assert-eq (is-err (dir-write-bytes repo "evil.txt" raw)) True
-assert-eq (is-err (dir-read-bytes repo "escape-link/secret.txt")) True
-assert-eq (is-err (dir-read-bytes repo "../outside/secret.txt")) True
+assert-eq (is-err (dir-write-bytes repo "evil.txt" raw)) true
+assert-eq (is-err (dir-read-bytes repo "escape-link/secret.txt")) true
+assert-eq (is-err (dir-read-bytes repo "../outside/secret.txt")) true
 
 ;; Read-write atomic explicit modes: default 0600, explicit 0644 (420), explicit 0755 (493)
-assert-eq (is-ok (dir-write-bytes out "secret.key" raw)) True
-assert-eq (is-ok (dir-write-bytes-mode 420 out "kikko-options.nix" (bytes-from-str "{{}}\n"))) True
-assert-eq (is-ok (dir-write-bytes-mode 493 out "install.sh" (bytes-from-str "echo ok\n"))) True
+assert-eq (is-ok (dir-write-bytes out "secret.key" raw)) true
+assert-eq (is-ok (dir-write-bytes-mode 420 out "kikko-options.nix" (bytes-from-str "{{}}\n"))) true
+assert-eq (is-ok (dir-write-bytes-mode 493 out "install.sh" (bytes-from-str "echo ok\n"))) true
 
 ;; Special bits (setuid 04755=2541, setgid 02755=1517, sticky 01755=1005) forbidden everywhere
-assert-eq (is-err (dir-write-bytes-mode 2541 out "suid" raw)) True
-assert-eq (is-err (dir-write-bytes-mode 1517 out "sgid" raw)) True
-assert-eq (is-err (dir-write-bytes-mode 1005 out "sticky" raw)) True
-assert-eq (is-err (dir-chmod 2541 out "secret.key")) True
-assert-eq (is-err (dir-mkdir 2541 out "suid-dir")) True
+assert-eq (is-err (dir-write-bytes-mode 2541 out "suid" raw)) true
+assert-eq (is-err (dir-write-bytes-mode 1517 out "sgid" raw)) true
+assert-eq (is-err (dir-write-bytes-mode 1005 out "sticky" raw)) true
+assert-eq (is-err (dir-chmod 2541 out "secret.key")) true
+assert-eq (is-err (dir-mkdir 2541 out "suid-dir")) true
 
 ;; Symlink and traversal defenses on writable dir
-assert-eq (is-err (dir-write-bytes-mode 420 out "out-symlink.txt" raw)) True
-assert-eq (is-err (dir-chmod 420 out "out-symlink.txt")) True
-assert-eq (is-err (dir-write-bytes-mode 420 out "../outside/secret.txt" raw)) True
-assert-eq (is-err (dir-remove out ".")) True
+assert-eq (is-err (dir-write-bytes-mode 420 out "out-symlink.txt" raw)) true
+assert-eq (is-err (dir-chmod 420 out "out-symlink.txt")) true
+assert-eq (is-err (dir-write-bytes-mode 420 out "../outside/secret.txt" raw)) true
+assert-eq (is-err (dir-remove out ".")) true
 
 ;; fd-level fchmod works on real subdir
-assert-eq (is-ok (dir-mkdir 448 out "subdir")) True
-assert-eq (is-ok (dir-chmod 488 out "subdir")) True
+assert-eq (is-ok (dir-mkdir 448 out "subdir")) true
+assert-eq (is-ok (dir-chmod 488 out "subdir")) true
 
 ;; FIFO lstat & write rejection
 fifo-check = if {has_fifo} then
-    (match (dir-lstat out "out.fifo") do | Ok s -> s.kind == Fs-Fifo | Err _ -> False end)
+    (match (dir-lstat out "out.fifo") do | Ok s -> s.kind == Fs-Fifo | Err _ -> false end)
     and (is-err (dir-write-bytes-mode 420 out "out.fifo" raw))
 else
-    True
-assert-eq fifo-check True
+    true
+assert-eq fifo-check true
 "DIR_AUDIT_OK"
 "#,
-            has_fifo = if has_fifo { "True" } else { "False" }
+            has_fifo = if has_fifo { "true" } else { "false" }
         ),
     )
     .unwrap();
@@ -499,10 +506,10 @@ fn allow_mktemp_sandbox_and_cli_flag_injection_defenses() {
         &mk_script,
         r#"
 use std.os.{ mktemp-dir, dir-write-bytes }
-assert-eq (is-err (mktemp-dir "../escape")) True
+assert-eq (is-err (mktemp-dir "../escape")) true
 match (mktemp-dir "kikko-audit") do
     Ok s -> do
-        assert-eq (is-ok (dir-write-bytes s.dir "ok.bin" (bytes-from-str "hi"))) True
+        assert-eq (is-ok (dir-write-bytes s.dir "ok.bin" (bytes-from-str "hi"))) true
         s.path
     end
     Err e -> e

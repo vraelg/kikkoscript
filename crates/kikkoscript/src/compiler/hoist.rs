@@ -1396,7 +1396,22 @@ impl Hoister {
                 exports.push((exported_name.clone(), unique));
                 found = true;
             }
-            if ctx.declared_types.contains(local_name) || ctx.imported_types.contains_key(local_name)
+            let is_outer_builtin_export = local_spanned.span.source().is_builtin_std()
+                && (self.module_pub_stack.iter().any(|outer| {
+                    outer.declared_types.contains(local_name)
+                        || outer.imported_types.contains_key(local_name)
+                }) || self.external_shapes.values().any(|s| {
+                    s.type_exports.contains(local_name)
+                        || s.exports.iter().any(|(n, _)| n == local_name)
+                }) || self.scopes.iter().any(|s| {
+                    s.locals.as_slice().iter().any(|local| {
+                        let shared = self.symbol_table.name(local);
+                        self.shared_names.get(&shared).is_some_and(|n| n == local_name)
+                    })
+                }));
+            if ctx.declared_types.contains(local_name)
+                || ctx.imported_types.contains_key(local_name)
+                || is_outer_builtin_export
             {
                 type_exports.push((exported_name.clone(), local_name.clone()));
                 if let Some((cfield, cunique)) = ctx.contract_fields.get(local_name) {
@@ -1765,7 +1780,11 @@ impl Hoister {
                 .get(&name)
                 .and_then(|s| Builtin::from_name(s))
             {
-                return SST::Base(Base::Builtin(builtin));
+                if builtin.visibility() == crate::common::BuiltinVisibility::Public
+                    || span.source().is_builtin_std()
+                {
+                    return SST::Base(Base::Builtin(builtin));
+                }
             }
         }
         // if we are hoisting the variable,

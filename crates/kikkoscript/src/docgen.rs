@@ -342,7 +342,7 @@ pub fn extract_referenced_modules(source: &Arc<Source>) -> BTreeSet<String> {
             }
         } else if let Token::Iden(mod_name) = &toks[i].item {
             if mod_name != "std"
-                && matches!(toks.get(i + 1).map(|t| &t.item), Some(Token::Op(op)) if op == ".")
+                && matches!(toks.get(i + 1).map(|t| &t.item), Some(Token::Op(op, _)) if op == ".")
                 && matches!(
                     toks.get(i + 2).map(|t| &t.item),
                     Some(Token::Iden(_) | Token::Label(_))

@@ -82,7 +82,9 @@ assert-eq (if-not (is-even 3) 'odd' 'even') 'odd'
 ## 3. Lists & Sequences (`prelude.kk` + Built-Ins)
 
 All multi-argument list functions follow **ML curried data-last** order so they
-plug straight into `|>` pipelines:
+plug straight into `|>` pipelines. Binary sequence concatenation uses `++`
+(`[a] ++ [a] -> [a]` and `Bytes ++ Bytes -> Bytes`, with FBIP CoW in-place append
+when uniquely owned):
 
 | Function | Signature / Role |
 |---|---|
@@ -135,47 +137,52 @@ assert-eq res 42
 
 - **Nominal Records**: Declare `[opaque] record Name = { field :: Type, ... } [where pred]`, construct `Name { field = val }`, update via FBIP `Name { ..base, field = val }`, destructure `Name { field, .. }` (`..` discards remaining fields), and inspect with `record-keys rec`, `record-has key rec`, `record-to-map rec`.
 - **Keywords (`Keyword`)**: First-class interned `:keyword` and namespaced `:ns/name` literals (`:host`, `:db/host`, `:net.tls/verify`), `is-keyword k`, `keyword-ns k` (`Keyword -> Option String`), `keyword-name k` (`Keyword -> String`, local segment after `/`), and callable map lookup `:key m -> Option v`.
-- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge overrides base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`. Nested path helpers (`map-get-in`, `map-assoc-in`, `map-update-in`) and schema selectors (`select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`) live in lazy `std.map`.
-- **Persistent `Set a`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, callable as `Set a :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
+- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), Clojure-style auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (supporting dotted namespaces like `#:app.db{ ... }`, `..spread`, and `:_/key` opt-out to unqualified `:key`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge overrides base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`. Nested path helpers (`map-get-in`, `map-assoc-in`, `map-update-in`) and schema selectors (`select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`) live in lazy `std.map`.
+- **Persistent `Set a`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, compile-time duplicate-literal detection rejecting forms like `#{:prod, :prod}` or `#{1, +1}`, callable as `Set a :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
+- **Structural discard (`#_`)**: Discards the immediately following balanced form in expressions, lists, maps, sets, and blocks (stackable via `#_#_`).
 
 ```kk
-m = { :cfg/a 1, :cfg/b 2 } |> map-assoc :cfg/c 3 |> map-map (v -> v * 10)
+m = #:cfg{ :a 1, :b 2, #_ :ignored #_ 99, :_/raw 5 } |> map-assoc :cfg/c 3 |> map-map (v -> v * 10)
 m2 = { ..m, :cfg/d 40 }
 s = set-union #{1, 2} #{2, 3}
-assert-eq (:cfg/c m |> option-or 0, :cfg/d m2, keyword-ns :cfg/c, keyword-name :cfg/c, set-count s, s 2) (30, Some 40, Some 'cfg', 'c', 3, True)
+assert-eq (:cfg/c m |> option-or 0, :raw m, :cfg/d m2, keyword-ns :cfg/c, keyword-name :cfg/c, set-count s, s 2) (30, Some 50, Some 40, Some 'cfg', 'c', 3, true)
 ```
 
 ---
 
 ## 6. Strings, UTF-8 Layers, Ad-Hoc `/regex/` & `grammar` Blocks
 
-- **Strings**: `str-len`, `str-byte-len`, `str-is-empty`, `str-concat` (`[String] -> String`), `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-trim-start s`, `str-trim-end s`, `str-index-of needle s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-fold-case s`, `str-scrub-ansi s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`, `to-string v`.
+- **Strings & Formatting**: Strict binary string concatenation `~` (`String -> String -> String`; no unary `~`, no automagic coercion), `str-len`, `str-byte-len`, `str-is-empty`, `str-concat` (`[String] -> String`), `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-trim-start s`, `str-trim-end s`, `str-index-of needle s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-fold-case s`, `str-scrub-ansi s`, `str-slice start end s`, `str-byte-slice start end s`, `str-lines s`, `str-words s`, `str-repeat count s`.
+- **Prelude `trait To-String` (`to-string`) & universal `inspect`**:
+  - `trait To-String a = do to-string :: a -> String end` lives in `prelude.kk` with built-in impls for `()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `Bytes`, `[a]`, `Option a`, `Result a e`, `Set a`, `Map k v`, and 2/3/4-tuples. String interpolation (`"${expr}"`), `std.io` (`print`/`println`/`eprint`/`eprintln`), `std.fmt`, and `std.os.cmd` all dispatch statically through `To-String` (respecting custom `impl To-String` and refusing sealed `opaque` types without an explicit impl).
+  - `inspect :: a -> String` is the universal bounded, DAG-safe diagnostic/debug formatter (quotes strings as `"hi"`, shows record fields, renders `<fn>` for closures).
 - **Explicit UTF-8, Unicode 15.1 grapheme & display-width layers**: `str-bytes s` (`[Int]`), `str-codepoints s` (`[Int]`), `str-from-codepoints cps` (`Result String String`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`), `str-grapheme-len s`, `str-grapheme-at idx s`, `str-grapheme-slice start end s`, `str-display-width s` (UAX #11 terminal column width, ANSI-aware).
-- **Ad-hoc `/regex/` & Raku `grammar` builtins**: `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
+- **Ad-hoc `/regex/` & Raku `grammar` builtins**: Line comments inside `/regex/` and `grammar` blocks use `;` (quote literal `;` as `';'`, `\;`, or `<[;]>`). `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
+assert-eq ('hello' ~ ' ' ~ to-string 42, inspect 'hi') ('hello 42', "\"hi\"")
 assert-eq (str-grapheme-len "👨‍👩‍👧‍👦", str-display-width "漢字") (1, 4)
 assert-eq (str-index-of 'ko' 'kikko', str-scrub-ansi "\x1b[31mred\x1b[0m") (Some 3, 'red')
-assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text, 'CAT' ~~ /:i cat/) (Some 'CAT', True)
+assert-eq (regex-match /:i cat ; ignore case/ 'CAT' |> map-option .text, 'CAT' ~~ /:i cat/) (Some 'CAT', true)
 ```
 
 ---
 
 ## 7. Numbers, Exact `Rat`, `u64`, `Bytes`, `FloatArray` & Type Predicates
 
-- **Math & conversions**: `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `int-to-hex`, `parse-int`, `parse-int-radix radix s`, `parse-float`.
+- **Math, strict numeric operators & conversions**: Binary `+`/`-`/`*`/`/`/`%`/`**` and tight prefix unary `+x`/`-x` (strictly `Num a =>`; `-2 ** 2 == 4`, `-(2 ** 2) == -4`), `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `int-to-hex`, `parse-int`, `parse-int-radix radix s`, `parse-float`.
 - **Bitwise**: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shl`, `bit-shr`.
 - **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`.
 - **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
-- **Immutable `Bytes` & SHA-256**: `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`, `sha256-bytes`, `sha256-hex`.
+- **Immutable `Bytes` & SHA-256**: Concatenation via `++` (`Bytes ++ Bytes -> Bytes`), `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`, `sha256-bytes`, `sha256-hex`.
 - **Dense `FloatArray`**: `f64-zeros`, `f64-from-list`, `f64-to-list`, `f64-len`, `f64-get`, `f64-set`, `f64-push`, `f64-slice`, `f64-sum`, `f64-dot`, `f64-add`, `f64-scale`.
 - **Runtime type predicates (flow-sensitive in `if` & `match` guards)**: `is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`, `is-keyword`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`, `is-regex`.
 
 ```kk
-assert-eq (rat 1 3 + rat 1 6) 0.5
-assert-eq (is-keyword :ok) True
-assert-eq (bytes-from-str 'hi' |> bytes-to-hex) '6869'
+assert-eq (rat 1 3 + rat 1 6, -2 ** 2, -(2 ** 2)) (0.5, 4, -4)
+assert-eq (is-keyword :ok) true
+assert-eq (bytes-from-str 'hi' ++ bytes-from-str 'ok' |> bytes-to-hex) '68696f6b'
 assert-eq (bytes-from-str 'abc' |> sha256-hex) 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
 assert-eq (bytes-from-str 'abc' |> sha256-bytes |> bytes-len) 32
 assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
@@ -187,7 +194,7 @@ assert-eq (f64-dot (f64-from-list [1.0, 2.0]) (f64-from-list [3.0, 4.0])) 11.0
 
 - **Composable handlers**: `with-default fallback thunk`, `try-condition thunk` (returns `Ok v` or `Err cond`), `ignore-warnings thunk`, `strict-warnings thunk`, `collect-warnings thunk` (returns `(val, warnings)`), `then-handle outer inner thunk`.
 - **Pure state effect**: `run-state init thunk` (returns `(val, final-state)`), `get-state ()`, `put-state v`, `modify-state f`.
-- **Macro token-tree ADT**: `Token-Tree` (`Block | Brace | List | Form | Iden | Label | Op | Lit`).
+- **Macro token-tree ADT**: `Token-Tree` (`Block | Brace | Ns-Brace | List | Set | Form | Iden | Label | Op | Op-Prefix | Op-Tight | Op-Postfix | Lit`).
 - **Assertions**: `assert cond msg`, `assert-eq actual expected`, `assert-raises thunk msg`.
 
 ```kk
@@ -204,9 +211,9 @@ assert-eq (val, st) (20, 20)
 
 Individually compiled and cached automatically on first reference with zero startup cost when unused:
 
-- **`std.fmt`** (pure zero-`mut` explicit formatting and static `Show` trait):
-  - Trait & method: `trait Show a = do show :: a -> String end` with built-in impls for `()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `[a]`, `Option a`, and `Result a e`.
-  - Functions: `show`, `show-join sep xs`, `show-concat xs`, `fmt-concat parts`, `fmt-join sep parts`, `fmt-lines lines`, `fmt-bracket open close body`, `fmt-kv key val`, `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`.
+- **`std.fmt`** (pure zero-`mut` explicit formatting builders re-exporting prelude `To-String`):
+  - Re-exports: `To-String` trait and `to-string :: To-String a => a -> String` from `prelude.kk`.
+  - Functions: `fmt-concat xs` (`To-String a => [a] -> String`), `fmt-join sep xs` (`To-String a => String -> [a] -> String`), `fmt-lines lines` (`[String] -> String`), `fmt-bracket open close body`, `fmt-kv key val` (`To-String a => String -> a -> String`), `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`.
 - **`std.pred`** (pure zero-`mut` multi-parameter `Accepts` smartmatch protocol & predicate combinators):
   - Trait & range type: `trait Accepts pat val can e = do accepts :: pat -> val -> Bool can e end` (built-in impls for `(Regex, String)`, `(Set a, a)`, `(Map k v, k)`, `(a -> Bool can e, a)`, and `(Int-Range, Int)` — also dispatched directly by `val ~~ pat`), plus `record Int-Range = { lo :: Int, hi :: Int }` and `in-range lo hi`.
   - Combinators: `accepts`, `matches pat val`, `eq-to expected`, `not-eq unexpected`, `one-of allowed`, `pred-and p q`, `pred-or p q`, `pred-not p`, `pred-all preds`, `pred-any preds`, `by proj pred`.
@@ -228,7 +235,7 @@ Individually compiled and cached automatically on first reference with zero star
   - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
 - **`std.io`** (standard I/O streams, TTY queries, clean `defer`-unwinding `exit`, and pure zero-`mut` test harness):
   - Effects: `Write`, `Write-Err`, `Flush`, `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Is-Tty`, `Exit`.
-  - Functions: `print`, `println`, `eprint`, `eprintln`, `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer stdin-lines thunk` (returns `(result, stdout, stderr)`).
+  - Functions: `print`, `println`, `eprint`, `eprintln` (all accepting any `To-String a => a -> () can Write` / `Write-Err`), `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer stdin-lines thunk` (returns `(result, stdout, stderr)`).
 - **`std.cli`** (pure zero-`mut` declarative CLI parser & help/version generator):
   - Types: `Flag-Spec`, `Opt-Spec`, `Arg-Spec`, `Cmd-Info`, `Cmd-Spec` (`Cmd-Spec Cmd-Info`), `Parsed-Cli`, `Cli-Outcome` (`Cli-Ok | Cli-Help | Cli-Version | Cli-Err`).
   - Functions: `flag-spec`, `opt-spec`, `arg-spec`, `default-cmd`, `format-help`, `parse-args`, `parse-env-args`, `has-flag`, `get-opt`, `get-opt-or`, `get-opts`, `get-arg`.
@@ -238,8 +245,8 @@ Individually compiled and cached automatically on first reference with zero star
   - Functions: `term-size`, `term-write`, `term-read-event`, `with-raw-term`, `with-alt-screen`, `with-hidden-cursor`, `with-tui`, `no-color-active`, `style-wrap`, `style-bold`, `style-dim`, `style-italic`, `style-underline`, `style-fg`, `style-bg`, `style-reset`, `move-to`, `clear-screen`, `clear-line`, `pad-right`, `pad-left`, `truncate-width`, `draw-box`, `render-list`, `render-table`, `render-status-bar`, `render-progress`, `run-app`, `with-mock-term`.
 - **`std.path`** (pure zero-`mut` lexical POSIX path manipulation):
   - Functions (with `path-*` aliases): `is-abs`, `normalize`, `join`, `join-all`, `split`, `dirname`, `basename`, `ext`, `stem`, `with-ext`, `relative`.
-- **`std.os`** (opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by shell-free backticks `` `cmd ${arg}` `` and `std.cli`):
-  - Subprocesses: `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), `exec-interactive` (`Exec-Interactive`, `Interactive-Proc-Req` with `default-interactive-proc` inheriting stdio for `$EDITOR`-style tools), plus legacy `exec` (`Exec`) and `exec-shell` (`Exec-Shell`). Backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { ... })`.
+- **`std.os`** (opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by `std.cli` and `Exec-Proc`):
+  - Subprocesses: hygienic shell-free macros `cmd [...]` and `cmd-in dir [...]` (converting each element via static `To-String` with `..spread` list support and dispatching directly via `Exec-Proc (Proc-Req { ... })` with zero `/bin/sh -c`), `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), `exec-interactive` (`Exec-Interactive`, `Interactive-Proc-Req` with `default-interactive-proc` inheriting stdio for `$EDITOR`-style tools), plus `exec` (`Exec`) and `exec-shell` (`Exec-Shell`).
   - Process, env & time: `env` (`Read-Env`), `clock-now` (`Clock-Now`), `clock-monotonic` (`Clock-Monotonic`), `sleep-ms` (`Clock-Sleep`), `format-utc-iso8601` (pure UTC RFC 3339 formatter), `args` (`Os-Args`), `pid` (`Os-Pid`), `cwd` (`Os-Cwd`), `which` (`Os-Which`).
   - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size, uid, gid }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
   - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`, `Dir-Symlink-Req`, `Dir-Rename-Req`): `dir-path`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`; setuid/setgid/sticky forbidden), `dir-write-file` (UTF-8 convenience wrapper), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-mkdir-all`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`, `dir-remove-all` (jailed recursive remove), `dir-symlink`, `dir-readlink`, `dir-rename` (atomic rename inside jail).
@@ -264,7 +271,7 @@ Individually compiled and cached automatically on first reference with zero star
   - Functor (`Ord-Spec { compare }` or any `{ compare :: a -> a -> Int can e | r }` `mod`): `make-ops spec` returning `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`, plus pre-built `int-ops`, `str-ops`, and `keyword-ops`.
 
 ```kk
-use std.fmt.{ show, fmt-kv, fmt-bracket }
+use std.fmt.{ to-string, fmt-kv, fmt-bracket, fmt-join }
 use std.pred.{ matches, in-range, pred-and, by }
 use std.json.{ parse, get-field, get-in, get-index, as-string }
 use std.map.{ map-get-in, map-assoc-in, map-update-in }
@@ -273,8 +280,8 @@ use std.ord.{ compare-str, compare-int, compare-by, then-ord, make-ops, str-ops 
 use std.path.{ join, with-ext }
 use std.os.{ format-utc-iso8601 }
 
-assert-eq (fmt-kv 'port' 443, fmt-bracket '[' ']' (show [1, 2])) ('port = 443', '[[1, 2]]')
-assert-eq (42 ~~ in-range 1 100, matches (pred-and (matches (in-range 10 50)) is-even) 42) (True, True)
+assert-eq (fmt-kv 'port' 443, fmt-bracket '[' ']' (to-string [1, 2]), fmt-join ',' [1, 2, 3]) ('port = 443', '[[1, 2]]', '1,2,3')
+assert-eq (42 ~~ in-range 1 100, matches (pred-and (matches (in-range 10 50)) is-even) 42) (true, true)
 
 doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["edge","prod"]}')
 rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-string |> option-or ''

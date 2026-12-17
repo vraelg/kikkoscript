@@ -4,7 +4,7 @@ This document specifies what KikkoScript freezes at `v1.0.0`, how evolution work
 
 ## 1. Surface Grammar Freeze and Editions
 
-- **Core Grammar Integrity Invariant**: KikkoScript maintains a single minimal surface grammar across all `1.x` releases. Any valid `1.0` program remains syntactically valid and preserves its runtime semantics across all `1.x` minor releases.
+- **Core Grammar Integrity Invariant**: KikkoScript maintains a single minimal surface grammar across all `1.x` releases, including lowercase `true`/`false` booleans, unified `;` line comments (including inside `/regex/` and `grammar` blocks), `#_` structural discard, `#{...}` sets (with compile-time duplicate-literal detection), `#:ns{...}` auto-namespaced maps, Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `${= ... =}`), strict operator roles (`+`/`-` numeric, `~` strings, `++` sequences), and language-wide whitespace-sensitive operator spacing with tight prefix unary `-`/`+`/`.`. Any valid `1.0` program remains syntactically valid and preserves its runtime semantics across all `1.x` minor releases.
 - **Edition Mechanism**: Breaking surface-syntax changes (new reserved keywords or precedence adjustments) are prohibited inside `1.x` and may only be introduced behind an explicit `[package] edition = "<year>"` opt-in in `Umibudo.toml` (and matching `Host::with_edition(...)` option), with earlier editions continuing to compile cleanly on newer `1.x` toolchains.
 - **Canonical Formatter (`kk fmt`)**: `kikkoscript::format_source` is guaranteed to be crash-free and idempotent (`format(format(s)) == format(s)`).
 
@@ -19,7 +19,7 @@ Frozen across `1.x`:
 ## 3. Standard Prelude and Lazy `std` Modules
 
 Following Isaac Clayton's Passerine minimalism, KikkoScript keeps its core standard library intentionally lean:
-- **`prelude.kk`**: Frozen signatures and zero-`mut` purity across `1.x`. Additive functions may appear in minor `1.x` releases, subject to shadowing immunity in user modules; existing names and curried data-last parameter orders will not change incompatibly.
+- **`prelude.kk`**: Frozen signatures and zero-`mut` purity across `1.x`, including static `trait To-String` (`to-string`, backing `"${expr}"` interpolation, `std.io`, and `std.fmt`) and universal bounded DAG-safe `inspect :: a -> String`. Additive functions may appear in minor `1.x` releases, subject to shadowing immunity in user modules; existing names and curried data-last parameter orders will not change incompatibly.
 - **Lazy `std` modules (16 modules: `std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`)**: Individually compiled and cached on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
 - **Higher-level libraries**: Domain packages (HTTP, CSV, SQL, OS/hardware policy schemas) live outside core `kikkoscript` as Rust `HostModule` / `#[derive(Effect)]` adapters or commit-pinned `umibudo` packages.
 

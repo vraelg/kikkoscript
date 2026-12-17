@@ -53,7 +53,7 @@ std = mod do
 
         type Child-Slot h a =
             | Slot-Running (Int, h)
-            | Slot-Finished (Child-Outcome a)
+        | Slot-Finished (Child-Outcome a)
 
         ;;; Default supervisor configuration: `One-For-One` strategy, up to 3
         ;;; restarts within a sliding window of 10 supervisor ticks.
@@ -85,33 +85,33 @@ std = mod do
                 | [] -> list-reverse acc
                 | [x, ..more] ->
                     if i == idx then
-                        go (i + 1, more, [val] + acc)
-                    else
-                        go (i + 1, more, [x] + acc)
+                    go (i + 1, more, [val] ++ acc)
+                else
+                    go (i + 1, more, [x] ++ acc)
             end
             go (0, xs, [])
         end
 
         should-restart = (policy, outcome) -> match (policy, outcome) do
-            | (Permanent, Child-Ok _)      -> True
-            | (Permanent, Child-Failed _)  -> True
-            | (Permanent, Child-Cancelled) -> False
-            | (Transient, Child-Failed _)  -> True
-            | (Transient, _)               -> False
-            | (Temporary, _)               -> False
+            | (Permanent, Child-Ok _) -> true
+            | (Permanent, Child-Failed _) -> true
+            | (Permanent, Child-Cancelled) -> false
+            | (Transient, Child-Failed _) -> true
+            | (Transient, _) -> false
+            | (Temporary, _) -> false
         end
 
         all-finished = slots -> match slots do
-            | [] -> True
+            | [] -> true
             | [Slot-Finished _, ..more] -> all-finished more
-            | [Slot-Running _, .._] -> False
+            | [Slot-Running _, .._] -> false
         end
 
         collect-results = (specs, slots) -> do
             go = (sp-rem, sl-rem, acc) -> match (sp-rem, sl-rem) do
                 | ([sp, ..sp-more], [sl, ..sl-more]) -> match sl do
                     | Slot-Finished out -> go (sp-more, sl-more, map-assoc sp.id out acc)
-                    | Slot-Running _    -> go (sp-more, sl-more, map-assoc sp.id Child-Cancelled acc)
+                    | Slot-Running _ -> go (sp-more, sl-more, map-assoc sp.id Child-Cancelled acc)
                 end
                 | _ -> acc
             end
@@ -121,12 +121,12 @@ std = mod do
         ;;; Runs `specs` under an OTP-inspired supervisor inside a structured
         ;;; `std.concurrency.scope`. Returns a `Supervisor-Report` once all
         ;;; children complete cleanly or when the sliding-window restart
-        ;;; intensity breaker trips (`intensity-exceeded = True`).
+        ;;; intensity breaker trips (`intensity-exceeded = true`).
         supervise = opts specs -> if is-empty specs then
             Supervisor-Report {
                 restarts = 0,
                 results = {},
-                intensity-exceeded = False,
+                intensity-exceeded = false,
             }
         else concurrency.scope (s -> do
             n = count specs
@@ -142,7 +142,7 @@ std = mod do
                             events.send (Sup-Child-Exited (idx, gen, Child-Cancelled))
                         end
                         | raise err -> do
-                            events.send (Sup-Child-Exited (idx, gen, Child-Failed (to-string err)))
+                            events.send (Sup-Child-Exited (idx, gen, Child-Failed (inspect err)))
                         end
                     end
                 end)
@@ -154,7 +154,7 @@ std = mod do
                 | [] -> (list-reverse acc, gen)
                 | [sp, ..more] -> do
                     slot = spawn-one (idx, gen, sp)
-                    start-initial (idx + 1, more, gen + 1, [slot] + acc)
+                    start-initial (idx + 1, more, gen + 1, [slot] ++ acc)
                 end
             end
 
@@ -163,7 +163,7 @@ std = mod do
                 indexed = do
                     go = (i, rem, acc) -> match rem do
                         | [] -> acc
-                        | [sl, ..more] -> go (i + 1, more, [(i, sl)] + acc)
+                        | [sl, ..more] -> go (i + 1, more, [(i, sl)] ++ acc)
                     end
                     go (0, slots, [])
                 end
@@ -173,7 +173,7 @@ std = mod do
                         when (i >= from-idx and i != skip-idx) do
                             match sl do
                                 | Slot-Running (_, th) -> concurrency.cancel-task s th
-                                | Slot-Finished _      -> ()
+                                | Slot-Finished _ -> ()
                             end
                         end
                         walk more
@@ -188,18 +188,18 @@ std = mod do
                 go = (i, sp-rem, sl-rem, gen, acc) -> match (sp-rem, sl-rem) do
                     | ([sp, ..sp-more], [sl, ..sl-more]) ->
                         if i < from-idx then
-                            go (i + 1, sp-more, sl-more, gen, [sl] + acc)
-                        else if i == trigger-idx then do
+                        go (i + 1, sp-more, sl-more, gen, [sl] ++ acc)
+                    else if i == trigger-idx then do
+                        new-sl = spawn-one (i, gen, sp)
+                        go (i + 1, sp-more, sl-more, gen + 1, [new-sl] ++ acc)
+                    end else match (sp.policy, sl) do
+                        | (Temporary, Slot-Finished _) ->
+                            go (i + 1, sp-more, sl-more, gen, [sl] ++ acc)
+                        | _ -> do
                             new-sl = spawn-one (i, gen, sp)
-                            go (i + 1, sp-more, sl-more, gen + 1, [new-sl] + acc)
-                        end else match (sp.policy, sl) do
-                            | (Temporary, Slot-Finished _) ->
-                                go (i + 1, sp-more, sl-more, gen, [sl] + acc)
-                            | _ -> do
-                                new-sl = spawn-one (i, gen, sp)
-                                go (i + 1, sp-more, sl-more, gen + 1, [new-sl] + acc)
-                            end
+                            go (i + 1, sp-more, sl-more, gen + 1, [new-sl] ++ acc)
                         end
+                    end
                     | _ -> (list-reverse acc, gen)
                 end
                 go (0, specs-list, slots, next-gen, [])
@@ -215,13 +215,13 @@ std = mod do
                     Supervisor-Report {
                         restarts = total-restarts,
                         results = collect-results (specs, slots),
-                        intensity-exceeded = False,
+                        intensity-exceeded = false,
                     }
                 end else match events.recv () do
                     | None -> Supervisor-Report {
                         restarts = total-restarts,
                         results = collect-results (specs, slots),
-                        intensity-exceeded = False,
+                        intensity-exceeded = false,
                     }
                     | Some (Sup-Child-Exited (idx, ev-gen, outcome)) ->
                         match list-nth-opt (idx, slots) do
@@ -237,7 +237,7 @@ std = mod do
                                             Supervisor-Report {
                                                 restarts = total-restarts,
                                                 results = collect-results (specs, updated-slots),
-                                                intensity-exceeded = True,
+                                                intensity-exceeded = true,
                                             }
                                         end else do
                                             next-restarts = [..recent, next-tick]

@@ -2,7 +2,7 @@
 //! and composable grammar engine for KikkoScript.
 //!
 //! Design choices informed by MoarVM / QRegex, Raku S05, and LPeg:
-//! - **Insignificant whitespace & `#` comments by default**, `:i` (ignorecase),
+//! - **Insignificant whitespace & `;` comments by default**, `:i` (ignorecase),
 //!   `:r` / `:token` (ratchet / non-backtracking PEG tokens), `:s` (sigspace),
 //!   `:rule` (ratchet + sigspace), and `:a` / `:ascii` (strict ASCII classes).
 //! - **Custom `<ws>` override**: defining a `ws` rule in a record grammar

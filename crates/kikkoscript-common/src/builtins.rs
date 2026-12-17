@@ -76,7 +76,10 @@ macro_rules! define_builtins {
             }
 
             /// Resolves both public and compiler-lowered internal VM primitive names
-            /// during `.kkb` bytecode decoding (including `__smart-match`).
+            /// during `.kkb` bytecode decoding (including `__smart-match` and
+            /// `__prim-to-string`, which appear inside self-contained prelude-bundled
+            /// `.kkb` artifacts; `CompilerInternal` is a source-level scoping guard in
+            /// `hoist.rs`, and all internal formatters remain strictly memory-bounded).
             pub fn from_bytecode_name(name: &str) -> Option<Builtin> {
                 match name {
                     $(
@@ -168,7 +171,8 @@ define_builtins! {
     StrScalars => ("str-scalars", 1, Public),
     StrGraphemes => ("str-graphemes", 1, Public),
     StrSlice => ("str-slice", 3, Public),
-    ToString => ("to-string", 1, Public),
+    Inspect => ("inspect", 1, Public),
+    PrimToString => ("__prim-to-string", 1, CompilerInternal),
     // Core math, numeric conversion & bitwise primitives
     Abs => ("abs", 1, Public),
     Min => ("min", 2, Public),

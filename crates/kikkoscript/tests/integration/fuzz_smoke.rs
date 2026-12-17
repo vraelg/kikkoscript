@@ -26,7 +26,8 @@ fn kk_token_strategy() -> impl Strategy<Value = String> {
         Just("y".to_string()),
         Just("1".to_string()),
         Just("0.5".to_string()),
-        Just("True".to_string()),
+        Just("true".to_string()),
+        Just("false".to_string()),
         Just("'a'".to_string()),
         Just("\"hi ${x}\"".to_string()),
         Just("/<digit>+/".to_string()),
@@ -46,6 +47,8 @@ fn kk_token_strategy() -> impl Strategy<Value = String> {
         Just("&".to_string()),
         Just("+".to_string()),
         Just("-".to_string()),
+        Just("~".to_string()),
+        Just("++".to_string()),
         Just("if".to_string()),
         Just("then".to_string()),
         Just("else".to_string()),
@@ -114,6 +117,7 @@ proptest! {
             Data::Integer(-1),
             Data::Float(1.5),
             Data::string("x"),
+            Data::bytes(vec![1, 2]),
             Data::kind("Tag"),
             Data::list(vec![Data::Integer(1), Data::Integer(2)]),
             Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
@@ -129,7 +133,7 @@ proptest! {
 
     #[test]
     fn fuzz_smoke_5_regex_and_grammar_never_panic_or_hang(
-        pat in "[a-z0-9()\\[\\]{}<>*+?|^$\\\\:=., -]{0,48}",
+        pat in "[a-z0-9()\\[\\]{}<>*+?|^$\\\\:=.,; -]{0,48}",
         text in "[a-z0-9 _-]{0,48}",
     ) {
         if let Ok(rx) = RegexProgram::compile(&pat, RegexFlags::default()) {
@@ -169,6 +173,7 @@ fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
         Data::Integer(7),
         Data::Float(2.5),
         Data::string("hi"),
+        Data::bytes(vec![1, 2]),
         Data::kind("Tag"),
         Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
         Data::list(vec![Data::Integer(1), Data::Integer(2)]),
@@ -183,6 +188,8 @@ fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
     let binary_ops = [
         Opcode::Add,
         Opcode::Sub,
+        Opcode::Concat,
+        Opcode::SeqConcat,
         Opcode::Mul,
         Opcode::Div,
         Opcode::Rem,

@@ -19,7 +19,12 @@ Use lowercase `kebab-case` everywhere an identifier or keyword begins with a low
 | Source files & modules | `src/lib.kk`, `src/my-math.kk`, `tests/odd-even.kk` | `src/my_math.kk` |
 
 - **Underscore `_` for wildcards and intentionally unused bindings**: Use `_` in discard patterns (`_ -> ...`, `[_, ..rest] -> ...`, `Secret-Cfg { secret = _, host }`) and a leading `_` prefix (`_unused`) to silence unused-variable warnings in `kk check` and `kk lsp`. Do not use underscores inside multi-word identifiers.
-- **Spaces around subtraction `-`**: Because internal hyphens continue identifiers (`my-var`, `utf-8`), always put spaces around binary subtraction (`x - y`, `n - 1`).
+- **Whitespace-sensitive operator spacing & strict operator roles**:
+  - Put symmetric spacing around binary operators: spaces on both sides (`x - y`, `a + b`, `s1 ~ s2`, `xs ++ ys`, `a == b`, `a *\n    b`) or tight on both sides (`1+2`, `1-2`, `a~b`, `xs++ys`; internal hyphens between identifier characters still form a single kebab-case identifier `my-var`). Asymmetric binary spacing (`a ~b`, `a~ b`, `a* b`, `a- b`) is a compile-time syntax error.
+  - Attach prefix unary `-`, `+`, and `.` directly to their operand with whitespace or an open delimiter before them (`add -5 +3`, `map .name users`, `-2 ** 2 == 4`, `-(2 ** 2) == -4`). Binary field access `.` is always tight (`rec.field`; `rec . field` is a syntax error).
+  - Keep operators to their strict roles: `+` and `-` (binary and unary) are strictly numeric (`Num a =>`), `~` is strictly `String -> String -> String` (no unary `~`), and `++` is strictly sequence concatenation (`[a] ++ [a]`, `Bytes ++ Bytes`).
+- **Lowercase booleans**: Boolean values are lowercase `true` and `false`; the `Bool` type name stays capitalized.
+- **Unified `;` comments and `#_` structural discard**: Use `;` / `;;` line comments everywhere — including inside `/regex/` literals and `grammar` blocks (quote literal `;` as `';'`, `\;`, or `<[;]>`) — and `#_` to structurally discard a single form in expressions, lists, maps, sets, or blocks.
 
 ---
 
@@ -34,7 +39,8 @@ In ML syntax, leading uppercase distinguishes constructors, types, records, gram
 | Conditions & warnings | `:std/empty-list`, `:db/timeout`, `:net/bad-port`, `:app/deprecated` | `Empty-List`, `not_found` |
 | Restart names | `\| :use-value v -> ...`, `\| :skip -> ...`, `\| :continue -> ...` | `Use-Value`, `use_value`, `useValue` |
 | Algebraic effects | `Write`, `Show`, `State-Get`, `State-Put`, `Read-Env`, `Exec-Proc` | `state_get`, `StateGet` |
-| Type & effect annotations | `Int`, `Float`, `Bool`, `String`, `Keyword`, `Condition`, `Warning`, `can raise :std/empty-list` | `int`, `str` |
+| Traits | `To-String`, `Accepts`, `Describe` | `to_string`, `toString` |
+| Type & effect annotations | `Int`, `Float`, `Bool`, `String`, `Keyword`, `Condition`, `Warning`, `can raise :std/empty-list` | `int`, `str`, `bool` |
 
 By convention, structured conditions pair a namespaced `:ns/name` tag with a **declared nominal record** (or open `{ :key val }` map) carrying a human-readable `message` field:
 
@@ -58,7 +64,7 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 
 | Clojure Convention | KikkoScript (ML Translation) | Rationale |
 |---|---|---|
-| Keywords, sets & persistent maps (`:db/host`, `#{:dev :prod}`, `{:host "db"}`) | First-class `:keyword` / `:ns/name` atoms (`:db/host`, `:prod`), callable lookup (`:db/host cfg -> Option v`), `#{...}` callable sets (`envs \|> filter #{:dev, :prod}`), and bare `{ ... }` persistent `Map` literals (`{ :db/host "db", :db/port 5432 }`, `{ ..base, :db/port 8443 }`) with `std.map.{ select-map, map-get-in, map-assoc-in, map-update-in }` | Code blocks use `do ... end`, leaving bare `{ ... }` exclusively for immutable persistent maps and `#{...}` for callable sets, while fixed-schema domain records use explicit `record Name = { ... }` declarations. |
+| Keywords, sets, maps & discard (`:db/host`, `#{:dev :prod}`, `#:db{:host "db"}`, `#_form`) | First-class `:keyword` / `:ns/name` atoms (`:db/host`, `:prod`), callable lookup (`:db/host cfg -> Option v`), `#{...}` callable sets (`envs \|> filter #{:dev, :prod}`) with compile-time duplicate-literal detection, bare `{ ... }` persistent `Map` literals (`{ :db/host "db", :db/port 5432 }`, `{ ..base, :db/port 8443 }`), `#:ns{ :host "db", :_/env "prod" }` auto-namespaced map literals, `#_` structural expression discard, and `std.map.{ select-map, map-get-in, map-assoc-in, map-update-in }` | Code blocks use `do ... end`, leaving bare `{ ... }` and `#:ns{ ... }` exclusively for immutable persistent maps, `#{...}` for callable sets, and `#_` for balanced-form discard, while fixed-schema domain records use explicit `record Name = { ... }` declarations. |
 | Trailing `?` predicates (`empty?`, `some?`, `even?`, `contains?`) | `is-*` / `has-*` prefixes (`is-empty`, `is-some`, `is-even`, `is-keyword`, `has-restart`) and `all` / `any` | Keeps `?` and `!` free for ML operator syntax (`!=`, future `?` operators) while reading naturally in prefix application (`if is-empty items then ... else ...`) and avoiding any collision between `some` and the `Some` constructor. |
 | Trailing `!` for mutation / side effects (`swap!`, `reset!`) | Grammar-level `mut` / `:=` for local mutation; uppercase `Effect` tags for host IO (`Write`, `State-Put`, `Exec-Proc`) | Mutability and effects are enforced by the compiler and effect-row type system rather than relying only on naming discipline. |
 | `*earmuffs*` for dynamic variables (`*out*`, `*state*`) | Algebraic effects (`Write`, `State-Get`, `State-Put`) and `on-effect` / `handle` / `on-restart` scopes | Delimited effect handlers give lexically composable dynamic context with static effect rows and zero hidden global state. |

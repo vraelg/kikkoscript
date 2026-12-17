@@ -63,7 +63,7 @@ pub fn new(opts: NewOpts) -> Result<(), String> {
         fs::write(
             &entry_path,
             format!(
-                ";;;; Public library module for `{name}`.\n\n@pub {{ greet }}\n\n;;; Greets `who` by name.\n;;;\n;;; ```kk\n;;; assert-eq (\"Hello, \" + \"KikkoScript.\") \"Hello, KikkoScript.\"\n;;; ```\ngreet :: String -> String\ngreet = who -> \"Hello, \" + who + \".\"\n"
+                ";;;; Public library module for `{name}`.\n\n@pub {{ greet }}\n\n;;; Greets `who` by name.\n;;;\n;;; ```kk\n;;; assert-eq (\"Hello, \" ~ \"KikkoScript.\") \"Hello, KikkoScript.\"\n;;; ```\ngreet :: String -> String\ngreet = who -> \"Hello, \" ~ who ~ \".\"\n"
             ),
         )
         .map_err(|_| "Could not create library entrypoint")?;

@@ -158,7 +158,8 @@ impl Fiber {
             | Builtin::IntToHex
             | Builtin::ParseIntRadix
             | Builtin::StrConcat
-            | Builtin::ToString => self
+            | Builtin::Inspect
+            | Builtin::PrimToString => self
                 .call_builtin_strings(builtin, arg, &span)
                 .map(BuiltinOutcome::Value),
 

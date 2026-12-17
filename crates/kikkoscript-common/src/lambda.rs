@@ -413,6 +413,8 @@ impl Lambda {
                 | Opcode::Add
                 | Opcode::Sub
                 | Opcode::Neg
+                | Opcode::Concat
+                | Opcode::SeqConcat
                 | Opcode::Mul
                 | Opcode::Div
                 | Opcode::Rem
@@ -808,6 +810,8 @@ impl Lambda {
                 | Opcode::Field
                 | Opcode::Add
                 | Opcode::Sub
+                | Opcode::Concat
+                | Opcode::SeqConcat
                 | Opcode::Mul
                 | Opcode::Div
                 | Opcode::Rem
@@ -1601,6 +1605,8 @@ impl fmt::Display for Lambda {
                 | Opcode::Add
                 | Opcode::Sub
                 | Opcode::Neg
+                | Opcode::Concat
+                | Opcode::SeqConcat
                 | Opcode::Mul
                 | Opcode::Div
                 | Opcode::Rem

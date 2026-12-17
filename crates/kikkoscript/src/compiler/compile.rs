@@ -1280,6 +1280,8 @@ impl Compiler {
         let ir = match op {
             BinOp::Add => IrOp::Add,
             BinOp::Sub => IrOp::Sub,
+            BinOp::Concat => IrOp::Concat,
+            BinOp::SeqConcat => IrOp::SeqConcat,
             BinOp::Mul => IrOp::Mul,
             BinOp::Div => IrOp::Div,
             BinOp::Rem => IrOp::Rem,
@@ -1301,6 +1303,7 @@ impl Compiler {
         self.code_buf.mark_span(&expr.span);
         match op {
             UnaryOp::Neg => self.code_buf.push(IrOp::Neg),
+            UnaryOp::Pos => {}
         }
         Ok(())
     }

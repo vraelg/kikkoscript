@@ -11,7 +11,7 @@
 //! ## Core Features (ADR-0006)
 //! - **Level-based HM generalization** with occurs checks and automatic level
 //!   adjustment.
-//! - **Constrained type variables (`Any < Addable < Numeric`)** for overloaded
+//! - **Constrained type variables (`Any < Numeric < Fractional`, `Any < Seq`)** for overloaded
 //!   `+` (`Int`, `Float`, `String`, `[a]`) and numeric/comparison operators
 //!   (`Int`, `Float`).
 //! - **Open Rémy structural records** (`{ x: Int | r }`) and **open nominal
@@ -647,7 +647,7 @@ impl Unifier {
         sst: &Spanned<SST>,
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
-        env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
+        env_schemes: Option<(&str, &HashMap<String, Scheme>, Option<&crate::compiler::interface::ModuleInterface>)>,
     ) -> Result<(InferredType, HashSet<crate::common::SpanKey>, TraitPlan, usize), Syntax> {
         Self::check_with_globals_effects_and_env_schemes(
             sst,
@@ -666,12 +666,14 @@ impl Unifier {
         meta: &HoistMeta,
         global_tys: &BTreeMap<String, Ty>,
         host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
-        env_schemes: Option<(&str, &HashMap<String, Scheme>)>,
+        env_schemes: Option<(&str, &HashMap<String, Scheme>, Option<&crate::compiler::interface::ModuleInterface>)>,
     ) -> Result<(InferredType, HashSet<crate::common::SpanKey>, TraitPlan, usize), Syntax> {
         let mut unifier = Unifier::new(meta);
 
         let root_eff = unifier.fresh_effect_row();
-        let target = if !global_tys.is_empty() || env_schemes.is_some_and(|(_, m)| !m.is_empty()) {
+        let target = if !global_tys.is_empty()
+            || env_schemes.is_some_and(|(_, m, b)| !m.is_empty() || b.is_some())
+        {
             if let SST::ScopedLambda(outer) = &sst.item {
                 let mut param_syms = Vec::new();
                 collect_wrapper_param_syms(&outer.arg.item, &mut param_syms);
@@ -704,29 +706,52 @@ impl Unifier {
                             let scheme = unifier.template_ty_to_scheme(template_ty);
                             unifier.scopes.env.insert(sym, scheme);
                         }
-                        if let Some((env_param_name, scheme_map)) = env_schemes {
-                            if name == env_param_name && !scheme_map.is_empty() {
+                        if let Some((env_param_name, scheme_map, std_bundle)) = env_schemes {
+                            if name == env_param_name
+                                && (!scheme_map.is_empty() || std_bundle.is_some())
+                            {
                                 if !unifier.scopes.env.contains_key(&sym) {
                                     let fresh = unifier.fresh_ty_var(VarKind::Any);
                                     unifier.scopes.env.insert(sym, Scheme::mono(fresh));
                                 }
-                                let mut import_ctx = ModuleImportCtx::default();
-                                let imported: Vec<(String, Scheme)> = scheme_map
-                                    .iter()
-                                    .map(|(fname, ext_sch)| {
-                                        (
-                                            fname.clone(),
-                                            unifier.import_scheme_with_ctx(ext_sch, &mut import_ctx),
-                                        )
-                                    })
-                                    .collect();
-                                unifier
-                                    .scopes
-                                    .modules
-                                    .entry(sym)
-                                    .or_default()
-                                    .schemes
-                                    .extend(imported);
+                                if !scheme_map.is_empty() {
+                                    let mut import_ctx = ModuleImportCtx::default();
+                                    let imported: Vec<(String, Scheme)> = scheme_map
+                                        .iter()
+                                        .map(|(fname, ext_sch)| {
+                                            (
+                                                fname.clone(),
+                                                unifier.import_scheme_with_ctx(
+                                                    ext_sch,
+                                                    &mut import_ctx,
+                                                ),
+                                            )
+                                        })
+                                        .collect();
+                                    unifier
+                                        .scopes
+                                        .modules
+                                        .entry(sym)
+                                        .or_default()
+                                        .schemes
+                                        .extend(imported);
+                                }
+                                if let Some(bundle) = std_bundle {
+                                    let mut std_ctx = Self::new_import_ctx(bundle);
+                                    let std_exports = unifier.import_module_interface_exports(
+                                        bundle,
+                                        Some(sym),
+                                        &["std".to_string()],
+                                        &mut std_ctx,
+                                    );
+                                    unifier
+                                        .scopes
+                                        .modules
+                                        .entry(sym)
+                                        .or_default()
+                                        .nested
+                                        .insert("std".to_string(), std_exports);
+                                }
                             }
                         }
                     }

@@ -190,25 +190,25 @@ fn sec_03_map_key_scan_dag_key_bomb_and_early_mismatch_eq() {
     // 1. Large string key lookup under small step budget must hit Budget.
     let big_key_src = r#"
 s1 = "a"
-s2 = s1 + s1
-s3 = s2 + s2
-s4 = s3 + s3
-s5 = s4 + s4
-s6 = s5 + s5
-s7 = s6 + s6
-s8 = s7 + s7
-s9 = s8 + s8
-s10 = s9 + s9
-s11 = s10 + s10
-s12 = s11 + s11
-s13 = s12 + s12
-s14 = s13 + s13
-s15 = s14 + s14
-s16 = s15 + s15
-s17 = s16 + s16
-s18 = s17 + s17
-k1 = s18 + "1"
-k2 = s18 + "2"
+s2 = s1 ~ s1
+s3 = s2 ~ s2
+s4 = s3 ~ s3
+s5 = s4 ~ s4
+s6 = s5 ~ s5
+s7 = s6 ~ s6
+s8 = s7 ~ s7
+s9 = s8 ~ s8
+s10 = s9 ~ s9
+s11 = s10 ~ s10
+s12 = s11 ~ s11
+s13 = s12 ~ s12
+s14 = s13 ~ s13
+s15 = s14 ~ s14
+s16 = s15 ~ s15
+s17 = s16 ~ s16
+s18 = s17 ~ s17
+k1 = s18 ~ "1"
+k2 = s18 ~ "2"
 m = { k1 1 }
 loop = n -> if n <= 0 then 0 else do
     _ = map-get k2 m
@@ -243,11 +243,11 @@ map-assoc p 1 {}
         dag_err
     );
 
-    // 3. Index-0 mismatch on large lists returns False in O(1) work.
+    // 3. Index-0 mismatch on large lists returns false in O(1) work.
     let early_mismatch = r#"
 xs = range 0 10000
-a = [1] + xs
-b = [2] + xs
+a = [1] ++ xs
+b = [2] ++ xs
 a == b
 "#;
     let eq_val: bool = Host::sandbox(500_000)
@@ -578,8 +578,8 @@ fn sec_12_exec_clear_denies_guest_env_forbidden_keys_and_interactive_timeout() {
             r#"
 use std.os.{ exec-proc, default-proc }
 match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "SAFE_KEY" "1" } })) do
-    | Err (Proc-Denied _) -> True
-    | _ -> False
+    | Err (Proc-Denied _) -> true
+    | _ -> false
 end
 "#,
         )
@@ -600,19 +600,19 @@ end
 use std.os.{ exec-proc, default-proc }
 s = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "SAFE_KEY" "ok" } })) do
     | Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout)) == "SAFE_KEY=ok"
-    | Err _ -> False
+    | Err _ -> false
 end
 p = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "PATH" "/tmp" } })) do
-    | Err (Proc-Denied _) -> True
-    | _ -> False
+    | Err (Proc-Denied _) -> true
+    | _ -> false
 end
 h = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "HOME" "/tmp" } })) do
-    | Err (Proc-Denied _) -> True
-    | _ -> False
+    | Err (Proc-Denied _) -> true
+    | _ -> false
 end
 g = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "GIT_EXTERNAL_DIFF" "/tmp/x" } })) do
-    | Err (Proc-Denied _) -> True
-    | _ -> False
+    | Err (Proc-Denied _) -> true
+    | _ -> false
 end
 (s, p, h, g)
 "#,
@@ -652,8 +652,8 @@ end
             r#"
 use std.os.{ exec-interactive, default-interactive-proc }
 match (exec-interactive (Interactive-Proc-Req { ..default-interactive-proc, argv = [sleep-bin, "5"] })) do
-    | Err (Proc-Timeout _) -> True
-    | _ -> False
+    | Err (Proc-Timeout _) -> true
+    | _ -> false
 end
 "#,
         )
@@ -823,12 +823,12 @@ fn reaudit_h01_grammar_trace_enforces_memory_budget_on_capture_amplification() {
     // a `Resource` error well before exhausting host memory.
     let src = r#"
 s0 = "aaaaaaaaaaaaaaaa"
-s1 = s0 + s0 + s0 + s0
-s2 = s1 + s1 + s1 + s1
-s3 = s2 + s2 + s2 + s2
-s4 = s3 + s3 + s3 + s3
-s5 = s4 + s4 + s4 + s4
-text = s5 + "Z"
+s1 = s0 ~ s0 ~ s0 ~ s0
+s2 = s1 ~ s1 ~ s1 ~ s1
+s3 = s2 ~ s2 ~ s2 ~ s2
+s4 = s3 ~ s3 ~ s3 ~ s3
+s5 = s4 ~ s4 ~ s4 ~ s4
+text = s5 ~ "Z"
 g = grammar do
     regex top { $<a1>=( 'a'+ ) $<a2>=( '' ) $<a3>=( '' ) ( 'x' | 'y' | 'z' | 'q' | 'w' | 'e' | 'r' | 't' ) }
 end
@@ -858,7 +858,7 @@ fn reaudit_m01_parser_blocks_all_reserved_compiler_ident_bypasses() {
         "use __kikko_dep_prelude as p\np",
         "use __kikko_dep_prelude.{ map }\nmap",
         "use std.io as __kikko_alias\n1",
-        "use std.io.{ show as __kikko_show }\n1",
+        "use std.fmt.{ to-string as __kikko_to_str }\n1",
         "__kikko_fn x = x\n__kikko_fn 1",
         "handle 1 with __kikko_k do\n    | raise x -> x\nend",
         "effect __kikko_eff\n1",

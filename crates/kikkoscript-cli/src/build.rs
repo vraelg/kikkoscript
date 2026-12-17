@@ -368,7 +368,7 @@ mod tests {
 use std.io.{ println, exit }
 use std.os.{ args }
 
-println ("args=" + (str-join "," (args ())))
+println ("args=" ~ (str-join "," (args ())))
 exit 5
 "#,
         )

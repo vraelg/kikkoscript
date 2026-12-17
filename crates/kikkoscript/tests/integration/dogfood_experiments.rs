@@ -31,12 +31,12 @@ in-interp = "val=${ 'a}b' }"
 in-custom-interp = "val=${= 'a=}b' =}"
 
 ; Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
-is-ok-tag :: ([&] ('ok' -> True) ((String & not 'ok') -> False)) = s -> match s do
-    | 'ok' -> True
-    | _    -> False
+is-ok-tag :: ([&] ('ok' -> true) ((String & not 'ok') -> false)) = s -> match s do
+    | 'ok' -> true
+    | _    -> false
 end
-t :: True = is-ok-tag 'ok'
-f :: False = is-ok-tag 'no'
+t :: true = is-ok-tag 'ok'
+f :: false = is-ok-tag 'no'
 
 (
     empty,
@@ -260,19 +260,20 @@ interp-custom = """"
 ; 4. Custom-delimiter interpolation `${= expr =}` and `${== expr ==}` inside normal strings
 custom-interp = "a=${= (X-Box { x = 40 }).x + 2 =}, b=${== "inner=}" ==}"
 
-; 5. Capability-gated `Exec-Shell` and shell-free backticks (`Exec-Proc`) mocked via `handle`
+; 5. Capability-gated `Exec-Shell` and shell-free `std.os.cmd` (`Exec-Proc`) mocked via `handle`
+use std.os.{ cmd }
 evil = "foo'; echo injected #"
 shell-mock = handle do
     r1 = Exec-Shell "git status --short"
-    r2 = match `echo ${evil}` do
+    r2 = match cmd ["echo", evil] do
         | Ok out -> ok-or "" (bytes-to-str out.stdout)
         | Err _  -> "ERR"
     end
     (r1, r2)
 end with k do
-    | Exec-Shell cmd -> k.resume ("cmd:" + cmd)
+    | Exec-Shell shell-cmd -> k.resume ("cmd:" ~ shell-cmd)
     | Exec-Proc req  -> k.resume (Ok (Proc-Output {
-        stdout = bytes-from-str ("argv:" + str-join "|" req.argv),
+        stdout = bytes-from-str ("argv:" ~ str-join "|" req.argv),
         stderr = bytes-empty (),
         exit-code = 0,
     }))
@@ -288,11 +289,11 @@ end
     );
 
     let formatted = kikkoscript::format_source(code)
-        .expect("formatter handles multi-quote strings, backticks, and custom interpolation");
+        .expect("formatter handles multi-quote strings, std.os.cmd, and custom interpolation");
     assert_eq!(
         kikkoscript::format_source(&formatted).unwrap(),
         formatted,
-        "formatting multi-quote strings and backticks must be idempotent"
+        "formatting multi-quote strings and std.os.cmd must be idempotent"
     );
 
     let expected = Data::tuple(vec![
@@ -314,17 +315,29 @@ end
     assert_eq!(eval_kk(code), expected);
     assert_eq!(eval_kk(&formatted), expected);
 
-    // 6. Verify `Host::sandbox` denies `Exec-Shell` and backtick `Exec-Proc` by default,
-    //    while `Host::with_exec_proc_allowlist` executes shell-free backticks safely
-    //    (zero shell injection) and `Host::with_exec_allowlist` gates structured `Exec`.
+    // 6. Verify backticks are rejected at lex time, `Host::sandbox` denies `Exec-Shell`
+    //    and `std.os.cmd` (`Exec-Proc`) by default, while `Host::with_exec_proc_allowlist`
+    //    executes shell-free `std.os.cmd` safely (zero shell injection) and
+    //    `Host::with_exec_allowlist` gates structured `Exec`.
     let mut sandbox = kikkoscript::Host::sandbox(100_000);
     assert!(
         sandbox.eval_str("Exec-Shell \"echo denied\"").is_err(),
         "Host::sandbox must deny Exec-Shell without explicit shell capability"
     );
+    let backtick_err = sandbox
+        .eval_str("`echo denied`")
+        .expect_err("backtick syntax must be rejected at lex time");
     assert!(
-        sandbox.eval_str("`echo denied`").is_err(),
-        "Host::sandbox must deny backtick Exec-Proc without explicit allowlist"
+        backtick_err.to_string().contains("Backtick")
+            && backtick_err.to_string().contains("std.os.cmd"),
+        "expected backtick removal diagnostic, got:\n{}",
+        backtick_err
+    );
+    assert!(
+        sandbox
+            .eval_str("use std.os.{ cmd }\ncmd [\"echo\", \"denied\"]")
+            .is_err(),
+        "Host::sandbox must deny std.os.cmd Exec-Proc without explicit allowlist"
     );
 
     let printf_bin = std::env::var_os("PATH")
@@ -341,14 +354,15 @@ end
     let payload_out: String = proc_host
         .eval_str_as(
             r#"
+use std.os.{ cmd }
 bad = "safe; echo INJECTED"
-match `${printf-bin} %s ${bad}` do
+match cmd [printf-bin, "%s", bad] do
     | Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout))
     | Err _  -> "ERR"
 end
 "#,
         )
-        .expect("Host::with_exec_proc_allowlist executes shell-free backtick command");
+        .expect("Host::with_exec_proc_allowlist executes shell-free std.os.cmd command");
     assert_eq!(payload_out, "safe; echo INJECTED");
 
     let mut exec_host = kikkoscript::Host::new().with_exec_allowlist(["printf"]);
@@ -448,8 +462,8 @@ end
 parse-val = raw -> do
     t = str-trim raw
     match t do
-        | "true" -> TBool True
-        | "false" -> TBool False
+        | "true" -> TBool true
+        | "false" -> TBool false
         | s if str-starts-with "\"" s -> TStr (strip-quotes s)
         | s if str-starts-with "[" s -> do
             n = str-len s
@@ -594,8 +608,8 @@ fire-rules [
     // --- Experiment #9 (Kikko / NixOS Config Module Evaluator) ---------------
     let nix_cfg = r#"
 record Service-Cfg = { host :: String, port :: Int, tls :: Bool, workers :: Int }
-enable-tls = cfg -> Service-Cfg { ..cfg, tls = True, port = if cfg.port == 80 then 443 else cfg.port }
-base = Service-Cfg { host = "kikko.local", port = 80, tls = False, workers = 4 }
+enable-tls = cfg -> Service-Cfg { ..cfg, tls = true, port = if cfg.port == 80 then 443 else cfg.port }
+base = Service-Cfg { host = "kikko.local", port = 80, tls = false, workers = 4 }
 prod = enable-tls base
 (prod.host, prod.port, prod.tls, prod.workers)
 "#;
@@ -745,7 +759,7 @@ record Built = { host :: String, port :: Int, bonus :: Int }
 record Target-Hit = { target :: String, amount :: Int }
 
 ; 1. All-punned, single-punned, mixed, and open-tail nominal record patterns
-Endpoint { host, port, .. } = Endpoint { host = "kikko.local", port = 8080, extra = True }
+Endpoint { host, port, .. } = Endpoint { host = "kikko.local", port = 8080, extra = true }
 Single { only-one, .. } = Single { only-one = 99, other = "ignored" }
 Loot { kind, amount = qty } = Loot { kind = "gold", amount = 7 }
 Commit { tag, .. } = Commit { tag = "v1", sha = "abc" }
@@ -775,7 +789,7 @@ check-branch = (a, b, c) -> do
 end
 
 ; 5. Single-identifier `do x end` in expression position behaves as a block.
-blk-val = if True then do only-one end else 0
+blk-val = if true then do only-one end else 0
 
 (
     host,
@@ -790,9 +804,9 @@ blk-val = if True then do only-one end else 0
     classify (Target-Hit { target = "orc", amount = 12 }),
     classify (Target-Hit { target = "boss", amount = 0 }),
     classify (Target-Hit { target = "", amount = 5 }),
-    check-branch (True, True, False),
-    check-branch (False, False, True),
-    check-branch (False, False, False),
+    check-branch (true, true, false),
+    check-branch (false, false, true),
+    check-branch (false, false, false),
     trace,
     blk-val,
 )
@@ -863,27 +877,27 @@ end
 ;    `quote do ... end` yields `Block` uniformly for both 1-line and multi-line blocks.
 dollar-form = quote ($$)
 is-dollar-op = match dollar-form do
-    | Form [Op "$"] -> True
-    | _ -> False
+    | Form [Op "$"] -> true
+    | _ -> false
 end
 dollar-block-ok = match (quote do $$ end) do
-    | Block [[Op "$"]] -> True
-    | _ -> False
+    | Block [[Op "$"]] -> true
+    | _ -> false
 end
-assert-eq dollar-block-ok True
+assert-eq dollar-block-ok true
 one-line-is-block = match (quote do a = 1 end) do
-    | Block [[Iden "a", Op "=", Lit 1]] -> True
-    | _ -> False
+    | Block [[Iden "a", Op "=", Lit 1]] -> true
+    | _ -> false
 end
 two-line-is-block = match (quote do
     a = 1
     b = 2
 end) do
-    | Block [[Iden "a", Op "=", Lit 1], [Iden "b", Op "=", Lit 2]] -> True
-    | _ -> False
+    | Block [[Iden "a", Op "=", Lit 1], [Iden "b", Op "=", Lit 2]] -> true
+    | _ -> false
 end
-assert-eq one-line-is-block True
-assert-eq two-line-is-block True
+assert-eq one-line-is-block true
+assert-eq two-line-is-block true
 
 target = 500
 pun-res = extract-target (Target-Rec { target = 41, other = "ignored" })
@@ -892,10 +906,10 @@ guard-odd = even-or-zero 7
 spliced = with-preamble 2
 
 ; 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
-(fn-and, num) = (x -> if-not x False True, 2)
-rec = Bool-Pair { a = if-not True True False, b = if-not False True False }
+(fn-and, num) = (x -> if-not x false true, 2)
+rec = Bool-Pair { a = if-not true true false, b = if-not false true false }
 
-(target, pun-res, guard-even, guard-odd, spliced, is-dollar-op, fn-and True, fn-and False, num, rec.a, rec.b)
+(target, pun-res, guard-even, guard-odd, spliced, is-dollar-op, fn-and true, fn-and false, num, rec.a, rec.b)
 "#;
 
     typecheck_with_prelude(Source::source(src))
@@ -944,7 +958,7 @@ is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 ; 2. Composable grammars + `include` inheritance + pure `Actions`
 grammar base-grammar do
     regex:s pair {
-        # Comments and insignificant whitespace work just like Raku
+        ; Comments and insignificant whitespace work just like Raku
         $<k>=<ident> '=' $<v>=<-[\n]>+
     }
     regex:s top { ^ <pair>+ $ }
@@ -1014,7 +1028,7 @@ end
 
 ; 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
 (traced-match, trace-events) = grammar-trace ini-grammar "top" ini-input
-traced-ok = match traced-match do | Some _ -> True | None -> False end
+traced-ok = match traced-match do | Some _ -> true | None -> false end
 trace-len-ok = count trace-events >= 10
 
 ; 4. Static left-recursion check catches zero-consumption cycles as a condition
@@ -1023,9 +1037,9 @@ grammar bad-grammar do
 end
 left-rec-caught = handle do
     _ = grammar-parse bad-grammar "expr" "1+2"
-    False
+    false
 end with do
-    | raise :std/grammar-left-recursion _ -> True
+    | raise :std/grammar-left-recursion _ -> true
 end
 
 (hit, ci-ok, custom-ok, all-nums, replaced, is-rx-ok, sec-summary, traced-ok, trace-len-ok, left-rec-caught)
@@ -1164,7 +1178,7 @@ f = r -> do
     m :: Map String (Int | String) = record-to-map r
     m
 end
-f (Bad-Row { a = 1, bad = True })
+f (Bad-Row { a = 1, bad = true })
 "#;
     assert!(
         kikkoscript::typecheck_with_prelude(Source::source(open_row_exploit)).is_err(),
@@ -1186,7 +1200,7 @@ map-count m
 
     // 4. P0 DoS guard: deeply nested right-union backtracking halts cleanly at depth cap
     let mut dos_code = String::from("type U0 = Int | String\n");
-    let mut deep_val = "True".to_string();
+    let mut deep_val = "true".to_string();
     for i in 1..=14 {
         dos_code.push_str(&format!("type U{} = [U{}] | Float\n", i, i - 1));
         deep_val = format!("[{}]", deep_val);
@@ -1200,7 +1214,7 @@ map-count m
         dos_err
     );
 
-    // 5. P1 Bidirectional propagation: handle, restart, record update, list +,
+    // 5. P1 Bidirectional propagation: handle, restart, record update, list ++,
     //    compound Pattern::Typed, generic polymorphic calls, and ADT constructors
     let bidir_code = r#"
 effect Ask
@@ -1221,20 +1235,20 @@ end
 base = Endpoint { host = "localhost", port = 80 }
 updated :: { host :: String, port :: Int | String } = Endpoint { ..base, port = "8080" }
 
-joined :: [Int | String] = [1] + ["two"]
+joined :: [Int | String] = [1] ++ ["two"]
 
-(p1, p2) :: (Int | String, Int | String) = (if True then 1 else "a", if False then 2 else "b")
-(q1 :: Int | String, q2 :: Int) = (if False then 1 else "q", 9)
+(p1, p2) :: (Int | String, Int | String) = (if true then 1 else "a", if false then 2 else "b")
+(q1 :: Int | String, q2 :: Int) = (if false then 1 else "q", 9)
 
 wrap = x -> [x]
-wrapped :: [Int | String] = wrap (if True then 7 else "seven")
+wrapped :: [Int | String] = wrap (if true then 7 else "seven")
 
 m1 :: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
 m2 :: Map String (Int | String) = map-assoc "c" 3 m1
 s1 :: Set (Int | String) = set-from [1, "two"]
 
 type Boxed a = | Boxed a
-b1 :: Boxed (Int | String) = Boxed (if True then 10 else "ten")
+b1 :: Boxed (Int | String) = Boxed (if true then 10 else "ten")
 
 (
     handled,
@@ -1252,7 +1266,7 @@ b1 :: Boxed (Int | String) = Boxed (if True then 10 else "ten")
 )
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(bidir_code))
-        .expect("bidirectional propagation across handle, restart, record update, +, Pattern::Typed, and polymorphic calls must pass");
+        .expect("bidirectional propagation across handle, restart, record update, ++, Pattern::Typed, and polymorphic calls must pass");
     assert_eq!(
         eval_hybrid(bidir_code),
         Data::tuple(vec![
@@ -1287,8 +1301,8 @@ else
     0
 
 castagna-bool = (x :: Bool | Int | String) -> match x do
-    | True  -> 1
-    | False -> 0
+    | true  -> 1
+    | false -> 0
     | n if is-int n -> n
     | s if is-string s -> str-len s
 end
@@ -1317,7 +1331,7 @@ else
     not-narrow "abc",
     and-narrow "hello",
     and-narrow 99,
-    castagna-bool True,
+    castagna-bool true,
     castagna-list [42, 7],
     castagna-rec-tup (Host-Port { host = "kk", port = 80 }),
     castagna-rec-tup (3, 4),
@@ -1375,8 +1389,8 @@ f ""
     let union_fmt_src = r#"type Fact-Val = Int | String | Bool
 
 normalize = (x :: Int | String | Bool) -> match x do
-    | True -> "true"
-    | False -> "false"
+    | true -> "true"
+    | false -> "false"
     | n if is-int n -> to-string n
     | s if is-string s -> s
 end
@@ -1399,8 +1413,8 @@ fn proptest_hybrid_b_soundness_fuzzer() {
 
     let arb_lit = prop_oneof![
         any::<i16>().prop_map(|n| n.to_string()),
-        Just("True".to_string()),
-        Just("False".to_string()),
+        Just("true".to_string()),
+        Just("false".to_string()),
         Just("\"abc\"".to_string()),
         Just("()".to_string()),
     ];
@@ -1423,14 +1437,14 @@ fn proptest_hybrid_b_soundness_fuzzer() {
         any::<bool>(),
     )
         .prop_map(|(flag, a, b, union_ty, pred, use_not)| {
-            let cond = if flag { "True" } else { "False" };
+            let cond = if flag { "true" } else { "false" };
             let guard = if use_not {
                 format!("not ({} v)", pred)
             } else {
                 format!("{} v", pred)
             };
             format!(
-                "v :: {} = if {} then {} else {}\nif {} then to-string v else to-string v\n",
+                "v :: {} = if {} then {} else {}\nif {} then inspect v else inspect v\n",
                 union_ty, cond, a, b, guard
             )
         });
@@ -1561,7 +1575,7 @@ extract-let-env = root -> match root do
                                 e3 inner -> match inner do
                                     | Parse-Node iinfo ->
                                         if iinfo.rule == "has-brick-def" then
-                                            Walk-Env { ..e3, has-brick = True }
+                                            Walk-Env { ..e3, has-brick = true }
                                         else if iinfo.rule == "let-binding" then do
                                             nm = iinfo.captures |> map-get "name" |> unwrap-or ""
                                             Walk-Env { ..e3, vars = set-conj nm e3.vars }
@@ -1572,7 +1586,7 @@ extract-let-env = root -> match root do
                     ) env kinfo.children
                 else env
         end
-    ) (Walk-Env { has-brick = False, vars = set-empty (), lambda-param = "" }) info.children
+    ) (Walk-Env { has-brick = false, vars = set-empty (), lambda-param = "" }) info.children
 end
 
 validate-kikko-options :: String -> Sem-Res = src ->
@@ -1647,18 +1661,18 @@ r-nbsp = validate-kikko-options "{ host =\u{00A0}\"a\"; }"
 r-bidi = validate-kikko-options "{ host = \"\u{202E}evil\"; }"
 r-arabic-digit = validate-kikko-options "{ port = \u{0664}\u{0662}; }"
 
-is-err = r -> match r do | Sem-Err _ -> True | Sem-Ok _ -> False end
+is-err = r -> match r do | Sem-Err _ -> true | Sem-Ok _ -> false end
 rce2-cut-ok = match r-rce2 do
-    | Sem-Err msg -> str-contains "L2:" msg and str-contains "scalar" msg and str-contains "cut=True" msg
-    | Sem-Ok _    -> False
+    | Sem-Err msg -> str-contains "L2:" msg and str-contains "scalar" msg and str-contains "cut=true" msg
+    | Sem-Ok _    -> false
 end
 nbsp-diag-ok = match r-nbsp do
     | Sem-Err msg -> str-contains "U+00A0" msg
-    | Sem-Ok _    -> False
+    | Sem-Ok _    -> false
 end
 bidi-diag-ok = match r-bidi do
     | Sem-Err msg -> str-contains "U+202E" msg
-    | Sem-Ok _    -> False
+    | Sem-Ok _    -> false
 end
 
 ; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
@@ -1667,8 +1681,8 @@ grammar deep-g do
     token:a list { '[' <list>? ']' }
 end
 mk-deep = (n, pre, post) ->
-    if n <= 0 then pre + post
-    else mk-deep (n - 1, pre + "[", post + "]")
+    if n <= 0 then pre ~ post
+    else mk-deep (n - 1, pre ~ "[", post ~ "]")
 deep-src = mk-deep (80, "", "")
 use std.grammar.{ default-grammar-opts, grammar-reduce-spans }
 depth-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-depth = 24 }) deep-g "list" deep-src do
@@ -1682,8 +1696,8 @@ end
 
 ; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
 mk-big = (i, acc) ->
-    if i >= 1000 then acc + "}\n"
-    else mk-big (i + 1, acc + "  k_${i} = ${i};\n")
+    if i >= 1000 then acc ~ "}\n"
+    else mk-big (i + 1, acc ~ "  k_${i} = ${i};\n")
 big-nix = mk-big (0, "{\n")
 big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix do
     | Ok root -> grammar-reduce-spans (Count-Actions {
@@ -1711,8 +1725,8 @@ brick-names = match grammar-parse-spans brick-grammar "top" brick-src do
             | Some (s, e) -> [str-byte-slice s e brick-src]
             | None        -> []
         end,
-        section = ctx -> ctx.made |> map-get "header" |> unwrap-or [] |> reduce (a b -> a + b) [],
-        top = ctx -> ctx.made |> map-get "section" |> unwrap-or [] |> reduce (a b -> a + b) [],
+        section = ctx -> ctx.made |> map-get "header" |> unwrap-or [] |> reduce (a b -> a ++ b) [],
+        top = ctx -> ctx.made |> map-get "section" |> unwrap-or [] |> reduce (a b -> a ++ b) [],
     }) (_ -> []) root
     | Err _ -> []
 end

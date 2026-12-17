@@ -2,8 +2,8 @@
 //! + Rémy row-polymorphic type checker (`kikkoscript::compiler::unify`).
 //!
 //! Types are completely free of `Rc`/`RefCell` (100% `Send + Sync`) and support:
-//! - Constrained type variables (`Any < Addable < Numeric`) for overloaded `+`
-//!   and numeric operators.
+//! - Constrained type variables (`Any < Seq` for `++`; `Any < Numeric < Fractional`
+//!   for numeric arithmetic and polymorphic decimals).
 //! - Open structural records `{ x: Int | r }` and open nominal variants
 //!   `[Some a, None () | r]` (Rémy rows).
 //! - Koka-style extensible effect rows `a -> b / <Ask, Condition | e>`.
@@ -26,15 +26,16 @@ pub struct TyVarId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowVarId(pub usize);
 
-/// Constraint kind lattice on a type variable (`Any < Addable < Numeric < Fractional`).
+/// Constraint kind lattice on a type variable (`Any < Seq` and
+/// `Any < Numeric < Fractional`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VarKind {
     /// Unrestricted type variable.
     Any,
-    /// Supports `+`: `Int`, `Float`, `Rat`, `String`, `Bytes`, or `[a]`.
-    Addable,
-    /// Supports arithmetic & ordering (`-`, `*`, `/`, `%`, `**`, `<`, ...):
-    /// `Int`, `Float`, or `Rat`.
+    /// Supports `++` sequence concatenation: `[a]` or `Bytes`.
+    Seq,
+    /// Supports numeric arithmetic & ordering (`+`, `-`, `*`, `/`, `%`, `**`,
+    /// unary `+`/`-`, `<`, ...): `Int`, `Float`, or `Rat`.
     Numeric,
     /// Polymorphic decimal literal (`0.1`, `81.0`): `Float` or `Rat`
     /// (defaults to exact `Rat` when unconstrained).
@@ -42,13 +43,16 @@ pub enum VarKind {
 }
 
 impl VarKind {
-    /// Returns the tighter (join) of two constraint kinds.
-    pub fn join(self, other: VarKind) -> VarKind {
+    /// Returns the tighter (join) of two constraint kinds, or `None` if the
+    /// kinds are disjoint (`Seq` vs `Numeric`/`Fractional`).
+    pub fn try_join(self, other: VarKind) -> Option<VarKind> {
         match (self, other) {
-            (VarKind::Fractional, _) | (_, VarKind::Fractional) => VarKind::Fractional,
-            (VarKind::Numeric, _) | (_, VarKind::Numeric) => VarKind::Numeric,
-            (VarKind::Addable, _) | (_, VarKind::Addable) => VarKind::Addable,
-            (VarKind::Any, VarKind::Any) => VarKind::Any,
+            (VarKind::Any, k) | (k, VarKind::Any) => Some(k),
+            (VarKind::Seq, VarKind::Seq) => Some(VarKind::Seq),
+            (VarKind::Seq, VarKind::Numeric | VarKind::Fractional)
+            | (VarKind::Numeric | VarKind::Fractional, VarKind::Seq) => None,
+            (VarKind::Fractional, _) | (_, VarKind::Fractional) => Some(VarKind::Fractional),
+            (VarKind::Numeric, VarKind::Numeric) => Some(VarKind::Numeric),
         }
     }
 }
@@ -1159,7 +1163,7 @@ impl PrettyPrinter {
         self.ty_order.iter().any(|id| {
             matches!(
                 self.ty_kinds.get(id),
-                Some(VarKind::Addable | VarKind::Numeric | VarKind::Fractional)
+                Some(VarKind::Seq | VarKind::Numeric | VarKind::Fractional)
             )
         }) || self.trait_bounds.iter().any(|b| {
             !b.ty_vars.is_empty() && b.ty_vars.iter().all(|v| self.ty_names.contains_key(v))
@@ -1174,7 +1178,7 @@ impl PrettyPrinter {
                 match kind {
                     VarKind::Fractional => parts.push(format!("Frac {}", name)),
                     VarKind::Numeric => parts.push(format!("Num {}", name)),
-                    VarKind::Addable => parts.push(format!("Add {}", name)),
+                    VarKind::Seq => parts.push(format!("Seq {}", name)),
                     VarKind::Any => {}
                 }
             }
@@ -1261,8 +1265,8 @@ impl PrettyPrinter {
             Ty::Regex => "Regex".to_string(),
             Ty::Never => "Never".to_string(),
             Ty::Singleton(s) => match s {
-                SingletonTy::Bool(true) => "True".to_string(),
-                SingletonTy::Bool(false) => "False".to_string(),
+                SingletonTy::Bool(true) => "true".to_string(),
+                SingletonTy::Bool(false) => "false".to_string(),
                 SingletonTy::Int(n) => n.to_string(),
                 SingletonTy::String(text) => format_singleton_string(text),
                 SingletonTy::Keyword(kw) => format!(":{}", kw),

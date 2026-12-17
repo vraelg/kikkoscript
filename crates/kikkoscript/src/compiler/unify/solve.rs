@@ -499,7 +499,12 @@ impl Unifier {
                 TyVarState::Unbound { level, kind } => (level, kind),
                 TyVarState::Link(_) => unreachable!(),
             };
-            let joined_kind = var_kind.join(other_kind);
+            let Some(joined_kind) = var_kind.try_join(other_kind) else {
+                return Err(Syntax::error(
+                    "Type mismatch: cannot combine numeric constraint (`Int`, `Float`, or `Rat`) with sequence concatenation (`[a]` or `Bytes`)",
+                    span,
+                ));
+            };
             let min_level = var_level.min(other_level);
             self.set_ty_var(
                 other,
@@ -513,7 +518,7 @@ impl Unifier {
         }
 
         // Inside the defining module of an `opaque type` alias/contract, allow
-        // constrained numeric/addable operations (`p + 1`, `e + "@host"`) by
+        // constrained numeric/sequence operations (`p + 1`, `xs ++ ys`) by
         // unsealing while keeping unconstrained `VarKind::Any` opaque.
         if var_kind != VarKind::Any {
             if let Ty::Named(ref name, ref args) = target {
@@ -523,7 +528,7 @@ impl Unifier {
             }
         }
 
-        // Validate constraint kind (`Addable` / `Numeric` / `Fractional`) against concrete type.
+        // Validate constraint kind (`Seq` / `Numeric` / `Fractional`) against concrete type.
         let target = if var_kind != VarKind::Any {
             self.widen_singleton_or_refinement(&target)
         } else {
@@ -545,6 +550,21 @@ impl Unifier {
             },
             VarKind::Numeric => match &target {
                 Ty::Int | Ty::Float | Ty::Rat => {}
+                Ty::String => {
+                    return Err(Syntax::error(
+                        "Type `String` does not support numeric operations (use `~` for string concatenation)",
+                        span,
+                    ))
+                }
+                Ty::Bytes | Ty::List(_) => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Type `{}` does not support numeric operations (use `++` for sequence concatenation)",
+                            self.resolve_ty(&target)
+                        ),
+                        span,
+                    ))
+                }
                 other => {
                     return Err(Syntax::error(
                         &format!(
@@ -555,12 +575,18 @@ impl Unifier {
                     ))
                 }
             },
-            VarKind::Addable => match &target {
-                Ty::Int | Ty::Float | Ty::Rat | Ty::String | Ty::Bytes | Ty::List(_) => {}
+            VarKind::Seq => match &target {
+                Ty::Bytes | Ty::List(_) => {}
+                Ty::String => {
+                    return Err(Syntax::error(
+                        "Type `String` does not support `++` (use `~` for string concatenation)",
+                        span,
+                    ))
+                }
                 other => {
                     return Err(Syntax::error(
                         &format!(
-                            "Type `{}` does not support `+` (expected `Int`, `Float`, `Rat`, `String`, `Bytes`, or `[a]`)",
+                            "Type `{}` does not support `++` (expected `[a]` or `Bytes`)",
                             self.resolve_ty(other)
                         ),
                         span,

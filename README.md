@@ -4,7 +4,7 @@ A Passerine-derived functional scripting language deeply integrated into Rust â€
 embeddable in-process like Lua and runnable standalone via `kk` â€” blending
 Raku-inspired regexes, composable grammars, and scripting ergonomics with
 Clojure's immutable value/data model, Common Lisp's conditions and restarts,
-Koka's algebraic effects, and a strict static type system on a fast, safe Rust VM.
+Koka's algebraic effects, and strict Hybrid B static typing on a fast, safe Rust VM.
 
 ## Disclaimer & Authorship (Read This First)
 
@@ -60,12 +60,13 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > + Dotty-style opt-in `A | B` unions + occurrence typing + singleton guard narrowing + unified Maranget/Castagna
 > exhaustiveness + automatic ADT variance + static multi-parameter `trait`/`impl` dictionaries with effect-row capture
 > + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts and inline `where` guards),
-> first-class `:keyword` / `:ns/name` atoms, bare `{ :k v }` persistent maps, `#{...}` callable sets (`Set a <: a -> Bool`),
+> first-class `:keyword` / `:ns/name` atoms, lowercase `true`/`false` booleans, bare `{ :k v }` persistent maps, `#:ns{ :k v, :_/opt-out v }` auto-namespaced maps, `#{...}` callable sets (`Set a <: a -> Bool`) with compile-time duplicate-literal detection, `#_` structural discard,
+> strict non-automagic operators (`+`/`-` numeric, `~` strings, `++` sequences) with language-wide whitespace-sensitive spacing and tight prefix unary `+x`/`-x`/`.field`,
 > postfix `pat as whole` aliases, point-free `match do | ... end`, multi-clause function equations,
 > private-by-default `@pub` modules with Rust-native `src/lib.kk` layout and zero ambient siblings,
-> `#!` executable script shebangs, trait-extensible `~~` smartmatch (`Accepts`), explicit `std.fmt` (`Show`), Unicode 15.1 graphemes & display width,
-> callable zero-dep Raku S05 regexes (`/regex/`, `Regex <: String -> Bool`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
-> shell-free backticks (`` `cmd ${arg}` `` via `Exec-Proc`),
+> `#!` executable script shebangs, trait-extensible `~~` smartmatch (`Accepts`), prelude static `To-String` (`to-string`, powering `"${expr}"` interpolation and `std.io`) + universal bounded DAG-safe `inspect` + `std.fmt` builders, Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `${= ... =}`), Unicode 15.1 graphemes & display width,
+> callable zero-dep Raku S05 regexes (`/regex/`, `;` comments, `Regex <: String -> Bool`) & composable `grammar Name do ... end` (`proto`/`multi` `:sym<...>`, lookbehind, inline adverbs),
+> shell-free subprocesses (hygienic `std.os.cmd [...]` / `std.os.cmd-in dir [...]` macros and `std.os.exec-proc` via `Exec-Proc`),
 > hygienic token-tree macros (`quote do ... end` / `quote { ... }`), Lisp-grade `:keyword` conditions & restarts,
 > 16 lazy `std` modules (`std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`),
 > compact 16-byte SSO `KkStr`, exact `Rat` / `Bytes` / `F64Array`, separate compilation with cached `PreludeSnapshot`,
@@ -77,7 +78,10 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 - **Minimal, immutable-by-default functional core**: Lambda calculus, `do ... end` blocks,
   declared nominal records (`User { ..user, age = inc user.age }`), bare `{ :key val }`
-  persistent maps with first-class `:ns/name` keywords, `#{...}` callable sets, declared algebraic data types,
+  and `#:ns{ :key val, :_/opt-out val }` auto-namespaced persistent maps with first-class
+  `:ns/name` keywords, `#{...}` callable sets, `#_` structural discard, lowercase `true`/`false`,
+  strict operator roles (`+`/`-` numeric, `~` strings, `++` sequences) with whitespace-sensitive
+  spacing, prelude `To-String` + `inspect`, declared algebraic data types,
   fallible pattern matching, explicit `mut` / `:=`, private-by-default `@pub` modules, and universal
   `kebab-case` naming (see [`docs/style-guide.md`](./docs/style-guide.md)).
 - **Hygienic syntactic extension**: Token-tree macro expansion (`lex -> read -> expand`)

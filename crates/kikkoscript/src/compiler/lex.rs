@@ -14,7 +14,7 @@ use crate::{
     },
     compat::*,
     compiler::syntax::{Note, Syntax},
-    construct::token::{Delim, Token, Tokens},
+    construct::token::{Delim, OpSpacing, Token, Tokens},
 };
 
 const OP_CHARS: &str = "!$%&*+,-./:<=>?@^|~";
@@ -28,6 +28,7 @@ macro_rules! RemainingIter {
 #[derive(Debug)]
 pub struct Lexer {
     source: Arc<Source>,
+    range_start: usize,
     index: usize,
     end: usize,
     depth: usize,
@@ -46,7 +47,7 @@ impl Lexer {
     }
 
     /// Lexes byte slice `start..end` of `source`, preserving exact original
-    /// source spans (used recursively for `${expr}` string & backtick interpolation).
+    /// source spans (used recursively for `${expr}` string interpolation).
     fn lex_range(
         source: Arc<Source>,
         start: usize,
@@ -64,6 +65,7 @@ impl Lexer {
         }
         let mut lexer = Lexer {
             source,
+            range_start: start,
             index: start,
             end,
             depth,
@@ -128,8 +130,6 @@ impl Lexer {
                     lexer.tokens.push(Spanned::new(tok, sp));
                     lexer.index += len;
                 }
-            } else if rest.starts_with('`') {
-                lexer.lex_backtick_exec()?;
             } else if rest.starts_with('/') && lexer.can_start_ad_hoc_regex() {
                 let (tok, len) = lexer.lex_ad_hoc_regex()?;
                 let sp = Span::new(&lexer.source, lexer.index, len);
@@ -164,7 +164,7 @@ impl Lexer {
         let prev_is_dot = self
             .tokens
             .last()
-            .is_some_and(|t| matches!(&t.item, Token::Op(op) if op == "."));
+            .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "."));
         if prev_is_dot {
             return;
         }
@@ -232,7 +232,7 @@ impl Lexer {
         }
         matches!(
             self.tokens.last().map(|t| &t.item),
-            Some(Token::Op(_) | Token::Open(_) | Token::Sep)
+            Some(Token::Op(_, _) | Token::Open(_) | Token::Sep | Token::Discard)
         )
     }
 
@@ -549,7 +549,13 @@ impl Lexer {
 
         let open_span = Span::new(&self.source, start_idx, qcount);
         self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+        self.tokens.push(Spanned::new(
+            Token::Iden("str-concat".to_string()),
+            open_span.clone(),
+        ));
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Square), open_span));
 
         let mut pos = content_start;
         let mut at_line_start = true;
@@ -617,13 +623,9 @@ impl Lexer {
             content_end,
             &mut part_count,
         );
-        if part_count == 0 {
-            let sp = Span::new(&self.source, start_idx, close_end - start_idx);
-            self.tokens
-                .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
-        }
-
         let close_span = Span::new(&self.source, close_end - qcount, qcount);
+        self.tokens
+            .push(Spanned::new(Token::Close(Delim::Square), close_span.clone()));
         self.tokens
             .push(Spanned::new(Token::Close(Delim::Paren), close_span));
         self.index = close_end;
@@ -655,7 +657,7 @@ impl Lexer {
 
     /// Parses a `${expr}` or custom-delimiter `${= expr =}` / `${== expr ==}`
     /// interpolation splice starting at `splice_start` within `limit`, emitting
-    /// `+ (to-string (<inner_tokens>))`, and returning the byte offset immediately
+    /// `, (to-string (<inner_tokens>))`, and returning the byte offset immediately
     /// after the closing delimiter.
     fn lex_interpolation_splice(
         &mut self,
@@ -696,8 +698,10 @@ impl Lexer {
         let inner_tokens =
             Self::lex_range(Arc::clone(&self.source), expr_start, expr_end, self.depth + 1)?;
         if *part_count > 0 {
-            self.tokens
-                .push(Spanned::new(Token::Op("+".to_string()), expr_span.clone()));
+            self.tokens.push(Spanned::new(
+                Token::Op(",".to_string(), OpSpacing::Postfix),
+                expr_span.clone(),
+            ));
         }
         self.tokens
             .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
@@ -718,13 +722,19 @@ impl Lexer {
     }
 
     /// Lexes an interpolated string literal `"prefix ${expr} suffix"` directly into
-    /// a parenthesized concatenation token stream:
-    /// `("prefix " + (to-string (expr)) + " suffix")`.
+    /// a single-pass `str-concat` token stream:
+    /// `(str-concat ["prefix ", (to-string (expr)), " suffix"])`.
     fn lex_interpolated_string(&mut self) -> Result<(), Syntax> {
         let start_idx = self.index;
         let open_span = Span::new(&self.source, start_idx, 1);
         self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span));
+            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
+        self.tokens.push(Spanned::new(
+            Token::Iden("str-concat".to_string()),
+            open_span.clone(),
+        ));
+        self.tokens
+            .push(Spanned::new(Token::Open(Delim::Square), open_span));
 
         let mut pos = start_idx + 1; // skip opening '"'
         let mut lit_buf = String::new();
@@ -751,12 +761,11 @@ impl Lexer {
                     pos,
                     &mut part_count,
                 );
-                if part_count == 0 {
-                    let sp = Span::new(&self.source, start_idx, pos + 1 - start_idx);
-                    self.tokens
-                        .push(Spanned::new(Token::Lit(Lit::String(String::new())), sp));
-                }
                 let close_span = Span::new(&self.source, pos, 1);
+                self.tokens.push(Spanned::new(
+                    Token::Close(Delim::Square),
+                    close_span.clone(),
+                ));
                 self.tokens
                     .push(Spanned::new(Token::Close(Delim::Paren), close_span));
                 self.index = pos + 1;
@@ -800,7 +809,10 @@ impl Lexer {
         }
         let sp = Span::new(source, lstart, lend.saturating_sub(lstart));
         if *parts > 0 {
-            tokens.push(Spanned::new(Token::Op("+".to_string()), sp.clone()));
+            tokens.push(Spanned::new(
+                Token::Op(",".to_string(), OpSpacing::Postfix),
+                sp.clone(),
+            ));
         }
         tokens.push(Spanned::new(
             Token::Lit(Lit::String(core::mem::take(buf))),
@@ -1023,369 +1035,6 @@ impl Lexer {
         Ok(())
     }
 
-    /// Lexes a shell-free backtick command `` `rg ${pat} ${file}` `` directly into
-    /// a shell-free `Exec-Proc` call:
-    /// `(Exec-Proc (Proc-Req { argv = ["rg", (to-string (pat)), (to-string (file))], cwd = None, stdin = (bytes-empty ()), env = None }))`.
-    ///
-    /// Zero `/bin/sh -c` is ever invoked; each `${expr}` interpolation occupies
-    /// a single exact `argv` slot (or concatenates into a single slot like `--flag=${v}`).
-    fn lex_backtick_exec(&mut self) -> Result<(), Syntax> {
-        let start_idx = self.index;
-        let open_span = Span::new(&self.source, start_idx, 1);
-
-        enum ArgPiece {
-            Lit(String, Span),
-            Interp(usize, usize, Span),
-        }
-
-        let mut args: Vec<Vec<ArgPiece>> = Vec::new();
-        let mut cur_arg: Vec<ArgPiece> = Vec::new();
-        let mut cur_lit = String::new();
-        let mut cur_lit_start = start_idx + 1;
-        let mut has_explicit_empty = false;
-
-        let flush_lit = |buf: &mut String,
-                         lstart: usize,
-                         lend: usize,
-                         pieces: &mut Vec<ArgPiece>,
-                         source: &Arc<Source>| {
-            if !buf.is_empty() {
-                let sp = Span::new(source, lstart, lend.saturating_sub(lstart));
-                pieces.push(ArgPiece::Lit(core::mem::take(buf), sp));
-            }
-        };
-
-        let mut pos = start_idx + 1;
-        let mut close_pos = None;
-
-        while pos < self.end {
-            let ch = self.source.contents[pos..self.end].chars().next().unwrap();
-            let ch_len = ch.len_utf8();
-
-            if ch == '`' {
-                flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
-                if !cur_arg.is_empty() {
-                    args.push(core::mem::take(&mut cur_arg));
-                } else if has_explicit_empty {
-                    args.push(vec![ArgPiece::Lit(
-                        String::new(),
-                        Span::new(&self.source, pos, 1),
-                    )]);
-                }
-                close_pos = Some(pos);
-                break;
-            }
-
-            if ch.is_whitespace() {
-                flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
-                if !cur_arg.is_empty() {
-                    args.push(core::mem::take(&mut cur_arg));
-                    has_explicit_empty = false;
-                } else if has_explicit_empty {
-                    args.push(vec![ArgPiece::Lit(
-                        String::new(),
-                        Span::new(&self.source, pos, 1),
-                    )]);
-                    has_explicit_empty = false;
-                }
-                pos += ch_len;
-                cur_lit_start = pos;
-                continue;
-            }
-
-            if ch == '\\' {
-                if pos + 1 >= self.end {
-                    return Err(Syntax::error(
-                        "Unexpected end of source after `\\` inside backtick command",
-                        &Span::point(&self.source, pos),
-                    ));
-                }
-                let next = self.source.contents[pos + 1..self.end]
-                    .chars()
-                    .next()
-                    .unwrap();
-                match next {
-                    '`' | '$' | '\\' | ' ' | '\t' | '\'' | '"' => {
-                        cur_lit.push(next);
-                        pos += 1 + next.len_utf8();
-                    }
-                    _ => {
-                        let (decoded, next_pos) = self.decode_escape(pos + 1)?;
-                        cur_lit.push(decoded);
-                        pos = next_pos;
-                    }
-                }
-                continue;
-            }
-
-            if ch == '\'' {
-                // Verbatim single-quoted segment inside an argv slot.
-                has_explicit_empty = true;
-                pos += 1;
-                let mut closed = false;
-                while pos < self.end {
-                    let b = self.source.contents.as_bytes()[pos];
-                    if b == b'\\'
-                        && pos + 1 < self.end
-                        && matches!(self.source.contents.as_bytes()[pos + 1], b'\'' | b'\\')
-                    {
-                        cur_lit.push(self.source.contents.as_bytes()[pos + 1] as char);
-                        pos += 2;
-                    } else if b == b'\'' {
-                        pos += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        let c = self.source.contents[pos..self.end].chars().next().unwrap();
-                        cur_lit.push(c);
-                        pos += c.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(Syntax::error(
-                        "Unterminated single-quoted argument inside backtick command",
-                        &open_span,
-                    ));
-                }
-                continue;
-            }
-
-            if ch == '"' {
-                // Double-quoted segment inside an argv slot (keeps whitespace, supports `${expr}`).
-                has_explicit_empty = true;
-                pos += 1;
-                let mut closed = false;
-                while pos < self.end {
-                    let c = self.source.contents[pos..self.end].chars().next().unwrap();
-                    let cl = c.len_utf8();
-                    if c == '\\' {
-                        let (decoded, next_pos) = self.decode_escape(pos + 1)?;
-                        cur_lit.push(decoded);
-                        pos = next_pos;
-                    } else if c == '"' {
-                        pos += 1;
-                        closed = true;
-                        break;
-                    } else if c == '$' && self.source.contents[pos + 1..self.end].starts_with('{') {
-                        flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
-                        let (es, ee, after) =
-                            find_interpolation_close(&self.source.contents, pos, self.end)
-                                .map_err(|(_, olen)| {
-                                    Syntax::error(
-                                        "Unclosed `${...}` interpolation inside backtick command",
-                                        &Span::new(&self.source, pos, olen),
-                                    )
-                                })?;
-                        let esp = Span::new(&self.source, es, ee - es);
-                        if self.source.contents[es..ee].trim().is_empty() {
-                            return Err(Syntax::error(
-                                "Empty `${}` interpolation inside backtick command",
-                                &Span::new(&self.source, pos, after - pos),
-                            ));
-                        }
-                        cur_arg.push(ArgPiece::Interp(es, ee, esp));
-                        pos = after;
-                        cur_lit_start = pos;
-                    } else {
-                        cur_lit.push(c);
-                        pos += cl;
-                    }
-                }
-                if !closed {
-                    return Err(Syntax::error(
-                        "Unterminated double-quoted argument inside backtick command",
-                        &open_span,
-                    ));
-                }
-                continue;
-            }
-
-            if ch == '$' && self.source.contents[pos + 1..self.end].starts_with('{') {
-                flush_lit(&mut cur_lit, cur_lit_start, pos, &mut cur_arg, &self.source);
-                let (es, ee, after) =
-                    find_interpolation_close(&self.source.contents, pos, self.end).map_err(
-                        |(_, olen)| {
-                            Syntax::error(
-                                "Unclosed `${...}` interpolation inside backtick command",
-                                &Span::new(&self.source, pos, olen),
-                            )
-                        },
-                    )?;
-                let esp = Span::new(&self.source, es, ee - es);
-                if self.source.contents[es..ee].trim().is_empty() {
-                    return Err(Syntax::error(
-                        "Empty `${}` interpolation inside backtick command",
-                        &Span::new(&self.source, pos, after - pos),
-                    ));
-                }
-                cur_arg.push(ArgPiece::Interp(es, ee, esp));
-                pos = after;
-                cur_lit_start = pos;
-                continue;
-            }
-
-            cur_lit.push(ch);
-            pos += ch_len;
-        }
-
-        let Some(close_idx) = close_pos else {
-            return Err(Syntax::error(
-                "Unterminated backtick command: expected closing `` ` ``",
-                &open_span,
-            ));
-        };
-        let close_span = Span::new(&self.source, close_idx, 1);
-        let full_span = Span::new(&self.source, start_idx, close_idx + 1 - start_idx);
-
-        if args.is_empty() {
-            return Err(Syntax::error(
-                "Empty backtick command: expected at least a program name",
-                &full_span,
-            ));
-        }
-
-        // Emit:
-        // (Exec-Proc (Proc-Req { argv = [ arg0, arg1, ... ], cwd = None, stdin = (bytes-empty ()), env = None }))
-        self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
-        self.tokens.push(Spanned::new(
-            Token::Label("Exec-Proc".to_string()),
-            open_span.clone(),
-        ));
-        self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), open_span.clone()));
-        self.tokens.push(Spanned::new(
-            Token::Label("Proc-Req".to_string()),
-            open_span.clone(),
-        ));
-        self.tokens
-            .push(Spanned::new(Token::Open(Delim::Curly), open_span.clone()));
-        self.tokens.push(Spanned::new(
-            Token::Iden("argv".to_string()),
-            open_span.clone(),
-        ));
-        self.tokens.push(Spanned::new(
-            Token::Op("=".to_string()),
-            open_span.clone(),
-        ));
-        self.tokens
-            .push(Spanned::new(Token::Open(Delim::Square), open_span.clone()));
-
-        for (arg_i, pieces) in args.into_iter().enumerate() {
-            if arg_i > 0 {
-                self.tokens.push(Spanned::new(
-                    Token::Op(",".to_string()),
-                    full_span.clone(),
-                ));
-            }
-            let multi = pieces.len() > 1;
-            if multi {
-                self.tokens
-                    .push(Spanned::new(Token::Open(Delim::Paren), full_span.clone()));
-            }
-            for (pi, piece) in pieces.into_iter().enumerate() {
-                if pi > 0 {
-                    self.tokens.push(Spanned::new(
-                        Token::Op("+".to_string()),
-                        full_span.clone(),
-                    ));
-                }
-                match piece {
-                    ArgPiece::Lit(s, sp) => {
-                        self.tokens
-                            .push(Spanned::new(Token::Lit(Lit::String(s)), sp));
-                    }
-                    ArgPiece::Interp(es, ee, esp) => {
-                        let inner_toks = Self::lex_range(
-                            Arc::clone(&self.source),
-                            es,
-                            ee,
-                            self.depth + 1,
-                        )?;
-                        self.tokens
-                            .push(Spanned::new(Token::Open(Delim::Paren), esp.clone()));
-                        self.tokens.push(Spanned::new(
-                            Token::Iden("to-string".to_string()),
-                            esp.clone(),
-                        ));
-                        self.tokens
-                            .push(Spanned::new(Token::Open(Delim::Paren), esp.clone()));
-                        self.tokens.extend(inner_toks);
-                        self.tokens
-                            .push(Spanned::new(Token::Close(Delim::Paren), esp.clone()));
-                        self.tokens
-                            .push(Spanned::new(Token::Close(Delim::Paren), esp));
-                    }
-                }
-            }
-            if multi {
-                self.tokens
-                    .push(Spanned::new(Token::Close(Delim::Paren), full_span.clone()));
-            }
-        }
-
-        self.tokens.push(Spanned::new(
-            Token::Close(Delim::Square),
-            close_span.clone(),
-        ));
-        // , cwd = None, stdin = (bytes-empty ()), env = None, timeout-ms = None
-        for (field, is_bytes) in [
-            ("cwd", false),
-            ("stdin", true),
-            ("env", false),
-            ("timeout-ms", false),
-        ] {
-            self.tokens.push(Spanned::new(
-                Token::Op(",".to_string()),
-                close_span.clone(),
-            ));
-            self.tokens.push(Spanned::new(
-                Token::Iden(field.to_string()),
-                close_span.clone(),
-            ));
-            self.tokens.push(Spanned::new(
-                Token::Op("=".to_string()),
-                close_span.clone(),
-            ));
-            if is_bytes {
-                self.tokens.push(Spanned::new(
-                    Token::Open(Delim::Paren),
-                    close_span.clone(),
-                ));
-                self.tokens.push(Spanned::new(
-                    Token::Iden("bytes-empty".to_string()),
-                    close_span.clone(),
-                ));
-                self.tokens.push(Spanned::new(
-                    Token::Lit(Lit::Unit),
-                    close_span.clone(),
-                ));
-                self.tokens.push(Spanned::new(
-                    Token::Close(Delim::Paren),
-                    close_span.clone(),
-                ));
-            } else {
-                self.tokens.push(Spanned::new(
-                    Token::Label("None".to_string()),
-                    close_span.clone(),
-                ));
-            }
-        }
-        self.tokens.push(Spanned::new(
-            Token::Close(Delim::Curly),
-            close_span.clone(),
-        ));
-        self.tokens.push(Spanned::new(
-            Token::Close(Delim::Paren),
-            close_span.clone(),
-        ));
-        self.tokens
-            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
-
-        self.index = close_idx + 1;
-        Ok(())
-    }
-
     /// Must start with two-byte prefix `0?`, where `?` indicates radix.
     fn integer_literal(
         &self,
@@ -1508,6 +1157,29 @@ impl Lexer {
         take_ident_len_at(&self.source.contents, self.index, self.end, first)
     }
 
+    /// Computes whitespace adjacency around an operator covering `start..end`.
+    fn op_spacing_for(&self, start: usize, end: usize) -> OpSpacing {
+        let space_before = if start <= self.range_start
+            || matches!(self.tokens.last().map(|t| &t.item), Some(Token::Discard))
+        {
+            true
+        } else {
+            self.source.contents[self.range_start..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';'))
+        };
+        let space_after = if end >= self.end {
+            true
+        } else {
+            self.source.contents[end..self.end]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';'))
+        };
+        OpSpacing::from_adj(space_before, space_after)
+    }
+
     /// Parses the next token. Expects horizontal whitespace and comments to be stripped.
     fn next_token(&mut self) -> Result<Spanned<Token>, Syntax> {
         let mut remaining = self.remaining().peekable();
@@ -1529,13 +1201,67 @@ impl Lexer {
                 (Token::Open(Delim::Set), 2)
             }
 
+            '#' if remaining.peek().copied() == Some('_') => {
+                remaining.next();
+                (Token::Discard, 2)
+            }
+
+            '#' if remaining.peek().copied() == Some(':') => {
+                let after_colon = self.index + 2;
+                let rest_after = &self.source.contents[after_colon..self.end];
+                let Some(first_ns) = rest_after
+                    .chars()
+                    .next()
+                    .filter(|c| c.is_alphabetic() || *c == '_')
+                else {
+                    return Err(Syntax::error(
+                        "Expected a namespace name after `#:` (e.g. `#:db{ :host \"localhost\" }`)",
+                        &Span::new(&self.source, self.index, 2),
+                    ));
+                };
+                let mut scan = after_colon
+                    + take_ident_len_at(&self.source.contents, after_colon, self.end, first_ns);
+                while let Some(after_dot) = self.source.contents[scan..self.end].strip_prefix('.') {
+                    if let Some(ch) = after_dot
+                        .chars()
+                        .next()
+                        .filter(|c| c.is_alphabetic() || *c == '_')
+                    {
+                        scan += 1 + take_ident_len_at(&self.source.contents, scan + 1, self.end, ch);
+                    } else {
+                        break;
+                    }
+                }
+                let ns = self.source.contents[after_colon..scan].to_string();
+                if ns == "_" {
+                    return Err(Syntax::error(
+                        "Map namespace after `#:` cannot be `_` (use `:_/key` inside a namespaced map to opt out)",
+                        &Span::new(&self.source, self.index, scan - self.index),
+                    ));
+                }
+                if !self.source.contents[scan..self.end].starts_with('{') {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected `{{` immediately after `#:{}` in namespaced map literal (e.g. `#:{}{{ :key val }}`)",
+                            ns, ns
+                        ),
+                        &Span::new(&self.source, self.index, scan - self.index),
+                    ));
+                }
+                let total_len = (scan + 1) - self.index;
+                (Token::Open(Delim::NsCurly(ns)), total_len)
+            }
+
             '(' => (Token::Open(Delim::Paren), 1),
             '{' => (Token::Open(Delim::Curly), 1),
             '[' => (Token::Open(Delim::Square), 1),
             ')' => (Token::Close(Delim::Paren), 1),
             '}' => (Token::Close(Delim::Curly), 1),
             ']' => (Token::Close(Delim::Square), 1),
-            ',' => (Token::Op(",".to_string()), 1),
+            ',' => (
+                Token::Op(",".to_string(), self.op_spacing_for(self.index, self.index + 1)),
+                1,
+            ),
 
             // First-class `:keyword` and qualified `:ns/name` / `:net.tls/verify`
             // literals, keeping `::` (type signature) and `:=` (mutation) as operators.
@@ -1611,19 +1337,20 @@ impl Lexer {
             c if c.is_alphabetic() && c.is_uppercase() => {
                 let len = self.take_ident_len(c);
                 let text = self.grab_from_index(len);
-                let tok = match text {
-                    "True" => Token::Lit(Lit::Boolean(true)),
-                    "False" => Token::Lit(Lit::Boolean(false)),
-                    _ => Token::Label(text.to_string()),
-                };
-                (tok, len)
+                (Token::Label(text.to_string()), len)
             }
 
             // Identifier (snake_case / kebab-case, e.g. `my-var`, `utf-8`, `q`, `rx`)
+            // and lowercase boolean literals (`true`, `false`).
             c if c.is_alphabetic() || c == '_' => {
                 let len = self.take_ident_len(c);
                 let text = self.grab_from_index(len);
-                (Token::Iden(text.to_string()), len)
+                let tok = match text {
+                    "true" => Token::Lit(Lit::Boolean(true)),
+                    "false" => Token::Lit(Lit::Boolean(false)),
+                    _ => Token::Iden(text.to_string()),
+                };
+                (tok, len)
             }
 
             c @ '0'..='9' => {
@@ -1641,11 +1368,22 @@ impl Lexer {
             '"' => self.string()?,
             '\'' => self.single_quoted_string()?,
 
-            c if OP_CHARS.contains(c) => self.take_while(
-                &mut once(c).chain(remaining).peekable(),
-                |s| Token::Op(s.to_string()),
-                |n| n != ',' && OP_CHARS.contains(n),
-            ),
+            c if OP_CHARS.contains(c) => {
+                let (op_str, len) = self.take_while(
+                    &mut once(c).chain(remaining).peekable(),
+                    |s| s.to_string(),
+                    |n| n != ',' && OP_CHARS.contains(n),
+                );
+                let spacing = self.op_spacing_for(self.index, self.index + len);
+                (Token::Op(op_str, spacing), len)
+            }
+
+            '`' => {
+                return Err(Syntax::error(
+                    "Backtick command syntax was removed; use `std.os.cmd [...]` or `std.os.exec-proc` instead",
+                    &Span::point(&self.source, self.index),
+                ))
+            }
 
             unknown => {
                 return Err(Syntax::error(
@@ -2084,8 +1822,8 @@ fn scan_grammar_brace_body(
                 continue;
             }
         }
-        if b == b'#' {
-            // Raku `#` comment to end of line inside regex body.
+        if b == b';' {
+            // Lisp `;` comment to end of line inside regex body.
             while pos < limit && bytes[pos] != b'\n' {
                 pos += contents[pos..limit].chars().next().unwrap().len_utf8();
             }
@@ -2166,13 +1904,6 @@ fn find_interpolation_close_inner(
                     }
                     None => return Err((0, 2)),
                 },
-                '`' => match scan_backtick_end_inner(contents, cur, limit, rec_depth + 1) {
-                    Some(end_off) => {
-                        cur = end_off;
-                        continue;
-                    }
-                    None => return Err((0, 2)),
-                },
                 ';' => in_comment = true,
                 '{' => depth += 1,
                 '}' => depth -= 1,
@@ -2213,13 +1944,6 @@ fn find_interpolation_close_inner(
                     None => return Err((eq_count, 2 + eq_count)),
                 },
                 '\'' => match scan_single_quoted_string_end(contents, cur, limit) {
-                    Some(end_off) => {
-                        cur = end_off;
-                        continue;
-                    }
-                    None => return Err((eq_count, 2 + eq_count)),
-                },
-                '`' => match scan_backtick_end_inner(contents, cur, limit, rec_depth + 1) {
                     Some(end_off) => {
                         cur = end_off;
                         continue;
@@ -2331,54 +2055,6 @@ fn scan_double_quoted_string_end_inner(
     None
 }
 
-/// Scans a shell-free backtick command `` `...` `` starting at `start` within `limit`,
-/// returning the byte offset immediately after the closing `` ` `` or `None`.
-pub fn scan_backtick_end(contents: &str, start: usize, limit: usize) -> Option<usize> {
-    scan_backtick_end_inner(contents, start, limit, 0)
-}
-
-fn scan_backtick_end_inner(
-    contents: &str,
-    start: usize,
-    limit: usize,
-    rec_depth: usize,
-) -> Option<usize> {
-    if rec_depth >= MAX_INTERP_SCAN_DEPTH {
-        return None;
-    }
-    let bytes = contents.as_bytes();
-    if start >= limit || bytes[start] != b'`' {
-        return None;
-    }
-    let mut pos = start + 1;
-    while pos < limit {
-        match bytes[pos] {
-            b'\\' => {
-                pos = (pos + 1).min(limit);
-                if pos < limit {
-                    pos += contents[pos..limit].chars().next().unwrap().len_utf8();
-                }
-            }
-            b'\'' => {
-                pos = scan_single_quoted_string_end(contents, pos, limit)?;
-            }
-            b'"' => {
-                pos = scan_double_quoted_string_end_inner(contents, pos, limit, rec_depth + 1)?;
-            }
-            b'$' if pos + 1 < limit && bytes[pos + 1] == b'{' => {
-                let (_, _, after) =
-                    find_interpolation_close_inner(contents, pos, limit, rec_depth + 1).ok()?;
-                pos = after;
-            }
-            b'`' => return Some(pos + 1),
-            _ => {
-                pos += contents[pos..limit].chars().next().unwrap().len_utf8();
-            }
-        }
-    }
-    None
-}
-
 /// Shared scanner helper for `format.rs`, `doctest.rs`, and `repl.rs`:
 /// if `src[start..]` begins an ad-hoc `/regex/` literal (following the Ruby
 /// whitespace rule), returns `Some(Some(end_offset))` if closed or `Some(None)`
@@ -2435,7 +2111,7 @@ mod test {
         fn operators(s in "[!$%&*+\\-.:<=>?@^|~]+") {
             let result = Lexer::lex(Source::source(&s));
             prop_assert!(result.is_ok());
-            if let Token::Op(op) = &result.unwrap().item[0].item {
+            if let Token::Op(op, _) = &result.unwrap().item[0].item {
                 prop_assert_eq!(op, &s);
             }
         }
@@ -2520,10 +2196,10 @@ mod test {
         let toks = Lexer::lex(Source::source(":host :exit-code :: :=")).unwrap().item;
         assert_eq!(toks[0].item, Token::Lit(Lit::Keyword("host".into())));
         assert_eq!(toks[1].item, Token::Lit(Lit::Keyword("exit-code".into())));
-        assert_eq!(toks[2].item, Token::Op("::".into()));
-        assert_eq!(toks[3].item, Token::Op(":=".into()));
+        assert_eq!(toks[2].item, Token::Op("::".into(), OpSpacing::Spaced));
+        assert_eq!(toks[3].item, Token::Op(":=".into(), OpSpacing::Spaced));
 
-        // Freed identifiers `q`, `qq`, `qx`, `rx`
+        // Freed identifiers `q`, `qq`, `qx`, `qqx`, `rx`
         let ids = Lexer::lex(Source::source("q qq qx qqx rx")).unwrap().item;
         assert_eq!(ids[0].item, Token::Iden("q".into()));
         assert_eq!(ids[1].item, Token::Iden("qq".into()));
@@ -2540,9 +2216,9 @@ mod test {
 
         // Ruby whitespace rule: division vs ad-hoc regex
         let div = Lexer::lex(Source::source("a / b")).unwrap().item;
-        assert_eq!(div[1].item, Token::Op("/".into()));
+        assert_eq!(div[1].item, Token::Op("/".into(), OpSpacing::Spaced));
         let compact_div = Lexer::lex(Source::source("10/2")).unwrap().item;
-        assert_eq!(compact_div[1].item, Token::Op("/".into()));
+        assert_eq!(compact_div[1].item, Token::Op("/".into(), OpSpacing::Tight));
         let rx = Lexer::lex(Source::source("r = /:i '/nix/store/' \\w+/")).unwrap().item;
         assert!(matches!(rx[2].item, Token::Lit(Lit::Regex(_))));
     }

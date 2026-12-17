@@ -657,7 +657,7 @@ impl Unifier {
                     }
                 },
             };
-            template_constraints.push((c.trait_name.clone(), p_idxs, c_eff));
+            template_constraints.push((c_trait_def.name.clone(), p_idxs, c_eff));
         }
 
         // Build normalized template target type (with `Ty::Var(TyVarId(i))` for each param
@@ -682,7 +682,7 @@ impl Unifier {
 
         // Static coherence check: reject duplicate or overlapping impls in scope.
         for existing in &self.traits.impl_defs {
-            if existing.trait_name == decl.trait_name
+            if existing.trait_name == trait_def.name
                 && impl_targets_overlap(
                     &existing.target_template,
                     existing.param_count,
@@ -693,7 +693,7 @@ impl Unifier {
                 return Err(Syntax::error(
                     &format!(
                         "Duplicate or overlapping `impl` of trait `{}` for `{}`",
-                        decl.trait_name,
+                        trait_def.name,
                         self.format_template_ty(&target_template)
                     ),
                     &decl.target.span,
@@ -782,7 +782,7 @@ impl Unifier {
         // recursion on nested types like `Tree (Tree a)`).
         let origin_mod = self.effects.module_id.unwrap_or(ModuleId::LOCAL);
         let new_impl = ImplDef {
-            trait_name: decl.trait_name.clone(),
+            trait_name: trait_def.name.clone(),
             param_count: param_syms.len(),
             target_template,
             effect_tags: impl_eff_tags,
@@ -823,7 +823,7 @@ impl Unifier {
             });
         }
         self.traits.active_self_impls.push(ActiveSelfImpl {
-            trait_name: decl.trait_name.clone(),
+            trait_name: trait_def.name.clone(),
             skolem_target: skolem_target.clone(),
             effect: impl_skolem_eff.clone(),
             method_syms: method_syms_map,
@@ -1748,7 +1748,7 @@ impl Unifier {
                         },
                     };
                     bounds.push(TraitBound {
-                        trait_name: c.trait_name.clone(),
+                        trait_name: tdef.name.clone(),
                         ty_vars: v_ids,
                         eff_var,
                     });

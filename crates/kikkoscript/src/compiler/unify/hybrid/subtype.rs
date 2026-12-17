@@ -143,7 +143,7 @@ impl Unifier {
         let precision_hint = match (&act_res, &exp_res) {
             (Ty::Bool, Ty::Singleton(SingletonTy::Bool(b))) => format!(
                 " (cannot prove value is always `{}`)",
-                if *b { "True" } else { "False" }
+                if *b { "true" } else { "false" }
             ),
             (Ty::Int, Ty::Singleton(SingletonTy::Int(n))) => {
                 format!(" (cannot prove integer is always `{}`)", n)
@@ -288,7 +288,7 @@ impl Unifier {
             }
 
             // Passing a union/singleton/negation/intersection into a polymorphic type variable:
-            // bind directly (`bind_ty_var` validates `Addable`/`Numeric`/`Fractional` vars).
+            // bind directly (`bind_ty_var` validates `Seq`/`Numeric`/`Fractional` vars).
             (lhs @ (Ty::Union(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Singleton(_)), Ty::Var(v)) => {
                 self.unify(&lhs, &Ty::Var(v), span)
             }

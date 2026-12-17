@@ -254,12 +254,11 @@ impl DocCommentBlock {
 /// doc-comment block inside a `.kk` source file, leaving `;` and `;;` as
 /// ordinary non-doc comments and skipping any doc-comment lookalikes inside
 /// multi-line strings (`"..."`, `"""..."""`, `'...'`, `'''...'''`),
-/// backtick command literals, ad-hoc `/regex/` literals, and grammar rule bodies
-/// via the shared lexer scanners.
+/// ad-hoc `/regex/` literals, and `grammar` rule bodies via the shared lexer scanners.
 pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     use crate::compiler::lex::{
-        scan_ad_hoc_regex_span, scan_backtick_end, scan_double_quoted_string_end,
-        scan_single_quoted_string_end,
+        scan_ad_hoc_regex_span, scan_double_quoted_string_end,
+        scan_grammar_rule_body_end, scan_single_quoted_string_end,
     };
 
     let mut out = Vec::new();
@@ -269,6 +268,8 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
     let bytes = source.as_bytes();
     let mut line_no = 0usize; // 0-based line index
     let mut pos = 0usize;
+    let mut grammar_depth = 0usize;
+    let mut pending_grammar_do = false;
 
     while pos < bytes.len() {
         let line_start = pos;
@@ -325,10 +326,12 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
         }
 
         // Scan the code line for comments, multi-line strings (`"..."`, `"""..."""`,
-        // `'...'`, `'''...'''`), backticks, and `/regex/` literals using char-boundary-safe
-        // UTF-8 stepping so embedded `;;;` lines inside literals are never misread.
+        // `'...'`, `'''...'''`), `/regex/` literals, and `grammar` rule bodies using
+        // char-boundary-safe UTF-8 stepping so embedded `;;;` lines inside literals or
+        // grammar rules are never misread.
         let mut i = line_start;
         let mut jumped_to: Option<usize> = None;
+        let mut line_has_grammar_rule = false;
         while i < line_end {
             let ch = source[i..line_end].chars().next().unwrap();
             let cl = ch.len_utf8();
@@ -364,22 +367,6 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                     }
                 }
             }
-            if ch == '`' {
-                match scan_backtick_end(source, i, bytes.len()) {
-                    Some(end_off) if end_off > line_end => {
-                        jumped_to = Some(end_off);
-                        break;
-                    }
-                    Some(end_off) => {
-                        i = end_off;
-                        continue;
-                    }
-                    None => {
-                        jumped_to = Some(bytes.len());
-                        break;
-                    }
-                }
-            }
             if ch == '/' {
                 if let Some(end_opt) = scan_ad_hoc_regex_span(source, i) {
                     match end_opt {
@@ -400,6 +387,51 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
             }
             if ch == ';' {
                 break;
+            }
+            if ch == '{' && grammar_depth > 0 && line_has_grammar_rule {
+                match scan_grammar_rule_body_end(source, i) {
+                    Some(end_off) if end_off > line_end => {
+                        jumped_to = Some(end_off);
+                        break;
+                    }
+                    Some(end_off) => {
+                        i = end_off;
+                        continue;
+                    }
+                    None => {
+                        jumped_to = Some(bytes.len());
+                        break;
+                    }
+                }
+            }
+            if ch.is_alphabetic() || ch == '_' {
+                let word_start = i;
+                let mut w_end = i + cl;
+                while w_end < line_end {
+                    let c = source[w_end..line_end].chars().next().unwrap();
+                    if c.is_alphanumeric() || c == '_' || c == '-' {
+                        w_end += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let word = &source[word_start..w_end];
+                match word {
+                    "grammar" => pending_grammar_do = true,
+                    "do" if pending_grammar_do => {
+                        pending_grammar_do = false;
+                        grammar_depth += 1;
+                    }
+                    "end" if grammar_depth > 0 => {
+                        grammar_depth -= 1;
+                    }
+                    "token" | "rule" | "regex" if grammar_depth > 0 => {
+                        line_has_grammar_rule = true;
+                    }
+                    _ => {}
+                }
+                i = w_end;
+                continue;
             }
             i += cl;
         }
@@ -670,7 +702,7 @@ pub fn discover_test_functions(source: &alloc::sync::Arc<Source>) -> Vec<String>
                     let is_test = name.starts_with("test-") || name.starts_with("test_");
                     let is_def = line.item[1..]
                         .iter()
-                        .any(|t| matches!(&t.item, TokenTree::Op(op) if op == "="));
+                        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="));
                     if is_test && is_def && !names.contains(name) {
                         names.push(name.clone());
                     }
@@ -706,7 +738,7 @@ this is inside an outer markdown fence and MUST NOT be extracted
 ````
 
 ```kk
-v :: Int | String = if True then 1 else "two"
+v :: Int | String = if true then 1 else "two"
 assert (is-int v) "expected int"
 ```
 
@@ -798,7 +830,7 @@ doc-str = '''
             let _ = writeln!(
                 md,
                 "```kk\nv :: Int | String = if {} then {} else \"s\"\nassert-eq (if is-int v then v + 1 else 0) {}\n```\n",
-                if i % 2 == 0 { "True" } else { "False" },
+                if i % 2 == 0 { "true" } else { "false" },
                 i,
                 if i % 2 == 0 { i + 1 } else { 0 }
             );

@@ -81,7 +81,7 @@ impl From<Trace> for SessionError {
 /// blocks in `input` are balanced (useful for multi-line REPL prompt continuations).
 pub fn is_balanced_input(input: &str) -> bool {
     use crate::compiler::lex::{
-        scan_ad_hoc_regex_span, scan_backtick_end, scan_double_quoted_string_end,
+        scan_ad_hoc_regex_span, scan_double_quoted_string_end,
         scan_grammar_rule_body_end, scan_single_quoted_string_end,
     };
 
@@ -138,17 +138,6 @@ pub fn is_balanced_input(input: &str) -> bool {
                 Some(end_off) => {
                     i = end_off;
                     prev_non_ws = Some('\'');
-                    prev_word = None;
-                    continue;
-                }
-                None => return false,
-            }
-        }
-        if ch == '`' {
-            match scan_backtick_end(input, i, bytes.len()) {
-                Some(end_off) => {
-                    i = end_off;
-                    prev_non_ws = Some('`');
                     prev_word = None;
                     continue;
                 }
@@ -547,7 +536,8 @@ impl Session {
                     injected_std = true;
                     let std_toks = Lexer::lex(build_combined_std_source(combined_std))?;
                     let std_tree = Reader::read(std_toks)?;
-                    let (std_expanded, _) = Expander::expand_with_env(std_tree, &macro_env)?;
+                    let (std_expanded, std_macs) = Expander::expand_with_env(std_tree, &macro_env)?;
+                    merge_macro_module(&mut macro_env, std_macs);
                     let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
                     match std_parsed.item {
                         AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
@@ -586,7 +576,8 @@ impl Session {
         if added_std.any() && !injected_std {
             let std_toks = Lexer::lex(build_combined_std_source(combined_std))?;
             let std_tree = Reader::read(std_toks)?;
-            let (std_expanded, _) = Expander::expand_with_env(std_tree, &macro_env)?;
+            let (std_expanded, std_macs) = Expander::expand_with_env(std_tree, &macro_env)?;
+            merge_macro_module(&mut macro_env, std_macs);
             let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
             match std_parsed.item {
                 AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
@@ -629,8 +620,7 @@ impl Session {
         on_effect: &mut dyn FnMut(RaisedEffect, &Session) -> Result<ResumeSignal, String>,
     ) -> Result<Data, SessionError> {
         let tokens = Lexer::lex(Arc::clone(&source))?;
-        let path_disp = source.path_display();
-        let is_builtin_std = path_disp == "<prelude>" || is_std_source_path(&path_disp);
+        let is_builtin_std = source.is_builtin_std();
         let req_std = if is_builtin_std {
             StdNeeds::default()
         } else {
@@ -698,6 +688,14 @@ impl Session {
                             self.adt_ctors.insert(ctor.clone(), adt_name.clone());
                         }
                     }
+                    if let Some(std_macs) = cached.macros.submodules.get("std") {
+                        let entry = self
+                            .macros
+                            .submodules
+                            .entry("std".to_string())
+                            .or_default();
+                        merge_macro_module(entry, std_macs.clone());
+                    }
                 }
             }
             #[cfg(not(feature = "std"))]
@@ -758,6 +756,14 @@ impl Session {
                         if !base_prelude.adt_ctors.contains_key(ctor) {
                             self.adt_ctors.insert(ctor.clone(), adt_name.clone());
                         }
+                    }
+                    if let Some(std_macs) = isolated.macros.submodules.get("std") {
+                        let entry = self
+                            .macros
+                            .submodules
+                            .entry("std".to_string())
+                            .or_default();
+                        merge_macro_module(entry, std_macs.clone());
                     }
                 }
             }
@@ -1104,11 +1110,17 @@ impl Session {
         let export_names: Vec<String> = export_names_map.into_keys().collect();
 
         let mut global_tys = BTreeMap::new();
+        let mut std_bundle_iface = None;
         if needs_trait_context {
             global_tys.insert(
                 "__repl_env".to_string(),
                 infer_session_env_ty(&self.values, &self.adt_ctors),
             );
+            let loaded_std = self.loaded_std_needs();
+            if loaded_std.any() {
+                let std_mods = crate::prelude::cached_std_modules(loaded_std);
+                std_bundle_iface = Some(crate::prelude::build_std_bundle_interface(&std_mods));
+            }
         }
         let (outer_lambda, newly_constrained) = compile_session_wrapper(
             wrapper_stmts,
@@ -1119,6 +1131,7 @@ impl Session {
             symbols,
             &global_tys,
             &self.env_schemes,
+            std_bundle_iface.as_ref(),
             float_spans,
         )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
@@ -1227,6 +1240,7 @@ impl Session {
         let rebound_names: Vec<String> = newly_bound.keys().cloned().collect();
         for (name, is_mut) in newly_bound {
             self.prelude_names.remove(&name);
+            self.env_schemes.remove(&name);
             if is_mut {
                 self.mutable_names.insert(name);
             } else {
@@ -1373,7 +1387,8 @@ fn merge_macro_module(target: &mut MacroModule, incoming: MacroModule) {
         target.macros.insert(k, v);
     }
     for (k, sub) in incoming.submodules {
-        target.submodules.insert(k, sub);
+        let entry = target.submodules.entry(k).or_default();
+        merge_macro_module(entry, sub);
     }
 }
 
@@ -1453,6 +1468,14 @@ fn infer_data_template_ty(data: &Data, adt_ctors: &HashMap<String, String>) -> T
                 Ty::Var(TyVarId(0))
             }
         }
+        Data::Effect(eff) => Ty::EffectHandle {
+            tag: crate::common::EffectTag {
+                id: eff.0.raw().max(100),
+                name: eff.1.clone(),
+            },
+            arg: Box::new(Ty::Var(TyVarId(0))),
+            ret: Box::new(Ty::Var(TyVarId(0))),
+        },
         _ => Ty::Var(TyVarId(0)),
     }
 }

@@ -99,72 +99,72 @@ std = mod do
         with-tui = thunk ->
             with-raw-term (-> with-alt-screen (-> with-hidden-cursor thunk))
 
-        ;;; Returns `True` when a `NO_COLOR` environment lookup value disables ANSI styling.
+        ;;; Returns `true` when a `NO_COLOR` environment lookup value disables ANSI styling.
         no-color-active :: Option String -> Bool
         no-color-active = env-val -> match env-val do
             | Some s -> not (str-is-empty s)
-            | None   -> False
+            | None -> false
         end
 
-        ;;; Wraps `text` in ANSI SGR `code` unless `no-color` is `True`.
+        ;;; Wraps `text` in ANSI SGR `code` unless `no-color` is `true`.
         style-wrap :: Bool -> String -> String -> String
         style-wrap = no-color code text -> if no-color then
             text
         else
             "\x1B[${code}m${text}\x1B[0m"
 
-        ;;; Applies ANSI bold styling unless `no-color` is `True`.
+        ;;; Applies ANSI bold styling unless `no-color` is `true`.
         style-bold :: Bool -> String -> String
         style-bold = no-color text -> style-wrap no-color "1" text
 
-        ;;; Applies ANSI dim styling unless `no-color` is `True`.
+        ;;; Applies ANSI dim styling unless `no-color` is `true`.
         style-dim :: Bool -> String -> String
         style-dim = no-color text -> style-wrap no-color "2" text
 
-        ;;; Applies ANSI italic styling unless `no-color` is `True`.
+        ;;; Applies ANSI italic styling unless `no-color` is `true`.
         style-italic :: Bool -> String -> String
         style-italic = no-color text -> style-wrap no-color "3" text
 
-        ;;; Applies ANSI underline styling unless `no-color` is `True`.
+        ;;; Applies ANSI underline styling unless `no-color` is `true`.
         style-underline :: Bool -> String -> String
         style-underline = no-color text -> style-wrap no-color "4" text
 
         fg-code = color -> match color do
-            | :black   -> "30"
-            | :red     -> "31"
-            | :green   -> "32"
-            | :yellow  -> "33"
-            | :blue    -> "34"
+            | :black -> "30"
+            | :red -> "31"
+            | :green -> "32"
+            | :yellow -> "33"
+            | :blue -> "34"
             | :magenta -> "35"
-            | :cyan    -> "36"
-            | :white   -> "37"
-            | :gray    -> "90"
-            | _        -> "39"
+            | :cyan -> "36"
+            | :white -> "37"
+            | :gray -> "90"
+            | _ -> "39"
         end
 
         bg-code = color -> match color do
-            | :black   -> "40"
-            | :red     -> "41"
-            | :green   -> "42"
-            | :yellow  -> "43"
-            | :blue    -> "44"
+            | :black -> "40"
+            | :red -> "41"
+            | :green -> "42"
+            | :yellow -> "43"
+            | :blue -> "44"
             | :magenta -> "45"
-            | :cyan    -> "46"
-            | :white   -> "47"
-            | :gray    -> "100"
-            | _        -> "49"
+            | :cyan -> "46"
+            | :white -> "47"
+            | :gray -> "100"
+            | _ -> "49"
         end
 
         ;;; Applies ANSI foreground color keyword (`:red`, `:green`, `:yellow`,
-        ;;; `:blue`, `:magenta`, `:cyan`, `:white`, `:gray`, `:black`) unless `no-color` is `True`.
+        ;;; `:blue`, `:magenta`, `:cyan`, `:white`, `:gray`, `:black`) unless `no-color` is `true`.
         style-fg :: Bool -> Keyword -> String -> String
         style-fg = no-color color text -> style-wrap no-color (fg-code color) text
 
-        ;;; Applies ANSI background color keyword unless `no-color` is `True`.
+        ;;; Applies ANSI background color keyword unless `no-color` is `true`.
         style-bg :: Bool -> Keyword -> String -> String
         style-bg = no-color color text -> style-wrap no-color (bg-code color) text
 
-        ;;; ANSI SGR reset escape sequence (`""` when `no-color` is `True`).
+        ;;; ANSI SGR reset escape sequence (`""` when `no-color` is `true`).
         style-reset :: Bool -> String
         style-reset = no-color -> if no-color then "" else "\x1B[0m"
 
@@ -196,7 +196,7 @@ std = mod do
                     if used + gw > max-w then
                         acc
                     else
-                        go (tail, used + gw, acc + g)
+                        go (tail, used + gw, acc ~ g)
                 end
             end
             go (clusters, 0, "")
@@ -209,7 +209,7 @@ std = mod do
             if w >= width then
                 truncate-width width text
             else
-                text + (str-repeat (width - w) " ")
+                text ~ (str-repeat (width - w) " ")
         end
 
         ;;; Pads `text` on the left with spaces to terminal display width `width`.
@@ -219,7 +219,7 @@ std = mod do
             if w >= width then
                 truncate-width width text
             else
-                (str-repeat (width - w) " ") + text
+                (str-repeat (width - w) " ") ~ text
         end
 
         ;;; Draws a Unicode box (`┌─┐│└─┘`) of total width `width` around `lines`
@@ -228,15 +228,15 @@ std = mod do
         draw-box = width title lines -> do
             inner = max 2 (width - 2)
             top = if str-is-empty title then
-                "┌" + (str-repeat inner "─") + "┐"
+                "┌" ~ (str-repeat inner "─") ~ "┐"
             else do
-                label = " " + (truncate-width (max 1 (inner - 2)) title) + " "
+                label = " " ~ (truncate-width (max 1 (inner - 2)) title) ~ " "
                 rem = max 0 (inner - str-display-width label)
-                "┌" + label + (str-repeat rem "─") + "┐"
+                "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
             end
-            body = map (line -> "│" + (pad-right inner line) + "│") lines
-            bot = "└" + (str-repeat inner "─") + "┘"
-            str-join "\n" ([top] + body + [bot])
+            body = map (line -> "│" ~ (pad-right inner line) ~ "│") lines
+            bot = "└" ~ (str-repeat inner "─") ~ "┘"
+            str-join "\n" ([top] ++ body ++ [bot])
         end
 
         ;;; Renders a selectable list widget highlighting 0-based `selected` row.
@@ -247,7 +247,7 @@ std = mod do
                 | [item, ..tail] -> do
                     is-sel = idx == selected
                     prefix = if is-sel then "> " else "  "
-                    line = pad-right width (prefix + item)
+                    line = pad-right width (prefix ~ item)
                     styled = if is-sel then style-bold no-color (style-fg no-color :cyan line) else line
                     go (idx + 1, tail, [styled, ..acc])
                 end
@@ -261,13 +261,13 @@ std = mod do
             fmt-row = cells -> do
                 go = (ws, cs, acc) -> match (ws, cs) do
                     | ([w, ..tw], [c, ..tc]) -> go (tw, tc, [pad-right w c, ..acc])
-                    | ([w, ..tw], [])        -> go (tw, [], [pad-right w "", ..acc])
-                    | _                      -> str-join " │ " (list-reverse acc)
+                    | ([w, ..tw], []) -> go (tw, [], [pad-right w "", ..acc])
+                    | _ -> str-join " │ " (list-reverse acc)
                 end
                 go (widths, cells, [])
             end
             sep = str-join "─┼─" (map (w -> str-repeat w "─") widths)
-            [fmt-row headers, sep] + (map fmt-row rows)
+            [fmt-row headers, sep] ++ (map fmt-row rows)
         end
 
         ;;; Renders a single-line status bar of width `width` with `left` and `right` text.
@@ -276,7 +276,7 @@ std = mod do
             lw = str-display-width left
             rw = str-display-width right
             gap = max 1 (width - lw - rw)
-            line = truncate-width width (left + (str-repeat gap " ") + right)
+            line = truncate-width width (left ~ (str-repeat gap " ") ~ right)
             style-bold no-color (style-bg no-color :blue (style-fg no-color :white (pad-right width line)))
         end
 
@@ -299,7 +299,7 @@ std = mod do
                 ev = Term-Read-Event poll-ms
                 match update state ev do
                     | Some next-state -> loop next-state
-                    | None            -> state
+                    | None -> state
                 end
             end
             loop init-state
@@ -311,21 +311,21 @@ std = mod do
         with-mock-term = size events thunk -> do
             runner = do
                 on-effect k do
-                    | Term-Enter-Raw ()    -> st -> (k.resume ()) st
-                    | Term-Exit-Raw ()     -> st -> (k.resume ()) st
-                    | Term-Enter-Alt ()    -> st -> (k.resume ()) st
-                    | Term-Exit-Alt ()     -> st -> (k.resume ()) st
-                    | Term-Hide-Cursor ()  -> st -> (k.resume ()) st
-                    | Term-Show-Cursor ()  -> st -> (k.resume ()) st
-                    | Term-Size ()         -> st -> (k.resume size) st
-                    | Term-Write frame     -> st -> do
+                    | Term-Enter-Raw () -> st -> (k.resume ()) st
+                    | Term-Exit-Raw () -> st -> (k.resume ()) st
+                    | Term-Enter-Alt () -> st -> (k.resume ()) st
+                    | Term-Exit-Alt () -> st -> (k.resume ()) st
+                    | Term-Hide-Cursor () -> st -> (k.resume ()) st
+                    | Term-Show-Cursor () -> st -> (k.resume ()) st
+                    | Term-Size () -> st -> (k.resume size) st
+                    | Term-Write frame -> st -> do
                         (evs, frames) = st
                         (k.resume ()) (evs, [..frames, frame])
                     end
-                    | Term-Read-Event _    -> st -> do
+                    | Term-Read-Event _ -> st -> do
                         (evs, frames) = st
                         match evs do
-                            | []           -> (k.resume Ev-Eof) ([], frames)
+                            | [] -> (k.resume Ev-Eof) ([], frames)
                             | [ev, ..rest] -> (k.resume ev) (rest, frames)
                         end
                     end

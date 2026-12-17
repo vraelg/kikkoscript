@@ -56,7 +56,7 @@ impl Parser {
         let mut seen_params = HashSet::new();
         while cur.idx < cur.trees.len() {
             match &cur.trees[cur.idx].item {
-                TokenTree::Op(op) if op == "=" => {
+                TokenTree::Op(op, _) if op == "=" => {
                     cur.idx += 1;
                     break;
                 }
@@ -101,7 +101,7 @@ impl Parser {
                 .iter()
                 .find(|l| !l.item.is_empty())
                 .and_then(|l| l.item.first())
-                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op) if op == "|")));
+                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|")));
 
         let body = if is_braced_adt {
             let lines = match &rhs[0].item {
@@ -120,7 +120,7 @@ impl Parser {
                 ));
             }
             TypeDeclBody::Adt(variants)
-        } else if matches!(&rhs[0].item, TokenTree::Op(op) if op == "|") {
+        } else if matches!(&rhs[0].item, TokenTree::Op(op, _) if op == "|") {
             let mut variants = Vec::new();
             let mut seen_ctors = HashSet::new();
             self.parse_variant_line(rhs, &name, &mut seen_ctors, &mut variants)?;
@@ -250,7 +250,7 @@ impl Parser {
         let mut saw_eq = false;
         while cur.idx < cur.trees.len() {
             match &cur.trees[cur.idx].item {
-                TokenTree::Op(op) if op == "=" => {
+                TokenTree::Op(op, _) if op == "=" => {
                     cur.idx += 1;
                     saw_eq = true;
                     break;
@@ -330,7 +330,7 @@ impl Parser {
                         &entry[0].span,
                     ));
                 }
-                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == "::") {
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "::") {
                     return Err(Syntax::error(
                         &format!(
                             "Expected `{} :: Type` inside `record {}`",
@@ -727,7 +727,7 @@ impl Parser {
 
         // Accept optional `=` (`trait Describe a = do ... end` or `trait Describe a do ... end`).
         if cur.idx < cur.trees.len()
-            && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op) if op == "=")
+            && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "=")
         {
             cur.idx += 1;
         }
@@ -785,7 +785,7 @@ impl Parser {
                         &entry[0].span,
                     ));
                 }
-                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == "::") {
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "::") {
                     return Err(Syntax::error(
                         &format!(
                             "Expected `method :: Type` signature for `{}` in `trait {}`",
@@ -874,7 +874,7 @@ impl Parser {
 
         let mut header_end = block_idx;
         if header_end > header_start
-            && matches!(&cur.trees[header_end - 1].item, TokenTree::Op(op) if op == "=")
+            && matches!(&cur.trees[header_end - 1].item, TokenTree::Op(op, _) if op == "=")
         {
             header_end -= 1;
         }
@@ -890,7 +890,7 @@ impl Parser {
         // `Trait [for] Target where Constraints`.
         let fat_arrow_pos = header
             .iter()
-            .position(|t| matches!(&t.item, TokenTree::Op(op) if op == "=>"));
+            .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "=>"));
         let where_pos = header
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"));
@@ -961,7 +961,7 @@ impl Parser {
             }
         };
 
-        // Accept optional `for` separator: `impl Show for Int { ... }` or `impl Show Int { ... }`.
+        // Accept optional `for` separator: `impl To-String for Int do ... end` or `impl To-String Int do ... end`.
         let target_start = if matches!(
             head_slice.get(1).map(|t| &t.item),
             Some(TokenTree::Iden(kw)) if kw == "for"
@@ -1053,7 +1053,7 @@ impl Parser {
                         &entry[0].span,
                     ));
                 }
-                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op) if op == "=") {
+                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=") {
                     return Err(Syntax::error(
                         &format!(
                             "Expected `{} = <function>` inside `impl {}`",
@@ -1123,7 +1123,7 @@ impl Parser {
         let mut slice_start = 0;
         let mut slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
         for (idx, tok) in tokens.iter().enumerate() {
-            if matches!(&tok.item, TokenTree::Op(op) if op == "|") {
+            if matches!(&tok.item, TokenTree::Op(op, _) if op == "|") {
                 if idx > slice_start {
                     slices.push(&tokens[slice_start..idx]);
                 }
@@ -1205,7 +1205,7 @@ impl Parser {
                 cur.idx += 1;
                 if matches!(
                     cur.trees.get(cur.idx).map(|t| &t.item),
-                    Some(TokenTree::Op(op)) if op == "="
+                    Some(TokenTree::Op(op, _)) if op == "="
                 ) {
                     let eq_span = cur.trees[cur.idx].span.clone();
                     cur.idx += 1;
@@ -1307,7 +1307,7 @@ impl Parser {
             let tokens = &line.item;
             let mut start = 0;
             for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
                     if idx > start {
                         entries.push(&tokens[start..idx]);
                     }
@@ -1442,7 +1442,7 @@ impl Parser {
         let mut block_items: Option<UseItems<SharedSymbol>> = None;
 
         while cur.idx < cur.trees.len() {
-            if !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op) if op == ".") {
+            if !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == ".") {
                 break;
             }
             let dot_span = cur.trees[cur.idx].span.clone();
@@ -1549,7 +1549,7 @@ impl Parser {
             let tokens = &line.item;
             let mut start = 0;
             for (idx, tok) in tokens.iter().enumerate() {
-                if matches!(&tok.item, TokenTree::Op(op) if op == ",") {
+                if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
                     if idx > start {
                         entries.push(&tokens[start..idx]);
                     }
@@ -1570,7 +1570,7 @@ impl Parser {
 
         if entries.len() == 1
             && entries[0].len() == 1
-            && matches!(&entries[0][0].item, TokenTree::Op(op) if op == "..")
+            && matches!(&entries[0][0].item, TokenTree::Op(op, _) if op == "..")
         {
             return Ok(UseItems::Wildcard);
         }

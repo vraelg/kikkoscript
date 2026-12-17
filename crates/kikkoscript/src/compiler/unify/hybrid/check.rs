@@ -289,8 +289,8 @@ impl Unifier {
                 }
                 Ok(())
             }
-            // List concatenation `[1] + ["two"] : [Int | String]`
-            (SST::Base(Base::BinOp(BinOp::Add, left, right)), Ty::List(_)) => {
+            // List concatenation `[1] ++ ["two"] :: [Int | String]`
+            (SST::Base(Base::BinOp(BinOp::SeqConcat, left, right)), Ty::List(_)) => {
                 self.check_expr(left, &exp, eff)?;
                 self.check_expr(right, &exp, eff)
             }
@@ -836,7 +836,7 @@ impl Unifier {
                     | Base::RecordUpdate(_, _)
                     | Base::NominalRecordUpdate(_, _, _)
                     | Base::Call(_, _)
-                    | Base::BinOp(BinOp::Add, _, _),
+                    | Base::BinOp(BinOp::SeqConcat, _, _),
                 )
                 | SST::ScopedLambda(_),
                 Ty::Union(members),
@@ -905,6 +905,12 @@ impl Unifier {
                     if let Some(neg) = n.checked_neg() {
                         return Ok(Ty::singleton_int(neg));
                     }
+                }
+                self.infer(expr, eff)
+            }
+            SST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => {
+                if let SST::Base(Base::Lit(Lit::Integer(n))) = &inner.item {
+                    return Ok(Ty::singleton_int(*n));
                 }
                 self.infer(expr, eff)
             }

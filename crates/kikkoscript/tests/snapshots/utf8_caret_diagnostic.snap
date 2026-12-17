@@ -1,5 +1,5 @@
-In utf8_sample.kk:2:11
+In utf8_sample.kk:2:5
   |
 2 | δ = αβγ + 42
-  |           ^^
-Syntax Error: Type mismatch: cannot unify `Int` with `String`
+  |     ^^^
+Syntax Error: Type `String` does not support numeric operations (use `~` for string concatenation)

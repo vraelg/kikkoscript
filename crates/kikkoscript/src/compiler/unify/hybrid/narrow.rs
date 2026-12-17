@@ -1428,6 +1428,10 @@ fn sst_singleton_ty(sst: &SST) -> Option<Ty> {
             SST::Base(Base::Lit(Lit::Integer(n))) => n.checked_neg().map(Ty::singleton_int),
             _ => None,
         },
+        SST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match &inner.item {
+            SST::Base(Base::Lit(Lit::Integer(n))) => Some(Ty::singleton_int(*n)),
+            _ => None,
+        },
         SST::Base(Base::Block(stmts)) if stmts.len() == 1 => sst_singleton_ty(&stmts[0].item),
         _ => None,
     }

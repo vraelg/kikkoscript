@@ -247,12 +247,12 @@ describe-server = s -> do
     "${host}:${p}"
 end
 
-base = Server-Cfg { host = "kikko.local", port = 8080, tls = False }
-prod = Server-Cfg { ..base, port = 443, tls = True }
+base = Server-Cfg { host = "kikko.local", port = 8080, tls = false }
+prod = Server-Cfg { ..base, port = 443, tls = true }
 
 ; Polymorphic record with bidirectional union field
 b :: Box (Int | String)
-b = Box { val = if False then 1 else "ok" }
+b = Box { val = if false then 1 else "ok" }
 
 ; `end` as a record field name inside `do ... end`
 seg = Range-Span { start = 2, end = 9 }
@@ -425,8 +425,8 @@ ci-hit = match regex-match /:i cat/ "My CAT sleeps" do
     | None -> ""
 end
 nix-path-ok = match regex-match /^'/nix/store/' <[a..z0..9]>+ '-' <[a..z0..9-]>+ $/ "/nix/store/abc123-kikko" do
-    | Some _ -> True
-    | None -> False
+    | Some _ -> true
+    | None -> false
 end
 
 ; Ruby whitespace disambiguation keeps division intact
@@ -451,38 +451,69 @@ div-vals = (a / b, 10/2, (a + b) / 6)
 
 #[test]
 fn v2_shell_free_backticks_zero_sh_and_injection_immunity() {
-    // 1. Pure in-language verification via `on-effect` handler:
-    //    interpolated metacharacters `$(id); echo pwned` occupy ONE exact argv slot
-    //    and NEVER pass through `/bin/sh -c`.
+    // 0. Legacy backtick command syntax is removed and rejected at lex time with
+    //    a clear migration diagnostic pointing to `std.os.cmd` / `std.os.exec-proc`.
+    for legacy in ["`echo hi`", "`rg --fixed-strings ${evil} ${file}`"] {
+        let err = compile_with_prelude_checked(Source::source(legacy))
+            .expect_err("backtick command syntax must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Backtick command syntax was removed")
+                && msg.contains("std.os.cmd"),
+            "expected backtick migration diagnostic for `{}`, got:\n{}",
+            legacy,
+            msg
+        );
+    }
+
+    // 1. Pure in-language verification via `on-effect` handler for `std.os.cmd`
+    //    and `std.os.cmd-in`: metacharacters `$(id); echo pwned` occupy ONE exact
+    //    argv slot and NEVER pass through `/bin/sh -c`.
     let src_mock = r#"
+use std.os.{ cmd, cmd-in }
+
 evil = "$(id); echo pwned"
 file = "a b.txt"
-captured-argv = do
+captured = do
     on-effect k do
-        | Exec-Proc req -> k.resume (Ok (Proc-Output {
-            stdout = bytes-from-str (str-join "|" req.argv),
-            stderr = bytes-empty (),
-            exit-code = 0,
-        }))
+        | Exec-Proc req -> do
+            cwd-prefix = match req.cwd do
+                | Some d -> d ~ "::"
+                | None -> ""
+            end
+            k.resume (Ok (Proc-Output {
+                stdout = bytes-from-str (cwd-prefix ~ str-join "|" req.argv),
+                stderr = bytes-empty (),
+                exit-code = 0,
+            }))
+        end
     end
-    match `rg --fixed-strings ${evil} ${file}` do
+    a = match cmd ["rg", "--fixed-strings", evil, file] do
         | Ok out -> ok-or "" (bytes-to-str out.stdout)
         | Err _ -> "ERR"
     end
+    b = match cmd-in "/srv/work" ["rg", "--fixed-strings", evil, file] do
+        | Ok out -> ok-or "" (bytes-to-str out.stdout)
+        | Err _ -> "ERR"
+    end
+    (a, b)
 end
-captured-argv
+captured
 "#;
     let (cl, ty) =
-        compile_with_prelude_checked(Source::source(src_mock)).expect("backticks typecheck");
-    assert_eq!(ty.to_string(), "String");
+        compile_with_prelude_checked(Source::source(src_mock)).expect("std.os.cmd typecheck");
+    assert_eq!(ty.to_string(), "(String, String)");
     assert_eq!(
         run(cl).unwrap(),
-        Data::string("rg|--fixed-strings|$(id); echo pwned|a b.txt")
+        Data::tuple(vec![
+            Data::string("rg|--fixed-strings|$(id); echo pwned|a b.txt"),
+            Data::string("/srv/work::rg|--fixed-strings|$(id); echo pwned|a b.txt"),
+        ])
     );
 
     // 2. Real Unix execution via `Host::with_exec_proc_allowlist`:
-    //    proves backtick executes allowlisted binary directly without `/bin/sh`,
-    //    preserves literal metacharacters, and denies unallowlisted binaries.
+    //    proves `cmd` and `cmd-in` execute allowlisted binaries directly without
+    //    `/bin/sh`, preserve literal metacharacters, and deny unallowlisted binaries.
     #[cfg(unix)]
     {
         let echo_bin = ["/bin/echo", "/usr/bin/echo"]
@@ -498,37 +529,51 @@ captured-argv
                 })
             })
             .expect("echo binary");
+        let work_dir = std::fs::canonicalize(std::env::temp_dir())
+            .expect("canonical temp_dir")
+            .to_string_lossy()
+            .into_owned();
 
         let mut host = Host::new()
             .with_exec_proc_allowlist([&echo_bin])
-            .with_value("echo-bin", echo_bin);
+            .with_value("echo-bin", echo_bin)
+            .with_value("work-dir", work_dir);
 
-        let (out_str, denied): (String, bool) = host
+        let (out_str, out_in_str, denied): (String, String, bool) = host
             .eval_str_as(
                 r#"
+use std.os.{ cmd, cmd-in }
+
 payload = "$(id); echo pwned | cat"
-ok-out = match `${echo-bin} ${payload}` do
+ok-out = match cmd [echo-bin, payload] do
     | Ok p -> str-trim (ok-or "" (bytes-to-str p.stdout))
     | Err _ -> "ERR"
 end
-denied = match `/bin/sh -c evil` do
-    | Err (Proc-Denied _) -> True
-    | _ -> False
+ok-in-out = match cmd-in work-dir [echo-bin, payload] do
+    | Ok p -> str-trim (ok-or "" (bytes-to-str p.stdout))
+    | Err _ -> "ERR"
 end
-(ok-out, denied)
+denied = match cmd ["/bin/sh", "-c", "evil"] do
+    | Err (Proc-Denied _) -> true
+    | _ -> false
+end
+(ok-out, ok-in-out, denied)
 "#,
             )
-            .expect("real backtick exec-proc test");
+            .expect("real std.os.cmd / cmd-in exec-proc test");
 
         assert_eq!(out_str, "$(id); echo pwned | cat");
+        assert_eq!(out_in_str, "$(id); echo pwned | cat");
         assert!(denied);
     }
 
-    // 3. Default-deny: backtick fails closed on bare sandbox with zero capabilities.
+    // 3. Default-deny: `std.os.cmd` fails closed on bare sandbox with zero capabilities.
     let mut sandbox = Host::sandbox(100_000);
     assert!(
-        sandbox.eval_str("`echo blocked`").is_err(),
-        "backticks must be denied by default on Host::sandbox"
+        sandbox
+            .eval_str("use std.os.{ cmd }\ncmd [\"echo\", \"blocked\"]")
+            .is_err(),
+        "std.os.cmd must be denied by default on Host::sandbox"
     );
 
     // Suppress unused import warning on non-unix if any
@@ -754,7 +799,7 @@ end
 ; 2. First-class `(:tag, payload)` forwarding & `as whole` aliasing
 forwarded = do
     on-raise do
-        | :app/deprecated msg -> "caught:" + msg
+        | :app/deprecated msg -> "caught:" ~ msg
     end
     do
         on-warn do
@@ -846,7 +891,7 @@ fn v2_1_phase3_strict_pub_modules_and_zero_ambient_siblings() {
     .unwrap();
     fs::write(
         src.join("net/tls.kk"),
-        "@pub { wrap }\nwrap = s -> \"tls:\" + s\n",
+        "@pub { wrap }\nwrap = s -> \"tls:\" ~ s\n",
     )
     .unwrap();
     fs::write(
@@ -855,7 +900,7 @@ fn v2_1_phase3_strict_pub_modules_and_zero_ambient_siblings() {
 @pub { get }
 use config.{ base-url }
 use tls.{ wrap }
-get = path -> wrap (base-url + path)
+get = path -> wrap (base-url ~ path)
 "#,
     )
     .unwrap();
@@ -925,7 +970,7 @@ use lib.{ web, fetch-user, User, Db-Query, make-token, read-token, timeout-ms, w
 
 user = do
     on-effect k do
-        | Db-Query n -> k.resume ("u#" + to-string n)
+        | Db-Query n -> k.resume ("u#" ~ to-string n)
     end
     fetch-user 7
 end
@@ -1161,7 +1206,7 @@ use std.grammar.{ default-grammar-opts, span-text, grammar-reduce-spans }
 
 net-res = do
     on-effect k do
-        | Tcp-Open target -> k.resume (Err ("mock:" + target.host + ":" + to-string target.port))
+        | Tcp-Open target -> k.resume (Err ("mock:" ~ target.host ~ ":" ~ to-string target.port))
         | Tcp-Close _     -> k.resume ()
     end
     tcp-open "example.com" 443
@@ -1169,7 +1214,7 @@ end
 
 os-res = do
     on-effect k do
-        | Exec-Shell cmd -> k.resume ("ran:" + cmd)
+        | Exec-Shell cmd -> k.resume ("ran:" ~ cmd)
     end
     exec-shell "echo hi"
 end
@@ -1189,7 +1234,7 @@ opts = Grammar-Opts { ..default-grammar-opts, max-depth = 32 }
 g-res = match grammar-parse-spans-opts opts Pair-G "top" input do
     | Ok root -> grammar-reduce-spans (Word-Actions {
         word = ctx -> [str-byte-slice ctx.start ctx.end input],
-        top  = ctx -> ctx.made |> map-get "word" |> unwrap-or [] |> reduce (a b -> a + b) [],
+        top  = ctx -> ctx.made |> map-get "word" |> unwrap-or [] |> reduce (a b -> a ++ b) [],
     }) (_ -> []) root
     | Err _ -> []
 end

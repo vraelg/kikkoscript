@@ -40,24 +40,24 @@ std = mod do
 
         type Coop-Sig =
             | Coop-Continue
-            | Coop-Abort
+        | Coop-Abort
 
         type Task-State a e =
             | Task-Pending
-            | Task-Done a
-            | Task-Cancelled-State
-            | Task-Failed e
+        | Task-Done a
+        | Task-Cancelled-State
+        | Task-Failed e
 
         type Coop-Step t e =
             | Coop-Step-Done
-            | Coop-Step-Aborted
-            | Coop-Step-Fail e
-            | Coop-Step-Yield (Coop-Sig -> Coop-Step t e)
-            | Coop-Step-Fork (t, Int -> Coop-Step t e)
-            | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step t e)
-            | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step t e)
-            | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e)
-            | Coop-Step-Wake (Int, Bool, () -> Coop-Step t e)
+        | Coop-Step-Aborted
+        | Coop-Step-Fail e
+        | Coop-Step-Yield (Coop-Sig -> Coop-Step t e)
+        | Coop-Step-Fork (t, Int -> Coop-Step t e)
+        | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step t e)
+        | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step t e)
+        | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e)
+        | Coop-Step-Wake (Int, Bool, () -> Coop-Step t e)
 
         ;;; Yields control to sibling tasks inside `s` (also a cancellation checkpoint
         ;;; that unwinds nested `defer` cleanups in LIFO order when cancelled).
@@ -87,14 +87,14 @@ std = mod do
         ;;; Cooperatively waits for `task` to finish and returns its typed value.
         await = s task -> do
             go = -> match task.read () do
-                | Task-Done val           -> val
-                | Task-Failed err         -> raise err
+                | Task-Done val -> val
+                | Task-Failed err -> raise err
                 | Task-Cancelled-State () -> raise :std/task-cancelled
-                | Task-Pending ()         -> do
+                | Task-Pending () -> do
                     s.wait task.id
                     match task.read () do
                         | Task-Pending () -> raise :std/task-cancelled
-                        | _               -> go ()
+                        | _ -> go ()
                     end
                 end
             end
@@ -123,14 +123,14 @@ std = mod do
                     Coop-Step-Done
                 end with do
                     | raise :std/task-cancelled -> Coop-Step-Aborted
-                    | raise err                 -> Coop-Step-Fail err
+                    | raise err -> Coop-Step-Fail err
                 end
             end with k do
-                | Coop-Yield ()        -> Coop-Step-Yield (sig -> k.resume sig)
-                | Coop-Fork child      -> Coop-Step-Fork (child, tid -> k.resume tid)
-                | Coop-Wait tid        -> Coop-Step-Wait (tid, sig -> k.resume sig)
-                | Coop-Cancel tid      -> Coop-Step-Cancel (tid, sig -> k.resume sig)
-                | Coop-Park key        -> Coop-Step-Park (key, sig -> k.resume sig)
+                | Coop-Yield () -> Coop-Step-Yield (sig -> k.resume sig)
+                | Coop-Fork child -> Coop-Step-Fork (child, tid -> k.resume tid)
+                | Coop-Wait tid -> Coop-Step-Wait (tid, sig -> k.resume sig)
+                | Coop-Cancel tid -> Coop-Step-Cancel (tid, sig -> k.resume sig)
+                | Coop-Park key -> Coop-Step-Park (key, sig -> k.resume sig)
                 | Coop-Wake (key, all) -> Coop-Step-Wake (key, all, -> k.resume ())
             end
 
@@ -139,15 +139,15 @@ std = mod do
                 spawn = child -> Coop-Fork child,
                 yield = -> match Coop-Yield () do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise :std/task-cancelled
+                    | Coop-Abort -> raise :std/task-cancelled
                 end,
                 wait = tid -> match Coop-Wait tid do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise :std/task-cancelled
+                    | Coop-Abort -> raise :std/task-cancelled
                 end,
                 cancel = tid -> match Coop-Cancel tid do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise :std/task-cancelled
+                    | Coop-Abort -> raise :std/task-cancelled
                 end,
                 new-signal = -> do
                     sig-id = next-sig
@@ -156,10 +156,10 @@ std = mod do
                 end,
                 park = key -> match Coop-Park key do
                     | Coop-Continue -> ()
-                    | Coop-Abort    -> raise :std/task-cancelled
+                    | Coop-Abort -> raise :std/task-cancelled
                 end,
-                wake = key -> Coop-Wake (key, False),
-                wake-all = key -> Coop-Wake (key, True),
+                wake = key -> Coop-Wake (key, false),
+                wake-all = key -> Coop-Wake (key, true),
             }
 
             mut root-result = None
@@ -173,17 +173,17 @@ std = mod do
             mut live-ids = set-conj 0 (set-empty ())
             mut ready-front = [(0, sig -> match sig do
                 | Coop-Continue -> run-task root-thunk
-                | Coop-Abort    -> Coop-Step-Aborted
+                | Coop-Abort -> Coop-Step-Aborted
             end)]
             mut ready-back = []
             ; Separate waiter namespaces prevent task-ID (`>= 0`) and signal (`<= -2`) collisions.
             mut task-waiters = {}
             mut sig-waiters = {}
             mut first-err = None
-            mut root-cancelled = False
+            mut root-cancelled = false
 
             record-err = err -> match first-err do
-                | None   -> do first-err := Some err end
+                | None -> do first-err := Some err end
                 | Some _ -> ()
             end
 
@@ -197,7 +197,7 @@ std = mod do
             push-ready-all = items -> do
                 b = ready-back
                 ready-back := []
-                ready-back := b + items
+                ready-back := b ++ items
                 ()
             end
 
@@ -254,14 +254,14 @@ std = mod do
             end
 
             drain-cancel-loop = step -> match step do
-                | Coop-Step-Done               -> ()
-                | Coop-Step-Aborted            -> ()
-                | Coop-Step-Fail err           -> record-err err
-                | Coop-Step-Yield k            -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Wait (_, k)        -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Park (_, k)        -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Fork (_, k)        -> drain-cancel-loop (k (-1))
-                | Coop-Step-Cancel (_, k)      -> drain-cancel-loop (k Coop-Abort)
+                | Coop-Step-Done -> ()
+                | Coop-Step-Aborted -> ()
+                | Coop-Step-Fail err -> record-err err
+                | Coop-Step-Yield k -> drain-cancel-loop (k Coop-Abort)
+                | Coop-Step-Wait (_, k) -> drain-cancel-loop (k Coop-Abort)
+                | Coop-Step-Park (_, k) -> drain-cancel-loop (k Coop-Abort)
+                | Coop-Step-Fork (_, k) -> drain-cancel-loop (k (-1))
+                | Coop-Step-Cancel (_, k) -> drain-cancel-loop (k Coop-Abort)
                 | Coop-Step-Wake (key, all, k) -> do
                     wake-signal (key, all)
                     drain-cancel-loop (k ())
@@ -269,7 +269,7 @@ std = mod do
             end
             drain-cancel = step -> handle (drain-cancel-loop step) with do
                 | raise :std/task-cancelled -> ()
-                | raise err                 -> record-err err
+                | raise err -> record-err err
             end
 
             extract-from-waiters = (target-id, wmap) -> do
@@ -280,7 +280,7 @@ std = mod do
                     | [(wkey, wlist), ..more] -> do
                         kept-w = filter ((tid, _) -> tid != target-id) wlist
                         matched-w = filter ((tid, _) -> tid == target-id) wlist
-                        hits := hits + matched-w
+                        hits := hits ++ matched-w
                         when (count kept-w > 0) do
                             kept-map := map-assoc wkey kept-w kept-map
                         end
@@ -300,7 +300,7 @@ std = mod do
                 hit-back = filter ((tid, _) -> tid == target-id) ready-back
                 ready-front := kept-front
                 ready-back := kept-back
-                hit-ready = hit-front + hit-back
+                hit-ready = hit-front ++ hit-back
 
                 (new-tw, hit-tw) = extract-from-waiters (target-id, task-waiters)
                 task-waiters := new-tw
@@ -359,9 +359,9 @@ std = mod do
             end
 
             handle-step = (cur-id, step) -> match step do
-                | Coop-Step-Done    -> wake-waiters cur-id
+                | Coop-Step-Done -> wake-waiters cur-id
                 | Coop-Step-Aborted -> if cur-id == 0 then do
-                    root-cancelled := True
+                    root-cancelled := true
                     wake-waiters cur-id
                     cancel-all ()
                 end else do
@@ -379,7 +379,7 @@ std = mod do
                     live-ids := set-conj child-id live-ids
                     push-ready (child-id, sig -> match sig do
                         | Coop-Continue -> run-task child-thunk
-                        | Coop-Abort    -> Coop-Step-Aborted
+                        | Coop-Abort -> Coop-Step-Aborted
                     end)
                     handle-step (cur-id, k-id child-id)
                 end
@@ -388,14 +388,14 @@ std = mod do
                 end else do
                     existing = match map-get target-id task-waiters do
                         | Some ws -> ws
-                        | None    -> []
+                        | None -> []
                     end
                     task-waiters := map-assoc target-id [..existing, (cur-id, k)] task-waiters
                     ()
                 end
                 | Coop-Step-Cancel (target-id, k-sig) -> if target-id == cur-id then do
                     when (cur-id == 0) do
-                        root-cancelled := True
+                        root-cancelled := true
                     end
                     drain-cancel (k-sig Coop-Abort)
                     wake-waiters cur-id
@@ -403,7 +403,7 @@ std = mod do
                         cancel-all ()
                     end
                 end else if target-id == 0 then do
-                    root-cancelled := True
+                    root-cancelled := true
                     cancel-by-id 0
                     drain-cancel (k-sig Coop-Abort)
                     wake-waiters cur-id
@@ -415,7 +415,7 @@ std = mod do
                 | Coop-Step-Park (key, k) -> do
                     existing = match map-get key sig-waiters do
                         | Some ws -> ws
-                        | None    -> []
+                        | None -> []
                     end
                     sig-waiters := map-assoc key [..existing, (cur-id, k)] sig-waiters
                     ()
@@ -439,7 +439,7 @@ std = mod do
                     when is-sub do
                         handle (on-tick ()) with k-sub do
                             | raise :std/task-cancelled -> do
-                                root-cancelled := True
+                                root-cancelled := true
                                 push-ready (cur-id, k)
                                 cancel-all ()
                                 k-sub.decline ()
@@ -455,9 +455,9 @@ std = mod do
 
             match first-err do
                 | Some err -> raise err
-                | None     -> match root-result do
+                | None -> match root-result do
                     | Some val -> val
-                    | None     -> if root-cancelled then do
+                    | None -> if root-cancelled then do
                         raise :std/task-cancelled
                     end else do
                         raise :std/scope-aborted (Cond-Msg {
@@ -473,12 +473,12 @@ std = mod do
         ;;; - If any task raises an unhandled condition, all remaining siblings are
         ;;;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
         ;;; - Mutual `await` or empty-queue cycles raise `:std/scope-deadlock` after running all `defer`s.
-        scope = body -> scope-core (False, -> (), body)
+        scope = body -> scope-core (false, -> (), body)
 
         ;;; Nested child nursery inside `parent-s`: interleaves cooperatively with
         ;;; sibling tasks in `parent-s` and cancels its entire child subtree LIFO
         ;;; if the enclosing task in `parent-s` is cancelled.
-        sub-scope = parent-s body -> scope-core (True, -> yield parent-s, body)
+        sub-scope = parent-s body -> scope-core (true, -> yield parent-s, body)
 
         ;;; Runs a list of concurrent branches in isolated nested `sub-scope`s,
         ;;; returning the first result produced and cleanly cancelling all losing
@@ -528,7 +528,7 @@ std = mod do
                 end
                 | raise _ -> match winner do
                     | Some _ -> ()
-                    | None   -> k.decline ()
+                    | None -> k.decline ()
                 end
             end
 
@@ -581,7 +581,7 @@ std = mod do
             mut front = []
             mut back = []
             mut len = 0
-            mut closed = False
+            mut closed = false
             mut waiters-send = 0
             mut pending-wake-send = 0
             mut waiters-recv = 0
@@ -688,7 +688,7 @@ std = mod do
                     go ()
                 end,
                 close = -> do
-                    closed := True
+                    closed := true
                     when (waiters-recv > 0) do
                         pending-wake-recv := waiters-recv
                         s.wake-all not-empty
@@ -700,16 +700,16 @@ std = mod do
                     ()
                 end,
                 try-send = item -> if closed or len >= cap then do
-                    False
+                    false
                 end else do
                     enqueue item
-                    True
+                    true
                 end,
                 try-recv = -> dequeue (),
             }
         end
 
-        ;;; Non-blocking send on queue `q`: returns `True` if enqueued, `False` if full or closed.
+        ;;; Non-blocking send on queue `q`: returns `true` if enqueued, `false` if full or closed.
         try-send = q item -> q.try-send item
 
         ;;; Non-blocking receive on queue `q`: returns `Some item` if ready, `None` if empty.

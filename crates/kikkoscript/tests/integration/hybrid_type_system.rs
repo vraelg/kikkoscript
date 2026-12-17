@@ -30,13 +30,13 @@ fn hybrid_b_explicit_unions_host_and_session_integration() {
 type Fact-Val = Int | String | Bool
 
 normalize = (v :: Fact-Val) -> match v do
-    | True  -> "true"
-    | False -> "false"
+    | true  -> "true"
+    | false -> "false"
     | n if is-int n -> to-string n
     | s if is-string s -> s
 end
 
-facts :: Map String Fact-Val = map-from [("port", 443), ("host", "kikko.local"), ("tls", True)]
+facts :: Map String Fact-Val = map-from [("port", 443), ("host", "kikko.local"), ("tls", true)]
 host-str = match map-get "host" facts do
     | Some v -> normalize v
     | None   -> ""
@@ -83,7 +83,7 @@ end
 fn hybrid_b_soundness_rejects_unnarrowed_operations_and_incomplete_matches() {
     let bad_arith = r#"
 pick :: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
-pick True + 1
+pick true + 1
 "#;
     assert!(
         typecheck_with_prelude(src(bad_arith)).is_err(),
@@ -220,15 +220,15 @@ record Service-Cfg = {
 base-service = Service-Cfg {
     name = "kikko-sandbox",
     port = 8443,
-    tls = True,
+    tls = true,
     allowed-hosts = ["127.0.0.1", "::1"],
 }
 
 as-map :: Map String Option-Val = record-to-map base-service
 
 render-opt = (v :: Option-Val) -> match v do
-    | True  -> "true"
-    | False -> "false"
+    | true  -> "true"
+    | false -> "false"
     | [..items] -> str-join "," items
     | n if is-int n -> to-string n
     | s if is-string s -> s
@@ -253,16 +253,16 @@ rendered
 #[test]
 fn unified_maranget_nested_union_exhaustiveness_variance_regex_and_handle_soundness() {
     // 1. Nested cross-product exhaustiveness inside a union:
-    //    `(True, True)`, `(True, False)`, `(False, _)` fully covers `(Bool, Bool)`,
+    //    `(true, true)`, `(true, false)`, `(false, _)` fully covers `(Bool, Bool)`,
     //    narrowing the final bare binder `s` to `String` without needing `is-string`.
     let nested_cross_product = r#"
 f = (x :: (Bool, Bool) | String) -> match x do
-    | (True, True)  -> "tt"
-    | (True, False) -> "tf"
-    | (False, _)    -> "f"
-    | s             -> "str:" + s
+    | (true, true)  -> "tt"
+    | (true, false) -> "tf"
+    | (false, _)    -> "f"
+    | s             -> "str:" ~ s
 end
-(f (True, True), f (True, False), f (False, True), f "hi")
+(f (true, true), f (true, false), f (false, true), f "hi")
 "#;
     let ty = typecheck_with_prelude(src(nested_cross_product))
         .expect("nested (Bool, Bool) cross-product must subtract cleanly from union");
@@ -278,19 +278,19 @@ end
         ])
     );
 
-    // 2. Missing `(True, False)` in `(Bool, Bool) | String` produces concrete witness.
+    // 2. Missing `(true, false)` in `(Bool, Bool) | String` produces concrete witness.
     let missing_pair = r#"
 f = (x :: (Bool, Bool) | String) -> match x do
-    | (True, True) -> "tt"
-    | (False, _)   -> "f"
+    | (true, true) -> "tt"
+    | (false, _)   -> "f"
     | s if is-string s -> s
 end
-f (True, False)
+f (true, false)
 "#;
     let err = typecheck_with_prelude(src(missing_pair)).unwrap_err();
     assert!(
-        err.to_string().contains("(True, False)"),
-        "expected concrete witness `(True, False)`, got: {}",
+        err.to_string().contains("(true, false)"),
+        "expected concrete witness `(true, false)`, got: {}",
         err
     );
 
@@ -300,8 +300,8 @@ f (True, False)
 type Maybe a = | Just a | Nothing
 
 g = (x :: Maybe (Bool | ()) | String) -> match x do
-    | Just True  -> 1
-    | Just False -> 2
+    | Just true  -> 1
+    | Just false -> 2
     | Just ()    -> 3
     | Nothing    -> 4
     | s          -> str-len s
@@ -312,7 +312,7 @@ h = (p :: (Int | (), Int)) -> match p do
     | (n, b)  -> if is-int n then n + b else b
 end
 
-(g (Just True), g (Just ()), g Nothing, g "kikko", h ((), 7), h (35, 7))
+(g (Just true), g (Just ()), g Nothing, g "kikko", h ((), 7), h (35, 7))
 "#;
     assert_eq!(
         typecheck_with_prelude(src(nested_adt_and_tuple))
@@ -332,19 +332,19 @@ end
         ])
     );
 
-    // 4. Unreachable `is-bool` guard after `True` + `False` must be caught.
+    // 4. Unreachable `is-bool` guard after `true` + `false` must be caught.
     let dead_guard = r#"
 f = (x :: Bool | Int) -> match x do
-    | True -> 1
-    | False -> 2
+    | true -> 1
+    | false -> 2
     | b if is-bool b -> 3
     | n if is-int n -> n
 end
-f True
+f true
 "#;
     assert!(
         typecheck_with_prelude(src(dead_guard)).is_err(),
-        "dead is-bool arm after True and False must fail as unreachable"
+        "dead is-bool arm after true and false must fail as unreachable"
     );
 
     // 5. ADT variance soundness: contravariant `Sink` MUST NOT widen covariantly,

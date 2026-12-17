@@ -2,8 +2,8 @@
 ;;;; and shell-free subprocess module (`std.os`).
 ;;;;
 ;;;; Lazily loaded only when a script explicitly references `std.os`
-;;;; (`use std.os.{ ... }` or `std.os.*`), `std.cli`, or backtick `Exec-Proc`
-;;;; syntax. All effects declared here remain sealed by default in `Host::new`
+;;;; (`use std.os.{ ... }` or `std.os.*`), `std.cli`, or `Exec-Proc`.
+;;;; All effects declared here remain sealed by default in `Host::new`
 ;;;; and `Host::sandbox` unless explicitly granted by the Rust `Host` or `kk run`
 ;;;; confinement flags, or mocked locally with `on-effect` for deterministic testing.
 
@@ -142,6 +142,8 @@ effect Dir-Rename
 std = mod do
     os = mod do
         @pub {
+            cmd, cmd-in,
+            __cmd-arg, __cmd-args, __cmd-run, __cmd-run-in,
             default-proc, default-interactive-proc,
             exec-proc, exec-shell, exec, exec-interactive,
             env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,
@@ -153,6 +155,161 @@ std = mod do
             dir-chmod, dir-remove, dir-remove-all,
             dir-symlink, dir-readlink, dir-rename,
         }
+
+        ;;; Internal hygienic helper converting a single `cmd` argv element via `To-String`.
+        __cmd-arg :: To-String a => a -> String
+        __cmd-arg = x -> to-string x
+
+        ;;; Internal hygienic helper converting a dynamic `cmd` argv list via `To-String`.
+        __cmd-args :: To-String a => [a] -> [String]
+        __cmd-args = xs -> map to-string xs
+
+        ;;; Internal hygienic helper executing `cmd` via `Exec-Proc` with zero `/bin/sh -c`.
+        __cmd-run :: [String] -> Result Proc-Output Proc-Error can Exec-Proc
+        __cmd-run = argv -> Exec-Proc (Proc-Req {
+            argv = argv,
+            cwd = None,
+            stdin = bytes-empty (),
+            env = None,
+            timeout-ms = None,
+        })
+
+        ;;; Internal hygienic helper executing `cmd-in` via `Exec-Proc` with explicit `cwd`.
+        __cmd-run-in :: To-String d => d -> [String] -> Result Proc-Output Proc-Error can Exec-Proc
+        __cmd-run-in = dir argv -> Exec-Proc (Proc-Req {
+            argv = argv,
+            cwd = Some (to-string dir),
+            stdin = bytes-empty (),
+            env = None,
+            timeout-ms = None,
+        })
+
+        ;;; Hygienic shell-free subprocess macro (`cmd ["rg", "-n", pat]`).
+        ;;; Converts each element of a literal `[...]` argv list via static
+        ;;; `To-String` (preserving `..spread` lists) or maps `to-string` over
+        ;;; a dynamic list expression, dispatching via `Exec-Proc` with zero
+        ;;; `/bin/sh -c` shell interpretation.
+        macro cmd = [..args] -> do
+            split-commas = (toks, cur, acc) -> match toks do
+                | [] -> Ok (if cur == [] then acc else [..acc, cur])
+                | [t, ..more] -> match t.item do
+                    | Op "," -> if cur == [] then
+                        Err "Unexpected empty element before `,` in `cmd [...]`"
+                    else
+                        split-commas (more, [], [..acc, cur])
+                    | _ -> split-commas (more, [..cur, t], acc)
+                end
+            end
+            wrap-slice = slice -> match slice do
+                | [head, ..tail] -> match head.item do
+                    | Op ".." -> if tail == [] then
+                        Err "Expected a list expression after `..` in `cmd [...]`"
+                    else
+                        Ok [head, Form [Iden "__cmd-args", Form tail]]
+                    | _ -> Ok [Iden "__cmd-arg", Form slice]
+                end
+                | [] -> Ok []
+            end
+            join-slices = (slices, acc) -> match slices do
+                | [] -> Ok acc
+                | [s] -> match wrap-slice s do
+                    | Ok w -> Ok (acc ++ w)
+                    | Err msg -> Err msg
+                end
+                | [s, ..more] -> match wrap-slice s do
+                    | Ok w -> join-slices (more, acc ++ w ++ [Op ","])
+                    | Err msg -> Err msg
+                end
+            end
+            match args do
+                | [] -> Err "`cmd` expects an argv list argument (e.g. `cmd [\"echo\", \"hi\"]`)"
+                | [argv] -> match argv.item do
+                    | List items -> match split-commas (items, [], []) do
+                        | Err msg -> Err msg
+                        | Ok slices -> match join-slices (slices, []) do
+                            | Err msg -> Err msg
+                            | Ok built -> do
+                                argv-tree = List built
+                                Ok (quote (__cmd-run $argv-tree))
+                            end
+                        end
+                    end
+                    | _ -> do
+                        argv-tree = Form [Iden "__cmd-args", Form [argv]]
+                        Ok (quote (__cmd-run $argv-tree))
+                    end
+                end
+                | _ -> do
+                    argv-tree = Form [Iden "__cmd-args", Form args]
+                    Ok (quote (__cmd-run $argv-tree))
+                end
+            end
+        end
+
+        ;;; Hygienic shell-free subprocess macro with explicit working directory
+        ;;; (`cmd-in "/tmp" ["ls", "-la"]`), dispatching directly via `Exec-Proc`.
+        macro cmd-in = [..args] -> do
+            split-last = (xs, acc) -> match xs do
+                | [] -> None
+                | [last] -> Some (acc, last)
+                | [x, ..more] -> split-last (more, [..acc, x])
+            end
+            split-commas = (toks, cur, acc) -> match toks do
+                | [] -> Ok (if cur == [] then acc else [..acc, cur])
+                | [t, ..more] -> match t.item do
+                    | Op "," -> if cur == [] then
+                        Err "Unexpected empty element before `,` in `cmd-in [...]`"
+                    else
+                        split-commas (more, [], [..acc, cur])
+                    | _ -> split-commas (more, [..cur, t], acc)
+                end
+            end
+            wrap-slice = slice -> match slice do
+                | [head, ..tail] -> match head.item do
+                    | Op ".." -> if tail == [] then
+                        Err "Expected a list expression after `..` in `cmd-in [...]`"
+                    else
+                        Ok [head, Form [Iden "__cmd-args", Form tail]]
+                    | _ -> Ok [Iden "__cmd-arg", Form slice]
+                end
+                | [] -> Ok []
+            end
+            join-slices = (slices, acc) -> match slices do
+                | [] -> Ok acc
+                | [s] -> match wrap-slice s do
+                    | Ok w -> Ok (acc ++ w)
+                    | Err msg -> Err msg
+                end
+                | [s, ..more] -> match wrap-slice s do
+                    | Ok w -> join-slices (more, acc ++ w ++ [Op ","])
+                    | Err msg -> Err msg
+                end
+            end
+            match split-last (args, []) do
+                | None -> Err "`cmd-in` expects a directory and an argv list (e.g. `cmd-in \"/tmp\" [\"ls\"]`)"
+                | Some (dir-toks, argv) -> if dir-toks == [] then
+                    Err "`cmd-in` expects a directory and an argv list (e.g. `cmd-in \"/tmp\" [\"ls\"]`)"
+                else do
+                    dir-expr = Form dir-toks
+                    match argv.item do
+                        | List items -> match split-commas (items, [], []) do
+                            | Err msg -> Err msg
+                            | Ok slices -> match join-slices (slices, []) do
+                                | Err msg -> Err msg
+                                | Ok built -> do
+                                    argv-tree = List built
+                                    Ok (quote (__cmd-run-in $dir-expr $argv-tree))
+                                end
+                            end
+                        end
+                        | _ -> do
+                            argv-tree = Form [Iden "__cmd-args", Form [argv]]
+                            Ok (quote (__cmd-run-in $dir-expr $argv-tree))
+                        end
+                    end
+                end
+            end
+        end
 
         ;;; Default shell-free subprocess request record (override selectively
         ;;; via `Proc-Req { ..default-proc, argv = ["rg", pat] }`).
@@ -182,7 +339,7 @@ std = mod do
 
         ;;; Runs a command via the host's explicit `Exec-Shell` handler (denied by default).
         exec-shell :: String -> String can Exec-Shell
-        exec-shell = cmd -> Exec-Shell cmd
+        exec-shell = shell-cmd -> Exec-Shell shell-cmd
 
         ;;; Runs an argv vector via the host's explicit `Exec` handler (denied by default).
         exec :: [String] -> String can Exec

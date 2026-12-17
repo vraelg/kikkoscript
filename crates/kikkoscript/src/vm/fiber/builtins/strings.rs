@@ -572,7 +572,32 @@ impl Fiber {
                 }
                 Ok(Data::string(out))
             }
-            Builtin::ToString => match arg {
+            Builtin::Inspect => {
+                // Format with a hard byte bound BEFORE allocating unbounded
+                // output so shared DAG bombs cannot OOM the host.
+                let max_bytes = self.remaining_memory_budget().unwrap_or(16 * 1024 * 1024);
+                match arg.format_inspect_bounded(max_bytes) {
+                    Ok(rendered) => {
+                        self.charge_work_steps(rendered.len())?;
+                        self.charge_bytes(rendered.len())?;
+                        Ok(Data::string(rendered))
+                    }
+                    Err(_) => {
+                        if let Some(limit) = self.budgets.memory_budget {
+                            self.charge_bytes(limit.saturating_add(1))?;
+                        }
+                        Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "`inspect` output exceeded maximum formatting limit ({} bytes)",
+                                max_bytes
+                            ),
+                            vec![span.clone()],
+                        ))
+                    }
+                }
+            }
+            Builtin::PrimToString => match arg {
                 Data::String(s) => Ok(Data::String(s)),
                 other => {
                     // Format with a hard byte bound BEFORE allocating unbounded

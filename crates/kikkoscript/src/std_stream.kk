@@ -25,16 +25,16 @@ std = mod do
         ;;; Wraps an accumulator value to signal early termination.
         reduced = value -> Reduced value
 
-        ;;; Returns `True` when a step signals early termination.
+        ;;; Returns `true` when a step signals early termination.
         is-reduced = st -> match st do
-            | Reduced _  -> True
-            | Continue _ -> False
+            | Reduced _ -> true
+            | Continue _ -> false
         end
 
         ;;; Extracts the inner accumulator from either `Continue` or `Reduced`.
         unreduced = st -> match st do
             | Continue value -> value
-            | Reduced value  -> value
+            | Reduced value -> value
         end
 
         ;;; Composes two stream transforms in left-to-right data-flow order:
@@ -65,7 +65,7 @@ std = mod do
             init = downstream.init,
             step = acc item -> match f item do
                 | Some kept -> downstream.step acc kept
-                | None      -> Continue acc
+                | None -> Continue acc
             end,
             complete = downstream.complete,
         }
@@ -79,7 +79,7 @@ std = mod do
                     | [] -> Continue cur
                     | [sub, ..rest] -> match downstream.step cur sub do
                         | Continue next -> go (next, rest)
-                        | Reduced done  -> Reduced done
+                        | Reduced done -> Reduced done
                     end
                 end
                 go (acc, f item)
@@ -112,12 +112,12 @@ std = mod do
             else
                 match downstream.step acc item do
                     | Continue next -> Continue (0, next)
-                    | Reduced done  -> Reduced (0, done)
+                    | Reduced done -> Reduced (0, done)
                 end,
             complete = (_, acc) -> downstream.complete acc,
         }
 
-        ;;; Forwards items while `pred item` holds, stopping immediately on the first `False`.
+        ;;; Forwards items while `pred item` holds, stopping immediately on the first `false`.
         taking-while = pred downstream -> Sink {
             init = downstream.init,
             step = acc item -> if pred item then
@@ -129,13 +129,13 @@ std = mod do
 
         ;;; Drops leading items while `pred item` holds, then forwards all remaining items.
         dropping-while = pred downstream -> Sink {
-            init = -> (True, downstream.init ()),
+            init = -> (true, downstream.init ()),
             step = (still-dropping, acc) item -> if still-dropping and pred item then
-                Continue (True, acc)
+                Continue (true, acc)
             else
                 match downstream.step acc item do
-                    | Continue next -> Continue (False, next)
-                    | Reduced done  -> Reduced (False, done)
+                    | Continue next -> Continue (false, next)
+                    | Reduced done -> Reduced (false, done)
                 end,
             complete = (_, acc) -> downstream.complete acc,
         }
@@ -147,7 +147,7 @@ std = mod do
                 | Some p if p == item -> Continue (prev, acc)
                 | _ -> match downstream.step acc item do
                     | Continue next -> Continue (Some item, next)
-                    | Reduced done  -> Reduced (Some item, done)
+                    | Reduced done -> Reduced (Some item, done)
                 end
             end,
             complete = (_, acc) -> downstream.complete acc,
@@ -164,7 +164,7 @@ std = mod do
                     if count next-buf >= cap then
                         match downstream.step acc next-buf do
                             | Continue next -> Continue ([], next)
-                            | Reduced done  -> Reduced ([], done)
+                            | Reduced done -> Reduced ([], done)
                         end
                     else
                         Continue (next-buf, acc)
@@ -174,7 +174,7 @@ std = mod do
                 else
                     match downstream.step acc buf do
                         | Continue next -> downstream.complete next
-                        | Reduced done  -> downstream.complete done
+                        | Reduced done -> downstream.complete done
                     end,
             }
         end
@@ -244,17 +244,17 @@ std = mod do
             complete = identity,
         }
 
-        ;;; Returns `True` as soon as any surviving item satisfies `pred` (short-circuiting).
+        ;;; Returns `true` as soon as any surviving item satisfies `pred` (short-circuiting).
         to-any = pred -> Sink {
-            init = -> False,
-            step = _ item -> if pred item then Reduced True else Continue False,
+            init = -> false,
+            step = _ item -> if pred item then Reduced true else Continue false,
             complete = identity,
         }
 
-        ;;; Returns `False` as soon as any surviving item fails `pred` (short-circuiting).
+        ;;; Returns `false` as soon as any surviving item fails `pred` (short-circuiting).
         to-all = pred -> Sink {
-            init = -> True,
-            step = _ item -> if pred item then Continue True else Reduced False,
+            init = -> true,
+            step = _ item -> if pred item then Continue true else Reduced false,
             complete = identity,
         }
 
@@ -282,17 +282,17 @@ std = mod do
                 end
                 match (next-l, next-r) do
                     | (Reduced a, Reduced b) -> Reduced (Reduced a, Reduced b)
-                    | pair                   -> Continue pair
+                    | pair -> Continue pair
                 end
             end,
             complete = (st-l, st-r) -> do
                 acc-l = match st-l do
                     | Continue a -> a
-                    | Reduced a  -> a
+                    | Reduced a -> a
                 end
                 acc-r = match st-r do
                     | Continue a -> a
-                    | Reduced a  -> a
+                    | Reduced a -> a
                 end
                 (left.complete acc-l, right.complete acc-r)
             end,
@@ -308,7 +308,7 @@ std = mod do
                 | [] -> s.complete acc
                 | [item, ..rest] -> match s.step acc item do
                     | Continue next -> go (next, rest)
-                    | Reduced done  -> s.complete done
+                    | Reduced done -> s.complete done
                 end
             end
             go (s.init (), coll)
@@ -346,7 +346,7 @@ std = mod do
                 | None -> s.complete acc
                 | Some item -> match s.step acc item do
                     | Continue next -> go next
-                    | Reduced done  -> s.complete done
+                    | Reduced done -> s.complete done
                 end
             end
             go (s.init ())

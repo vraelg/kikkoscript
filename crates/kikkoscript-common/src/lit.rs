@@ -82,7 +82,7 @@ impl Display for Lit {
             Lit::Keyword(k) => write!(f, ":{}", k),
             Lit::Unit => write!(f, "()"),
             Lit::Boolean(b) => {
-                write!(f, "{}", if *b { "True" } else { "False" })
+                write!(f, "{}", if *b { "true" } else { "false" })
             }
         }
     }

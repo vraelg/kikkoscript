@@ -238,7 +238,7 @@ pub(super) fn extract_raw_macro_symbols(
         for line in lines {
             if line.item.len() >= 3
                 && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
-                && matches!(&line.item[2].item, TokenTree::Op(op) if op == "=")
+                && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
             {
                 if let TokenTree::Iden(name) = &line.item[1].item {
                     if Arc::ptr_eq(line.item[1].span.source(), user_source) {
@@ -276,7 +276,7 @@ pub(super) fn collect_raw_macro_refs(
             for line in lines {
                 let skip_decl_idx = if line.item.len() >= 3
                     && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
-                    && matches!(&line.item[2].item, TokenTree::Op(op) if op == "=")
+                    && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
                 {
                     Some(1usize)
                 } else {
@@ -290,7 +290,7 @@ pub(super) fn collect_raw_macro_refs(
                 }
             }
         }
-        TokenTree::Brace(lines) => {
+        TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
             for line in lines {
                 for item in &line.item {
                     collect_raw_macro_refs(item, user_source, macro_defs, hovers, definitions);
@@ -320,7 +320,7 @@ pub(super) fn collect_raw_macro_refs(
                 }
             }
         }
-        TokenTree::Label(_) | TokenTree::Op(_) | TokenTree::Lit(_) => {}
+        TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
     }
 }
 

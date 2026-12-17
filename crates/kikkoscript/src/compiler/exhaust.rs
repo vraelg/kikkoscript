@@ -956,8 +956,8 @@ where
         Pat::Wildcard | Pat::TypeGuard(_) => "_".to_string(),
         Pat::Ctor { ctor, args } => match ctor {
             Ctor::Unit => "()".to_string(),
-            Ctor::Bool(true) => "True".to_string(),
-            Ctor::Bool(false) => "False".to_string(),
+            Ctor::Bool(true) => "true".to_string(),
+            Ctor::Bool(false) => "false".to_string(),
             Ctor::Int(n) => n.to_string(),
             Ctor::Float(bits) => format!("{:?}", f64::from_bits(*bits)),
             Ctor::Rat(n, d) => {

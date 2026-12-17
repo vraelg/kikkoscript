@@ -50,10 +50,10 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
         Domain {
             prelude: "",
             ty: "Int | String | Bool",
-            inhabitants: &["0", "42", "\"kikko\"", "True", "False"],
+            inhabitants: &["0", "42", "\"kikko\"", "true", "false"],
             arm_pool: &[
-                "| True -> 1",
-                "| False -> 2",
+                "| true -> 1",
+                "| false -> 2",
                 "| 0 -> 3",
                 "| \"kikko\" -> 4",
                 "| n if is-int n -> n + 1",
@@ -67,13 +67,13 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
         Domain {
             prelude: "",
             ty: "(Bool, Bool) | String",
-            inhabitants: &["(True, True)", "(True, False)", "(False, True)", "(False, False)", "\"abc\""],
+            inhabitants: &["(true, true)", "(true, false)", "(false, true)", "(false, false)", "\"abc\""],
             arm_pool: &[
-                "| (True, True) -> 1",
-                "| (True, False) -> 2",
-                "| (False, True) -> 3",
-                "| (False, False) -> 4",
-                "| (False, _) -> 5",
+                "| (true, true) -> 1",
+                "| (true, false) -> 2",
+                "| (false, true) -> 3",
+                "| (false, false) -> 4",
+                "| (false, _) -> 5",
                 "| (a, b) -> if a then 10 else if b then 11 else 12",
                 "| s if is-string s -> str-len s",
                 "| s -> str-len s",
@@ -95,10 +95,10 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
         Domain {
             prelude: "type Maybe a = | Just a | Nothing\n",
             ty: "Maybe (Bool | ()) | String",
-            inhabitants: &["Just True", "Just False", "Just ()", "Nothing", "\"hi\""],
+            inhabitants: &["Just true", "Just false", "Just ()", "Nothing", "\"hi\""],
             arm_pool: &[
-                "| Just True -> 1",
-                "| Just False -> 2",
+                "| Just true -> 1",
+                "| Just false -> 2",
                 "| Just () -> 3",
                 "| Just v -> if is-bool v then 4 else 5",
                 "| Nothing -> 6",
@@ -203,14 +203,14 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
             Just("x + 1"),
             Just("str-len x"),
             Just("if x then 1 else 0"),
-            Just("str-len (to-string x)"),
+            Just("str-len (inspect x)"),
             Just("0"),
         ],
         prop_oneof![
             Just("x + 2"),
             Just("str-len x"),
             Just("if x then 3 else 4"),
-            Just("str-len (to-string x)"),
+            Just("str-len (inspect x)"),
             Just("0"),
         ],
         any::<bool>(),
@@ -233,7 +233,7 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
                 .map(|s| match s.trim() {
                     "Int" => "41",
                     "String" => "\"kikko\"",
-                    "Bool" => "True",
+                    "Bool" => "true",
                     "()" => "()",
                     _ => "0",
                 })
@@ -272,7 +272,7 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
 fn proptest_adt_variance_and_bidirectional_containers_soundness() {
     let strategy = (
         prop_oneof![
-            Just(("Box", "type Box a = | Box a\n", "Box 41", "match dst do | Box v -> to-string v end")),
+            Just(("Box", "type Box a = | Box a\n", "Box 41", "match dst do | Box v -> inspect v end")),
             Just((
                 "Sink",
                 "type Sink a = | Sink (a -> Int)\n",
@@ -413,6 +413,17 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
         ..Config::with_cases(128)
     });
 
+    // 0. Backtick command syntax is removed and rejected at lex time with the migration diagnostic.
+    let backtick_err = typecheck_with_prelude(Source::source("`echo hi`"))
+        .expect_err("backtick command syntax must be rejected");
+    assert!(
+        backtick_err
+            .to_string()
+            .contains("Backtick command syntax was removed"),
+        "expected backtick migration diagnostic, got:\n{}",
+        backtick_err
+    );
+
     // 1. Property: `format_kk_string_literal(&s)` ALWAYS compiles purely (zero
     //    effects, zero code execution) and evaluates to the exact original `s`.
     runner
@@ -467,18 +478,21 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 payload
             );
 
-            // 3. Shell-free backtick `` `echo ${v}` `` argv-isolation invariant:
+            // 3. Shell-free `std.os.cmd` / `std.os.cmd-in` argv-isolation invariant:
             //    every spliced string occupies a single exact `argv` slot in
             //    `Exec-Proc` with zero shell parsing or word splitting.
-            let proc_src = format!("v = {}\n`echo ${{v}}`\n", lit);
-            let mut captured_argv: Vec<String> = Vec::new();
+            let proc_src = format!(
+                "use std.os.{{ cmd, cmd-in }}\nv = {}\n_ = cmd [\"echo\", v]\ncmd-in \"/tmp\" [\"echo\", v]\n",
+                lit
+            );
+            let mut captured_reqs: Vec<(Option<String>, Vec<String>)> = Vec::new();
             {
-                let mut sh_host = Host::sandbox(50_000).on_effect::<
+                let mut sh_host = Host::sandbox(200_000).on_effect::<
                     kikkoscript::kernel::ExecProc,
                     Result<kikkoscript::kernel::ProcOutput, kikkoscript::kernel::ProcError>,
                     _,
                 >(|req| {
-                    captured_argv = req.argv;
+                    captured_reqs.push((req.cwd, req.argv));
                     Ok(Ok(kikkoscript::kernel::ProcOutput {
                         stdout: kikkoscript::Bytes(Vec::new()),
                         stderr: kikkoscript::Bytes(Vec::new()),
@@ -487,11 +501,20 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
                 });
                 prop_assert!(
                     sh_host.eval_str(&proc_src).is_ok(),
-                    "backtick Exec-Proc eval failed for {:?}",
+                    "std.os.cmd / cmd-in Exec-Proc eval failed for {:?}",
                     payload
                 );
             }
-            prop_assert_eq!(captured_argv, vec!["echo".to_string(), payload.clone()]);
+            prop_assert_eq!(
+                captured_reqs,
+                vec![
+                    (None, vec!["echo".to_string(), payload.clone()]),
+                    (
+                        Some("/tmp".to_string()),
+                        vec!["echo".to_string(), payload.clone()],
+                    ),
+                ]
+            );
 
             // 4. Nested interpolation with comments and inner strings containing
             //    escaped hostile text must never prematurely close `${...}`.
@@ -578,9 +601,9 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
                 }
                 ColKind::Bool => {
                     if idx % 2 == 0 {
-                        ("True", "True")
+                        ("true", "true")
                     } else {
-                        ("False", "False")
+                        ("false", "false")
                     }
                 }
             }
@@ -590,7 +613,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             match self {
                 ColKind::Str => "\"zz\"",
                 ColKind::Int => "999",
-                ColKind::Bool => "False",
+                ColKind::Bool => "false",
             }
         }
     }
@@ -673,7 +696,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
                 let sec_kind = spec.col_kinds[sec_col];
                 let (s0_ty, s0_ex) = sec_kind.sample_val(0);
                 let (s_comp_ty, s_comp_ex) = match sec_kind {
-                    ColKind::Bool => ("False".to_string(), "False"),
+                    ColKind::Bool => ("false".to_string(), "false"),
                     _ => (
                         format!("{} & not {}", sec_kind.base_ty(), s0_ty),
                         sec_kind.complement_witness(),
@@ -1063,7 +1086,7 @@ fn proptest_pattern_aliases_field_sections_and_impl_for_soundness() {
                 };
                 rec_lits.push(format!(
                     "Item {{ active = {}, tag = {}, meta = Meta {{ score = {}, pair = ({}, {}) }}, idx = {} }}",
-                    if active { "True" } else { "False" },
+                    if active { "true" } else { "false" },
                     tag,
                     score,
                     score,
@@ -1100,17 +1123,17 @@ trait Tag a = do tag-of :: a -> String end
 type Box a = | Box a
 
 impl Tag for Int do
-    tag-of = n -> "I:" + to-string n
+    tag-of = n -> "I:" ~ to-string n
 end
 
 impl Tag for Box a where Tag a do
     tag-of = b -> match b do
-        | Box inner -> "Box(" + tag-of inner + ")"
+        | Box inner -> "Box(" ~ tag-of inner ~ ")"
     end
 end
 
 impl Tag for [a] where Tag a do
-    tag-of = xs -> "[" + str-join "," (map tag-of xs) + "]"
+    tag-of = xs -> "[" ~ str-join "," (map tag-of xs) ~ "]"
 end
 
 items = {list_expr}

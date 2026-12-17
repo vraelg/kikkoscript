@@ -5,28 +5,31 @@ This manual is the concise, normative reference for KikkoScript syntax, static s
 ## 1. Lexical Structure
 
 - **Shebangs (`#!`)**: A Unix shebang on line 1 (such as `#!/usr/bin/env -S kk run`) is recognized as trivia by the lexer and preserved verbatim by `kk fmt`, enabling executable `.kk` scripts.
-- **Comments**: Line comments follow standard Lisp semicolon conventions: `;` for trailing end-of-line comments and `;;` for ordinary standalone line comments. Documentation comments use `;;;` (attached to the following declaration) and `;;;;` (file/module-level header comments); both may contain fenced `kk` doctests executed by `kk test`, are extracted alongside inferred/annotated signatures into Markdown by `kk doc`, and appear in `kk lsp` hovers and signature help.
-- **Identifiers**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `max-retries`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction).
-- **Nominal Labels, Records, Grammars & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Server-Cfg`, `Int`, `String`). Every `Title-Kebab` constructor must belong to a declared `type`, `record`, or `effect`.
+- **Comments & Structural Discard (`#_`)**: Line comments follow standard Lisp semicolon conventions everywhere — including inside `/regex/` literals and `grammar` blocks (quote literal `;` inside regexes/grammars as `';'`, `\;`, or `<[;]>`): `;` for trailing end-of-line comments and `;;` for ordinary standalone line comments. Documentation comments use `;;;` (attached to the following declaration) and `;;;;` (file/module-level header comments); both may contain fenced `kk` doctests executed by `kk test`, are extracted alongside inferred/annotated signatures into Markdown by `kk doc`, and appear in `kk lsp` hovers and signature help. Clojure-style `#_` structurally discards the immediately following balanced form (literals, identifiers, `(...)`, `[...]`, `{...}`, `#{...}`, `#:ns{...}`, `do ... end`, attached prefix unary forms, `..spread`, or same-line nominal records `Name { ... }`) in expressions, lists, maps, sets, and blocks, and stacks as `#_#_`.
+- **Identifiers & Booleans**: Lowercase or Unicode kebab-case (`parse-json`, `user-id`, `max-retries`, `π`). Internal hyphens are part of an identifier when bordered by identifier characters (`a-b` is one identifier; `a - b` is subtraction). Booleans are lowercase `true` and `false` (type `Bool` stays capitalized; referencing an unbound `True` or `False` label emits a compile-time hint).
+- **Nominal Labels, Records, Grammars & Type Names**: `Title-Kebab` identifiers beginning with an uppercase letter (`Ok`, `Err`, `Server-Cfg`, `Int`, `String`, `Bool`). Every `Title-Kebab` constructor must belong to a declared `type`, `record`, or `effect`.
 - **Keywords & Namespaced Keywords**: First-class interned immutable atoms prefixed with `:` (`:host`, `:prod`, `:dev`, `:exit-code`), with optional dot-separated namespace prefixes separated by `/` (`:db/host`, `:net.tls/verify-peer`). Type `Keyword`, inspectable via `is-keyword`, `keyword-ns` (`Keyword -> Option String`), and `keyword-name` (`Keyword -> String`, returning the local segment after `/`), callable directly as map lookups (`:db/host m -> Option v`), and exhaustively checkable as singleton types (`:prod | :dev`).
 - **Numbers**:
   - Signed 64-bit integers (`42`, `1000000`, `0xff`, `0b1010`, `0o755`)
   - Exact decimal rationals (`0.1`, `19.99`, or `rat 1 3`; default to exact `Rat`, and coerce to IEEE-754 `Float` when constrained by a `Float` annotation or `Float` operand)
   - Explicit IEEE-754 floats (scientific notation such as `1.5e2` or `3.0e-4`, or explicit conversions `int-to-float 3` / `rat-to-float r`)
-- **Strings, Multi-Quote Dedenting, Ad-Hoc `/regex/` & Shell-Free Backticks**:
-  - Double-quoted strings `"hello ${name}"` support backslash escapes (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\$`, `\xHH`, `\u{...}`) and recursive `${expr}` or `${= expr =}` interpolation. Escape literal `${` as `\${`; bare `$5` stays literal.
-  - Multi-quote interpolated strings `"""..."""`, `""""...""""` (`N >= 3`) auto-dedent lines by the closing delimiter's leading indentation and support escapes and `${expr}` interpolation.
+- **Strings, Multi-Quote Dedenting, Ad-Hoc `/regex/`, Formatting & Subprocesses**:
+  - Double-quoted strings `"hello ${name}"` support backslash escapes (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\$`, `\xHH`, `\u{...}`) and recursive `${expr}` or `${= expr =}` interpolation. Escape literal `${` as `\${`; bare `$5` stays literal. Interpolation lowers in one pre-allocated `str-concat` pass using prelude's static `To-String` trait (`to-string`), respecting custom `impl To-String` and refusing sealed `opaque` types without an explicit `To-String` impl.
+  - Multi-quote interpolated strings `"""..."""`, `""""...""""` (`N >= 3`) auto-dedent lines by the closing delimiter's leading indentation and support escapes and `${expr}` / `${= expr =}` interpolation.
   - Single-quoted strings `'raw text'` disable interpolation (`\'` and `\\` escapes only); multi-quote verbatim strings `'''...'''`, `''''...''''` (`N >= 3`) are strictly verbatim with zero escapes and auto-dedent by the closing delimiter's leading indentation.
-  - Ad-hoc Raku regex literals `/pattern/` (`/:i cat/`, `/^'/nix/store/' <[a..z0..9]>+/`) use Ruby-style whitespace disambiguation so `a / b` is division while `regex-match /pat/ s` is a regex. Regex values are also directly callable as predicates (`Regex <: String -> Bool`, e.g. `/:i cat/ 'CAT'` or `filter /^ 'foo' / xs`) and participate in smartmatch (`'CAT' ~~ /:i cat/`).
-  - Smartmatch (`~~`) matches a value against a `Regex`, `Set`, `Map` key, predicate function, user-defined `Accepts` trait implementation, or equality value. String concatenation uses strict infix `+` (`String -> String -> String`), single-pass `str-concat :: [String] -> String`, `"${expr}"` interpolation, and `std.fmt` (`Show` trait).
-  - Shell-free backticks `` `rg ${pat} ${file}` `` desugar directly to `Exec-Proc (Proc-Req { argv = ["rg", to-string pat, to-string file], cwd = None, stdin = bytes-empty (), env = None, timeout-ms = None })` with zero `/bin/sh -c` and 1 exact `argv` slot per `${expr}`.
+  - Ad-hoc Raku regex literals `/pattern/` (`/:i cat/`, `/^'/nix/store/' <[a..z0..9]>+/`) use Ruby-style whitespace disambiguation so `a / b` is division while `regex-match /pat/ s` is a regex, and support `;` line comments (literal `;` quoted as `';'`, `\;`, or `<[;]>`). Regex values are directly callable as predicates (`Regex <: String -> Bool`, e.g. `/:i cat/ 'CAT'` or `filter /^ 'foo' / xs`) and participate in smartmatch (`'CAT' ~~ /:i cat/`).
+  - Smartmatch (`~~`) matches a value against a `Regex`, `Set`, `Map` key, predicate function, user-defined `Accepts` trait implementation, or equality value.
+  - Strict non-automagic operator roles: `+` and `-` (binary and unary `+x`/`-x`) are strictly numeric (`Num a =>`), `~` is strictly binary string concatenation (`String -> String -> String`; no unary `~`, no automagic coercion), and `++` is strictly binary sequence concatenation (`[a] ++ [a] -> [a]`, `Bytes ++ Bytes -> Bytes`). Formatting uses single-pass `str-concat :: [String] -> String`, `"${expr}"` interpolation via prelude `trait To-String` (`to-string`), `std.fmt` builders (which re-export `To-String` and `to-string`), and universal bounded DAG-safe `inspect :: a -> String` (quotes strings as `"hi"`, displays record fields, `<fn>` for closures).
+  - Shell-free subprocesses use the hygienic `std.os.cmd [...]` and `std.os.cmd-in dir [...]` macros (converting elements via static `To-String`, preserving `..spread` lists, and dispatching directly via `Exec-Proc (Proc-Req { ... })` with zero `/bin/sh -c`) or `std.os.exec-proc` / `std.os.exec`.
 
 ```kk
-assert-eq (0.1 + 0.2 == 0.3, is-rat 0.1, is-float 1.5e2) (True, True, True)
-assert-eq (is-keyword :dev, keyword-ns :dev, keyword-name :dev) (True, None, 'dev')
+assert-eq (0.1 + 0.2 == 0.3, is-rat 0.1, is-float 1.5e2) (true, true, true)
+assert-eq (is-keyword :dev, keyword-ns :dev, keyword-name :dev) (true, None, 'dev')
 assert-eq (keyword-ns :net.tls/verify, keyword-name :net.tls/verify) (Some 'net.tls', 'verify')
 assert-eq "val=${1 + 2} ($5)" "val=3 ($5)"
-assert-eq (str-concat ["port=", to-string 443], 'CAT' ~~ /:i cat/, (/:i cat/ 'CAT')) ('port=443', True, True)
+assert-eq ("port=" ~ to-string 443, str-concat ["port=", to-string 443], inspect "hi") ('port=443', 'port=443', "\"hi\"")
+assert-eq ('CAT' ~~ /:i cat ; comment/, (/:i cat/ 'CAT')) (true, true)
+assert-eq ([1, #_ 999, 2] ++ [3], #_#_ 'drop-1' 'drop-2' 42) ([1, 2, 3], 42)
 assert-eq 'literal ${1 + 2}' "literal \${1 + 2}"
 doc = """
     line-1 = ${1 + 1}
@@ -39,7 +42,7 @@ raw = '''
 assert-eq raw "keep \\n and \${raw}"
 ```
 
-## 2. Operator Precedence and Associativity
+## 2. Operator Precedence, Associativity & Whitespace-Sensitive Spacing
 
 Listed from **lowest** to **highest** precedence (matching the Pratt parser in `compiler/parse/mod.rs`):
 
@@ -49,10 +52,10 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 2 | `,` | Right | Tuple construction |
 | 3 | `or` | Left | Short-circuiting logical disjunction |
 | 4 | `and` | Left | Short-circuiting logical conjunction |
-| 5 | `\|>`, `=>` (types) | Left | Pipeline application (`x \|> f` desugars to `f x`; curried multi-arg stages like `xs \|> map inc \|> take 3` desugar to `take 3 (map inc xs)`); trait constraints (`Show a => ...`) |
+| 5 | `\|>`, `=>` (types) | Left | Pipeline application (`x \|> f` desugars to `f x`; curried multi-arg stages like `xs \|> map inc \|> take 3` desugar to `take 3 (map inc xs)`); trait constraints (`To-String a => ...`) |
 | 6 | `->` | Right | Function abstraction (`x -> body`) and parameterless thunk (`-> expr`) |
 | 7 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~` | Left | Comparisons (with chained relational support) and trait-extensible `~~` smartmatch |
-| 8 | `+`, `-` | Left | Addition / string & list concatenation, subtraction |
+| 8 | `+`, `-`, `~`, `++` | Left | Strictly numeric `+`/`-` (`Num a =>`), strict string concat `~` (`String -> String -> String`), sequence concat `++` (`[a]` / `Bytes`) |
 | 9 | `*`, `/`, `%`, `can` (types) | Left | Multiplication, division, remainder; effect-row clause (`A -> B can Eff`) |
 | 10 | `**` | Right | Exponentiation |
 | 11 | `::` | Right | Type ascription (`expr :: Type`) and binding annotations |
@@ -60,7 +63,26 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 13 | `&` (type exprs) | Left | Castagna intersection / negation (`String & not ""`) |
 | 14 | `as` | Left | Postfix whole-pattern alias (`Server-Cfg { host, .. } as cfg`) |
 | 15 | juxtaposition | Left | Function application (`f x y` parses as `(f x) y`) |
-| 16 | `.` | Left | Record / module field projection (`rec.field`) and prefix `.field` section |
+| 16 | `.`, unary `+`, unary `-` | Left / Prefix | Tight field projection (`rec.field`), prefix `.field` accessor section, and prefix unary `+x` / `-x` (`Num a => a -> a`, tighter than call and `**`) |
+
+### Operator Spacing Rules
+
+KikkoScript records whitespace adjacency on every operator token (preserved across `quote` macro templates as well):
+
+- **Dual-use unary/binary operators (`-`, `+`, `.`)**:
+  - **Spaced both sides or tight both sides** (`a - b`, `a + b`, `1-2`, `1+2`, `rec.field`) -> binary infix (`foo-bar` remains a single kebab-case identifier; `a . b` with spaces is a compile-time syntax error).
+  - **Whitespace or open delimiter before, tight after** (`add -5 +3`, `(-5)`, `map .name users`, `-2 ** 2`) -> unary prefix at **`Prec::Field`** (tighter than `Prec::Call` and `**`, so `add -5 +3` parses as `(add (-5)) (+3)`, `map .name users` parses as `(map (r -> r.name)) users`, `-2 ** 2 == 4`, and `-(2 ** 2) == -4`).
+  - **Tight before + space after** (`a- b`, `a+ b`, `a. b`) or **spaced unary** (`- x`, `+ x`, `. field`) -> compile-time syntax error with fix-it hint.
+- **Purely binary operators** (`~`, `++`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~`, `|>`):
+  - **Symmetric spacing accepted**: `a op b` (including multiline `a ~\n    b`) or tight `a~b`, `xs++ys`, `2*3`.
+  - **Asymmetric spacing rejected**: `a ~b`, `a~ b`, `a ==b`, `a* b` fail at compile time with fix-it hints (and `~x` explicitly reminds you there is no unary `~`).
+- **Structural tokens** (`,`, `=`, `:=`, `::`, `->`) keep their natural rules (`a, b` and zero-arg thunk `-> expr`).
+
+```kk
+add-two = a b -> a + b
+assert-eq (add-two -5 +3, -2 ** 2, -(2 ** 2)) (-2, 4, -4)
+assert-eq ("kikko" ~ "-" ~ "script", "a"~"b", [1, 2] ++ [3, 4]) ("kikko-script", "ab", [1, 2, 3, 4])
+```
 
 ## 3. Bindings, Standalone Signatures, Mutability, and Evaluation Order
 
@@ -91,11 +113,11 @@ assert-eq (thunk (), fact 5) (42, 120)
 
 ## 4. Data Types, Nominal Records, Maps, Keywords & Structural Patterns
 
-- **Primitives**: `Unit` (`()`), `Bool` (`True`, `False`), `Int`, `Rat`, `Float`, `String`, `Keyword` (`:host`), `Bytes`, `FloatArray`, `Regex`.
+- **Primitives**: `Unit` (`()`), `Bool` (`true`, `false`), `Int`, `Rat`, `Float`, `String`, `Keyword` (`:host`), `Bytes`, `FloatArray`, `Regex`.
 - **Tuples**: `(a, b, c)`.
-- **Lists**: `[1, 2, 3]` (newline-optional commas; O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
+- **Lists**: `[1, 2, 3]` (newline-optional commas; concatenated with `++`; O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned).
 - **Declared Nominal Records**: Declared via `[opaque] record Name [a ...] = { field :: Type, ... } [where pred]`, constructed with `Name { field = val }` (supporting punning `Name { field }`), updated functionally with Perceus FBIP via `Name { ..base, field = val }`, and destructured via `Name { field, field2 = x, .. }` (`..` discards remaining fields; `..rest` structural rest-capture is rejected on nominal records — use `{ :k v }` maps with `map-dissoc` when removing arbitrary keys). Non-opaque declared records satisfy structural open row annotations `{ field :: Type, .. }` and prefix field-accessor sections (`.host`, `.db.port`, hoisted to zero-capture constant closures).
-- **Persistent Maps & Sets**: Bare `{ ... }` in value position is exclusively a persistent `Map k v` literal (`{}`, `{ :host "localhost", :port 8080 }`, `{ ..base, :port 9090 }`, commas inline and optional across newlines). Keywords (`:host`, `:db/host`, `:net.tls/verify`) act as pure lookup functions (`:db/host m -> Option v`). Sets use `#{...}` literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, newline-optional commas) and act as callable membership predicates (`envs |> filter #{:dev, :prod}`).
+- **Persistent Maps & Sets**: Bare `{ ... }` in value position is exclusively a persistent `Map k v` literal (`{}`, `{ :host "localhost", :port 8080 }`, `{ ..base, :port 9090 }`, commas inline and optional across newlines). Auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (including dotted namespaces like `#:app.db{ ... }` and `..spread`) qualify bare keyword keys with `ns/`, leave already-qualified keys untouched, and strip `:_/` to produce unqualified keys. Keywords (`:host`, `:db/host`, `:net.tls/verify`) act as pure lookup functions (`:db/host m -> Option v`). Sets use `#{...}` literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, newline-optional commas, with compile-time duplicate-literal detection catching forms like `#{:prod, :prod}` or `#{1, +1}`) and act as callable membership predicates (`envs |> filter #{:dev, :prod}`).
 - **Algebraic Data Types (ADTs)**: Every data constructor must belong to a declared `type` with leading `|` arms (`type Shape = | Circle Float | Rect (Float, Float)`), catching typos and mismatched constructors statically. `Option a` (`Some` / `None`), `Result a e` (`Ok` / `Err`), `Token-Tree`, and standard condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`) are declared in `prelude.kk`; domain types live in their lazy `std` modules (`Tcp-*` in `std.net`, `Parse-Node`/`Span-Node`/`Parse-Error`/`Grammar-Opts`/`Action-Ctx` in `std.grammar`, `Map-Select-*` in `std.map`). Conditions (`raise`), warnings (`warn`), and restarts (`on-restart` / `err.restart`) use first-class `:keyword` / `:ns/name` tags.
 - **Pattern Matching & Aliases**: `match expr do | pat [if guard] -> body end`, point-free `match do | ... end` lambdas, adjacent multi-clause equations (`f pat = body`), and postfix whole-pattern `as` aliases (`Server-Cfg { host, .. } as cfg`, `[head, ..tail] as xs`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
 
@@ -113,18 +135,18 @@ record Db-Cfg = { host :: String, port :: Int }
 
 Db-Cfg { host, .. } as whole = Db-Cfg { host = 'db.local', port = 5432 }
 ports = [Db-Cfg { host = 'a', port = 80 }, Db-Cfg { host = 'b', port = 443 }] |> map .port
-env = { :db/host 'db.local', :db/port '5432' }
+env = #:db{ :host 'db.local', :port '5432', :_/mode 'ro' }
 pub-env = map-dissoc :db/port env
 allowed = #{:dev, :prod}
 
 assert-eq (area (Rect (3.0, 4.0))) 12.0
-assert-eq (whole.host, host, whole.port, :db/port env, map-has :db/port pub-env) ('db.local', 'db.local', 5432, Some '5432', False)
+assert-eq (whole.host, host, whole.port, :db/port env, :mode env, map-has :db/port pub-env) ('db.local', 'db.local', 5432, Some '5432', Some 'ro', false)
 assert-eq (ports, [:dev, :qa, :prod] |> filter allowed) ([80, 443], [:dev, :prod])
 ```
 
 ## 5. Type System (Hybrid B + Castagna)
 
-KikkoScript combines strict Hindley-Milner inference with Rémy row polymorphism, opt-in Dotty-style Hybrid B unions (`A | B`), singleton literal types (`:prod`, `'prod'`, `0`, `True`), Castagna function intersections (`(A -> B) & (C -> D)` or `[&] (A -> B) (C -> D)`), and flow-sensitive occurrence typing inside `if` and `match` branches.
+KikkoScript combines strict Hindley-Milner inference with Rémy row polymorphism, opt-in Dotty-style Hybrid B unions (`A | B`), singleton literal types (`:prod`, `'prod'`, `0`, `true`), Castagna function intersections (`(A -> B) & (C -> D)` or `[&] (A -> B) (C -> D)`), and flow-sensitive occurrence typing inside `if` and `match` branches.
 
 - Unannotated branches unify strictly (`if cond then 1 else "a"` is a compile-time error).
 - Annotated union/base return types widen cleanly (`x :: Int | String = if cond then 1 else "a"`).
@@ -145,7 +167,7 @@ assert-eq p 443
 
 ## 6. Static Traits (`trait` / `impl`)
 
-Single-parameter static traits elaborate at compile time into pure records of functions (dictionary passing) with zero runtime reflection. Traits can optionally be parameterized over an effect row (`trait Render a can e = do ... end`), letting pure and effectful implementations coexist with exact static effect tracking:
+Single- and multi-parameter static traits elaborate at compile time into pure records of functions (dictionary passing) with zero runtime reflection. The standard prelude defines `trait To-String a = do to-string :: a -> String end` (powering `"${expr}"` interpolation, `std.io`, and `std.fmt`), while `std.pred` defines multi-parameter `trait Accepts pat val can e`. Traits can optionally be parameterized over an effect row (`trait Render a can e = do ... end`), letting pure and effectful implementations coexist with exact static effect tracking:
 
 ```kk
 trait Describe a = do
@@ -157,7 +179,7 @@ impl Describe for Int do
 end
 
 impl Describe for [a] where Describe a do
-    describe = xs -> "[" + str-join ', ' (map describe xs) + "]"
+    describe = xs -> "[" ~ str-join ', ' (map describe xs) ~ "]"
 end
 
 assert-eq (describe [7, 8]) "[int:7, int:8]"
@@ -179,7 +201,7 @@ impl Render for Tagged can Ask-Prefix do
 end
 
 impl Render for [a] can e where Render a can e do
-    render = xs -> "[" + str-join ', ' (map render xs) + "]"
+    render = xs -> "[" ~ str-join ', ' (map render xs) ~ "]"
 end
 
 render-all :: Render a can e => [a] -> [String] can e
@@ -245,7 +267,7 @@ assert-eq (square 3 + c 2) 17
 
 ## 9. Hygienic Macros and Quasiquotation (`macro` / `quote`)
 
-- `macro name = args -> body` executes a pure compile-time KikkoScript function over token trees (`Block`, `Brace`, `List`, `Form`, `Iden`, `Label`, `Op`, `Lit` — where `Lit` includes `Keyword` and `Regex`).
+- `macro name = args -> body` executes a pure compile-time KikkoScript function over token trees (`Block`, `Brace`, `Ns-Brace`, `List`, `Set`, `Form`, `Iden`, `Label`, `Op`, `Op-Prefix`, `Op-Tight`, `Op-Postfix`, `Lit` — where `Lit` includes `Keyword` and `Regex`, and operator spacing is preserved through `quote` templates).
 - `quote do ... end` builds hygienic `Block` token trees (`quote { ... }` builds `Brace`, `quote (...)` builds `Form`, `quote [...]` builds `List`) with `$var`, `$(expr)`, and `..$list` splicing.
 - Macro-introduced binders are automatically alpha-renamed to prevent variable capture; caller arguments retain their original spans, and every expanded token carries a `MacroOrigin` provenance frame for diagnostics.
 
@@ -262,6 +284,7 @@ assert-eq (swap-pair 1 2) (2, 1)
   - `regex name { ... }` compiles with backtracking enabled.
   - Chainable adverbs (`:i` ignorecase, `:a`/`:ascii` strict ASCII `\d`/`\s`/`\w`/`<alpha>`/`<alnum>`/`<space>`/`<ident>`, `:r`, `:s`) attach directly (`token:a`, `rule:i:a`).
   - `include Base-Grammar` composes multiple base grammars and mixins cleanly; later rules override earlier ones.
+  - Line comments inside `/regex/` literals and `grammar` rule bodies use `;` (not `#`), matching the rest of KikkoScript; quote a literal `;` as `';'`, `\;`, or `<[;]>`.
 - **Ad-hoc `/regex/` literals**: `/pattern/` and `/:i:a pattern/` compile inline regexes (with Raku `'...'` string literals inside so `/^'/nix/store/' <[a..z0..9]>+/` needs zero `\/` escapes, and Ruby whitespace rules keeping `a / b` division unambiguous).
 - Supported Raku S05 constructs include:
   - Longest-Token Matching `|` vs. ordered choice `||`, `proto` / `multi` `:sym<...>` LTM rule dispatch, and cut/commit operators `::` (alternation cut) and `:::` (rule cut).
@@ -274,7 +297,10 @@ assert-eq (swap-pair 1 2) (2, 1)
 
 ```kk
 grammar Nix-Tokens do
-    token:a ws    { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
+    token:a ws {
+        ; Skip ASCII whitespace and Nix `#` line comments
+        [ <[\ \t\n]> | '#' <-[\n\r]>* ]*
+    }
     token:a ident { <alpha + [_]> <alnum + [_ -]>* }
 end
 
@@ -288,25 +314,27 @@ use std.grammar.{ span-capture }
 parsed = grammar-parse-spans Kv "top" "# comment\nport = 8080\n"
 ok = match parsed do
     | Ok root -> span-capture "# comment\nport = 8080\n" "v" root == Some "8080"
-    | Err _   -> False
+    | Err _   -> false
 end
-assert-eq ok True
-assert-eq (regex-match /:i cat/ 'CAT' |> map-option .text) (Some 'CAT')
+assert-eq ok true
+assert-eq (regex-match /:i cat ; case-insensitive/ 'CAT' |> map-option .text) (Some 'CAT')
 ```
 
 ## 11. Built-In Prelude and Lazy `std` Modules
 
-- **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators, `first`, `rest`, `nth`, `map`, `filter`, `reduce`, `range`, `assert`, `assert-eq`, `assert-raises`, `when`, `unless`, `if-not`, condition/restart & `State` helpers, `Option`/`Result`/`Token-Tree`, and condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`) with zero `mut` bindings.
-- **Lazily loaded on reference (14 modules)**:
+- **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators, `first`, `rest`, `nth`, `map`, `filter`, `reduce`, `range`, `assert`, `assert-eq`, `assert-raises`, `when`, `unless`, `if-not`, condition/restart & `State` helpers, `Option`/`Result`/`Token-Tree`, condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`), static `trait To-String` (`to-string`), and universal bounded DAG-safe `inspect :: a -> String` with zero `mut` bindings.
+- **Lazily loaded on reference (16 modules)**:
+  - `std.fmt`: pure zero-`mut` formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`, `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`), re-exporting prelude's `To-String` trait and `to-string`.
+  - `std.pred`: multi-parameter `Accepts` smartmatch protocol (`trait Accepts pat val can e`), `Int-Range`, `in-range`, `matches`, and predicate combinators (`eq-to`, `not-eq`, `one-of`, `pred-and`, `pred-or`, `pred-not`, `pred-all`, `pred-any`, `by`).
   - `std.concurrency`: cooperative structured concurrency (`scope`, `sub-scope`, `fork`, `await`, `await-all`, `cancel-task`, `race`, `race-all`, `yield`), `Task-Handle`, `Scope-Handle`, and bounded queues (`make-queue` returning `Queue { send, recv, close, try-send, try-recv }`, plus `try-send`/`try-recv` helpers) with isolated `race` loser cancellation.
   - `std.supervisor`: pure zero-`mut` OTP-inspired supervision trees (`supervise`, `supervise-strict`, `default-supervisor-opts`, `child-spec`) built on `std.concurrency` with `One-For-One`, `One-For-All`, and `Rest-For-One` strategies, `Permanent`/`Transient`/`Temporary` child policies, and sliding-window restart-intensity circuit breaking.
   - `std.json`: `#![no_std]` native RFC 8259 JSON parser (`parse`), deterministic key-sorted serializers (`stringify`, `stringify-pretty`), and typed `Option` accessors (`get-field`, `get-in`, `get-index`, `as-string`, `as-num`, `as-bool`, `as-array`, `as-object`).
   - `std.par`: opt-in host-backed bounded data parallelism (`par-map`, `par-filter`, `par-flat-map`) with shared atomic step/memory budgets across worker threads.
-  - `std.io`: standard I/O streams, TTY queries, clean `defer`-unwinding `exit`, and pure zero-`mut` test capture (`print`, `println`, `eprint`, `eprintln`, `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer`).
+  - `std.io`: standard I/O streams, TTY queries, clean `defer`-unwinding `exit`, and pure zero-`mut` test capture (`print`, `println`, `eprint`, `eprintln` accepting any `To-String a`, plus `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer`).
   - `std.cli`: pure zero-`mut` declarative CLI flag/option/subcommand parser and `--help`/`--version` generator (`Cmd-Spec`/`Cmd-Info`, `Flag-Spec`, `Opt-Spec`, `Arg-Spec`, `Parsed-Cli`, `Cli-Outcome`, `parse-args`, `parse-env-args`, `format-help`, `has-flag`, `get-opt`, `get-opt-or`, `get-opts`, `get-arg`).
   - `std.term`: capability-gated zero-`mut` terminal & TUI toolkit (`Term-Key`, `Term-Event`, `with-tui`, `with-raw-term`, `with-alt-screen`, `with-hidden-cursor`, `run-app`, `draw-box`, `render-list`, `render-table`, `render-status-bar`, `render-progress`, ANSI styles honoring `NO_COLOR`, and `with-mock-term`).
   - `std.path`: pure zero-`mut` lexical POSIX path utilities (`is-abs`, `normalize`, `join`, `join-all`, `split`, `dirname`, `basename`, `ext`, `stem`, `with-ext`, `relative`).
-  - `std.os`: opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities (`exec-proc`, `default-proc`, `exec-interactive`, `default-interactive-proc`, `exec`, `exec-shell`, `env`, `clock-now`, `clock-monotonic`, `sleep-ms`, `format-utc-iso8601`, `args`, `pid`, `cwd`, `which`, `read-file`, `read-bytes`, `lstat`, `csprng-bytes`, `uid`, `umask`, `mktemp-dir`, `dir-path`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes`, `dir-write-bytes-mode`, `dir-write-file`, `dir-lstat`, `dir-list`, `dir-mkdir`, `dir-mkdir-all`, `dir-chmod`, `dir-remove`, `dir-remove-all`, `dir-symlink`, `dir-readlink`, `dir-rename`) with Choice B records (`Proc-Req` with `timeout-ms`, `Interactive-Proc-Req`, `Proc-Output`, `Fs-Stat` with `uid`/`gid`, `Os-Uid-Info`, `Mktemp-Dir`, `Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`, `Dir-Symlink-Req`, `Dir-Rename-Req`).
+  - `std.os`: opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities (hygienic `cmd` and `cmd-in` macros, `exec-proc`, `default-proc`, `exec-interactive`, `default-interactive-proc`, `exec`, `exec-shell`, `env`, `clock-now`, `clock-monotonic`, `sleep-ms`, `format-utc-iso8601`, `args`, `pid`, `cwd`, `which`, `read-file`, `read-bytes`, `lstat`, `csprng-bytes`, `uid`, `umask`, `mktemp-dir`, `dir-path`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes`, `dir-write-bytes-mode`, `dir-write-file`, `dir-lstat`, `dir-list`, `dir-mkdir`, `dir-mkdir-all`, `dir-chmod`, `dir-remove`, `dir-remove-all`, `dir-symlink`, `dir-readlink`, `dir-rename`) with Choice B records (`Proc-Req` with `timeout-ms`, `Interactive-Proc-Req`, `Proc-Output`, `Fs-Stat` with `uid`/`gid`, `Os-Uid-Info`, `Mktemp-Dir`, `Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`, `Dir-Symlink-Req`, `Dir-Rename-Req`).
   - `std.net`: opt-in host-backed non-blocking TCP networking (`Tcp-Open`, `Tcp-Write`, `Tcp-Try-Read`, `Tcp-Close`, curried `tcp-open`, `tcp-write`, `tcp-try-read`, `tcp-close`, and `Tcp-Read`, `Tcp-Target`, `Tcp-Write-Req`, `Tcp-Read-Req`).
   - `std.grammar`: grammar CST types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` reducers (`default-grammar-opts` / `default-opts`, `span-text`, `span-capture`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`).
   - `std.map`: open-map data selectors (`Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`, `select-map`, `select-all-map`) and nested-path operations (`map-get-in`, `map-assoc-in`, `map-update-in`).
@@ -322,7 +350,7 @@ assert-eq encoded "{\"items\":[1,2,3],\"ok\":true}"
 assert-eq (std.path.join '/etc/kikko' '../kikko/config.kk') '/etc/kikko/config.kk'
 (io-res, io-out, io-err) = std.io.with-io-buffer ['hello'] (-> do
     line = std.io.read-line () |> option-or ''
-    std.io.println ("got:" + line)
+    std.io.println ("got:" ~ line)
     std.io.eprint 'warn'
     'done'
 end)
@@ -331,12 +359,12 @@ assert-eq (io-res, io-out, io-err) ('done', "got:hello\n", 'warn')
 
 ## 12. Capability-Gated Host Effects (`std.os`), `kk run` Confinement & `kk build`
 
-Core KikkoScript runs with zero ambient OS access (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`). Scripts opt into OS resources explicitly via `std.os`, `std.io`, `std.term`, shell-free backticks (`` `prog ${arg}` ``), and capability-gated effects granted either on Rust [`Host`](embedding-rust.md) or via `kk run` CLI confinement flags (running `.kk` sources, packages, or `.kkb` bytecode bundles, with `-- ARGS...` forwarding guest arguments to `Os-Args`):
+Core KikkoScript runs with zero ambient OS access (`#![forbid(unsafe_code)]`, `#![no_std] + alloc`). Scripts opt into OS resources explicitly via `std.os` (including hygienic shell-free `std.os.cmd [...]` / `std.os.cmd-in dir [...]` macros and `std.os.exec-proc` / `std.os.exec`), `std.io`, `std.term`, and capability-gated effects granted either on Rust [`Host`](embedding-rust.md) or via `kk run` CLI confinement flags (running `.kk` sources, packages, or `.kkb` bytecode bundles, with `-- ARGS...` forwarding guest arguments to `Os-Args`):
 
 - `--forbid-root`: fails closed if real, effective, saved, or filesystem UID is `0` or UID lookup fails.
-- `--forbid-shell`: explicitly forbids legacy `Exec-Shell`, rejecting conflicts with `--allow-shell` while keeping shell-free backticks and `std.os.exec-proc` governed by `--allow-exec`.
+- `--forbid-shell`: explicitly forbids legacy `Exec-Shell`, rejecting conflicts with `--allow-shell` while keeping shell-free `std.os.cmd` / `std.os.cmd-in` and `std.os.exec-proc` governed by `--allow-exec`.
 - `--forbid-net`: forbids all `Tcp-*` effects and disables git dependency fetches for offline execution.
-- `--allow-exec PROG[,PROG...]`: permits shell-free `std.os.exec-proc` and backtick commands (`Exec-Proc`: `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error`, clean `env_clear()` by default, non-zero exit codes returned as `Ok Proc-Output`) and `Exec` for allowlisted executables only while keeping both `Exec-Shell` and `Exec-Interactive` disabled.
+- `--allow-exec PROG[,PROG...]`: permits shell-free `std.os.cmd` / `std.os.cmd-in` and `std.os.exec-proc` (`Exec-Proc`: `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error`, clean `env_clear()` by default, non-zero exit codes returned as `Ok Proc-Output`) and `Exec` for allowlisted executables only while keeping both `Exec-Shell` and `Exec-Interactive` disabled.
 - `--allow-exec-interactive PROG[,PROG...]`: explicitly grants stdio-inheriting `std.os.exec-interactive` for allowlisted executables, enforcing host timeouts and env policies.
 - `--allow-exec-env KEY[,KEY...]`: allowlists specific guest environment variable keys permitted in `Exec-Proc` / `Exec-Interactive` `env` maps (guest env overrides are denied by default).
 - `--ro-dir [NAME=]PATH` / `--rw-dir [NAME=]PATH`: validates directory existence without following symlinks and binds jailed read-only or read-write `Dir-Cap` capabilities enforcing ancestor-symlink checks, kernel `O_NOFOLLOW | O_NONBLOCK`, atomic `dir-write-bytes` / `dir-write-bytes-mode` / `dir-write-file` (`0..=0o777` via fd-level `fchmod`, setuid/setgid/sticky forbidden), `dir-mkdir-all` (depth cap `64`), `dir-remove-all`, `dir-symlink` (relative targets without `..` only), `dir-readlink`, `dir-rename`, and fd-level `dir-chmod` refusing symlinks.

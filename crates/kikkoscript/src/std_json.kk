@@ -68,7 +68,7 @@ std = mod do
             | [] -> Some val
             | [k, ..rest] -> match get-field k val do
                 | Some next -> get-in rest next
-                | None      -> None
+                | None -> None
             end
         end
 
@@ -85,10 +85,10 @@ std = mod do
             | Json-Int n -> Some n
             | Json-Num f ->
                 if not (f <= f) then None
-                else match float-to-int-opt f do
-                    | Some n if int-to-float n == f -> Some n
-                    | _ -> None
-                end
+            else match float-to-int-opt f do
+                | Some n if int-to-float n == f -> Some n
+                | _ -> None
+            end
             | _ -> None
         end
 

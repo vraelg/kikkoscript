@@ -89,7 +89,7 @@ fn session_live_redefinition_updates_dependent_functions_and_types() {
     sess.eval_str("wrap = x -> f x").unwrap();
     assert_eq!(sess.type_of("wrap").unwrap().to_string(), "Int -> Int");
 
-    sess.eval_str("f = s -> s + \"-ok\"").unwrap();
+    sess.eval_str("f = s -> s ~ \"-ok\"").unwrap();
     assert_eq!(
         sess.eval_str("wrap \"hi\"").unwrap(),
         Data::string("hi-ok")
