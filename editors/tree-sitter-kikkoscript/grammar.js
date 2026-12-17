@@ -259,6 +259,11 @@ module.exports = grammar({
       $.lambda,
       $.thunk,
       $.if_expression,
+      $.if_let_expression,
+      $.when_match_expression,
+      $.when_pipe_expression,
+      $.some_pipe_expression,
+      $.comment_expression,
       $.when_unless_expression,
       $.match_expression,
       $.handle_expression,
@@ -299,6 +304,64 @@ module.exports = grammar({
       $._expression,
       $.block,
     ),
+
+    if_let_expression: $ => prec.right(2, seq(
+      'if-let',
+      $.pattern,
+      '=',
+      repeat('\n'),
+      $._expression,
+      repeat('\n'),
+      choice(
+        seq('then', repeat('\n'), $._expression),
+        $.block,
+      ),
+      optional(seq(repeat('\n'), 'else', repeat('\n'), $._expression)),
+    )),
+
+    when_match_expression: $ => prec.right(2, seq(
+      'when-match',
+      $.pattern,
+      optional(seq('if', $._expression)),
+      '=',
+      repeat('\n'),
+      $._expression,
+      repeat('\n'),
+      choice(
+        seq('then', repeat('\n'), $._expression),
+        $.block,
+      ),
+      optional(seq(repeat('\n'), 'else', repeat('\n'), $._expression)),
+    )),
+
+    when_pipe_expression: $ => seq(
+      'when-pipe',
+      $._expression,
+      'do',
+      repeat(choice('\n', $.when_pipe_clause)),
+      'end',
+    ),
+
+    when_pipe_clause: $ => seq(
+      '|',
+      $._expression,
+      '->',
+      repeat('\n'),
+      $._expression,
+    ),
+
+    some_pipe_expression: $ => seq(
+      'some-pipe',
+      $._expression,
+      'do',
+      repeat(choice('\n', seq(optional('|'), $._expression))),
+      'end',
+    ),
+
+    comment_expression: $ => prec.right(2, seq(
+      'comment',
+      choice($.block, $._expression),
+    )),
 
     match_expression: $ => seq(
       'match',
@@ -375,11 +438,20 @@ module.exports = grammar({
 
     defer_expression: $ => prec.right(3, seq('defer', $._expression)),
 
-    pipeline_expression: $ => prec.left(4, seq($._expression, choice('|>', token(seq(repeat1(/[ \t]*\r?\n[ \t]*/), '|>'))), repeat('\n'), $._expression)),
+    pipeline_expression: $ => prec.left(6, seq(
+      $._expression,
+      choice(
+        '|>',
+        '|?>',
+        token(seq(repeat1(/[ \t]*\r?\n[ \t]*/), choice('|>', '|?>'))),
+      ),
+      repeat('\n'),
+      $._expression,
+    )),
 
     binary_expression: $ => choice(
-      prec.left(5, seq($._expression, 'or', repeat('\n'), $._expression)),
-      prec.left(6, seq($._expression, 'and', repeat('\n'), $._expression)),
+      prec.left(4, seq($._expression, 'or', repeat('\n'), $._expression)),
+      prec.left(5, seq($._expression, 'and', repeat('\n'), $._expression)),
       prec.left(7, seq($._expression, choice('==', '!=', '<', '<=', '>', '>=', '~~'), repeat('\n'), $._expression)),
       prec.left(8, seq($._expression, choice('+', '-', '~', '++'), repeat('\n'), $._expression)),
       prec.left(9, seq($._expression, choice('*', '/', '%'), repeat('\n'), $._expression)),

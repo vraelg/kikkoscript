@@ -897,14 +897,7 @@ impl Unifier {
                             };
                             self.unify(&existing, &rhs_ty, &stmt.span)?;
                             if pat.span.source().is_builtin_std() {
-                                if let Some(name) = self.scopes.symbol_names.get(&sym).map(|s| s.as_str())
-                                {
-                                    if name == "not" {
-                                        self.scopes.prelude_not_sym = Some(sym);
-                                    } else if name == "std" {
-                                        self.scopes.std_root_sym = Some(sym);
-                                    }
-                                }
+                                self.register_builtin_std_binding(sym, pat.span.source().path_str());
                             }
                             if is_non_expansive(expr, &self.scopes.mutable_symbols)
                                 && !self.scopes.mutable_symbols.contains(&sym)
@@ -982,14 +975,17 @@ impl Unifier {
                             self.scopes.env.insert(local_sym, scheme);
                             if self.is_std_map_module_expr(expr) {
                                 match field.as_str() {
-                                    "map-get-in" => {
+                                    "map-get-in" | "get-in" => {
                                         self.scopes.std_map_path_fns.insert(local_sym, 1);
                                     }
-                                    "map-assoc-in" => {
+                                    "map-assoc-in" | "assoc-in" => {
                                         self.scopes.std_map_path_fns.insert(local_sym, 2);
                                     }
-                                    "map-update-in" => {
+                                    "map-update-in" | "update-in" => {
                                         self.scopes.std_map_path_fns.insert(local_sym, 3);
+                                    }
+                                    "deep-merge" => {
+                                        self.scopes.std_map_path_fns.insert(local_sym, 4);
                                     }
                                     _ => {}
                                 }
@@ -1174,15 +1170,10 @@ impl Unifier {
                                 || pat.span.source().is_builtin_std()
                             {
                                 if pat.span.source().is_builtin_std() {
-                                    if let Some(name) =
-                                        self.scopes.symbol_names.get(&sym).map(|s| s.as_str())
-                                    {
-                                        if name == "not" {
-                                            self.scopes.prelude_not_sym = Some(sym);
-                                        } else if name == "std" {
-                                            self.scopes.std_root_sym = Some(sym);
-                                        }
-                                    }
+                                    self.register_builtin_std_binding(
+                                        sym,
+                                        pat.span.source().path_str(),
+                                    );
                                 }
                                 if let Some((tname, mname)) =
                                     mod_exports.traits.method_to_trait.get(field)
@@ -1375,6 +1366,14 @@ impl Unifier {
                 return Err(err);
             }
 
+            if let Err(err) = self.improve_wanted_slice(&rhs_wanted) {
+                self.traits.given_dicts.truncate(prev_givens_len);
+                if non_exp {
+                    self.arena.level -= 1;
+                }
+                return Err(err);
+            }
+
             if non_exp {
                 self.arena.level -= 1;
                 let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
@@ -1409,13 +1408,7 @@ impl Unifier {
             }
 
             if pat.span.source().is_builtin_std() {
-                if let Some(name) = self.scopes.symbol_names.get(&sym).map(|s| s.as_str()) {
-                    if name == "not" {
-                        self.scopes.prelude_not_sym = Some(sym);
-                    } else if name == "std" {
-                        self.scopes.std_root_sym = Some(sym);
-                    }
-                }
+                self.register_builtin_std_binding(sym, pat.span.source().path_str());
             }
             if self.is_std_map_module_expr(expr) {
                 self.scopes.std_map_mod_syms.insert(sym);
@@ -1805,6 +1798,29 @@ impl Unifier {
         ))
     }
 
+    fn register_builtin_std_binding(&mut self, sym: UniqueSymbol, source_path: &str) {
+        let Some(name) = self.scopes.symbol_names.get(&sym).map(|s| s.as_str()) else {
+            return;
+        };
+        match name {
+            "not" => self.scopes.prelude_not_sym = Some(sym),
+            "std" => self.scopes.std_root_sym = Some(sym),
+            "get-in" | "map-get-in" if source_path == "<prelude>" => {
+                self.scopes.std_map_path_fns.insert(sym, 1);
+            }
+            "assoc-in" | "map-assoc-in" if source_path == "<prelude>" => {
+                self.scopes.std_map_path_fns.insert(sym, 2);
+            }
+            "update-in" | "map-update-in" if source_path == "<prelude>" => {
+                self.scopes.std_map_path_fns.insert(sym, 3);
+            }
+            "deep-merge" if source_path == "<prelude>" => {
+                self.scopes.std_map_path_fns.insert(sym, 4);
+            }
+            _ => {}
+        }
+    }
+
     fn is_std_map_module_expr(&self, expr: &Spanned<SST>) -> bool {
         match &expr.item {
             SST::Base(Base::Field(outer, seg)) if seg == "map" => {
@@ -1823,12 +1839,14 @@ impl Unifier {
         match &expr.item {
             SST::Base(Base::Builtin(Builtin::MapGetIn)) => Some(1),
             SST::Base(Base::Builtin(Builtin::MapAssocIn)) => Some(2),
+            SST::Base(Base::Builtin(Builtin::MapDeepMerge)) => Some(4),
             SST::Base(Base::Symbol(sym)) => self.scopes.std_map_path_fns.get(sym).copied(),
             SST::Base(Base::Field(outer, field)) if self.is_std_map_module_expr(outer) => {
                 match field.as_str() {
-                    "map-get-in" => Some(1),
-                    "map-assoc-in" => Some(2),
-                    "map-update-in" => Some(3),
+                    "map-get-in" | "get-in" => Some(1),
+                    "map-assoc-in" | "assoc-in" => Some(2),
+                    "map-update-in" | "update-in" => Some(3),
+                    "deep-merge" => Some(4),
                     _ => None,
                 }
             }
@@ -2021,6 +2039,195 @@ impl Unifier {
         }
     }
 
+    fn portable_ty_contains_map_or_var(
+        &self,
+        pte: &crate::compiler::interface::PortableTypeExpr,
+        args: &[Ty],
+        depth: usize,
+    ) -> (bool, bool) {
+        use crate::compiler::interface::PortableTypeExpr;
+        if depth > 32 {
+            return (true, true);
+        }
+        match pte {
+            PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
+                Some(arg) => self.ty_contains_map_or_var(arg, depth + 1),
+                None => (false, true),
+            },
+            PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => (false, true),
+            PortableTypeExpr::Union(ms) => {
+                let mut any_map = false;
+                let mut any_var = false;
+                for m in ms {
+                    let (hm, hv) = self.portable_ty_contains_map_or_var(m, args, depth + 1);
+                    any_map |= hm;
+                    any_var |= hv;
+                }
+                (any_map, any_var)
+            }
+            PortableTypeExpr::Intersection(ms) => {
+                let mut any_map = false;
+                let mut any_var = false;
+                for m in ms {
+                    let (hm, hv) = self.portable_ty_contains_map_or_var(m, args, depth + 1);
+                    any_map |= hm;
+                    any_var |= hv;
+                }
+                (any_map, any_var || any_map)
+            }
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.portable_ty_contains_map_or_var(ty, args, depth + 1)
+            }
+            PortableTypeExpr::Named(n, sub_args) => {
+                if n == "Map" {
+                    let has_var = sub_args
+                        .get(1)
+                        .map(|v| self.portable_ty_contains_map_or_var(v, args, depth + 1).1)
+                        .unwrap_or(true);
+                    return (true, has_var);
+                }
+                match self.lookup_canonical_type_def(n) {
+                    Some(super::TypeDef::Alias { target, .. }) => {
+                        let (hm, hv) =
+                            self.portable_ty_contains_map_or_var(target, &[], depth + 1);
+                        (hm, hv || hm || !sub_args.is_empty())
+                    }
+                    Some(super::TypeDef::Contract { base, .. }) => {
+                        let (hm, hv) = self.portable_ty_contains_map_or_var(base, &[], depth + 1);
+                        (hm, hv || hm || !sub_args.is_empty())
+                    }
+                    _ => (false, false),
+                }
+            }
+            _ => (false, false),
+        }
+    }
+
+    pub(super) fn ty_contains_map_or_var(&self, ty: &Ty, depth: usize) -> (bool, bool) {
+        if depth > 32 {
+            return (true, true);
+        }
+        match self.resolve_ty(ty) {
+            Ty::Map(_, v) => {
+                let (_, has_var) = self.ty_contains_map_or_var(&v, depth + 1);
+                (true, has_var)
+            }
+            Ty::Var(_) | Ty::Skolem(_, _) | Ty::Neg(_) => (false, true),
+            Ty::Union(ms) => {
+                let mut any_map = false;
+                let mut any_var = false;
+                for m in &ms {
+                    let (hm, hv) = self.ty_contains_map_or_var(m, depth + 1);
+                    any_map |= hm;
+                    any_var |= hv;
+                }
+                (any_map, any_var)
+            }
+            Ty::Intersection(ms) => {
+                let mut any_map = false;
+                let mut any_var = false;
+                for m in &ms {
+                    let (hm, hv) = self.ty_contains_map_or_var(m, depth + 1);
+                    any_map |= hm;
+                    any_var |= hv;
+                }
+                (any_map, any_var || any_map)
+            }
+            Ty::Named(ref n, ref args) => match self.lookup_canonical_type_def(n) {
+                Some(super::TypeDef::Alias { target, .. }) => {
+                    let (hm, hv) = self.portable_ty_contains_map_or_var(target, args, depth + 1);
+                    (hm, hv || hm)
+                }
+                Some(super::TypeDef::Contract { base, .. }) => {
+                    let (hm, hv) = self.portable_ty_contains_map_or_var(base, args, depth + 1);
+                    (hm, hv || hm)
+                }
+                _ => (false, false),
+            },
+            _ => (false, false),
+        }
+    }
+
+    fn deep_merge_val_ty(
+        &self,
+        base_v: &Ty,
+        ov_v: &Ty,
+        depth: usize,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let b = self.resolve_ty(base_v);
+        let o = self.resolve_ty(ov_v);
+        let (b_has_map, _) = self.ty_contains_map_or_var(&b, 0);
+        let (o_has_map, _) = self.ty_contains_map_or_var(&o, 0);
+        if !b_has_map && !o_has_map {
+            return Ok(self.widen_ty_with(b, o));
+        }
+        let split_maps = |t: Ty| -> (Vec<(Ty, Ty)>, Vec<Ty>) {
+            let mut maps = Vec::new();
+            let mut others = Vec::new();
+            match t {
+                Ty::Map(k, v) => maps.push((self.resolve_ty(&k), self.resolve_ty(&v))),
+                Ty::Union(ms) => {
+                    for m in ms {
+                        match self.resolve_ty(&m) {
+                            Ty::Map(k, v) => maps.push((self.resolve_ty(&k), self.resolve_ty(&v))),
+                            other => others.push(other),
+                        }
+                    }
+                }
+                other => others.push(other),
+            }
+            (maps, others)
+        };
+        let (b_maps, b_others) = split_maps(b.clone());
+        let (o_maps, o_others) = split_maps(o.clone());
+        if b_maps.is_empty() || o_maps.is_empty() {
+            return Ok(self.widen_ty_with(b, o));
+        }
+        if depth >= 32 {
+            return Err(Syntax::error(
+                "Nested map type depth in `deep-merge` exceeded static depth limit (32)",
+                span,
+            ));
+        }
+        let mut members: Vec<Ty> = Vec::new();
+        for (bk, bv) in &b_maps {
+            for (ok, ov) in &o_maps {
+                let mk = self.widen_ty_with(bk.clone(), ok.clone());
+                let mv = self.deep_merge_val_ty(bv, ov, depth + 1, span)?;
+                members.push(Ty::Map(Box::new(mk), Box::new(mv)));
+            }
+        }
+        for (bk, bv) in b_maps {
+            members.push(Ty::Map(Box::new(bk), Box::new(bv)));
+        }
+        for (ok, ov) in o_maps {
+            members.push(Ty::Map(Box::new(ok), Box::new(ov)));
+        }
+        members.extend(b_others);
+        members.extend(o_others);
+        let mut collapsed_maps: Vec<(Ty, Vec<Ty>)> = Vec::new();
+        let mut non_maps: Vec<Ty> = Vec::new();
+        for m in members {
+            match m {
+                Ty::Map(k, v) => {
+                    if let Some((_, vs)) = collapsed_maps.iter_mut().find(|(ek, _)| ek == &*k) {
+                        vs.push(*v);
+                    } else {
+                        collapsed_maps.push((*k, vec![*v]));
+                    }
+                }
+                other => non_maps.push(other),
+            }
+        }
+        let mut out: Vec<Ty> = Vec::with_capacity(collapsed_maps.len() + non_maps.len());
+        for (k, vs) in collapsed_maps {
+            out.push(Ty::Map(Box::new(k), Box::new(Ty::union(vs))));
+        }
+        out.extend(non_maps);
+        Ok(Ty::union(out))
+    }
+
     #[inline(never)]
     fn try_infer_std_map_path_call(
         &mut self,
@@ -2029,7 +2236,7 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Option<Ty>, Syntax> {
-        // 1. `map-get-in path coll`
+        // 1. `map-get-in` / `get-in` path coll
         if let SST::Base(Base::Call(callee, path_expr)) = &fun.item {
             if self.classify_std_map_path_callee(callee) == Some(1) {
                 let path_ty = self.infer(path_expr, eff)?;
@@ -2047,6 +2254,52 @@ impl Unifier {
                 let (map_key, leaf_ty) = self.peel_nested_map_value(&coll_ty, path_len, &arg.span)?;
                 self.unify(&key_elem, &map_key, &path_expr.span)?;
                 return Ok(Some(self.option_ty(leaf_ty)));
+            }
+
+            // 4. `deep-merge override base`
+            if self.classify_std_map_path_callee(callee) == Some(4) {
+                let ov_ty = self.infer(path_expr, eff)?;
+                let base_ty = self.infer(arg, eff)?;
+                let k_ov = self.fresh_ty_var(VarKind::Any);
+                let v_ov = self.fresh_ty_var(VarKind::Any);
+                self.unify(
+                    &ov_ty,
+                    &Ty::Map(Box::new(k_ov.clone()), Box::new(v_ov.clone())),
+                    &path_expr.span,
+                )?;
+                let k_base = self.fresh_ty_var(VarKind::Any);
+                let v_base = self.fresh_ty_var(VarKind::Any);
+                self.unify(
+                    &base_ty,
+                    &Ty::Map(Box::new(k_base.clone()), Box::new(v_base.clone())),
+                    &arg.span,
+                )?;
+                self.unify(&k_ov, &k_base, span)?;
+                let key_ty = self.resolve_ty(&k_base);
+                let is_map_empty = |e: &SST| {
+                    matches!(
+                        e,
+                        SST::Base(Base::Call(f, _))
+                            if matches!(f.item, SST::Base(Base::Builtin(Builtin::MapEmpty)))
+                    )
+                };
+                let merged_val = if is_map_empty(&arg.item) {
+                    self.resolve_ty(&v_ov)
+                } else if is_map_empty(&path_expr.item) {
+                    self.resolve_ty(&v_base)
+                } else {
+                    let (_, b_has_var) = self.ty_contains_map_or_var(&v_base, 0);
+                    let (_, o_has_var) = self.ty_contains_map_or_var(&v_ov, 0);
+                    if b_has_var || o_has_var {
+                        let closed_v = self.fresh_ty_var(VarKind::DeepMergeClosed);
+                        self.unify(&v_base, &closed_v, &arg.span)?;
+                        self.unify(&v_ov, &closed_v, &path_expr.span)?;
+                        self.resolve_ty(&closed_v)
+                    } else {
+                        self.deep_merge_val_ty(&v_base, &v_ov, 0, span)?
+                    }
+                };
+                return Ok(Some(Ty::Map(Box::new(key_ty), Box::new(merged_val))));
             }
         }
 

@@ -20,7 +20,7 @@ Frozen across `1.x`:
 
 Following Isaac Clayton's Passerine minimalism, KikkoScript keeps its core standard library intentionally lean:
 - **`prelude.kk`**: Frozen signatures and zero-`mut` purity across `1.x`, including static `trait To-String` (`to-string`, backing `"${expr}"` interpolation, `std.io`, and `std.fmt`) and universal bounded DAG-safe `inspect :: a -> String`. Additive functions may appear in minor `1.x` releases, subject to shadowing immunity in user modules; existing names and curried data-last parameter orders will not change incompatibly.
-- **Lazy `std` modules (16 modules: `std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`)**: Individually compiled and cached on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
+- **Lazy `std` modules (17 modules: `std.concurrency`, `std.supervisor`, `std.json`, `std.fmt`, `std.pred`, `std.spec`, `std.par`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`, `std.net`, `std.grammar`, `std.map`, `std.stream`, `std.ord`)**: Individually compiled and cached on demand when referenced. Existing exports and return shapes (`Ok`/`Err`, `Some`/`None`) remain backwards-compatible across `1.x`.
 - **Higher-level libraries**: Domain packages (HTTP, CSV, SQL, OS/hardware policy schemas) live outside core `kikkoscript` as Rust `HostModule` / `#[derive(Effect)]` adapters or commit-pinned `umibudo` packages.
 
 ## 4. Rust FFI and SemVer Policy

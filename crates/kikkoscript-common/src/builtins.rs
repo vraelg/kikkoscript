@@ -138,6 +138,7 @@ define_builtins! {
     MapAssocIn => ("__map-assoc-in", 3, CompilerInternal),
     MapDissoc => ("map-dissoc", 2, Public),
     MapMerge => ("map-merge", 2, Public),
+    MapDeepMerge => ("__map-deep-merge", 2, CompilerInternal),
     MapHas => ("map-has", 2, Public),
     MapCount => ("map-count", 1, Public),
     MapKeys => ("map-keys", 1, Public),

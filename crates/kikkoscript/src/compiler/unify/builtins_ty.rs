@@ -88,6 +88,12 @@ impl Unifier {
                 let map_ty = Ty::Map(Box::new(k), Box::new(v));
                 curried_fn(self, vec![map_ty.clone(), map_ty.clone()], map_ty, None)
             }
+            Builtin::MapDeepMerge => {
+                let k = self.fresh_ty_var(VarKind::Any);
+                let v = self.fresh_ty_var(VarKind::DeepMergeClosed);
+                let map_ty = Ty::Map(Box::new(k), Box::new(v));
+                curried_fn(self, vec![map_ty.clone(), map_ty.clone()], map_ty, None)
+            }
             Builtin::MapHas => {
                 let k = self.fresh_ty_var(VarKind::Any);
                 let v = self.fresh_ty_var(VarKind::Any);

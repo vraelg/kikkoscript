@@ -62,5 +62,20 @@ std = mod do
             cur = option-or fallback (__map-get-in path coll)
             __map-assoc-in path (transform cur) coll
         end
+
+        ;;; Short alias for `map-get-in` (also available directly in the prelude).
+        get-in = path coll -> __map-get-in path coll
+
+        ;;; Short alias for `map-assoc-in` (also available directly in the prelude).
+        assoc-in = path val coll -> __map-assoc-in path val coll
+
+        ;;; Short alias for `map-update-in` (also available directly in the prelude).
+        update-in = path fallback transform coll -> do
+            cur = option-or fallback (__map-get-in path coll)
+            __map-assoc-in path (transform cur) coll
+        end
+
+        ;;; Recursively merges nested persistent maps (`base |> deep-merge override`).
+        deep-merge = override base -> __map-deep-merge override base
     end
 end

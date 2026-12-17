@@ -242,6 +242,144 @@ impl Fiber {
                 }
                 Ok(Data::Map(left))
             }
+            Builtin::MapDeepMerge => {
+                const MAX_DEEP_MERGE_DEPTH: usize = 256;
+                let (ov_data, base_data) = expect_tuple2(span, arg, "deep-merge")?;
+                let base_map = expect_map(span, base_data, "deep-merge")?;
+                let ov_map = expect_map(span, ov_data, "deep-merge")?;
+                if ov_map.is_empty() {
+                    return Ok(Data::Map(base_map));
+                }
+                let entry_bytes = core::mem::size_of::<Data>() * 2 + 24;
+                let drain_entries = |m: SharedMap| -> Vec<(Data, Data)> {
+                    let mut entries: Vec<(Data, Data)> = if m.strong_count() == 1 {
+                        m.into_btree_map().into_iter().collect()
+                    } else {
+                        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    };
+                    entries.reverse();
+                    entries
+                };
+                let mut pending_work: usize = ov_map.len();
+                let flush_work = |fiber: &mut Fiber, acc: &mut usize| -> Result<(), Trace> {
+                    if *acc >= 64 {
+                        let chunk = *acc - (*acc % 64);
+                        *acc %= 64;
+                        fiber.charge_work_steps(chunk)?;
+                    }
+                    Ok(())
+                };
+                flush_work(self, &mut pending_work)?;
+                if ov_map.strong_count() > 1 {
+                    self.charge_bytes(ov_map.len().saturating_mul(entry_bytes))?;
+                }
+                struct DeepMergeFrame {
+                    base: SharedMap,
+                    pending: Vec<(Data, Data)>,
+                    parent_key: Option<Data>,
+                }
+                let mut stack = vec![DeepMergeFrame {
+                    base: base_map,
+                    pending: drain_entries(ov_map),
+                    parent_key: None,
+                }];
+                loop {
+                    let next_item = stack.last_mut().unwrap().pending.pop();
+                    match next_item {
+                        Some((k, ov_val)) => {
+                            let base_len = stack.last().unwrap().base.len();
+                            pending_work = pending_work.saturating_add(1);
+                            flush_work(self, &mut pending_work)?;
+                            self.charge_collection_key(&k, base_len)?;
+                            let both_maps = matches!(
+                                (stack.last().unwrap().base.get(&k), &ov_val),
+                                (Some(Data::Map(_)), Data::Map(_))
+                            );
+                            if both_maps {
+                                if stack.len() >= MAX_DEEP_MERGE_DEPTH {
+                                    return Err(type_err(
+                                        span,
+                                        &format!(
+                                            "`deep-merge` exceeded maximum nesting depth ({})",
+                                            MAX_DEEP_MERGE_DEPTH
+                                        ),
+                                    ));
+                                }
+                                let sub_ov = match ov_val {
+                                    Data::Map(m) => m,
+                                    _ => unreachable!(),
+                                };
+                                if sub_ov.is_empty() {
+                                    continue;
+                                }
+                                let cur_frame = stack.last_mut().unwrap();
+                                // Extract `sub_base` cleanly: when `cur_frame.base` is uniquely
+                                // owned, removing `k` preserves refcount == 1 for in-place CoW.
+                                let sub_base = if cur_frame.base.strong_count() == 1 {
+                                    match cur_frame.base.make_mut().remove(&k) {
+                                        Some(Data::Map(m)) => m,
+                                        _ => unreachable!(),
+                                    }
+                                } else {
+                                    match cur_frame.base.get(&k) {
+                                        Some(Data::Map(m)) => m.clone(),
+                                        _ => unreachable!(),
+                                    }
+                                };
+                                pending_work = pending_work.saturating_add(sub_ov.len());
+                                flush_work(self, &mut pending_work)?;
+                                if sub_ov.strong_count() > 1 {
+                                    self.charge_bytes(sub_ov.len().saturating_mul(entry_bytes))?;
+                                }
+                                stack.push(DeepMergeFrame {
+                                    base: sub_base,
+                                    pending: drain_entries(sub_ov),
+                                    parent_key: Some(k),
+                                });
+                            } else {
+                                let cur_frame = stack.last_mut().unwrap();
+                                let needed = if cur_frame.base.strong_count() == 1 {
+                                    entry_bytes
+                                } else {
+                                    pending_work =
+                                        pending_work.saturating_add(cur_frame.base.len());
+                                    flush_work(self, &mut pending_work)?;
+                                    cur_frame
+                                        .base
+                                        .len()
+                                        .saturating_add(1)
+                                        .saturating_mul(entry_bytes)
+                                };
+                                self.charge_bytes(needed)?;
+                                cur_frame.base.make_mut().insert(k, ov_val);
+                            }
+                        }
+                        None => {
+                            let done = stack.pop().unwrap();
+                            match done.parent_key {
+                                Some(pk) => {
+                                    let parent = stack.last_mut().unwrap();
+                                    let needed = if parent.base.strong_count() == 1 {
+                                        entry_bytes
+                                    } else {
+                                        pending_work =
+                                            pending_work.saturating_add(parent.base.len());
+                                        flush_work(self, &mut pending_work)?;
+                                        parent
+                                            .base
+                                            .len()
+                                            .saturating_add(1)
+                                            .saturating_mul(entry_bytes)
+                                    };
+                                    self.charge_bytes(needed)?;
+                                    parent.base.make_mut().insert(pk, Data::Map(done.base));
+                                }
+                                None => return Ok(Data::Map(done.base)),
+                            }
+                        }
+                    }
+                }
+            }
             Builtin::MapHas => {
                 let (key, m_data) = expect_tuple2(span, arg, "map-has")?;
                 let m = expect_map(span, m_data, "map-has")?;

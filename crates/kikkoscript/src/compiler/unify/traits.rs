@@ -993,6 +993,8 @@ impl Unifier {
 
         let allow_abstract = !is_top_level && explicit_bounds.is_none();
 
+        self.improve_wanted_slice(&wanted)?;
+
         for wc in wanted {
             let target = self.resolve_ty(&wc.ty);
             if let Some(dict) = self.solve_constraint_reducing(
@@ -1404,7 +1406,7 @@ impl Unifier {
         lhs_ty: &Ty,
         rhs_ty: &Ty,
         eff: &EffectRow,
-        lhs_span: &Span,
+        _lhs_span: &Span,
         span: &Span,
     ) -> Result<bool, Syntax> {
         let accepts_def = self.traits.trait_defs.get("Accepts").cloned();
@@ -1422,7 +1424,7 @@ impl Unifier {
             .map(|td| td.has_effect_param)
             .unwrap_or(true);
 
-        let pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
+        let mut pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
         let mut val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
 
         // 1. Check local `GivenDict`s (`Accepts p v => ...`) first.
@@ -1451,47 +1453,15 @@ impl Unifier {
             return Ok(true);
         }
 
-        // 2. If `pat` is concrete and `val` is an unbound `Ty::Var`, check for a
-        //    unique matching `impl Accepts for (PatTmpl, ValTmpl)` and improve `val`.
-        if !matches!(pat, Ty::Var(_)) && matches!(val, Ty::Var(_)) {
-            let mut candidates: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
-            for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
-                if imp.trait_name != "Accepts" {
-                    continue;
-                }
-                let Ty::Tuple(ref tmpl_elems) = imp.target_template else {
-                    continue;
-                };
-                if tmpl_elems.len() != 2 {
-                    continue;
-                }
-                if let Some(partial_binds) =
-                    self.match_impl_partial(&tmpl_elems[0], imp.param_count, &pat)
-                {
-                    candidates.push((idx, partial_binds));
-                }
-            }
-            if candidates.len() == 1 {
-                let (idx, partial_binds) = candidates.pop().unwrap();
-                let val_tmpl = match &self.traits.impl_defs[idx].target_template {
-                    Ty::Tuple(elems) => elems[1].clone(),
-                    _ => unreachable!(),
-                };
-                let mut subst: HashMap<TyVarId, Ty> = HashMap::new();
-                for (i, b) in partial_binds.into_iter().enumerate() {
-                    subst.insert(
-                        TyVarId(i),
-                        b.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)),
-                    );
-                }
-                let mut budget = super::MAX_RESOLVE_NODES;
-                if let Ok(expected_val) =
-                    self.apply_subst(&val_tmpl, &subst, &HashMap::new(), &mut budget)
-                {
-                    self.unify(lhs_ty, &expected_val, lhs_span)?;
-                    val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
-                }
-            }
+        // 2. If `(pat, val)` contains any unbound `Ty::Var` and at least one
+        //    side has a concrete outer constructor (e.g. `Spec (Option Int)` vs
+        //    `Option ?a`, `Regex` vs `?x`, or `Spec (Option ?a)` vs `Option Int`),
+        //    check for a strictly unique matching `impl Accepts` and unify its
+        //    instantiated template with `(pat, val)`.
+        let target_pre = Ty::Tuple(vec![pat.clone(), val.clone()]);
+        if self.try_improve_unique_multi_param_impl("Accepts", &target_pre, span)? {
+            pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
+            val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
         }
 
         // 3. Check whether any in-scope `impl Accepts` matches `(pat, val)`.
@@ -2048,10 +2018,12 @@ impl Unifier {
                 | (Ty::Keyword, Ty::Keyword)
                 | (Ty::Bytes, Ty::Bytes)
                 | (Ty::FloatArray, Ty::FloatArray)
-                | (Ty::Regex, Ty::Regex) => true,
-                (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
-                    go(u, a, b, bindings, eff_bindings)
-                }
+                | (Ty::Regex, Ty::Regex)
+                | (Ty::Never, Ty::Never) => true,
+                (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
+                (Ty::List(a), Ty::List(b))
+                | (Ty::Set(a), Ty::Set(b))
+                | (Ty::Neg(a), Ty::Neg(b)) => go(u, a, b, bindings, eff_bindings),
                 (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
                     go(u, k1, k2, bindings, eff_bindings) && go(u, v1, v2, bindings, eff_bindings)
                 }
@@ -2059,6 +2031,12 @@ impl Unifier {
                     .iter()
                     .zip(ys.iter())
                     .all(|(x, y)| go(u, x, y, bindings, eff_bindings)),
+                (Ty::Union(xs), Ty::Union(ys)) => {
+                    match_unordered_set(u, xs, ys, true, bindings, eff_bindings)
+                }
+                (Ty::Intersection(xs), Ty::Intersection(ys)) => {
+                    match_unordered_set(u, xs, ys, false, bindings, eff_bindings)
+                }
                 (Ty::Named(n1, a1), Ty::Named(n2, a2))
                     if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
                 {
@@ -2066,7 +2044,7 @@ impl Unifier {
                         .zip(a2.iter())
                         .all(|(x, y)| go(u, x, y, bindings, eff_bindings))
                 }
-                (Ty::Record(r1), Ty::Record(r2)) => {
+                (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
                     let (f1, t1) = r1.flatten();
                     let (f2, t2) = r2.flatten();
                     if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
@@ -2113,80 +2091,342 @@ impl Unifier {
             }
         }
 
+        fn match_unordered_set(
+            u: &Unifier,
+            xs: &[Ty],
+            ys: &[Ty],
+            is_union: bool,
+            bindings: &mut [Option<Ty>],
+            eff_bindings: &mut [Option<EffectRow>],
+        ) -> bool {
+            if xs.len() > 8 || ys.len() > 8 {
+                return xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys.iter())
+                        .all(|(x, y)| go(u, x, y, bindings, eff_bindings));
+            }
+            let mut fixed_xs: Vec<&Ty> = Vec::new();
+            let mut unbound_vars: Vec<usize> = Vec::new();
+            for x in xs {
+                if let Ty::Var(id) = x {
+                    if id.0 < bindings.len() && bindings[id.0].is_none() {
+                        unbound_vars.push(id.0);
+                        continue;
+                    }
+                }
+                fixed_xs.push(x);
+            }
+            if fixed_xs.len() > ys.len() {
+                return false;
+            }
+            if unbound_vars.is_empty() && fixed_xs.len() != ys.len() {
+                return false;
+            }
+            let mut used = [false; 8];
+            let mut budget = 512usize;
+            #[allow(clippy::too_many_arguments)]
+            fn bt(
+                u: &Unifier,
+                fi: usize,
+                fixed_xs: &[&Ty],
+                ys: &[Ty],
+                used: &mut [bool; 8],
+                unbound_vars: &[usize],
+                is_union: bool,
+                bindings: &mut [Option<Ty>],
+                eff_bindings: &mut [Option<EffectRow>],
+                budget: &mut usize,
+            ) -> bool {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                if fi == fixed_xs.len() {
+                    let leftover: Vec<Ty> = ys
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| !used[*j])
+                        .map(|(_, y)| y.clone())
+                        .collect();
+                    match unbound_vars.len() {
+                        0 => return leftover.is_empty(),
+                        1 => {
+                            if leftover.is_empty() {
+                                return false;
+                            }
+                            let combined = if leftover.len() == 1 {
+                                leftover.into_iter().next().unwrap()
+                            } else if is_union {
+                                Ty::union(leftover)
+                            } else {
+                                Ty::intersection(leftover)
+                            };
+                            let id = unbound_vars[0];
+                            if let Some(prev) = &bindings[id] {
+                                return u.tys_match_nominal(prev, &combined);
+                            }
+                            bindings[id] = Some(combined);
+                            return true;
+                        }
+                        n => {
+                            if leftover.len() != n {
+                                return false;
+                            }
+                            for (&id, y) in unbound_vars.iter().zip(leftover) {
+                                if let Some(prev) = &bindings[id] {
+                                    if !u.tys_match_nominal(prev, &y) {
+                                        return false;
+                                    }
+                                } else {
+                                    bindings[id] = Some(y);
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                }
+                let saved_b = bindings.to_vec();
+                let saved_e = eff_bindings.to_vec();
+                for j in 0..ys.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    if go(u, fixed_xs[fi], &ys[j], bindings, eff_bindings) {
+                        used[j] = true;
+                        if bt(
+                            u,
+                            fi + 1,
+                            fixed_xs,
+                            ys,
+                            used,
+                            unbound_vars,
+                            is_union,
+                            bindings,
+                            eff_bindings,
+                            budget,
+                        ) {
+                            return true;
+                        }
+                        used[j] = false;
+                    }
+                    bindings.clone_from_slice(&saved_b);
+                    eff_bindings.clone_from_slice(&saved_e);
+                }
+                false
+            }
+            bt(
+                u,
+                0,
+                &fixed_xs,
+                ys,
+                &mut used,
+                &unbound_vars,
+                is_union,
+                bindings,
+                eff_bindings,
+                &mut budget,
+            )
+        }
+
         if !go(self, template, target, &mut bindings, &mut eff_bindings) {
             return None;
         }
         let ty_vec: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<_>>>()?;
         Some((ty_vec, eff_bindings))
     }
-    /// Partial template match for one component of a multi-parameter `impl` target
-    /// (allows unreferenced parameters from other components to stay `None`).
-    fn match_impl_partial(
-        &self,
+
+    /// Instantiates an `impl` target template using fresh type/effect variables
+    /// directly (without calling `prune_ty`, so template parameter indices
+    /// `0..param_count` never alias live solver `TyVarId`s).
+    fn instantiate_impl_template(
+        &mut self,
         template: &Ty,
         param_count: usize,
-        target: &Ty,
-    ) -> Option<Vec<Option<Ty>>> {
-        let mut bindings: Vec<Option<Ty>> = vec![None; param_count];
-        fn go(u: &Unifier, tmpl: &Ty, target: &Ty, bindings: &mut [Option<Ty>]) -> bool {
-            match (tmpl, target) {
-                (Ty::Var(id), actual) if id.0 < bindings.len() => match &bindings[id.0] {
-                    Some(prev) => u.tys_match_nominal(prev, actual),
-                    None => {
-                        bindings[id.0] = Some(actual.clone());
-                        true
-                    }
+        eff_param_count: usize,
+    ) -> Ty {
+        let fresh_tys: Vec<Ty> = (0..param_count)
+            .map(|_| self.fresh_ty_var(VarKind::Any))
+            .collect();
+        let fresh_effs: Vec<EffectRow> = (0..eff_param_count)
+            .map(|_| self.fresh_effect_row())
+            .collect();
+
+        fn subst_eff(row: &EffectRow, fresh_effs: &[EffectRow]) -> EffectRow {
+            match row {
+                EffectRow::Empty => EffectRow::Empty,
+                EffectRow::Var(rv) if rv.0 < fresh_effs.len() => fresh_effs[rv.0].clone(),
+                EffectRow::Var(rv) => EffectRow::Var(*rv),
+                EffectRow::Extend { tag, tail } => EffectRow::Extend {
+                    tag: tag.clone(),
+                    tail: Box::new(subst_eff(tail, fresh_effs)),
                 },
-                (Ty::Unit, Ty::Unit)
-                | (Ty::Int, Ty::Int)
-                | (Ty::Float, Ty::Float)
-                | (Ty::Rat, Ty::Rat)
-                | (Ty::Bool, Ty::Bool)
-                | (Ty::String, Ty::String)
-                | (Ty::Keyword, Ty::Keyword)
-                | (Ty::Bytes, Ty::Bytes)
-                | (Ty::FloatArray, Ty::FloatArray)
-                | (Ty::Regex, Ty::Regex) => true,
-                (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => go(u, a, b, bindings),
-                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                    go(u, k1, k2, bindings) && go(u, v1, v2, bindings)
-                }
-                (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-                    xs.iter().zip(ys.iter()).all(|(x, y)| go(u, x, y, bindings))
-                }
-                (Ty::Named(n1, a1), Ty::Named(n2, a2))
-                    if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
-                {
-                    a1.iter().zip(a2.iter()).all(|(x, y)| go(u, x, y, bindings))
-                }
-                (Ty::Record(r1), Ty::Record(r2)) => {
-                    let (f1, t1) = r1.flatten();
-                    let (f2, t2) = r2.flatten();
-                    if t1.is_none() && (t2.is_some() || f1.len() != f2.len()) {
-                        return false;
-                    }
-                    for (k, v1) in &f1 {
-                        let Some(v2) = f2.get(k) else {
-                            return false;
-                        };
-                        if !go(u, v1, v2, bindings) {
-                            return false;
-                        }
-                    }
-                    true
-                }
-                (
-                    Ty::Function {
-                        arg: a1, ret: r1, ..
-                    },
-                    Ty::Function {
-                        arg: a2, ret: r2, ..
-                    },
-                ) => go(u, a1, a2, bindings) && go(u, r1, r2, bindings),
-                _ => false,
             }
         }
-        go(self, template, target, &mut bindings).then_some(bindings)
+
+        fn subst_field_row(
+            row: &FieldRow,
+            fresh_tys: &[Ty],
+            fresh_effs: &[EffectRow],
+        ) -> FieldRow {
+            let (fields, tail) = row.flatten();
+            let mapped: BTreeMap<String, Ty> = fields
+                .into_iter()
+                .map(|(k, v)| (k, subst_ty(&v, fresh_tys, fresh_effs)))
+                .collect();
+            FieldRow::from_fields(mapped, tail)
+        }
+
+        fn subst_ty(ty: &Ty, fresh_tys: &[Ty], fresh_effs: &[EffectRow]) -> Ty {
+            match ty {
+                Ty::Var(id) if id.0 < fresh_tys.len() => fresh_tys[id.0].clone(),
+                Ty::Tuple(xs) => Ty::Tuple(
+                    xs.iter()
+                        .map(|x| subst_ty(x, fresh_tys, fresh_effs))
+                        .collect(),
+                ),
+                Ty::Union(xs) => Ty::union(
+                    xs.iter()
+                        .map(|x| subst_ty(x, fresh_tys, fresh_effs))
+                        .collect(),
+                ),
+                Ty::Intersection(xs) => Ty::intersection(
+                    xs.iter()
+                        .map(|x| subst_ty(x, fresh_tys, fresh_effs))
+                        .collect(),
+                ),
+                Ty::Neg(e) => Ty::neg(subst_ty(e, fresh_tys, fresh_effs)),
+                Ty::List(e) => Ty::List(Box::new(subst_ty(e, fresh_tys, fresh_effs))),
+                Ty::Set(e) => Ty::Set(Box::new(subst_ty(e, fresh_tys, fresh_effs))),
+                Ty::Map(k, v) => Ty::Map(
+                    Box::new(subst_ty(k, fresh_tys, fresh_effs)),
+                    Box::new(subst_ty(v, fresh_tys, fresh_effs)),
+                ),
+                Ty::Named(n, args) => Ty::Named(
+                    n.clone(),
+                    args.iter()
+                        .map(|x| subst_ty(x, fresh_tys, fresh_effs))
+                        .collect(),
+                ),
+                Ty::Record(r) => Ty::Record(subst_field_row(r, fresh_tys, fresh_effs)),
+                Ty::Variant(r) => Ty::Variant(subst_field_row(r, fresh_tys, fresh_effs)),
+                Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
+                    tag: tag.clone(),
+                    arg: Box::new(subst_ty(arg, fresh_tys, fresh_effs)),
+                    ret: Box::new(subst_ty(ret, fresh_tys, fresh_effs)),
+                },
+                Ty::Function { arg, ret, effect } => Ty::Function {
+                    arg: Box::new(subst_ty(arg, fresh_tys, fresh_effs)),
+                    ret: Box::new(subst_ty(ret, fresh_tys, fresh_effs)),
+                    effect: subst_eff(effect, fresh_effs),
+                },
+                other => other.clone(),
+            }
+        }
+
+        subst_ty(template, &fresh_tys, &fresh_effs)
+    }
+
+    /// Unique-impl type-variable improvement for multi-parameter traits (e.g.
+    /// `Into (Set ?a, [Int])` or `Accepts (Spec (Option Int), Option ?a)`).
+    /// When `target` is a tuple containing at least one non-var head and at
+    /// least one unbound `Ty::Var`, tests every in-scope `impl` of `trait_name`
+    /// under a rolled-back trail; if a strictly unique `impl` unifies with
+    /// `target`, commits that unification.
+    pub(super) fn try_improve_unique_multi_param_impl(
+        &mut self,
+        trait_name: &str,
+        target: &Ty,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        let resolved = self.resolve_ty(target);
+        let Ty::Tuple(ref elems) = resolved else {
+            return Ok(false);
+        };
+        if elems.len() < 2
+            || !self.ty_has_unbound_var(&resolved)
+            || elems.iter().all(|e| matches!(e, Ty::Var(_)))
+        {
+            return Ok(false);
+        }
+
+        // If any local `GivenDict` for `trait_name` can match `resolved`, defer to
+        // local dictionary resolution rather than eagerly unifying against a global `impl`.
+        let given_count = self.traits.given_dicts.len();
+        for idx in 0..given_count {
+            if self.traits.given_dicts[idx].trait_name != trait_name {
+                continue;
+            }
+            let g_ty = self.resolve_ty(&self.traits.given_dicts[idx].target_ty.clone());
+            let mark = self.begin_trail();
+            let ok = self.unify(&g_ty, &resolved, span).is_ok();
+            self.rollback_trail(mark);
+            if ok {
+                return Ok(false);
+            }
+        }
+
+        let mut matching_idx: Option<usize> = None;
+        let impl_count = self.traits.impl_defs.len();
+        for idx in 0..impl_count {
+            if self.traits.impl_defs[idx].trait_name != trait_name {
+                continue;
+            }
+            let (tmpl, pcount, ecount) = {
+                let imp = &self.traits.impl_defs[idx];
+                (
+                    imp.target_template.clone(),
+                    imp.param_count,
+                    imp.effect_param_count,
+                )
+            };
+            let mark = self.begin_trail();
+            let inst = self.instantiate_impl_template(&tmpl, pcount, ecount);
+            let ok = self.unify(&inst, &resolved, span).is_ok();
+            self.rollback_trail(mark);
+            if ok {
+                if matching_idx.is_some() {
+                    return Ok(false);
+                }
+                matching_idx = Some(idx);
+            }
+        }
+
+        let Some(idx) = matching_idx else {
+            return Ok(false);
+        };
+        let (tmpl, pcount, ecount) = {
+            let imp = &self.traits.impl_defs[idx];
+            (
+                imp.target_template.clone(),
+                imp.param_count,
+                imp.effect_param_count,
+            )
+        };
+        let inst = self.instantiate_impl_template(&tmpl, pcount, ecount);
+        self.unify(&inst, &resolved, span)?;
+        Ok(self.resolve_ty(&resolved) != resolved)
+    }
+
+    /// Runs fixed-point unique-impl improvement over a slice of wanted
+    /// constraints (up to 8 passes so chained `into` pipelines propagate).
+    pub(super) fn improve_wanted_slice(
+        &mut self,
+        wanted: &[WantedConstraint],
+    ) -> Result<(), Syntax> {
+        for _ in 0..8 {
+            let mut any_changed = false;
+            for wc in wanted {
+                let target = self.resolve_ty(&wc.ty);
+                if self.try_improve_unique_multi_param_impl(&wc.trait_name, &target, &wc.span)? {
+                    any_changed = true;
+                }
+            }
+            if !any_changed {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2201,6 +2441,11 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
         match ty {
             Ty::Var(id) if id.0 < limit => Ty::Var(TyVarId(id.0 + offset)),
             Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(|x| shift_vars(x, offset, limit)).collect()),
+            Ty::Union(xs) => Ty::Union(xs.iter().map(|x| shift_vars(x, offset, limit)).collect()),
+            Ty::Intersection(xs) => {
+                Ty::Intersection(xs.iter().map(|x| shift_vars(x, offset, limit)).collect())
+            }
+            Ty::Neg(e) => Ty::Neg(Box::new(shift_vars(e, offset, limit))),
             Ty::List(e) => Ty::List(Box::new(shift_vars(e, offset, limit))),
             Ty::Set(e) => Ty::Set(Box::new(shift_vars(e, offset, limit))),
             Ty::Map(k, v) => Ty::Map(
@@ -2258,8 +2503,10 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
     fn occurs(var: usize, ty: &Ty, subst: &[Option<Ty>]) -> bool {
         match prune(ty, subst) {
             Ty::Var(id) => id.0 == var,
-            Ty::Tuple(xs) => xs.iter().any(|x| occurs(var, x, subst)),
-            Ty::List(e) | Ty::Set(e) => occurs(var, &e, subst),
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                xs.iter().any(|x| occurs(var, x, subst))
+            }
+            Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => occurs(var, &e, subst),
             Ty::Map(k, v) => occurs(var, &k, subst) || occurs(var, &v, subst),
             Ty::Named(_, args) => args.iter().any(|x| occurs(var, x, subst)),
             Ty::Record(r) | Ty::Variant(r) => r.flatten().0.values().any(|v| occurs(var, v, subst)),
@@ -2268,6 +2515,283 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             }
             _ => false,
         }
+    }
+
+    fn flatten_set_members(ty: &Ty, is_union: bool, subst: &[Option<Ty>], out: &mut Vec<Ty>) {
+        let p = prune(ty, subst);
+        match p {
+            Ty::Union(ms) if is_union => {
+                for m in ms {
+                    flatten_set_members(&m, is_union, subst, out);
+                }
+            }
+            Ty::Intersection(ms) if !is_union => {
+                for m in ms {
+                    flatten_set_members(&m, is_union, subst, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    fn unify_unordered_set(xs: &[Ty], ys: &[Ty], is_union: bool, subst: &mut [Option<Ty>]) -> bool {
+        let mut flat_x = Vec::new();
+        for x in xs {
+            flatten_set_members(x, is_union, subst, &mut flat_x);
+        }
+        let mut flat_y = Vec::new();
+        for y in ys {
+            flatten_set_members(y, is_union, subst, &mut flat_y);
+        }
+        let mut x_vars: Vec<usize> = Vec::new();
+        let mut x_conc: Vec<Ty> = Vec::new();
+        for x in flat_x {
+            if let Ty::Var(id) = x {
+                if id.0 < subst.len() {
+                    x_vars.push(id.0);
+                    continue;
+                }
+            }
+            x_conc.push(x);
+        }
+        let mut y_vars: Vec<usize> = Vec::new();
+        let mut y_conc: Vec<Ty> = Vec::new();
+        for y in flat_y {
+            if let Ty::Var(id) = y {
+                if id.0 < subst.len() {
+                    y_vars.push(id.0);
+                    continue;
+                }
+            }
+            y_conc.push(y);
+        }
+        if x_conc.len() > 8 || y_conc.len() > 8 {
+            if !x_vars.is_empty() || !y_vars.is_empty() {
+                return true;
+            }
+            return x_conc.len() == y_conc.len()
+                && x_conc
+                    .iter()
+                    .zip(y_conc.iter())
+                    .all(|(x, y)| unify_pair(x, y, subst));
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn bt_y(
+            yi: usize,
+            x_conc: &[Ty],
+            y_conc: &[Ty],
+            y_matched: &[bool],
+            x_vars: &[usize],
+            y_vars: &[usize],
+            x_leftover: &[Ty],
+            y_leftover: &mut Vec<Ty>,
+            is_union: bool,
+            subst: &mut [Option<Ty>],
+            budget: &mut usize,
+        ) -> bool {
+            if *budget == 0 {
+                // Fail closed (assume overlap) to preserve coherence soundness and cap compile time.
+                return true;
+            }
+            *budget -= 1;
+            if yi == y_conc.len() {
+                let saved = subst.to_vec();
+                if x_vars.len() == 1 && y_vars.is_empty() && !y_leftover.is_empty() {
+                    let combined = if y_leftover.len() == 1 {
+                        y_leftover[0].clone()
+                    } else if is_union {
+                        Ty::union(y_leftover.clone())
+                    } else {
+                        Ty::intersection(y_leftover.clone())
+                    };
+                    if !unify_pair(&Ty::Var(TyVarId(x_vars[0])), &combined, subst) {
+                        subst.clone_from_slice(&saved);
+                        return false;
+                    }
+                }
+                if y_vars.len() == 1 && x_vars.is_empty() && !x_leftover.is_empty() {
+                    let combined = if x_leftover.len() == 1 {
+                        x_leftover[0].clone()
+                    } else if is_union {
+                        Ty::union(x_leftover.to_vec())
+                    } else {
+                        Ty::intersection(x_leftover.to_vec())
+                    };
+                    if !unify_pair(&Ty::Var(TyVarId(y_vars[0])), &combined, subst) {
+                        subst.clone_from_slice(&saved);
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if y_matched[yi] {
+                return bt_y(
+                    yi + 1,
+                    x_conc,
+                    y_conc,
+                    y_matched,
+                    x_vars,
+                    y_vars,
+                    x_leftover,
+                    y_leftover,
+                    is_union,
+                    subst,
+                    budget,
+                );
+            }
+            let saved = subst.to_vec();
+            for x in x_conc {
+                if *budget == 0 {
+                    return true;
+                }
+                if unify_pair(x, &y_conc[yi], subst)
+                    && bt_y(
+                        yi + 1,
+                        x_conc,
+                        y_conc,
+                        y_matched,
+                        x_vars,
+                        y_vars,
+                        x_leftover,
+                        y_leftover,
+                        is_union,
+                        subst,
+                        budget,
+                    )
+                {
+                    return true;
+                }
+                subst.clone_from_slice(&saved);
+            }
+            if !x_vars.is_empty() {
+                y_leftover.push(y_conc[yi].clone());
+                let ok = bt_y(
+                    yi + 1,
+                    x_conc,
+                    y_conc,
+                    y_matched,
+                    x_vars,
+                    y_vars,
+                    x_leftover,
+                    y_leftover,
+                    is_union,
+                    subst,
+                    budget,
+                );
+                y_leftover.pop();
+                if ok {
+                    return true;
+                }
+                subst.clone_from_slice(&saved);
+            }
+            false
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn bt_x(
+            xi: usize,
+            x_conc: &[Ty],
+            y_conc: &[Ty],
+            y_matched: &mut [bool],
+            x_vars: &[usize],
+            y_vars: &[usize],
+            x_leftover: &mut Vec<Ty>,
+            is_union: bool,
+            subst: &mut [Option<Ty>],
+            budget: &mut usize,
+        ) -> bool {
+            if *budget == 0 {
+                // Fail closed (assume overlap) to preserve coherence soundness and cap compile time.
+                return true;
+            }
+            *budget -= 1;
+            if xi == x_conc.len() {
+                let mut y_leftover = Vec::new();
+                return bt_y(
+                    0,
+                    x_conc,
+                    y_conc,
+                    y_matched,
+                    x_vars,
+                    y_vars,
+                    x_leftover,
+                    &mut y_leftover,
+                    is_union,
+                    subst,
+                    budget,
+                );
+            }
+            let saved = subst.to_vec();
+            // Try unmatched `y_conc` entries first so valid bijections succeed immediately.
+            for pass in 0..2 {
+                for yj in 0..y_conc.len() {
+                    if (pass == 0) == y_matched[yj] {
+                        continue;
+                    }
+                    if *budget == 0 {
+                        return true;
+                    }
+                    if unify_pair(&x_conc[xi], &y_conc[yj], subst) {
+                        let prev_m = y_matched[yj];
+                        y_matched[yj] = true;
+                        if bt_x(
+                            xi + 1,
+                            x_conc,
+                            y_conc,
+                            y_matched,
+                            x_vars,
+                            y_vars,
+                            x_leftover,
+                            is_union,
+                            subst,
+                            budget,
+                        ) {
+                            return true;
+                        }
+                        y_matched[yj] = prev_m;
+                    }
+                    subst.clone_from_slice(&saved);
+                }
+            }
+            if !y_vars.is_empty() {
+                x_leftover.push(x_conc[xi].clone());
+                let ok = bt_x(
+                    xi + 1,
+                    x_conc,
+                    y_conc,
+                    y_matched,
+                    x_vars,
+                    y_vars,
+                    x_leftover,
+                    is_union,
+                    subst,
+                    budget,
+                );
+                x_leftover.pop();
+                if ok {
+                    return true;
+                }
+                subst.clone_from_slice(&saved);
+            }
+            false
+        }
+
+        let mut y_matched = vec![false; y_conc.len()];
+        let mut x_leftover = Vec::new();
+        let mut budget = 512usize;
+        bt_x(
+            0,
+            &x_conc,
+            &y_conc,
+            &mut y_matched,
+            &x_vars,
+            &y_vars,
+            &mut x_leftover,
+            is_union,
+            subst,
+            &mut budget,
+        )
     }
 
     fn unify_pair(t1: &Ty, t2: &Ty, subst: &mut [Option<Ty>]) -> bool {
@@ -2298,8 +2822,12 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             | (Ty::Keyword, Ty::Keyword)
             | (Ty::Bytes, Ty::Bytes)
             | (Ty::FloatArray, Ty::FloatArray)
-            | (Ty::Regex, Ty::Regex) => true,
-            (Ty::List(x), Ty::List(y)) | (Ty::Set(x), Ty::Set(y)) => unify_pair(&x, &y, subst),
+            | (Ty::Regex, Ty::Regex)
+            | (Ty::Never, Ty::Never) => true,
+            (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
+            (Ty::List(x), Ty::List(y))
+            | (Ty::Set(x), Ty::Set(y))
+            | (Ty::Neg(x), Ty::Neg(y)) => unify_pair(&x, &y, subst),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
                 unify_pair(&k1, &k2, subst) && unify_pair(&v1, &v2, subst)
             }
@@ -2307,6 +2835,14 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                 .iter()
                 .zip(ys.iter())
                 .all(|(x, y)| unify_pair(x, y, subst)),
+            (Ty::Union(xs), Ty::Union(ys)) => unify_unordered_set(&xs, &ys, true, subst),
+            (Ty::Union(xs), other) => unify_unordered_set(&xs, &[other], true, subst),
+            (other, Ty::Union(ys)) => unify_unordered_set(&[other], &ys, true, subst),
+            (Ty::Intersection(xs), Ty::Intersection(ys)) => {
+                unify_unordered_set(&xs, &ys, false, subst)
+            }
+            (Ty::Intersection(xs), other) => unify_unordered_set(&xs, &[other], false, subst),
+            (other, Ty::Intersection(ys)) => unify_unordered_set(&[other], &ys, false, subst),
             (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
                 .iter()
                 .zip(a2.iter())

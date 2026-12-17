@@ -533,9 +533,10 @@ impl Unifier {
             }
         }
 
+        let top_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+        self.improve_wanted_slice(&top_wanted)?;
         let scheme = self.generalize_checked(&ty, &target.span)?;
         self.default_fractional_vars_above(0);
-        let top_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
         let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
         for (&sym, sch) in &self.scopes.env {
             if !sch.trait_bounds.is_empty() {

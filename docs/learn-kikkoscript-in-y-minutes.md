@@ -127,14 +127,24 @@ mut (lo, hi) = (10, 20)
 (lo, hi) := (hi, lo)
 assert-eq (retries, lo, hi) (1, 20, 10)
 
-; ML-style `if ... then ... else ...` plus prelude helpers (`when`, `unless`, `if-not`)
+; ML-style `if ... then ... else ...` plus prelude macros
+; (`when`, `unless`, `if-not`, `if-let`, `when-match`, `when-pipe`, `some-pipe`, `comment`)
 label = if retries > 0 then 'retried' else 'first-try'
 assert-eq label 'retried'
 assert-eq (if-not (retries == 0) 'has-retries' 'none') 'has-retries'
+assert-eq (if-let n = Some 10 then n + 5 else 0) 15
+assert-eq (when-match Ok v = Ok 7 then v * 2 else 0) 14
+assert-eq (comment do ignored-scratch-code 1 + 'x' end) ()
 when (retries > 0) do
     retries := retries + 1
 end
 assert-eq retries 2
+
+; Short-circuiting optional pipelines (`|?>` and `some-pipe`), conditional pipelines (`when-pipe`),
+; polymorphic `into`, and `tap` (`warn :tap/value`)
+assert-eq ({ :db { :host 'kikko.local' } } |> :db |?> :host) (Some 'kikko.local')
+assert-eq (when-pipe [1, 2, 3, 4] do | true -> filter is-even | true -> map inc end) [3, 5]
+assert-eq ([1, 2, 1] |> into #{}, frequencies [:a, :b, :a]) (#{1, 2}, { :a 2, :b 1 })
 
 ; `do ... end` blocks evaluate statements sequentially and return the final expression
 total = do

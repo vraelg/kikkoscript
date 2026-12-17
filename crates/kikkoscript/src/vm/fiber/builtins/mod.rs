@@ -100,6 +100,7 @@ impl Fiber {
             | Builtin::MapAssocIn
             | Builtin::MapDissoc
             | Builtin::MapMerge
+            | Builtin::MapDeepMerge
             | Builtin::MapHas
             | Builtin::MapCount
             | Builtin::MapKeys

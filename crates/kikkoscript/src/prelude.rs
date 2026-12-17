@@ -106,6 +106,11 @@ pub const STD_FMT_SOURCE: &str = include_str!("std_fmt.kk");
 /// a script references `std.pred` or `Int-Range`.
 pub const STD_PRED_SOURCE: &str = include_str!("std_pred.kk");
 
+/// Source code of KikkoScript's built-in pure-KikkoScript data-driven
+/// specification and validation module (`std.spec`), lazily loaded (together
+/// with `std.pred`) when a script references `std.spec` or spec types.
+pub const STD_SPEC_SOURCE: &str = include_str!("std_spec.kk");
+
 /// Returns a [`Source`] pointing to `<prelude>` containing [`PRELUDE_SOURCE`].
 pub fn prelude_source() -> Arc<Source> {
     Source::builtin_std(PRELUDE_SOURCE, "<prelude>")
@@ -194,13 +199,18 @@ pub fn std_pred_source() -> Arc<Source> {
     Source::builtin_std(STD_PRED_SOURCE, "<std.pred>")
 }
 
+/// Returns a [`Source`] pointing to `<std.spec>` containing [`STD_SPEC_SOURCE`].
+pub fn std_spec_source() -> Arc<Source> {
+    Source::builtin_std(STD_SPEC_SOURCE, "<std.spec>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
 }
 
 /// Individual built-in `std.*` modules, each compiled independently once and
-/// cached in its own slot (16 modules total instead of up to `2^16` combined
+/// cached in its own slot (17 modules total instead of up to `2^17` combined
 /// source strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -221,6 +231,7 @@ pub(crate) enum StdMod {
     Path = 13,
     Fmt = 14,
     Pred = 15,
+    Spec = 16,
 }
 
 impl StdMod {
@@ -242,6 +253,7 @@ impl StdMod {
             StdMod::Path => "path",
             StdMod::Fmt => "fmt",
             StdMod::Pred => "pred",
+            StdMod::Spec => "spec",
         }
     }
 
@@ -263,6 +275,7 @@ impl StdMod {
             StdMod::Path => "std.path",
             StdMod::Fmt => "std.fmt",
             StdMod::Pred => "std.pred",
+            StdMod::Spec => "std.spec",
         }
     }
 
@@ -284,11 +297,12 @@ impl StdMod {
             StdMod::Path => std_path_source(),
             StdMod::Fmt => std_fmt_source(),
             StdMod::Pred => std_pred_source(),
+            StdMod::Spec => std_spec_source(),
         }
     }
 
     /// Returns the requested `std.*` modules in deterministic topological order
-    /// (`Concurrency` before `Supervisor`, `Os` before `Cli`).
+    /// (`Concurrency` before `Supervisor`, `Os` before `Cli`, `Pred` before `Spec`).
     pub(crate) fn from_needs(needs: StdNeeds) -> Vec<StdMod> {
         let needs = needs.with_transitive();
         let mut out = Vec::new();
@@ -340,6 +354,9 @@ impl StdMod {
         if needs.pred {
             out.push(StdMod::Pred);
         }
+        if needs.spec {
+            out.push(StdMod::Spec);
+        }
         out
     }
 }
@@ -363,18 +380,22 @@ pub(crate) struct StdNeeds {
     pub path: bool,
     pub fmt: bool,
     pub pred: bool,
+    pub spec: bool,
 }
 
 impl StdNeeds {
     /// Expands transitive dependencies between `std.*` submodules (for example,
-    /// `std.supervisor` requires `std.concurrency`, and `std.cli` requires
-    /// `std.os` for `Os-Args`).
+    /// `std.supervisor` requires `std.concurrency`, `std.cli` requires
+    /// `std.os` for `Os-Args`, and `std.spec` requires `std.pred` for `Accepts`).
     pub(crate) fn with_transitive(mut self) -> Self {
         if self.supervisor {
             self.concurrency = true;
         }
         if self.cli {
             self.os = true;
+        }
+        if self.spec {
+            self.pred = true;
         }
         self
     }
@@ -396,6 +417,7 @@ impl StdNeeds {
             || self.path
             || self.fmt
             || self.pred
+            || self.spec
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -416,6 +438,7 @@ impl StdNeeds {
             path: self.path && !loaded.path,
             fmt: self.fmt && !loaded.fmt,
             pred: self.pred && !loaded.pred,
+            spec: self.spec && !loaded.spec,
         }
     }
 
@@ -437,10 +460,11 @@ impl StdNeeds {
             path: self.path || other.path,
             fmt: self.fmt || other.fmt,
             pred: self.pred || other.pred,
+            spec: self.spec || other.spec,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 16] {
+    pub(crate) fn singles(self) -> [(bool, Self); 17] {
         [
             (self.concurrency, Self { concurrency: true, ..Self::default() }),
             (self.json, Self { json: true, ..Self::default() }),
@@ -472,6 +496,14 @@ impl StdNeeds {
             (self.path, Self { path: true, ..Self::default() }),
             (self.fmt, Self { fmt: true, ..Self::default() }),
             (self.pred, Self { pred: true, ..Self::default() }),
+            (
+                self.spec,
+                Self {
+                    pred: true,
+                    spec: true,
+                    ..Self::default()
+                },
+            ),
         ]
     }
 
@@ -493,6 +525,7 @@ impl StdNeeds {
             | (u32::from(self.path) << 13)
             | (u32::from(self.fmt) << 14)
             | (u32::from(self.pred) << 15)
+            | (u32::from(self.spec) << 16)
     }
 }
 
@@ -692,6 +725,16 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         .item
         .iter()
         .any(|t| matches!(&t.item, Token::Label(l) if l == "Int-Range"));
+    let uses_spec_type = tokens.item.iter().any(|t| {
+        matches!(
+            &t.item,
+            Token::Label(l)
+                if matches!(
+                    l.as_str(),
+                    "Spec" | "Spec-Problem" | "Spec-Report" | "Keys-Spec"
+                )
+        )
+    });
     StdNeeds {
         concurrency: tokens_reference_std_submod(tokens, "concurrency"),
         json: tokens_reference_std_submod(tokens, "json"),
@@ -709,6 +752,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
         path: tokens_reference_std_submod(tokens, "path"),
         fmt: tokens_reference_std_submod(tokens, "fmt"),
         pred: tokens_reference_std_submod(tokens, "pred") || uses_pred_type,
+        spec: tokens_reference_std_submod(tokens, "spec") || uses_spec_type,
     }
     .with_transitive()
 }
@@ -788,6 +832,9 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if needs.pred {
         sources.push(STD_PRED_SOURCE);
     }
+    if needs.spec {
+        sources.push(STD_SPEC_SOURCE);
+    }
     // Emit `std.map` last so `map = mod do ... end` inside the combined
     // `std = mod do ... end` block never shadows the prelude's list `map`
     // function for sibling stdlib modules compiled in the same block.
@@ -840,7 +887,10 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
         if needs.fmt {
             return std_fmt_source();
         }
-        return std_pred_source();
+        if needs.pred {
+            return std_pred_source();
+        }
+        return std_spec_source();
     }
     let mut prefixes = String::new();
     let mut bodies = String::new();
@@ -1176,6 +1226,7 @@ fn build_std_module(which: StdMod) -> CompiledModule {
     let extra_dep: Option<Arc<CompiledModule>> = match which {
         StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
         StdMod::Cli => Some(cached_std_module(StdMod::Os)),
+        StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
         _ => None,
     };
 
@@ -1209,6 +1260,17 @@ fn build_std_module(which: StdMod) -> CompiledModule {
                     },
                 });
             }
+            StdMod::Spec => {
+                deps.push(DepInput {
+                    param_name: format!("{}std_pred", DEP_PARAM_PREFIX),
+                    interface: &extra.interface,
+                    kind: DepBindingKind::BindNestedAs {
+                        local_name: "pred".to_string(),
+                        field_path: vec!["std".to_string(), "pred".to_string()],
+                        span_source: std_pred_source(),
+                    },
+                });
+            }
             _ => {}
         }
     }
@@ -1228,13 +1290,13 @@ fn build_std_module(which: StdMod) -> CompiledModule {
 
 /// Returns the individually cached [`CompiledModule`] for built-in `which`.
 ///
-/// Under `feature = "std"`, each of the 16 `std.*` modules is compiled at most
+/// Under `feature = "std"`, each of the 17 `std.*` modules is compiled at most
 /// once per process inside its own [`std::sync::OnceLock`].
 pub(crate) fn cached_std_module(which: StdMod) -> Arc<CompiledModule> {
     #[cfg(feature = "std")]
     {
         use std::sync::OnceLock;
-        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 16] = [const { OnceLock::new() }; 16];
+        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 17] = [const { OnceLock::new() }; 17];
         Arc::clone(STD_CACHE[which as usize].get_or_init(|| Arc::new(build_std_module(which))))
     }
     #[cfg(not(feature = "std"))]

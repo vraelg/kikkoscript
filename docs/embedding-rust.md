@@ -17,7 +17,7 @@ fn run_untrusted(script: &str) -> Result<i64, HostError> {
 
 Customize budgets and compiler gates explicitly (or share reusable `Send + Sync` `CompileConfig` and `SandboxConfig` structs across per-request hosts via `Host::with_compile_config` and `Host::with_sandbox_config`):
 - `Host::with_typecheck(true)` (default `true`): run static Hindley-Milner + Castagna + effect-row checking before bytecode execution.
-- `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`, `if-not`) active.
+- `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`, `if-not`, `if-let`, `when-match`, `when-pipe`, `some-pipe`, `comment`) active.
 - `Host::with_step_budget(n)`, `Host::with_max_frames(n)`, `Host::with_memory_budget(bytes)`: enforce deterministic resource bounds.
 
 ## 2. Typed Rust/KikkoScript Values (`#[derive(Inject)]`)

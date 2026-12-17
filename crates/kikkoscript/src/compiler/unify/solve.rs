@@ -575,8 +575,12 @@ impl Unifier {
 
         // Inside the defining module of an `opaque type` alias/contract, allow
         // constrained numeric/sequence operations (`p + 1`, `xs ++ ys`) by
-        // unsealing while keeping unconstrained `VarKind::Any` opaque.
-        if var_kind != VarKind::Any {
+        // unsealing while keeping unconstrained `VarKind::Any` and
+        // `VarKind::DeepMergeClosed` opaque.
+        if matches!(
+            var_kind,
+            VarKind::Seq | VarKind::Numeric | VarKind::Fractional
+        ) {
             if let Ty::Named(ref name, ref args) = target {
                 if let Some(unsealed) = self.unseal_opaque_alias_ty(name, args) {
                     return self.bind_ty_var(var, unsealed, span);
@@ -584,14 +588,21 @@ impl Unifier {
             }
         }
 
-        // Validate constraint kind (`Seq` / `Numeric` / `Fractional`) against concrete type.
-        let target = if var_kind != VarKind::Any {
+        // Validate constraint kind (`Seq` / `Numeric` / `Fractional` / `DeepMergeClosed`)
+        // against concrete type.
+        let target = if matches!(
+            var_kind,
+            VarKind::Seq | VarKind::Numeric | VarKind::Fractional
+        ) {
             self.widen_singleton_or_refinement(&target)
         } else {
             target
         };
         match var_kind {
             VarKind::Any => {}
+            VarKind::DeepMergeClosed => {
+                self.enforce_deep_merge_closed(&target, 0, span)?;
+            }
             VarKind::Fractional => match &target {
                 Ty::Float | Ty::Rat => {}
                 other => {
@@ -654,6 +665,145 @@ impl Unifier {
         self.occurs_and_adjust_ty(var, var_level, &target, span)?;
         self.set_ty_var(var, TyVarState::Link(target));
         Ok(())
+    }
+
+    /// Verifies (and propagates `VarKind::DeepMergeClosed` through nested map
+    /// type variables) that `ty` is closed under recursive `deep-merge` (never a
+    /// union of two or more `Map` types or a sealed alias/skolem that might hide
+    /// a `Map` inside a union).
+    pub(super) fn enforce_deep_merge_closed(
+        &mut self,
+        ty: &Ty,
+        depth: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > 32 {
+            return Err(Syntax::error(
+                "Nested map type depth in `deep-merge` exceeded static depth limit (32)",
+                span,
+            ));
+        }
+        let resolved = self.resolve_ty(ty);
+        match resolved {
+            Ty::Map(_, v) => self.enforce_deep_merge_closed(&v, depth + 1, span),
+            Ty::Var(id) => {
+                if let TyVarState::Unbound { level, kind } = self.arena.ty_vars[id.0] {
+                    let joined = kind.try_join(VarKind::DeepMergeClosed).unwrap_or(kind);
+                    self.set_ty_var(
+                        id,
+                        TyVarState::Unbound {
+                            level,
+                            kind: joined,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Ty::Union(members) => {
+                let mut map_count = 0usize;
+                for m in &members {
+                    let rm = self.resolve_ty(m);
+                    match rm {
+                        Ty::Map(_, _) => {
+                            map_count += 1;
+                            if map_count > 1 {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Type `{}` is not closed under polymorphic `deep-merge` (union contains multiple distinct `Map` types); unify into a single `Map` value type or call `deep-merge` directly on both maps",
+                                        self.resolve_ty(ty)
+                                    ),
+                                    span,
+                                ));
+                            }
+                            self.enforce_deep_merge_closed(&rm, depth + 1, span)?;
+                        }
+                        Ty::Var(_) | Ty::Skolem(_, _) | Ty::Neg(_) => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
+                                    self.resolve_ty(ty)
+                                ),
+                                span,
+                            ));
+                        }
+                        _ => {
+                            let (has_map, has_var) = self.ty_contains_map_or_var(&rm, depth + 1);
+                            if has_map || has_var {
+                                map_count += 1;
+                                if map_count > 1 {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Type `{}` is not closed under polymorphic `deep-merge`",
+                                            self.resolve_ty(ty)
+                                        ),
+                                        span,
+                                    ));
+                                }
+                                self.enforce_deep_merge_closed(&rm, depth + 1, span)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Intersection(members) => {
+                for m in &members {
+                    self.enforce_deep_merge_closed(m, depth + 1, span)?;
+                }
+                Ok(())
+            }
+            Ty::Neg(_) | Ty::Skolem(_, _) => Err(Syntax::error(
+                &format!(
+                    "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
+                    self.resolve_ty(ty)
+                ),
+                span,
+            )),
+            Ty::Named(ref n, ref args) => match self.lookup_canonical_type_def(n).cloned() {
+                Some(super::TypeDef::Alias {
+                    target,
+                    is_opaque,
+                    sealed,
+                    ..
+                }) => {
+                    let resolved_target =
+                        self.resolve_portable_type_expr(&target, args, None, span)?;
+                    if is_opaque && sealed {
+                        let (has_map, has_var) =
+                            self.ty_contains_map_or_var(&resolved_target, depth + 1);
+                        if has_map || has_var {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Sealed opaque type `{}` wraps a `Map` and cannot be deep-merged outside its defining module",
+                                    self.resolve_ty(ty)
+                                ),
+                                span,
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    self.enforce_deep_merge_closed(&resolved_target, depth + 1, span)
+                }
+                Some(super::TypeDef::Contract { base, .. }) => {
+                    let resolved_base =
+                        self.resolve_portable_type_expr(&base, args, None, span)?;
+                    let (has_map, has_var) =
+                        self.ty_contains_map_or_var(&resolved_base, depth + 1);
+                    if has_map || has_var {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Contract type `{}` wraps a `Map` and cannot be deep-merged without re-validating its contract predicate",
+                                self.resolve_ty(ty)
+                            ),
+                            span,
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn occurs_and_adjust_ty(

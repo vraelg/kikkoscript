@@ -197,6 +197,11 @@ fn parse_flat_call_segment(segment: &str) -> Option<CallContext> {
             '{' => depth_c += 1,
             '}' => depth_c = depth_c.saturating_sub(1),
             _ if depth_p == 0 && depth_b == 0 && depth_c == 0 => {
+                if segment[i..].starts_with("|?>") {
+                    start = i + 3;
+                    i += 3;
+                    continue;
+                }
                 if segment[i..].starts_with("|>")
                     || segment[i..].starts_with("->")
                     || segment[i..].starts_with(":=")

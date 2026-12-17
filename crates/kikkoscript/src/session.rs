@@ -247,6 +247,10 @@ pub struct Session {
     /// Names populated by the built-in prelude or lazy `std` modules (excluded
     /// from [`Session::user_bindings`] unless shadowed by user code).
     prelude_names: HashSet<String>,
+    /// Unshadowed names imported directly from `std.map` (`get-in`, `map-get-in`,
+    /// `assoc-in`, `map-assoc-in`, `update-in`, `map-update-in`, `deep-merge`)
+    /// so nested-map path typing persists across REPL prompts.
+    std_map_path_names: HashSet<String>,
     /// Ordered pure single-statement top-level user function definitions
     /// (`f = pat -> ...`) tracked so redefining `f` automatically rebinds
     /// dependent REPL functions without replaying any side effects.
@@ -278,6 +282,7 @@ impl Default for Session {
             env_schemes: HashMap::new(),
             type_history: Vec::new(),
             prelude_names: HashSet::new(),
+            std_map_path_names: HashSet::new(),
             live_fn_defs: Vec::new(),
             rebind_in_progress: false,
             step_budget: None,
@@ -426,6 +431,7 @@ impl Session {
                 path: rec.contains_key("path"),
                 fmt: rec.contains_key("fmt"),
                 pred: rec.contains_key("pred"),
+                spec: rec.contains_key("spec"),
             },
             _ => StdNeeds::default(),
         }
@@ -444,6 +450,7 @@ impl Session {
         self.env_schemes.clear();
         self.type_history.clear();
         self.prelude_names.clear();
+        self.std_map_path_names.clear();
         self.live_fn_defs.clear();
         self.rebind_in_progress = false;
     }
@@ -842,6 +849,7 @@ impl Session {
         // top-level recursive function redefinitions (`f = pat -> ...` or
         // `f: T = pat -> ...`).
         let mut newly_bound: BTreeMap<String, bool> = BTreeMap::new();
+        let mut new_std_map_path_imports: HashSet<String> = HashSet::new();
         let mut top_level_lambda_defs: HashSet<String> = HashSet::new();
         let mut new_adt_ctors: Vec<(String, String)> = Vec::new();
         let mut new_trait_names: Vec<String> = Vec::new();
@@ -864,12 +872,23 @@ impl Session {
                             top_level_lambda_defs.insert(name.clone());
                         }
                     }
-                    collect_pattern_names(&pat.item, &sym_to_name, false, &mut newly_bound);
+                    let mut stmt_bound: BTreeMap<String, bool> = BTreeMap::new();
+                    collect_pattern_names(&pat.item, &sym_to_name, false, &mut stmt_bound);
+                    for (name, is_mut) in stmt_bound {
+                        new_std_map_path_imports.remove(&name);
+                        newly_bound.insert(name, is_mut);
+                    }
                 }
                 AST::Base(Base::DeclareMut(pat, _)) => {
-                    collect_pattern_names(&pat.item, &sym_to_name, true, &mut newly_bound);
+                    let mut stmt_bound: BTreeMap<String, bool> = BTreeMap::new();
+                    collect_pattern_names(&pat.item, &sym_to_name, true, &mut stmt_bound);
+                    for (name, is_mut) in stmt_bound {
+                        new_std_map_path_imports.remove(&name);
+                        newly_bound.insert(name, is_mut);
+                    }
                 }
                 AST::Base(Base::Effect(_, name)) => {
+                    new_std_map_path_imports.remove(name);
                     newly_bound.insert(name.clone(), false);
                 }
                 AST::Base(Base::EffectAlias(_, _)) => {
@@ -878,8 +897,10 @@ impl Session {
                 AST::Base(Base::Trait(decl)) => {
                     introduced_decls = true;
                     prompt_has_traits = true;
+                    new_std_map_path_imports.remove(&decl.name);
                     new_trait_names.push(decl.name.clone());
                     for m in &decl.methods {
+                        new_std_map_path_imports.remove(&m.name);
                         new_trait_names.push(m.name.clone());
                     }
                 }
@@ -908,21 +929,46 @@ impl Session {
                     introduced_decls = true;
                     prompt_has_traits = true;
                 }
-                AST::Base(Base::Use(spec)) => match &spec.items {
-                    UseItems::Whole(local_sym) => {
-                        if let Some(name) = sym_to_name.get(&local_sym.item) {
-                            newly_bound.insert(name.clone(), false);
-                        }
-                    }
-                    UseItems::Named(entries) => {
-                        for (_, local_sym) in entries {
+                AST::Base(Base::Use(spec)) => {
+                    let is_builtin_std_map = self.prelude_names.contains("std")
+                        && !newly_bound.contains_key("std")
+                        && spec.root_name == "std"
+                        && spec.path.len() == 1
+                        && spec.path[0].item == "map";
+                    match &spec.items {
+                        UseItems::Whole(local_sym) => {
                             if let Some(name) = sym_to_name.get(&local_sym.item) {
+                                new_std_map_path_imports.remove(name);
                                 newly_bound.insert(name.clone(), false);
                             }
                         }
+                        UseItems::Named(entries) => {
+                            for (orig_field, local_sym) in entries {
+                                if let Some(name) = sym_to_name.get(&local_sym.item) {
+                                    newly_bound.insert(name.clone(), false);
+                                    if is_builtin_std_map
+                                        && orig_field == name
+                                        && matches!(
+                                            name.as_str(),
+                                            "get-in"
+                                                | "map-get-in"
+                                                | "assoc-in"
+                                                | "map-assoc-in"
+                                                | "update-in"
+                                                | "map-update-in"
+                                                | "deep-merge"
+                                        )
+                                    {
+                                        new_std_map_path_imports.insert(name.clone());
+                                    } else {
+                                        new_std_map_path_imports.remove(name);
+                                    }
+                                }
+                            }
+                        }
+                        UseItems::Wildcard => {}
                     }
-                    UseItems::Wildcard => {}
-                },
+                }
                 _ => {}
             }
         }
@@ -1032,6 +1078,8 @@ impl Session {
 
         let mut wrapper_stmts: Vec<Spanned<AST>> = Vec::new();
         wrapper_stmts.extend(hist_type_decls);
+        let prelude_pat_span =
+            crate::common::Span::point(&crate::prelude::prelude_source(), 0);
         for name in self.values.keys() {
             // Skip pre-loading names redefined as top-level functions or
             // re-injected as static traits/constrained functions.
@@ -1048,7 +1096,14 @@ impl Session {
                 AST::Base(Base::field(env_ref, name.clone())),
                 user_span.clone(),
             );
-            let pat = Spanned::new(Pattern::Symbol(var_sym), user_span.clone());
+            let pat_span = if self.prelude_names.contains(name)
+                || self.std_map_path_names.contains(name)
+            {
+                prelude_pat_span.clone()
+            } else {
+                user_span.clone()
+            };
+            let pat = Spanned::new(Pattern::Symbol(var_sym), pat_span);
             let bind_node = if self.mutable_names.contains(name) {
                 Base::declare_mut(pat, field_read)
             } else {
@@ -1240,6 +1295,11 @@ impl Session {
         let rebound_names: Vec<String> = newly_bound.keys().cloned().collect();
         for (name, is_mut) in newly_bound {
             self.prelude_names.remove(&name);
+            if new_std_map_path_imports.contains(&name) {
+                self.std_map_path_names.insert(name.clone());
+            } else {
+                self.std_map_path_names.remove(&name);
+            }
             self.env_schemes.remove(&name);
             if is_mut {
                 self.mutable_names.insert(name);

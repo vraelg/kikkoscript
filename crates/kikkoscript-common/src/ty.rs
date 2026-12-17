@@ -40,6 +40,9 @@ pub enum VarKind {
     /// Polymorphic decimal literal (`0.1`, `81.0`): `Float` or `Rat`
     /// (defaults to exact `Rat` when unconstrained).
     Fractional,
+    /// Value type closed under recursive `deep-merge` (never a union of
+    /// distinct `Map` types whose runtime merge would escape the static type).
+    DeepMergeClosed,
 }
 
 impl VarKind {
@@ -48,6 +51,7 @@ impl VarKind {
     pub fn try_join(self, other: VarKind) -> Option<VarKind> {
         match (self, other) {
             (VarKind::Any, k) | (k, VarKind::Any) => Some(k),
+            (VarKind::DeepMergeClosed, k) | (k, VarKind::DeepMergeClosed) => Some(k),
             (VarKind::Seq, VarKind::Seq) => Some(VarKind::Seq),
             (VarKind::Seq, VarKind::Numeric | VarKind::Fractional)
             | (VarKind::Numeric | VarKind::Fractional, VarKind::Seq) => None,
@@ -1186,7 +1190,12 @@ impl PrettyPrinter {
         self.ty_order.iter().any(|id| {
             matches!(
                 self.ty_kinds.get(id),
-                Some(VarKind::Seq | VarKind::Numeric | VarKind::Fractional)
+                Some(
+                    VarKind::Seq
+                        | VarKind::Numeric
+                        | VarKind::Fractional
+                        | VarKind::DeepMergeClosed
+                )
             )
         }) || self.trait_bounds.iter().any(|b| {
             !b.ty_vars.is_empty() && b.ty_vars.iter().all(|v| self.ty_names.contains_key(v))
@@ -1202,6 +1211,7 @@ impl PrettyPrinter {
                     VarKind::Fractional => parts.push(format!("Frac {}", name)),
                     VarKind::Numeric => parts.push(format!("Num {}", name)),
                     VarKind::Seq => parts.push(format!("Seq {}", name)),
+                    VarKind::DeepMergeClosed => parts.push(format!("Mergeable {}", name)),
                     VarKind::Any => {}
                 }
             }

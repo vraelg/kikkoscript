@@ -608,6 +608,7 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                 "=" | ":="
                     | "->"
                     | "|>"
+                    | "|?>"
                     | "+"
                     | "-"
                     | "~"
@@ -638,7 +639,7 @@ fn should_continuation_indent(
             return true;
         }
     }
-    if matches!(&curr.token, Token::Op(op, _) if op == "|>") {
+    if matches!(&curr.token, Token::Op(op, _) if op == "|>" || op == "|?>") {
         return true;
     }
     // Multi-line leading `and` / `or` / `with` continuations (excluding record keys).

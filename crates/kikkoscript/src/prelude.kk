@@ -86,6 +86,426 @@ macro if-not = [cond, then-branch, else-branch] -> Form [
     Iden "if", cond, Iden "then", else-branch, Iden "else", then-branch,
 ]
 
+;;; Discards all arguments at compile time without evaluating or typechecking them,
+;;; yielding `()`. Ideal for Clojure-style rich comment blocks (`comment do ... end`).
+macro comment = [.._] -> Lit ()
+
+;;; Destructures an `Option` value with optional `else` fallback (defaults to `()`):
+;;; `if-let port = map-get :port cfg then port else 8080`
+;;; `if-let port = map-get :port cfg do log port end`
+macro if-let = [..args] -> do
+    split-eq = (toks, acc) -> match toks do
+        | [] -> Err "`if-let` expects `<pat> = <expr> then <body> [else <alt>]` or `<pat> = <expr> do <body> end [else <alt>]`"
+        | [t, ..more] -> match t.item do
+            | Op "=" -> if acc == [] or more == [] then
+                Err "`if-let` expects a non-empty pattern before `=` and expression after `=`"
+            else
+                Ok (acc, more)
+            | _ -> split-eq (more, [..acc, t])
+        end
+    end
+    is-op-tok = tok -> match tok.item do
+        | Op _ -> true
+        | Op-Prefix _ -> true
+        | Op-Tight _ -> true
+        | Op-Postfix _ -> true
+        | _ -> false
+    end
+    split-kw = (toks, kw, stack, prev-is-op, acc) -> match toks do
+        | [] -> None
+        | [t, ..more] -> do
+            cur-is-op = is-op-tok t
+            match (t.item, stack) do
+                | (Iden s, []) if s == kw -> Some (acc, more)
+                | (Iden "if", _) -> split-kw (more, kw, [:if-head, ..stack], false, [..acc, t])
+                | (Iden "if-let", _) -> split-kw (more, kw, [:let-head, ..stack], false, [..acc, t])
+                | (Iden "when-match", _) -> split-kw (more, kw, [:let-head, ..stack], false, [..acc, t])
+                | (Iden "match", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "handle", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "mod", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "when-pipe", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "some-pipe", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "then", [:if-head, ..rest-s]) -> split-kw (more, kw, [:after-then, ..rest-s], false, [..acc, t])
+                | (Iden "then", [:let-head, ..rest-s]) -> split-kw (more, kw, [:after-then, ..rest-s], false, [..acc, t])
+                | (Iden "then", [:after-then, ..rest-s]) ->
+                    if kw == "then" and rest-s == [] then
+                    Some (acc, more)
+                else
+                    match rest-s do
+                        | [:if-head, ..rest2] -> split-kw (more, kw, [:after-then, ..rest2], false, [..acc, t])
+                        | [:let-head, ..rest2] -> split-kw (more, kw, [:after-then, ..rest2], false, [..acc, t])
+                        | _ -> split-kw (more, kw, rest-s, false, [..acc, t])
+                    end
+                | (Iden "else", [:after-then, ..rest-s]) -> split-kw (more, kw, rest-s, false, [..acc, t])
+                | (Block _, [:block-owner, ..rest-s]) -> split-kw (more, kw, rest-s, false, [..acc, t])
+                | (Block _, [:let-head, ..rest-s]) -> do
+                    next-is-block = match more do
+                        | [nt, .._] -> match nt.item do
+                            | Block _ -> true
+                            | _ -> false
+                        end
+                        | [] -> false
+                    end
+                    next-is-else = match more do
+                        | [nt, .._] -> match nt.item do
+                            | Iden "else" -> true
+                            | _ -> false
+                        end
+                        | [] -> false
+                    end
+                    next-stack = if prev-is-op or next-is-block then
+                        stack
+                    else
+                        if next-is-else then [:after-then, ..rest-s] else rest-s
+                    split-kw (more, kw, next-stack, false, [..acc, t])
+                end
+                | _ -> split-kw (more, kw, stack, cur-is-op, [..acc, t])
+            end
+        end
+    end
+    split-last = (toks, acc) -> match toks do
+        | [] -> None
+        | [last] -> Some (acc, last)
+        | [t, ..more] -> split-last (more, [..acc, t])
+    end
+    wrap-expr = toks -> match toks do
+        | [single] -> single
+        | _ -> Form toks
+    end
+    parse-branches = rest -> match split-kw (rest, "then", [], true, []) do
+        | Some (expr-toks, after-then) ->
+            if expr-toks == [] or after-then == [] then
+            Err "`if-let` expects an expression before `then` and a body after `then`"
+        else
+            match split-kw (after-then, "else", [], true, []) do
+                | Some (then-toks, else-toks) ->
+                    if then-toks == [] or else-toks == [] then
+                    Err "`if-let` expects non-empty branches around `else`"
+                else
+                    Ok (expr-toks, then-toks, else-toks)
+                | None -> Ok (expr-toks, after-then, [Lit ()])
+            end
+        | None -> do
+            split-parts = match split-kw (rest, "else", [], true, []) do
+                | Some (before-else, else-toks) ->
+                    if else-toks == [] then
+                    Err "`if-let` expects a fallback expression after `else`"
+                else
+                    Ok (before-else, else-toks)
+                | None -> Ok (rest, [Lit ()])
+            end
+            match split-parts do
+                | Err msg -> Err msg
+                | Ok (before-else, else-toks) -> match split-last (before-else, []) do
+                    | Some (expr-toks, body-tok) -> match body-tok.item do
+                        | Block _ ->
+                            if expr-toks == [] then
+                            Err "`if-let` expects an `Option` expression before `do ... end`"
+                        else
+                            Ok (expr-toks, [body-tok], else-toks)
+                        | _ -> Err "`if-let` expects `then <body>` or `do <body> end` after the bound expression"
+                    end
+                    | None -> Err "`if-let` expects an `Option` expression and body"
+                end
+            end
+        end
+    end
+    match split-eq (args, []) do
+        | Err msg -> Err msg
+        | Ok (pat-toks, rest) -> match parse-branches rest do
+            | Err msg -> Err msg
+            | Ok (expr-toks, then-toks, else-toks) -> do
+                some-pat = match pat-toks do
+                    | [single] -> [Label "Some", single]
+                    | _ -> [Label "Some", Form pat-toks]
+                end
+                Ok (Form [
+                    Iden "match",
+                    Form expr-toks,
+                    Block [
+                        [Op "|", ..some-pat, Op "->", wrap-expr then-toks],
+                        [Op "|", Label "None", Op "->", wrap-expr else-toks],
+                    ],
+                ])
+            end
+        end
+    end
+end
+
+;;; Matches a single pattern against an expression with optional `else` fallback
+;;; (defaults to `()`):
+;;; `when-match Ok val = parse-port text then val else 8080`
+;;; `when-match [head, .._] = items do handle-head head end`
+macro when-match = [..args] -> do
+    split-eq = (toks, acc) -> match toks do
+        | [] -> Err "`when-match` expects `<pat> = <expr> do <body> end [else <alt>]` or `<pat> = <expr> then <body> [else <alt>]`"
+        | [t, ..more] -> match t.item do
+            | Op "=" -> if acc == [] or more == [] then
+                Err "`when-match` expects a non-empty pattern before `=` and expression after `=`"
+            else
+                Ok (acc, more)
+            | _ -> split-eq (more, [..acc, t])
+        end
+    end
+    is-op-tok = tok -> match tok.item do
+        | Op _ -> true
+        | Op-Prefix _ -> true
+        | Op-Tight _ -> true
+        | Op-Postfix _ -> true
+        | _ -> false
+    end
+    split-kw = (toks, kw, stack, prev-is-op, acc) -> match toks do
+        | [] -> None
+        | [t, ..more] -> do
+            cur-is-op = is-op-tok t
+            match (t.item, stack) do
+                | (Iden s, []) if s == kw -> Some (acc, more)
+                | (Iden "if", _) -> split-kw (more, kw, [:if-head, ..stack], false, [..acc, t])
+                | (Iden "if-let", _) -> split-kw (more, kw, [:let-head, ..stack], false, [..acc, t])
+                | (Iden "when-match", _) -> split-kw (more, kw, [:let-head, ..stack], false, [..acc, t])
+                | (Iden "match", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "handle", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "mod", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "when-pipe", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "some-pipe", _) -> split-kw (more, kw, [:block-owner, ..stack], false, [..acc, t])
+                | (Iden "then", [:if-head, ..rest-s]) -> split-kw (more, kw, [:after-then, ..rest-s], false, [..acc, t])
+                | (Iden "then", [:let-head, ..rest-s]) -> split-kw (more, kw, [:after-then, ..rest-s], false, [..acc, t])
+                | (Iden "then", [:after-then, ..rest-s]) ->
+                    if kw == "then" and rest-s == [] then
+                    Some (acc, more)
+                else
+                    match rest-s do
+                        | [:if-head, ..rest2] -> split-kw (more, kw, [:after-then, ..rest2], false, [..acc, t])
+                        | [:let-head, ..rest2] -> split-kw (more, kw, [:after-then, ..rest2], false, [..acc, t])
+                        | _ -> split-kw (more, kw, rest-s, false, [..acc, t])
+                    end
+                | (Iden "else", [:after-then, ..rest-s]) -> split-kw (more, kw, rest-s, false, [..acc, t])
+                | (Block _, [:block-owner, ..rest-s]) -> split-kw (more, kw, rest-s, false, [..acc, t])
+                | (Block _, [:let-head, ..rest-s]) -> do
+                    next-is-block = match more do
+                        | [nt, .._] -> match nt.item do
+                            | Block _ -> true
+                            | _ -> false
+                        end
+                        | [] -> false
+                    end
+                    next-is-else = match more do
+                        | [nt, .._] -> match nt.item do
+                            | Iden "else" -> true
+                            | _ -> false
+                        end
+                        | [] -> false
+                    end
+                    next-stack = if prev-is-op or next-is-block then
+                        stack
+                    else
+                        if next-is-else then [:after-then, ..rest-s] else rest-s
+                    split-kw (more, kw, next-stack, false, [..acc, t])
+                end
+                | _ -> split-kw (more, kw, stack, cur-is-op, [..acc, t])
+            end
+        end
+    end
+    split-last = (toks, acc) -> match toks do
+        | [] -> None
+        | [last] -> Some (acc, last)
+        | [t, ..more] -> split-last (more, [..acc, t])
+    end
+    wrap-expr = toks -> match toks do
+        | [single] -> single
+        | _ -> Form toks
+    end
+    parse-branches = rest -> match split-kw (rest, "then", [], true, []) do
+        | Some (expr-toks, after-then) ->
+            if expr-toks == [] or after-then == [] then
+            Err "`when-match` expects an expression before `then` and a body after `then`"
+        else
+            match split-kw (after-then, "else", [], true, []) do
+                | Some (then-toks, else-toks) ->
+                    if then-toks == [] or else-toks == [] then
+                    Err "`when-match` expects non-empty branches around `else`"
+                else
+                    Ok (expr-toks, then-toks, else-toks)
+                | None -> Ok (expr-toks, after-then, [Lit ()])
+            end
+        | None -> do
+            split-parts = match split-kw (rest, "else", [], true, []) do
+                | Some (before-else, else-toks) ->
+                    if else-toks == [] then
+                    Err "`when-match` expects a fallback expression after `else`"
+                else
+                    Ok (before-else, else-toks)
+                | None -> Ok (rest, [Lit ()])
+            end
+            match split-parts do
+                | Err msg -> Err msg
+                | Ok (before-else, else-toks) -> match split-last (before-else, []) do
+                    | Some (expr-toks, body-tok) -> match body-tok.item do
+                        | Block _ ->
+                            if expr-toks == [] then
+                            Err "`when-match` expects an expression before `do ... end`"
+                        else
+                            Ok (expr-toks, [body-tok], else-toks)
+                        | _ -> Err "`when-match` expects `then <body>` or `do <body> end` after the scrutinee expression"
+                    end
+                    | None -> Err "`when-match` expects an expression and body"
+                end
+            end
+        end
+    end
+    match split-eq (args, []) do
+        | Err msg -> Err msg
+        | Ok (pat-toks, rest) -> match parse-branches rest do
+            | Err msg -> Err msg
+            | Ok (expr-toks, then-toks, else-toks) -> Ok (Form [
+                Iden "match",
+                Form expr-toks,
+                Block [
+                    [Op "|", ..pat-toks, Op "->", wrap-expr then-toks],
+                    [Op "|", Iden "_", Op "->", wrap-expr else-toks],
+                ],
+            ])
+        end
+    end
+end
+
+;;; Conditionally threads an initial value through each step whose condition is
+;;; `true` (Clojure `cond->>`), evaluating the initial value once and skipping
+;;; disabled steps:
+;;; `when-pipe xs do | only-evens -> filter is-even | cap -> take 5 end`
+macro when-pipe = [..args] -> do
+    split-last = (toks, acc) -> match toks do
+        | [] -> None
+        | [last] -> Some (acc, last)
+        | [t, ..more] -> split-last (more, [..acc, t])
+    end
+    split-bars = (toks, cur, acc, saw-bar) -> match toks do
+        | [] ->
+            if cur == [] then
+            if saw-bar then Err "Unexpected trailing `|` in `when-pipe`" else Ok acc
+        else
+            Ok [..acc, cur]
+        | [t, ..more] -> match t.item do
+            | Op "|" ->
+                if cur == [] then
+                if saw-bar then
+                Err "Unexpected empty clause after `|` in `when-pipe`"
+            else
+                split-bars (more, [], acc, true)
+            else
+                split-bars (more, [], [..acc, cur], true)
+            | _ -> split-bars (more, [..cur, t], acc, saw-bar)
+        end
+    end
+    collect-clauses = (lines, acc) -> match lines do
+        | [] -> Ok acc
+        | [line, ..more] -> match split-bars (line, [], [], false) do
+            | Err msg -> Err msg
+            | Ok parts -> collect-clauses (more, acc ++ parts)
+        end
+    end
+    split-arrow = (toks, acc) -> match toks do
+        | [] -> Err "Each `when-pipe` clause must have the form `| cond -> fn`"
+        | [t, ..more] -> match t.item do
+            | Op "->" -> if acc == [] or more == [] then
+                Err "Each `when-pipe` clause expects a condition before `->` and a transform after `->`"
+            else
+                Ok (acc, more)
+            | _ -> split-arrow (more, [..acc, t])
+        end
+    end
+    build-steps = (acc, clauses) -> match clauses do
+        | [] -> Ok acc
+        | [clause, ..more] -> match split-arrow (clause, []) do
+            | Err msg -> Err msg
+            | Ok (cond-toks, fn-toks) -> do
+                step = Form [
+                    Form [
+                        Iden "__wp",
+                        Op "->",
+                        Iden "if",
+                        Form cond-toks,
+                        Iden "then",
+                        Form [Form fn-toks, Iden "__wp"],
+                        Iden "else",
+                        Iden "__wp",
+                    ],
+                    acc,
+                ]
+                build-steps (step, more)
+            end
+        end
+    end
+    match split-last (args, []) do
+        | Some (init-toks, block-tok) -> match block-tok.item do
+            | Block lines ->
+                if init-toks == [] then
+                Err "`when-pipe` expects an initial expression before `do ... end`"
+            else
+                match collect-clauses (lines, []) do
+                    | Err msg -> Err msg
+                    | Ok clauses -> build-steps (Form init-toks, clauses)
+                end
+            | _ -> Err "`when-pipe` expects a trailing `do | cond -> fn ... end` block"
+        end
+        | None -> Err "`when-pipe` expects an initial expression and a `do ... end` block"
+    end
+end
+
+;;; Short-circuiting `Option` pipeline macro (Clojure `some->>`), lowering each
+;;; step in `do ... end` to left-to-right `|?>` optional chaining:
+;;; `some-pipe (map-get :db cfg) do :host ; step 1 ... end`
+macro some-pipe = [..args] -> do
+    split-last = (toks, acc) -> match toks do
+        | [] -> None
+        | [last] -> Some (acc, last)
+        | [t, ..more] -> split-last (more, [..acc, t])
+    end
+    split-bars = (toks, cur, acc, saw-bar) -> match toks do
+        | [] ->
+            if cur == [] then
+            if saw-bar then Err "Unexpected trailing `|` in `some-pipe`" else Ok acc
+        else
+            Ok [..acc, cur]
+        | [t, ..more] -> match t.item do
+            | Op "|" ->
+                if cur == [] then
+                if saw-bar then
+                Err "Unexpected empty step after `|` in `some-pipe`"
+            else
+                split-bars (more, [], acc, true)
+            else
+                split-bars (more, [], [..acc, cur], true)
+            | _ -> split-bars (more, [..cur, t], acc, saw-bar)
+        end
+    end
+    collect-steps = (lines, acc) -> match lines do
+        | [] -> Ok acc
+        | [line, ..more] -> match split-bars (line, [], [], false) do
+            | Err msg -> Err msg
+            | Ok parts -> collect-steps (more, acc ++ parts)
+        end
+    end
+    build-steps = (acc, steps) -> match steps do
+        | [] -> Ok acc
+        | [step, ..more] -> build-steps (Form [acc, Op "|?>", Form step], more)
+    end
+    match split-last (args, []) do
+        | Some (init-toks, block-tok) -> match block-tok.item do
+            | Block lines ->
+                if init-toks == [] then
+                Err "`some-pipe` expects an initial `Option` expression before `do ... end`"
+            else
+                match collect-steps (lines, []) do
+                    | Err msg -> Err msg
+                    | Ok steps -> build-steps (Form init-toks, steps)
+                end
+            | _ -> Err "`some-pipe` expects a trailing `do ... end` block of `a -> Option b` steps"
+        end
+        | None -> Err "`some-pipe` expects an initial `Option` expression and a `do ... end` block"
+    end
+end
+
 ; --- Core Value Combinators & Numeric Helpers --------------------------------
 
 ;;; Returns `value` unchanged.
@@ -272,6 +692,117 @@ zip = left right -> do
         | _ -> acc
     end
     go ([], left, right)
+end
+
+;;; Combines corresponding elements of `left` and `right` with `combine`,
+;;; stopping at the shorter list.
+zip-with = combine left right -> do
+    go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) do
+        | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
+            go ([..acc, combine left-item right-item], left-tail, right-tail)
+        | _ -> acc
+    end
+    go ([], left, right)
+end
+
+;;; Transposes a list of rows into columns, stopping at the shortest row
+;;; (`transpose [[1, 2], [3, 4], [5, 6]] == [[1, 3, 5], [2, 4, 6]]`).
+transpose = rows -> match rows do
+    | [] -> []
+    | _ -> do
+        peel = (heads, tails, rem) -> match rem do
+            | [] -> Some (heads, tails)
+            | [[], .._] -> None
+            | [[head, ..tail-items], ..more] ->
+                peel ([..heads, head], [..tails, tail-items], more)
+        end
+        go = (acc, cur) -> match peel ([], [], cur) do
+            | Some (col, next-rows) -> go ([..acc, col], next-rows)
+            | None -> acc
+        end
+        go ([], rows)
+    end
+end
+
+;;; Builds a persistent map by pairing corresponding keys and values, stopping at
+;;; the shorter list (`map-zip [:a, :b] [1, 2] == { :a 1, :b 2 }`).
+map-zip = keys vals -> map-from (zip keys vals)
+
+;;; Splits `coll` into consecutive chunks of length `size`, dropping any trailing
+;;; incomplete chunk (`partition 2 [1, 2, 3, 4, 5] == [[1, 2], [3, 4]]`).
+;;; Returns `[]` when `size <= 0`.
+partition = size coll -> if size <= 0 then
+    []
+else do
+    go = (acc, cur, n, remaining) -> match remaining do
+        | [] -> acc
+        | [item, ..tail-items] -> do
+            next-cur = [..cur, item]
+            if n + 1 == size then
+                go ([..acc, next-cur], [], 0, tail-items)
+            else
+                go (acc, next-cur, n + 1, tail-items)
+        end
+    end
+    go ([], [], 0, coll)
+end
+
+;;; Splits `coll` into consecutive chunks of length `size`, preserving any trailing
+;;; partial chunk (`partition-all 2 [1, 2, 3, 4, 5] == [[1, 2], [3, 4], [5]]`).
+;;; Returns `[]` when `size <= 0`.
+partition-all = size coll -> if size <= 0 then
+    []
+else do
+    go = (acc, cur, n, remaining) -> match remaining do
+        | [] -> if n == 0 then acc else [..acc, cur]
+        | [item, ..tail-items] -> do
+            next-cur = [..cur, item]
+            if n + 1 == size then
+                go ([..acc, next-cur], [], 0, tail-items)
+            else
+                go (acc, next-cur, n + 1, tail-items)
+        end
+    end
+    go ([], [], 0, coll)
+end
+
+;;; Removes consecutive duplicate elements from `coll` in O(N) time
+;;; (`dedupe [1, 1, 2, 2, 1] == [1, 2, 1]`).
+dedupe = coll -> do
+    go = (prev, acc, remaining) -> match remaining do
+        | [] -> acc
+        | [item, ..tail-items] -> match prev do
+            | Some p if p == item -> go (prev, acc, tail-items)
+            | _ -> go (Some item, [..acc, item], tail-items)
+        end
+    end
+    go (None, [], coll)
+end
+
+;;; Removes duplicate elements from `coll`, preserving first-occurrence order
+;;; (`distinct [3, 1, 2, 1, 3] == [3, 1, 2]`).
+distinct = coll -> do
+    go = (seen, acc, remaining) -> match remaining do
+        | [] -> acc
+        | [item, ..tail-items] -> if set-has item seen then
+            go (seen, acc, tail-items)
+        else
+            go (set-conj item seen, [..acc, item], tail-items)
+    end
+    go (#{}, [], coll)
+end
+
+;;; Returns the first `Some` value produced by applying `probe` across `coll`
+;;; (short-circuiting), or `None` if every element yields `None`.
+some = probe coll -> do
+    go = remaining -> match remaining do
+        | [] -> None
+        | [item, ..tail-items] -> match probe item do
+            | Some found -> Some found
+            | None -> go tail-items
+        end
+    end
+    go coll
 end
 
 ;;; Sums a list of integers (`0` for `[]`).
@@ -528,6 +1059,14 @@ collect-warnings = thunk -> do
     runner []
 end
 
+;;; Emits an advisory `:tap/value` warning with `val` and returns `val` unchanged.
+;;; Composes directly in `|>` pipelines (`xs |> map inc |> tap |> sum`) and integrates
+;;; with `collect-warnings`, `ignore-warnings`, and `on-warn`.
+tap = val -> do
+    warn :tap/value val
+    val
+end
+
 ; --- Pure Algebraic State Combinator -----------------------------------------
 
 effect State-Get
@@ -563,6 +1102,24 @@ map-get-or = key fallback coll -> option-or fallback (map-get key coll)
 map-update = key fallback transform coll ->
     map-assoc key (transform (map-get-or key fallback coll)) coll
 
+;;; Counts occurrences of each distinct element in `coll`, returning `Map a Int`.
+frequencies = coll -> reduce (acc item -> map-update item 0 inc acc) {} coll
+
+;;; Groups elements of `coll` into a map keyed by `key-fn item`, preserving order
+;;; within each group.
+group-by = key-fn coll -> reduce (
+    acc item -> do
+        key = key-fn item
+        bucket = map-get-or key [] acc
+        acc-without = map-dissoc key acc
+        map-assoc key [..bucket, item] acc-without
+    end
+) {} coll
+
+;;; Indexes elements of `coll` into a map keyed by `key-fn item` (later items
+;;; overwrite earlier duplicates).
+index-by = key-fn coll -> reduce (acc item -> map-assoc (key-fn item) item acc) {} coll
+
 ;;; Filters map entries by `pred key value`.
 map-filter = pred coll -> map-from (filter ((key, value) -> pred key value) (map-entries coll))
 
@@ -570,16 +1127,110 @@ map-filter = pred coll -> map-from (filter ((key, value) -> pred key value) (map
 map-map = transform coll -> map-from (map ((key, value) -> (key, transform value)) (map-entries coll))
 
 ;;; Returns a new map containing only keys from `keys` that exist in `coll`.
-map-select-keys = keys coll -> reduce (
+select-keys = keys coll -> reduce (
     acc key -> match map-get key coll do
         | Some value -> map-assoc key value acc
         | None -> acc
     end
 ) {} keys
 
+;;; Backwards-compatible alias for `select-keys`.
+map-select-keys = keys coll -> select-keys keys coll
+
+;;; Returns a new map with `key` removed (`cfg |> dissoc :debug`).
+dissoc = key coll -> map-dissoc key coll
+
+;;; Returns a new map with every key in `keys` removed (`cfg |> dissoc-keys [:a, :b]`).
+dissoc-keys = keys coll -> reduce (acc key -> map-dissoc key acc) coll keys
+
+;;; Renames keys of `coll` according to `kmap` (`{ :old :new }`), preserving
+;;; original values cleanly even when swapping keys (`{ :a :b, :b :a }`).
+rename-keys = kmap coll -> do
+    base = reduce (acc old-k -> map-dissoc old-k acc) coll (map-keys kmap)
+    reduce (
+        acc (old-k, new-k) -> match map-get old-k coll do
+            | Some value -> map-assoc new-k value acc
+            | None -> acc
+        end
+    ) base (map-entries kmap)
+end
+
+;;; Merges `override` into `base` (`base |> merge-with combine override`), calling
+;;; `combine existing incoming` whenever a key is present in both maps.
+merge-with = combine override base -> reduce (
+    acc (key, incoming) -> match map-get key acc do
+        | Some existing -> map-assoc key (combine existing incoming) acc
+        | None -> map-assoc key incoming acc
+    end
+) base (map-entries override)
+
+;;; Transforms every key of `coll` via `transform`, preserving values.
+update-keys = transform coll -> map-from (map ((key, value) -> (transform key, value)) (map-entries coll))
+
+;;; Transforms every value of `coll` via `transform`, preserving keys.
+update-vals = transform coll -> map-from (map ((key, value) -> (key, transform value)) (map-entries coll))
+
+;;; Recursively merges nested persistent maps (`base |> deep-merge override`);
+;;; when both maps hold a nested map under the same key, merges them recursively,
+;;; otherwise `override` replaces `base`.
+deep-merge = override base -> __map-deep-merge override base
+
+;;; Looks up a nested key path `path` inside nested persistent maps `coll`,
+;;; returning `Some value` or `None` if any segment is absent or not a map.
+get-in = path coll -> __map-get-in path coll
+
+;;; Persistently associates `val` at nested key path `path` inside `coll`,
+;;; creating intermediate maps for missing path segments.
+assoc-in = path val coll -> __map-assoc-in path val coll
+
+;;; Persistently updates the value at nested key path `path` inside `coll`,
+;;; falling back to `fallback` when absent and applying `transform`.
+update-in = path fallback transform coll -> do
+    cur = option-or fallback (__map-get-in path coll)
+    __map-assoc-in path (transform cur) coll
+end
+
+;;; Returns the intersection of two persistent sets (`a |> set-inter b`).
+set-inter = left right -> set-intersect left right
+
 ;;; Returns `true` when every element of `candidate` is in `superset`
 ;;; (`candidate |> set-is-subset superset`).
 set-is-subset = superset candidate -> all (item -> set-has item superset) (set-to-list candidate)
+
+;;; Open polymorphic collection-pouring protocol (`source |> into target` or
+;;; `into target source`). Built-in impls cover lists, sets, and maps; user
+;;; collections can participate by implementing `impl Into for (Target, Source)`.
+trait Into target source = do
+    into :: target -> source -> target
+end
+
+impl Into for ([a], [a]) do
+    into = target source -> target ++ source
+end
+
+impl Into for ([a], Set a) do
+    into = target source -> target ++ set-to-list source
+end
+
+impl Into for ([(k, v)], Map k v) do
+    into = target source -> target ++ map-entries source
+end
+
+impl Into for (Set a, [a]) do
+    into = target source -> set-union (set-from source) target
+end
+
+impl Into for (Set a, Set a) do
+    into = target source -> set-union source target
+end
+
+impl Into for (Map k v, [(k, v)]) do
+    into = target source -> map-merge (map-from source) target
+end
+
+impl Into for (Map k v, Map k v) do
+    into = target source -> map-merge source target
+end
 
 ; --- Pure UTF-8 String Helpers & Static `To-String` Trait --------------------
 
@@ -715,5 +1366,5 @@ end
 ; and `Exec` stay sealed by default unless granted on `Host` or `kk run`.
 ; Domain-specific effects and helpers live in lazy `std.*` modules:
 ; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
-; `std.grammar`, `std.map`, `std.stream`, `std.ord`, `std.json`,
-; `std.concurrency`, `std.supervisor`, and `std.par`.
+; `std.grammar`, `std.map`, `std.pred`, `std.spec`, `std.fmt`, `std.stream`,
+; `std.ord`, `std.json`, `std.concurrency`, `std.supervisor`, and `std.par`.

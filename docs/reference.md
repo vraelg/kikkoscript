@@ -52,7 +52,7 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 2 | `,` | Right | Tuple construction |
 | 3 | `or` | Left | Short-circuiting logical disjunction |
 | 4 | `and` | Left | Short-circuiting logical conjunction |
-| 5 | `\|>`, `=>` (types) | Left | Pipeline application (`x \|> f` desugars to `f x`; curried multi-arg stages like `xs \|> map inc \|> take 3` desugar to `take 3 (map inc xs)`); trait constraints (`To-String a => ...`) |
+| 5 | `\|>`, `\|?>`, `=>` (types) | Left | Pipeline application (`x \|> f` desugars to `f x`; curried multi-arg stages like `xs \|> map inc \|> take 3` desugar to `take 3 (map inc xs)`); short-circuiting optional pipeline (`opt \|?> f` applies `f` only to `Some v`, short-circuiting on `None`); trait constraints (`To-String a => ...`) |
 | 6 | `->` | Right | Function abstraction (`x -> body`) and parameterless thunk (`-> expr`) |
 | 7 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~` | Left | Comparisons (with chained relational support) and trait-extensible `~~` smartmatch |
 | 8 | `+`, `-`, `~`, `++` | Left | Strictly numeric `+`/`-` (`Num a =>`), strict string concat `~` (`String -> String -> String`), sequence concat `++` (`[a]` / `Bytes`) |
@@ -73,7 +73,7 @@ KikkoScript records whitespace adjacency on every operator token (preserved acro
   - **Spaced both sides or tight both sides** (`a - b`, `a + b`, `1-2`, `1+2`, `rec.field`) -> binary infix (`foo-bar` remains a single kebab-case identifier; `a . b` with spaces is a compile-time syntax error).
   - **Whitespace or open delimiter before, tight after** (`add -5 +3`, `(-5)`, `map .name users`, `-2 ** 2`) -> unary prefix at **`Prec::Field`** (tighter than `Prec::Call` and `**`, so `add -5 +3` parses as `(add (-5)) (+3)`, `map .name users` parses as `(map (r -> r.name)) users`, `-2 ** 2 == 4`, and `-(2 ** 2) == -4`).
   - **Tight before + space after** (`a- b`, `a+ b`, `a. b`) or **spaced unary** (`- x`, `+ x`, `. field`) -> compile-time syntax error with fix-it hint.
-- **Purely binary operators** (`~`, `++`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~`, `|>`):
+- **Purely binary operators** (`~`, `++`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~`, `|>`, `|?>`):
   - **Symmetric spacing accepted**: `a op b` (including multiline `a ~\n    b`) or tight `a~b`, `xs++ys`, `2*3`.
   - **Asymmetric spacing rejected**: `a ~b`, `a~ b`, `a ==b`, `a* b` fail at compile time with fix-it hints (and `~x` explicitly reminds you there is no unary `~`).
 - **Structural tokens** (`,`, `=`, `:=`, `::`, `->`) keep their natural rules (`a, b` and zero-arg thunk `-> expr`).
@@ -322,8 +322,9 @@ assert-eq (regex-match /:i cat ; case-insensitive/ 'CAT' |> map-option .text) (S
 
 ## 11. Built-In Prelude and Lazy `std` Modules
 
-- **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators, `first`, `rest`, `nth`, `map`, `filter`, `reduce`, `range`, `assert`, `assert-eq`, `assert-raises`, `when`, `unless`, `if-not`, condition/restart & `State` helpers, `Option`/`Result`/`Token-Tree`, condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`), static `trait To-String` (`to-string`), and universal bounded DAG-safe `inspect :: a -> String` with zero `mut` bindings.
-- **Lazily loaded on reference (16 modules)**:
+- **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators (`first`, `rest`, `nth`, `map`, `filter`, `keep`, `some`, `reduce`, `range`, `zip`, `zip-with`, `transpose`, `map-zip`, `partition`, `partition-all`, `dedupe`, `distinct`, `frequencies`, `group-by`, `index-by`, `select-keys`, `dissoc`, `dissoc-keys`, `rename-keys`, `merge-with`, `update-keys`, `update-vals`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-inter`, `set-is-subset`, polymorphic `trait Into` / `into`), `assert`, `assert-eq`, `assert-raises`, hygienic control/pipeline macros (`when`, `unless`, `if-not`, `if-let`, `when-match`, `when-pipe`, `some-pipe`, `comment`), diagnostic `tap` (`warn :tap/value`), condition/restart & `State` helpers, `Option`/`Result`/`Token-Tree`, condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`), static `trait To-String` (`to-string`), and universal bounded DAG-safe `inspect :: a -> String` with zero `mut` bindings.
+- **Lazily loaded on reference (17 modules)**:
+  - `std.spec`: data-driven specification and validation module (`Spec`, `Spec-Problem`, `Spec-Report`, `Keys-Spec`, `pred`, `matching`, `named`, `regex-spec`, `one-of-spec`, `in-range-spec`, `spec-and`, `spec-all`, `spec-or`, `spec-option`, `spec-result`, `spec-by`, `spec-prism`, `coll-of`, `coll-bounded`, `set-of`, `map-of`, `tuple2`, `tuple3`, `spec-keys`, `req-key`, `opt-key`, `closed-keys`, `is-valid`, `explain-data`, `explain-str`, `validate`, `assert-spec`) reusing `std.pred.Accepts` (`~~`) and signaling `:std.spec/invalid` with `:use-value` restart.
   - `std.fmt`: pure zero-`mut` formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`, `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`), re-exporting prelude's `To-String` trait and `to-string`.
   - `std.pred`: multi-parameter `Accepts` smartmatch protocol (`trait Accepts pat val can e`), `Int-Range`, `in-range`, `matches`, and predicate combinators (`eq-to`, `not-eq`, `one-of`, `pred-and`, `pred-or`, `pred-not`, `pred-all`, `pred-any`, `by`).
   - `std.concurrency`: cooperative structured concurrency (`scope`, `sub-scope`, `fork`, `await`, `await-all`, `cancel-task`, `race`, `race-all`, `yield`), `Task-Handle`, `Scope-Handle`, and bounded queues (`make-queue` returning `Queue { send, recv, close, try-send, try-recv }`, plus `try-send`/`try-recv` helpers) with isolated `race` loser cancellation.

@@ -42,6 +42,7 @@ Built-in conditions are signaled with `raise :ns/name payload` (backing first-cl
 | `:std/scope-aborted` | `Cond-Msg { message :: String }` | `std.concurrency.scope` sibling abort propagation | — |
 | `:std/task-cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
 | `:std/queue-closed` | `Cond-Msg { message :: String }` | `q.send` on a closed bounded queue | — |
+| `:std.spec/invalid` | `Spec-Report { spec :: Keyword, value :: String, problems :: [Spec-Problem] }` | `std.spec.assert-spec` on invalid values | `:use-value` |
 
 **Standard Restart Conventions**:
 - `:use-value replacement` — substitutes `replacement` at the signaling site without unwinding (`err.restart :use-value v`).
@@ -67,7 +68,9 @@ assert-eq ((-> first []) |> with-default 42) 42
 
 ## 2. Core Combinators & Control Macros (`prelude.kk`)
 
-- **Control macros**: `when cond do ... end`, `unless cond do ... end`, `if-not cond then-expr else-expr`.
+- **Control & pipeline macros**: `when cond do ... end`, `unless cond do ... end`, `if-not cond then-expr else-expr`, `if-let pat = opt then body [else alt]` (or `do ... end`), `when-match pat = expr do ... end [else alt]`, `when-pipe init do | cond -> fn ... end` (Clojure `cond->>`), `some-pipe opt do step1 ... end` (Clojure `some->>`), `comment do ... end` (compile-time zero-eval block discard).
+- **Optional chaining operator (`|?>`)**: Short-circuiting `Option` pipeline at `|>` precedence (`opt |?> f` evaluates `f v` only on `Some v`, short-circuiting to `None` without evaluating `f` on `None`).
+- **Diagnostic tap**: `tap val` (`a -> a can warn :tap/value`), emitting an advisory `:tap/value` warning and returning `val` unchanged in `|>` pipelines.
 - **Function combinators**: `identity x`, `constantly v _`, `flip f a b`, `not b`, `complement pred x`, `compose f g x`.
 - **Small numeric helpers**: `inc n`, `dec n`, `is-even n`, `is-odd n`.
 
@@ -75,6 +78,11 @@ assert-eq ((-> first []) |> with-default 42) 42
 assert-eq (compose inc (n -> n * 2) 20) 41
 assert-eq (flip (a b -> a - b) 3 10) 7
 assert-eq (if-not (is-even 3) 'odd' 'even') 'odd'
+assert-eq (if-let n = Some 20 then n + 1 else 0) 21
+assert-eq (when-match Ok v = Ok 7 then v * 6 else 0) 42
+assert-eq (when-pipe [1, 2, 3, 4] do | true -> filter is-even | true -> map inc end) [3, 5]
+assert-eq ({ :db { :host 'kikko.local' } } |> :db |?> :host) (Some 'kikko.local')
+assert-eq (comment do unbound-ignored 1 + 'x' end) ()
 ```
 
 ---
@@ -103,15 +111,25 @@ when uniquely owned):
 | `reduce` / `reduce-right` | `(acc -> a -> acc can e) -> acc -> [a] -> acc can e` |
 | `any` / `all` | `(a -> Bool can e) -> [a] -> Bool can e` |
 | `find` | `(a -> Bool can e) -> [a] -> Option a can e` |
+| `some` | `(a -> Option b can e) -> [a] -> Option b can e` (first `Some`, short-circuiting) |
 | `take` / `drop` | `Int -> [a] -> [a]` |
+| `partition` / `partition-all` | `Int -> [a] -> [[a]]` (fixed-size chunks; `partition` drops trailing partial chunk) |
+| `dedupe` / `distinct` | `[a] -> [a]` (consecutive vs. order-preserving global deduplication) |
 | `range` | `Int -> Int -> [Int]` (`start` inclusive, `end` exclusive) |
-| `zip` | `[a] -> [b] -> [(a, b)]` |
+| `zip` / `zip-with` | `[a] -> [b] -> [(a, b)]` / `(a -> b -> c can e) -> [a] -> [b] -> [c] can e` |
+| `transpose` | `[[a]] -> [[a]]` (rows to columns, stopping at shortest row) |
+| `map-zip` | `[k] -> [v] -> Map k v` |
+| `frequencies` | `[a] -> Map a Int` |
+| `group-by` / `index-by` | `(a -> k can e) -> [a] -> Map k [a] can e` / `Map k a can e` |
+| `into` (`trait Into`) | `Into target source => target -> source -> target` (`src \|> into target` across lists, sets, maps, and custom collections) |
 | `sum` / `product` | `[Int] -> Int` |
 | `list-sort` / `list-sort-by` | Stable merge sort (`[a] -> [a]` / `(a -> a -> Bool) -> [a] -> [a]`) |
 
 ```kk
 xs = range 1 6 |> filter is-odd |> map (n -> n * 10)
 assert-eq (xs, sum xs, list-sort [3, 1, 2]) ([10, 30, 50], 90, [1, 2, 3])
+assert-eq (transpose [[1, 2], [3, 4]], dedupe [1, 1, 2, 1], distinct [3, 1, 2, 1, 3]) ([[1, 3], [2, 4]], [1, 2, 1], [3, 1, 2])
+assert-eq (frequencies [:a, :b, :a], [1, 2, 1] |> into #{}) ({ :a 2, :b 1 }, #{1, 2})
 ```
 
 ---
@@ -137,8 +155,8 @@ assert-eq res 42
 
 - **Nominal Records**: Declare `[opaque] record Name = { field :: Type, ... } [where pred]`, construct `Name { field = val }`, update via FBIP `Name { ..base, field = val }`, destructure `Name { field, .. }` (`..` discards remaining fields), and inspect with `record-keys rec`, `record-has key rec`, `record-to-map rec`.
 - **Keywords (`Keyword`)**: First-class interned `:keyword` and namespaced `:ns/name` literals (`:host`, `:db/host`, `:net.tls/verify`), `is-keyword k`, `keyword-ns k` (`Keyword -> Option String`), `keyword-name k` (`Keyword -> String`, local segment after `/`), and callable map lookup `:key m -> Option v`.
-- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), Clojure-style auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (supporting dotted namespaces like `#:app.db{ ... }`, `..spread`, and `:_/key` opt-out to unqualified `:key`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `map-dissoc key m`, `map-merge overrides base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `map-select-keys keys m`. Nested path helpers (`map-get-in`, `map-assoc-in`, `map-update-in`) and schema selectors (`select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`) live in lazy `std.map`.
-- **Persistent `Set a`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, compile-time duplicate-literal detection rejecting forms like `#{:prod, :prod}` or `#{1, +1}`, callable as `Set a :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-intersect a b`, `set-diff a b`, `set-to-list s`, `set-is-subset superset candidate`.
+- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), Clojure-style auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (supporting dotted namespaces like `#:app.db{ ... }`, `..spread`, and `:_/key` opt-out to unqualified `:key`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `dissoc key m` (`map-dissoc`), `dissoc-keys keys m`, `map-merge overrides base`, `merge-with combine override base`, `deep-merge override base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `update-keys f m`, `update-vals f m`, `select-keys keys m` (`map-select-keys`), `rename-keys kmap m`, plus nested path helpers `get-in path m`, `assoc-in path val m`, and `update-in path fallback f m` (also exported alongside schema selectors `select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All` in lazy `std.map`).
+- **Persistent `Set a`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, compile-time duplicate-literal detection rejecting forms like `#{:prod, :prod}` or `#{1, +1}`, callable as `Set a :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-inter a b` (`set-intersect`), `set-diff removed base`, `set-to-list s`, `set-is-subset superset candidate`.
 - **Structural discard (`#_`)**: Discards the immediately following balanced form in expressions, lists, maps, sets, and blocks (stackable via `#_#_`).
 
 ```kk
@@ -207,9 +225,14 @@ assert-eq (val, st) (20, 20)
 
 ---
 
-## 9. Lazy `std` Modules (16 Modules)
+## 9. Lazy `std` Modules (17 Modules)
 
 Individually compiled and cached automatically on first reference with zero startup cost when unused:
+
+- **`std.spec`** (pure zero-`mut` data-driven validation module reusing `std.pred.Accepts` (`~~`), qualified `:ns/name` keywords, structured `explain-data` reports, and `:std.spec/invalid` restarts):
+  - Types: `Spec a { name, desc, check }`, `Spec-Problem { path, via, pred, val, message }`, `Spec-Report { spec, value, problems }`, `Keys-Spec v { req, opt, specs, closed }`.
+  - Drivers & `Accepts`: `is-valid spec val` (plus `impl Accepts for (Spec a, a)` enabling `val ~~ spec` and `matches spec`), `explain-data spec val` (`Option Spec-Report`), `explain-str spec val`, `validate spec val` (`Result a Spec-Report`), `assert-spec spec val` (`can raise :std.spec/invalid` with `:use-value` restart).
+  - Constructors & combinators: `pred` (`spec-pred`), `matching` (wraps any `Accepts` matcher), `named`, `regex-spec`, `one-of-spec`, `in-range-spec`, `spec-and`, `spec-all`, `spec-or`, `spec-option`, `spec-result`, `spec-by`, `spec-prism`, `coll-of`, `coll-bounded`, `set-of`, `map-of`, `tuple2`, `tuple3`, `spec-keys`, `req-key`, `opt-key`, `closed-keys`.
 
 - **`std.fmt`** (pure zero-`mut` explicit formatting builders re-exporting prelude `To-String`):
   - Re-exports: `To-String` trait and `to-string :: To-String a => a -> String` from `prelude.kk`.
@@ -259,7 +282,7 @@ Individually compiled and cached automatically on first reference with zero star
   - Helpers: `default-grammar-opts` / `default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`.
 - **`std.map`** (pure-KikkoScript open-map selectors and nested-path operations):
   - Data selection: `Map-Select-Spec { required, defaults }`, `Map-Selected { selected, missing, excess }`, `Map-Selected-All { selected, missing }`, `select-map spec m`, `select-all-map spec m`.
-  - Nested paths: `map-get-in path m` (`[k] -> Map -> Option v`), `map-assoc-in path val m`, `map-update-in path fallback f m`.
+  - Nested paths & deep merge: `map-get-in` / `get-in path m` (`[k] -> Map -> Option v`), `map-assoc-in` / `assoc-in path val m`, `map-update-in` / `update-in path fallback f m`, `deep-merge override base`.
 - **`std.stream`** (pure zero-allocation push-fold transducers & composable `Sink` records; zero `mut`, zero lazy thunks, works across lists and `std.concurrency` queues):
   - Step & composition: `Stream-Step` (`Continue a | Reduced a`), `reduced`, `is-reduced`, `unreduced`, `then-flow`.
   - Transducers: `mapping`, `filtering`, `keeping`, `flat-mapping`, `taking`, `dropping`, `taking-while`, `dropping-while`, `dedupe`, `chunk`.
@@ -273,6 +296,7 @@ Individually compiled and cached automatically on first reference with zero star
 ```kk
 use std.fmt.{ to-string, fmt-kv, fmt-bracket, fmt-join }
 use std.pred.{ matches, in-range, pred-and, by }
+use std.spec.{ pred, matching, spec-all, spec-by, is-valid, explain-data, assert-spec }
 use std.json.{ parse, get-field, get-in, get-index, as-string }
 use std.map.{ map-get-in, map-assoc-in, map-update-in }
 use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
@@ -301,4 +325,9 @@ ordered = entry-ops.sort [Host-Entry { host = 'b', port = 80 }, Host-Entry { hos
 assert-eq (ordered |> filter (by .port (matches (in-range 100 500))) |> map .port, str-ops.sort ['c', 'a', 'b']) ([443], ['a', 'b', 'c'])
 assert-eq (join '/var/lib' 'kikko/app.kk' |> with-ext 'kkb', format-utc-iso8601 0) ('/var/lib/kikko/app.kkb', '1970-01-01T00:00:00.000Z')
 assert-eq (int-to-hex 255, parse-int-radix 16 'ff') ('ff', Ok 255)
+
+port-spec = matching :net/port 'TCP port' (in-range 1 65535)
+entry-spec = spec-all :net/entry [spec-by :net/port .port port-spec]
+assert-eq (443 ~~ port-spec, is-valid entry-spec (Host-Entry { host = 'a', port = 443 }), is-some (explain-data port-spec 0)) (true, true, true)
+assert-eq ((-> assert-spec port-spec (-1)) |> with-default 8080) 8080
 ```

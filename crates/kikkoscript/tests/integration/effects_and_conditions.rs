@@ -2077,7 +2077,8 @@ mapped = map-from [("a", 1), ("b", 2)] |> map-map (v -> v * 10)
 fn canonical_prelude_dedup_and_curried_data_last_pipelines() {
     use kikkoscript::{compile_with_prelude_checked, run, typecheck_with_prelude, Source};
 
-    // 1. All 12 removed duplicate aliases / tuple-era helpers must no longer be bound in prelude.
+    // 1. All 11 removed duplicate aliases / tuple-era helpers must no longer be bound in prelude.
+    //    (Note: Wave 3 defines `some :: (a -> Option b) -> [a] -> Option b`, distinct from `any`/`find`.)
     for removed in [
         "head",
         "tail",
@@ -2085,7 +2086,6 @@ fn canonical_prelude_dedup_and_curried_data_last_pipelines() {
         "fold",
         "fold-right",
         "mapcat",
-        "some",
         "every",
         "at",
         "comp",

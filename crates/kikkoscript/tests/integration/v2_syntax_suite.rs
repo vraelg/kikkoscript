@@ -1284,6 +1284,8 @@ end
         ("std_stream.kk", kikkoscript::STD_STREAM_SOURCE),
         ("std_ord.kk", kikkoscript::STD_ORD_SOURCE),
         ("std_par.kk", kikkoscript::STD_PAR_SOURCE),
+        ("std_pred.kk", kikkoscript::STD_PRED_SOURCE),
+        ("std_spec.kk", kikkoscript::STD_SPEC_SOURCE),
     ] {
         let has_mut_stmt = src.lines().any(|line| {
             let trimmed = line.trim();

@@ -510,18 +510,17 @@ impl Expander {
             }
 
             // Line-head macro invocation (unqualified `when cond body` or qualified `std.os.cmd [...]`).
-            // Stop arguments before top-level `|>` so `cmd ["echo", "hi"] |> ok-unwrap` works cleanly.
+            // Stop arguments before top-level `|>` for default call-like macros so
+            // `cmd ["echo", "hi"] |> ok-unwrap` works cleanly, while syntax-aware macros
+            // (`comment`, `if-let`, `when-match`, `when-pipe`, `some-pipe`) honor their
+            // own delimiters so pipelines inside branches/expressions are never truncated.
             if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&tokens) {
                 let is_binding_lhs = matches!(
                     tokens.get(head_len).map(|t| &t.item),
                     Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | ":=" | "::" | "->")
                 );
                 if !is_binding_lhs {
-                    let end_idx = tokens[head_len..]
-                        .iter()
-                        .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|>"))
-                        .map(|rel| head_len + rel)
-                        .unwrap_or(tokens.len());
+                    let end_idx = find_macro_arg_end(&name, &tokens, head_len, false, false);
                     let call_span =
                         Spanned::build(&tokens[..end_idx]).unwrap_or_else(|| line_span.clone());
                     let expanded = self.invoke_macro(
@@ -938,18 +937,7 @@ impl Expander {
             if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "if") && i + 1 < lowered.len() {
                 if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&lowered[i + 1..]) {
                     let arg_start = i + 1 + head_len;
-                    if let Some(end_rel) = lowered[arg_start..].iter().position(|t| {
-                        matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "then" | "and" | "or"))
-                            || matches!(
-                                &t.item,
-                                TokenTree::Op(op, _)
-                                    if matches!(
-                                        op.as_str(),
-                                        "->" | "|>" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~"
-                                    )
-                            )
-                    }) {
-                        let end_idx = arg_start + end_rel;
+                    if let Some(end_idx) = find_if_cond_macro_end(&name, &lowered, arg_start) {
                         let call_slice = &lowered[i + 1..end_idx];
                         let call_span =
                             Spanned::build(call_slice).unwrap_or_else(|| line_span.clone());
@@ -987,11 +975,8 @@ impl Expander {
                         .rposition(|t| matches!(&t.item, TokenTree::Block(_)))
                     {
                         let block_idx = arg_start + block_rel;
-                        let end_idx = lowered[arg_start..block_idx]
-                            .iter()
-                            .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|>"))
-                            .map(|rel| arg_start + rel)
-                            .unwrap_or(block_idx);
+                        let end_idx =
+                            find_macro_arg_end(&name, &lowered[..block_idx], arg_start, false, false);
                         let call_slice = &lowered[i + 1..end_idx];
                         let call_span =
                             Spanned::build(call_slice).unwrap_or_else(|| line_span.clone());
@@ -1018,21 +1003,14 @@ impl Expander {
             }
 
             // 2. `then <macro> <args...>` / `else <macro> <args...>`:
-            //    stop before `else` (for `then`), `,`, or `|>` so inline macros work in both branches.
+            //    stop before outer `else` (for `then`), `,`, or (for default macros) `|>`.
             if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "then" || s == "else")
                 && i + 1 < lowered.len()
             {
                 let is_then = matches!(&lowered[i].item, TokenTree::Iden(s) if s == "then");
                 if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&lowered[i + 1..]) {
-                    let end_idx = lowered[i + 1..]
-                        .iter()
-                        .position(|t| {
-                            matches!(&t.item, TokenTree::Op(op, _) if op == "," || op == "|>")
-                                || (is_then
-                                    && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
-                        })
-                        .map(|rel| i + 1 + rel)
-                        .unwrap_or(lowered.len());
+                    let arg_start = i + 1 + head_len;
+                    let end_idx = find_macro_arg_end(&name, &lowered, arg_start, true, is_then);
                     let call_tokens = &lowered[i + 1..end_idx];
                     let call_span =
                         Spanned::build(call_tokens).unwrap_or_else(|| line_span.clone());
@@ -1061,11 +1039,11 @@ impl Expander {
             }
 
             // 3. `=`, `:=`, `->`, `::`, `,`, or `defer` followed immediately by a macro invocation.
-            //    Stop at the next top-level `,` or `|>` so tuples `(x -> if-not x false true, 2)`,
-            //    `(1, cmd ["echo", "hi"])`, pipelines `res = cmd ["echo", "hi"] |> ok-unwrap`,
-            //    and record literals expand cleanly. After `,`, require at least one argument token
-            //    (and no binding operator) so parameter lists `(a, cmd)` and punning `{ a, cmd }`
-            //    are never misread as macro calls.
+            //    Stop at the next top-level `,` or `|>` (for default macros) so tuples
+            //    `(x -> if-not x false true, 2)`, `(1, cmd ["echo", "hi"])`, pipelines
+            //    `res = cmd ["echo", "hi"] |> ok-unwrap`, and record literals expand cleanly.
+            //    After `,`, require at least one argument token (and no binding operator) so
+            //    parameter lists `(a, cmd)` and punning `{ a, cmd }` are never misread as calls.
             let is_comma_trigger = matches!(&lowered[i].item, TokenTree::Op(op, _) if op == ",");
             let is_rhs_trigger = is_comma_trigger
                 || matches!(&lowered[i].item, TokenTree::Op(op, _) if op == "=" || op == ":=" || op == "->" || op == "::")
@@ -1095,14 +1073,12 @@ impl Expander {
                                             | ">="
                                             | "~~"
                                             | "|>"
+                                            | "|?>"
                                     ))
                     );
-                    let end_idx = lowered[i + 1 + head_len..]
-                        .iter()
-                        .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "," || op == "|>"))
-                        .map(|rel| i + 1 + head_len + rel)
-                        .unwrap_or(lowered.len());
-                    let has_args = end_idx > i + 1 + head_len;
+                    let arg_start = i + 1 + head_len;
+                    let end_idx = find_macro_arg_end(&name, &lowered, arg_start, true, false);
+                    let has_args = end_idx > arg_start;
                     if !is_non_call_rhs && (!is_comma_trigger || has_args) {
                         let call_tokens = &lowered[i + 1..end_idx];
                         let call_span =
@@ -1142,11 +1118,7 @@ impl Expander {
                 lowered.get(head_len).map(|t| &t.item),
                 Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | ":=" | "::" | "->")
             );
-            let end_idx = lowered[head_len..]
-                .iter()
-                .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "," || op == "|>"))
-                .map(|rel| head_len + rel)
-                .unwrap_or(lowered.len());
+            let end_idx = find_macro_arg_end(&name, &lowered, head_len, true, false);
             if !is_binding_lhs && end_idx > head_len {
                 let call_span = Spanned::build(&lowered[..end_idx]).unwrap_or_else(|| span.clone());
                 let expanded = self.invoke_macro(
@@ -1183,11 +1155,7 @@ impl Expander {
                 Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | ":=" | "::" | "->")
             );
             if !is_binding_lhs {
-                let end_idx = form[head_len..]
-                    .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "," || op == "|>"))
-                    .map(|rel| head_len + rel)
-                    .unwrap_or(form.len());
+                let end_idx = find_macro_arg_end(&name, &form, head_len, true, false);
                 // Avoid misreading `(cmd, x) -> ...` (0-arg name before `,`) as a macro call.
                 let is_bare_tuple_elem = end_idx == head_len
                     && end_idx < form.len()
@@ -3205,6 +3173,7 @@ fn is_spacing_sensitive_op(op: &str) -> bool {
             | ">="
             | "~~"
             | "|>"
+            | "|?>"
     )
 }
 
@@ -3290,5 +3259,262 @@ fn lower_quote_node(node: &Spanned<TokenTree>) -> Result<Spanned<TokenTree>, Syn
             );
             Ok(make_tag_app("Ns-Brace", pair, sp))
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacroSyntaxKind {
+    Default,
+    DiscardAll,
+    ConditionalBind,
+    BlockTerminated,
+}
+
+fn macro_syntax_kind(name: &str) -> MacroSyntaxKind {
+    let base = name.rsplit('.').next().unwrap_or(name);
+    match base {
+        "comment" => MacroSyntaxKind::DiscardAll,
+        "if-let" | "when-match" => MacroSyntaxKind::ConditionalBind,
+        "when-pipe" | "some-pipe" => MacroSyntaxKind::BlockTerminated,
+        _ => MacroSyntaxKind::Default,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CondFrame {
+    IfHead,
+    LetHead,
+    AfterThen,
+    BlockOwner,
+}
+
+fn step_cond_stack(
+    stack: &mut Vec<CondFrame>,
+    tokens: &[Spanned<TokenTree>],
+    arg_start: usize,
+    k: usize,
+) {
+    match &tokens[k].item {
+        TokenTree::Iden(s) if s == "if" => stack.push(CondFrame::IfHead),
+        TokenTree::Iden(s) if s == "if-let" || s == "when-match" => stack.push(CondFrame::LetHead),
+        TokenTree::Iden(s)
+            if matches!(
+                s.as_str(),
+                "match" | "handle" | "mod" | "when-pipe" | "some-pipe"
+            ) =>
+        {
+            stack.push(CondFrame::BlockOwner);
+        }
+        TokenTree::Iden(s) if s == "then" => {
+            if matches!(stack.last(), Some(CondFrame::AfterThen)) {
+                stack.pop();
+            }
+            if let Some(top @ (CondFrame::IfHead | CondFrame::LetHead)) = stack.last_mut() {
+                *top = CondFrame::AfterThen;
+            }
+        }
+        TokenTree::Iden(s) if s == "else" => {
+            if matches!(stack.last(), Some(CondFrame::AfterThen)) {
+                stack.pop();
+            }
+        }
+        TokenTree::Block(_) => match stack.last() {
+            Some(CondFrame::BlockOwner) => {
+                stack.pop();
+            }
+            Some(CondFrame::LetHead) => {
+                // A `do ... end` block immediately after `=`/an operator, immediately
+                // before another `do ... end`, or (for the outer macro itself) immediately
+                // before `then` is part of the scrutinee expression, not the body block.
+                let prev_is_op = k <= arg_start
+                    || matches!(tokens[k - 1].item, TokenTree::Op(_, _));
+                let next_tok = tokens.get(k + 1).map(|t| &t.item);
+                let next_is_block = matches!(next_tok, Some(TokenTree::Block(_)));
+                let next_is_then = matches!(next_tok, Some(TokenTree::Iden(s)) if s == "then");
+                let next_is_else = matches!(next_tok, Some(TokenTree::Iden(s)) if s == "else");
+                if prev_is_op || next_is_block || (stack.len() == 1 && next_is_then) {
+                    return;
+                }
+                if next_is_else {
+                    if let Some(top) = stack.last_mut() {
+                        *top = CondFrame::AfterThen;
+                    }
+                } else {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn find_macro_arg_end(
+    name: &str,
+    tokens: &[Spanned<TokenTree>],
+    arg_start: usize,
+    stop_at_comma: bool,
+    stop_at_else: bool,
+) -> usize {
+    match macro_syntax_kind(name) {
+        MacroSyntaxKind::Default => tokens[arg_start..]
+            .iter()
+            .position(|t| {
+                matches!(&t.item, TokenTree::Op(op, _) if op == "|>" || op == "|?>" || (stop_at_comma && op == ","))
+                    || (stop_at_else && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
+            })
+            .map(|rel| arg_start + rel)
+            .unwrap_or(tokens.len()),
+        MacroSyntaxKind::DiscardAll => tokens[arg_start..]
+            .iter()
+            .position(|t| {
+                (stop_at_comma && matches!(&t.item, TokenTree::Op(op, _) if op == ","))
+                    || (stop_at_else && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
+            })
+            .map(|rel| arg_start + rel)
+            .unwrap_or(tokens.len()),
+        MacroSyntaxKind::BlockTerminated => {
+            let mut block_owners = 0usize;
+            for (k, tok) in tokens.iter().enumerate().skip(arg_start) {
+                if block_owners == 0 {
+                    if matches!(&tok.item, TokenTree::Block(_)) {
+                        let is_init_block = k == arg_start
+                            || matches!(tokens[k - 1].item, TokenTree::Op(_, _))
+                            || matches!(
+                                tokens.get(k + 1).map(|t| &t.item),
+                                Some(TokenTree::Block(_))
+                            );
+                        if !is_init_block {
+                            return k + 1;
+                        }
+                    }
+                    if stop_at_comma && matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
+                        return k;
+                    }
+                    if stop_at_else && matches!(&tok.item, TokenTree::Iden(kw) if kw == "else") {
+                        return k;
+                    }
+                } else if matches!(&tok.item, TokenTree::Block(_)) {
+                    block_owners -= 1;
+                    continue;
+                }
+                if matches!(
+                    &tok.item,
+                    TokenTree::Iden(s)
+                        if matches!(
+                            s.as_str(),
+                            "match" | "handle" | "mod" | "when-pipe" | "some-pipe"
+                        )
+                ) {
+                    block_owners += 1;
+                }
+            }
+            tokens.len()
+        }
+        MacroSyntaxKind::ConditionalBind => {
+            let mut stack = vec![CondFrame::LetHead];
+            for k in arg_start..tokens.len() {
+                if stop_at_comma && matches!(&tokens[k].item, TokenTree::Op(op, _) if op == ",") {
+                    return k;
+                }
+                if stack.is_empty()
+                    && stop_at_else
+                    && matches!(&tokens[k].item, TokenTree::Iden(kw) if kw == "else")
+                {
+                    return k;
+                }
+                let was_outer_let_head =
+                    stack.len() == 1 && matches!(stack[0], CondFrame::LetHead);
+                step_cond_stack(&mut stack, tokens, arg_start, k);
+                // A self-contained `if-let ... do ... end` / `when-match ... do ... end`
+                // with no trailing `else` finishes immediately after its `Block`, leaving
+                // any following `|>` / `|?>` / operators outside the macro call.
+                if was_outer_let_head
+                    && stack.is_empty()
+                    && matches!(&tokens[k].item, TokenTree::Block(_))
+                {
+                    return k + 1;
+                }
+            }
+            tokens.len()
+        }
+    }
+}
+
+fn find_if_cond_macro_end(
+    name: &str,
+    tokens: &[Spanned<TokenTree>],
+    arg_start: usize,
+) -> Option<usize> {
+    match macro_syntax_kind(name) {
+        MacroSyntaxKind::BlockTerminated => {
+            let mut block_owners = 0usize;
+            for (k, tok) in tokens.iter().enumerate().skip(arg_start) {
+                if block_owners == 0 {
+                    if matches!(&tok.item, TokenTree::Block(_)) {
+                        let is_init_block = k == arg_start
+                            || matches!(tokens[k - 1].item, TokenTree::Op(_, _))
+                            || matches!(
+                                tokens.get(k + 1).map(|t| &t.item),
+                                Some(TokenTree::Block(_))
+                            );
+                        if !is_init_block {
+                            return Some(k + 1);
+                        }
+                    }
+                } else if matches!(&tok.item, TokenTree::Block(_)) {
+                    block_owners -= 1;
+                    continue;
+                }
+                if matches!(
+                    &tok.item,
+                    TokenTree::Iden(s)
+                        if matches!(
+                            s.as_str(),
+                            "match" | "handle" | "mod" | "when-pipe" | "some-pipe"
+                        )
+                ) {
+                    block_owners += 1;
+                }
+            }
+            None
+        }
+        MacroSyntaxKind::ConditionalBind => {
+            let mut stack = vec![CondFrame::LetHead];
+            for k in arg_start..tokens.len() {
+                let is_outer_term = matches!(&tokens[k].item, TokenTree::Iden(kw) if kw == "then")
+                    || matches!(&tokens[k].item, TokenTree::Op(op, _) if op == "->");
+                if is_outer_term
+                    && (stack.is_empty()
+                        || (stack.len() == 1 && matches!(stack[0], CondFrame::AfterThen)))
+                {
+                    return Some(k);
+                }
+                let was_outer_let_head =
+                    stack.len() == 1 && matches!(stack[0], CondFrame::LetHead);
+                step_cond_stack(&mut stack, tokens, arg_start, k);
+                if was_outer_let_head
+                    && stack.is_empty()
+                    && matches!(&tokens[k].item, TokenTree::Block(_))
+                {
+                    return Some(k + 1);
+                }
+            }
+            None
+        }
+        MacroSyntaxKind::Default | MacroSyntaxKind::DiscardAll => tokens[arg_start..]
+            .iter()
+            .position(|t| {
+                matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "then" | "and" | "or"))
+                    || matches!(
+                        &t.item,
+                        TokenTree::Op(op, _)
+                            if matches!(
+                                op.as_str(),
+                                "->" | "|>" | "|?>" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~"
+                            )
+                    )
+            })
+            .map(|rel| arg_start + rel),
     }
 }

@@ -89,9 +89,9 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 - [x] Add crate-author convenience helpers on `RaisedEffect` (`crates/kikkoscript-common/src/effect.rs`), such as `condition_tag_and_payload()` for `(:ns/tag, payload)` matching.
 
 ### Wave 3 — Clojure Value/Data Standard Library, Prelude Macros & Data-Driven `std.spec`
-- [ ] Zero-parser-cost `prelude.kk` macros: `if-let` / `when-match` (with `else` support), `comment`, `when-pipe` (`cond->>`), `|?>` / `some-pipe` (`some->>`), and `tap` (built on `warn :tap/value`).
-- [ ] Persistent data, sequence, map, and set helpers: `into`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `merge-with`, `update-keys`, `update-vals`, `partition`, `dedupe`, `distinct`, `keep`, `some`, `select-keys`, `dissoc`, `rename-keys`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-union`, `set-inter`, `set-diff`, `set-subset?`.
-- [ ] Data-driven `std.spec` validation module reusing `~~` / `Accepts` predicates, qualified keywords, and structured explain-data error reports.
+- [x] Zero-parser-cost `prelude.kk` macros: `if-let` / `when-match` (with `else` support), `comment`, `when-pipe` (`cond->>`), `|?>` / `some-pipe` (`some->>`), and `tap` (built on `warn :tap/value`).
+- [x] Persistent data, sequence, map, and set helpers: `into`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `merge-with`, `update-keys`, `update-vals`, `partition` (`partition-all`), `dedupe`, `distinct`, `keep`, `some`, `select-keys`, `dissoc` (`dissoc-keys`), `rename-keys`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-union`, `set-inter` (`set-intersect`), `set-diff`, `set-is-subset` (canonical name per `docs/style-guide.md`, since `?` is an operator character).
+- [x] Data-driven `std.spec` validation module reusing `~~` / `Accepts` predicates, qualified keywords, and structured explain-data error reports.
 
 ### Wave 4 — Bespoke Inert KK Data Format *(Name & Extension TBD)*
 - [ ] **Design Gate 4a (User Review)**: Finalize an original, non-EDN-derivative format name and file extension (brainstorming freely — e.g., thematic candidates fitting Kikko/Umibudo such as `.kora`, `.bento`, `.nori`, `.konbu`, `.dashi`, or any off-the-wall candidate).

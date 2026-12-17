@@ -64,12 +64,15 @@ std = mod do
 
         ;;; Navigates a nested path of object keys inside a `Json` value.
         get-in :: [String] -> Json -> Option Json
-        get-in = path val -> match path do
-            | [] -> Some val
-            | [k, ..rest] -> match get-field k val do
-                | Some next -> get-in rest next
-                | None -> None
+        get-in = path val -> do
+            go = (rem, cur) -> match rem do
+                | [] -> Some cur
+                | [k, ..rest] -> match get-field k cur do
+                    | Some next -> go (rest, next)
+                    | None -> None
+                end
             end
+            go (path, val)
         end
 
         ;;; Extracts a `String` from `Json-Str`.

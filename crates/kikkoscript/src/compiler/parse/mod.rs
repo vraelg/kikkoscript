@@ -153,6 +153,8 @@ pub struct Parser {
     /// When `true`, `->` parses into `Sugar::Arrow` preserving full type ASTs
     /// (e.g. `Map String Int -> Int`, `(Int -> Int) -> Int`, `{ x: Int, .. } -> Int`).
     in_type_expr: bool,
+    /// Monotonic counter for parser-synthesized hygienic binders (e.g. `|?>`).
+    synth_counter: usize,
 }
 
 impl Parser {
@@ -213,6 +215,7 @@ impl Parser {
             symbol_names,
             depth: 0,
             in_type_expr: false,
+            synth_counter: 0,
         };
 
         let result = match &token_tree.item {
@@ -1969,6 +1972,59 @@ impl Parser {
                     Compose => self.binop(left, cur, true, Compose, |l, r| {
                         AST::Sugar(Sugar::comp(l, r))
                     }),
+                    OptCompose => {
+                        let synth_id = self.synth_counter;
+                        self.synth_counter += 1;
+                        let val_sym = self.intern_symbol(&format!("__opt_pipe#{}", synth_id));
+                        let none_sym = self.intern_symbol("None");
+                        let op_span = tree.span.clone();
+                        self.binop(left, cur, true, OptCompose, |l, r| {
+                            let r_span = r.span.clone();
+                            let some_pat = Spanned::new(
+                                Pattern::Label(
+                                    "Some".to_string(),
+                                    Box::new(Spanned::new(Pattern::Symbol(val_sym), op_span.clone())),
+                                ),
+                                op_span.clone(),
+                            );
+                            let some_body = Spanned::new(
+                                AST::Base(Base::call(
+                                    r,
+                                    Spanned::new(AST::Base(Base::Symbol(val_sym)), op_span.clone()),
+                                )),
+                                Span::combine(&op_span, &r_span),
+                            );
+                            let none_pat = Spanned::new(
+                                Pattern::Label(
+                                    "None".to_string(),
+                                    Box::new(Spanned::new(
+                                        Pattern::Lit(Lit::Unit),
+                                        op_span.clone(),
+                                    )),
+                                ),
+                                op_span.clone(),
+                            );
+                            let none_body = Spanned::new(
+                                AST::Base(Base::Label(none_sym, "None".to_string())),
+                                op_span.clone(),
+                            );
+                            AST::Base(Base::match_expr(
+                                l,
+                                vec![
+                                    crate::construct::tree::MatchArm {
+                                        pattern: some_pat,
+                                        guard: None,
+                                        body: some_body,
+                                    },
+                                    crate::construct::tree::MatchArm {
+                                        pattern: none_pat,
+                                        guard: None,
+                                        body: none_body,
+                                    },
+                                ],
+                            ))
+                        })
+                    }
                     Concat => self.binop(left, cur, true, Concat, |l, r| {
                         AST::Base(Base::binop(BinOp::Concat, l, r))
                     }),
@@ -2416,7 +2472,7 @@ impl Parser {
             ResOp::Lambda => Prec::Lambda,
             ResOp::Pair => Prec::Pair,
             ResOp::Field => Prec::Field,
-            ResOp::Compose => Prec::Compose,
+            ResOp::Compose | ResOp::OptCompose => Prec::Compose,
             ResOp::Is => Prec::Is,
 
             ResOp::Add | ResOp::Sub | ResOp::Concat | ResOp::SeqConcat => Prec::AddSub,

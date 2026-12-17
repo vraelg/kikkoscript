@@ -815,9 +815,10 @@ impl Unifier {
             }
         }
 
+        let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
+        unifier.improve_wanted_slice(&top_wanted)?;
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
         unifier.default_fractional_vars_above(0);
-        let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
         let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
         for (&sym, sch) in &unifier.scopes.env {
             if !sch.trait_bounds.is_empty() {
@@ -879,9 +880,10 @@ impl Unifier {
         let res = unifier.infer(sst, &root_eff);
         unifier.arena.level -= 1;
         let inferred = res.and_then(|ty| {
+            let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
+            unifier.improve_wanted_slice(&top_wanted)?;
             let scheme = unifier.generalize_checked(&ty, &sst.span)?;
             unifier.default_fractional_vars_above(0);
-            let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
             let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
             let resolved_eff = unifier.resolve_effect_row(&root_eff);
             let (effects, _) = resolved_eff.flatten();
