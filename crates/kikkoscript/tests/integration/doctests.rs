@@ -245,6 +245,7 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         "docs/embedding-rust.md",
         "docs/learn-kikkoscript-rust-ffi-in-y-minutes.md",
         "docs/benchmarks.md",
+        "docs/roadmap-waves.md",
         "docs/stability.md",
         "editors/README.md",
         "SECURITY.md",
