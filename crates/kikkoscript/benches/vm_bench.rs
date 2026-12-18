@@ -7,14 +7,18 @@
 //! `cargo bench --bench vm_bench`
 
 use std::{
+    collections::BTreeMap,
     hint::black_box,
     mem::size_of,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use kikkoscript::{
-    common::Data, compile_with_prelude, parse_syntax, prelude::typecheck_with_prelude,
-    typecheck_source, Host, Source, VM_SLOT_SIZE,
+    common::{regex::scan_grammar_highlights_prechecked, Data},
+    compile_with_prelude, flatten_non_overlapping, parse_syntax, prelude::typecheck_with_prelude,
+    typecheck_source, GrammarOptions, Host, IncrementalHighlighter, RuleId, SliceContext, Source,
+    TransitionTarget, VM_SLOT_SIZE,
 };
 
 struct BenchResult {
@@ -441,6 +445,155 @@ end
             let v = host.run_bytecode(nix_spans_bc.clone()).unwrap();
             assert_eq!(v, Data::Integer(250));
             black_box(v);
+        },
+    ));
+
+    // 5c. Live Helix-style viewport highlighting (uncompiled vs. CompiledGrammar + FirstSet)
+    //     and O(1) incremental single-line edit on a 5,000-line file.
+    let hl_grammar_src = r#"
+grammar Bench-Highlight do
+    token:a esc           { '\\' . }
+    token:a ident-inner   { <alpha + [_]> <alnum + [_]>* }
+    token:a interp        { '${' <ident-inner> '}' }
+
+    proto token:a tok     { <*> }
+    multi token:a tok:sym<fn>      { <sym> >> }
+    multi token:a tok:sym<let>     { <sym> >> }
+    multi token:a tok:sym<if>      { <sym> >> }
+    multi token:a tok:sym<else>    { <sym> >> }
+    multi token:a tok:sym<match>   { <sym> >> }
+    multi token:a tok:sym<return>  { <sym> >> }
+    multi token:a tok:sym<true>    { <sym> >> }
+    multi token:a tok:sym<false>   { <sym> >> }
+    multi token:a tok:sym<lcomm>   { '//' \N* }
+    multi token:a tok:sym<bopen>   { '/*' }
+    multi token:a tok:sym<str>     { '"' [ <esc> | <interp> | <-["\\\n]> ]*? '"' }
+    multi token:a tok:sym<hex>     { '0x' <xdigit>+ }
+    multi token:a tok:sym<num>     { <digit>+ [ '.' <digit>+ ]? }
+    multi token:a tok:sym<ident>   { <alpha + [_]> <alnum + [_]>* }
+    multi token:a tok:sym<op>      { '->' | '==' | '!=' | '<=' | '>=' | <[=+*/<>-]> }
+    multi token:a tok:sym<punct>   { <[(){}\[\],;:]> }
+    multi token:a tok:sym<ws>      { <space>+ }
+
+    token:a bclose        { '*/' }
+    token:a bbody         { [ <!before '*/'> \N ]+ }
+    token:a in-comment    { <bclose> | <bbody> }
+end
+Bench-Highlight
+"#;
+    let compiled_hl = Arc::new(host.eval_grammar_str(hl_grammar_src).unwrap());
+    let tok_id = compiled_hl.rule_id("tok").unwrap();
+    let mut viewport_60 = String::new();
+    for i in 0..60 {
+        viewport_60.push_str(&format!(
+            "fn step_{}(x) -> let msg = \"val=${{x}}\\n\" + 0x{:X} // row {}\n",
+            i,
+            i + 16,
+            i
+        ));
+    }
+    let mut raw_rule_ids = BTreeMap::new();
+    for (idx, k) in compiled_hl.rules_map().keys().enumerate() {
+        raw_rule_ids.insert(k.clone(), RuleId(idx as u32));
+    }
+    let hl_opts = GrammarOptions::default().with_max_lookbehind_bytes(Some(256));
+
+    results.push(bench(
+        "uncompiled_grammar_viewport_60l",
+        3,
+        30,
+        "20-rule proto/multi flat highlight scan of 60-line viewport (uncompiled)",
+        || {
+            let mut b = 5_000_000;
+            let res = scan_grammar_highlights_prechecked(
+                compiled_hl.rules_map(),
+                &raw_rule_ids,
+                "tok",
+                &viewport_60,
+                0,
+                viewport_60.len(),
+                SliceContext::full_document(),
+                hl_opts,
+                &mut b,
+            )
+            .unwrap();
+            let flat = flatten_non_overlapping(&res.spans, |r| Some(r.0));
+            black_box(flat.len());
+        },
+    ));
+
+    results.push(bench(
+        "compiled_grammar_viewport_60l",
+        3,
+        30,
+        "20-rule proto/multi flat highlight scan of 60-line viewport (CompiledGrammar+FirstSet)",
+        || {
+            let mut b = 5_000_000;
+            let res = compiled_hl
+                .scan_highlights(
+                    tok_id,
+                    &viewport_60,
+                    0,
+                    viewport_60.len(),
+                    SliceContext::full_document(),
+                    hl_opts,
+                    &mut b,
+                )
+                .unwrap();
+            let flat = flatten_non_overlapping(&res.spans, |r| Some(r.0));
+            black_box(flat.len());
+        },
+    ));
+
+    let in_comment_id = compiled_hl.rule_id("in-comment").unwrap();
+    let bopen_id = compiled_hl.rule_id("tok:sym<bopen>").unwrap();
+    let bclose_id = compiled_hl.rule_id("bclose").unwrap();
+    let mut inc_hl = IncrementalHighlighter::new(Arc::clone(&compiled_hl), tok_id, hl_opts)
+        .with_transition(
+            bopen_id,
+            TransitionTarget::Push {
+                target_rule: in_comment_id,
+                params: vec![],
+            },
+        )
+        .with_transition(bclose_id, TransitionTarget::Pop);
+    let mut doc_5k: Vec<String> = (0..5_000)
+        .map(|i| {
+            format!(
+                "fn step_{}(x) -> let msg = \"val=${{x}}\\n\" + 0x{:X} // row {}",
+                i,
+                i + 16,
+                i
+            )
+        })
+        .collect();
+    {
+        let mut init_budget = 50_000_000;
+        let _ = inc_hl
+            .highlight_viewport(doc_5k.len(), 0, doc_5k.len(), |i| doc_5k[i].as_str(), &mut init_budget)
+            .unwrap();
+    }
+    let mut toggle = false;
+    results.push(bench(
+        "incremental_1line_edit_5k_file",
+        10,
+        200,
+        "1-line edit + early convergence + flatten on 5,000-line file",
+        || {
+            toggle = !toggle;
+            doc_5k[2_500] = if toggle {
+                "fn step_2500(x) -> let msg = \"edited=${x}\\n\" + 0xBEEF // ok".to_string()
+            } else {
+                "fn step_2500(x) -> let msg = \"val=${x}\\n\" + 0x9D4 // row 2500".to_string()
+            };
+            inc_hl.apply_line_edit(2_500, 1, 1);
+            let mut b = 500_000;
+            let patch = inc_hl
+                .update_from_edit(doc_5k.len(), 2_500, doc_5k.len(), |i| doc_5k[i].as_str(), &mut b)
+                .unwrap();
+            assert_eq!(patch.lines_lexed, 1);
+            let flat = flatten_non_overlapping(&patch.lines[0].spans, |r| Some(r.0));
+            black_box(flat.len());
         },
     ));
 

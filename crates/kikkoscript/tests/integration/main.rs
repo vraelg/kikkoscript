@@ -7,6 +7,7 @@ mod effects_and_conditions;
 mod examples_dogfood;
 mod fledgling;
 mod fuzz_smoke;
+mod helix_live_highlighting;
 mod host_embedding;
 mod hybrid_type_system;
 mod kikko_security_capabilities;
