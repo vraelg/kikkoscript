@@ -76,7 +76,7 @@ assert-eq ((-> first []) |> with-default 42) 42
 
 ```kk
 assert-eq (compose inc (n -> n * 2) 20) 41
-assert-eq (flip (a b -> a - b) 3 10) 7
+assert-eq (flip sub 3 10) 7
 assert-eq (if-not (is-even 3) 'odd' 'even') 'odd'
 assert-eq (if-let n = Some 20 then n + 1 else 0) 21
 assert-eq (when-match Ok v = Ok 7 then v * 6 else 0) 42
@@ -305,7 +305,7 @@ use std.pred.{ matches, in-range, pred-and, by }
 use std.spec.{ pred, matching, spec-all, spec-by, is-valid, explain-data, assert-spec }
 use std.json.{ parse, get-field, get-in, get-index, as-string }
 use std.map.{ map-get-in, map-assoc-in, map-update-in }
-use std.stream.{ collect, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum }
+use std.stream.{ collect, collect-raw, then-flow, filtering, mapping, taking, sink-both, to-list, to-sum, to-product }
 use std.ord.{ compare-str, compare-int, compare-by, then-ord, make-ops, str-ops }
 use std.path.{ join, with-ext }
 use std.os.{ format-utc-iso8601 }
@@ -319,11 +319,12 @@ tag1 = doc |> get-field 'tags' |> option-and-then (get-index 1) |> option-and-th
 assert-eq (rev, tag1) ('abc123', 'prod')
 
 nested :: Map Keyword (Map Keyword Int) = { :db { :port 5432 } }
-nested2 = nested |> map-assoc-in [:db, :pool] 8 |> map-update-in [:db, :port] 0 (p -> p + 1)
+nested2 = nested |> map-assoc-in [:db, :pool] 8 |> map-update-in [:db, :port] 0 inc
 assert-eq (map-get-in [:db, :port] nested2, map-get-in [:db, :pool] nested2) (Some 5433, Some 8)
 
 pipe = filtering is-even |> then-flow (mapping (n -> n * 10)) |> then-flow (taking 3)
 assert-eq (collect (sink-both to-list to-sum) pipe (range 1 50)) ([20, 40, 60], 120)
+assert-eq (collect-raw (sink-both to-sum to-product) [1.5, 2.0]) (3.5, 3.0)
 
 record Host-Entry = { host :: String, port :: Int }
 entry-ops = make-ops (Ord-Spec { compare = compare-by .host compare-str |> then-ord (compare-by .port compare-int) })

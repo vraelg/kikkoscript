@@ -848,6 +848,7 @@ impl Unifier {
         let mut forward_group_active = false;
         let mut forward_pending_gen: Vec<(UniqueSymbol, Ty)> = Vec::new();
         let mut remaining_forward_defs = forward_syms.len();
+        let forward_wanted_len = self.traits.wanted_stack.last().map_or(0, Vec::len);
 
         if !forward_syms.is_empty() {
             forward_group_active = true;
@@ -910,6 +911,7 @@ impl Unifier {
                             if remaining_forward_defs == 0 {
                                 self.arena.level -= 1;
                                 forward_group_active = false;
+                                self.clamp_wanted_from(forward_wanted_len);
                                 for (gsym, gty) in forward_pending_gen.drain(..) {
                                     let scheme = self.generalize_checked(&gty, &stmt.span)?;
                                     self.scopes.env.insert(gsym, scheme);
@@ -923,13 +925,68 @@ impl Unifier {
             }
 
             last_ty = self.infer(stmt, eff)?;
+
+            // Any binding introduced while a forward-reference group is active was
+            // inferred at `level + 1` and may share placeholder type variables with
+            // `forward_syms`. Re-generalize unconstrained non-expansive single-symbol
+            // bindings alongside `forward_pending_gen` once the group closes, and clamp
+            // all others to `level` so no unquantified `level + 1` variable can be
+            // generalized away from an existing `env` entry.
+            if forward_group_active {
+                if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
+                    if let Some(sym) = single_pattern_sym(&pat.item) {
+                        if let Some(sch) = self.scopes.env.get(&sym).cloned() {
+                            if sch.trait_bounds.is_empty()
+                                && is_non_expansive(expr, &self.scopes.mutable_symbols)
+                                && !self.scopes.mutable_symbols.contains(&sym)
+                            {
+                                forward_pending_gen.push((sym, sch.ty));
+                            } else {
+                                self.clamp_levels(&sch.ty, self.arena.level - 1);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if forward_group_active {
             self.arena.level -= 1;
+            self.clamp_wanted_from(forward_wanted_len);
         }
 
         Ok(last_ty)
+    }
+
+    /// Clamps type and effect variables referenced by wanted trait constraints
+    /// pushed since `prev_wanted_len` down to `self.arena.level`.
+    ///
+    /// Used before generalization on binding forms that cannot attach per-symbol
+    /// dictionary parameters (compound pattern destructuring and forward-referenced
+    /// mutually recursive groups) so constrained variables remain monomorphic and
+    /// unify cleanly at downstream call sites.
+    fn clamp_wanted_from(&mut self, prev_wanted_len: usize) {
+        let new_constraints: Vec<(Ty, Option<EffectRow>)> = self
+            .traits
+            .wanted_stack
+            .last()
+            .map(|w| {
+                w.get(prev_wanted_len..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|wc| (wc.ty.clone(), wc.effect.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (wty, weff) in new_constraints {
+            self.clamp_levels(&wty, self.arena.level);
+            if let Some(er) = weff {
+                let (_, tail) = self.flatten_effect_row(&er);
+                if let Some(rv) = tail {
+                    self.lower_row_var_level(rv, self.arena.level);
+                }
+            }
+        }
     }
 
     pub(super) fn infer_assign(
@@ -1454,31 +1511,7 @@ impl Unifier {
         };
         if non_exp {
             self.arena.level -= 1;
-            // Compound pattern bindings (`(f, g) = ...`) cannot carry per-symbol trait
-            // dictionary parameters; clamp any type/effect variables referenced by newly
-            // emitted trait constraints so they stay monomorphic and unify at call sites
-            // instead of being generalized away from their wanted constraints.
-            let new_constraints: Vec<(Ty, Option<EffectRow>)> = self
-                .traits
-                .wanted_stack
-                .last()
-                .map(|w| {
-                    w.get(prev_wanted_len..)
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|wc| (wc.ty.clone(), wc.effect.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (wty, weff) in new_constraints {
-                self.clamp_levels(&wty, self.arena.level);
-                if let Some(er) = weff {
-                    let (_, tail) = self.flatten_effect_row(&er);
-                    if let Some(rv) = tail {
-                        self.lower_row_var_level(rv, self.arena.level);
-                    }
-                }
-            }
+            self.clamp_wanted_from(prev_wanted_len);
             for (sym, ty) in bound {
                 let scheme = self.generalize_checked(&ty, &pat.span)?;
                 self.scopes.env.insert(sym, scheme);

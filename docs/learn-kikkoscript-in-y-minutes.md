@@ -191,7 +191,7 @@ record User = {
 ; Identical functions without vs. with explicit `::` type signatures.
 ; `.active` and `.name` are field-accessor sections (shorthand for `u -> u.active`).
 ; Unannotated (inferred automatically):
-add = a b -> a + b
+add-nums = a b -> a + b
 active-names = users -> users |> filter .active |> map .name
 
 ; Standalone `::` signatures directly above `name = ...` (no outer parens needed):
@@ -203,10 +203,10 @@ add-int = a b -> a + b
 active-names-typed :: [{ active :: Bool, name :: String, .. }] -> [String]
 active-names-typed = users -> users |> filter .active |> map .name
 
-add-ten = add 10
+add-ten = add-nums 10
 ada = User { name = 'Ada', active = true, role = 'admin' }
 bob = User { name = 'Bob', active = false, role = 'guest' }
-assert-eq (add-ten 32, add-int 10 32, add -5 +3) (42, 42, -2)
+assert-eq (add-ten 32, add-int 10 32, add-nums -5 +3) (42, 42, -2)
 assert-eq (active-names [ada, bob]) ['Ada']
 assert-eq (active-names-typed [ada]) ['Ada']
 
@@ -572,8 +572,8 @@ intermediate list allocations across six orthogonal pieces:
 ```kk
 use std.map.{ select-map, select-all-map, map-get-in, map-assoc-in, map-update-in }
 use std.stream.{
-    collect, then-flow, filtering, mapping, dedupe, taking,
-    sink-both, sink-map, to-list, to-sum, to-count
+    collect, collect-raw, then-flow, filtering, mapping, dedupe, taking,
+    sink-both, sink-map, to-list, to-sum, to-product, to-count
 }
 
 type Svc-Val = String | Int | Keyword
@@ -637,6 +637,8 @@ stats-sink = sink-both (mapping service-weight to-sum) to-count
 dual-sink = sink-both (mapping service-label to-list) stats-sink
 (live-names, (total-weight, avg-weight)) = services |> collect dual-sink live-flow
 assert-eq (live-names, total-weight, avg-weight) (['edge-api', 'canary', 'billing'], 100, 33)
+; `to-sum` and `to-product` are polymorphic over `trait Arith` (`Int`, `Rat`, `Float`, custom impls)
+assert-eq (collect-raw (sink-both to-sum to-product) [1.5, 2.0]) (3.5, 3.0)
 
 ; 4. Nested persistent path reads and updates via `std.map`
 type Leaf = String | Int

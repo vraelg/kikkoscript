@@ -321,6 +321,44 @@ stream-empty-rat = (collect-raw to-sum ([] :: [Rat]), collect-raw to-product ([]
         Host::sandbox(1_000_000).eval_str(bad_poly_pat).is_err(),
         "tuple-destructured trait closure must stay monomorphic"
     );
+
+    // Mutually recursive / forward-referenced functions calling trait methods (`Arith`,
+    // `To-String`) must clamp newly emitted wanted constraints rather than generalizing
+    // them away, while unconstrained forward-referenced functions still generalize.
+    let fwd_ok = r#"
+ping = x -> pong (inc x)
+pong = y -> if false then ping y else y
+
+fmt-a = x -> fmt-b x
+fmt-b = y -> if false then fmt-a y else to-string y
+
+use-id = x -> fwd-id x
+fwd-id = x -> x
+
+(ping 41, fmt-a 7, use-id 1, fwd-id "ok")
+"#;
+    let fwd_val = Host::sandbox(1_000_000)
+        .eval_str(fwd_ok)
+        .expect("mutually recursive trait functions and polymorphic forward id must succeed");
+    assert_eq!(
+        fwd_val,
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::string("7"),
+            Data::Integer(1),
+            Data::string("ok"),
+        ])
+    );
+
+    let bad_fwd_poly = r#"
+ping = x -> pong (inc x)
+pong = y -> if false then ping y else y
+(ping 41, pong 1.5)
+"#;
+    assert!(
+        Host::sandbox(1_000_000).eval_str(bad_fwd_poly).is_err(),
+        "forward-referenced trait closure must stay monomorphic across call sites"
+    );
 }
 
 #[test]
