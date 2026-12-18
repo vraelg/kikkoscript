@@ -68,7 +68,7 @@ impl<'a> Matcher<'a> {
                     self.furthest_rule = self.current_rule.clone();
                     idx += 1;
                 }
-                item if !node_has_internal_backtracking(item) => {
+                item if !node_has_internal_backtracking(item, self.flags) => {
                     match self.match_node(item, pos, depth)? {
                         MatchSignal::Matched(next_pos) => {
                             pos = next_pos;

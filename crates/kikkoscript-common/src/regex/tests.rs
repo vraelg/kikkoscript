@@ -1073,3 +1073,88 @@ fn raku_s05_anychar_matches_newline_and_crlf_end_of_line() {
     let texts: alloc::vec::Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
     assert_eq!(texts, alloc::vec!["alpha", "beta", "gamma"]);
 }
+
+#[test]
+fn ratchet_quantified_alternations_avoid_cps_depth_overflow_and_preserve_cuts() {
+    let mut budget = 2_000_000;
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+
+    // 1. 10 KB escaped string with lazy alternation (`[ '\\' . | <-["]> ]*?`)
+    //    previously hit MAX_CPS_DEPTH = 128 after ~128 characters.
+    let str_rx = RegexProgram::compile("'\"' [ '\\\\' . | <-[\"]> ]*? '\"'", tok).unwrap();
+    let mut long_str = String::from("\"");
+    for i in 0..5_000 {
+        if i % 50 == 0 {
+            long_str.push_str("\\\"");
+        } else {
+            long_str.push('a');
+        }
+    }
+    long_str.push('"');
+    let m = str_rx
+        .find_first(&long_str, &mut budget)
+        .expect("10 KB escaped string must not hit MAX_CPS_DEPTH")
+        .expect("escaped string must match");
+    assert_eq!(m.start, 0);
+    assert_eq!(m.end, long_str.len());
+
+    // 2. 10 KB nested multiline block comment in a grammar.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "block".to_string(),
+        Arc::new(RegexProgram::compile("'/*' [ <block> || . ]*? '*/'", tok).unwrap()),
+    );
+    let mut big_comment = String::from("/* ");
+    big_comment.push_str(&"x\n".repeat(2_000));
+    big_comment.push_str("/* inner */ ");
+    big_comment.push_str(&"y".repeat(2_000));
+    big_comment.push_str(" */");
+    let (res, _) = parse_grammar_spans(
+        &g,
+        "block",
+        &big_comment,
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let node = res.expect("large nested multiline block comment must parse without MaxDepthExceeded");
+    assert_eq!((node.start, node.end), (0, big_comment.len()));
+
+    // 3. Inline `[:!r ...]` inside a `:r` token still backtracks properly.
+    let inline_bt = RegexProgram::compile("[:!r 'ab' | 'a' ] 'b'", tok).unwrap();
+    let m_bt = inline_bt
+        .find_first("ab", &mut budget)
+        .unwrap()
+        .expect("inline [:!r ...] alternation must still backtrack");
+    assert_eq!(m_bt.text, "ab");
+
+    let inline_bt_quant = RegexProgram::compile("[:!r ['ab' | 'a']+ ] 'b'", tok).unwrap();
+    let m_bt_q = inline_bt_quant
+        .find_first("ab", &mut budget)
+        .unwrap()
+        .expect("inline [:!r ...+] quantifier must still backtrack");
+    assert_eq!(m_bt_q.text, "ab");
+
+    // 4. Cut `::` inside a ratchet alternation still reports committed failure
+    //    when the outer continuation fails.
+    let mut g_cut = BTreeMap::new();
+    g_cut.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("[ 'a' :: 'b' | 'a' 'c' ] 'd'", tok).unwrap()),
+    );
+    let (cut_res, _) = parse_grammar_spans(
+        &g_cut,
+        "top",
+        "abX",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let cut_err = cut_res.expect_err("cut failure expected");
+    assert!(cut_err.committed, "cut inside ratchet alt must stay committed: {:?}", cut_err);
+    assert_eq!(cut_err.offset, 2);
+}

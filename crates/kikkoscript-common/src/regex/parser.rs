@@ -211,9 +211,9 @@ impl<'a> RxParser<'a> {
             return Err("Goal operator `~` cannot use bare `::` or `:::` as body".to_string());
         }
         let sigspace = self.flags.sigspace && (ws_after_open || ws_after_tilde || ws_after_goal);
-        let has_backtracking = node_has_internal_backtracking(&open)
-            || node_has_internal_backtracking(&inner)
-            || node_has_internal_backtracking(&goal);
+        let has_backtracking = node_has_internal_backtracking(&open, self.flags)
+            || node_has_internal_backtracking(&inner, self.flags)
+            || node_has_internal_backtracking(&goal, self.flags);
         Ok((
             RxNode::Goal {
                 open: Box::new(open),
@@ -333,10 +333,10 @@ impl<'a> RxParser<'a> {
             (None, false)
         };
 
-        let body_backtracks = node_has_internal_backtracking(&atom);
+        let body_backtracks = node_has_internal_backtracking(&atom, self.flags);
         let sep_backtracks = sep
             .as_deref()
-            .is_some_and(node_has_internal_backtracking);
+            .is_some_and(|s| node_has_internal_backtracking(s, self.flags));
         Ok(RxNode::Quant {
             body: Box::new(atom),
             min,

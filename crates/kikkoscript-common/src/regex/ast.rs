@@ -449,15 +449,36 @@ impl proptest::arbitrary::Arbitrary for RegexProgram {
     }
 }
 
-/// Precomputed at compile time on `RxNode::Quant` and used by `match_seq_with_k`
-/// so matching never walks ASTs dynamically.
-pub(super) fn node_has_internal_backtracking(node: &RxNode) -> bool {
+/// Precomputed at compile time on `RxNode::Quant` / `RxNode::Goal` and used by
+/// `match_seq_with_k` so matching never walks ASTs unnecessarily.
+///
+/// Ratchet-aware: under `flags.ratchet == true`, alternations (`|` / `||`),
+/// `<*>` proto dispatches, and conjunctions (`&` / `&&`) commit to their first
+/// matched span and do not yield alternative endpoints to outer continuations
+/// unless a branch itself backtracks or contains a cut (`::` / `:::`) whose
+/// committed-failure scope must see the outer continuation.
+pub(super) fn node_has_internal_backtracking(node: &RxNode, flags: RegexFlags) -> bool {
     match node {
-        RxNode::AltOrdered(_)
-        | RxNode::AltLongest(_)
-        | RxNode::ConjOrdered(_)
-        | RxNode::ConjLongest(_)
-        | RxNode::ProtoDispatch => true,
+        RxNode::Commit | RxNode::CommitRule => true,
+        RxNode::AltOrdered(branches) | RxNode::AltLongest(branches) => {
+            if flags.ratchet {
+                branches
+                    .iter()
+                    .any(|b| node_has_internal_backtracking(b, flags))
+            } else {
+                true
+            }
+        }
+        RxNode::ConjOrdered(branches) | RxNode::ConjLongest(branches) => {
+            if flags.ratchet {
+                branches
+                    .iter()
+                    .any(|b| node_has_internal_backtracking(b, flags))
+            } else {
+                true
+            }
+        }
+        RxNode::ProtoDispatch => !flags.ratchet,
         RxNode::Goal {
             has_backtracking, ..
         } => *has_backtracking,
@@ -467,10 +488,16 @@ pub(super) fn node_has_internal_backtracking(node: &RxNode) -> bool {
             sep_backtracks,
             ..
         } => *mode != QuantMode::Ratchet || *body_backtracks || *sep_backtracks,
-        RxNode::Seq(xs) => xs.iter().any(node_has_internal_backtracking),
-        RxNode::PosCapture(inner)
-        | RxNode::NamedCapture(_, inner)
-        | RxNode::WithFlags { body: inner, .. } => node_has_internal_backtracking(inner),
+        RxNode::Seq(xs) => xs
+            .iter()
+            .any(|x| node_has_internal_backtracking(x, flags)),
+        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+            node_has_internal_backtracking(inner, flags)
+        }
+        RxNode::WithFlags {
+            flags: inner_flags,
+            body,
+        } => node_has_internal_backtracking(body, *inner_flags),
         _ => false,
     }
 }
