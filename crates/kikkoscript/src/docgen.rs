@@ -35,7 +35,7 @@ fn source_path_string(source: &Source) -> String {
 fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbolInfo> {
     symbols
         .into_iter()
-        .filter(|sym| sym.is_public)
+        .filter(|sym| sym.is_public && !sym.name.starts_with("__"))
         .map(|mut sym| {
             if !sym.children.is_empty() {
                 sym.children = filter_public_symbols(sym.children);
@@ -43,6 +43,17 @@ fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbol
             sym
         })
         .collect()
+}
+
+fn format_module_summary(sym: &DocumentSymbolInfo) -> String {
+    if sym.children.is_empty() {
+        "mod do ... end".to_string()
+    } else if sym.children.len() <= 4 {
+        let names: Vec<&str> = sym.children.iter().map(|c| c.name.as_str()).collect();
+        format!("mod {{ {} }}", names.join(", "))
+    } else {
+        format!("mod ({} public exports)", sym.children.len())
+    }
 }
 
 /// Extracts module-level and public symbol-level documentation plus inferred
@@ -135,9 +146,13 @@ fn render_module_body(doc: &ModuleDoc, base_level: usize, out: &mut String) {
     let _ = writeln!(out, "| Symbol | Kind | Signature |");
     let _ = writeln!(out, "|---|---|---|");
     for sym in &doc.symbols {
-        let sig_cell = match &sym.detail {
-            Some(d) => format!("`{}`", escape_md_cell(d)),
-            None => "—".to_string(),
+        let sig_cell = if sym.kind == DocumentSymbolKind::Module {
+            format!("`{}`", escape_md_cell(&format_module_summary(sym)))
+        } else {
+            match &sym.detail {
+                Some(d) => format!("`{}`", escape_md_cell(d)),
+                None => "—".to_string(),
+            }
         };
         let _ = writeln!(
             out,
@@ -227,15 +242,44 @@ fn render_symbol_entry(
     }
 
     if sym.kind == DocumentSymbolKind::Trait && !sym.children.is_empty() {
-        let _ = writeln!(out, "| Method | Signature |");
-        let _ = writeln!(out, "|---|---|");
-        for m in &sym.children {
-            let sig = m
-                .detail
-                .as_deref()
-                .map(|d| format!("`{}`", escape_md_cell(d)))
-                .unwrap_or_else(|| "—".to_string());
-            let _ = writeln!(out, "| `{}` | {} |", escape_md_cell(&m.name), sig);
+        let has_docs = sym
+            .children
+            .iter()
+            .any(|m| m.doc.as_deref().is_some_and(|d| !d.trim().is_empty()));
+        if has_docs {
+            let _ = writeln!(out, "| Method | Signature | Description |");
+            let _ = writeln!(out, "|---|---|---|");
+            for m in &sym.children {
+                let sig = m
+                    .detail
+                    .as_deref()
+                    .map(|d| format!("`{}`", escape_md_cell(d)))
+                    .unwrap_or_else(|| "—".to_string());
+                let desc = m
+                    .doc
+                    .as_deref()
+                    .map(|d| escape_md_cell(d.trim()))
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| "—".to_string());
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | {} |",
+                    escape_md_cell(&m.name),
+                    sig,
+                    desc
+                );
+            }
+        } else {
+            let _ = writeln!(out, "| Method | Signature |");
+            let _ = writeln!(out, "|---|---|");
+            for m in &sym.children {
+                let sig = m
+                    .detail
+                    .as_deref()
+                    .map(|d| format!("`{}`", escape_md_cell(d)))
+                    .unwrap_or_else(|| "—".to_string());
+                let _ = writeln!(out, "| `{}` | {} |", escape_md_cell(&m.name), sig);
+            }
         }
         out.push('\n');
     }
@@ -244,11 +288,15 @@ fn render_symbol_entry(
         let _ = writeln!(out, "| Member | Kind | Signature |");
         let _ = writeln!(out, "|---|---|---|");
         for child in &sym.children {
-            let sig = child
-                .detail
-                .as_deref()
-                .map(|d| format!("`{}`", escape_md_cell(d)))
-                .unwrap_or_else(|| "—".to_string());
+            let sig = if child.kind == DocumentSymbolKind::Module {
+                format!("`{}`", escape_md_cell(&format_module_summary(child)))
+            } else {
+                child
+                    .detail
+                    .as_deref()
+                    .map(|d| format!("`{}`", escape_md_cell(d)))
+                    .unwrap_or_else(|| "—".to_string())
+            };
             let _ = writeln!(
                 out,
                 "| `{}.{}` | {} | {} |",
@@ -276,10 +324,7 @@ fn format_symbol_code_block(sym: &DocumentSymbolInfo, display_name: &str) -> Str
             Some(sig) => format!("effect {}\n{} :: {}", display_name, display_name, sig),
             None => format!("effect {}", display_name),
         },
-        DocumentSymbolKind::Module => match &sym.detail {
-            Some(sig) => format!("{} :: {}", display_name, sig),
-            None => format!("{} = mod do ... end", display_name),
-        },
+        DocumentSymbolKind::Module => format!("{} = mod do ... end", display_name),
         DocumentSymbolKind::Function | DocumentSymbolKind::Variable => match &sym.detail {
             Some(sig) => format!("{} :: {}", display_name, sig),
             None => display_name.to_string(),

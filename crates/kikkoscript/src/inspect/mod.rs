@@ -16,27 +16,38 @@ use crate::{
     common::{Span, Module, Source},
     compat::*,
     compiler::{syntax::Syntax, Desugarer, Hoister, Lexer, Reader, Unifier},
-    prelude::{build_module_ast_with_options, inspect_user_tree_with_prelude, tokens_std_needs},
+    prelude::{
+        build_module_ast_with_options, inspect_builtin_std_tree, inspect_user_tree_with_prelude,
+        match_builtin_std_source, tokens_std_needs,
+    },
 };
 
 mod docs;
 mod hover;
 mod lint;
+mod quickfix;
+mod semantic;
 mod signature;
 mod symbols;
 
 pub use docs::{builtin_condition_hover, static_completion_entries, static_signature_entries};
 pub use lint::lint_module_with_prelude;
+pub use quickfix::{QuickFix, QuickFixEdit};
+pub use semantic::{
+    encode_semantic_tokens, SemanticTokenInfo, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
+};
 
 use docs::{
     build_completion_entries, build_signature_entries, format_sig_hover, partition_doc_comments,
 };
 use hover::collect_hovers_and_refs;
 use lint::collect_unused_binding_warnings_for_source;
+use quickfix::compute_quick_fixes;
+use semantic::build_semantic_tokens;
 use signature::{compute_signature_params, extract_call_context_at};
 use symbols::{
-    collect_defs_and_symbols, collect_raw_macro_refs, extract_raw_macro_symbols,
-    index_sibling_module_defs, DefIndex,
+    collect_cross_module_macro_refs, collect_defs_and_symbols, collect_pub_decl_refs,
+    collect_raw_macro_refs, extract_raw_macro_symbols, index_sibling_module_defs, DefIndex,
 };
 
 /// 0-based UTF-16 line/column span paired with UTF-8 byte offsets, matching
@@ -169,6 +180,90 @@ pub struct SignatureHelpResult {
     pub active_parameter: usize,
 }
 
+/// Fine-grained semantic classification tag shared by semantic tokens and
+/// rename validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SymbolKindTag {
+    Value,
+    Function,
+    Parameter,
+    Mutable,
+    Module,
+    Type,
+    Record,
+    Trait,
+    Effect,
+    Constructor,
+    Macro,
+    Field,
+}
+
+impl SymbolKindTag {
+    /// Returns `true` for capitalized KikkoScript namespace symbols (`Type`,
+    /// `Record`, `Trait`, `Effect`, `Constructor`).
+    pub fn expects_capitalized(self) -> bool {
+        matches!(
+            self,
+            SymbolKindTag::Type
+                | SymbolKindTag::Record
+                | SymbolKindTag::Trait
+                | SymbolKindTag::Effect
+                | SymbolKindTag::Constructor
+        )
+    }
+}
+
+/// Canonical identity for a renameable symbol across single-file and
+/// workspace-wide rename operations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SymbolTargetKey {
+    /// Lexical local symbol defined inside the active document (`UniqueSymbol` raw id).
+    Local(usize),
+    /// File-anchored declaration `(canonical_path, def_start_byte, def_end_byte)`.
+    /// Matches references across sibling files pointing to the exact same definition.
+    Anchored {
+        path: String,
+        start_byte: usize,
+        end_byte: usize,
+    },
+}
+
+/// Syntactic role of a [`SymbolOccurrence`] used to produce valid edits during rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OccurrenceRole {
+    Declaration,
+    Reference,
+    /// Record pattern field punning (`User { age }`) -> renaming local binding
+    /// expands to `age = <new_name>` so the record field name stays intact.
+    PunnedFieldPat,
+    /// Record literal field punning (`User { age }`) -> renaming local variable
+    /// expands to `age = <new_name>` so the record field name stays intact.
+    PunnedFieldVal,
+    /// Unaliased `use mod.{ name }` import item.
+    UseImport,
+    /// Original exported name in `use mod.{ orig as alias }`.
+    UseImportSource,
+    /// Local alias in `use mod.{ orig as alias }`.
+    UseImportAlias,
+    /// Qualified module member projection (`mod.member`).
+    ModuleMember,
+}
+
+/// A resolved identifier/type/trait/macro occurrence recorded during static
+/// inspection for semantic highlighting and lexical/workspace rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolOccurrence {
+    pub key: SymbolTargetKey,
+    pub name: String,
+    pub range: TextRange,
+    pub role: OccurrenceRole,
+    pub kind: SymbolKindTag,
+    pub is_exported: bool,
+    pub is_builtin: bool,
+    pub target_path: Option<String>,
+    pub target_range: Option<TextRange>,
+}
+
 /// Complete static inspection snapshot for a single KikkoScript document.
 #[derive(Debug, Clone, Default)]
 pub struct DocumentAnalysis {
@@ -180,6 +275,8 @@ pub struct DocumentAnalysis {
     pub definitions: Vec<DefinitionLink>,
     pub completions: Vec<CompletionEntry>,
     pub signatures: Vec<SignatureEntry>,
+    pub semantic_tokens: Vec<SemanticTokenInfo>,
+    pub occurrences: Vec<SymbolOccurrence>,
     pub document_type: Option<String>,
 }
 
@@ -198,6 +295,25 @@ impl DocumentAnalysis {
             .iter()
             .filter(|d| d.origin.contains_pos(line, col_utf16))
             .min_by_key(|d| d.origin.byte_len())
+    }
+
+    /// Returns the narrowest [`SymbolOccurrence`] covering 0-based `(line, col_utf16)`.
+    pub fn occurrence_at(&self, line: usize, col_utf16: usize) -> Option<&SymbolOccurrence> {
+        self.occurrences
+            .iter()
+            .filter(|o| o.range.contains_pos(line, col_utf16))
+            .min_by_key(|o| o.range.byte_len())
+    }
+
+    /// Encodes [`Self::semantic_tokens`] as an LSP 3.16 relative integer array.
+    pub fn encode_semantic_tokens(&self) -> Vec<u32> {
+        encode_semantic_tokens(&self.semantic_tokens)
+    }
+
+    /// Computes ready-to-apply quick-fix code actions for diagnostics and
+    /// warnings overlapping `selection` in `text`.
+    pub fn quick_fixes_for_range(&self, text: &str, selection: TextRange) -> Vec<QuickFix> {
+        compute_quick_fixes(self, text, selection)
     }
 
     /// Computes active signature help at 0-based `(line, col_utf16)` inside
@@ -272,6 +388,14 @@ pub fn span_to_text_range(span: &Span) -> TextRange {
 pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     let mut analysis = DocumentAnalysis::default();
 
+    // Authenticate exact built-in stdlib sources (`prelude.kk`, `std_*.kk`) so
+    // `kk doc` and `kk lsp` analyze them with their real internal dependencies
+    // without ever granting privileges to modified/untrusted user files.
+    let (source, builtin_std_match) = match match_builtin_std_source(&source) {
+        Some((auth_src, which)) => (auth_src, Some(which)),
+        None => (source, None),
+    };
+
     // Extract `;;;` / `;;;;` doc-comment blocks up front so both module docs and
     // declaration-attached docs are available even if later phases fail.
     let (module_doc, doc_by_target_line) = partition_doc_comments(&source.contents);
@@ -286,6 +410,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
             return analysis;
         }
     };
+    let raw_tokens = tokens.clone();
     let std_needs = tokens_std_needs(&tokens);
 
     let user_tree = match Reader::read(tokens) {
@@ -294,39 +419,66 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            analysis.semantic_tokens = build_semantic_tokens(&source, &raw_tokens, &[]);
             return analysis;
         }
     };
+
+    let self_path = source.path_display();
 
     // Collect `macro name = ...` symbols and call-site links before macro
     // expansion strips macro declarations from the AST.
     let (macro_symbols, macro_defs) =
         extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
-    let mut macro_def_map: HashMap<String, (TextRange, Option<String>)> = HashMap::new();
+    let mut macro_def_map: HashMap<String, (TextRange, Option<String>, Option<String>)> =
+        HashMap::new();
     for (mname, mrange, mdoc) in &macro_defs {
-        macro_def_map.insert(mname.clone(), (*mrange, mdoc.clone()));
+        macro_def_map.insert(mname.clone(), (*mrange, None, mdoc.clone()));
         analysis.hovers.push(HoverEntry {
             range: *mrange,
             contents: format_sig_hover(mname, "macro", mdoc.as_deref()),
+        });
+        analysis.occurrences.push(SymbolOccurrence {
+            key: SymbolTargetKey::Anchored {
+                path: self_path.clone(),
+                start_byte: mrange.start_byte,
+                end_byte: mrange.end_byte,
+            },
+            name: mname.clone(),
+            range: *mrange,
+            role: OccurrenceRole::Declaration,
+            kind: SymbolKindTag::Macro,
+            is_exported: true,
+            is_builtin: false,
+            target_path: None,
+            target_range: Some(*mrange),
         });
     }
     if !macro_def_map.is_empty() {
         collect_raw_macro_refs(
             &user_tree,
             &source,
+            &self_path,
             &macro_def_map,
             &mut analysis.hovers,
             &mut analysis.definitions,
+            &mut analysis.occurrences,
         );
     }
 
-    let pipeline = match inspect_user_tree_with_prelude(user_tree, std_needs) {
+    let pipeline_res = match builtin_std_match {
+        Some(which) => inspect_builtin_std_tree(user_tree, which),
+        None => inspect_user_tree_with_prelude(user_tree, std_needs),
+    };
+    let pipeline = match pipeline_res {
         Ok(out) => out,
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            analysis.semantic_tokens =
+                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
             return analysis;
         }
     };
@@ -342,9 +494,18 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         }
     }
 
+    let root_pub_aliased_only_locals =
+        compute_aliased_only_pub_locals(&pipeline.meta.root_pub_entry_spans);
     let mut index = DefIndex {
+        self_path: self_path.clone(),
         doc_by_target_line,
         use_import_syms: pipeline.meta.use_import_syms.clone(),
+        pub_use_import_syms: pipeline.meta.pub_use_import_syms.clone(),
+        mut_syms: pipeline.meta.mutable_symbols.clone(),
+        root_has_pub: pipeline.meta.root_has_pub,
+        root_pub_locals: pipeline.meta.root_pub_locals.clone(),
+        root_pub_aliased_only_locals,
+        pub_decls: vec![(None, pipeline.meta.root_pub_entry_spans.clone())],
         side_table: pipeline.side_table,
         ..DefIndex::default()
     };
@@ -358,6 +519,16 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &mut index,
         &mut analysis.symbols,
         &mut analysis.definitions,
+        &mut analysis.hovers,
+        &mut analysis.occurrences,
+    );
+    collect_pub_decl_refs(
+        &source,
+        &pipeline.meta.symbol_names,
+        &macro_def_map,
+        &index,
+        &mut analysis.definitions,
+        &mut analysis.occurrences,
     );
     // Keep document symbols in source order (merging macros and declarations cleanly).
     analysis
@@ -377,7 +548,10 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &index,
         &mut analysis.hovers,
         &mut analysis.definitions,
+        &mut analysis.occurrences,
     );
+    analysis.semantic_tokens =
+        build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
     analysis.completions = build_completion_entries(
         &analysis.symbols,
         &pipeline.meta.symbol_names,
@@ -414,34 +588,88 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
             return analysis;
         }
     };
+    let raw_tokens = tokens.clone();
     let user_tree = match Reader::read(tokens) {
         Ok(tree) => tree,
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            analysis.semantic_tokens = build_semantic_tokens(&source, &raw_tokens, &[]);
             return analysis;
         }
     };
 
+    let self_path = source.path_display();
+
     let (macro_symbols, macro_defs) =
         extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
-    let mut macro_def_map: HashMap<String, (TextRange, Option<String>)> = HashMap::new();
+    let mut macro_def_map: HashMap<String, (TextRange, Option<String>, Option<String>)> =
+        HashMap::new();
     for (mname, mrange, mdoc) in &macro_defs {
-        macro_def_map.insert(mname.clone(), (*mrange, mdoc.clone()));
+        macro_def_map.insert(mname.clone(), (*mrange, None, mdoc.clone()));
         analysis.hovers.push(HoverEntry {
             range: *mrange,
             contents: format_sig_hover(mname, "macro", mdoc.as_deref()),
         });
+        analysis.occurrences.push(SymbolOccurrence {
+            key: SymbolTargetKey::Anchored {
+                path: self_path.clone(),
+                start_byte: mrange.start_byte,
+                end_byte: mrange.end_byte,
+            },
+            name: mname.clone(),
+            range: *mrange,
+            role: OccurrenceRole::Declaration,
+            kind: SymbolKindTag::Macro,
+            is_exported: true,
+            is_builtin: false,
+            target_path: None,
+            target_range: Some(*mrange),
+        });
+    }
+
+    // Index macro definitions from sibling modules for cross-module `use m.{ mac }`
+    // and `m.mac` go-to-definition / hover / rename before macro expansion runs.
+    let mut sibling_macros: HashMap<(String, String), (TextRange, String, Option<String>)> =
+        HashMap::new();
+    for child in module.children() {
+        let Some(mod_name) = child.name() else {
+            continue;
+        };
+        let child_src = child.source();
+        let child_path = child_src.path_display();
+        let (_, child_docs) = partition_doc_comments(&child_src.contents);
+        if let Ok(ctoks) = Lexer::lex(Arc::clone(child_src)) {
+            if let Ok(ctree) = Reader::read(ctoks) {
+                let (_, cdefs) = extract_raw_macro_symbols(&ctree, child_src, &child_docs);
+                for (mname, mrange, mdoc) in cdefs {
+                    sibling_macros.insert((mod_name.clone(), mname), (mrange, child_path.clone(), mdoc));
+                }
+            }
+        }
+    }
+    if !sibling_macros.is_empty() {
+        collect_cross_module_macro_refs(
+            &user_tree,
+            &source,
+            &sibling_macros,
+            &mut macro_def_map,
+            &mut analysis.hovers,
+            &mut analysis.definitions,
+            &mut analysis.occurrences,
+        );
     }
     if !macro_def_map.is_empty() {
         collect_raw_macro_refs(
             &user_tree,
             &source,
+            &self_path,
             &macro_def_map,
             &mut analysis.hovers,
             &mut analysis.definitions,
+            &mut analysis.occurrences,
         );
     }
 
@@ -451,6 +679,8 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            analysis.semantic_tokens =
+                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
             return analysis;
         }
     };
@@ -460,6 +690,8 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            analysis.semantic_tokens =
+                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
             return analysis;
         }
     };
@@ -469,6 +701,8 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
+            analysis.semantic_tokens =
+                build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
             return analysis;
         }
     };
@@ -484,9 +718,18 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
         }
     }
 
+    let root_pub_aliased_only_locals =
+        compute_aliased_only_pub_locals(&meta.root_pub_entry_spans);
     let mut index = DefIndex {
+        self_path: self_path.clone(),
         doc_by_target_line,
         use_import_syms: meta.use_import_syms.clone(),
+        pub_use_import_syms: meta.pub_use_import_syms.clone(),
+        mut_syms: meta.mutable_symbols.clone(),
+        root_has_pub: meta.root_has_pub,
+        root_pub_locals: meta.root_pub_locals.clone(),
+        root_pub_aliased_only_locals,
+        pub_decls: vec![(None, meta.root_pub_entry_spans.clone())],
         side_table,
         ..DefIndex::default()
     };
@@ -501,6 +744,16 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
         &mut index,
         &mut analysis.symbols,
         &mut analysis.definitions,
+        &mut analysis.hovers,
+        &mut analysis.occurrences,
+    );
+    collect_pub_decl_refs(
+        &source,
+        &meta.symbol_names,
+        &macro_def_map,
+        &index,
+        &mut analysis.definitions,
+        &mut analysis.occurrences,
     );
     analysis
         .symbols
@@ -519,7 +772,10 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
         &index,
         &mut analysis.hovers,
         &mut analysis.definitions,
+        &mut analysis.occurrences,
     );
+    analysis.semantic_tokens =
+        build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
     analysis.completions = build_completion_entries(
         &analysis.symbols,
         &meta.symbol_names,
@@ -537,6 +793,24 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
 
 pub(super) fn is_user_span(span: &Span, user_source: &Arc<Source>) -> bool {
     Arc::ptr_eq(span.source(), user_source) && span.macro_origin().is_none()
+}
+
+/// Returns the set of top-level local names that appear in `@pub { ... }` ONLY
+/// under an alias (`local as exported` with `local != exported`), never unaliased.
+fn compute_aliased_only_pub_locals(
+    entries: &[(crate::common::Spanned<String>, crate::common::Spanned<String>)],
+) -> HashSet<String> {
+    let mut aliased: HashSet<String> = HashSet::new();
+    let mut unaliased: HashSet<String> = HashSet::new();
+    for (local, exported) in entries {
+        if local.item == exported.item {
+            unaliased.insert(local.item.clone());
+        } else {
+            aliased.insert(local.item.clone());
+        }
+    }
+    aliased.retain(|n| !unaliased.contains(n));
+    aliased
 }
 
 fn syntax_to_diagnostics(err: &Syntax, user_source: &Arc<Source>) -> Vec<DiagnosticInfo> {

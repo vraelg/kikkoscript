@@ -410,7 +410,18 @@ impl Unifier {
         } else {
             let then_ty = self.infer(then_b, eff)?;
             let else_ty = self.infer(else_b, eff)?;
-            self.join_effect_types(&then_ty, &else_ty, span)
+            self.join_effect_types(&then_ty, &else_ty, span).map_err(|err| {
+                let t_res = self.resolve_ty(&then_ty);
+                let e_res = self.resolve_ty(&else_ty);
+                if t_res != e_res && !matches!(t_res, Ty::Var(_)) && !matches!(e_res, Ty::Var(_)) {
+                    err.with_hint(format!(
+                        "`if` branches must agree on one type (`{}` vs `{}`); annotate with `{} | {}` to opt into a union",
+                        t_res, e_res, t_res, e_res
+                    ))
+                } else {
+                    err
+                }
+            })
         }
     }
 

@@ -53,7 +53,10 @@ mod traits;
 pub(crate) use interface_bridge::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec};
 pub use traits::{ConstraintEffect, ContractKind, DictAccess, DictExpr, TraitPlan};
 
-use traits::{ActiveSelfImpl, GivenDict, ImplDef, ModuleTraitExports, TraitDef, WantedConstraint};
+use traits::{
+    ActiveSelfImpl, DeferredSmartMatch, GivenDict, ImplDef, ModuleTraitExports, TraitDef,
+    WantedConstraint,
+};
 
 use crate::construct::tree::Pattern;
 
@@ -248,6 +251,8 @@ pub(super) struct TrailMark {
     decimal_lit_vars_len: usize,
     field_access_sites_len: usize,
     wanted_top_len: usize,
+    smartmatch_top_len: usize,
+    smartmatch_sites_trail_len: usize,
     closed_eff_cands_len: usize,
     level: usize,
 }
@@ -451,6 +456,10 @@ struct TraitCtx {
     active_self_impls: Vec<ActiveSelfImpl>,
     /// Stack of unsolved wanted trait constraints per generalization scope.
     wanted_stack: Vec<Vec<WantedConstraint>>,
+    /// Stack of deferred `lhs ~~ rhs` constraints aligned 1-to-1 with `wanted_stack`.
+    smartmatch_stack: Vec<Vec<DeferredSmartMatch>>,
+    /// Undo trail for `trait_plan.smartmatch_sites` mutations during speculative backtracking.
+    smartmatch_sites_trail: Vec<(crate::common::SpanKey, Option<DictExpr>)>,
     /// Next unique wanted-constraint ID for `DictExpr::Deferred`.
     next_constraint_id: usize,
     /// Next fresh synthetic `UniqueSymbol` ID for impl-local method bindings.
@@ -572,6 +581,8 @@ impl Unifier {
                 given_dicts: Vec::new(),
                 active_self_impls: Vec::new(),
                 wanted_stack: vec![Vec::new()],
+                smartmatch_stack: vec![Vec::new()],
+                smartmatch_sites_trail: Vec::new(),
                 next_constraint_id: 0,
                 next_synthetic_sym: meta.next_unique_id + 1,
                 trait_plan: TraitPlan::default(),
@@ -806,27 +817,14 @@ impl Unifier {
         let ty = unifier.infer(target, &root_eff)?;
         unifier.arena.level -= 1;
 
-        if !host_effect_sigs.is_empty() {
-            let residual_eff = unifier.resolve_effect_row(&root_eff);
-            let (residual_tags, _) = residual_eff.flatten();
-            for tag in residual_tags {
-                if let Some((exp_arg, exp_ret)) = host_effect_sigs.get(&tag.name) {
-                    if let Some((act_arg, act_ret, decl_span)) =
-                        unifier.effects.effect_tag_handles.get(&tag).cloned()
-                    {
-                        unifier.verify_host_effect_signature(
-                            &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
+        let (mut top_wanted, top_smartmatches) = unifier.pop_wanted_frame();
+        unifier.finalize_top_level_smartmatches(top_smartmatches, &mut top_wanted)?;
+        unifier.verify_residual_host_effects(&root_eff, host_effect_sigs)?;
         unifier.improve_wanted_slice(&top_wanted)?;
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
-        unifier.default_fractional_vars_above(0);
         let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
+        unifier.verify_residual_host_effects(&root_eff, host_effect_sigs)?;
+
         for (&sym, sch) in &unifier.scopes.env {
             if !sch.trait_bounds.is_empty() {
                 unifier.traits.trait_plan.constrained_syms.insert(sym);
@@ -843,6 +841,30 @@ impl Unifier {
             unifier.traits.trait_plan,
             unifier.traits.next_synthetic_sym,
         ))
+    }
+
+    pub(super) fn verify_residual_host_effects(
+        &mut self,
+        root_eff: &EffectRow,
+        host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    ) -> Result<(), Syntax> {
+        if host_effect_sigs.is_empty() {
+            return Ok(());
+        }
+        let residual_eff = self.resolve_effect_row(root_eff);
+        let (residual_tags, _) = residual_eff.flatten();
+        for tag in residual_tags {
+            if let Some((exp_arg, exp_ret)) = host_effect_sigs.get(&tag.name) {
+                if let Some((act_arg, act_ret, decl_span)) =
+                    self.effects.effect_tag_handles.get(&tag).cloned()
+                {
+                    self.verify_host_effect_signature(
+                        &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Best-effort decimal literal float-resolution pass used by unchecked
@@ -887,10 +909,10 @@ impl Unifier {
         let res = unifier.infer(sst, &root_eff);
         unifier.arena.level -= 1;
         let inferred = res.and_then(|ty| {
-            let top_wanted = unifier.traits.wanted_stack.pop().unwrap_or_default();
+            let (mut top_wanted, top_smartmatches) = unifier.pop_wanted_frame();
+            unifier.finalize_top_level_smartmatches(top_smartmatches, &mut top_wanted)?;
             unifier.improve_wanted_slice(&top_wanted)?;
             let scheme = unifier.generalize_checked(&ty, &sst.span)?;
-            unifier.default_fractional_vars_above(0);
             let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
             let resolved_eff = unifier.resolve_effect_row(&root_eff);
             let (effects, _) = resolved_eff.flatten();
@@ -2220,6 +2242,8 @@ impl Unifier {
             decimal_lit_vars_len: self.trackers.decimal_lit_vars.len(),
             field_access_sites_len: self.trackers.field_access_sites.len(),
             wanted_top_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
+            smartmatch_top_len: self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+            smartmatch_sites_trail_len: self.traits.smartmatch_sites_trail.len(),
             closed_eff_cands_len: self
                 .effects
                 .closed_eff_candidates
@@ -2234,6 +2258,7 @@ impl Unifier {
         if self.arena.trail_depth == 0 {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
+            self.traits.smartmatch_sites_trail.clear();
         }
     }
 
@@ -2257,6 +2282,20 @@ impl Unifier {
         if let Some(top) = self.traits.wanted_stack.last_mut() {
             top.truncate(mark.wanted_top_len);
         }
+        if let Some(top) = self.traits.smartmatch_stack.last_mut() {
+            top.truncate(mark.smartmatch_top_len);
+        }
+        while self.traits.smartmatch_sites_trail.len() > mark.smartmatch_sites_trail_len {
+            let (key, prev) = self.traits.smartmatch_sites_trail.pop().unwrap();
+            match prev {
+                Some(old) => {
+                    self.traits.trait_plan.smartmatch_sites.insert(key, old);
+                }
+                None => {
+                    self.traits.trait_plan.smartmatch_sites.remove(&key);
+                }
+            }
+        }
         if let Some((_, ref mut cands)) = self.effects.closed_eff_candidates {
             cands.truncate(mark.closed_eff_cands_len);
         }
@@ -2265,6 +2304,7 @@ impl Unifier {
         if self.arena.trail_depth == 0 {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
+            self.traits.smartmatch_sites_trail.clear();
         }
     }
 

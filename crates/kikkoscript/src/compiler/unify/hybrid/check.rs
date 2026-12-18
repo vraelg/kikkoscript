@@ -161,6 +161,13 @@ impl Unifier {
                 let arm_spans = self.trackers.pending_inter_arm_spans.take();
                 let total_arms = arms.len();
                 let mut failures: Vec<Syntax> = Vec::new();
+                // Track per-`SpanKey` smartmatch (`~~`) dispatch decisions across
+                // committed intersection arms so two arms never silently overwrite
+                // or erase each other's static `Accepts` dictionary elaboration.
+                let mut committed_sm_decisions: HashMap<
+                    crate::common::SpanKey,
+                    (Option<String>, usize, String),
+                > = HashMap::new();
                 for (idx, arm) in arms.iter().enumerate() {
                     let Ty::Function {
                         arg: exp_arg,
@@ -181,6 +188,8 @@ impl Unifier {
                         active_input: Some(self.resolve_ty(&exp_arg)),
                         catchall_pat_span: None,
                     });
+                    let sm_trail_start = self.traits.smartmatch_sites_trail.len();
+                    let sm_stack_start = self.traits.smartmatch_stack.last().map_or(0, Vec::len);
                     let mark = self.begin_trail();
                     let saved_env = self.scopes.env.clone();
                     let saved_mut_contracts = self.scopes.mut_sym_contracts.clone();
@@ -192,12 +201,110 @@ impl Unifier {
                         for (sym, ty) in bound {
                             self.scopes.env.insert(sym, Scheme::mono(ty));
                         }
-                        self.check_expr(body, &exp_ret, &exp_eff)
+                        self.check_expr(body, &exp_ret, &exp_eff)?;
+                        // Drain deferred smartmatches created inside this arm
+                        // before inspecting `smartmatch_sites_trail`, so higher-order
+                        // or helper-deferred `~~` calls (e.g. `zip-with (a b -> a ~~ b)`)
+                        // record their concrete dispatch inside this arm's trail.
+                        let arm_new_sm: Vec<super::super::traits::DeferredSmartMatch> = self
+                            .traits
+                            .smartmatch_stack
+                            .last_mut()
+                            .map(|frame| frame.split_off(sm_stack_start.min(frame.len())))
+                            .unwrap_or_default();
+                        if !arm_new_sm.is_empty() {
+                            let mut arm_wanted = Vec::new();
+                            let still_pending = self.drain_resolved_smartmatches(
+                                arm_new_sm,
+                                &mut arm_wanted,
+                                false,
+                            )?;
+                            if let Some(wframe) = self.traits.wanted_stack.last_mut() {
+                                wframe.extend(arm_wanted);
+                            }
+                            if let Some(sframe) = self.traits.smartmatch_stack.last_mut() {
+                                sframe.extend(still_pending);
+                            }
+                        }
+                        Ok(())
                     })();
                     self.scopes.env = saved_env;
                     self.scopes.mut_sym_contracts = saved_mut_contracts;
                     self.pop_ann_scope();
                     self.trackers.intersection_arm_ctx = prev_ctx;
+                    let arm_res = match arm_res {
+                        Ok(()) => {
+                            let mut touched: Vec<(crate::common::SpanKey, Option<String>)> =
+                                Vec::new();
+                            for (k, _) in &self.traits.smartmatch_sites_trail[sm_trail_start..] {
+                                if !touched.iter().any(|(ek, _)| ek == k) {
+                                    touched.push((*k, self.smartmatch_site_dispatch_key(*k)));
+                                }
+                            }
+                            if let Some(sframe) = self.traits.smartmatch_stack.last() {
+                                for sm in &sframe[sm_stack_start.min(sframe.len())..] {
+                                    let k = sm.span.key();
+                                    let pending_dec = Some(format!(
+                                        "deferred `~~` ({:?}, {:?})",
+                                        self.prune_ty(&sm.lhs_ty),
+                                        self.prune_ty(&sm.rhs_ty)
+                                    ));
+                                    if !touched.iter().any(|(ek, _)| *ek == k) {
+                                        touched.push((k, pending_dec));
+                                    }
+                                }
+                            }
+                            let mut conflict: Option<Syntax> = None;
+                            let mut arm_entries: Vec<(crate::common::SpanKey, Option<String>)> =
+                                Vec::with_capacity(touched.len());
+                            for (k, cur_dec) in touched {
+                                if let Some((prev_dec, prev_idx, prev_sig)) =
+                                    committed_sm_decisions.get(&k)
+                                {
+                                    if prev_dec != &cur_dec {
+                                        let prev_desc = prev_dec
+                                            .as_deref()
+                                            .unwrap_or("native/equality `~~`");
+                                        let cur_desc = cur_dec
+                                            .as_deref()
+                                            .unwrap_or("native/equality `~~`");
+                                        conflict = Some(
+                                            Syntax::error(
+                                                &format!(
+                                                    "Conflicting smartmatch `~~` dispatch across intersection arms {} (`{}`) and {} (`{}`): arm {} uses {}, while arm {} uses {}",
+                                                    prev_idx,
+                                                    prev_sig,
+                                                    idx + 1,
+                                                    arm_sig,
+                                                    prev_idx,
+                                                    prev_desc,
+                                                    idx + 1,
+                                                    cur_desc
+                                                ),
+                                                &body.span,
+                                            )
+                                            .with_hint(
+                                                "branch on the operand type with `match` or `if is-...` so each `~~` site has a single static dispatch target",
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                }
+                                arm_entries.push((k, cur_dec));
+                            }
+                            if let Some(err) = conflict {
+                                Err(err)
+                            } else {
+                                for (k, dec) in arm_entries {
+                                    committed_sm_decisions
+                                        .entry(k)
+                                        .or_insert((dec, idx + 1, arm_sig.clone()));
+                                }
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
                     match arm_res {
                         Ok(()) => self.commit_trail(mark),
                         Err(mut err) => {

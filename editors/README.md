@@ -7,9 +7,12 @@ This directory contains first-party editor syntax grammars and Language Server P
 `kk lsp` runs a zero-dependency JSON-RPC 2.0 language server over `stdio` backed directly by the KikkoScript compiler front-end (`kikkoscript::inspect::analyze_document`).
 
 Supported LSP capabilities:
-- Live diagnostics (`textDocument/publishDiagnostics`), including nested macro-expansion provenance frames and unused-variable warnings (marked with `DiagnosticTag.Unnecessary`)
+- Live diagnostics (`textDocument/publishDiagnostics`), including nested macro-expansion provenance frames, unused-variable warnings (marked with `DiagnosticTag.Unnecessary`), and automatic sibling-module diagnostic refresh on `didChange`
+- Semantic highlighting (`textDocument/semanticTokens/full`) classifying keywords, types, records, traits, effects, modules, functions, parameters, mutable bindings, macros, strings, numbers, regexes, operators, and comments
+- Quick-fix code actions (`textDocument/codeAction`, kind `quickfix`) for unused bindings (`_name` / `field = _`), typo suggestions (`did you mean`), `True`/`False`, string/sequence `+` (`~`/`++`), asymmetric operator spacing, `mut` declarations, and unhandled `can ()` effects
+- Scope-aware and cross-file workspace rename (`textDocument/prepareRename`, `textDocument/rename`), expanding record field punning (`{ age }` -> `{ age = new-name }`), preserving aliased `use mod.{ orig as alias }` imports, updating `@pub` lists and standalone type signatures, and propagating edits across open buffers and bounded non-symlink package files
 - Hover (`textDocument/hover`) displaying inferred Hindley-Milner / Castagna types, Koka effect rows, built-in `:keyword` conditions/restarts, and `;;;` doc comments
-- Go-to-definition (`textDocument/definition`) resolved across hoisted lexical scopes, `use` imports, traits, and types
+- Go-to-definition (`textDocument/definition`) resolved across hoisted lexical scopes and sibling modules for `use` imports, `mod.member` and multi-hop `a.b.c` projections, `@pub` entries, `:=` targets, `type`/`record`/`opaque`/`trait`/`impl` (including `impl` method names), ADT constructors, and cross-module macros
 - Completion (`textDocument/completion`) for document symbols, prelude/std bindings, built-in primitives, `:keyword` conditions/restarts, and `@pub` / core keywords
 - Signature help (`textDocument/signatureHelp`) for curried applications, pipelines, and tuple calls
 - Document outline (`textDocument/documentSymbol`) covering functions, variables, modules, types, traits, effects, and macros

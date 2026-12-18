@@ -840,6 +840,22 @@ impl Unifier {
         }
     }
 
+    /// Adds the built-in `Condition` effect required by a `where` boundary
+    /// contract, attaching an actionable hint when the enclosing function is
+    /// annotated pure (`can ()`).
+    pub(super) fn add_contract_condition_effect(
+        &mut self,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        self.add_effect_tag(eff, EffectTag::condition(), span)
+            .map_err(|err| {
+                err.with_hint(
+                    "`where` boundary contracts raise `:std/contract-failed` (`Condition`); add `can Condition` or handle `:std/contract-failed`",
+                )
+            })
+    }
+
     /// Walks a pattern and registers any inline `Pattern::Typed(_, Contract)`
     /// boundary checks onto the bound parameter symbols (and adds `Condition`
     /// to `eff`).
@@ -853,7 +869,7 @@ impl Unifier {
                 let checks = self.contract_chain_for_type_expr(&ty_expr.item, false);
                 if !checks.is_empty() {
                     if let Some(sym) = single_pattern_sym(&inner.item) {
-                        self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
+                        self.add_contract_condition_effect(eff, &ty_expr.span)?;
                         self.push_param_contract_checks(sym, &checks);
                         if self.scopes.mutable_symbols.contains(&sym) {
                             let entry = self.scopes.mut_sym_contracts.entry(sym).or_default();
@@ -928,7 +944,7 @@ impl Unifier {
 
         let ret_checks = self.contract_chain_for_type_expr(&ret.item, true);
         if !ret_checks.is_empty() {
-            self.add_effect_tag(&fn_eff, EffectTag::condition(), &ret.span)?;
+            self.add_contract_condition_effect(&fn_eff, &ret.span)?;
             self.traits.trait_plan
                 .contract_return_sites
                 .insert(expr.span.key(), ret_checks);
@@ -952,7 +968,7 @@ impl Unifier {
         let checks = self.contract_chain_for_type_expr(te, false);
         if !checks.is_empty() {
             if let Some(sym) = single_pattern_sym(&pat.item) {
-                self.add_effect_tag(eff, EffectTag::condition(), span)?;
+                self.add_contract_condition_effect(eff, span)?;
                 self.push_param_contract_checks(sym, &checks);
                 return Ok(());
             }

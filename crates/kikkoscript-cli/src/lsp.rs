@@ -2,12 +2,22 @@
 //!
 //! Capabilities:
 //! - Live diagnostics on `didOpen` / `didChange` / `didClose` (including
-//!   macro-expansion provenance frames)
+//!   macro-expansion provenance frames and live sibling-module refresh)
 //! - `textDocument/hover` showing inferred Hindley-Milner / Castagna types,
-//!   Koka effect rows, built-in condition docs, and attached `;;` doc comments
+//!   Koka effect rows, built-in condition docs, and attached `;;;` doc comments
 //! - `textDocument/definition` jumping from references, `mod.member` fields,
-//!   `use` imports, `:=` targets, `type`/`trait` names, and macros to their
-//!   declarations
+//!   multi-hop `a.b.c` paths, `use` imports, `@pub` lists, `:=` targets,
+//!   `type`/`record`/`opaque`/`trait`/`impl` names, constructors, and macros
+//!   (including cross-module definitions) to their declarations
+//! - `textDocument/semanticTokens/full` classifying keywords, types, traits,
+//!   effects, modules, functions, parameters, mutable bindings, macros,
+//!   strings, numbers, regexes, operators, and comments
+//! - `textDocument/codeAction` offering `quickfix` edits for unused bindings,
+//!   typo suggestions (`did you mean`), `True`/`False`, string/sequence `+`,
+//!   asymmetric operator spacing, `mut` declarations, and unhandled `can ()`
+//! - `textDocument/prepareRename` & `textDocument/rename` supporting
+//!   scope-aware lexical rename, record field punning expansion, aliased `use`
+//!   preservation, and cross-file workspace rename across open and disk modules
 //! - `textDocument/signatureHelp` displaying curried/tuple parameter signatures
 //!   with active parameter highlighting
 //! - `textDocument/documentSymbol` listing functions, variables, modules (with
@@ -17,9 +27,10 @@
 //! - `textDocument/formatting` via `kikkoscript::format_source`
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -27,19 +38,28 @@ use kikkoscript::{
     analyze_document, analyze_module_document, format_source,
     inspect::{
         byte_to_utf16_line_col, CompletionKind, DocumentAnalysis, DocumentSymbolInfo,
-        DocumentSymbolKind, TextRange,
+        DocumentSymbolKind, OccurrenceRole, SymbolKindTag, SymbolOccurrence, SymbolTargetKey,
+        TextRange, SEMANTIC_TOKEN_MODIFIERS, SEMANTIC_TOKEN_TYPES,
     },
     json::JsonValue as Json,
     Module, Source,
 };
 
 use crate::{
-    doc::{load_candidate_sibling_modules, select_referenced_siblings},
+    doc::{load_candidate_sibling_modules, referenced_module_names, select_referenced_siblings},
     manifest::Manifest,
 };
 
 /// Maximum incoming LSP message payload size (16 MiB).
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of on-disk `.kk` files scanned during workspace rename.
+const MAX_WORKSPACE_RENAME_FILES: usize = 128;
+/// Maximum single on-disk `.kk` file size analyzed during workspace rename (512 KiB).
+const MAX_WORKSPACE_RENAME_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum directory depth crawled inside a package during workspace rename.
+const MAX_WORKSPACE_RENAME_DIR_DEPTH: usize = 16;
+/// Maximum directory entries inspected per directory during workspace rename.
+const MAX_WORKSPACE_RENAME_DIR_ENTRIES: usize = 4096;
 
 /// Entrypoint for `kk lsp` communicating over standard input/output.
 pub fn lsp() -> Result<(), String> {
@@ -120,6 +140,46 @@ impl LspServer {
                                     ("documentSymbolProvider", Json::Bool(true)),
                                     ("documentFormattingProvider", Json::Bool(true)),
                                     (
+                                        "semanticTokensProvider",
+                                        json_obj(vec![
+                                            (
+                                                "legend",
+                                                json_obj(vec![
+                                                    (
+                                                        "tokenTypes",
+                                                        Json::Array(
+                                                            SEMANTIC_TOKEN_TYPES
+                                                                .iter()
+                                                                .map(|s| Json::Str((*s).to_string()))
+                                                                .collect(),
+                                                        ),
+                                                    ),
+                                                    (
+                                                        "tokenModifiers",
+                                                        Json::Array(
+                                                            SEMANTIC_TOKEN_MODIFIERS
+                                                                .iter()
+                                                                .map(|s| Json::Str((*s).to_string()))
+                                                                .collect(),
+                                                        ),
+                                                    ),
+                                                ]),
+                                            ),
+                                            ("full", Json::Bool(true)),
+                                        ]),
+                                    ),
+                                    (
+                                        "codeActionProvider",
+                                        json_obj(vec![(
+                                            "codeActionKinds",
+                                            Json::Array(vec![Json::Str("quickfix".to_string())]),
+                                        )]),
+                                    ),
+                                    (
+                                        "renameProvider",
+                                        json_obj(vec![("prepareProvider", Json::Bool(true))]),
+                                    ),
+                                    (
                                         "completionProvider",
                                         json_obj(vec![(
                                             "triggerCharacters",
@@ -171,6 +231,7 @@ impl LspServer {
                     if let Some(uri) = extract_doc_uri(params) {
                         self.docs.remove(&uri);
                         publish_diagnostics(writer, &uri, &[], &[])?;
+                        self.refresh_dependent_open_docs(&uri, writer)?;
                     }
                 }
                 "textDocument/hover" => {
@@ -209,6 +270,32 @@ impl LspServer {
                         send_response(writer, req_id, res)?;
                     }
                 }
+                "textDocument/semanticTokens/full" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_semantic_tokens_full(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/codeAction" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_code_action(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/prepareRename" => {
+                    if let Some(req_id) = id {
+                        let res = self.handle_prepare_rename(params);
+                        send_response(writer, req_id, res)?;
+                    }
+                }
+                "textDocument/rename" => {
+                    if let Some(req_id) = id {
+                        match self.handle_rename(params) {
+                            Ok(res) => send_response(writer, req_id, res)?,
+                            Err(msg) => send_error(writer, req_id, -32602, &msg)?,
+                        }
+                    }
+                }
                 _ => {
                     if let Some(req_id) = id {
                         send_error(
@@ -235,6 +322,59 @@ impl LspServer {
         publish_diagnostics(writer, uri, &analysis.diagnostics, &analysis.warnings)?;
         self.docs
             .insert(uri.to_string(), OpenDocument { text, analysis });
+        self.refresh_dependent_open_docs(uri, writer)
+    }
+
+    /// Re-analyzes any other open sibling documents that reference `changed_uri`'s
+    /// module stem so cross-file diagnostics stay fresh on `didChange` and `didClose`.
+    fn refresh_dependent_open_docs<W: Write>(
+        &mut self,
+        changed_uri: &str,
+        writer: &mut W,
+    ) -> Result<(), String> {
+        let display_path = uri_to_display_path(changed_uri);
+        let changed_path = PathBuf::from(&display_path);
+        let changed_stem = changed_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s != "main")
+            .map(str::to_string);
+        if let Some(stem) = changed_stem {
+            let mut dependents: Vec<String> = self
+                .docs
+                .iter()
+                .filter_map(|(other_uri, other_doc)| {
+                    if other_uri == changed_uri {
+                        return None;
+                    }
+                    let other_disp = uri_to_display_path(other_uri);
+                    let other_src = Source::named(&other_doc.text, &other_disp);
+                    if referenced_module_names(&other_src).contains(&stem) {
+                        Some(other_uri.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            dependents.sort();
+            for dep_uri in dependents {
+                let Some(dep_text) = self.docs.get(&dep_uri).map(|d| d.text.clone()) else {
+                    continue;
+                };
+                let dep_disp = uri_to_display_path(&dep_uri);
+                let dep_src = Source::named(&dep_text, &dep_disp);
+                let dep_analysis = self.analyze_with_siblings(&dep_uri, &dep_disp, dep_src);
+                publish_diagnostics(
+                    writer,
+                    &dep_uri,
+                    &dep_analysis.diagnostics,
+                    &dep_analysis.warnings,
+                )?;
+                if let Some(slot) = self.docs.get_mut(&dep_uri) {
+                    slot.analysis = dep_analysis;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -248,18 +388,23 @@ impl LspServer {
         let Some(parent_dir) = file_path.parent() else {
             return analyze_document(source);
         };
+        let pkg_ctx = Manifest::package(parent_dir).ok();
+        let pkg_src_dir = pkg_ctx.as_ref().map(|(_, r)| r.join(crate::SOURCE));
         let mut overrides: BTreeMap<PathBuf, Arc<Source>> = BTreeMap::new();
         for (open_uri, open_doc) in &self.docs {
             if open_uri == uri {
                 continue;
             }
             let open_path = PathBuf::from(uri_to_display_path(open_uri));
-            if open_path.parent() == Some(parent_dir) {
+            let in_parent = open_path.parent() == Some(parent_dir);
+            let in_pkg_src = pkg_src_dir
+                .as_deref()
+                .is_some_and(|sd| open_path.parent() == Some(sd));
+            if in_parent || in_pkg_src {
                 let open_disp = open_path.display().to_string();
                 overrides.insert(open_path, Source::named(&open_doc.text, &open_disp));
             }
         }
-        let pkg_ctx = Manifest::package(parent_dir).ok();
         let pkg_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
         let candidates = load_candidate_sibling_modules(parent_dir, pkg_ref, &overrides);
         let self_stem = file_path.file_stem().and_then(|s| s.to_str());
@@ -431,6 +576,971 @@ impl LspServer {
             ("newText", Json::Str(formatted)),
         ])])
     }
+
+    fn handle_semantic_tokens_full(&self, params: Option<&Json>) -> Json {
+        let Some(uri) = extract_doc_uri(params) else {
+            return json_obj(vec![("data", Json::Array(Vec::new()))]);
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return json_obj(vec![("data", Json::Array(Vec::new()))]);
+        };
+        let data = doc
+            .analysis
+            .encode_semantic_tokens()
+            .into_iter()
+            .map(|n| Json::Int(n as i64))
+            .collect();
+        json_obj(vec![("data", Json::Array(data))])
+    }
+
+    fn handle_code_action(&self, params: Option<&Json>) -> Json {
+        let Some(uri) = extract_doc_uri(params) else {
+            return Json::Array(Vec::new());
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Array(Vec::new());
+        };
+        if let Some(only) = params
+            .and_then(|p| p.get("context"))
+            .and_then(|c| c.get("only"))
+            .and_then(Json::as_array)
+        {
+            if !only.is_empty()
+                && !only.iter().any(|k| {
+                    k.as_str().is_some_and(|s| {
+                        s.is_empty() || s == "quickfix" || s.starts_with("quickfix.")
+                    })
+                })
+            {
+                return Json::Array(Vec::new());
+            }
+        }
+        let req_range = extract_range(params).unwrap_or(TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: usize::MAX,
+            end_col: usize::MAX,
+            start_byte: 0,
+            end_byte: doc.text.len(),
+        });
+        let fixes = doc.analysis.quick_fixes_for_range(&doc.text, req_range);
+        let actions: Vec<Json> = fixes
+            .into_iter()
+            .map(|qf| {
+                let edits: Vec<Json> = qf
+                    .edits
+                    .into_iter()
+                    .map(|e| {
+                        json_obj(vec![
+                            ("range", range_to_json(e.range)),
+                            ("newText", Json::Str(e.new_text)),
+                        ])
+                    })
+                    .collect();
+                let mut changes = BTreeMap::new();
+                changes.insert(uri.clone(), Json::Array(edits));
+                json_obj(vec![
+                    ("title", Json::Str(qf.title)),
+                    ("kind", Json::Str("quickfix".to_string())),
+                    ("isPreferred", Json::Bool(qf.is_preferred)),
+                    ("edit", json_obj(vec![("changes", Json::Object(changes))])),
+                ])
+            })
+            .collect();
+        Json::Array(actions)
+    }
+
+    fn handle_prepare_rename(&self, params: Option<&Json>) -> Json {
+        let Some((uri, line, col)) = extract_text_doc_pos(params) else {
+            return Json::Null;
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Json::Null;
+        };
+        let Some(occ) = doc.analysis.occurrence_at(line, col) else {
+            return Json::Null;
+        };
+        if !is_renameable_occurrence(occ) {
+            return Json::Null;
+        }
+        json_obj(vec![
+            ("range", range_to_json(occ.range)),
+            ("placeholder", Json::Str(occ.name.clone())),
+        ])
+    }
+
+    fn handle_rename(&self, params: Option<&Json>) -> Result<Json, String> {
+        let Some((uri, line, col)) = extract_text_doc_pos(params) else {
+            return Ok(Json::Null);
+        };
+        let new_name = params
+            .and_then(|p| p.get("newName"))
+            .and_then(Json::as_str)
+            .ok_or_else(|| "Missing `newName` in `textDocument/rename` request".to_string())?;
+        let Some(doc) = self.docs.get(&uri) else {
+            return Ok(Json::Null);
+        };
+        let Some(occ) = doc.analysis.occurrence_at(line, col) else {
+            return Ok(Json::Null);
+        };
+        if !is_renameable_occurrence(occ) {
+            return Err(format!(
+                "Cannot rename symbol `{}` at this location",
+                occ.name
+            ));
+        }
+        validate_rename_identifier(new_name, occ.kind)?;
+
+        let target_key = occ.key.clone();
+        let old_name = occ.name.clone();
+        if new_name == old_name {
+            return Ok(json_obj(vec![("changes", Json::Object(BTreeMap::new()))]));
+        }
+        let mut edits_by_uri: BTreeMap<String, Vec<(TextRange, String)>> = BTreeMap::new();
+
+        // 1. Always collect matching edits (and check for lexical/scope collisions)
+        //    in the active document.
+        check_rename_collisions(&doc.analysis, &target_key, &old_name, new_name)?;
+        let self_edits = collect_matching_rename_edits(&doc.analysis, &target_key, new_name);
+        if !self_edits.is_empty() {
+            edits_by_uri.insert(uri.clone(), self_edits);
+        }
+
+        // 2. For file-anchored (exported / cross-module / type / trait / macro)
+        //    symbols, also scan all other open documents and bounded non-symlink
+        //    workspace/sibling `.kk` files on disk.
+        if let SymbolTargetKey::Anchored {
+            path: ref anchor_path,
+            ..
+        } = target_key
+        {
+            let mut visited_uris: BTreeSet<String> = BTreeSet::new();
+            let mut visited_canon_paths: BTreeSet<PathBuf> = BTreeSet::new();
+            visited_uris.insert(uri.clone());
+            let active_path = PathBuf::from(uri_to_display_path(&uri));
+            if let Ok(canon) = fs::canonicalize(&active_path) {
+                visited_canon_paths.insert(canon);
+            }
+
+            // 2a. Open buffers first (in deterministic URI order).
+            let mut open_uris: Vec<String> = self.docs.keys().cloned().collect();
+            open_uris.sort();
+            for other_uri in open_uris {
+                let other_path = PathBuf::from(uri_to_display_path(&other_uri));
+                let other_canon = fs::canonicalize(&other_path).ok();
+                if !visited_uris.insert(other_uri.clone()) {
+                    continue;
+                }
+                if let Some(ref c) = other_canon {
+                    if !visited_canon_paths.insert(c.clone()) {
+                        continue;
+                    }
+                }
+                let Some(other_doc) = self.docs.get(&other_uri) else {
+                    continue;
+                };
+                if !other_doc.text.contains(&old_name) {
+                    continue;
+                }
+                let other_edits =
+                    collect_matching_rename_edits(&other_doc.analysis, &target_key, new_name);
+                if !other_edits.is_empty() {
+                    check_rename_collisions(&other_doc.analysis, &target_key, &old_name, new_name)?;
+                    edits_by_uri.insert(other_uri, other_edits);
+                }
+            }
+
+            // 2b. Bounded on-disk sibling / package `.kk` files (refusing `..`
+            //     traversal, ancestor/leaf symlinks, FIFOs, oversized files,
+            //     and already-open buffers).
+            let anchor_pb = PathBuf::from(anchor_path);
+            let mut disk_candidates = collect_workspace_rename_files(&active_path, &anchor_pb);
+            disk_candidates.sort();
+            disk_candidates.dedup();
+
+            for path in disk_candidates {
+                let disk_disp = path.display().to_string();
+                let disk_uri = path_to_file_uri(&disk_disp);
+                let disk_canon = fs::canonicalize(&path).ok();
+                if !visited_uris.insert(disk_uri.clone()) {
+                    continue;
+                }
+                if let Some(ref c) = disk_canon {
+                    if !visited_canon_paths.insert(c.clone()) {
+                        continue;
+                    }
+                }
+                let Some(contents) = read_kk_file_nofollow_bounded(&path) else {
+                    continue;
+                };
+                if !contents.contains(&old_name) {
+                    continue;
+                }
+                let disk_src = Source::named(&contents, &disk_disp);
+                let disk_analysis = self.analyze_with_siblings(&disk_uri, &disk_disp, disk_src);
+                let disk_edits =
+                    collect_matching_rename_edits(&disk_analysis, &target_key, new_name);
+                if !disk_edits.is_empty() {
+                    check_rename_collisions(&disk_analysis, &target_key, &old_name, new_name)?;
+                    edits_by_uri.insert(disk_uri, disk_edits);
+                }
+            }
+        }
+
+        let mut changes = BTreeMap::new();
+        for (edit_uri, edits) in edits_by_uri {
+            let json_edits: Vec<Json> = edits
+                .into_iter()
+                .map(|(range, new_text)| {
+                    json_obj(vec![
+                        ("range", range_to_json(range)),
+                        ("newText", Json::Str(new_text)),
+                    ])
+                })
+                .collect();
+            if !json_edits.is_empty() {
+                changes.insert(edit_uri, Json::Array(json_edits));
+            }
+        }
+
+        Ok(json_obj(vec![("changes", Json::Object(changes))]))
+    }
+}
+
+fn is_renameable_occurrence(occ: &SymbolOccurrence) -> bool {
+    if occ.is_builtin {
+        return false;
+    }
+    if occ.kind == SymbolKindTag::Field {
+        return false;
+    }
+    // Reject file-backed module references (`use math`, `math.f`) because
+    // renaming a module stem without renaming `math.kk` breaks imports.
+    if occ.kind == SymbolKindTag::Module
+        && (occ.target_path.is_some()
+            || occ.target_range.is_some_and(|r| r.start_byte == r.end_byte))
+    {
+        return false;
+    }
+    if matches!(occ.key, SymbolTargetKey::Local(usize::MAX)) {
+        return false;
+    }
+    occ.range.start_byte < occ.range.end_byte
+}
+
+fn validate_rename_identifier(new_name: &str, kind: SymbolKindTag) -> Result<(), String> {
+    if new_name.is_empty() || new_name.len() > 128 {
+        return Err(format!("Invalid identifier `{}`", new_name));
+    }
+    let mut chars = new_name.chars().peekable();
+    let Some(first) = chars.next() else {
+        return Err("Identifier cannot be empty".to_string());
+    };
+    if kind.expects_capitalized() {
+        if !(first.is_alphabetic() && first.is_uppercase()) {
+            return Err(format!(
+                "Type/trait/effect/constructor name `{}` must start with an uppercase letter",
+                new_name
+            ));
+        }
+    } else if !((first.is_alphabetic() && !first.is_uppercase()) || first == '_') {
+        return Err(format!(
+            "Identifier `{}` must start with a lowercase letter or `_`",
+            new_name
+        ));
+    }
+    while let Some(ch) = chars.next() {
+        if ch.is_alphanumeric() || ch == '_' {
+            continue;
+        }
+        if ch == '-' {
+            if chars.peek().is_some_and(|next| next.is_alphanumeric()) {
+                continue;
+            }
+            return Err(format!(
+                "Invalid kebab-case hyphen in identifier `{}`",
+                new_name
+            ));
+        }
+        return Err(format!(
+            "Invalid character `{}` in identifier `{}`",
+            ch, new_name
+        ));
+    }
+    if new_name == "_" {
+        return Err("Cannot rename a symbol to wildcard `_`".to_string());
+    }
+    if is_reserved_rename_name(new_name) {
+        return Err(format!(
+            "`{}` is a reserved keyword or built-in name",
+            new_name
+        ));
+    }
+    Ok(())
+}
+
+fn is_reserved_rename_name(name: &str) -> bool {
+    matches!(
+        name,
+        "do"
+            | "end"
+            | "if"
+            | "if-let"
+            | "if-not"
+            | "then"
+            | "else"
+            | "when"
+            | "when-match"
+            | "when-pipe"
+            | "some-pipe"
+            | "unless"
+            | "comment"
+            | "match"
+            | "with"
+            | "where"
+            | "mod"
+            | "use"
+            | "as"
+            | "type"
+            | "record"
+            | "opaque"
+            | "trait"
+            | "impl"
+            | "for"
+            | "effect"
+            | "handle"
+            | "handler"
+            | "on-raise"
+            | "on-warn"
+            | "on-effect"
+            | "on-restart"
+            | "raise"
+            | "warn"
+            | "restart"
+            | "defer"
+            | "mut"
+            | "not"
+            | "and"
+            | "or"
+            | "true"
+            | "false"
+            | "can"
+            | "macro"
+            | "quote"
+            | "syntax"
+            | "grammar"
+            | "include"
+            | "token"
+            | "rule"
+            | "regex"
+            | "proto"
+            | "multi"
+            | "pub"
+            | "tap"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "in"
+            | "is"
+            | "of"
+            | "True"
+            | "False"
+            | "Int"
+            | "Float"
+            | "Rat"
+            | "String"
+            | "Bool"
+            | "Char"
+            | "Keyword"
+            | "Bytes"
+            | "F64Array"
+            | "Regex"
+            | "Any"
+            | "Never"
+            | "Set"
+            | "Map"
+            | "Seq"
+            | "Stream"
+            | "Option"
+            | "Result"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "Token-Tree"
+            | "Condition"
+            | "Warning"
+            | "Io"
+            | "Fs"
+            | "Env"
+            | "Net"
+            | "Process"
+            | "Clock"
+            | "Random"
+            | "Term"
+            | "Async"
+    )
+}
+
+/// Checks whether renaming `target_key` (`old_name`) to `new_name` in
+/// `analysis` would duplicate a top-level declaration or cause variable
+/// capture / shadowing with another live binding in an enclosing lexical scope.
+fn check_rename_collisions(
+    analysis: &DocumentAnalysis,
+    target_key: &SymbolTargetKey,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    let top_decl_names: BTreeSet<&str> = analysis
+        .symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    let top_item_idx = |pos: usize| -> Option<usize> {
+        analysis
+            .symbols
+            .iter()
+            .position(|s| s.range.start_byte <= pos && pos <= s.range.end_byte)
+    };
+
+    let mut target_min = usize::MAX;
+    let mut target_max = 0usize;
+    let mut target_decl_pos: Option<usize> = None;
+    let mut target_is_top_decl = false;
+    let mut target_has_unqualified_use = false;
+    let mut target_occs: Vec<(usize, usize)> = Vec::new();
+
+    for occ in &analysis.occurrences {
+        if &occ.key != target_key {
+            continue;
+        }
+        target_min = target_min.min(occ.range.start_byte);
+        target_max = target_max.max(occ.range.end_byte);
+        if matches!(
+            occ.role,
+            OccurrenceRole::Declaration
+                | OccurrenceRole::UseImport
+                | OccurrenceRole::UseImportAlias
+                | OccurrenceRole::PunnedFieldPat
+        ) {
+            target_decl_pos = Some(
+                target_decl_pos.map_or(occ.range.start_byte, |p| p.min(occ.range.start_byte)),
+            );
+            if occ.is_exported
+                || analysis
+                    .symbols
+                    .iter()
+                    .any(|s| s.selection_range == occ.range)
+            {
+                target_is_top_decl = true;
+            }
+            if occ.role != OccurrenceRole::ModuleMember {
+                target_has_unqualified_use = true;
+                target_occs.push((occ.range.start_byte, occ.range.end_byte));
+            }
+        } else if matches!(
+            occ.role,
+            OccurrenceRole::Reference | OccurrenceRole::PunnedFieldVal
+        ) {
+            target_has_unqualified_use = true;
+            target_occs.push((occ.range.start_byte, occ.range.end_byte));
+        }
+    }
+    if target_min >= target_max {
+        return Ok(());
+    }
+
+    // 1. Top-level duplicate declaration check.
+    if target_is_top_decl && top_decl_names.contains(new_name) {
+        let is_same_symbol = analysis.occurrences.iter().any(|o| {
+            &o.key == target_key
+                && o.name == new_name
+                && matches!(
+                    o.role,
+                    OccurrenceRole::Declaration | OccurrenceRole::PunnedFieldPat
+                )
+        });
+        if !is_same_symbol {
+            return Err(format!(
+                "Cannot rename `{}` to `{}`: a top-level declaration `{}` already exists in this module",
+                old_name, new_name, new_name
+            ));
+        }
+    }
+
+    // 2. Lexical scope containment / variable-capture check for unqualified bindings.
+    if target_has_unqualified_use {
+        struct OtherInfo {
+            min_byte: usize,
+            max_byte: usize,
+            decl_pos: Option<usize>,
+            is_top_decl: bool,
+            occs: Vec<(usize, usize)>,
+        }
+        let mut others: HashMap<&SymbolTargetKey, OtherInfo> = HashMap::new();
+        for occ in &analysis.occurrences {
+            if &occ.key == target_key || occ.name != new_name {
+                continue;
+            }
+            if occ.kind == SymbolKindTag::Field
+                || occ.role == OccurrenceRole::ModuleMember
+                || occ.role == OccurrenceRole::UseImportSource
+            {
+                continue;
+            }
+            let entry = others.entry(&occ.key).or_insert_with(|| OtherInfo {
+                min_byte: occ.range.start_byte,
+                max_byte: occ.range.end_byte,
+                decl_pos: None,
+                is_top_decl: false,
+                occs: Vec::new(),
+            });
+            entry.min_byte = entry.min_byte.min(occ.range.start_byte);
+            entry.max_byte = entry.max_byte.max(occ.range.end_byte);
+            if matches!(
+                occ.role,
+                OccurrenceRole::Declaration
+                    | OccurrenceRole::UseImport
+                    | OccurrenceRole::UseImportAlias
+                    | OccurrenceRole::PunnedFieldPat
+            ) {
+                entry.decl_pos = Some(
+                    entry
+                        .decl_pos
+                        .map_or(occ.range.start_byte, |p| p.min(occ.range.start_byte)),
+                );
+                if occ.is_exported
+                    || analysis
+                        .symbols
+                        .iter()
+                        .any(|s| s.selection_range == occ.range)
+                {
+                    entry.is_top_decl = true;
+                }
+            }
+            entry.occs.push((occ.range.start_byte, occ.range.end_byte));
+        }
+
+        let target_decl = target_decl_pos.unwrap_or(target_min);
+        let target_item = top_item_idx(target_decl);
+
+        for other in others.values() {
+            let other_decl = other.decl_pos.unwrap_or(other.min_byte);
+            let other_item = top_item_idx(other_decl);
+
+            // (a) A reference/decl of `target` falls strictly inside local `other`'s live range.
+            let target_inside_other = !other.is_top_decl
+                && target_occs
+                    .iter()
+                    .any(|&(s, e)| s >= other.min_byte && e <= other.max_byte);
+
+            // (b) A reference/decl of `other` falls inside local `target`'s live range.
+            let other_inside_target = !target_is_top_decl
+                && other
+                    .occs
+                    .iter()
+                    .any(|&(s, e)| s >= target_min && e <= target_max);
+
+            // (c) `target` is top-level and referenced inside the same top-level item
+            //     after local `other`'s declaration (so `other` would capture `target`).
+            let local_other_captures_top_target = target_is_top_decl
+                && !other.is_top_decl
+                && target_occs
+                    .iter()
+                    .any(|&(s, _)| top_item_idx(s) == other_item && other_decl <= s);
+
+            // (d) `other` is top-level and referenced inside the same top-level item
+            //     after local `target`'s declaration (so renamed `target` would capture `other`).
+            let local_target_captures_top_other = !target_is_top_decl
+                && other.is_top_decl
+                && other
+                    .occs
+                    .iter()
+                    .any(|&(s, _)| top_item_idx(s) == target_item && target_decl <= s);
+
+            if target_inside_other
+                || other_inside_target
+                || local_other_captures_top_target
+                || local_target_captures_top_other
+            {
+                return Err(format!(
+                    "Cannot rename `{}` to `{}`: would shadow or capture existing binding `{}`",
+                    old_name, new_name, new_name
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_matching_rename_edits(
+    analysis: &DocumentAnalysis,
+    target_key: &SymbolTargetKey,
+    new_name: &str,
+) -> Vec<(TextRange, String)> {
+    let mut raw: Vec<(TextRange, String)> = Vec::new();
+    for occ in &analysis.occurrences {
+        if &occ.key != target_key {
+            continue;
+        }
+        if occ.range.start_byte >= occ.range.end_byte {
+            continue;
+        }
+        let replacement = match occ.role {
+            OccurrenceRole::PunnedFieldPat | OccurrenceRole::PunnedFieldVal => {
+                format!("{} = {}", occ.name, new_name)
+            }
+            _ => new_name.to_string(),
+        };
+        raw.push((occ.range, replacement));
+    }
+    raw.sort_by_key(|(r, _)| (r.start_byte, r.end_byte));
+    let mut out: Vec<(TextRange, String)> = Vec::with_capacity(raw.len());
+    let mut last_end = 0usize;
+    for (range, replacement) in raw {
+        if let Some((prev_range, _)) = out.last() {
+            if prev_range.start_byte == range.start_byte && prev_range.end_byte == range.end_byte {
+                continue;
+            }
+            if range.start_byte < last_end {
+                continue;
+            }
+        }
+        last_end = range.end_byte;
+        out.push((range, replacement));
+    }
+    out
+}
+
+fn path_has_parent_dir_component(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Verifies that `path` has no symlink component anywhere at or below `root`
+/// and resolves inside `root_canon`.
+fn path_confined_without_symlinks(root: &Path, root_canon: &Path, path: &Path) -> bool {
+    if path_has_parent_dir_component(path) {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    fs::canonicalize(path)
+        .map(|c| c.starts_with(root_canon))
+        .unwrap_or(false)
+}
+
+/// Opens `path` without following leaf symlinks (`O_NOFOLLOW | O_NONBLOCK` on
+/// Unix) and reads up to `MAX_WORKSPACE_RENAME_FILE_BYTES` bytes from regular
+/// files only, preventing symlink TOCTOU, FIFO hangs, and size-growth races.
+fn read_kk_file_nofollow_bounded(path: &Path) -> Option<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let o_nofollow = lsp_platform_o_nofollow()?;
+        let o_nonblock = lsp_platform_o_nonblock()?;
+        opts.custom_flags(o_nofollow | o_nonblock);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_WORKSPACE_RENAME_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    let n = file
+        .take(MAX_WORKSPACE_RENAME_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (n as u64) > MAX_WORKSPACE_RENAME_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(unix)]
+fn lsp_platform_o_nofollow() -> Option<i32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0x0000_8000)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )
+    ))]
+    {
+        Some(0x0002_0000)
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn lsp_platform_o_nonblock() -> Option<i32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        Some(0x0000_0800)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        Some(0x0000_0080)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+    {
+        Some(0x0000_4000)
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
+    {
+        Some(0x0004)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )))]
+    {
+        None
+    }
+}
+
+/// Discovers bounded, non-symlink `.kk` files strictly confined inside the
+/// active package (when `Umibudo.toml` is found) or direct non-symlink siblings
+/// in `active_path`'s directory (when no manifest exists, so opening
+/// `/tmp/demo.kk` never recursively crawls `/tmp`).
+fn collect_workspace_rename_files(active_path: &Path, anchor_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if path_has_parent_dir_component(active_path) {
+        return out;
+    }
+    let Some(parent_dir) = active_path.parent() else {
+        return out;
+    };
+    if let Ok((_, pkg_root)) = Manifest::package(parent_dir) {
+        let Ok(pkg_meta) = fs::symlink_metadata(pkg_root) else {
+            return out;
+        };
+        if pkg_meta.file_type().is_symlink() || !pkg_meta.is_dir() {
+            return out;
+        }
+        let Ok(pkg_canon) = fs::canonicalize(pkg_root) else {
+            return out;
+        };
+        if !path_has_parent_dir_component(anchor_path)
+            && anchor_path.extension().and_then(|e| e.to_str()) == Some("kk")
+            && path_confined_without_symlinks(pkg_root, &pkg_canon, anchor_path)
+        {
+            out.push(anchor_path.to_path_buf());
+        }
+        for sub in [crate::SOURCE, "tests", "examples"] {
+            let dir = pkg_root.join(sub);
+            collect_rename_dir_bounded(pkg_root, &pkg_canon, &dir, 0, true, &mut out);
+            if out.len() >= MAX_WORKSPACE_RENAME_FILES {
+                break;
+            }
+        }
+    } else {
+        // Standalone file without a manifest: scan only direct `.kk` siblings
+        // in `parent_dir` (non-recursive, no symlink escape).
+        let Ok(dir_meta) = fs::symlink_metadata(parent_dir) else {
+            return out;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return out;
+        }
+        let Ok(dir_canon) = fs::canonicalize(parent_dir) else {
+            return out;
+        };
+        if !path_has_parent_dir_component(anchor_path)
+            && anchor_path.extension().and_then(|e| e.to_str()) == Some("kk")
+            && path_confined_without_symlinks(parent_dir, &dir_canon, anchor_path)
+        {
+            out.push(anchor_path.to_path_buf());
+        }
+        collect_rename_dir_bounded(parent_dir, &dir_canon, parent_dir, 0, false, &mut out);
+    }
+    out
+}
+
+fn collect_rename_dir_bounded(
+    root: &Path,
+    root_canon: &Path,
+    dir: &Path,
+    depth: usize,
+    recursive: bool,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_WORKSPACE_RENAME_DIR_DEPTH || out.len() >= MAX_WORKSPACE_RENAME_FILES {
+        return;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // Cap total inspected entries per directory so huge non-`.kk` directories
+    // cannot trigger unbounded allocation or CPU work.
+    let mut paths: Vec<PathBuf> = entries
+        .take(MAX_WORKSPACE_RENAME_DIR_ENTRIES)
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= MAX_WORKSPACE_RENAME_FILES {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if !recursive {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with('.') || matches!(name, "target" | "result") {
+                    continue;
+                }
+            }
+            collect_rename_dir_bounded(root, root_canon, &p, depth + 1, true, out);
+        } else if meta.is_file()
+            && p.extension().and_then(|e| e.to_str()) == Some("kk")
+            && path_confined_without_symlinks(root, root_canon, &p)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn extract_range(params: Option<&Json>) -> Option<TextRange> {
+    let range = params?.get("range")?;
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    Some(TextRange {
+        start_line: start.get("line")?.as_usize()?,
+        start_col: start.get("character")?.as_usize()?,
+        end_line: end.get("line")?.as_usize()?,
+        end_col: end.get("character")?.as_usize()?,
+        start_byte: 0,
+        end_byte: 0,
+    })
 }
 
 fn symbol_to_json(sym: &DocumentSymbolInfo) -> Json {
@@ -1481,6 +2591,1545 @@ mod tests {
             err3.contains("Duplicate Content-Length"),
             "unexpected err: {}",
             err3
+        );
+    }
+
+    /// Applies an array of LSP `TextEdit` JSON objects to `src` and returns
+    /// the resulting string, verifying non-overlapping ranges.
+    fn apply_lsp_edits(src: &str, edits: &[Json]) -> String {
+        fn line_col_to_byte(text: &str, target_line: usize, target_col_utf16: usize) -> usize {
+            let mut line = 0usize;
+            let mut col = 0usize;
+            for (idx, ch) in text.char_indices() {
+                if line == target_line && col == target_col_utf16 {
+                    return idx;
+                }
+                if ch == '\n' {
+                    if line == target_line {
+                        return idx;
+                    }
+                    line += 1;
+                    col = 0;
+                } else {
+                    col += ch.len_utf16();
+                }
+            }
+            text.len()
+        }
+
+        let mut resolved: Vec<(usize, usize, String)> = edits
+            .iter()
+            .map(|e| {
+                let r = e.get("range").expect("edit range");
+                let s = r.get("start").expect("range start");
+                let en = r.get("end").expect("range end");
+                let sb = line_col_to_byte(
+                    src,
+                    s.get("line").and_then(Json::as_usize).unwrap(),
+                    s.get("character").and_then(Json::as_usize).unwrap(),
+                );
+                let eb = line_col_to_byte(
+                    src,
+                    en.get("line").and_then(Json::as_usize).unwrap(),
+                    en.get("character").and_then(Json::as_usize).unwrap(),
+                );
+                let nt = e.get("newText").and_then(Json::as_str).unwrap().to_string();
+                (sb, eb, nt)
+            })
+            .collect();
+        resolved.sort_by_key(|(s, e, _)| (*s, *e));
+        for pair in resolved.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "overlapping LSP edits: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let mut out = String::with_capacity(src.len());
+        let mut cursor = 0usize;
+        for (s, e, nt) in resolved {
+            out.push_str(&src[cursor..s]);
+            out.push_str(&nt);
+            cursor = e;
+        }
+        out.push_str(&src[cursor..]);
+        out
+    }
+
+    #[test]
+    fn lsp_semantic_tokens_full_advertises_legend_and_classifies_constructs() {
+        let uri = "file:///workspace/tokens.kk";
+        let doc_text = concat!(
+            ";;; Sample doc comment\n",
+            "effect Audit\n",
+            "trait Show a = do\n",
+            "    show :: a -> String\n",
+            "end\n",
+            "record User = { age :: Int }\n",
+            "mut count = 0\n",
+            "greet = u -> \"hi \" ~ to-string u.age\n",
+        );
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri,
+            Json::Str(doc_text.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{{"textDocument":{{"uri":"{}"}}}}}}"#,
+            uri
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        let legend = msgs[0]
+            .get("result")
+            .and_then(|r| r.get("capabilities"))
+            .and_then(|c| c.get("semanticTokensProvider"))
+            .and_then(|s| s.get("legend"))
+            .expect("semanticTokensProvider.legend");
+        let types: Vec<&str> = legend
+            .get("tokenTypes")
+            .and_then(Json::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        assert!(types.contains(&"keyword") && types.contains(&"type") && types.contains(&"comment"));
+
+        let data: Vec<usize> = msgs[2]
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(Json::as_array)
+            .expect("semantic token data")
+            .iter()
+            .map(|v| v.as_usize().unwrap())
+            .collect();
+        assert_eq!(data.len() % 5, 0, "LSP semantic token array must be groups of 5");
+        assert!(data.len() >= 50, "expected rich semantic tokens, got {} ints", data.len());
+
+        // Decode relative tokens to absolute (line, col, len, type_name, mods).
+        let mut decoded = Vec::new();
+        let mut line = 0usize;
+        let mut col = 0usize;
+        for chunk in data.chunks_exact(5) {
+            if chunk[0] > 0 {
+                line += chunk[0];
+                col = chunk[1];
+            } else {
+                col += chunk[1];
+            }
+            decoded.push((line, col, chunk[2], types[chunk[3]], chunk[4]));
+        }
+        // Line 0: doc comment classified as `comment`.
+        assert!(
+            decoded.iter().any(|&(l, c, _, ty, _)| l == 0 && c == 0 && ty == "comment"),
+            "expected comment token on line 0: {:?}",
+            decoded
+        );
+        // Line 1: `effect` keyword and `Audit` effect/type token.
+        assert!(
+            decoded.iter().any(|&(l, c, _, ty, _)| l == 1 && c == 0 && ty == "keyword"),
+            "expected `effect` keyword on line 1: {:?}",
+            decoded
+        );
+        // Line 6: `count` mutable variable carries the `modification` modifier bit.
+        let mod_idx = SEMANTIC_TOKEN_MODIFIERS
+            .iter()
+            .position(|m| *m == "modification")
+            .unwrap();
+        assert!(
+            decoded
+                .iter()
+                .any(|&(l, _, len, _, mods)| l == 6 && len == 5 && (mods & (1 << mod_idx)) != 0),
+            "expected `count` on line 6 with modification bit: {:?}",
+            decoded
+        );
+    }
+
+    #[test]
+    fn lsp_code_action_quickfixes_apply_cleanly_across_diagnostic_categories() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "file:///qf/unused.kk",
+                "@pub { ok }\nunused-val = 1\nok = 2\n",
+                "Prefix unused binding",
+                "_unused-val = 1",
+            ),
+            (
+                "file:///qf/bool.kk",
+                "flag = True\n",
+                "Replace `True` with `true`",
+                "flag = true",
+            ),
+            (
+                "file:///qf/strcat.kk",
+                "s = \"a\" + \"b\"\n",
+                "Replace `+` with `~`",
+                "s = \"a\" ~ \"b\"",
+            ),
+            (
+                "file:///qf/typo.kk",
+                "xs = fliter (n -> n > 0) [1, -2]\n",
+                "Replace `fliter` with `filter`",
+                "xs = filter (n -> n > 0) [1, -2]",
+            ),
+            (
+                "file:///qf/mut.kk",
+                "x = 1\nx := 2\n",
+                "Declare `x` as `mut`",
+                "mut x = 1\nx := 2",
+            ),
+            (
+                "file:///qf/can.kk",
+                "type Port = Int where n -> n > 0\nmk :: Int -> Port can ()\nmk = n -> n\n",
+                "Replace `can ()` with `can Condition`",
+                "mk :: Int -> Port can Condition",
+            ),
+        ];
+
+        for &(uri, src, expected_title_substr, expected_after) in cases {
+            let mut input = String::new();
+            input.push_str(&frame(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+            ));
+            input.push_str(&frame(&format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+                uri,
+                Json::Str(src.to_string()).to_string_compact()
+            )));
+            input.push_str(&frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{}"}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":10,"character":0}}}},"context":{{"diagnostics":[],"only":["quickfix"]}}}}}}"#,
+                uri
+            )));
+            input.push_str(&frame(
+                r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+            ));
+            input.push_str(&frame(
+                r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+            ));
+
+            let mut reader = Cursor::new(input.into_bytes());
+            let mut output = Vec::new();
+            let mut server = LspServer::new();
+            assert!(server.run(&mut reader, &mut output).unwrap());
+
+            let msgs = decode_all_messages(&output);
+            let actions = msgs[2]
+                .get("result")
+                .and_then(Json::as_array)
+                .expect("codeAction array");
+            let action = actions
+                .iter()
+                .find(|a| {
+                    a.get("title")
+                        .and_then(Json::as_str)
+                        .is_some_and(|t| t.contains(expected_title_substr))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected quickfix containing `{}` for `{}`, got {:?}",
+                        expected_title_substr, uri, actions
+                    )
+                });
+            let edits = action
+                .get("edit")
+                .and_then(|e| e.get("changes"))
+                .and_then(|c| c.get(uri))
+                .and_then(Json::as_array)
+                .expect("quickfix edits");
+            let patched = apply_lsp_edits(src, edits);
+            assert!(
+                patched.contains(expected_after),
+                "quickfix for `{}` produced:\n{}\nexpected substring:\n{}",
+                uri,
+                patched,
+                expected_after
+            );
+        }
+    }
+
+    #[test]
+    fn lsp_prepare_rename_and_local_rename_respects_shadowing_punning_and_validation() {
+        let uri = "file:///workspace/rename_local.kk";
+        let src = concat!(
+            "record User = { age :: Int }\n",        // line 0
+            "f = u -> match u do\n",                 // line 1
+            "    | User { age } -> do\n",            // line 2: `age` punned pattern
+            "        other = age -> age + 1\n",      // line 3: inner shadowed `age`
+            "        (age, other 1, User { age })\n",// line 4: outer `age` + punned value
+            "    end\n",                             // line 5
+            "end\n",                                 // line 6
+        );
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri,
+            Json::Str(src.to_string()).to_string_compact()
+        )));
+        // id 2: prepareRename on outer `age` at line 4, col 10 -> ok
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/prepareRename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":4,"character":10}}}}}}"#,
+            uri
+        )));
+        // id 3: rename outer `age` -> `years` (must expand BOTH punning sites and NOT touch shadowed `other = age -> age + 1`)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":4,"character":10}},"newName":"years"}}}}"#,
+            uri
+        )));
+        // id 4: invalid identifier (`match` keyword) must return JSON-RPC -32602 error
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":4,"character":10}},"newName":"match"}}}}"#,
+            uri
+        )));
+        // id 5: invalid lowercase name for capitalized record `User` (line 0, col 8) -> -32602 error
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":0,"character":8}},"newName":"user"}}}}"#,
+            uri
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        assert_eq!(
+            msgs[2]
+                .get("result")
+                .and_then(|r| r.get("placeholder"))
+                .and_then(Json::as_str),
+            Some("age")
+        );
+
+        let edits = msgs[3]
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .and_then(|c| c.get(uri))
+            .and_then(Json::as_array)
+            .expect("rename edits");
+        let renamed = apply_lsp_edits(src, edits);
+        assert!(
+            renamed.contains("| User { age = years } -> do"),
+            "expected punned pattern expansion:\n{}",
+            renamed
+        );
+        assert!(
+            renamed.contains("other = age -> age + 1"),
+            "inner shadowed `age` must remain untouched:\n{}",
+            renamed
+        );
+        assert!(
+            renamed.contains("(years, other 1, User { age = years })"),
+            "expected outer ref + punned record literal expansion:\n{}",
+            renamed
+        );
+        // Verify the renamed code still typechecks cleanly.
+        kikkoscript::typecheck_with_prelude(Source::source(&renamed))
+            .unwrap_or_else(|e| panic!("renamed code must typecheck:\n{}\nerr: {}", renamed, e));
+
+        assert_eq!(
+            msgs[4].get("error").and_then(|e| e.get("code")),
+            Some(&Json::Int(-32602))
+        );
+        assert_eq!(
+            msgs[5].get("error").and_then(|e| e.get("code")),
+            Some(&Json::Int(-32602))
+        );
+    }
+
+    #[test]
+    fn lsp_workspace_rename_updates_open_and_disk_files_pub_sigs_aliases_and_skips_symlinks() {
+        let base = std::env::temp_dir().join(format!("kk_lsp_ws_rename_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            base.join("Umibudo.toml"),
+            "[package]\nname = \"ws-ren\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+
+        let math_path = src_dir.join("math.kk");
+        let math_src = concat!(
+            "@pub { double }\n",
+            "double :: Int -> Int\n",
+            "double = x -> x * 2\n",
+        );
+        fs::write(&math_path, math_src).unwrap();
+
+        let main_path = src_dir.join("main.kk");
+        let main_src = "use math.{ double }\nans = double 21\n";
+        fs::write(&main_path, main_src).unwrap();
+
+        // Unopened on-disk sibling using aliased import (`use math.{ double as dbl }`).
+        let alias_path = src_dir.join("aliased.kk");
+        let alias_src = "use math\nuse math.{ double as dbl }\nres = dbl 10 + math.double 5\n";
+        fs::write(&alias_path, alias_src).unwrap();
+
+        // Symlinked outside file must never be touched by workspace rename.
+        let outside_path = base.join("outside.kk");
+        fs::write(&outside_path, "use math.{ double }\nx = double 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside_path, src_dir.join("linked.kk"));
+        }
+
+        let math_uri = path_to_file_uri(&math_path.display().to_string());
+        let main_uri = path_to_file_uri(&main_path.display().to_string());
+        let alias_uri = path_to_file_uri(&alias_path.display().to_string());
+        let linked_uri = path_to_file_uri(&src_dir.join("linked.kk").display().to_string());
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            math_uri,
+            Json::Str(math_src.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            main_uri,
+            Json::Str(main_src.to_string()).to_string_compact()
+        )));
+        // Trigger rename on `double` in `main.kk` line 1, col 8 -> `twice`.
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":8}},"newName":"twice"}}}}"#,
+            main_uri
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        let rename_msg = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(2)))
+            .expect("rename response");
+        let changes = rename_msg
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .expect("workspace edit changes");
+
+        // 1. `math.kk` updates `@pub`, standalone signature, and definition.
+        let math_edits = changes
+            .get(&math_uri)
+            .and_then(Json::as_array)
+            .expect("math.kk edits");
+        let math_after = apply_lsp_edits(math_src, math_edits);
+        assert_eq!(
+            math_after,
+            "@pub { twice }\ntwice :: Int -> Int\ntwice = x -> x * 2\n"
+        );
+
+        // 2. `main.kk` updates unaliased `use` and call site.
+        let main_edits = changes
+            .get(&main_uri)
+            .and_then(Json::as_array)
+            .expect("main.kk edits");
+        let main_after = apply_lsp_edits(main_src, main_edits);
+        assert_eq!(main_after, "use math.{ twice }\nans = twice 21\n");
+
+        // 3. Unopened on-disk `aliased.kk` updates source export name and `math.double` while keeping local alias `dbl` intact.
+        let alias_edits = changes
+            .get(&alias_uri)
+            .and_then(Json::as_array)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected aliased.kk edits for `{}`, got changes: {:?}",
+                    alias_uri, changes
+                )
+            });
+        let alias_after = apply_lsp_edits(alias_src, alias_edits);
+        assert_eq!(
+            alias_after,
+            "use math\nuse math.{ twice as dbl }\nres = dbl 10 + math.twice 5\n"
+        );
+
+        // 4. Symlinked file must not appear in workspace edits.
+        assert!(
+            changes.get(&linked_uri).is_none(),
+            "symlinked file must be skipped by workspace rename"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lsp_cross_module_goto_definition_covers_types_traits_impl_opaque_macros_and_live_refresh() {
+        let uri_lib = "file:///vpkg2/src/domain.kk";
+        let lib_src = concat!(
+            "@pub { Port, Show, render, Box-Item, sub, make-port, wrap-inc }\n", // line 0
+            "opaque type Port = Int where n -> n >= 1 and n <= 65535\n",         // line 1
+            "trait Show a = do\n",                                               // line 2
+            "    render :: a -> String\n",                                       // line 3
+            "end\n",                                                             // line 4
+            "record Box-Item = { val :: Int }\n",                                // line 5
+            "make-port :: Int -> Port can Condition\n",                          // line 6
+            "make-port = n -> n\n",                                              // line 7
+            "sub = mod do\n",                                                    // line 8
+            "    deep = mod do\n",                                               // line 9
+            "        ping = -> 42\n",                                            // line 10
+            "    end\n",                                                         // line 11
+            "end\n",                                                             // line 12
+            "macro wrap-inc = [x] -> Form [Lit 1, Op \"+\", x]\n",               // line 13
+        );
+        let uri_app = "file:///vpkg2/src/app.kk";
+        let app_src = concat!(
+            "use domain\n",                                                       // line 0
+            "use domain.{ Port, Show, render, Box-Item, make-port, wrap-inc }\n", // line 1
+            "impl Show for Box-Item do\n",                                        // line 2
+            "    render = b -> to-string b.val\n",                                // line 3
+            "end\n",                                                              // line 4
+            "p :: Port = make-port 8080\n",                                       // line 5
+            "item = Box-Item { val = domain.sub.deep.ping () }\n",                // line 6
+            "inc = wrap-inc 41\n",                                                // line 7
+            "(p, render item, inc)\n",                                            // line 8
+        );
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_lib,
+            Json::Str(lib_src.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_app,
+            Json::Str(app_src.to_string()).to_string_compact()
+        )));
+        // id 2: opaque type `Port` at line 5, col 6 -> domain.kk line 1
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":5,"character":6}}}}}}"#,
+            uri_app
+        )));
+        // id 3: trait `Show` in `impl Show for Box-Item` at line 2, col 6 -> domain.kk line 2
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":2,"character":6}}}}}}"#,
+            uri_app
+        )));
+        // id 4: impl method `render` at line 3, col 5 -> domain.kk line 3
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":3,"character":5}}}}}}"#,
+            uri_app
+        )));
+        // id 5: multi-hop `domain.sub.deep.ping` at line 6, col 42 -> domain.kk line 10
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":42}}}}}}"#,
+            uri_app
+        )));
+        // id 6: cross-module macro `wrap-inc` at line 7, col 8 -> domain.kk line 13
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":7,"character":8}}}}}}"#,
+            uri_app
+        )));
+        // Live sibling refresh: remove `make-port` from `@pub` in `domain.kk` -> `app.kk` gets re-published diagnostic.
+        let broken_lib = lib_src.replace("make-port, ", "");
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            uri_lib,
+            Json::Str(broken_lib).to_string_compact()
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+
+        let msgs = decode_all_messages(&output);
+        for m in &msgs {
+            if m.get("method").and_then(Json::as_str) == Some("textDocument/publishDiagnostics")
+                && m.get("params").and_then(|p| p.get("uri")).and_then(Json::as_str) == Some(uri_app)
+            {
+                let ds = m.get("params").and_then(|p| p.get("diagnostics")).and_then(Json::as_array).unwrap();
+                assert!(ds.is_empty(), "expected zero initial diagnostics on app.kk, got {:?}", ds);
+                break;
+            }
+        }
+        let check_def = |req_id: i64, expected_line: usize, label: &str| {
+            let msg = msgs
+                .iter()
+                .find(|m| m.get("id") == Some(&Json::Int(req_id)))
+                .unwrap_or_else(|| panic!("missing response for {}", label));
+            let res = msg.get("result").expect("definition result");
+            assert_eq!(
+                res.get("uri").and_then(Json::as_str),
+                Some(uri_lib),
+                "{}: expected uri {}, got {:?}",
+                label,
+                uri_lib,
+                res
+            );
+            assert_eq!(
+                res.get("range")
+                    .and_then(|r| r.get("start"))
+                    .and_then(|s| s.get("line"))
+                    .and_then(Json::as_usize),
+                Some(expected_line),
+                "{}: expected line {}, got {:?}",
+                label,
+                expected_line,
+                res
+            );
+        };
+        check_def(2, 1, "opaque type Port");
+        check_def(3, 2, "trait Show");
+        check_def(4, 3, "impl method render");
+        check_def(5, 10, "multi-hop domain.sub.deep.ping");
+        check_def(6, 13, "cross-module macro wrap-inc");
+
+        // Verify live sibling diagnostic refresh fired for `app.kk` after `domain.kk` changed.
+        let app_publishes: Vec<&Json> = msgs
+            .iter()
+            .filter(|m| {
+                m.get("method").and_then(Json::as_str) == Some("textDocument/publishDiagnostics")
+                    && m.get("params")
+                        .and_then(|p| p.get("uri"))
+                        .and_then(Json::as_str)
+                        == Some(uri_app)
+            })
+            .collect();
+        assert!(
+            app_publishes.len() >= 2,
+            "expected live sibling diagnostic refresh for app.kk, got {} publishes",
+            app_publishes.len()
+        );
+        let last_diags = app_publishes
+            .last()
+            .unwrap()
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .unwrap();
+        assert!(
+            !last_diags.is_empty(),
+            "expected error diagnostic on app.kk after removing make-port from @pub"
+        );
+    }
+
+    #[test]
+    fn lsp_wave8_audit_r1_regressions_mut_pub_alias_handle_punning_collisions_quickfixes_and_symlinks() {
+        // 1. H4 (`:=` mutable target) + M1 (`handle ... with e do`) + M2 (`{ age = age }`) + L1/L3.
+        let uri_local = "file:///audit/local.kk";
+        let src_local = concat!(
+            "effect Ping\n",                             // line 0
+            "record User = { age :: Int }\n",            // line 1
+            "mut count = 0\n",                           // line 2
+            "count := count + 1\n",                      // line 3
+            "bump = User { age = age } -> age + count\n",// line 4: non-punned `{ age = age }`
+            "ran = handle (Ping ()) with e do\n",        // line 5: capture binder `e` (substring of `handle`)
+            "    | Ping _ -> e.resume 1\n",              // line 6
+            "end\n",                                     // line 7
+            "outer-y = 10\n",                            // line 8
+            "adder = x -> x + outer-y\n",                // line 9: renaming `x` -> `outer-y` must fail collision check
+            "(bump (User { age = 1 }), ran, adder 2)\n", // line 10
+        );
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_local,
+            Json::Str(src_local.to_string()).to_string_compact()
+        )));
+        // id 2: rename `count` (line 3, col 1 -> `:=` LHS) to `total`
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":3,"character":1}},"newName":"total"}}}}"#,
+            uri_local
+        )));
+        // id 3: rename non-punned `age` (line 4, col 22) to `years`
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":4,"character":22}},"newName":"years"}}}}"#,
+            uri_local
+        )));
+        // id 4: rename handle capture `e` (line 6, col 17) to `cap`
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":6,"character":17}},"newName":"cap"}}}}"#,
+            uri_local
+        )));
+        // id 5: L3 collision check — renaming `x` (line 9, col 9) -> `outer-y` must error
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":9,"character":9}},"newName":"outer-y"}}}}"#,
+            uri_local
+        )));
+        // id 6: L1 reserved keyword `warn` must be rejected
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":9,"character":9}},"newName":"warn"}}}}"#,
+            uri_local
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+        let msgs = decode_all_messages(&output);
+
+        let get_edits = |req_id: i64| -> Vec<Json> {
+            msgs.iter()
+                .find(|m| m.get("id") == Some(&Json::Int(req_id)))
+                .unwrap()
+                .get("result")
+                .and_then(|r| r.get("changes"))
+                .and_then(|c| c.get(uri_local))
+                .and_then(Json::as_array)
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| panic!("expected edits for req {}", req_id))
+        };
+
+        // H4: `:=` LHS renamed and result still typechecks.
+        let after_mut = apply_lsp_edits(src_local, &get_edits(2));
+        assert!(
+            after_mut.contains("mut total = 0\ntotal := total + 1\n")
+                && after_mut.contains("age + total"),
+            "H4 mutable rename failed:\n{}",
+            after_mut
+        );
+        kikkoscript::typecheck_with_prelude(Source::source(&after_mut))
+            .expect("H4 renamed source must typecheck");
+
+        // M2: non-punned `{ age = age }` -> `{ age = years }` (NOT `{ age = age = years }`).
+        let after_nonpun = apply_lsp_edits(src_local, &get_edits(3));
+        assert!(
+            after_nonpun.contains("bump = User { age = years } -> years + count"),
+            "M2 non-punned rename failed:\n{}",
+            after_nonpun
+        );
+        kikkoscript::typecheck_with_prelude(Source::source(&after_nonpun))
+            .expect("M2 renamed source must typecheck");
+
+        // M1: handle capture `e` renamed cleanly without corrupting `handle`.
+        let after_handle = apply_lsp_edits(src_local, &get_edits(4));
+        assert!(
+            after_handle.contains("ran = handle (Ping ()) with cap do\n    | Ping _ -> cap.resume 1\n"),
+            "M1 handle capture rename failed:\n{}",
+            after_handle
+        );
+        kikkoscript::typecheck_with_prelude(Source::source(&after_handle))
+            .expect("M1 renamed handle source must typecheck");
+
+        // L3 & L1 errors.
+        for req_id in [5, 6] {
+            let m = msgs
+                .iter()
+                .find(|m| m.get("id") == Some(&Json::Int(req_id)))
+                .unwrap();
+            assert_eq!(
+                m.get("error").and_then(|e| e.get("code")),
+                Some(&Json::Int(-32602)),
+                "expected -32602 for req {}, got {:?}",
+                req_id,
+                m
+            );
+        }
+
+        // 2. H5 (aliased `@pub { internal-add as add }` + file-backed module refusal)
+        //    + H6 (ancestor symlink escape refusal) + L2 (`didClose` dependent refresh).
+        let base = std::env::temp_dir().join(format!("kk_lsp_audit_r1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            base.join("Umibudo.toml"),
+            "[package]\nname = \"audit-r1\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+
+        let outside_dir = base.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("escape.kk");
+        fs::write(&outside_file, "use math.{ add }\nx = add 1 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside_dir, src_dir.join("symdir"));
+        }
+
+        let math_path = src_dir.join("math.kk");
+        let math_src = "@pub { internal-add as add }\ninternal-add = a b -> a + b\n";
+        fs::write(&math_path, math_src).unwrap();
+
+        let main_path = src_dir.join("main.kk");
+        let main_src = "use math\nuse math.{ add }\nres = add 1 2 + math.add 3 4\n";
+        fs::write(&main_path, main_src).unwrap();
+
+        let math_uri = path_to_file_uri(&math_path.display().to_string());
+        let main_uri = path_to_file_uri(&main_path.display().to_string());
+        let escape_uri = path_to_file_uri(&src_dir.join("symdir/escape.kk").display().to_string());
+
+        let mut input2 = String::new();
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            math_uri,
+            Json::Str(math_src.to_string()).to_string_compact()
+        )));
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            main_uri,
+            Json::Str(main_src.to_string()).to_string_compact()
+        )));
+        // id 2: H5 rename exported alias `add` from `main.kk` (line 2, col 7) -> `sum-two`
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":2,"character":7}},"newName":"sum-two"}}}}"#,
+            main_uri
+        )));
+        // id 3: H5 rename private local `internal-add` in `math.kk` (line 1, col 2) -> `helper`
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":2}},"newName":"helper"}}}}"#,
+            math_uri
+        )));
+        // id 4: H5 prepareRename on file-backed module `math` (line 2, col 17 in `math.add`) -> Null
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/prepareRename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":2,"character":17}}}}}}"#,
+            main_uri
+        )));
+        // L2: Edit `math.kk` in memory to break `main.kk`, then `didClose` `math.kk` -> `main.kk` must recover cleanly from disk.
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{}","version":2}},"contentChanges":[{{"text":"@pub {{}}\ninternal-add = a b -> a + b\n"}}]}}}}"#,
+            math_uri
+        )));
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didClose","params":{{"textDocument":{{"uri":"{}"}}}}}}"#,
+            math_uri
+        )));
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":5,"method":"shutdown","params":null}"#,
+        ));
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader2 = Cursor::new(input2.into_bytes());
+        let mut output2 = Vec::new();
+        let mut server2 = LspServer::new();
+        assert!(server2.run(&mut reader2, &mut output2).unwrap());
+        let msgs2 = decode_all_messages(&output2);
+
+        // H5a: renaming `add` -> `sum-two` updates ONLY the alias `add` in math.kk + main.kk (never `internal-add`, never symlinked outside file).
+        let c2 = msgs2
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(2)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let math_after_alias = apply_lsp_edits(math_src, c2.get(&math_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            math_after_alias,
+            "@pub { internal-add as sum-two }\ninternal-add = a b -> a + b\n"
+        );
+        let main_after_alias = apply_lsp_edits(main_src, c2.get(&main_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            main_after_alias,
+            "use math\nuse math.{ sum-two }\nres = sum-two 1 2 + math.sum-two 3 4\n"
+        );
+        assert!(c2.get(&escape_uri).is_none(), "H6 symlink ancestor dir must be skipped");
+
+        // H5b: renaming `internal-add` -> `helper` updates ONLY `math.kk`, NEVER `main.kk`.
+        let c3 = msgs2
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(3)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let math_after_priv = apply_lsp_edits(math_src, c3.get(&math_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            math_after_priv,
+            "@pub { helper as add }\nhelper = a b -> a + b\n"
+        );
+        assert!(
+            c3.get(&main_uri).is_none(),
+            "H5 private local rename must not touch consumer main.kk: {:?}",
+            c3
+        );
+
+        // H5c: file-backed module `math` returns Null for prepareRename.
+        let prep_mod = msgs2
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(4)))
+            .unwrap()
+            .get("result");
+        assert_eq!(prep_mod, Some(&Json::Null));
+
+        // L2: `didClose` on broken unsaved `math.kk` must re-publish clean (0) diagnostics on `main.kk`.
+        let main_publishes: Vec<&Json> = msgs2
+            .iter()
+            .filter(|m| {
+                m.get("method").and_then(Json::as_str) == Some("textDocument/publishDiagnostics")
+                    && m.get("params")
+                        .and_then(|p| p.get("uri"))
+                        .and_then(Json::as_str)
+                        == Some(main_uri.as_str())
+            })
+            .collect();
+        assert!(
+            main_publishes.len() >= 3,
+            "expected open + broken change + clean didClose refreshes for main.kk, got {}",
+            main_publishes.len()
+        );
+        let final_main_diags = main_publishes
+            .last()
+            .unwrap()
+            .get("params")
+            .and_then(|p| p.get("diagnostics"))
+            .and_then(Json::as_array)
+            .unwrap();
+        assert!(
+            final_main_diags.is_empty(),
+            "L2 didClose must restore clean diagnostics for main.kk, got {:?}",
+            final_main_diags
+        );
+
+        let _ = fs::remove_dir_all(&base);
+
+        // 3. M3 quick-fix safety regressions:
+        //    - Missing record field on variable `u` must NOT suggest replacing `u` with `nam`
+        //    - `can ()` inside a string literal must NOT be replaced
+        let qf_record = "greet :: { name :: String } -> String\ngreet = r -> r.name\nu = { nam = \"Alice\" }\ngreet u\n";
+        let qf_rec_analysis = analyze_document(Source::named(qf_record, "rec.kk"));
+        let full_r = TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: 10,
+            end_col: 0,
+            start_byte: 0,
+            end_byte: qf_record.len(),
+        };
+        assert!(
+            qf_rec_analysis.quick_fixes_for_range(qf_record, full_r).is_empty(),
+            "M3 must not offer field-name replacement on non-projection variable `u`"
+        );
+
+        let qf_str_can = "effect Ask\nf :: () -> String can ()\nf = -> Ask \"can ()\"\n";
+        let qf_str_analysis = analyze_document(Source::named(qf_str_can, "str_can.kk"));
+        let str_fixes = qf_str_analysis.quick_fixes_for_range(qf_str_can, full_r);
+        for qf in &str_fixes {
+            for e in &qf.edits {
+                assert_ne!(
+                    e.range.start_line, 2,
+                    "M3 must never edit `can ()` inside string literal on line 2: {:?}",
+                    qf
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lsp_wave8_round2_audit_regressions() {
+        // 1. R2-H1 (aliased type/record/trait/effect `@pub` exports with doc comment decoy)
+        //    + R2-M1b (`use types.{ Foo as Bar, Bar as Baz }` source vs alias disambiguation)
+        let base = std::env::temp_dir().join(format!("kk_lsp_audit_r2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            base.join("Umibudo.toml"),
+            "[package]\nname = \"audit-r2\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+
+        let types_path = src_dir.join("types.kk");
+        let types_src = concat!(
+            ";;; Decoy doc mentioning @pub { Inner-Pt as Point, Inner-Eff as Public-Eff, Inner-Tr as Public-Tr }\n",
+            "record Inner-Pt = { x :: Int }\n",
+            "effect Inner-Eff\n",
+            "trait Inner-Tr a = do\n",
+            "    show-it :: a -> String\n",
+            "end\n",
+            "record Foo = { a :: Int }\n",
+            "record Bar = { b :: Int }\n",
+            "@pub { Inner-Pt as Point, Inner-Eff as Public-Eff, Inner-Tr as Public-Tr, Foo, Bar }\n",
+        );
+        fs::write(&types_path, types_src).unwrap();
+
+        let main_path = src_dir.join("main.kk");
+        let main_src = concat!(
+            "use types.{ Point, Public-Eff, Public-Tr, Foo as Bar, Bar as Baz }\n",
+            "p :: Point = Point { x = 1 }\n",
+            "impl Public-Tr for Point do\n",
+            "    show-it = pt -> to-string pt.x\n",
+            "end\n",
+            "run-eff = () -> handle (Public-Eff 1) with k do\n",
+            "    | Public-Eff n -> k.resume (n + 1)\n",
+            "end\n",
+            "b1 :: Bar = Bar { a = 1 }\n",
+            "b2 :: Baz = Baz { b = 2 }\n",
+        );
+        fs::write(&main_path, main_src).unwrap();
+
+        let types_uri = path_to_file_uri(&types_path.display().to_string());
+        let main_uri = path_to_file_uri(&main_path.display().to_string());
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            types_uri,
+            Json::Str(types_src.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            main_uri,
+            Json::Str(main_src.to_string()).to_string_compact()
+        )));
+        // id 2: R2-H1 rename aliased record `Point` -> `Coord` from `main.kk` (line 1, col 6)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":6}},"newName":"Coord"}}}}"#,
+            main_uri
+        )));
+        // id 3: R2-H1 rename private `Inner-Pt` -> `Raw-Pt` from `types.kk` (line 1, col 8)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":8}},"newName":"Raw-Pt"}}}}"#,
+            types_uri
+        )));
+        // id 4: R2-H1 rename aliased effect `Public-Eff` -> `My-Eff` from `main.kk` (line 5, col 25)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":5,"character":25}},"newName":"My-Eff"}}}}"#,
+            main_uri
+        )));
+        // id 5: R2-H1 rename private `Inner-Eff` -> `Raw-Eff` from `types.kk` (line 2, col 8)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":2,"character":8}},"newName":"Raw-Eff"}}}}"#,
+            types_uri
+        )));
+        // id 6: R2-H1 rename aliased trait `Public-Tr` -> `My-Tr` from `main.kk` (line 2, col 6)
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":2,"character":6}},"newName":"My-Tr"}}}}"#,
+            main_uri
+        )));
+        // id 7: R2-M1b rename `Bar` in `types.kk` (line 7, col 8) -> `Qux`
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":7,"character":8}},"newName":"Qux"}}}}"#,
+            types_uri
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":8,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+        let msgs = decode_all_messages(&output);
+
+        // id 2: Point -> Coord touches ONLY real `@pub` alias (not doc comment, not `Inner-Pt`) + `main.kk`
+        let c2 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(2)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_pt = apply_lsp_edits(types_src, c2.get(&types_uri).unwrap().as_array().unwrap());
+        assert!(
+            types_after_pt.contains(";;; Decoy doc mentioning @pub { Inner-Pt as Point,")
+                && types_after_pt.contains("record Inner-Pt = { x :: Int }")
+                && types_after_pt.contains("@pub { Inner-Pt as Coord,"),
+            "R2-H1 Point->Coord corrupted types.kk:\n{}",
+            types_after_pt
+        );
+        let main_after_pt = apply_lsp_edits(main_src, c2.get(&main_uri).unwrap().as_array().unwrap());
+        assert!(
+            main_after_pt.contains("use types.{ Coord, Public-Eff, Public-Tr, Foo as Bar, Bar as Baz }")
+                && main_after_pt.contains("p :: Coord = Coord { x = 1 }")
+                && main_after_pt.contains("impl Public-Tr for Coord do"),
+            "R2-H1 Point->Coord missed sites in main.kk:\n{}",
+            main_after_pt
+        );
+
+        // id 3: Inner-Pt -> Raw-Pt stays private to types.kk
+        let c3 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(3)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_inner = apply_lsp_edits(types_src, c3.get(&types_uri).unwrap().as_array().unwrap());
+        assert!(
+            types_after_inner.contains("record Raw-Pt = { x :: Int }")
+                && types_after_inner.contains("@pub { Raw-Pt as Point,"),
+            "R2-H1 Inner-Pt->Raw-Pt failed in types.kk:\n{}",
+            types_after_inner
+        );
+        assert!(c3.get(&main_uri).is_none(), "R2-H1 private Inner-Pt must not edit main.kk");
+
+        // id 4: Public-Eff -> My-Eff updates alias + main.kk, leaving `Inner-Eff` intact
+        let c4 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(4)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_eff = apply_lsp_edits(types_src, c4.get(&types_uri).unwrap().as_array().unwrap());
+        assert!(
+            types_after_eff.contains("effect Inner-Eff\n")
+                && types_after_eff.contains("Inner-Eff as My-Eff,"),
+            "R2-H1 Public-Eff->My-Eff corrupted types.kk:\n{}",
+            types_after_eff
+        );
+        let main_after_eff = apply_lsp_edits(main_src, c4.get(&main_uri).unwrap().as_array().unwrap());
+        assert!(
+            main_after_eff.contains("use types.{ Point, My-Eff, Public-Tr,")
+                && main_after_eff.contains("handle (My-Eff 1)")
+                && main_after_eff.contains("| My-Eff n ->"),
+            "R2-H1 Public-Eff->My-Eff missed sites in main.kk:\n{}",
+            main_after_eff
+        );
+
+        // id 5: Inner-Eff -> Raw-Eff stays private to types.kk
+        let c5 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(5)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_priv_eff = apply_lsp_edits(types_src, c5.get(&types_uri).unwrap().as_array().unwrap());
+        assert!(
+            types_after_priv_eff.contains("effect Raw-Eff\n")
+                && types_after_priv_eff.contains("Raw-Eff as Public-Eff,"),
+            "R2-H1 Inner-Eff->Raw-Eff failed in types.kk:\n{}",
+            types_after_priv_eff
+        );
+        assert!(c5.get(&main_uri).is_none(), "R2-H1 private Inner-Eff must not edit main.kk");
+
+        // id 6: Public-Tr -> My-Tr updates alias + main.kk, leaving `Inner-Tr` intact
+        let c6 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(6)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_tr = apply_lsp_edits(types_src, c6.get(&types_uri).unwrap().as_array().unwrap());
+        assert!(
+            types_after_tr.contains("trait Inner-Tr a = do")
+                && types_after_tr.contains("Inner-Tr as My-Tr,"),
+            "R2-H1 Public-Tr->My-Tr corrupted types.kk:\n{}",
+            types_after_tr
+        );
+        let main_after_tr = apply_lsp_edits(main_src, c6.get(&main_uri).unwrap().as_array().unwrap());
+        assert!(
+            main_after_tr.contains("use types.{ Point, Public-Eff, My-Tr,")
+                && main_after_tr.contains("impl My-Tr for Point do"),
+            "R2-H1 Public-Tr->My-Tr missed sites in main.kk:\n{}",
+            main_after_tr
+        );
+
+        // id 7: R2-M1b Bar -> Qux updates `Bar as Baz` to `Qux as Baz` while keeping `Foo as Bar` intact
+        let c7 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(7)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let main_after_bar = apply_lsp_edits(main_src, c7.get(&main_uri).unwrap().as_array().unwrap());
+        assert!(
+            main_after_bar.contains("Foo as Bar, Qux as Baz }")
+                && main_after_bar.contains("b1 :: Bar = Bar { a = 1 }")
+                && main_after_bar.contains("b2 :: Baz = Baz { b = 2 }"),
+            "R2-M1b Bar->Qux corrupted `Foo as Bar` in main.kk:\n{}",
+            main_after_bar
+        );
+
+        let _ = fs::remove_dir_all(&base);
+
+        // 2. R2-M1a (`handle (match k do | x -> x end) with k do ... end`)
+        //    + R2-L1 (collision check allows disjoint top-level rename `foo -> bar`, still rejects true capture)
+        let src_m1_l1 = concat!(
+            "effect Ask\n",
+            "k = 42\n",
+            "res-h = handle (match k do | x -> Ask x end) with k do\n",
+            "    | Ask n -> k.resume (n + 1)\n",
+            "end\n",
+            "foo = x -> x + 1\n",
+            "helper = bar -> bar * 2\n",
+            "res-f = foo 10\n",
+            "cap-top = 1\n",
+            "cap-fn = cap-loc -> cap-loc + cap-top\n",
+        );
+        let uri_m1 = "file:///audit_r2_m1_l1.kk";
+        let mut input2 = String::new();
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            uri_m1,
+            Json::Str(src_m1_l1.to_string()).to_string_compact()
+        )));
+        // id 2: R2-M1a rename handler cap `k` at line 3, col 15 (`k.resume`) -> `cont`
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":3,"character":15}},"newName":"cont"}}}}"#,
+            uri_m1
+        )));
+        // id 3: R2-L1 rename `foo` (line 5, col 1) -> `bar` (must SUCCEED despite `helper`'s unrelated param `bar`)
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":5,"character":1}},"newName":"bar"}}}}"#,
+            uri_m1
+        )));
+        // id 4: R2-L1 rename `cap-top` (line 8, col 1) -> `cap-loc` (must REJECT: captured inside `cap-fn`)
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":8,"character":1}},"newName":"cap-loc"}}}}"#,
+            uri_m1
+        )));
+        // id 5: R2-L1 rename `cap-loc` (line 9, col 10) -> `cap-top` (must REJECT: would shadow `cap-top` inside `cap-fn`)
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":9,"character":10}},"newName":"cap-top"}}}}"#,
+            uri_m1
+        )));
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}"#,
+        ));
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader2 = Cursor::new(input2.into_bytes());
+        let mut output2 = Vec::new();
+        let mut server2 = LspServer::new();
+        assert!(server2.run(&mut reader2, &mut output2).unwrap());
+        let msgs2 = decode_all_messages(&output2);
+
+        // id 2: R2-M1a must rename ONLY `with k do` and `k.resume`, preserving `match k do` and outer `k = 42`
+        let edits_k = msgs2
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(2)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .and_then(|c| c.get(uri_m1))
+            .and_then(Json::as_array)
+            .unwrap();
+        let after_k = apply_lsp_edits(src_m1_l1, edits_k);
+        assert!(
+            after_k.contains("k = 42\n")
+                && after_k.contains("handle (match k do | x -> Ask x end) with cont do")
+                && after_k.contains("| Ask n -> cont.resume (n + 1)"),
+            "R2-M1a handle cap rename corrupted outer `k`:\n{}",
+            after_k
+        );
+
+        // id 3: R2-L1 `foo -> bar` must succeed cleanly
+        let edits_foo = msgs2
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(3)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .and_then(|c| c.get(uri_m1))
+            .and_then(Json::as_array)
+            .expect("R2-L1 disjoint top-level rename foo -> bar must succeed");
+        let after_foo = apply_lsp_edits(src_m1_l1, edits_foo);
+        assert!(
+            after_foo.contains("bar = x -> x + 1\nhelper = bar -> bar * 2\nres-f = bar 10\n"),
+            "R2-L1 foo -> bar produced unexpected text:\n{}",
+            after_foo
+        );
+
+        // id 4 & id 5: true captures must still be rejected with -32602
+        for req_id in [4, 5] {
+            let m = msgs2
+                .iter()
+                .find(|m| m.get("id") == Some(&Json::Int(req_id)))
+                .unwrap();
+            assert_eq!(
+                m.get("error").and_then(|e| e.get("code")),
+                Some(&Json::Int(-32602)),
+                "R2-L1 true capture req {} must fail with -32602, got {:?}",
+                req_id,
+                m
+            );
+        }
+
+        // 3. R2-L2: mutating a shadowed lambda param `f = x -> do x := 2 end` must NOT suggest `mut ` on outer `x = 1`
+        let qf_shadow = "x = 1\nf = x -> do\n    x := 2\nend\n";
+        let qf_shadow_analysis = analyze_document(Source::named(qf_shadow, "shadow.kk"));
+        let full_r = TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: 10,
+            end_col: 0,
+            start_byte: 0,
+            end_byte: qf_shadow.len(),
+        };
+        assert!(
+            qf_shadow_analysis.quick_fixes_for_range(qf_shadow, full_r).is_empty(),
+            "R2-L2 must not suggest `mut ` on outer `x = 1` when shadowed by lambda param `x ->`"
+        );
+        // Non-shadowed outer `x = 1` inside `f = y -> do x := 2 end` MUST still offer `mut ` on line 0.
+        let qf_outer = "x = 1\nf = y -> do\n    x := 2\nend\n";
+        let qf_outer_analysis = analyze_document(Source::named(qf_outer, "outer.kk"));
+        let outer_fixes = qf_outer_analysis.quick_fixes_for_range(qf_outer, full_r);
+        assert!(
+            outer_fixes
+                .iter()
+                .any(|a| a.title.contains("mut") && a.edits.iter().any(|e| e.range.start_line == 0 && e.new_text == "mut ")),
+            "R2-L2 non-shadowed outer `x = 1` should still offer `mut ` quick-fix, got {:?}",
+            outer_fixes
+        );
+    }
+
+    #[test]
+    fn lsp_wave8_round3_audit_regressions() {
+        // 1. R3-M1: Newtype ADT `type Endpoint = | Endpoint Int` keeps Type span
+        //    (`type [Endpoint]`) distinct from Constructor span (`| [Endpoint] Int`)
+        //    both in the defining file and across consumer files.
+        let base = std::env::temp_dir().join(format!("kk_lsp_audit_r3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            base.join("Umibudo.toml"),
+            "[package]\nname = \"audit-r3\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+
+        let types_path = src_dir.join("types.kk");
+        let types_src = concat!(
+            "type Endpoint = | Endpoint Int\n",
+            "mk :: Int -> Endpoint\n",
+            "mk = n -> Endpoint n\n",
+            "@pub { Endpoint, mk }\n",
+        );
+        fs::write(&types_path, types_src).unwrap();
+
+        let main_path = src_dir.join("main.kk");
+        let main_src = concat!(
+            "use types.{ Endpoint }\n",
+            "ep :: Endpoint = Endpoint 80\n",
+        );
+        fs::write(&main_path, main_src).unwrap();
+
+        let types_uri = path_to_file_uri(&types_path.display().to_string());
+        let main_uri = path_to_file_uri(&main_path.display().to_string());
+
+        let mut input = String::new();
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            types_uri,
+            Json::Str(types_src.to_string()).to_string_compact()
+        )));
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            main_uri,
+            Json::Str(main_src.to_string()).to_string_compact()
+        )));
+        // id 2: rename Type `Endpoint` at `type [Endpoint] =` (line 0, col 6) -> `Target`
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":0,"character":6}},"newName":"Target"}}}}"#,
+            types_uri
+        )));
+        // id 3: rename Constructor `Endpoint` at `| [Endpoint] Int` (line 0, col 19) -> `Make-Ep`
+        input.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":0,"character":19}},"newName":"Make-Ep"}}}}"#,
+            types_uri
+        )));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        ));
+        input.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader = Cursor::new(input.into_bytes());
+        let mut output = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run(&mut reader, &mut output).unwrap());
+        let msgs = decode_all_messages(&output);
+
+        // id 2: Type rename updates `type Target`, `mk :: Int -> Target`, `@pub { Target, mk }`,
+        //       and `use types.{ Target }`, `ep :: Target` — leaving constructor `Endpoint` intact.
+        let c2 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(2)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_ty = apply_lsp_edits(types_src, c2.get(&types_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            types_after_ty,
+            "type Target = | Endpoint Int\nmk :: Int -> Target\nmk = n -> Endpoint n\n@pub { Target, mk }\n"
+        );
+        let main_after_ty = apply_lsp_edits(main_src, c2.get(&main_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            main_after_ty,
+            "use types.{ Target }\nep :: Target = Endpoint 80\n"
+        );
+
+        // id 3: Constructor rename updates `| Make-Ep Int`, `Make-Ep n`, and `Make-Ep 80` in main.kk — leaving type `Endpoint` intact.
+        let c3 = msgs
+            .iter()
+            .find(|m| m.get("id") == Some(&Json::Int(3)))
+            .unwrap()
+            .get("result")
+            .and_then(|r| r.get("changes"))
+            .unwrap();
+        let types_after_ctor = apply_lsp_edits(types_src, c3.get(&types_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            types_after_ctor,
+            "type Endpoint = | Make-Ep Int\nmk :: Int -> Endpoint\nmk = n -> Make-Ep n\n@pub { Endpoint, mk }\n"
+        );
+        let main_after_ctor = apply_lsp_edits(main_src, c3.get(&main_uri).unwrap().as_array().unwrap());
+        assert_eq!(
+            main_after_ctor,
+            "use types.{ Endpoint }\nep :: Endpoint = Make-Ep 80\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+
+        // 2. R3-M2: PunnedFieldVal & PunnedFieldPat participate in rename collision detection.
+        let pun_src = concat!(
+            "record Holder = { age :: Int }\n",
+            "age = 1\n",
+            "f = () -> do\n",
+            "    count = 2\n",
+            "    Holder { age }\n",
+            "end\n",
+            "outer-c = 10\n",
+            "g = Holder { age } -> outer-c + 1\n",
+        );
+        let pun_uri = "file:///audit_r3_pun.kk";
+        let mut input2 = String::new();
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        ));
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{}","languageId":"kikkoscript","version":1,"text":{}}}}}}}"#,
+            pun_uri,
+            Json::Str(pun_src.to_string()).to_string_compact()
+        )));
+        // id 2: rename top-level `age` (line 1, col 1) -> `count` (captured by `count = 2` at `Holder { age }`)
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":1,"character":1}},"newName":"count"}}}}"#,
+            pun_uri
+        )));
+        // id 3: rename punned pattern binder `age` (line 7, col 14) -> `outer-c` (would capture `outer-c` in body)
+        input2.push_str(&frame(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":7,"character":14}},"newName":"outer-c"}}}}"#,
+            pun_uri
+        )));
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+        ));
+        input2.push_str(&frame(
+            r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+        ));
+
+        let mut reader2 = Cursor::new(input2.into_bytes());
+        let mut output2 = Vec::new();
+        let mut server2 = LspServer::new();
+        assert!(server2.run(&mut reader2, &mut output2).unwrap());
+        let msgs2 = decode_all_messages(&output2);
+
+        for req_id in [2, 3] {
+            let m = msgs2
+                .iter()
+                .find(|m| m.get("id") == Some(&Json::Int(req_id)))
+                .unwrap();
+            assert_eq!(
+                m.get("error").and_then(|e| e.get("code")),
+                Some(&Json::Int(-32602)),
+                "R3-M2 punned capture req {} must fail with -32602, got {:?}",
+                req_id,
+                m
+            );
+        }
+
+        // 3. R3-L1: `if` / `where` match guards do NOT suppress valid `mut ` quickfix,
+        //    while shadowed function-equation parameters `f x = do x := 2 end` DO suppress it.
+        let qf_guard_if = "x = 1\nmatch 0 do\n    | a if x > 0 -> do\n        x := 2\n    end\n    | _ -> ()\nend\n";
+        let qf_guard_analysis = analyze_document(Source::named(qf_guard_if, "guard_if.kk"));
+        let full_r = TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: 20,
+            end_col: 0,
+            start_byte: 0,
+            end_byte: qf_guard_if.len(),
+        };
+        let guard_fixes = qf_guard_analysis.quick_fixes_for_range(qf_guard_if, full_r);
+        assert!(
+            guard_fixes
+                .iter()
+                .any(|a| a.title.contains("mut") && a.edits.iter().any(|e| e.range.start_line == 0 && e.new_text == "mut ")),
+            "R3-L1 `if` guard referencing outer `x` must still offer `mut ` quickfix on line 0, got {:?}",
+            guard_fixes
+        );
+
+        let qf_fn_eq = "x = 1\nf x = do\n    x := 2\nend\n";
+        let qf_fn_eq_analysis = analyze_document(Source::named(qf_fn_eq, "fn_eq.kk"));
+        let fn_eq_fixes = qf_fn_eq_analysis.quick_fixes_for_range(qf_fn_eq, full_r);
+        assert!(
+            fn_eq_fixes.is_empty(),
+            "R3-L1 shadowed function-equation param `f x = do x := 2 end` must NOT suggest `mut ` on outer `x = 1`, got {:?}",
+            fn_eq_fixes
         );
     }
 }

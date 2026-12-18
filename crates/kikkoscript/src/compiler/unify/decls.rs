@@ -1407,15 +1407,79 @@ impl Unifier {
         }
         let mut returned_handles: HashSet<u64> = HashSet::new();
         let mut escaping_tags: Vec<EffectTag> = Vec::new();
-        let (eff_tags, _) = self.flatten_effect_row(eff);
-        escaping_tags.extend(eff_tags);
+        let mut dummy_handles: HashSet<u64> = HashSet::new();
+
+        // Propagate effects from concrete deferred smartmatches without ever
+        // mutating outer `smartmatch_stack` frames while inside speculative
+        // backtracking (`trail_depth > 0`), so rollback cannot lose deferred `~~`.
+        if self.arena.trail_depth == 0 {
+            self.drain_all_concrete_smartmatches()?;
+            let (eff_tags, _) = self.flatten_effect_row(eff);
+            escaping_tags.extend(eff_tags);
+            for frame in &self.traits.smartmatch_stack {
+                for sm in frame {
+                    let (sm_tags, _) = self.flatten_effect_row(&sm.eff);
+                    escaping_tags.extend(sm_tags);
+                    self.collect_effect_handles_and_fn_tags(
+                        &sm.lhs_ty,
+                        &mut dummy_handles,
+                        &mut escaping_tags,
+                        0,
+                    );
+                    self.collect_effect_handles_and_fn_tags(
+                        &sm.rhs_ty,
+                        &mut dummy_handles,
+                        &mut escaping_tags,
+                        0,
+                    );
+                }
+            }
+        } else {
+            let all_pending: Vec<super::traits::DeferredSmartMatch> = self
+                .traits
+                .smartmatch_stack
+                .iter()
+                .flat_map(|frame| frame.iter().cloned())
+                .collect();
+            let probe_mark = self.begin_trail();
+            let mut probe_wanted = Vec::new();
+            let probe_res =
+                self.drain_resolved_smartmatches(all_pending, &mut probe_wanted, true);
+            match probe_res {
+                Ok(still_pending) => {
+                    let (eff_tags, _) = self.flatten_effect_row(eff);
+                    escaping_tags.extend(eff_tags);
+                    for sm in &still_pending {
+                        let (sm_tags, _) = self.flatten_effect_row(&sm.eff);
+                        escaping_tags.extend(sm_tags);
+                        self.collect_effect_handles_and_fn_tags(
+                            &sm.lhs_ty,
+                            &mut dummy_handles,
+                            &mut escaping_tags,
+                            0,
+                        );
+                        self.collect_effect_handles_and_fn_tags(
+                            &sm.rhs_ty,
+                            &mut dummy_handles,
+                            &mut escaping_tags,
+                            0,
+                        );
+                    }
+                    self.rollback_trail(probe_mark);
+                }
+                Err(err) => {
+                    self.rollback_trail(probe_mark);
+                    return Err(err);
+                }
+            }
+        }
+
         self.collect_effect_handles_and_fn_tags(
             result_ty,
             &mut returned_handles,
             &mut escaping_tags,
             0,
         );
-        let mut dummy_handles: HashSet<u64> = HashSet::new();
         for sym in pre_mut_syms {
             if let Some(sch) = self.scopes.env.get(sym) {
                 self.collect_effect_handles_and_fn_tags(

@@ -527,7 +527,33 @@ impl Unifier {
             // Left union: EVERY member of `lhs_members` must satisfy `rhs`.
             (Ty::Union(lhs_members), rhs) => {
                 for m in &lhs_members {
-                    self.check_subtype(m, &rhs, span)?;
+                    if let Err(err) = self.check_subtype(m, &rhs, span) {
+                        if self.arena.trail_depth > 0 {
+                            return Err(err);
+                        }
+                        let lhs_res = self.resolve_ty(&Ty::Union(lhs_members.clone()));
+                        let rhs_res = self.resolve_ty(&rhs);
+                        let m_res = self.resolve_ty(m);
+                        let guard_hint = match rhs_res {
+                            Ty::Int => "narrow with `if is-int ...` or `match` first",
+                            Ty::String => "narrow with `if is-string ...` or `match` first",
+                            Ty::Bool => "narrow with `if is-bool ...` or `match` first",
+                            Ty::Float => "narrow with `if is-float ...` or `match` first",
+                            Ty::Rat => "narrow with `if is-rat ...` or `match` first",
+                            Ty::Keyword => "narrow with `if is-keyword ...` or `match` first",
+                            Ty::List(_) => "narrow with `if is-list ...` or `match` first",
+                            Ty::Record(_) => "narrow with `if is-record ...` or `match` first",
+                            _ => "narrow the union with `if is-...` or `match` before passing it here",
+                        };
+                        return Err(Syntax::error(
+                            &format!(
+                                "Type mismatch: union `{}` is not a subtype of `{}` (member `{}` does not match)",
+                                lhs_res, rhs_res, m_res
+                            ),
+                            span,
+                        )
+                        .with_hint(guard_hint));
+                    }
                 }
                 Ok(())
             }

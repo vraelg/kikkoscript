@@ -1286,15 +1286,32 @@ impl Unifier {
                         span,
                     )
                 } else {
-                    let rendered = u.resolve_ty(&Ty::Record(actual.clone()));
-                    Syntax::error(
+                    let (actual_fields, actual_tail) = u.flatten_field_row(actual);
+                    let visible_fields: BTreeMap<String, Ty> = actual_fields
+                        .into_iter()
+                        .filter(|(k, _)| !k.starts_with("__"))
+                        .collect();
+                    let rendered = u.resolve_ty(&Ty::Record(FieldRow::from_fields(
+                        visible_fields.clone(),
+                        actual_tail,
+                    )));
+                    let mut err = Syntax::error(
                         &format!(
                             "Record `{}` is missing required field(s): {}",
                             rendered,
                             names.join(", ")
                         ),
                         span,
-                    )
+                    );
+                    if names.len() == 1 {
+                        if let Some(best) = crate::compiler::syntax::closest_ident_suggestion(
+                            names[0],
+                            visible_fields.keys().map(String::as_str),
+                        ) {
+                            err = err.with_hint(format!("did you mean `{}`?", best));
+                        }
+                    }
+                    err
                 }
             };
 

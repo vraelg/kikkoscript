@@ -19,6 +19,7 @@ module.exports = grammar({
     [$.nominal_record_literal],
     [$.tuple_or_group],
     [$.type_primary],
+    [$.type_primary, $.type_union],
     [$._statement],
     [$._primary_expression, $.pattern],
     [$._primary_expression, $.nominal_record_literal, $.pattern],
@@ -31,6 +32,9 @@ module.exports = grammar({
     [$._primary_expression, $.nominal_record_literal],
     [$.when_unless_expression, $._primary_expression],
     [$.match_expression, $.block],
+    [$.when_pipe_expression, $.block],
+    [$.some_pipe_expression, $.block],
+    [$._statement, $.some_pipe_expression],
     [$.nominal_record_literal, $.pattern],
     [$.record_field, $.pattern],
     [$.handle_arm, $.pattern],
@@ -171,13 +175,13 @@ module.exports = grammar({
         /"(?:\\.|[^"\\])*"/,
         /<-?\[[^\]]*\]>/,
         $.grammar_operator,
-        /[^{}\\"';<&|~\n]+/,
-        /</,
+        /[^{}\\"';<&|~:%>\n]+/,
+        /[<:>%]/,
       )),
       '}',
     ),
 
-    grammar_operator: _ => choice('&&', '&', '||', '|', '~'),
+    grammar_operator: _ => choice('&&', '&', '||', '|', '~', ':::', '::', '%%', '%', '<<', '>>'),
 
     _type_body: $ => choice(
       seq($._type_expr, 'where', $._expression),
@@ -208,10 +212,7 @@ module.exports = grammar({
     effect_declaration: $ => seq(
       'effect',
       $.label,
-      optional(choice(
-        seq('::', $._type_expr),
-        seq('=', $._effect_row),
-      )),
+      optional(seq('=', $._effect_row)),
     ),
 
     macro_declaration: $ => seq(
@@ -602,13 +603,16 @@ module.exports = grammar({
       $.type_function,
       $.type_union,
       $.type_intersection,
+      $.type_negation,
       $.type_application,
       $.type_primary,
     ),
 
     type_constraint: $ => prec.right(0, seq($._type_expr, '=>', $._type_expr)),
 
-    type_application: $ => prec.left(4, seq($._type_expr, $.type_primary)),
+    type_negation: $ => prec.right(4, seq('not', choice($.type_negation, $.type_application, $.type_primary))),
+
+    type_application: $ => prec.left(5, seq(choice($.type_application, $.type_primary), $.type_primary)),
 
     type_function: $ => prec.right(1, seq(
       $._type_expr,
@@ -635,11 +639,18 @@ module.exports = grammar({
       $.identifier,
       $.keyword,
       $.boolean,
+      $.string,
       $.single_string,
       $.number,
       seq('[', $._type_expr, ']'),
       seq('(', optional(seq($._type_expr, repeat(seq(',', $._type_expr)))), ')'),
-      seq('{', repeat(choice('\n', seq($.identifier, '::', $._type_expr, optional(',')))), optional('..'), repeat('\n'), '}'),
+      seq(
+        '{',
+        repeat(choice('\n', prec(2, seq($.identifier, '::', $._type_expr, optional(','))))),
+        optional(choice('..', prec.dynamic(1, seq('|', $.identifier)))),
+        repeat('\n'),
+        '}',
+      ),
     ),
 
     boolean: _ => choice('true', 'false'),
@@ -650,8 +661,8 @@ module.exports = grammar({
       /0[xX][0-9a-fA-F_]+/,
       /0[bB][01_]+/,
       /0[oO][0-7_]+/,
-      /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?/,
-      /[0-9][0-9_]*[eE][+-]?[0-9_]+/,
+      /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?/,
+      /[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/,
       /[0-9][0-9_]*/,
     )),
 
@@ -695,6 +706,8 @@ module.exports = grammar({
     ),
 
     string_interpolation: $ => choice(
+      seq('${===', $._expression, '===}'),
+      seq('${==', $._expression, '==}'),
       seq('${=', $._expression, '=}'),
       seq('${', $._expression, '}'),
     ),

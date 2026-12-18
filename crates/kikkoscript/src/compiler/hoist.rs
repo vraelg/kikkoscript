@@ -90,6 +90,8 @@ pub struct HoistMeta {
     pub root_has_pub: bool,
     /// Local binding names exported by root-level `@pub` / `@pub use` directives.
     pub root_pub_locals: HashSet<String>,
+    /// Source-spanned `(local, exported)` entries from root-level `@pub { ... }` directives.
+    pub root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)>,
 }
 
 /// Transient O(1) lexical name index maintained per active scope on [`Hoister`]
@@ -176,6 +178,7 @@ pub struct Hoister {
     /// metadata after the wrapper scope exits.
     wrapper_root_has_pub: bool,
     wrapper_root_pub_locals: HashSet<String>,
+    wrapper_root_pub_entries: Vec<(Spanned<String>, Spanned<String>)>,
     /// Bindings explicitly declared mutable via `mut pattern = expr`.
     mutable_symbols: HashSet<UniqueSymbol>,
     /// Symbols introduced by `use` / `@pub use` bindings (used by `inspect`).
@@ -210,6 +213,7 @@ impl Hoister {
             isolated_mod_floor: Vec::new(),
             wrapper_root_has_pub: false,
             wrapper_root_pub_locals: HashSet::new(),
+            wrapper_root_pub_entries: Vec::new(),
             mutable_symbols: HashSet::new(),
             use_import_syms: HashSet::new(),
             pub_use_import_syms: HashSet::new(),
@@ -252,7 +256,7 @@ impl Hoister {
         }
 
         if !hoister.unresolved_hoists.is_empty() {
-            Err(hoister.format_unresolved_hoists_error(&hoister.unresolved_hoists))
+            Err(hoister.format_unresolved_hoists_error(&scope, &hoister.unresolved_hoists))
         } else {
             let exported_shape = hoister.extract_root_module_shape(&sst);
             let mut symbol_names = HashMap::new();
@@ -261,14 +265,16 @@ impl Hoister {
                     symbol_names.insert(unique, name.clone());
                 }
             }
-            let mut root_pub_locals: HashSet<String> = root_pub
-                .pub_entries
-                .into_iter()
-                .map(|(local, _)| local.item)
+            let mut root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)> =
+                root_pub.pub_entries;
+            let mut root_pub_locals: HashSet<String> = root_pub_entry_spans
+                .iter()
+                .map(|(local, _)| local.item.clone())
                 .collect();
             let root_has_pub = root_pub.has_pub || hoister.wrapper_root_has_pub;
             if hoister.wrapper_root_has_pub {
                 root_pub_locals.extend(hoister.wrapper_root_pub_locals);
+                root_pub_entry_spans.extend(hoister.wrapper_root_pub_entries);
             }
             let meta = HoistMeta {
                 mutable_symbols: hoister.mutable_symbols,
@@ -278,6 +284,7 @@ impl Hoister {
                 pub_use_import_syms: hoister.pub_use_import_syms,
                 root_has_pub,
                 root_pub_locals,
+                root_pub_entry_spans,
             };
             Ok((sst, scope, meta, exported_shape))
         }
@@ -285,17 +292,97 @@ impl Hoister {
 
     fn format_unresolved_hoists_error(
         &self,
+        root_scope: &Scope,
         unresolved: &HashMap<SharedSymbol, Spanned<UniqueSymbol>>,
     ) -> Syntax {
-        let num_unresolved = unresolved.len();
-        let mut error = Syntax::error_no_note(&format!(
-            "{} variable{} referenced before assignment",
-            num_unresolved,
-            if num_unresolved == 1 { "" } else { "s" }
-        ));
-        for (symbol, spanned) in unresolved.iter() {
-            let note = match self.shared_names.get(symbol) {
-                Some(name) if name.contains('-') => {
+        let mut entries: Vec<(String, &Spanned<UniqueSymbol>)> = unresolved
+            .iter()
+            .map(|(symbol, spanned)| {
+                let name = self
+                    .shared_names
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                (name, spanned)
+            })
+            .collect();
+        entries.sort_by(|(a_name, a_sp), (b_name, b_sp)| {
+            a_sp.span
+                .start()
+                .cmp(&b_sp.span.start())
+                .then_with(|| a_name.cmp(b_name))
+        });
+
+        let mut known_names: BTreeSet<&str> = BTreeSet::new();
+        for sc in self.scopes.iter().chain(core::iter::once(root_scope)) {
+            for unique in sc.locals.as_slice() {
+                let shared = self.symbol_table.name(unique);
+                if !unresolved.contains_key(&shared) {
+                    if let Some(name) = self.shared_names.get(&shared) {
+                        if !name.starts_with("__") && !name.contains('#') {
+                            known_names.insert(name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        // When invoked at the end of hoisting, the synthetic outer prelude/root
+        // lambda scope has already been popped, so also collect all bound
+        // symbols from `self.symbol_table` (excluding any unresolved names).
+        for (_, shared) in self.symbol_table.iter() {
+            if !unresolved.contains_key(shared) {
+                if let Some(name) = self.shared_names.get(shared) {
+                    if !name.starts_with("__") && !name.contains('#') {
+                        known_names.insert(name.as_str());
+                    }
+                }
+            }
+        }
+        // Include prelude exports from `external_shapes` so typos like `fliter`
+        // suggest `filter` even under separate compilation where unreferenced
+        // prelude bindings are not materialized into local scope.
+        for (dep_name, shape) in &self.external_shapes {
+            if dep_name.ends_with("prelude") {
+                for (exp_name, _) in &shape.exports {
+                    if !exp_name.starts_with("__") && !exp_name.contains('#') {
+                        known_names.insert(exp_name.as_str());
+                    }
+                }
+            }
+        }
+        for spec in crate::common::Builtin::public_specs() {
+            known_names.insert(spec.name);
+        }
+
+        let num_unresolved = entries.len();
+        let reason = if num_unresolved == 1 {
+            format!("Variable `{}` referenced before assignment", entries[0].0)
+        } else {
+            let listed: Vec<String> = entries
+                .iter()
+                .take(4)
+                .map(|(n, _)| format!("`{}`", n))
+                .collect();
+            let suffix = if num_unresolved > 4 { ", ..." } else { "" };
+            format!(
+                "{} variables referenced before assignment: {}{}",
+                num_unresolved,
+                listed.join(", "),
+                suffix
+            )
+        };
+        let mut error = Syntax::error_no_note(&reason);
+        for (name, spanned) in entries {
+            let suggestion = crate::compiler::syntax::closest_ident_suggestion(
+                &name,
+                known_names.iter().copied(),
+            );
+            let note = match (suggestion, name.contains('-')) {
+                (Some(best), _) => Note::new_with_hint(
+                    &format!("did you mean `{}`?", best),
+                    &spanned.span,
+                ),
+                (None, true) => {
                     let spaced = name.replace('-', " - ");
                     Note::new_with_hint(
                         &format!(
@@ -305,7 +392,7 @@ impl Hoister {
                         &spanned.span,
                     )
                 }
-                _ => Note::new(spanned.span.clone()),
+                (None, false) => Note::new(spanned.span.clone()),
             };
             error = error.add_note(note);
         }
@@ -1177,13 +1264,54 @@ impl Hoister {
                         let is_runtime = shape.has_runtime_export(&field_name);
                         let is_type = shape.has_type_export(&field_name);
                         if !is_runtime && !is_type {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Module `{}` does not export `{}`",
-                                    spec.root_name, field_name
+                            let mut public_names: Vec<&str> = shape
+                                .exports
+                                .iter()
+                                .map(|(n, _, _)| n.as_str())
+                                .filter(|n| !n.starts_with("__") && !n.contains('#'))
+                                .collect();
+                            for exported_ty in &shape.type_exports {
+                                if !exported_ty.starts_with("__") && !exported_ty.contains('#') {
+                                    public_names.push(exported_ty.as_str());
+                                }
+                            }
+                            public_names.sort_unstable();
+                            public_names.dedup();
+                            let hint = if let Some(best) =
+                                crate::compiler::syntax::closest_ident_suggestion(
+                                    &field_name,
+                                    public_names.iter().copied(),
+                                )
+                            {
+                                Some(format!("did you mean `{}`?", best))
+                            } else if !public_names.is_empty() {
+                                let preview: Vec<String> = public_names
+                                    .iter()
+                                    .take(6)
+                                    .map(|n| format!("`{}`", n))
+                                    .collect();
+                                let more = if public_names.len() > 6 { ", ..." } else { "" };
+                                Some(format!(
+                                    "exported by `{}`: {}{} (if `{}` is private, add it to `@pub {{ ... }}`)",
+                                    spec.root_name,
+                                    preview.join(", "),
+                                    more,
+                                    field_name
+                                ))
+                            } else {
+                                None
+                            };
+                            let msg = format!(
+                                "Module `{}` does not export `{}`",
+                                spec.root_name, field_name
+                            );
+                            return Err(match hint {
+                                Some(h) => Syntax::error_with_note(
+                                    &msg,
+                                    Note::new_with_hint(&h, &local_sym.span),
                                 ),
-                                &local_sym.span,
-                            ));
+                                None => Syntax::error(&msg, &local_sym.span),
+                            });
                         }
                         if is_runtime {
                             let unique = self.resolve_bind(local_sym.item, false, false);
@@ -1504,7 +1632,7 @@ impl Hoister {
         let sst_body = walk_res?;
         if let Some(leaked) = leaked_unresolved {
             if !leaked.is_empty() {
-                return Err(self.format_unresolved_hoists_error(&leaked));
+                return Err(self.format_unresolved_hoists_error(&scope, &leaked));
             }
         }
 
@@ -1946,8 +2074,9 @@ impl Hoister {
             if ctx.has_pub {
                 self.validate_module_pub_entries(&scope, &ctx)?;
                 self.wrapper_root_has_pub = true;
-                for (local, _) in ctx.pub_entries {
-                    self.wrapper_root_pub_locals.insert(local.item);
+                for (local, exported) in ctx.pub_entries {
+                    self.wrapper_root_pub_locals.insert(local.item.clone());
+                    self.wrapper_root_pub_entries.push((local, exported));
                 }
             }
         }

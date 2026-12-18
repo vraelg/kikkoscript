@@ -1216,6 +1216,25 @@ impl Parser {
                         Span::combine(&kw_span, &rhs_span),
                     ));
                 }
+                if matches!(
+                    cur.trees.get(cur.idx).map(|t| &t.item),
+                    Some(TokenTree::Op(op, _)) if op == "::"
+                ) {
+                    let sig_span = cur.trees[cur.idx].span.clone();
+                    return Err(Syntax::error_with_note(
+                        &format!(
+                            "Effect declarations do not take inline `::` type signatures; write `effect {}`",
+                            name
+                        ),
+                        crate::compiler::syntax::Note::new_with_hint(
+                            &format!(
+                                "Payload and return types for `effect {}` are inferred from perform/handle sites (or use `effect {} = (Eff1, Eff2)` for an effect alias)",
+                                name, name
+                            ),
+                            &Span::combine(&kw_span, &sig_span),
+                        ),
+                    ));
+                }
                 let sym = self.intern_user_symbol(&name, &label_span)?;
                 Ok(Spanned::new(
                     AST::Base(Base::Effect(sym, name)),

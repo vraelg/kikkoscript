@@ -517,27 +517,14 @@ impl Unifier {
 
         self.arena.level -= 1;
 
-        if !opts.host_effect_sigs.is_empty() {
-            let residual_eff = self.resolve_effect_row(&root_eff);
-            let (residual_tags, _) = residual_eff.flatten();
-            for tag in residual_tags {
-                if let Some((exp_arg, exp_ret)) = opts.host_effect_sigs.get(&tag.name) {
-                    if let Some((act_arg, act_ret, decl_span)) =
-                        self.effects.effect_tag_handles.get(&tag).cloned()
-                    {
-                        self.verify_host_effect_signature(
-                            &act_arg, &act_ret, exp_arg, exp_ret, &decl_span,
-                        )?;
-                    }
-                }
-            }
-        }
-
-        let top_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+        let (mut top_wanted, top_smartmatches) = self.pop_wanted_frame();
+        self.finalize_top_level_smartmatches(top_smartmatches, &mut top_wanted)?;
+        self.verify_residual_host_effects(&root_eff, opts.host_effect_sigs)?;
         self.improve_wanted_slice(&top_wanted)?;
         let scheme = self.generalize_checked(&ty, &target.span)?;
-        self.default_fractional_vars_above(0);
         let _ = self.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
+        self.verify_residual_host_effects(&root_eff, opts.host_effect_sigs)?;
+
         for (&sym, sch) in &self.scopes.env {
             if !sch.trait_bounds.is_empty() {
                 self.traits.trait_plan.constrained_syms.insert(sym);

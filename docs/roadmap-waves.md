@@ -4,11 +4,11 @@
 > standing invariants, and `/compact`-driven development loop protocol for
 > KikkoScript (`kk`, `kikkoscript`, `kikkoscript-common`, `kikkoscript-derive`).
 >
-> **Status Snapshot (refreshed after Wave 7)**:
+> **Status Snapshot (refreshed after Wave 8)**:
 > - **Group A (Waves 1–6)**: **Complete** (`234c6a0`, `476ccf1`, `a26f63b`, `5fc908c`, `a6fafec`, `136306d`, plus follow-ups `4e4f897` and `4934868`).
-> - **Group B Progress**: **Wave 7 Complete** (Real-World Downstream Dogfooding & FFI Friction; 4 consumer workloads + standalone `examples/rust-adapter/` crate + 9 root-cause seams fixed + 4-round adversarial audit `PASS` with `0C/0H/0M/0L`).
-> - **Active Frontier**: **Group B — Wave 8** (Diagnostics, deferred `~~`, `kk lsp`, `kk doc`, `kk fmt` & Editor UX), followed by Waves 9, 10, and Group C (optional Wave 11 + Wave 12 Release Engineering).
-> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 287 core integration + 65 core unit (57 `no_std`) + 17 CLI integration + 51 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
+> - **Group B Progress**: **Waves 7–8 Complete** (Wave 7 `059297e`: Real-World Downstream Dogfooding & FFI Friction; Wave 8: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`) constraint dispatch, `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib authentication & compact summaries, editor grammar lockstep, and 4-round adversarial audit `PASS` with `0C/0H/0M/0L`).
+> - **Active Frontier**: **Group B — Wave 9** (Continuous Fuzzing, Differential Oracles & Adversarial Re-Audit), followed by Wave 10 and Group C (optional Wave 11 + Wave 12 Release Engineering).
+> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 300 core integration + 65 core unit (57 `no_std`) + 17 CLI integration + 59 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
 
 ---
 
@@ -139,15 +139,15 @@ Execute Waves 7–10 one wave per `/compact` batch; re-run targeted passes until
   - Evaluated Gate 6a watchlist strictly from dogfooding evidence: added `enumerate` / `enumerate-from` to `prelude.kk`; rejected `zip3` (0 occurrences) and parenthesized operator sections `(-)` / `(+)` (0 occurrences; `trait Arith` covered every higher-order arithmetic case).
 
 ### Wave 8 (Circular Loop) — Diagnostics, `kk lsp`, `kk doc`, `kk fmt` & Editor UX
-- [ ] **20+ realistic buggy-script diagnostic pass**:
-  - Run 20+ realistic broken scripts (Hybrid B unions, `trait Arith`/`Into`/`To-String`/`Accepts`, `~` goal-matching, `.ii` data, `where` contracts, effect rows, multi-module `use`/`@pub`) through `kk check`, `kk lsp`, `kk fmt`, and `kk doc`; tighten error messages, spans, and fix-it hints.
-- [ ] **Deferred `BinOp::SmartMatch` (`~~`) constraint dispatch**:
-  - Defer `BinOp::SmartMatch` (`~~`) constraint dispatch on unresolved `Ty::Var` RHS so unannotated higher-order uses like `zip-with (a b -> a ~~ b)` infer polymorphically across `Regex`, `Set`, `Map`, predicates, `Int-Range`, and custom `Accepts` impls (matching `std.pred.matches`, while preserving value-equality `==` fallback when no `Accepts` impl applies).
-- [ ] **`kk lsp` & `kk doc` upgrades**:
-  - Improve LSP semantic tokens, code actions / quick-fixes, workspace rename, and cross-module go-to-definition (`use`, `mod.member`, `trait`/`impl`, `opaque`, macros).
-  - Verify `kk doc` output cleanly renders `trait Arith`, `std.ii`, `std.spec`, `std.stream.{ to-sum, to-product }`, and multi-module packages.
-- [ ] **Editor grammar lockstep**:
-  - Keep `editors/vscode/` and `editors/tree-sitter-kikkoscript/` fully synchronized with every Wave 1–8 syntax/library change.
+- [x] **20+ realistic buggy-script diagnostic pass**:
+  - Executed a 35-case broken `.kk`/`.ii` corpus across `kk check`, `kk lsp`, `kk fmt`, `kk doc`, and `kk debug-grammar`, fixing 11 diagnostic seams logged in [`docs/logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md`](./logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md) (Hybrid B `if`/union hints, missing trait constraint rejection in explicit signatures, actionable `Arith`/`To-String`/`Accepts` notes, all-at-once missing `impl` methods + typo hints, `where`-contract `Condition` guidance, `effect Name :: ...` syntax hint, private `@pub` export hints, clean record member typos hiding `__*`, and prelude typo suggestions under separate compilation).
+- [x] **Deferred `BinOp::SmartMatch` (`~~`) constraint dispatch**:
+  - Implemented scoped, backtracking-safe `smartmatch_stack` deferral across `crates/kikkoscript/src/compiler/unify/` so unannotated higher-order uses like `zip-with (a b -> a ~~ b)` infer polymorphically across `Regex`, `Set`, `Map`, predicates, `Int-Range`, `Spec`, and custom `Accepts` impls (matching `std.pred.matches` with full effect-row propagation, intersection-arm conflict rejection, non-destructive speculative probing, and value-equality `==` fallback).
+- [x] **`kk lsp` & `kk doc` upgrades**:
+  - Shipped `#![no_std]` LSP `semanticTokens/full` (UTF-16 delta encoded with `O(N)` `LineIndex`), safe token-aware `codeAction` quick-fixes, `prepareRename` & cross-file workspace `rename` (aliased `@pub` / `use` preservation, punning expansion, lexical collision detection, symlink/TOCTOU/FIFO-safe bounded package scanning), expanded cross-module `definition`, and live sibling refresh on `didChange`/`didClose`.
+  - Authenticated unmodified compiled-in stdlib sources (`match_builtin_std_source`) and refined `docgen` formatting so `kk doc` cleanly renders `prelude.kk` (`trait Arith`), `std_ii.kk`, `std_spec.kk`, `std_stream.kk` (`to-sum`/`to-product`), and multi-module packages with zero errors or synthetic `__*` leaks.
+- [x] **Editor grammar lockstep**:
+  - Synchronized `editors/tree-sitter-kikkoscript/grammar.js` (verified cleanly via `tree-sitter generate` and `tree-sitter parse`), `editors/vscode/syntaxes/kikkoscript.tmLanguage.json`, `editors/README.md`, and `docs/reference.md`, passing a 4-round independent adversarial audit (`PASS`, `0C/0H/0M/0L`).
 
 ### Wave 9 (Circular Loop) — Continuous Fuzzing, Differential Oracles & Adversarial Re-Audit
 - [ ] **Existing 6 `fuzz/fuzz_targets/` corpus refresh & soak**:
@@ -196,10 +196,10 @@ Execute remaining waves in bounded single-wave batches separated by `/compact` s
    - [x] Batch 2: Wave 2 (`476ccf1`) + Wave 3 (`a26f63b`)
    - [x] Batch 3: Gate 4a + Wave 4 (`5fc908c`) + Wave 5 (`a6fafec`)
    - [x] Batch 4: Gate 6a + Wave 6 Gate 6b (`136306d`, `4e4f897`, `4934868`)
-2. **Completed — Batch 5 (Wave 7)**:
-   - [x] Batch 5: Wave 7 (Real-World Downstream Dogfooding & FFI Friction — 4 consumer workloads, standalone `examples/rust-adapter/`, 9 root-cause seams fixed, Gate 6a watchlist decided, 4-round adversarial audit `PASS`).
-3. **Next — Batch 6 (Wave 8)**: `/compact` -> `/goal Wave 8` (Diagnostics, deferred `~~`, `kk lsp`, `kk doc`, `kk fmt`, editor lockstep). Tick checkboxes, commit locally.
-4. **Batch 7 (Wave 9)**: `/compact` -> `/goal Wave 9` (Fuzzing, 4 differential oracles, Security & Rust Critic re-audit panels). Tick checkboxes, commit locally.
-5. **Batch 8 (Wave 10)**: `/compact` -> `/goal Wave 10` (Flamegraph & `vm_bench.rs`-driven optimization). Tick checkboxes, commit locally.
-6. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.
-7. **Batch 9 (Wave 11 decision + Wave 12 Release)**: `/compact` -> quick opt-in/defer decision on Wave 11 items -> `/goal Wave 12` (Release Engineering).
+2. **Completed — Batch 5 (Wave 7) & Batch 6 (Wave 8)**:
+   - [x] Batch 5: Wave 7 (`059297e` — Real-World Downstream Dogfooding & FFI Friction — 4 consumer workloads, standalone `examples/rust-adapter/`, 9 root-cause seams fixed, Gate 6a watchlist decided, 4-round adversarial audit `PASS`).
+   - [x] Batch 6: Wave 8 (35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib rendering, editor grammar lockstep, 4-round adversarial audit `PASS`).
+3. **Next — Batch 7 (Wave 9)**: `/compact` -> `/goal Wave 9` (Fuzzing, 4 differential oracles, Security & Rust Critic re-audit panels). Tick checkboxes, commit locally.
+4. **Batch 8 (Wave 10)**: `/compact` -> `/goal Wave 10` (Flamegraph & `vm_bench.rs`-driven optimization). Tick checkboxes, commit locally.
+5. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.
+6. **Batch 9 (Wave 11 decision + Wave 12 Release)**: `/compact` -> quick opt-in/defer decision on Wave 11 items -> `/goal Wave 12` (Release Engineering).

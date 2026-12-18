@@ -258,6 +258,20 @@ pub(super) struct WantedConstraint {
     pub method_name: Option<String>,
 }
 
+/// Deferred `lhs ~~ rhs` smartmatch constraint recorded when `rhs` is an
+/// unresolved type variable (or compound type with ambiguous potential
+/// `Accepts` impls), solved once enclosing unification or generalization
+/// resolves `rhs`.
+#[derive(Debug, Clone)]
+pub(super) struct DeferredSmartMatch {
+    pub lhs_ty: Ty,
+    pub rhs_ty: Ty,
+    pub eff: EffectRow,
+    pub lhs_span: Span,
+    pub rhs_span: Span,
+    pub span: Span,
+}
+
 /// Trait, impl, type, and boundary-contract exports collected when inferring a `mod do ... end` or file module.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleTraitExports {
@@ -279,6 +293,155 @@ impl Unifier {
         id
     }
 
+    pub(super) fn push_wanted_frame(&mut self) {
+        self.traits.wanted_stack.push(Vec::new());
+        self.traits.smartmatch_stack.push(Vec::new());
+    }
+
+    pub(super) fn pop_wanted_frame(&mut self) -> (Vec<WantedConstraint>, Vec<DeferredSmartMatch>) {
+        let wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+        let smartmatches = self.traits.smartmatch_stack.pop().unwrap_or_default();
+        (wanted, smartmatches)
+    }
+
+    pub(super) fn push_deferred_smartmatch(&mut self, sm: DeferredSmartMatch) {
+        if let Some(frame) = self.traits.smartmatch_stack.last_mut() {
+            frame.push(sm);
+        } else {
+            self.traits.smartmatch_stack.push(vec![sm]);
+        }
+    }
+
+    pub(super) fn record_smartmatch_site(&mut self, key: crate::common::SpanKey, dict: DictExpr) {
+        let prev = self.traits.trait_plan.smartmatch_sites.insert(key, dict);
+        if self.arena.trail_depth > 0 {
+            self.traits.smartmatch_sites_trail.push((key, prev));
+        }
+    }
+
+    pub(super) fn clear_smartmatch_site(&mut self, key: crate::common::SpanKey) {
+        let prev = self.traits.trait_plan.smartmatch_sites.remove(&key);
+        if self.arena.trail_depth > 0 {
+            self.traits.smartmatch_sites_trail.push((key, prev));
+        }
+    }
+
+    /// Computes a canonical dispatch signature for `key` in `smartmatch_sites`:
+    /// `None` when handled dynamically by `Opcode::SmartMatch` (`==`, `Regex`,
+    /// `Set`, `Map`, or function predicate), or `Some(resolved_accepts_target)`
+    /// when elaborated statically to an `Accepts` dictionary call.
+    pub(super) fn smartmatch_site_dispatch_key(
+        &self,
+        key: crate::common::SpanKey,
+    ) -> Option<String> {
+        let dict = self.traits.trait_plan.smartmatch_sites.get(&key)?;
+        match dict {
+            DictExpr::Deferred(cid) => {
+                for frame in self.traits.wanted_stack.iter().rev() {
+                    if let Some(wc) = frame.iter().find(|w| w.id == *cid) {
+                        return Some(format!("Accepts<{}>", self.resolve_ty(&wc.ty)));
+                    }
+                }
+                if let Some(resolved) = self.traits.trait_plan.resolved_constraints.get(cid) {
+                    return Some(format!("{:?}", resolved));
+                }
+                Some(format!("Deferred({})", cid))
+            }
+            other => Some(format!("{:?}", other)),
+        }
+    }
+
+    /// Drains any concrete deferred smartmatches across all active
+    /// `smartmatch_stack` frames into their corresponding `wanted_stack` frames
+    /// when outside speculative backtracking (`trail_depth == 0`).
+    /// Never call destructively when `trail_depth > 0`; callers inside a
+    /// speculative trail must use a non-destructive probe instead.
+    pub(super) fn drain_all_concrete_smartmatches(&mut self) -> Result<(), Syntax> {
+        debug_assert_eq!(self.arena.trail_depth, 0);
+        let frame_count = self.traits.smartmatch_stack.len();
+        for idx in (0..frame_count).rev() {
+            let items = core::mem::take(&mut self.traits.smartmatch_stack[idx]);
+            if items.is_empty() {
+                continue;
+            }
+            let backup = items.clone();
+            let mut wanted = if idx < self.traits.wanted_stack.len() {
+                core::mem::take(&mut self.traits.wanted_stack[idx])
+            } else {
+                Vec::new()
+            };
+            let remaining = self.drain_resolved_smartmatches(items, &mut wanted, true);
+            if idx < self.traits.wanted_stack.len() {
+                self.traits.wanted_stack[idx] = wanted;
+            }
+            match remaining {
+                Ok(still_pending) => {
+                    self.traits.smartmatch_stack[idx] = still_pending;
+                }
+                Err(err) => {
+                    self.traits.smartmatch_stack[idx] = backup;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `Some((2, has_effect_param))` when the 2-parameter `Accepts`
+    /// smartmatch trait (or at least one `impl Accepts` / given `Accepts` dict)
+    /// is in lexical scope.
+    pub(super) fn accepts_trait_arity_and_eff(&self) -> Option<(usize, bool)> {
+        if let Some(td) = self.traits.trait_defs.get("Accepts") {
+            (td.param_count == 2).then_some((2, td.has_effect_param))
+        } else if self
+            .traits
+            .impl_defs
+            .iter()
+            .any(|i| i.trait_name == "Accepts")
+            || self
+                .traits
+                .given_dicts
+                .iter()
+                .any(|g| g.trait_name == "Accepts")
+        {
+            Some((2, true))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn is_ty_var_above_level(&self, id: TyVarId, outer_level: usize) -> bool {
+        matches!(
+            self.arena.ty_vars.get(id.0),
+            Some(super::TyVarState::Unbound { level, .. }) if *level > outer_level
+        )
+    }
+
+    pub(super) fn ty_has_var_below_idx(&self, ty: &Ty, idx: usize) -> bool {
+        match self.prune_ty(ty) {
+            Ty::Var(id) => id.0 < idx,
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                xs.iter().any(|x| self.ty_has_var_below_idx(x, idx))
+            }
+            Ty::Neg(inner) => self.ty_has_var_below_idx(&inner, idx),
+            Ty::List(e) | Ty::Set(e) => self.ty_has_var_below_idx(&e, idx),
+            Ty::Map(k, v) => {
+                self.ty_has_var_below_idx(&k, idx) || self.ty_has_var_below_idx(&v, idx)
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_has_var_below_idx(&arg, idx) || self.ty_has_var_below_idx(&ret, idx)
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                fields
+                    .values()
+                    .any(|v| self.ty_has_var_below_idx(v, idx))
+            }
+            Ty::Named(_, args) => args.iter().any(|a| self.ty_has_var_below_idx(a, idx)),
+            _ => false,
+        }
+    }
+
     pub(super) fn push_wanted_constraint(
         &mut self,
         trait_name: String,
@@ -286,6 +449,18 @@ impl Unifier {
         effect: Option<EffectRow>,
         span: Span,
         method_name: Option<String>,
+    ) -> usize {
+        self.push_wanted_constraint_to(trait_name, ty, effect, span, method_name, None)
+    }
+
+    pub(super) fn push_wanted_constraint_to(
+        &mut self,
+        trait_name: String,
+        ty: Ty,
+        effect: Option<EffectRow>,
+        span: Span,
+        method_name: Option<String>,
+        wanted_out: Option<&mut Vec<WantedConstraint>>,
     ) -> usize {
         let id = self.alloc_constraint_id();
         let wc = WantedConstraint {
@@ -296,7 +471,9 @@ impl Unifier {
             span,
             method_name,
         };
-        if let Some(frame) = self.traits.wanted_stack.last_mut() {
+        if let Some(out) = wanted_out {
+            out.push(wc);
+        } else if let Some(frame) = self.traits.wanted_stack.last_mut() {
             frame.push(wc);
         } else {
             self.traits.wanted_stack.push(vec![wc]);
@@ -435,23 +612,40 @@ impl Unifier {
         let mut provided: HashSet<&str> = HashSet::new();
         for (m_name, m_span, _) in &decl.methods {
             if !sig_map.contains_key(m_name.as_str()) {
-                return Err(Syntax::error(
+                let mut err = Syntax::error(
                     &format!("Trait `{}` has no method `{}`", trait_def.name, m_name),
                     m_span,
-                ));
+                );
+                if let Some(best) = crate::compiler::syntax::closest_ident_suggestion(
+                    m_name,
+                    sig_map.keys().copied(),
+                ) {
+                    err = err.with_hint(format!("did you mean `{}`?", best));
+                }
+                return Err(err);
             }
             provided.insert(m_name.as_str());
         }
-        for (req_name, _) in &trait_def.methods {
-            if !provided.contains(req_name.as_str()) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Missing implementation of method `{}` in `impl {}`",
-                        req_name, trait_def.name
-                    ),
-                    span,
-                ));
-            }
+        let missing: Vec<String> = trait_def
+            .methods
+            .iter()
+            .filter(|(req_name, _)| !provided.contains(req_name.as_str()))
+            .map(|(req_name, _)| format!("`{}`", req_name))
+            .collect();
+        if !missing.is_empty() {
+            let msg = if missing.len() == 1 {
+                format!(
+                    "Missing implementation of method {} in `impl {}`",
+                    missing[0], trait_def.name
+                )
+            } else {
+                format!(
+                    "Missing implementation of methods {} in `impl {}`",
+                    missing.join(", "),
+                    trait_def.name
+                )
+            };
+            return Err(Syntax::error(&msg, span));
         }
 
         // Recursively reject set-theoretic unions, intersections, negations,
@@ -828,7 +1022,9 @@ impl Unifier {
             effect: impl_skolem_eff.clone(),
             method_syms: method_syms_map,
         });
-        self.traits.wanted_stack.push(Vec::new());
+        let wanted_depth_before = self.traits.wanted_stack.len();
+        let ty_vars_before = self.arena.ty_vars.len();
+        self.push_wanted_frame();
 
         let check_res: Result<(), Syntax> = (|| {
             for (m_name, m_span, m_expr) in &decl.methods {
@@ -863,9 +1059,23 @@ impl Unifier {
                 }
             }
 
-            // Solve every wanted constraint emitted inside the impl body.
-            let wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+            // Solve every wanted constraint and deferred smartmatch emitted inside the impl body.
+            let (mut wanted, smartmatches) = self.pop_wanted_frame();
             self.default_fractional_vars_above(self.arena.level);
+            let pending_sm =
+                self.drain_resolved_smartmatches(smartmatches, &mut wanted, false)?;
+            for sm in pending_sm {
+                let has_outer_var = self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before)
+                    || self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before);
+                if has_outer_var && !self.traits.smartmatch_stack.is_empty() {
+                    self.push_deferred_smartmatch(sm);
+                } else {
+                    self.clear_smartmatch_site(sm.span.key());
+                    let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                    let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                    self.unify(&w_lt, &w_rt, &sm.span)?;
+                }
+            }
             for wc in wanted {
                 let target = self.resolve_ty(&wc.ty);
                 if let Some(dict) = self.solve_constraint(
@@ -915,9 +1125,9 @@ impl Unifier {
         self.traits.given_dicts.truncate(prev_givens_len);
         if check_res.is_err() {
             self.traits.impl_defs.pop();
-            // Ensure wanted_stack is balanced on early error.
-            if self.traits.wanted_stack.len() > 1 {
-                self.traits.wanted_stack.pop();
+            // Ensure wanted_stack and smartmatch_stack are balanced on early error.
+            while self.traits.wanted_stack.len() > wanted_depth_before {
+                self.pop_wanted_frame();
             }
             return check_res;
         }
@@ -1022,26 +1232,23 @@ impl Unifier {
                 continue;
             }
 
-            if !is_top_level && explicit_bounds.is_some() {
-                let all_gen_vars = match &target {
-                    Ty::Var(v_id) => gen_set.contains(v_id),
-                    Ty::Tuple(elems) if elems.len() > 1 => elems
-                        .iter()
-                        .all(|e| matches!(e, Ty::Var(v_id) if gen_set.contains(v_id))),
-                    _ => false,
-                };
-                if all_gen_vars {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Missing trait constraint `{}` in explicit type annotation",
-                            wc.trait_name
-                        ),
-                        &wc.span,
-                    ));
-                }
+            let mentions_gen =
+                !gen_set.is_empty() && self.ty_mentions_any_var_in_set(&target, &gen_set);
+            if !is_top_level && explicit_bounds.is_some() && mentions_gen {
+                return Err(Syntax::error(
+                    &format!(
+                        "Missing trait constraint `{}` in explicit type annotation",
+                        wc.trait_name
+                    ),
+                    &wc.span,
+                )
+                .with_hint(format!(
+                    "add `{} ... =>` before the type signature, or omit the annotation to infer constraints",
+                    wc.trait_name
+                )));
             }
 
-            if !is_top_level && self.ty_has_unbound_var(&target) {
+            if !is_top_level && !mentions_gen && self.ty_has_unbound_var(&target) {
                 if let Some(parent) = self.traits.wanted_stack.last_mut() {
                     parent.push(wc);
                     continue;
@@ -1059,13 +1266,25 @@ impl Unifier {
                     &wc.span,
                 ));
             }
-            return Err(Syntax::error(
+            let mut err = Syntax::error(
                 &format!(
                     "No `impl` of trait `{}` for `{}`",
                     wc.trait_name, target
                 ),
                 &wc.span,
-            ));
+            );
+            if wc.trait_name == "To-String"
+                && matches!(target, Ty::Function { .. } | Ty::Record(_))
+            {
+                err = err.with_hint(
+                    "use `inspect` for universal debug formatting, or define `impl To-String for ...`",
+                );
+            } else if wc.trait_name == "Arith" {
+                err = err.with_hint(
+                    "built-in `Arith` impls exist for `Int`, `Rat`, and `Float`; define `impl Arith for ...` for custom numeric types",
+                );
+            }
+            return Err(err);
         }
 
         if let Some(sym) = binding_sym {
@@ -1140,11 +1359,15 @@ impl Unifier {
             Ty::Var(v_id) if gen_set.contains(v_id) => Some(vec![*v_id]),
             Ty::Tuple(elems)
                 if elems.len() > 1
-                    && self
+                    && (self
                         .traits
                         .trait_defs
                         .get(trait_name)
                         .is_some_and(|td| td.param_count == elems.len())
+                        || (trait_name == "Accepts"
+                            && self
+                                .accepts_trait_arity_and_eff()
+                                .is_some_and(|(arity, _)| arity == elems.len())))
                     && elems
                         .iter()
                         .all(|e| matches!(e, Ty::Var(v_id) if gen_set.contains(v_id))) =>
@@ -1411,28 +1634,18 @@ impl Unifier {
     /// static `Accepts pat val [can e]` trait `impl` or local given dictionary.
     /// Performs unique-candidate improvement when `pat` is concrete and `val` is
     /// still an unbound type variable.
-    pub(super) fn try_resolve_smartmatch_accepts(
+    pub(super) fn try_resolve_smartmatch_accepts_into_wanted(
         &mut self,
         lhs_ty: &Ty,
         rhs_ty: &Ty,
         eff: &EffectRow,
         _lhs_span: &Span,
         span: &Span,
+        wanted_out: Option<&mut Vec<WantedConstraint>>,
     ) -> Result<bool, Syntax> {
-        let accepts_def = self.traits.trait_defs.get("Accepts").cloned();
-        if let Some(ref td) = accepts_def {
-            if td.param_count != 2 {
-                return Ok(false);
-            }
-        } else if !self.traits.impl_defs.iter().any(|i| i.trait_name == "Accepts")
-            && !self.traits.given_dicts.iter().any(|g| g.trait_name == "Accepts")
-        {
+        let Some((_, accepts_has_eff)) = self.accepts_trait_arity_and_eff() else {
             return Ok(false);
-        }
-        let accepts_has_eff = accepts_def
-            .as_ref()
-            .map(|td| td.has_effect_param)
-            .unwrap_or(true);
+        };
 
         let mut pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
         let mut val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
@@ -1450,16 +1663,15 @@ impl Unifier {
         });
         if has_given {
             let wanted_eff = accepts_has_eff.then(|| eff.clone());
-            let cid = self.push_wanted_constraint(
+            let cid = self.push_wanted_constraint_to(
                 "Accepts".to_string(),
                 Ty::Tuple(vec![pat, val]),
                 wanted_eff,
                 span.clone(),
                 Some("accepts".to_string()),
+                wanted_out,
             );
-            self.traits.trait_plan
-                .smartmatch_sites
-                .insert(span.key(), DictExpr::Deferred(cid));
+            self.record_smartmatch_site(span.key(), DictExpr::Deferred(cid));
             return Ok(true);
         }
 
@@ -1469,7 +1681,9 @@ impl Unifier {
         //    check for a strictly unique matching `impl Accepts` and unify its
         //    instantiated template with `(pat, val)`.
         let target_pre = Ty::Tuple(vec![pat.clone(), val.clone()]);
-        if self.try_improve_unique_multi_param_impl("Accepts", &target_pre, span)? {
+        if !matches!(pat, Ty::Var(_))
+            && self.try_improve_unique_multi_param_impl("Accepts", &target_pre, span)?
+        {
             pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
             val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
         }
@@ -1492,17 +1706,248 @@ impl Unifier {
         }
 
         let wanted_eff = accepts_has_eff.then(|| eff.clone());
-        let cid = self.push_wanted_constraint(
+        let cid = self.push_wanted_constraint_to(
             "Accepts".to_string(),
             target_tuple,
             wanted_eff,
             span.clone(),
             Some("accepts".to_string()),
+            wanted_out,
         );
-        self.traits.trait_plan
-            .smartmatch_sites
-            .insert(span.key(), DictExpr::Deferred(cid));
+        self.record_smartmatch_site(span.key(), DictExpr::Deferred(cid));
         Ok(true)
+    }
+
+    /// Resolves a `lhs ~~ rhs` smartmatch whose `rhs` is concrete (not a bare
+    /// `Ty::Var`). Returns `Ok(true)` when resolved, or `Ok(false)` when `rhs`
+    /// is a compound type containing an unbound variable with ambiguous potential
+    /// `Accepts` impls and `allow_defer_compound` is `true`.
+    pub(super) fn resolve_concrete_smartmatch_into_wanted(
+        &mut self,
+        sm: &DeferredSmartMatch,
+        wanted_out: Option<&mut Vec<WantedConstraint>>,
+        allow_defer_compound: bool,
+    ) -> Result<bool, Syntax> {
+        let pruned_rt = self.prune_ty(&sm.rhs_ty);
+        match pruned_rt {
+            Ty::Regex => {
+                self.clear_smartmatch_site(sm.span.key());
+                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                self.unify(&w_lt, &Ty::String, &sm.lhs_span).map_err(|err| {
+                    err.with_hint("regex smartmatch `~~` requires a `String` on the left-hand side")
+                })?;
+                Ok(true)
+            }
+            Ty::Function { arg, ret, effect } => {
+                self.clear_smartmatch_site(sm.span.key());
+                if self.ty_needs_bidirectional(&sm.lhs_ty) || self.ty_needs_bidirectional(&arg) {
+                    let mark = self.begin_trail();
+                    if self.check_subtype(&sm.lhs_ty, &arg, &sm.lhs_span).is_ok() {
+                        self.commit_trail(mark);
+                    } else {
+                        self.rollback_trail(mark);
+                        let widened = self.widen_set_types_deep(&sm.lhs_ty);
+                        self.check_subtype(&widened, &arg, &sm.lhs_span)?;
+                    }
+                } else {
+                    self.unify(&sm.lhs_ty, &arg, &sm.lhs_span)?;
+                }
+                self.unify(&ret, &Ty::Bool, &sm.rhs_span)?;
+                self.check_effect_subtype(&effect, &sm.eff, &sm.rhs_span)?;
+                Ok(true)
+            }
+            Ty::Set(elem) => {
+                self.clear_smartmatch_site(sm.span.key());
+                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                self.unify(&w_lt, &elem, &sm.lhs_span)?;
+                Ok(true)
+            }
+            Ty::Map(k, _) => {
+                self.clear_smartmatch_site(sm.span.key());
+                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                self.unify(&w_lt, &k, &sm.lhs_span)?;
+                Ok(true)
+            }
+            other => {
+                if self.try_resolve_smartmatch_accepts_into_wanted(
+                    &sm.lhs_ty,
+                    &sm.rhs_ty,
+                    &sm.eff,
+                    &sm.lhs_span,
+                    &sm.span,
+                    wanted_out,
+                )? {
+                    return Ok(true);
+                }
+                if allow_defer_compound
+                    && (self.ty_has_unbound_var(&other) || self.ty_has_unbound_var(&sm.lhs_ty))
+                {
+                    let pat = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.rhs_ty));
+                    let val = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.lhs_ty));
+                    if self.has_potential_impl_for("Accepts", &Ty::Tuple(vec![pat, val]), 0) {
+                        return Ok(false);
+                    }
+                }
+                self.clear_smartmatch_site(sm.span.key());
+                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                if let Err(err) = self.unify(&w_lt, &w_rt, &sm.span) {
+                    let pat_res = self.resolve_ty(&w_rt);
+                    let val_res = self.resolve_ty(&w_lt);
+                    let accepted_vals = self.accepted_val_tys_for_pattern(&pat_res);
+                    if !accepted_vals.is_empty() {
+                        let expected_str = accepted_vals
+                            .iter()
+                            .map(|t| format!("`{}`", t))
+                            .collect::<Vec<_>>()
+                            .join(" or ");
+                        return Err(Syntax::error(
+                            &format!(
+                                "Type mismatch in `~~`: `{}` accepts {}, not `{}`",
+                                pat_res, expected_str, val_res
+                            ),
+                            &sm.span,
+                        )
+                        .with_hint(format!(
+                            "pass a value of type {} on the left of `~~`, or define `impl Accepts for ({}, {})`",
+                            expected_str, pat_res, val_res
+                        )));
+                    }
+                    return Err(err);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Collects human-readable value types accepted by in-scope `impl Accepts`
+    /// declarations whose pattern slot unifies with `pat_res` (side-effect-free
+    /// via trail rollback), used to turn opaque `~~` fallbacks into actionable
+    /// diagnostics (`Int-Range` accepts `Int`, not `String`).
+    fn accepted_val_tys_for_pattern(&mut self, pat_res: &Ty) -> Vec<String> {
+        let mut out = Vec::new();
+        let dummy_span = Span::point(&crate::common::Source::source(""), 0);
+        let impl_count = self.traits.impl_defs.len();
+        for idx in 0..impl_count {
+            if self.traits.impl_defs[idx].trait_name != "Accepts" {
+                continue;
+            }
+            let (tmpl, pcount, ecount) = {
+                let imp = &self.traits.impl_defs[idx];
+                (
+                    imp.target_template.clone(),
+                    imp.param_count,
+                    imp.effect_param_count,
+                )
+            };
+            let mark = self.begin_trail();
+            let inst = self.instantiate_impl_template(&tmpl, pcount, ecount);
+            let matched_val = if let Ty::Tuple(elems) = inst {
+                if elems.len() == 2 && self.unify(&elems[0], pat_res, &dummy_span).is_ok() {
+                    Some(self.resolve_ty(&elems[1]).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.rollback_trail(mark);
+            if let Some(v) = matched_val {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Runs a fixed-point pass solving any deferred `~~` smartmatches whose
+    /// RHS has now become concrete (or matches a local `GivenDict`), returning
+    /// any entries that remain unresolved `Ty::Var`s.
+    pub(super) fn drain_resolved_smartmatches(
+        &mut self,
+        mut pending: Vec<DeferredSmartMatch>,
+        wanted: &mut Vec<WantedConstraint>,
+        allow_defer_compound: bool,
+    ) -> Result<Vec<DeferredSmartMatch>, Syntax> {
+        if pending.is_empty() {
+            return Ok(pending);
+        }
+        for _ in 0..8 {
+            self.improve_wanted_slice(wanted)?;
+            let mut any_changed = false;
+            let mut next_pending = Vec::with_capacity(pending.len());
+            for sm in pending {
+                let pruned_rhs = self.prune_ty(&sm.rhs_ty);
+                if !matches!(pruned_rhs, Ty::Var(_)) {
+                    if self.resolve_concrete_smartmatch_into_wanted(
+                        &sm,
+                        Some(wanted),
+                        allow_defer_compound,
+                    )? {
+                        any_changed = true;
+                    } else {
+                        next_pending.push(sm);
+                    }
+                } else {
+                    // Check whether a local `GivenDict` (`Accepts p v => ...`) matches directly.
+                    let pat = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.rhs_ty));
+                    let val = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.lhs_ty));
+                    let has_given = self.traits.given_dicts.iter().any(|g| {
+                        g.trait_name == "Accepts"
+                            && matches!(
+                                self.resolve_ty(&g.target_ty),
+                                Ty::Tuple(ref elems) if elems.len() == 2 && elems[0] == pat && elems[1] == val
+                            )
+                    });
+                    if has_given {
+                        let has_eff = self
+                            .accepts_trait_arity_and_eff()
+                            .map(|(_, e)| e)
+                            .unwrap_or(true);
+                        let wanted_eff = has_eff.then(|| sm.eff.clone());
+                        let cid = self.push_wanted_constraint_to(
+                            "Accepts".to_string(),
+                            Ty::Tuple(vec![pat, val]),
+                            wanted_eff,
+                            sm.span.clone(),
+                            Some("accepts".to_string()),
+                            Some(wanted),
+                        );
+                        self.record_smartmatch_site(sm.span.key(), DictExpr::Deferred(cid));
+                        any_changed = true;
+                    } else {
+                        next_pending.push(sm);
+                    }
+                }
+            }
+            pending = next_pending;
+            if !any_changed || pending.is_empty() {
+                break;
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Finalizes all deferred `~~` smartmatches at program top-level: resolves
+    /// concrete RHSs, defaults unconstrained `Fractional` variables to `Rat`,
+    /// re-runs concrete resolution, and falls back to value-equality unification
+    /// for any still-unconstrained `Ty::Var` RHS.
+    pub(super) fn finalize_top_level_smartmatches(
+        &mut self,
+        smartmatches: Vec<DeferredSmartMatch>,
+        wanted: &mut Vec<WantedConstraint>,
+    ) -> Result<(), Syntax> {
+        let pending = self.drain_resolved_smartmatches(smartmatches, wanted, false)?;
+        self.default_fractional_vars_above(0);
+        let remaining = self.drain_resolved_smartmatches(pending, wanted, false)?;
+        for sm in remaining {
+            self.clear_smartmatch_site(sm.span.key());
+            let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+            let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+            self.unify(&w_lt, &w_rt, &sm.span)?;
+        }
+        Ok(())
     }
 
     /// Instantiates a polymorphic [`Scheme`] at a concrete expression site,
@@ -1638,6 +2083,10 @@ impl Unifier {
             .trait_defs
             .get(&bound.trait_name)
             .is_some_and(|td| td.has_effect_param)
+            || (bound.trait_name == "Accepts"
+                && self
+                    .accepts_trait_arity_and_eff()
+                    .is_some_and(|(_, has_eff)| has_eff))
         {
             Some(EffectRow::Empty)
         } else {
@@ -1741,7 +2190,7 @@ impl Unifier {
         }
     }
 
-    fn ty_mentions_var(&self, ty: &Ty, target: TyVarId) -> bool {
+    pub(super) fn ty_mentions_var(&self, ty: &Ty, target: TyVarId) -> bool {
         match self.prune_ty(ty) {
             Ty::Var(id) => id == target,
             Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
@@ -1758,6 +2207,35 @@ impl Unifier {
                 fields.values().any(|v| self.ty_mentions_var(v, target))
             }
             Ty::Named(_, args) => args.iter().any(|a| self.ty_mentions_var(a, target)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn ty_mentions_any_var_in_set(&self, ty: &Ty, set: &HashSet<TyVarId>) -> bool {
+        match self.prune_ty(ty) {
+            Ty::Var(id) => set.contains(&id),
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                xs.iter().any(|x| self.ty_mentions_any_var_in_set(x, set))
+            }
+            Ty::Neg(inner) => self.ty_mentions_any_var_in_set(&inner, set),
+            Ty::List(e) | Ty::Set(e) => self.ty_mentions_any_var_in_set(&e, set),
+            Ty::Map(k, v) => {
+                self.ty_mentions_any_var_in_set(&k, set)
+                    || self.ty_mentions_any_var_in_set(&v, set)
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_mentions_any_var_in_set(&arg, set)
+                    || self.ty_mentions_any_var_in_set(&ret, set)
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                fields
+                    .values()
+                    .any(|v| self.ty_mentions_any_var_in_set(v, set))
+            }
+            Ty::Named(_, args) => args
+                .iter()
+                .any(|a| self.ty_mentions_any_var_in_set(a, set)),
             _ => false,
         }
     }

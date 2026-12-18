@@ -254,7 +254,7 @@ impl Unifier {
                     let ann_ty = self.resolve_type_expr(ty_expr)?;
                     let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
                     if !checks.is_empty() {
-                        self.add_effect_tag(eff, EffectTag::condition(), &ty_expr.span)?;
+                        self.add_contract_condition_effect(eff, &ty_expr.span)?;
                         self.traits.trait_plan
                             .contract_ascribe_sites
                             .insert(span.key(), checks);
@@ -391,7 +391,7 @@ impl Unifier {
             ));
         }
         if !checks.is_empty() {
-            self.add_effect_tag(eff, EffectTag::condition(), span)?;
+            self.add_contract_condition_effect(eff, span)?;
             self.traits.trait_plan
                 .contract_ascribe_sites
                 .insert(span.key(), checks);
@@ -455,7 +455,7 @@ impl Unifier {
             }
         }
         if !checks.is_empty() {
-            self.add_effect_tag(eff, EffectTag::condition(), span)?;
+            self.add_contract_condition_effect(eff, span)?;
             self.traits.trait_plan
                 .contract_ascribe_sites
                 .insert(span.key(), checks);
@@ -854,7 +854,10 @@ impl Unifier {
         let mut forward_group_active = false;
         let mut forward_pending_gen: Vec<(UniqueSymbol, Ty)> = Vec::new();
         let mut remaining_forward_defs = forward_syms.len();
-        let forward_wanted_len = self.traits.wanted_stack.last().map_or(0, Vec::len);
+        let forward_wanted_len = (
+            self.traits.wanted_stack.last().map_or(0, Vec::len),
+            self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+        );
 
         if !forward_syms.is_empty() {
             forward_group_active = true;
@@ -892,7 +895,7 @@ impl Unifier {
                                 };
                                 let checks = self.contract_chain_for_type_expr(&ann.item, true);
                                 if !checks.is_empty() {
-                                    self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                                    self.add_contract_condition_effect(eff, &pat.span)?;
                                     self.traits.trait_plan
                                         .contract_assign_sites
                                         .insert(pat.span.key(), checks);
@@ -965,13 +968,15 @@ impl Unifier {
     }
 
     /// Clamps type and effect variables referenced by wanted trait constraints
-    /// pushed since `prev_wanted_len` down to `self.arena.level`.
+    /// and deferred smartmatch sites pushed since `prev_lens` down to
+    /// `self.arena.level`.
     ///
     /// Used before generalization on binding forms that cannot attach per-symbol
     /// dictionary parameters (compound pattern destructuring and forward-referenced
     /// mutually recursive groups) so constrained variables remain monomorphic and
     /// unify cleanly at downstream call sites.
-    fn clamp_wanted_from(&mut self, prev_wanted_len: usize) {
+    fn clamp_wanted_from(&mut self, prev_lens: (usize, usize)) {
+        let (prev_wanted_len, prev_sm_len) = prev_lens;
         let new_constraints: Vec<(Ty, Option<EffectRow>)> = self
             .traits
             .wanted_stack
@@ -991,6 +996,26 @@ impl Unifier {
                 if let Some(rv) = tail {
                     self.lower_row_var_level(rv, self.arena.level);
                 }
+            }
+        }
+        let new_sm: Vec<(Ty, Ty, EffectRow)> = self
+            .traits
+            .smartmatch_stack
+            .last()
+            .map(|s| {
+                s.get(prev_sm_len..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|sm| (sm.lhs_ty.clone(), sm.rhs_ty.clone(), sm.eff.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (lty, rty, er) in new_sm {
+            self.clamp_levels(&lty, self.arena.level);
+            self.clamp_levels(&rty, self.arena.level);
+            let (_, tail) = self.flatten_effect_row(&er);
+            if let Some(rv) = tail {
+                self.lower_row_var_level(rv, self.arena.level);
             }
         }
     }
@@ -1219,7 +1244,7 @@ impl Unifier {
                     }
                 }
                 if !checks.is_empty() {
-                    self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                    self.add_contract_condition_effect(eff, &pat.span)?;
                     self.traits.trait_plan
                         .contract_assign_sites
                         .insert(pat.span.key(), checks);
@@ -1309,7 +1334,7 @@ impl Unifier {
                     expr: super::DictExpr::LocalParam(p_sym),
                 });
             }
-            self.traits.wanted_stack.push(Vec::new());
+            self.push_wanted_frame();
 
             let placeholder = if is_self_rec {
                 let v = ann_spec
@@ -1370,14 +1395,14 @@ impl Unifier {
                 Ok(v) => v,
                 Err(err) => {
                     self.traits.given_dicts.truncate(prev_givens_len);
-                    self.traits.wanted_stack.pop();
+                    let _ = self.pop_wanted_frame();
                     if non_exp {
                         self.arena.level -= 1;
                     }
                     return Err(err);
                 }
             };
-            let rhs_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+            let (mut rhs_wanted, rhs_smartmatches) = self.pop_wanted_frame();
 
             let unify_res: Result<Ty, Syntax> = (|| {
                 let final_ty = if bidirectional_target.is_none() {
@@ -1414,7 +1439,7 @@ impl Unifier {
             // Enforce boundary contracts on the binding's value or function signature.
             let contract_res: Result<(), Syntax> = (|| {
                 if !assign_contract_checks.is_empty() {
-                    self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                    self.add_contract_condition_effect(eff, &pat.span)?;
                     self.traits.trait_plan
                         .contract_assign_sites
                         .insert(pat.span.key(), assign_contract_checks.clone());
@@ -1435,6 +1460,21 @@ impl Unifier {
                 return Err(err);
             }
 
+            let pending_smartmatches = match self.drain_resolved_smartmatches(
+                rhs_smartmatches,
+                &mut rhs_wanted,
+                true,
+            ) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    self.traits.given_dicts.truncate(prev_givens_len);
+                    if non_exp {
+                        self.arena.level -= 1;
+                    }
+                    return Err(err);
+                }
+            };
+
             if let Err(err) = self.improve_wanted_slice(&rhs_wanted) {
                 self.traits.given_dicts.truncate(prev_givens_len);
                 if non_exp {
@@ -1444,6 +1484,174 @@ impl Unifier {
             }
 
             if non_exp {
+                let outer_level = self.arena.level - 1;
+                let pre_gen_sm_res: Result<(), Syntax> = (|| {
+                    let mut worklist = pending_smartmatches;
+                    let mut bubble_up: Vec<super::traits::DeferredSmartMatch> = Vec::new();
+                    loop {
+                        let remaining =
+                            self.drain_resolved_smartmatches(worklist, &mut rhs_wanted, true)?;
+                        if remaining.is_empty() {
+                            break;
+                        }
+                        let mut made_progress = false;
+                        let mut next_round: Vec<super::traits::DeferredSmartMatch> = Vec::new();
+                        for sm in remaining {
+                            let pruned_rhs = self.prune_ty(&sm.rhs_ty);
+                            let pruned_lhs = self.prune_ty(&sm.lhs_ty);
+                            if !matches!(pruned_rhs, Ty::Var(_)) {
+                                // Concrete or compound RHS (e.g., ambiguous `Accepts`):
+                                // if an earlier unification in this loop made it concrete,
+                                // retry locally; otherwise bubble up clamped to `outer_level`.
+                                if !self.resolve_concrete_smartmatch_into_wanted(
+                                    &sm,
+                                    Some(&mut rhs_wanted),
+                                    true,
+                                )? {
+                                    if ty_ann.is_some()
+                                        && matches!(pruned_lhs, Ty::Var(lid) if self.is_ty_var_above_level(lid, outer_level) && self.ty_mentions_var(&final_ty, lid))
+                                    {
+                                        if let Some((_, has_eff)) =
+                                            self.accepts_trait_arity_and_eff()
+                                        {
+                                            let wanted_eff = has_eff.then(|| sm.eff.clone());
+                                            let cid = self.push_wanted_constraint_to(
+                                                "Accepts".to_string(),
+                                                Ty::Tuple(vec![pruned_rhs, pruned_lhs]),
+                                                wanted_eff,
+                                                sm.span.clone(),
+                                                Some("accepts".to_string()),
+                                                Some(&mut rhs_wanted),
+                                            );
+                                            self.record_smartmatch_site(
+                                                sm.span.key(),
+                                                super::DictExpr::Deferred(cid),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    bubble_up.push(sm);
+                                } else {
+                                    made_progress = true;
+                                }
+                                continue;
+                            }
+                            let Ty::Var(rhs_id) = pruned_rhs else {
+                                unreachable!();
+                            };
+                            // 1. Always bubble outer-scoped RHS variables upward
+                            //    (regardless of explicit type annotations on this inner binding).
+                            if !self.is_ty_var_above_level(rhs_id, outer_level) {
+                                bubble_up.push(sm);
+                                continue;
+                            }
+                            // 2. Local RHS variable:
+                            if let Ty::Var(lhs_id) = pruned_lhs {
+                                if lhs_id == rhs_id {
+                                    self.clear_smartmatch_site(sm.span.key());
+                                    let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                                    let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                                    self.unify(&w_lt, &w_rt, &sm.span)?;
+                                    made_progress = true;
+                                    continue;
+                                }
+                                if self.is_ty_var_above_level(lhs_id, outer_level)
+                                    && self.ty_mentions_var(&final_ty, rhs_id)
+                                    && self.ty_mentions_var(&final_ty, lhs_id)
+                                {
+                                    if let Some((_, has_eff)) = self.accepts_trait_arity_and_eff()
+                                    {
+                                        // Emit `Accepts (rhs, lhs)` uniformly for both
+                                        // unannotated and explicitly annotated bindings:
+                                        // - Unannotated bindings generalize `Accepts b a => ...`
+                                        // - Explicit `Accepts b a => ...` satisfies via `given_dicts`
+                                        // - Explicit annotations omitting `Accepts` are rejected
+                                        //   uniformly by `resolve_wanted_for_scope`.
+                                        let wanted_eff = has_eff.then(|| sm.eff.clone());
+                                        let cid = self.push_wanted_constraint_to(
+                                            "Accepts".to_string(),
+                                            Ty::Tuple(vec![Ty::Var(rhs_id), Ty::Var(lhs_id)]),
+                                            wanted_eff,
+                                            sm.span.clone(),
+                                            Some("accepts".to_string()),
+                                            Some(&mut rhs_wanted),
+                                        );
+                                        self.record_smartmatch_site(
+                                            sm.span.key(),
+                                            super::DictExpr::Deferred(cid),
+                                        );
+                                    } else {
+                                        self.clear_smartmatch_site(sm.span.key());
+                                        let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                                        let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                                        self.unify(&w_lt, &w_rt, &sm.span)?;
+                                        made_progress = true;
+                                    }
+                                    continue;
+                                }
+                            }
+                            // 3. Local RHS with concrete or outer-scope LHS (`p -> 42 ~~ p`):
+                            //    - Under an explicit type annotation mentioning `rhs_id`
+                            //      (e.g. `f :: a -> Bool; f = p -> 42 ~~ p` or
+                            //      `f :: Accepts a Int => a -> Bool`), do NOT silently clamp
+                            //      `rhs_id` to monomorphic outer level; emit `Accepts` (when
+                            //      in scope) or equality so explicit signatures are respected.
+                            //    - Without an explicit annotation, keep pending to bubble
+                            //      clamped to `outer_level` so call sites constrain `rhs_id`.
+                            if ty_ann.is_some() && self.ty_mentions_var(&final_ty, rhs_id) {
+                                if let Some((_, has_eff)) = self.accepts_trait_arity_and_eff() {
+                                    let wanted_eff = has_eff.then(|| sm.eff.clone());
+                                    let cid = self.push_wanted_constraint_to(
+                                        "Accepts".to_string(),
+                                        Ty::Tuple(vec![Ty::Var(rhs_id), pruned_lhs]),
+                                        wanted_eff,
+                                        sm.span.clone(),
+                                        Some("accepts".to_string()),
+                                        Some(&mut rhs_wanted),
+                                    );
+                                    self.record_smartmatch_site(
+                                        sm.span.key(),
+                                        super::DictExpr::Deferred(cid),
+                                    );
+                                } else {
+                                    self.clear_smartmatch_site(sm.span.key());
+                                    let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                                    let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                                    self.unify(&w_lt, &w_rt, &sm.span)?;
+                                    made_progress = true;
+                                }
+                                continue;
+                            }
+                            next_round.push(sm);
+                        }
+                        if made_progress && !next_round.is_empty() {
+                            worklist = next_round;
+                            continue;
+                        }
+                        bubble_up.extend(next_round);
+                        break;
+                    }
+                    // Final drain on bubble-up items in case an in-loop unification
+                    // resolved any of them locally.
+                    let to_bubble =
+                        self.drain_resolved_smartmatches(bubble_up, &mut rhs_wanted, true)?;
+                    for sm in to_bubble {
+                        self.clamp_levels(&sm.lhs_ty, outer_level);
+                        self.clamp_levels(&sm.rhs_ty, outer_level);
+                        let (_, tail) = self.flatten_effect_row(&sm.eff);
+                        if let Some(rv) = tail {
+                            self.lower_row_var_level(rv, outer_level);
+                        }
+                        self.push_deferred_smartmatch(sm);
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = pre_gen_sm_res {
+                    self.traits.given_dicts.truncate(prev_givens_len);
+                    self.arena.level -= 1;
+                    return Err(err);
+                }
+
                 self.arena.level -= 1;
                 let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
                     Ok(s) => s,
@@ -1452,10 +1660,10 @@ impl Unifier {
                         return Err(err);
                     }
                 };
-                let explicit_opt = if explicit_bounds_with_syms.is_empty() {
-                    None
-                } else {
+                let explicit_opt = if ty_ann.is_some() {
                     Some(explicit_bounds_with_syms.as_slice())
+                } else {
+                    None
                 };
                 let abstracted = self.resolve_wanted_for_scope(
                     rhs_wanted,
@@ -1475,6 +1683,15 @@ impl Unifier {
                     final_ty
                 };
                 self.clamp_levels(&stored_ty, self.arena.level);
+                for sm in pending_smartmatches {
+                    self.clamp_levels(&sm.lhs_ty, self.arena.level);
+                    self.clamp_levels(&sm.rhs_ty, self.arena.level);
+                    let (_, tail) = self.flatten_effect_row(&sm.eff);
+                    if let Some(rv) = tail {
+                        self.lower_row_var_level(rv, self.arena.level);
+                    }
+                    self.push_deferred_smartmatch(sm);
+                }
                 let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
                 self.traits.given_dicts.truncate(prev_givens_len);
                 let _ = res?;
@@ -1498,7 +1715,10 @@ impl Unifier {
         // `(a: Int | String, b) = expr`, `[h, ..t] = xs`, etc.).
         let non_exp = is_non_expansive(expr, &self.scopes.mutable_symbols)
             && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols);
-        let prev_wanted_len = self.traits.wanted_stack.last().map_or(0, Vec::len);
+        let prev_wanted_len = (
+            self.traits.wanted_stack.last().map_or(0, Vec::len),
+            self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+        );
         if non_exp {
             self.arena.level += 1;
         }
@@ -1544,7 +1764,7 @@ impl Unifier {
                     }
                     if let Some(checks) = self.scopes.mut_sym_contracts.get(&sym).cloned() {
                         if !checks.is_empty() {
-                            self.add_effect_tag(eff, EffectTag::condition(), &pat.span)?;
+                            self.add_contract_condition_effect(eff, &pat.span)?;
                             self.push_param_contract_checks(sym, &checks);
                         }
                     }
@@ -1654,17 +1874,42 @@ impl Unifier {
                 next_prov,
             ))
         };
+        let ty_vars_before = self.arena.ty_vars.len();
         self.scopes.local_declared_types_stack.push(HashSet::new());
-        self.traits.wanted_stack.push(Vec::new());
+        self.push_wanted_frame();
         let prev_root = core::mem::replace(&mut self.effects.in_root_block, true);
         let body_res = self.infer(&sm.body, eff);
         self.effects.in_root_block = prev_root;
         if let Some(prev) = prev_provenance {
             self.scopes.module_provenance_prefix = prev;
         }
-        let mod_wanted = self.traits.wanted_stack.pop().unwrap_or_default();
+        let (mut mod_wanted, mod_smartmatches) = self.pop_wanted_frame();
         let local_declared_types = self.scopes.local_declared_types_stack.pop().unwrap_or_default();
         if let Err(err) = body_res {
+            self.traits.trait_defs = prev_traits;
+            self.traits.impl_defs.truncate(prev_impls_len);
+            self.scopes.type_defs = prev_type_defs;
+            self.scopes.canonical_type_defs = prev_canonical_type_defs;
+            self.scopes.ctor_to_adt = prev_ctor_to_adt;
+            return Err(err);
+        }
+        let mod_sm_res: Result<(), Syntax> = (|| {
+            let pending = self.drain_resolved_smartmatches(mod_smartmatches, &mut mod_wanted, false)?;
+            for sm in pending {
+                let references_outer = self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before)
+                    || self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before);
+                if references_outer && !self.traits.smartmatch_stack.is_empty() {
+                    self.push_deferred_smartmatch(sm);
+                } else {
+                    self.clear_smartmatch_site(sm.span.key());
+                    let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                    let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                    self.unify(&w_lt, &w_rt, &sm.span)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = mod_sm_res {
             self.traits.trait_defs = prev_traits;
             self.traits.impl_defs.truncate(prev_impls_len);
             self.scopes.type_defs = prev_type_defs;
@@ -2546,7 +2791,7 @@ impl Unifier {
                         let checks =
                             self.contract_chain_for_portable_type_expr(&payload_te, true);
                         if !checks.is_empty() {
-                            self.add_effect_tag(eff, EffectTag::condition(), &arg.span)?;
+                            self.add_contract_condition_effect(eff, &arg.span)?;
                             self.traits.trait_plan
                                 .contract_ctor_arg_sites
                                 .insert(span.key(), checks);
@@ -2948,6 +3193,12 @@ impl Unifier {
                         .is_some_and(|e| self.flatten_effect_row(e).1 == Some(rv))
                         || ty_contains_eff_rv(self, &wc.ty, rv, 0)
                 })
+            }) || self.traits.smartmatch_stack.iter().any(|frame| {
+                frame.iter().any(|sm| {
+                    self.flatten_effect_row(&sm.eff).1 == Some(rv)
+                        || ty_contains_eff_rv(self, &sm.lhs_ty, rv, 0)
+                        || ty_contains_eff_rv(self, &sm.rhs_ty, rv, 0)
+                })
             });
             if in_wanted {
                 continue;
@@ -3005,43 +3256,18 @@ impl Unifier {
                 Ok(Ty::Bool)
             }
             BinOp::SmartMatch => {
-                let pruned_rt = self.prune_ty(&rt);
-                match pruned_rt {
-                    Ty::Regex => {
-                        let w_lt = self.widen_singleton_or_refinement(&lt);
-                        self.unify(&w_lt, &Ty::String, &left.span)?;
-                    }
-                    Ty::Function { arg, ret, effect } => {
-                        if self.ty_needs_bidirectional(&lt) || self.ty_needs_bidirectional(&arg) {
-                            let mark = self.begin_trail();
-                            if self.check_subtype(&lt, &arg, &left.span).is_ok() {
-                                self.commit_trail(mark);
-                            } else {
-                                self.rollback_trail(mark);
-                                let widened = self.widen_set_types_deep(&lt);
-                                self.check_subtype(&widened, &arg, &left.span)?;
-                            }
-                        } else {
-                            self.unify(&lt, &arg, &left.span)?;
-                        }
-                        self.unify(&ret, &Ty::Bool, &right.span)?;
-                        self.check_effect_subtype(&effect, eff, &right.span)?;
-                    }
-                    Ty::Set(elem) => {
-                        let w_lt = self.widen_singleton_or_refinement(&lt);
-                        self.unify(&w_lt, &elem, &left.span)?;
-                    }
-                    Ty::Map(k, _) => {
-                        let w_lt = self.widen_singleton_or_refinement(&lt);
-                        self.unify(&w_lt, &k, &left.span)?;
-                    }
-                    _ => {
-                        if !self.try_resolve_smartmatch_accepts(&lt, &rt, eff, &left.span, span)? {
-                            let w_lt = self.widen_singleton_or_refinement(&lt);
-                            let w_rt = self.widen_singleton_or_refinement(&rt);
-                            self.unify(&w_lt, &w_rt, span)?;
-                        }
-                    }
+                let sm = super::DeferredSmartMatch {
+                    lhs_ty: lt,
+                    rhs_ty: rt,
+                    eff: eff.clone(),
+                    lhs_span: left.span.clone(),
+                    rhs_span: right.span.clone(),
+                    span: span.clone(),
+                };
+                if matches!(self.prune_ty(&sm.rhs_ty), Ty::Var(_))
+                    || !self.resolve_concrete_smartmatch_into_wanted(&sm, None, true)?
+                {
+                    self.push_deferred_smartmatch(sm);
                 }
                 Ok(Ty::Bool)
             }

@@ -245,6 +245,50 @@ pub(crate) enum StdMod {
 }
 
 impl StdMod {
+    pub(crate) const ALL: [StdMod; 18] = [
+        StdMod::Concurrency,
+        StdMod::Json,
+        StdMod::Par,
+        StdMod::Os,
+        StdMod::Stream,
+        StdMod::Ord,
+        StdMod::Net,
+        StdMod::Grammar,
+        StdMod::Map,
+        StdMod::Supervisor,
+        StdMod::Io,
+        StdMod::Cli,
+        StdMod::Term,
+        StdMod::Path,
+        StdMod::Fmt,
+        StdMod::Pred,
+        StdMod::Spec,
+        StdMod::II,
+    ];
+
+    pub(crate) fn raw_source(self) -> &'static str {
+        match self {
+            StdMod::Concurrency => STD_CONCURRENCY_SOURCE,
+            StdMod::Json => STD_JSON_SOURCE,
+            StdMod::Par => STD_PAR_SOURCE,
+            StdMod::Os => STD_OS_SOURCE,
+            StdMod::Stream => STD_STREAM_SOURCE,
+            StdMod::Ord => STD_ORD_SOURCE,
+            StdMod::Net => STD_NET_SOURCE,
+            StdMod::Grammar => STD_GRAMMAR_SOURCE,
+            StdMod::Map => STD_MAP_SOURCE,
+            StdMod::Supervisor => STD_SUPERVISOR_SOURCE,
+            StdMod::Io => STD_IO_SOURCE,
+            StdMod::Cli => STD_CLI_SOURCE,
+            StdMod::Term => STD_TERM_SOURCE,
+            StdMod::Path => STD_PATH_SOURCE,
+            StdMod::Fmt => STD_FMT_SOURCE,
+            StdMod::Pred => STD_PRED_SOURCE,
+            StdMod::Spec => STD_SPEC_SOURCE,
+            StdMod::II => STD_II_SOURCE,
+        }
+    }
+
     pub(crate) fn submod_name(self) -> &'static str {
         match self {
             StdMod::Concurrency => "concurrency",
@@ -1652,6 +1696,121 @@ pub(crate) struct InspectPipelineOutput {
     pub env_schemes: HashMap<crate::construct::symbol::UniqueSymbol, crate::common::Scheme>,
     pub side_table: crate::compiler::unify::TypedSideTable,
     pub result: Result<InferredType, Syntax>,
+}
+
+/// Inspects a [`Source`] that matches the exact compiled-in `prelude.kk` or
+/// one of the 18 built-in `std_*.kk` files with its true internal compilation
+/// dependencies (so `kk doc` and `kk lsp` analyze stdlib sources accurately
+/// without duplicating `prelude` or colliding with self-imported `std.*` types).
+///
+/// Exact content matching against the compiled-in stdlib strings guarantees
+/// untrusted user files can never gain `Source::builtin_std` privileges.
+pub(crate) fn match_builtin_std_source(source: &Arc<Source>) -> Option<(Arc<Source>, Option<StdMod>)> {
+    if source.contents == PRELUDE_SOURCE {
+        let auth = Source::builtin_std(&source.contents, source.path_str());
+        return Some((auth, None));
+    }
+    for which in StdMod::ALL {
+        if source.contents == which.raw_source() {
+            let auth = Source::builtin_std(&source.contents, source.path_str());
+            return Some((auth, Some(which)));
+        }
+    }
+    None
+}
+
+/// Runs macro expansion, parsing, desugaring, hoisting, and type-checking for
+/// an authenticated built-in stdlib source (`None` = `prelude.kk`, `Some(w)` =
+/// `std_<w>.kk`).
+pub(crate) fn inspect_builtin_std_tree(
+    user_tree: Spanned<crate::construct::token::TokenTree>,
+    which: Option<StdMod>,
+) -> Result<InspectPipelineOutput, Syntax> {
+    let Some(which) = which else {
+        let (expanded, _) = Expander::expand_with_env(user_tree, &MacroModule::default())?;
+        let mut symbols = HashMap::new();
+        let ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
+        let out = inspect_unit_with_deps(ast, symbols, &[])?;
+        return Ok(InspectPipelineOutput {
+            sst: out.sst,
+            meta: out.meta,
+            env_schemes: out.env_schemes,
+            side_table: out.side_table,
+            result: out.result,
+        });
+    };
+
+    let prelude = cached_prelude_module();
+    let mut deps: Vec<DepInput<'_>> = vec![DepInput {
+        param_name: format!("{}prelude", DEP_PARAM_PREFIX),
+        interface: &prelude.interface,
+        kind: DepBindingKind::OpenTopLevel {
+            span_source: prelude_source(),
+            only_fields: None,
+        },
+    }];
+    let extra_dep: Option<Arc<CompiledModule>> = match which {
+        StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
+        StdMod::Cli => Some(cached_std_module(StdMod::Os)),
+        StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
+        _ => None,
+    };
+    if let Some(ref extra) = extra_dep {
+        match which {
+            StdMod::Supervisor => {
+                deps.push(DepInput {
+                    param_name: format!("{}std_concurrency", DEP_PARAM_PREFIX),
+                    interface: &extra.interface,
+                    kind: DepBindingKind::BindNestedAs {
+                        local_name: "concurrency".to_string(),
+                        field_path: vec!["std".to_string(), "concurrency".to_string()],
+                        span_source: std_concurrency_source(),
+                    },
+                });
+            }
+            StdMod::Cli => {
+                let os_top_fields: Vec<String> = extra
+                    .interface
+                    .value_schemes
+                    .keys()
+                    .filter(|k| k.as_str() != "std")
+                    .cloned()
+                    .collect();
+                deps.push(DepInput {
+                    param_name: format!("{}std_os", DEP_PARAM_PREFIX),
+                    interface: &extra.interface,
+                    kind: DepBindingKind::OpenTopLevel {
+                        span_source: std_os_source(),
+                        only_fields: Some(os_top_fields),
+                    },
+                });
+            }
+            StdMod::Spec => {
+                deps.push(DepInput {
+                    param_name: format!("{}std_pred", DEP_PARAM_PREFIX),
+                    interface: &extra.interface,
+                    kind: DepBindingKind::BindNestedAs {
+                        local_name: "pred".to_string(),
+                        field_path: vec!["std".to_string(), "pred".to_string()],
+                        span_source: std_pred_source(),
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let (expanded, _) = Expander::expand_with_env(user_tree, &prelude.interface.macros)?;
+    let mut symbols = HashMap::new();
+    let ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
+    let out = inspect_unit_with_deps(ast, symbols, &deps)?;
+    Ok(InspectPipelineOutput {
+        sst: out.sst,
+        meta: out.meta,
+        env_schemes: out.env_schemes,
+        side_table: out.side_table,
+        result: out.result,
+    })
 }
 
 /// Runs macro expansion, parsing, desugaring, hoisting, and type-checking on

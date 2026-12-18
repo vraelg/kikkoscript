@@ -78,6 +78,18 @@ impl Syntax {
         self
     }
 
+    /// Attaches a hint string to the primary note (if it does not already carry
+    /// one) so diagnostics surface actionable fix-it guidance without duplicating
+    /// spans.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        if let Some(first) = self.0.notes.first_mut() {
+            if first.hint.is_none() {
+                first.hint = Some(hint.into());
+            }
+        }
+        self
+    }
+
     /// Returns the human-readable error reason.
     #[inline]
     pub fn reason(&self) -> &str {
@@ -160,6 +172,82 @@ impl fmt::Display for Syntax {
 }
 
 impl core::error::Error for Syntax {}
+
+/// Computes the optimal string alignment (restricted Damerau-Levenshtein) edit
+/// distance between two short identifier strings, treating adjacent character
+/// transpositions (`fliter` -> `filter`) as distance 1.
+pub(crate) fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let n = ac.len();
+    let m = bc.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev1: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+    for i in 1..=n {
+        curr[0] = i;
+        for j in 1..=m {
+            let cost = usize::from(ac[i - 1] != bc[j - 1]);
+            let del = prev1[j] + 1;
+            let ins = curr[j - 1] + 1;
+            let sub = prev1[j - 1] + cost;
+            let mut best = del.min(ins).min(sub);
+            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        core::mem::swap(&mut prev2, &mut prev1);
+        core::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[m]
+}
+
+/// Picks the closest deterministic candidate identifier for typo hints
+/// (`did you mean \`...\`?`), requiring edit distance `<= 1` for short names
+/// (`<= 3` chars) and `<= 2` otherwise.
+pub(crate) fn closest_ident_suggestion<'a, I>(target: &str, candidates: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let tlen = target.chars().count();
+    if !(2..=64).contains(&tlen) {
+        return None;
+    }
+    let max_dist = if tlen <= 3 { 1 } else { 2 };
+    let mut best: Option<(&'a str, usize)> = None;
+    for cand in candidates {
+        if cand == target
+            || cand.is_empty()
+            || cand.starts_with("__")
+            || cand.contains('#')
+        {
+            continue;
+        }
+        let clen = cand.chars().count();
+        if tlen.abs_diff(clen) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein(target, cand);
+        if dist == 0 || dist > max_dist {
+            continue;
+        }
+        match best {
+            None => best = Some((cand, dist)),
+            Some((prev, prev_d)) if dist < prev_d || (dist == prev_d && cand < prev) => {
+                best = Some((cand, dist));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(s, _)| s)
+}
 
 #[cfg(test)]
 mod test {

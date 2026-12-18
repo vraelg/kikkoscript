@@ -256,14 +256,31 @@ pub(crate) fn load_candidate_sibling_modules(
     }
 
     // Apply in-memory overrides (e.g. unsaved LSP buffers) on top of disk files.
+    let pkg_src_dir = pkg_context.map(|(root, _)| root.join(SOURCE));
+    let pkg_name = pkg_context.and_then(|(_, m)| m.pkg().ok().map(|p| p.name.clone()));
     for (p, src) in overrides {
-        if p.parent() == Some(dir) {
+        let in_dir = p.parent() == Some(dir);
+        let in_pkg_src = pkg_src_dir
+            .as_deref()
+            .is_some_and(|sd| p.parent() == Some(sd));
+        if in_dir || in_pkg_src {
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 if stem != "main" {
                     candidates.insert(
                         stem.to_string(),
                         Module::from_parts(Arc::clone(src), Vec::new()).with_name(stem),
                     );
+                    if stem == "lib" && in_pkg_src {
+                        if let Some(ref pname) = pkg_name {
+                            if pname != "lib" {
+                                candidates.insert(
+                                    pname.clone(),
+                                    Module::from_parts(Arc::clone(src), Vec::new())
+                                        .with_name(pname.clone()),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
