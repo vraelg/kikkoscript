@@ -1158,3 +1158,54 @@ fn ratchet_quantified_alternations_avoid_cps_depth_overflow_and_preserve_cuts() 
     assert!(cut_err.committed, "cut inside ratchet alt must stay committed: {:?}", cut_err);
     assert_eq!(cut_err.offset, 2);
 }
+
+#[test]
+fn lookbehind_streaming_and_max_lookbehind_bytes_cap() {
+    let mut budget = 2_000_000;
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+
+    // Large prefix (~64 KiB) followed by a variable-length lookbehind `<?after 'pre' \d+ > '!'`.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("'a'+ 'pre123' <?after 'pre' \\d+> '!'", tok).unwrap()),
+    );
+    let mut input = "a".repeat(65_536);
+    input.push_str("pre123!");
+
+    // 1. With tight `max_lookbehind_bytes = Some(16)`, succeeds cleanly with minimal steps.
+    let mut tight_budget = 200_000;
+    let opts_ok = GrammarOptions::default().with_max_lookbehind_bytes(Some(16));
+    let (res_ok, _) = parse_grammar_spans(&g, "top", &input, opts_ok, &mut tight_budget, false);
+    assert!(
+        res_ok.is_ok(),
+        "lookbehind within 16-byte cap must succeed: {:?}",
+        res_ok
+    );
+
+    // 2. With `max_lookbehind_bytes = Some(4)` (too small for "pre123" = 6 bytes),
+    //    the lookbehind cleanly fails without scanning back across the 64 KiB prefix.
+    let opts_small = GrammarOptions::default().with_max_lookbehind_bytes(Some(4));
+    let (res_miss, _) = parse_grammar_spans(&g, "top", &input, opts_small, &mut budget, false);
+    assert!(
+        res_miss.is_err(),
+        "lookbehind exceeding max_lookbehind_bytes cap must fail"
+    );
+
+    // 3. Literal lookbehind fast path also honors `max_lookbehind_bytes`.
+    let mut g_lit = BTreeMap::new();
+    g_lit.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("'abcdef' <?after 'abcdef'> '!'", tok).unwrap()),
+    );
+    let opts_lit_miss = GrammarOptions::default().with_max_lookbehind_bytes(Some(5));
+    let (lit_miss, _) = parse_grammar_spans(&g_lit, "top", "abcdef!", opts_lit_miss, &mut budget, false);
+    assert!(lit_miss.is_err());
+    let opts_lit_ok = GrammarOptions::default().with_max_lookbehind_bytes(Some(6));
+    let (lit_ok, _) = parse_grammar_spans(&g_lit, "top", "abcdef!", opts_lit_ok, &mut budget, false);
+    assert!(lit_ok.is_ok());
+}

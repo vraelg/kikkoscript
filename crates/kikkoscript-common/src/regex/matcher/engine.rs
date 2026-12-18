@@ -26,13 +26,27 @@ impl<'a> Matcher<'a> {
         if !self.flags.ignore_case {
             if let RxNode::Literal(lit) = body {
                 self.tick()?;
+                if self.max_lookbehind_bytes.is_some_and(|cap| lit.len() > cap) {
+                    return Ok(false);
+                }
                 return Ok(prefix.ends_with(lit.as_str()));
             }
         }
-        // Scan backwards lazily over UTF-8 char boundaries from `pos` down to `0`
-        // (zero heap allocation) while preserving full `self.input` for anchors
-        // (`$`, `\b`, `\B`, `>>`) and bounding character consumption at `pos`.
-        for start in core::iter::once(pos).chain(prefix.char_indices().rev().map(|(i, _)| i)) {
+        // Scan backwards lazily over UTF-8 char boundaries from `pos` down to
+        // `min_start` (zero heap allocation, respecting optional `max_lookbehind_bytes`)
+        // while preserving full `self.input` for anchors (`$`, `\b`, `\B`, `>>`)
+        // and bounding character consumption at `pos`.
+        let min_start = self
+            .max_lookbehind_bytes
+            .map_or(0, |cap| pos.saturating_sub(cap));
+        let starts = core::iter::once(pos).chain(
+            prefix
+                .char_indices()
+                .rev()
+                .map(|(idx, _)| idx)
+                .take_while(|&idx| idx >= min_start),
+        );
+        for start in starts {
             self.tick()?;
             let rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used);
             let mut sub = Matcher::new(
@@ -47,7 +61,11 @@ impl<'a> Matcher<'a> {
             );
             sub.match_end = pos.min(self.match_end);
             sub.cps_depth = self.cps_depth + 1;
-            sub.param_stack = self.param_stack.clone();
+            sub.max_lookbehind_bytes = self.max_lookbehind_bytes;
+            sub.track_diagnostics = false;
+            if !self.param_stack.is_empty() {
+                sub.param_stack = self.param_stack.clone();
+            }
             sub.suppress_failures = 1;
             let res = sub.match_with_k(body, start, 0, &mut |_, end| {
                 if end == pos {
@@ -427,22 +445,33 @@ impl<'a> Matcher<'a> {
         let prev_cap_start = self.cap_start_override.take();
         let prev_cap_end = self.cap_end_override.take();
         let prev_rule = core::mem::replace(&mut self.current_rule, rule_name.to_string());
+        let track_diag = self.track_diagnostics;
         let outer_furthest_pos = self.furthest_pos;
-        let outer_furthest_rule = core::mem::take(&mut self.furthest_rule);
-        let outer_furthest_expected = core::mem::take(&mut self.furthest_expected);
-        let saved_committed = if zero_width {
+        let outer_furthest_rule = if track_diag {
+            core::mem::take(&mut self.furthest_rule)
+        } else {
+            String::new()
+        };
+        let outer_furthest_expected = if track_diag {
+            core::mem::take(&mut self.furthest_expected)
+        } else {
+            Vec::new()
+        };
+        let saved_committed = if track_diag && zero_width {
             Some(self.committed_fail.clone())
         } else {
             None
         };
-        let saved_goal = if zero_width {
+        let saved_goal = if track_diag && zero_width {
             Some(self.goal_fail.clone())
         } else {
             None
         };
         let prev_goal_seq = self.goal_fail_seq;
-        self.furthest_pos = pos;
-        self.furthest_rule = rule_name.to_string();
+        if track_diag {
+            self.furthest_pos = pos;
+            self.furthest_rule = rule_name.to_string();
+        }
         self.flags = prog.flags;
         // Always push a parameter frame (even empty) so `$0` is strictly lexically scoped.
         self.param_stack.push(eval_args);
@@ -463,17 +492,21 @@ impl<'a> Matcher<'a> {
         self.cap_end_override = prev_cap_end;
         self.current_rule = prev_rule;
 
-        let sub_furthest_pos = self.furthest_pos;
-        let sub_furthest_rule = core::mem::replace(&mut self.furthest_rule, outer_furthest_rule);
-        let sub_furthest_expected =
-            core::mem::replace(&mut self.furthest_expected, outer_furthest_expected);
-        self.furthest_pos = outer_furthest_pos;
-        if let Some(prev_cf) = saved_committed {
-            self.committed_fail = prev_cf;
-        }
-        if let Some(prev_gf) = saved_goal {
-            self.goal_fail = prev_gf;
-        }
+        let (sub_furthest_pos, sub_furthest_rule, sub_furthest_expected) = if track_diag {
+            let sfp = self.furthest_pos;
+            let sfr = core::mem::replace(&mut self.furthest_rule, outer_furthest_rule);
+            let sfe = core::mem::replace(&mut self.furthest_expected, outer_furthest_expected);
+            self.furthest_pos = outer_furthest_pos;
+            if let Some(prev_cf) = saved_committed {
+                self.committed_fail = prev_cf;
+            }
+            if let Some(prev_gf) = saved_goal {
+                self.goal_fail = prev_gf;
+            }
+            (sfp, sfr, sfe)
+        } else {
+            (pos, String::new(), Vec::new())
+        };
 
         let sig = sub_res?;
 
@@ -483,7 +516,7 @@ impl<'a> Matcher<'a> {
             return if matched != negated {
                 Ok(MatchSignal::Matched(pos))
             } else {
-                if !negated && self.suppress_failures == 0 {
+                if !negated && track_diag && self.suppress_failures == 0 {
                     self.note_failure_desc(pos, format!("<{}>", rule_name));
                 }
                 Ok(MatchSignal::Fail)
@@ -494,7 +527,7 @@ impl<'a> Matcher<'a> {
         // - On failure: always merge non-empty expectations (or fall back to `<rule>`).
         // - On success: only merge if an inner branch reached strictly past `end`
         //   (never pollute `end` with `*`/`+` termination probes from `<ident>`).
-        if self.suppress_failures == 0 {
+        if track_diag && self.suppress_failures == 0 {
             let should_merge = match sig {
                 MatchSignal::Matched(end) => {
                     sub_furthest_pos > end && !sub_furthest_expected.is_empty()
@@ -714,11 +747,28 @@ impl<'a> Matcher<'a> {
                     return Ok(MatchSignal::Fail);
                 }
                 let prev_trace = self.record_trace;
+                let track_diag = self.track_diagnostics;
                 let saved_furthest_pos = self.furthest_pos;
-                let saved_furthest_rule = self.furthest_rule.clone();
-                let saved_furthest_expected = self.furthest_expected.clone();
-                let saved_committed = self.committed_fail.clone();
-                let saved_goal = self.goal_fail.clone();
+                let saved_furthest_rule = if track_diag {
+                    self.furthest_rule.clone()
+                } else {
+                    String::new()
+                };
+                let saved_furthest_expected = if track_diag {
+                    self.furthest_expected.clone()
+                } else {
+                    Vec::new()
+                };
+                let saved_committed = if track_diag {
+                    self.committed_fail.clone()
+                } else {
+                    None
+                };
+                let saved_goal = if track_diag {
+                    self.goal_fail.clone()
+                } else {
+                    None
+                };
                 self.record_trace = false;
 
                 let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(cands.len());
@@ -871,11 +921,28 @@ impl<'a> Matcher<'a> {
                 // 4. Execute ranked branches via CPS `k` (honoring `::`, `:::`,
                 //    and `:r` ratchet cuts).
                 let prev_trace = self.record_trace;
+                let track_diag = self.track_diagnostics;
                 let saved_furthest_pos = self.furthest_pos;
-                let saved_furthest_rule = self.furthest_rule.clone();
-                let saved_furthest_expected = self.furthest_expected.clone();
-                let saved_committed = self.committed_fail.clone();
-                let saved_goal = self.goal_fail.clone();
+                let saved_furthest_rule = if track_diag {
+                    self.furthest_rule.clone()
+                } else {
+                    String::new()
+                };
+                let saved_furthest_expected = if track_diag {
+                    self.furthest_expected.clone()
+                } else {
+                    Vec::new()
+                };
+                let saved_committed = if track_diag {
+                    self.committed_fail.clone()
+                } else {
+                    None
+                };
+                let saved_goal = if track_diag {
+                    self.goal_fail.clone()
+                } else {
+                    None
+                };
                 self.record_trace = false;
 
                 let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(branches.len());

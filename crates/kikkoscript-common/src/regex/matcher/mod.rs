@@ -129,6 +129,11 @@ pub(super) struct Matcher<'a> {
     /// Non-zero inside negative lookahead (`<!before>` / `<!rule>`) or `<ws>` so
     /// rejected speculative probes never pollute expected tokens or committed cuts.
     pub(super) suppress_failures: usize,
+    /// When `false` (e.g. live highlight scanning or speculative lookbehind),
+    /// skips farthest-failure/committed-cut diagnostic bookkeeping and string clones.
+    pub(super) track_diagnostics: bool,
+    /// Optional byte cap limiting backward scan distance in `<?after>` / `<!after>`.
+    pub(super) max_lookbehind_bytes: Option<usize>,
 }
 
 impl<'a> Matcher<'a> {
@@ -169,6 +174,8 @@ impl<'a> Matcher<'a> {
             goal_fail: None,
             goal_fail_seq: 0,
             suppress_failures: 0,
+            track_diagnostics: true,
+            max_lookbehind_bytes: None,
         }
     }
 
@@ -363,7 +370,7 @@ impl<'a> Matcher<'a> {
 
     #[inline]
     pub(super) fn note_failure(&mut self, pos: usize, node: &RxNode) {
-        if self.suppress_failures > 0 || pos < self.furthest_pos {
+        if !self.track_diagnostics || self.suppress_failures > 0 || pos < self.furthest_pos {
             return;
         }
         let Some(desc) = describe_expected_atom(node) else {
@@ -380,7 +387,7 @@ impl<'a> Matcher<'a> {
     }
 
     pub(super) fn note_failure_desc(&mut self, pos: usize, desc: String) {
-        if self.suppress_failures > 0 || pos < self.furthest_pos {
+        if !self.track_diagnostics || self.suppress_failures > 0 || pos < self.furthest_pos {
             return;
         }
         if pos > self.furthest_pos {
@@ -394,7 +401,7 @@ impl<'a> Matcher<'a> {
     }
 
     pub(super) fn record_committed_cand(&mut self, pos: usize, rule: String, expected: Vec<String>) {
-        if self.suppress_failures > 0 {
+        if !self.track_diagnostics || self.suppress_failures > 0 {
             return;
         }
         let cand = (pos, rule, expected);
@@ -413,7 +420,7 @@ impl<'a> Matcher<'a> {
         open_desc: String,
         open_offset: usize,
     ) {
-        if self.suppress_failures > 0 {
+        if !self.track_diagnostics || self.suppress_failures > 0 {
             return;
         }
         let cand = GoalFail {

@@ -734,6 +734,7 @@ fn parse_grammar_spans_inner(
         record_trace,
         start_rule,
     );
+    matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
     if record_trace {
         if let Err(rt_err) = matcher.push_trace(TraceEvent {
             kind: TraceEventKind::Enter,
@@ -837,6 +838,7 @@ pub fn parse_grammar(
         max_steps: *step_budget,
         max_bytes: usize::MAX,
         max_alloc_bytes: 64 * 1024 * 1024,
+        ..GrammarOptions::default()
     };
     let (res, trace) = parse_grammar_spans(grammar, start_rule, input, opts, step_budget, record_trace);
     match res {

@@ -159,6 +159,18 @@ pub struct GrammarOptions {
     pub max_bytes: usize,
     /// Maximum internal matcher trail & CST allocation budget in bytes (default `64 MiB`).
     pub max_alloc_bytes: usize,
+    /// Optional byte window capping how far backward `<?after ...>` / `<!after ...>`
+    /// lookbehind scans before `pos` (`None` = unbounded, default). Setting e.g.
+    /// `Some(256)` prevents O(N) lookbehind scans in large editor buffers.
+    pub max_lookbehind_bytes: Option<usize>,
+}
+
+impl GrammarOptions {
+    /// Returns a copy of these options with an explicit lookbehind byte cap.
+    pub const fn with_max_lookbehind_bytes(mut self, max_lookbehind_bytes: Option<usize>) -> Self {
+        self.max_lookbehind_bytes = max_lookbehind_bytes;
+        self
+    }
 }
 
 impl Default for GrammarOptions {
@@ -168,6 +180,7 @@ impl Default for GrammarOptions {
             max_steps: 5_000_000,
             max_bytes: 16 * 1024 * 1024,
             max_alloc_bytes: 64 * 1024 * 1024,
+            max_lookbehind_bytes: None,
         }
     }
 }

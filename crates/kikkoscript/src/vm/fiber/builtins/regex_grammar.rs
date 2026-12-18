@@ -730,6 +730,7 @@ impl Fiber {
                     max_steps: budget,
                     max_bytes: usize::MAX,
                     max_alloc_bytes: max_out,
+                    ..GrammarOptions::default()
                 };
                 let (res, _) = self.parse_grammar_spans_cached(
                     g_data,
@@ -773,6 +774,7 @@ impl Fiber {
                     max_steps: budget,
                     max_bytes: usize::MAX,
                     max_alloc_bytes: max_out,
+                    ..GrammarOptions::default()
                 };
                 let (res, _) = self.parse_grammar_spans_cached(
                     g_data,
@@ -941,6 +943,7 @@ impl Fiber {
                     max_steps: budget,
                     max_bytes: usize::MAX,
                     max_alloc_bytes: max_out,
+                    ..GrammarOptions::default()
                 };
                 let (res, events) = self.parse_grammar_spans_cached(
                     g_data,
