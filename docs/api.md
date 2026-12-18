@@ -248,6 +248,10 @@ Individually compiled and cached automatically on first reference with zero star
 - **`std.supervisor`** (pure zero-`mut` OTP-inspired supervision trees on top of `std.concurrency`):
   - Types: `Restart-Strategy` (`One-For-One | One-For-All | Rest-For-One`), `Child-Policy` (`Permanent | Transient | Temporary`), `Child-Spec { id, policy, start }`, `Supervisor-Opts { strategy, max-restarts, window-ticks }`, `Child-Outcome a` (`Child-Ok a | Child-Failed String | Child-Cancelled`), `Supervisor-Report a { restarts, results, intensity-exceeded }`.
   - Functions: `default-supervisor-opts`, `child-spec id policy start`, `supervise opts specs`, `supervise-strict opts specs`.
+- **`std.ii`** (`#![no_std]` native inert `.ii` data format parser, serializer, and comment-preserving formatter):
+  - Types: `II` (`II-Unit`, `II-Bool`, `II-Int`, `II-Rat`, `II-Float`, `II-Str`, `II-Keyword`, `II-List`, `II-Map`, `II-Set`, `II-Record`, `II-Some`, `II-None`, `II-Tag`).
+  - Core & tags: `parse input` (`Result II String`, validates `#inst`/`#uuid`/`#rat`/`#float` and runs any custom tags registered on `Host`), `parse-with handlers input`, `parse-strict handlers input`, `resolve-tags handlers val`, `resolve-tags-strict handlers val`, `stringify val`, `stringify-pretty val`, `format input` (`Result String String`, preserves `;` comments, `#_` discards, `#:ns{...}`, and heredocs).
+  - Pure typed `Option` accessors: `get-key key doc`, `get-kw kw doc`, `get-field name doc`, `get-index idx doc`, `get-in path doc`, `as-bool`, `as-int`, `as-rat`, `as-float`, `as-string`, `as-keyword`, `as-list`, `as-map`, `as-set`, `as-record`, `as-option`, `as-tag`.
 - **`std.json`** (`#![no_std]` native RFC 8259 parser & deterministic serializer):
   - `parse input` — RFC 8259 JSON parser (`Result Json String`, depth cap 64).
   - `stringify doc`, `stringify-pretty doc` — deterministic key-sorted JSON serializers.

@@ -250,3 +250,100 @@ fn fuzz_smoke_structured_verified_bytecode_sequences_never_panic_vm() {
         }
     }
 }
+
+#[test]
+fn fuzz_smoke_ii_parse_format_roundtrip_never_panics() {
+    let corpus = [
+        "",
+        " ",
+        "; comment only\n",
+        "()",
+        "true",
+        "false",
+        "0",
+        "-9223372036854775808",
+        "0x2a",
+        "0o52",
+        "0b101010",
+        "0.1",
+        "-3.25",
+        "1.5e-3",
+        "#rat \"1/3\"",
+        "#float \"NaN\"",
+        "#float \"inf\"",
+        "#float \"-inf\"",
+        "\"hello\\nworld\"",
+        "'raw\\n${no}'",
+        "'''\n  a\n    b\n  '''",
+        "\"\"\"\n  a\\t1\n  \"\"\"",
+        ":kw",
+        ":db/host",
+        ":net.tls/verify",
+        "[1, 2, #_ 3, 4]",
+        "{ :a 1, :b 2 }",
+        "#:db{ :host \"localhost\", :_/env :prod }",
+        "#{:a, :b}",
+        "Server-Cfg { host = \"a\", port = 80 }",
+        "Some (Some 1)",
+        "None",
+        "#inst \"2026-12-18T06:00:00Z\"",
+        "#uuid \"550e8400-e29b-41d4-a716-446655440000\"",
+        "#custom/tag { :k 1 }",
+        // Hostile / malformed inputs
+        "#_",
+        "#_ #_ #_",
+        "{",
+        "[",
+        "#{",
+        "#:_",
+        "#:db",
+        "\"unterminated",
+        "'unterminated",
+        "'''unterminated",
+        "\"\"\"unterminated",
+        "Rec { a = 1, a = 2 }",
+        "{ :a 1, :a 2 }",
+        "#{1, 1}",
+        "Some",
+        "Foo",
+        "1 + 2",
+        "\0",
+        "\u{FFFF}",
+    ];
+    for sample in corpus {
+        if let Ok(val) = kikkoscript::ii::parse(sample) {
+            let compact = kikkoscript::ii::stringify(&val);
+            let pretty = kikkoscript::ii::stringify_pretty(&val);
+            assert_eq!(kikkoscript::ii::parse(&compact).unwrap(), val);
+            assert_eq!(kikkoscript::ii::parse(&pretty).unwrap(), val);
+            let fmt1 = kikkoscript::ii::format(sample).expect("valid ii must format");
+            let fmt2 = kikkoscript::ii::format(&fmt1).expect("formatted ii must reformat");
+            assert_eq!(fmt1, fmt2, "ii::format must be idempotent for {:?}", sample);
+            assert_eq!(kikkoscript::ii::parse(&fmt1).unwrap(), val);
+        } else {
+            assert!(kikkoscript::ii::format(sample).is_err());
+        }
+    }
+
+    // Deterministic pseudo-random byte mutation smoke test.
+    let mut state: u64 = 0x517cc1b727220a95;
+    let alphabet = b" \t\n;()[]{}#:,=\"'\\0123456789.-+eEabfnrtuSNodeT_/";
+    for _ in 0..400 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let len = ((state >> 32) as usize) % 48;
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let idx = ((state >> 32) as usize) % alphabet.len();
+            s.push(alphabet[idx] as char);
+        }
+        if let Ok(val) = kikkoscript::ii::parse(&s) {
+            let c = kikkoscript::ii::stringify(&val);
+            assert_eq!(kikkoscript::ii::parse(&c).unwrap(), val);
+            if let Ok(f1) = kikkoscript::ii::format(&s) {
+                assert_eq!(kikkoscript::ii::format(&f1).unwrap(), f1);
+                assert_eq!(kikkoscript::ii::parse(&f1).unwrap(), val);
+            }
+        }
+    }
+}

@@ -2954,10 +2954,17 @@ impl Data {
 
 #[inline]
 fn cmp_f64_canonical(a: f64, b: f64) -> Ordering {
-    if a == 0.0 && b == 0.0 {
-        Ordering::Equal
-    } else {
-        a.total_cmp(&b)
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if a == 0.0 && b == 0.0 {
+                Ordering::Equal
+            } else {
+                a.total_cmp(&b)
+            }
+        }
     }
 }
 

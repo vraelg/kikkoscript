@@ -432,6 +432,7 @@ impl Session {
                 fmt: rec.contains_key("fmt"),
                 pred: rec.contains_key("pred"),
                 spec: rec.contains_key("spec"),
+                ii: rec.contains_key("ii"),
             },
             _ => StdNeeds::default(),
         }

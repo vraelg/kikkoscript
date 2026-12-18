@@ -93,11 +93,11 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 - [x] Persistent data, sequence, map, and set helpers: `into`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `merge-with`, `update-keys`, `update-vals`, `partition` (`partition-all`), `dedupe`, `distinct`, `keep`, `some`, `select-keys`, `dissoc` (`dissoc-keys`), `rename-keys`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-union`, `set-inter` (`set-intersect`), `set-diff`, `set-is-subset` (canonical name per `docs/style-guide.md`, since `?` is an operator character).
 - [x] Data-driven `std.spec` validation module reusing `~~` / `Accepts` predicates, qualified keywords, and structured explain-data error reports.
 
-### Wave 4 — Bespoke Inert KK Data Format *(Name & Extension TBD)*
-- [ ] **Design Gate 4a (User Review)**: Finalize an original, non-EDN-derivative format name and file extension (brainstorming freely — e.g., thematic candidates fitting Kikko/Umibudo such as `.kora`, `.bento`, `.nori`, `.konbu`, `.dashi`, or any off-the-wall candidate).
-- [ ] **Implementation 4b**: Ship `#![no_std]` inert, non-Turing-complete parser and canonical pretty-printer (`std.<name>` + Rust `kikkoscript::<name>` + `kk fmt` support):
-  - `;` line comments, `true`/`false`, exact `Rat` decimals (`0.1`), single-quoted `'raw'` strings, Raku-tier `"""..."""` / `'''...'''` dedenting heredocs.
-  - `:ns/kw` keywords, `[...]` lists, `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps, `#_` discard, nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals (`#inst`, `#uuid`, host-registered custom tags).
+### Wave 4 — Bespoke Inert KK Data Format (`ii` / `.ii`)
+- [x] **Design Gate 4a (User Review)**: Finalized original, non-EDN-derivative format name **`ii`** and extension **`.ii`** (with the convention never to mix case: lowercase `ii` in prose/modules and uppercase `II` in type/variant prefixes).
+- [x] **Implementation 4b**: Shipped `#![no_std]` inert, non-Turing-complete parser, canonical pretty-printer, and comment-preserving formatter (`std.ii` + Rust `kikkoscript::ii` + `Host::with_ii_tag`/`with_ii_tags` + `kk fmt` support):
+  - `;` line comments, `true`/`false`, `()`, exact 64-bit ints (decimal/hex/octal/binary), exact `Rat` decimals (`0.1`, plus lossless `#rat "1/3"`), finite/canonical `Float` (`1.5e-3`, `#float "NaN"`/`"inf"`/`"-inf"`), single-quoted `'raw'` strings, Raku-tier `"""..."""` / `'''...'''` dedenting heredocs (`N >= 3`).
+  - `:ns/kw` keywords, `[...]` lists, `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps, `#_` discard, nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals (`#inst`, `#uuid`, host-registered custom tags via `TagRegistry` / `Host`, and script-level `std.ii.{ parse-with, parse-strict, resolve-tags }`).
 
 ### Wave 5 — Umibudo Package Manager & `kk` CLI Cargo-Parity Wave
 - [ ] Multi-binary packages: `src/bin/<name>.kk`, `src/bin/<name>/main.kk`, `[[bin]]` in `Umibudo.toml`, `--bin <name>` on `kk run` / `kk build`, plus `tests/` and `examples/` target discovery.

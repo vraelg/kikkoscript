@@ -84,6 +84,7 @@ pub mod host;
 pub(crate) mod host_os;
 #[cfg(feature = "std")]
 pub mod host_term;
+pub mod ii;
 pub mod inspect;
 /// Zero-dependency `#![no_std]` + `alloc` RFC 8259 JSON codec shared across
 /// `std.json` and external tooling (such as `kk lsp` and `kk debug-grammar`).
@@ -128,6 +129,7 @@ pub use host::{
 };
 #[cfg(feature = "std")]
 pub use host_term::{MockTermDriver, PosixTermDriver, TermDriver, TermError};
+pub use ii::{IIError, IIValue, ParseOptions as IIParseOptions, TagRegistry as IITagRegistry};
 pub use kernel::KernelError;
 pub use docgen::{
     extract_module_doc, extract_module_doc_in_module, extract_referenced_modules,
@@ -144,13 +146,14 @@ pub use prelude::{
     compile_module_with_prelude, compile_module_with_prelude_cache,
     compile_module_with_prelude_checked, compile_with_prelude, compile_with_prelude_checked,
     prelude_source, std_cli_source, std_concurrency_source, std_fmt_source, std_grammar_source,
-    std_io_source, std_json_source, std_map_source, std_net_source, std_ord_source, std_os_source,
-    std_par_source, std_path_source, std_pred_source, std_spec_source, std_stream_source,
-    std_supervisor_source, std_term_source, typecheck_module_with_prelude, typecheck_with_prelude,
-    PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE, STD_FMT_SOURCE, STD_GRAMMAR_SOURCE,
-    STD_IO_SOURCE, STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE,
-    STD_PAR_SOURCE, STD_PATH_SOURCE, STD_PRED_SOURCE, STD_SPEC_SOURCE, STD_STREAM_SOURCE,
-    STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
+    std_ii_source, std_io_source, std_json_source, std_map_source, std_net_source, std_ord_source,
+    std_os_source, std_par_source, std_path_source, std_pred_source, std_spec_source,
+    std_stream_source, std_supervisor_source, std_term_source, typecheck_module_with_prelude,
+    typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
+    STD_FMT_SOURCE, STD_GRAMMAR_SOURCE, STD_II_SOURCE, STD_IO_SOURCE, STD_JSON_SOURCE,
+    STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE, STD_PAR_SOURCE,
+    STD_PATH_SOURCE, STD_PRED_SOURCE, STD_SPEC_SOURCE, STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE,
+    STD_TERM_SOURCE,
 };
 pub use session::{is_balanced_input, Session, SessionError};
 pub use vm::{

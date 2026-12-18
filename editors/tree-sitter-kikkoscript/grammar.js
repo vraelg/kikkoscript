@@ -1,4 +1,4 @@
-// Tree-sitter grammar for KikkoScript (.kk)
+// Tree-sitter grammar for KikkoScript (.kk) and inert data (.ii)
 // Build with `tree-sitter generate` inside this directory.
 
 const sep = (rule) => optional(seq(rule, repeat(seq(',', rule)), optional(',')));
@@ -74,6 +74,7 @@ module.exports = grammar({
       $.list_literal,
       $.set_literal,
       $.namespaced_map_literal,
+      $.tagged_literal,
       $.map_literal,
       $.tuple_or_group,
       $.block,
@@ -488,6 +489,7 @@ module.exports = grammar({
       $.list_literal,
       $.set_literal,
       $.namespaced_map_literal,
+      $.tagged_literal,
       $.map_literal,
       $.tuple_or_group,
       $.block,
@@ -544,6 +546,14 @@ module.exports = grammar({
       '#:',
       /[a-zA-Z_][a-zA-Z0-9_-]*(?:\.[a-zA-Z_][a-zA-Z0-9_-]*)*/,
       '{',
+    )),
+
+    // Inert `.ii` extensible tagged literals (`#inst "..."`, `#uuid "..."`, `#cents -100`, `#ns/tag val`).
+    tagged_literal: $ => prec.right(12, seq($.tag_name, optional(choice('-', '+')), $._primary_expression)),
+
+    tag_name: _ => token(seq(
+      '#',
+      /[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z_][a-zA-Z0-9_-]*)*(?:\/[a-zA-Z_][a-zA-Z0-9_-]*)?/,
     )),
 
     map_literal: $ => seq(
@@ -638,6 +648,7 @@ module.exports = grammar({
       /0[bB][01_]+/,
       /0[oO][0-7_]+/,
       /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?/,
+      /[0-9][0-9_]*[eE][+-]?[0-9_]+/,
       /[0-9][0-9_]*/,
     )),
 

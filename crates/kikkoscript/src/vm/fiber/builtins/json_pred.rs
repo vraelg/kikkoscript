@@ -125,6 +125,156 @@ impl Fiber {
                     }
                 }
             }
+            Builtin::IIParse => {
+                let op = builtin.name();
+                let s = expect_str_ref(span, &arg, op)?;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let (has_step_budget, init_budget) = self.take_op_step_budget(usize::MAX);
+                let max_steps = if has_step_budget {
+                    init_budget.saturating_mul(64)
+                } else {
+                    usize::MAX
+                };
+                let tags = self.ii_tags.as_deref();
+                match crate::ii::parse_ii_data(s, tags, crate::ii::MAX_II_DEPTH, max_bytes, max_steps)
+                {
+                    Ok((val, steps, used_bytes)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        self.charge_work_steps(steps)?;
+                        self.charge_bytes(used_bytes)?;
+                        Ok(Data::label("Ok", val))
+                    }
+                    Err(crate::ii::IIError::Syntax(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        self.charge_work_steps(s.len())?;
+                        self.charge_bytes(msg.len())?;
+                        Ok(Data::label("Err", Data::string(*msg)))
+                    }
+                    Err(crate::ii::IIError::StepBudget) => {
+                        self.commit_op_step_budget(init_budget, 0);
+                        Err(Trace::error(
+                            "Budget",
+                            &format!("`{}` exceeded Fiber step budget", op),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(crate::ii::IIError::MemoryLimit(limit)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        if let Some(budget) = self.budgets.memory_budget {
+                            self.charge_bytes(budget.saturating_add(1))?;
+                        }
+                        Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "`{}` output exceeded memory budget limit ({} bytes)",
+                                op, limit
+                            ),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(crate::ii::IIError::Type(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        Err(type_err(span, &msg))
+                    }
+                }
+            }
+            Builtin::IIStringify | Builtin::IIStringifyPretty => {
+                let op = builtin.name();
+                let pretty = builtin == Builtin::IIStringifyPretty;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let (has_step_budget, init_budget) = self.take_op_step_budget(usize::MAX);
+                let max_steps = if has_step_budget {
+                    init_budget.saturating_mul(64)
+                } else {
+                    usize::MAX
+                };
+                match crate::ii::stringify_ii_data(&arg, pretty, max_bytes, max_steps) {
+                    Ok((rendered, steps)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        self.charge_work_steps(steps)?;
+                        self.charge_bytes(rendered.len())?;
+                        Ok(Data::string(rendered))
+                    }
+                    Err(crate::ii::IIError::StepBudget) => {
+                        self.commit_op_step_budget(init_budget, 0);
+                        Err(Trace::error(
+                            "Budget",
+                            &format!("`{}` exceeded Fiber step budget", op),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(crate::ii::IIError::MemoryLimit(limit)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        if let Some(budget) = self.budgets.memory_budget {
+                            self.charge_bytes(budget.saturating_add(1))?;
+                        }
+                        Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "`{}` output exceeded memory budget limit ({} bytes)",
+                                op, limit
+                            ),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(crate::ii::IIError::Type(msg)) | Err(crate::ii::IIError::Syntax(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        Err(type_err(span, &msg))
+                    }
+                }
+            }
+            Builtin::IIFormat => {
+                let op = builtin.name();
+                let s = expect_str_ref(span, &arg, op)?;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let (has_step_budget, init_budget) = self.take_op_step_budget(usize::MAX);
+                let max_steps = if has_step_budget {
+                    init_budget.saturating_mul(64)
+                } else {
+                    usize::MAX
+                };
+                match crate::ii::format_ii_bounded(s, crate::ii::MAX_II_DEPTH, max_bytes, max_steps)
+                {
+                    Ok((formatted, steps)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        self.charge_work_steps(steps)?;
+                        self.charge_bytes(formatted.len())?;
+                        Ok(Data::label("Ok", Data::string(formatted)))
+                    }
+                    Err(crate::ii::IIError::Syntax(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        self.charge_work_steps(s.len())?;
+                        self.charge_bytes(msg.len())?;
+                        Ok(Data::label("Err", Data::string(*msg)))
+                    }
+                    Err(crate::ii::IIError::StepBudget) => {
+                        self.commit_op_step_budget(init_budget, 0);
+                        Err(Trace::error(
+                            "Budget",
+                            &format!("`{}` exceeded Fiber step budget", op),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(crate::ii::IIError::MemoryLimit(limit)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        if let Some(budget) = self.budgets.memory_budget {
+                            self.charge_bytes(budget.saturating_add(1))?;
+                        }
+                        Err(Trace::error(
+                            "Resource",
+                            &format!(
+                                "`{}` output exceeded memory budget limit ({} bytes)",
+                                op, limit
+                            ),
+                            vec![span.clone()],
+                        ))
+                    }
+                    Err(crate::ii::IIError::Type(msg)) => {
+                        self.commit_op_step_budget(init_budget, init_budget);
+                        Err(type_err(span, &msg))
+                    }
+                }
+            }
             Builtin::IsUnit => Ok(Data::Boolean(matches!(arg, Data::Unit))),
             Builtin::IsInt => Ok(Data::Boolean(matches!(arg, Data::Integer(_)))),
             Builtin::IsFloat => Ok(Data::Boolean(matches!(arg, Data::Float(_)))),

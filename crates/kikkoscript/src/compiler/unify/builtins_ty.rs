@@ -484,6 +484,27 @@ impl Unifier {
                 };
                 pure_fn(self, json_ty, Ty::String)
             }
+            Builtin::IIParse => {
+                let ii_ty = if self.scopes.type_defs.contains_key("II") {
+                    Ty::Named("II".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                let res = self.result_ty(ii_ty, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
+            Builtin::IIStringify | Builtin::IIStringifyPretty => {
+                let ii_ty = if self.scopes.type_defs.contains_key("II") {
+                    Ty::Named("II".to_string(), Vec::new())
+                } else {
+                    self.fresh_ty_var(VarKind::Any)
+                };
+                pure_fn(self, ii_ty, Ty::String)
+            }
+            Builtin::IIFormat => {
+                let res = self.result_ty(Ty::String, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
             Builtin::U64Add
             | Builtin::U64Sub
             | Builtin::U64Mul

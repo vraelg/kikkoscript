@@ -18,7 +18,7 @@ Supported LSP capabilities:
 ### Neovim (`nvim-lspconfig` / native `vim.lsp.config`)
 
 ```lua
-vim.filetype.add({ extension = { kk = "kikkoscript" } })
+vim.filetype.add({ extension = { kk = "kikkoscript", ii = "kikkoscript" } })
 
 vim.lsp.config("kikkoscript", {
   cmd = { "kk", "lsp" },
@@ -28,13 +28,15 @@ vim.lsp.config("kikkoscript", {
 vim.lsp.enable("kikkoscript")
 ```
 
+Note: Neovim and Vim default `.ii` to `initng`, and Helix / VS Code default `.ii` to C++. Registering `ii` explicitly above overrides those defaults for `.ii` inert data files.
+
 ### Helix (`~/.config/helix/languages.toml`)
 
 ```toml
 [[language]]
 name = "kikkoscript"
 scope = "source.kikkoscript"
-file-types = ["kk"]
+file-types = ["kk", "ii"]
 roots = ["Umibudo.toml", ".git"]
 comment-token = ";"
 language-servers = ["kk-lsp"]
@@ -48,8 +50,18 @@ args = ["lsp"]
 ### VS Code / TextMate
 
 Install or copy the TextMate grammar and language configuration from `editors/vscode/`:
-- `editors/vscode/syntaxes/kikkoscript.tmLanguage.json`
+- `editors/vscode/syntaxes/kikkoscript.tmLanguage.json` (covers `.kk` and `.ii`)
 - `editors/vscode/language-configuration.json`
+
+To override VS Code's built-in C++ association for `.ii` files in workspace or user `settings.json`:
+
+```json
+{
+  "files.associations": {
+    "*.ii": "kikkoscript"
+  }
+}
+```
 
 ### Tree-sitter
 

@@ -328,6 +328,9 @@ pub struct Fiber {
     /// Bounded per-fiber weak cache of verified immutable grammar records ->
     /// extracted rule maps + left-recursion check results (O(1) hit, zero ABA).
     grammar_lr_cache: VecDeque<GrammarLrCacheEntry>,
+    /// Optional host-registered custom `.ii` tagged literal registry forwarded
+    /// into `ii-parse` (`std.ii.parse`).
+    ii_tags: Option<Arc<crate::ii::TagRegistry>>,
 }
 
 type GrammarLrCacheEntry = (
@@ -371,6 +374,7 @@ impl Fiber {
             allocated_upvalues: Vec::new(),
             upvalue_compact_threshold: 256,
             grammar_lr_cache: VecDeque::new(),
+            ii_tags: None,
         };
         fiber.stack.declare(fiber.closure.lambda.decls);
         fiber
@@ -491,6 +495,13 @@ impl Fiber {
     /// Configures the maximum non-tail call-frame depth for this [`Fiber`].
     pub fn with_max_frames(mut self, max_frames: usize) -> Self {
         self.budgets.max_frames = max_frames;
+        self
+    }
+
+    /// Attaches a host-registered custom `.ii` [`TagRegistry`](crate::ii::TagRegistry)
+    /// used by `ii-parse` (`std.ii.parse`) executed on this [`Fiber`].
+    pub fn with_ii_tags(mut self, tags: Arc<crate::ii::TagRegistry>) -> Self {
+        self.ii_tags = Some(tags);
         self
     }
 

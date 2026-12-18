@@ -65,7 +65,10 @@ fn collect_kk_files_depth(
             }
             collect_kk_files_depth(&entry, out, depth + 1)?;
         } else if entry_meta.is_file()
-            && entry.extension().and_then(|e| e.to_str()) == Some("kk")
+            && matches!(
+                entry.extension().and_then(|e| e.to_str()),
+                Some("kk" | "ii")
+            )
         {
             out.push(entry);
         }
@@ -73,7 +76,7 @@ fn collect_kk_files_depth(
     Ok(())
 }
 
-/// Formats one `.kk` file or every `.kk` file under `path`.
+/// Formats one `.kk`/`.ii` file or every `.kk` and `.ii` file under `path`.
 ///
 /// When `check` is `true`, verifies files are already formatted without writing
 /// changes and returns an error listing any unformatted files.
@@ -81,7 +84,10 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
     let mut files = Vec::new();
     collect_kk_files(&path, &mut files)?;
     if files.is_empty() {
-        return Err(format!("No `.kk` files found under '{}'", path.display()));
+        return Err(format!(
+            "No `.kk` or `.ii` files found under '{}'",
+            path.display()
+        ));
     }
 
     let mut unformatted = Vec::new();
@@ -90,8 +96,14 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
     for file in &files {
         let original = fs::read_to_string(file)
             .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
-        let formatted = format_source(&original)
-            .map_err(|e| format!("Failed to format '{}':\n{}", file.display(), e))?;
+        let is_ii = file.extension().and_then(|e| e.to_str()) == Some("ii");
+        let formatted = if is_ii {
+            kikkoscript::ii::format(&original)
+                .map_err(|e| format!("Failed to format '{}':\n{}", file.display(), e))?
+        } else {
+            format_source(&original)
+                .map_err(|e| format!("Failed to format '{}':\n{}", file.display(), e))?
+        };
 
         if original != formatted {
             if check {
@@ -164,6 +176,22 @@ mod tests {
         fs::create_dir_all(umibudo_bad.parent().unwrap()).unwrap();
         fs::write(&umibudo_bad, "x=1+2\n").unwrap();
         fmt(dir.clone(), true).expect("kk fmt --check must skip .umibudo/");
+
+        // `.ii` files are formatted in canonical style while preserving comments.
+        let ii_file = dir.join("config.ii");
+        fs::write(
+            &ii_file,
+            "; config\n#:db{\n:host \"127.0.0.1\",\n:cfg Server-Cfg {port=5432}\n}\n",
+        )
+        .unwrap();
+        assert!(fmt(ii_file.clone(), true).is_err());
+        fmt(dir.clone(), false).unwrap();
+        let ii_after = fs::read_to_string(&ii_file).unwrap();
+        assert_eq!(
+            ii_after,
+            "; config\n#:db{\n    :host \"127.0.0.1\",\n    :cfg Server-Cfg { port = 5432 }\n}\n"
+        );
+        fmt(dir.clone(), true).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

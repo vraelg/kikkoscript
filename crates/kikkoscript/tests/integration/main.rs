@@ -21,6 +21,7 @@ mod v2_syntax_suite;
 mod wave1_surface_syntax;
 mod wave2_ffi_conditions;
 mod wave3_stdlib_spec;
+mod wave4_ii_format;
 mod wave5_raku_completeness;
 mod wave6_cli_tui_os;
 mod wave_e_bytecode_vm;

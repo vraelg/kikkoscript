@@ -34,6 +34,9 @@ pub(super) struct ParPolicy {
     /// `Host::with_par` so untrusted scripts can never spoof uncatchable
     /// budget/resource errors via host handler error strings.
     pub(super) failure_kind: Option<&'static str>,
+    /// Host-registered custom `.ii` tagged literal registry forwarded to
+    /// parallel worker fibers.
+    pub(super) ii_tags: Option<Arc<crate::ii::TagRegistry>>,
 }
 
 impl Default for ParPolicy {
@@ -48,6 +51,7 @@ impl Default for ParPolicy {
             consumed_steps: 0,
             consumed_bytes: 0,
             failure_kind: None,
+            ii_tags: None,
         }
     }
 }
@@ -109,6 +113,7 @@ impl<'a> Host<'a> {
                     snap.max_frames,
                     eff_steps,
                     eff_mem,
+                    snap.ii_tags.as_ref(),
                 );
                 {
                     let mut guard = policy.lock().unwrap_or_else(|e| e.into_inner());
@@ -170,6 +175,7 @@ impl<'a> Host<'a> {
             self.sandbox.max_frames,
             self.sandbox.step_budget,
             self.sandbox.memory_budget,
+            self.ii_tags.as_ref(),
         )
     }
 
@@ -533,9 +539,17 @@ fn run_par_call_impl<A: Inject + Send, R: Inject + Send>(
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
+    ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
 ) -> Result<Vec<R>, HostError> {
-    let (res, _, _) =
-        run_par_call_with_usage(func, inputs, max_threads, max_frames, step_budget, memory_budget);
+    let (res, _, _) = run_par_call_with_usage(
+        func,
+        inputs,
+        max_threads,
+        max_frames,
+        step_budget,
+        memory_budget,
+        ii_tags,
+    );
     res
 }
 
@@ -546,6 +560,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
+    ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
 ) -> (Result<Vec<R>, HostError>, usize, usize) {
     if inputs.is_empty() {
         return (Ok(Vec::new()), 0, 0);
@@ -558,6 +573,7 @@ fn run_par_call_with_usage<A: Inject + Send, R: Inject + Send>(
         max_frames,
         step_budget,
         memory_budget,
+        ii_tags,
     );
     let converted = res.and_then(|vals| {
         let mut out = Vec::with_capacity(vals.len());
@@ -579,6 +595,7 @@ fn run_par_call_data(
     max_frames: usize,
     step_budget: Option<usize>,
     memory_budget: Option<usize>,
+    ii_tags: Option<&Arc<crate::ii::TagRegistry>>,
 ) -> (Result<Vec<Data>, HostError>, usize, usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -705,6 +722,9 @@ fn run_par_call_data(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
+                    if let Some(tags) = ii_tags {
+                        fiber = fiber.with_ii_tags(Arc::clone(tags));
+                    }
                     match fiber.eval_shared_budget(
                         s_steps.cloned(),
                         Arc::clone(cancel_flag),
@@ -724,6 +744,9 @@ fn run_par_call_data(
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
                     }
+                    if let Some(tags) = ii_tags {
+                        fiber = fiber.with_ii_tags(Arc::clone(tags));
+                    }
                     match fiber.eval_shared_budget(
                         s_steps.cloned(),
                         Arc::clone(cancel_flag),
@@ -742,6 +765,9 @@ fn run_par_call_data(
                         .with_max_frames(max_frames);
                     if let Some(sm) = s_mem {
                         fiber = fiber.with_shared_memory_budget(Arc::clone(sm));
+                    }
+                    if let Some(tags) = ii_tags {
+                        fiber = fiber.with_ii_tags(Arc::clone(tags));
                     }
                     match fiber.eval_shared_budget(
                         s_steps.cloned(),

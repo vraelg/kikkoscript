@@ -199,6 +199,10 @@ impl Fiber {
             | Builtin::JsonParseExact
             | Builtin::JsonStringify
             | Builtin::JsonStringifyPretty
+            | Builtin::IIParse
+            | Builtin::IIStringify
+            | Builtin::IIStringifyPretty
+            | Builtin::IIFormat
             | Builtin::IsUnit
             | Builtin::IsInt
             | Builtin::IsFloat

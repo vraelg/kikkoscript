@@ -245,7 +245,7 @@ SUBCOMMANDS:
     fetch [PATH]                             Fetches pinned dependencies and updates Umibudo.lock
     lock [PATH]                              Resolves dependencies and writes Umibudo.lock
     check [--json] [--strict-effects] [PATH] Statically type-checks a `.kk` file or package
-    fmt [--check] [PATH]                     Formats `.kk` source files in canonical style
+    fmt [--check] [PATH]                     Formats `.kk` and `.ii` files in canonical style
     doc [--output FILE] [PATH]               Generates Markdown docs from `;;;`/`;;;;` comments & signatures
     test [PATH]                              Runs tests & doctests (`.kk`, `;;;` docs, `.md`, or package)
     run [RUN-OPTIONS] [PATH] [-- ARGS...]    Runs a `.kk` file, `.kkb` bytecode, or package (shell off by default)

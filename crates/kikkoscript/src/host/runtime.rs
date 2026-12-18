@@ -69,6 +69,9 @@ impl<'a> Host<'a> {
                 if let Some(mem_budget) = remaining_mem {
                     boot = boot.with_memory_budget(mem_budget);
                 }
+                if let Some(ref tags) = self.ii_tags {
+                    boot = boot.with_ii_tags(Arc::clone(tags));
+                }
                 let wrapper_fn = match boot.eval()? {
                     Data::Closure(c) => *c,
                     Data::Lambda(l) if l.captures.is_empty() => Closure::wrap(l),
@@ -98,6 +101,9 @@ impl<'a> Host<'a> {
         }
         if let Some(mem_budget) = remaining_mem {
             fiber = fiber.with_memory_budget(mem_budget);
+        }
+        if let Some(ref tags) = self.ii_tags {
+            fiber = fiber.with_ii_tags(Arc::clone(tags));
         }
         Ok(fiber)
     }
@@ -257,6 +263,9 @@ impl<'a> Host<'a> {
                 if let Some(mem_budget) = self.sandbox.memory_budget {
                     fiber = fiber.with_memory_budget(mem_budget);
                 }
+                if let Some(ref tags) = self.ii_tags {
+                    fiber = fiber.with_ii_tags(Arc::clone(tags));
+                }
                 self.run_fiber_inner(fiber, None)
             }
             Data::Lambda(l) if l.captures.is_empty() => {
@@ -276,6 +285,9 @@ impl<'a> Host<'a> {
                 if let Some(mem_budget) = self.sandbox.memory_budget {
                     fiber = fiber.with_memory_budget(mem_budget);
                 }
+                if let Some(ref tags) = self.ii_tags {
+                    fiber = fiber.with_ii_tags(Arc::clone(tags));
+                }
                 self.run_fiber_inner(fiber, None)
             }
             Data::Builtin(_)
@@ -291,6 +303,9 @@ impl<'a> Host<'a> {
                 }
                 if let Some(mem_budget) = self.sandbox.memory_budget {
                     fiber = fiber.with_memory_budget(mem_budget);
+                }
+                if let Some(ref tags) = self.ii_tags {
+                    fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
                 self.run_fiber_inner(fiber, None)
             }

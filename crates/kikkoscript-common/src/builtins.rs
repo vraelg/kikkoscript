@@ -250,6 +250,11 @@ define_builtins! {
     JsonParseExact => ("json-parse-exact", 1, Public),
     JsonStringify => ("json-stringify", 1, Public),
     JsonStringifyPretty => ("json-stringify-pretty", 1, Public),
+    // Inert `.ii` native no_std parser, serializer, and comment-preserving formatter
+    IIParse => ("ii-parse", 1, Public),
+    IIStringify => ("ii-stringify", 1, Public),
+    IIStringifyPretty => ("ii-stringify-pretty", 1, Public),
+    IIFormat => ("ii-format", 1, Public),
     // Wrapping unsigned 64-bit (`u64`) arithmetic & bit rotation over `Int` bit patterns
     U64Add => ("u64-add", 2, Public),
     U64Sub => ("u64-sub", 2, Public),

@@ -323,7 +323,8 @@ assert-eq (regex-match /:i cat ; case-insensitive/ 'CAT' |> map-option .text) (S
 ## 11. Built-In Prelude and Lazy `std` Modules
 
 - **Always loaded**: `prelude.kk` provides core list/map/set/string/math combinators (`first`, `rest`, `nth`, `map`, `filter`, `keep`, `some`, `reduce`, `range`, `zip`, `zip-with`, `transpose`, `map-zip`, `partition`, `partition-all`, `dedupe`, `distinct`, `frequencies`, `group-by`, `index-by`, `select-keys`, `dissoc`, `dissoc-keys`, `rename-keys`, `merge-with`, `update-keys`, `update-vals`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-inter`, `set-is-subset`, polymorphic `trait Into` / `into`), `assert`, `assert-eq`, `assert-raises`, hygienic control/pipeline macros (`when`, `unless`, `if-not`, `if-let`, `when-match`, `when-pipe`, `some-pipe`, `comment`), diagnostic `tap` (`warn :tap/value`), condition/restart & `State` helpers, `Option`/`Result`/`Token-Tree`, condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`), static `trait To-String` (`to-string`), and universal bounded DAG-safe `inspect :: a -> String` with zero `mut` bindings.
-- **Lazily loaded on reference (17 modules)**:
+- **Lazily loaded on reference (18 modules)**:
+  - `std.ii`: `#![no_std]` inert `.ii` data format parser (`parse`, `parse-with`, `parse-strict`, `resolve-tags`, `resolve-tags-strict`), canonical serializers (`stringify`, `stringify-pretty`), comment-preserving formatter (`format`, also backing `kk fmt` on `.ii` files), and typed `Option` accessors (`get-key`, `get-kw`, `get-field`, `get-index`, `get-in`, `as-bool`, `as-int`, `as-rat`, `as-float`, `as-string`, `as-keyword`, `as-list`, `as-map`, `as-set`, `as-record`, `as-option`, `as-tag`), supporting `;` comments, `true`/`false`, exact `Rat` decimals (`0.1`, `#rat "1/3"`), `'raw'` strings, `"""..."""`/`'''...'''` dedenting heredocs, `:ns/kw` keywords, `[...]`, `{ :k v }`, `#{...}`, `#:ns{...}`, `#_` discard, nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals (`#inst`, `#uuid`, host-registered tags).
   - `std.spec`: data-driven specification and validation module (`Spec`, `Spec-Problem`, `Spec-Report`, `Keys-Spec`, `pred`, `matching`, `named`, `regex-spec`, `one-of-spec`, `in-range-spec`, `spec-and`, `spec-all`, `spec-or`, `spec-option`, `spec-result`, `spec-by`, `spec-prism`, `coll-of`, `coll-bounded`, `set-of`, `map-of`, `tuple2`, `tuple3`, `spec-keys`, `req-key`, `opt-key`, `closed-keys`, `is-valid`, `explain-data`, `explain-str`, `validate`, `assert-spec`) reusing `std.pred.Accepts` (`~~`) and signaling `:std.spec/invalid` with `:use-value` restart.
   - `std.fmt`: pure zero-`mut` formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`, `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`), re-exporting prelude's `To-String` trait and `to-string`.
   - `std.pred`: multi-parameter `Accepts` smartmatch protocol (`trait Accepts pat val can e`), `Int-Range`, `in-range`, `matches`, and predicate combinators (`eq-to`, `not-eq`, `one-of`, `pred-and`, `pred-or`, `pred-not`, `pred-all`, `pred-any`, `by`).
@@ -348,6 +349,8 @@ encoded = match std.json.parse "{\"ok\":true,\"items\":[1,2,3]}" do
     | Err msg -> msg
 end
 assert-eq encoded "{\"items\":[1,2,3],\"ok\":true}"
+ii-doc = unwrap (std.ii.parse "#:db{ :host \"127.0.0.1\", :timeout 0.1, :_/env :prod }")
+assert-eq (std.ii.get-kw :db/timeout ii-doc |?> std.ii.as-rat) (Some (rat 1 10))
 assert-eq (std.path.join '/etc/kikko' '../kikko/config.kk') '/etc/kikko/config.kk'
 (io-res, io-out, io-err) = std.io.with-io-buffer ['hello'] (-> do
     line = std.io.read-line () |> option-or ''

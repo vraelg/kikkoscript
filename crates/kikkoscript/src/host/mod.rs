@@ -186,6 +186,9 @@ pub struct Host<'a> {
     /// this host.
     effect_sigs: BTreeMap<String, (Ty, Ty)>,
     handlers: EffectHandlers<'a>,
+    /// Optional host-registered custom `.ii` tag registry forwarded into
+    /// `std.ii.parse` across all fibers spawned by this host.
+    ii_tags: Option<Arc<crate::ii::TagRegistry>>,
 }
 
 impl<'a> core::fmt::Debug for Host<'a> {
@@ -225,7 +228,70 @@ impl<'a> Host<'a> {
             global_tys: BTreeMap::new(),
             effect_sigs: BTreeMap::new(),
             handlers: EffectHandlers::default(),
+            ii_tags: None,
         }
+    }
+
+    /// Installs a custom `.ii` [`TagRegistry`](crate::ii::TagRegistry) on this
+    /// host so scripts invoking `std.ii.parse` resolve host-registered tags.
+    pub fn with_ii_tags(mut self, registry: crate::ii::TagRegistry) -> Self {
+        let arc = Arc::new(registry);
+        self.ii_tags = Some(Arc::clone(&arc));
+        #[cfg(feature = "std")]
+        {
+            self.par_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ii_tags = Some(arc);
+        }
+        self
+    }
+
+    /// Registers a single custom `.ii` tagged literal handler on this host
+    /// (builder style).
+    pub fn with_ii_tag<F>(
+        self,
+        tag: impl Into<String>,
+        handler: F,
+    ) -> Result<Self, crate::ii::IIError>
+    where
+        F: Fn(crate::ii::IIValue) -> Result<crate::ii::IIValue, String> + Send + Sync + 'static,
+    {
+        let mut reg = self
+            .ii_tags
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(crate::ii::TagRegistry::new);
+        reg.register(tag, handler)?;
+        Ok(self.with_ii_tags(reg))
+    }
+
+    /// Registers a single custom `.ii` tagged literal handler on this host in
+    /// place.
+    pub fn register_ii_tag<F>(
+        &mut self,
+        tag: impl Into<String>,
+        handler: F,
+    ) -> Result<&mut Self, crate::ii::IIError>
+    where
+        F: Fn(crate::ii::IIValue) -> Result<crate::ii::IIValue, String> + Send + Sync + 'static,
+    {
+        let mut reg = self
+            .ii_tags
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(crate::ii::TagRegistry::new);
+        reg.register(tag, handler)?;
+        let arc = Arc::new(reg);
+        self.ii_tags = Some(Arc::clone(&arc));
+        #[cfg(feature = "std")]
+        {
+            self.par_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ii_tags = Some(arc);
+        }
+        Ok(self)
     }
 
     /// Creates a resource-bounded [`Host`] suitable for running untrusted or
