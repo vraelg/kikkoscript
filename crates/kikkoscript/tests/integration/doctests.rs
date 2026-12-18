@@ -246,6 +246,7 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         "docs/learn-kikkoscript-rust-ffi-in-y-minutes.md",
         "docs/benchmarks.md",
         "docs/roadmap-waves.md",
+        "docs/logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md",
         "docs/stability.md",
         "editors/README.md",
         "SECURITY.md",
@@ -256,6 +257,7 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
     }
 
     check_source_dir_comments(&workspace_root.join("crates"), &mut violations);
+    check_source_dir_comments(&workspace_root.join("examples"), &mut violations);
 
     assert!(
         violations.is_empty(),

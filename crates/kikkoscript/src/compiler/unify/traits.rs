@@ -881,11 +881,19 @@ impl Unifier {
                     // Defer constraints referencing outer-scope type variables upward.
                     if let Some(parent) = self.traits.wanted_stack.last_mut() {
                         parent.push(wc);
-                    } else {
+                    } else if self.has_potential_impl_for(&wc.trait_name, &target, 0) {
                         return Err(Syntax::error(
                             &format!(
                                 "Ambiguous type `{}` for trait `{}` inside `impl {}`",
                                 target, wc.trait_name, decl.trait_name
+                            ),
+                            &wc.span,
+                        ));
+                    } else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "No `impl` of trait `{}` for `{}`",
+                                wc.trait_name, target
                             ),
                             &wc.span,
                         ));
@@ -1040,7 +1048,9 @@ impl Unifier {
                 }
             }
 
-            if self.ty_has_unbound_var(&target) {
+            if self.ty_has_unbound_var(&target)
+                && self.has_potential_impl_for(&wc.trait_name, &target, 0)
+            {
                 return Err(Syntax::error(
                     &format!(
                         "Ambiguous type `{}` for trait `{}` (add a type annotation to select an `impl`)",
@@ -2234,6 +2244,229 @@ impl Unifier {
         }
         let ty_vec: Vec<Ty> = bindings.into_iter().collect::<Option<Vec<_>>>()?;
         Some((ty_vec, eff_bindings))
+    }
+
+    /// Returns `true` if `target` (which contains at least one unbound type
+    /// variable) could plausibly match an in-scope `impl` or given dictionary
+    /// of `trait_name` once its unbound variables are concretely annotated.
+    /// Returns `false` for unimplementable shapes such as `a -> a` under
+    /// `To-String` or `Arith` so diagnostics report `No impl` instead of a
+    /// misleading `Ambiguous type` hint.
+    fn has_potential_impl_for(&self, trait_name: &str, target: &Ty, depth: usize) -> bool {
+        let resolved = self.resolve_ty(target);
+        self.has_potential_impl_resolved(trait_name, &resolved, depth)
+    }
+
+    /// Operates strictly on an already-resolved type tree where every remaining
+    /// `Ty::Var(_)` is an unbound wildcard and is NEVER looked up in `arena.ty_vars`.
+    fn has_potential_impl_resolved(&self, trait_name: &str, resolved: &Ty, depth: usize) -> bool {
+        if depth > MAX_IMPL_SEARCH_DEPTH {
+            return true;
+        }
+        if matches!(resolved, Ty::Var(_)) {
+            return self
+                .traits
+                .given_dicts
+                .iter()
+                .any(|g| g.trait_name == trait_name)
+                || self
+                    .traits
+                    .impl_defs
+                    .iter()
+                    .any(|imp| imp.trait_name == trait_name);
+        }
+
+        fn tys_compat_approx(u: &Unifier, a: &Ty, b: &Ty, depth: usize) -> bool {
+            if depth > MAX_IMPL_SEARCH_DEPTH {
+                return true;
+            }
+            match (a, b) {
+                (Ty::Var(_), _) | (_, Ty::Var(_)) => true,
+                (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) => id1 == id2,
+                (Ty::Unit, Ty::Unit)
+                | (Ty::Int, Ty::Int)
+                | (Ty::Float, Ty::Float)
+                | (Ty::Rat, Ty::Rat)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::String, Ty::String)
+                | (Ty::Keyword, Ty::Keyword)
+                | (Ty::Bytes, Ty::Bytes)
+                | (Ty::FloatArray, Ty::FloatArray)
+                | (Ty::Regex, Ty::Regex)
+                | (Ty::Never, Ty::Never) => true,
+                (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
+                (Ty::List(x), Ty::List(y))
+                | (Ty::Set(x), Ty::Set(y))
+                | (Ty::Neg(x), Ty::Neg(y)) => tys_compat_approx(u, x, y, depth + 1),
+                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                    tys_compat_approx(u, k1, k2, depth + 1)
+                        && tys_compat_approx(u, v1, v2, depth + 1)
+                }
+                (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| tys_compat_approx(u, x, y, depth + 1)),
+                (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                    if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
+                {
+                    a1.iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| tys_compat_approx(u, x, y, depth + 1))
+                }
+                (
+                    Ty::Function {
+                        arg: a1,
+                        ret: r1,
+                        ..
+                    },
+                    Ty::Function {
+                        arg: a2,
+                        ret: r2,
+                        ..
+                    },
+                ) => {
+                    tys_compat_approx(u, a1, a2, depth + 1)
+                        && tys_compat_approx(u, r1, r2, depth + 1)
+                }
+                (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
+                    let (f1, t1) = r1.flatten();
+                    let (f2, t2) = r2.flatten();
+                    if t1.is_none() && t2.is_none() && f1.len() != f2.len() {
+                        return false;
+                    }
+                    f1.iter().all(|(k, v1)| match f2.get(k) {
+                        Some(v2) => tys_compat_approx(u, v1, v2, depth + 1),
+                        None => t2.is_some(),
+                    }) && f2.iter().all(|(k, _)| f1.contains_key(k) || t1.is_some())
+                }
+                (Ty::Union(_), Ty::Union(_)) | (Ty::Intersection(_), Ty::Intersection(_)) => true,
+                _ => false,
+            }
+        }
+
+        fn compat_with_vars(
+            u: &Unifier,
+            tmpl: &Ty,
+            actual: &Ty,
+            param_count: usize,
+            bindings: &mut [Option<Ty>],
+        ) -> bool {
+            match (tmpl, actual) {
+                (_, Ty::Var(_)) => true,
+                (Ty::Var(id), act) if id.0 < param_count => match &bindings[id.0] {
+                    Some(prev) => tys_compat_approx(u, prev, act, 0),
+                    None => {
+                        bindings[id.0] = Some(act.clone());
+                        true
+                    }
+                },
+                (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) => id1 == id2,
+                (Ty::Unit, Ty::Unit)
+                | (Ty::Int, Ty::Int)
+                | (Ty::Float, Ty::Float)
+                | (Ty::Rat, Ty::Rat)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::String, Ty::String)
+                | (Ty::Keyword, Ty::Keyword)
+                | (Ty::Bytes, Ty::Bytes)
+                | (Ty::FloatArray, Ty::FloatArray)
+                | (Ty::Regex, Ty::Regex)
+                | (Ty::Never, Ty::Never) => true,
+                (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
+                (Ty::List(a), Ty::List(b))
+                | (Ty::Set(a), Ty::Set(b))
+                | (Ty::Neg(a), Ty::Neg(b)) => compat_with_vars(u, a, b, param_count, bindings),
+                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                    compat_with_vars(u, k1, k2, param_count, bindings)
+                        && compat_with_vars(u, v1, v2, param_count, bindings)
+                }
+                (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| compat_with_vars(u, x, y, param_count, bindings)),
+                (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                    if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
+                {
+                    a1.iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| compat_with_vars(u, x, y, param_count, bindings))
+                }
+                (
+                    Ty::Function {
+                        arg: a1,
+                        ret: r1,
+                        ..
+                    },
+                    Ty::Function {
+                        arg: a2,
+                        ret: r2,
+                        ..
+                    },
+                ) => {
+                    compat_with_vars(u, a1, a2, param_count, bindings)
+                        && compat_with_vars(u, r1, r2, param_count, bindings)
+                }
+                (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
+                    let (f1, t1) = r1.flatten();
+                    let (f2, t2) = r2.flatten();
+                    if t1.is_none() && t2.is_none() && f1.len() != f2.len() {
+                        return false;
+                    }
+                    f1.iter().all(|(k, v1)| match f2.get(k) {
+                        Some(v2) => compat_with_vars(u, v1, v2, param_count, bindings),
+                        None => t2.is_some(),
+                    })
+                }
+                (Ty::Union(_), Ty::Union(_)) | (Ty::Intersection(_), Ty::Intersection(_)) => true,
+                _ => false,
+            }
+        }
+
+        for given in &self.traits.given_dicts {
+            if given.trait_name == trait_name {
+                let g_ty = self.resolve_ty(&given.target_ty);
+                let mut none_bindings = [];
+                if compat_with_vars(self, &g_ty, resolved, 0, &mut none_bindings) {
+                    return true;
+                }
+            }
+        }
+
+        for imp in &self.traits.impl_defs {
+            if imp.trait_name != trait_name {
+                continue;
+            }
+            let mut bindings: Vec<Option<Ty>> = vec![None; imp.param_count];
+            if compat_with_vars(
+                self,
+                &imp.target_template,
+                resolved,
+                imp.param_count,
+                &mut bindings,
+            ) {
+                let sub_ok = imp.constraints.iter().all(|(sub_trait, p_idxs, _)| {
+                    // Safe: `has_potential_impl_resolved` never looks up `Ty::Var` in
+                    // `self.arena.ty_vars`, treating every `Ty::Var` purely as a wildcard.
+                    let wildcard = Ty::Var(TyVarId(usize::MAX));
+                    let sub_target = if p_idxs.len() == 1 {
+                        bindings[p_idxs[0]].clone().unwrap_or(wildcard)
+                    } else {
+                        Ty::Tuple(
+                            p_idxs
+                                .iter()
+                                .map(|&i| bindings[i].clone().unwrap_or_else(|| wildcard.clone()))
+                                .collect(),
+                        )
+                    };
+                    self.has_potential_impl_resolved(sub_trait, &sub_target, depth + 1)
+                });
+                if sub_ok {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     /// Instantiates an `impl` target template using fresh type/effect variables

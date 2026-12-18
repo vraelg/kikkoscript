@@ -797,15 +797,114 @@ impl Unifier {
         saw_qual && count == 1
     }
 
-    /// If `name` is an unsealed `opaque type` alias, contract, or `opaque record`
-    /// (i.e. we are currently inside its defining module), resolves and returns
-    /// its underlying representation type. Returns `None` once sealed outside
-    /// its defining `mod`, and NEVER unseals non-opaque records.
+    /// Returns `true` if `te` transitively references any non-opaque `where`-contracted
+    /// type or record (whose contract would be stripped by `resolve_portable_type_expr`).
+    /// Fails closed (`true`) once recursion depth reaches 32.
+    fn portable_ty_contains_non_opaque_contract(&self, te: &PortableTypeExpr, depth: usize) -> bool {
+        if depth >= 32 {
+            return true;
+        }
+        match te {
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => xs
+                .iter()
+                .any(|x| self.portable_ty_contains_non_opaque_contract(x, depth + 1)),
+            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                self.portable_ty_contains_non_opaque_contract(inner, depth + 1)
+            }
+            PortableTypeExpr::Record { fields, .. } => fields
+                .iter()
+                .any(|(_, f)| self.portable_ty_contains_non_opaque_contract(f, depth + 1)),
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                self.portable_ty_contains_non_opaque_contract(arg, depth + 1)
+                    || self.portable_ty_contains_non_opaque_contract(ret, depth + 1)
+            }
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.portable_ty_contains_non_opaque_contract(ty, depth + 1)
+            }
+            PortableTypeExpr::Named(name, args) => {
+                if args
+                    .iter()
+                    .any(|a| self.portable_ty_contains_non_opaque_contract(a, depth + 1))
+                {
+                    return true;
+                }
+                match self.lookup_canonical_type_def(name) {
+                    Some(TypeDef::Contract { is_opaque: false, .. }) => true,
+                    Some(TypeDef::Record(rec)) if !rec.is_opaque => {
+                        rec.contract.is_some()
+                            || rec.fields.iter().any(|(_, f)| {
+                                self.portable_ty_contains_non_opaque_contract(f, depth + 1)
+                            })
+                    }
+                    Some(TypeDef::Alias {
+                        is_opaque: false,
+                        target,
+                        ..
+                    }) => self.portable_ty_contains_non_opaque_contract(target, depth + 1),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Shared lockstep predicate determining whether `def` may be unsealed into its
+    /// underlying structural type (used identically by `unseal_opaque_alias_ty` and
+    /// `is_unsealed_bidirectional_opaque`).
+    fn can_unseal_type_def(&self, def: &TypeDef) -> bool {
+        match def {
+            TypeDef::Record(rec) => {
+                if rec.sealed {
+                    false
+                } else if rec.is_opaque {
+                    true
+                } else {
+                    rec.contract.is_none()
+                        && !rec
+                            .fields
+                            .iter()
+                            .any(|(_, f)| self.portable_ty_contains_non_opaque_contract(f, 0))
+                }
+            }
+            TypeDef::Alias {
+                is_opaque,
+                sealed,
+                target,
+                ..
+            } => {
+                if *sealed {
+                    false
+                } else if *is_opaque {
+                    true
+                } else {
+                    !self.portable_ty_contains_non_opaque_contract(target, 0)
+                }
+            }
+            TypeDef::Contract {
+                is_opaque, sealed, ..
+            } => *is_opaque && !*sealed,
+            TypeDef::Adt(_) => false,
+        }
+    }
+
+    /// If `name` resolves to a contract-free transparent `record` or `type` alias
+    /// (such as a Rust FFI `#[inject(nominal = "Name")]` binding targeting a plain
+    /// KikkoScript `record`) OR an unsealed `opaque` alias, contract, or `opaque record`
+    /// inside its defining module, resolves and returns its underlying representation
+    /// type. Returns `None` once an `opaque` type is sealed outside its defining `mod`,
+    /// and NEVER unseals non-opaque `where`-contracted records/contracts or any
+    /// transparent alias/record transitively containing one (preserving Wave 2 C2
+    /// anti-bypass soundness).
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
         let def = self.lookup_canonical_type_def(name)?.clone();
+        if !self.can_unseal_type_def(&def) {
+            return None;
+        }
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
         match def {
-            TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
+            TypeDef::Record(rec) => {
                 if rec.param_count != args.len() || self.limits.alias_depth >= 32 {
                     return None;
                 }
@@ -822,85 +921,90 @@ impl Unifier {
                 })()
                 .ok();
                 self.limits.alias_depth -= 1;
-                return res;
+                res
             }
-            _ => {}
-        }
-        let (param_count, target) = match def {
             TypeDef::Alias {
                 param_count,
                 target,
-                is_opaque: true,
-                sealed: false,
                 ..
-            } => (param_count, target),
-            TypeDef::Contract {
+            }
+            | TypeDef::Contract {
                 param_count,
-                base,
-                is_opaque: true,
-                sealed: false,
+                base: target,
                 ..
-            } => (param_count, base),
-            _ => return None,
-        };
-        if param_count != args.len() || self.limits.alias_depth >= 32 {
-            return None;
+            } => {
+                if param_count != args.len() || self.limits.alias_depth >= 32 {
+                    return None;
+                }
+                self.limits.alias_depth += 1;
+                let res = self
+                    .resolve_portable_type_expr(&target, args, None, &dummy_span)
+                    .ok();
+                self.limits.alias_depth -= 1;
+                res
+            }
+            TypeDef::Adt(_) => None,
         }
-        self.limits.alias_depth += 1;
-        let res = self
-            .resolve_portable_type_expr(&target, args, None, &dummy_span)
-            .ok();
-        self.limits.alias_depth -= 1;
-        res
     }
 
-    /// Returns `true` if `name` is an unsealed opaque alias/contract whose
-    /// underlying type expression contains a union or closed effect row.
+    /// Returns `true` if `name` is an unsealable alias/contract/record (matching
+    /// `unseal_opaque_alias_ty` in lockstep) whose underlying type expression
+    /// contains a union, intersection, negation, singleton, or closed effect row.
     pub(super) fn is_unsealed_bidirectional_opaque(&self, name: &str) -> bool {
-        fn pte_needs_bidir(te: &PortableTypeExpr) -> bool {
-            match te {
-                PortableTypeExpr::Union(_)
-                | PortableTypeExpr::Intersection(_)
-                | PortableTypeExpr::Neg(_)
-                | PortableTypeExpr::Never
-                | PortableTypeExpr::LitBool(_)
-                | PortableTypeExpr::LitInt(_)
-                | PortableTypeExpr::LitString(_)
-                | PortableTypeExpr::LitKeyword(_) => true,
-                PortableTypeExpr::Function { arg, ret, effects } => {
-                    matches!(
-                        effects,
-                        Some(spec) if matches!(spec.tail, PortableEffectTail::Closed)
-                    ) || pte_needs_bidir(arg)
-                        || pte_needs_bidir(ret)
-                }
-                PortableTypeExpr::Tuple(xs) => xs.iter().any(pte_needs_bidir),
-                PortableTypeExpr::List(inner) => pte_needs_bidir(inner),
-                PortableTypeExpr::Record { fields, .. } => {
-                    fields.iter().any(|(_, f)| pte_needs_bidir(f))
-                }
-                PortableTypeExpr::Named(_, args) => args.iter().any(pte_needs_bidir),
-                PortableTypeExpr::Constrained { ty, .. } => pte_needs_bidir(ty),
-                _ => false,
-            }
+        self.is_unsealed_bidirectional_opaque_inner(name, 0)
+    }
+
+    fn is_unsealed_bidirectional_opaque_inner(&self, name: &str, depth: usize) -> bool {
+        if depth >= 32 {
+            return false;
         }
-        match self.lookup_canonical_type_def(name) {
-            Some(TypeDef::Alias {
-                target,
-                is_opaque: true,
-                sealed: false,
-                ..
-            }) => pte_needs_bidir(target),
-            Some(TypeDef::Contract {
-                base,
-                is_opaque: true,
-                sealed: false,
-                ..
-            }) => pte_needs_bidir(base),
-            Some(TypeDef::Record(rec)) if rec.is_opaque && !rec.sealed => {
-                rec.fields.iter().any(|(_, f)| pte_needs_bidir(f))
+        let pte_needs_bidir = |te: &PortableTypeExpr| -> bool {
+            fn walk(u: &Unifier, te: &PortableTypeExpr, depth: usize) -> bool {
+                if depth >= 32 {
+                    return false;
+                }
+                match te {
+                    PortableTypeExpr::Union(_)
+                    | PortableTypeExpr::Intersection(_)
+                    | PortableTypeExpr::Neg(_)
+                    | PortableTypeExpr::Never
+                    | PortableTypeExpr::LitBool(_)
+                    | PortableTypeExpr::LitInt(_)
+                    | PortableTypeExpr::LitString(_)
+                    | PortableTypeExpr::LitKeyword(_) => true,
+                    PortableTypeExpr::Function { arg, ret, effects } => {
+                        matches!(
+                            effects,
+                            Some(spec) if matches!(spec.tail, PortableEffectTail::Closed)
+                        ) || walk(u, arg, depth + 1)
+                            || walk(u, ret, depth + 1)
+                    }
+                    PortableTypeExpr::Tuple(xs) => xs.iter().any(|x| walk(u, x, depth + 1)),
+                    PortableTypeExpr::List(inner) => walk(u, inner, depth + 1),
+                    PortableTypeExpr::Record { fields, .. } => {
+                        fields.iter().any(|(_, f)| walk(u, f, depth + 1))
+                    }
+                    PortableTypeExpr::Named(n, args) => {
+                        args.iter().any(|a| walk(u, a, depth + 1))
+                            || u.is_unsealed_bidirectional_opaque_inner(n, depth + 1)
+                    }
+                    PortableTypeExpr::Constrained { ty, .. } => walk(u, ty, depth + 1),
+                    _ => false,
+                }
             }
-            _ => false,
+            walk(self, te, depth)
+        };
+        let Some(def) = self.lookup_canonical_type_def(name) else {
+            return false;
+        };
+        if !self.can_unseal_type_def(def) {
+            return false;
+        }
+        match def {
+            TypeDef::Alias { target, .. } => pte_needs_bidir(target),
+            TypeDef::Contract { base, .. } => pte_needs_bidir(base),
+            TypeDef::Record(rec) => rec.fields.iter().any(|(_, f)| pte_needs_bidir(f)),
+            TypeDef::Adt(_) => false,
         }
     }
 
@@ -1717,6 +1821,33 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
         }
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
+}
+
+/// Returns `true` if `target` appears inside an explicit `Pattern::Typed(...)`
+/// annotation within `pat`.
+pub(super) fn pattern_sym_has_ann(pat: &Pattern<UniqueSymbol>, target: UniqueSymbol) -> bool {
+    fn walk(pat: &Pattern<UniqueSymbol>, target: UniqueSymbol, under_ann: bool) -> bool {
+        match pat {
+            Pattern::Symbol(s) => under_ann && *s == target,
+            Pattern::Label(_, inner) => walk(&inner.item, target, under_ann),
+            Pattern::Tuple(xs) => xs.iter().any(|x| walk(&x.item, target, under_ann)),
+            Pattern::List { head, rest } => {
+                head.iter().any(|x| walk(&x.item, target, under_ann))
+                    || rest
+                        .as_ref()
+                        .is_some_and(|r| walk(&r.item, target, under_ann))
+            }
+            Pattern::Record { fields, .. } => {
+                fields.iter().any(|(_, p)| walk(&p.item, target, under_ann))
+            }
+            Pattern::Typed(inner, _) => walk(&inner.item, target, true),
+            Pattern::As(alias, inner) => {
+                (under_ann && alias.item == target) || walk(&inner.item, target, under_ann)
+            }
+            Pattern::Wildcard | Pattern::Lit(_) => false,
+        }
+    }
+    walk(pat, target, false)
 }
 
 pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {

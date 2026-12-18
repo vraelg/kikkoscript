@@ -135,31 +135,45 @@ std = mod do
             end
 
             mut next-sig = -2
+            do-yield :: () -> () can (Coop-Yield, Condition)
+            do-yield = -> match Coop-Yield () do
+                | Coop-Continue -> ()
+                | Coop-Abort -> raise :std/task-cancelled
+            end
+            do-wait :: Int -> () can (Coop-Wait, Condition)
+            do-wait = tid -> match Coop-Wait tid do
+                | Coop-Continue -> ()
+                | Coop-Abort -> raise :std/task-cancelled
+            end
+            do-cancel :: Int -> () can (Coop-Cancel, Condition)
+            do-cancel = tid -> match Coop-Cancel tid do
+                | Coop-Continue -> ()
+                | Coop-Abort -> raise :std/task-cancelled
+            end
+            do-new-signal :: () -> Int can ()
+            do-new-signal = -> do
+                sig-id = next-sig
+                next-sig := next-sig - 1
+                sig-id
+            end
+            do-park :: Int -> () can (Coop-Park, Coop-Wake, Condition)
+            do-park = key -> match Coop-Park key do
+                | Coop-Continue -> ()
+                | Coop-Abort -> raise :std/task-cancelled
+            end
+            do-wake :: Int -> () can (Coop-Park, Coop-Wake, Condition)
+            do-wake = key -> Coop-Wake (key, false)
+            do-wake-all :: Int -> () can (Coop-Park, Coop-Wake, Condition)
+            do-wake-all = key -> Coop-Wake (key, true)
             s = Scope-Handle {
                 spawn = child -> Coop-Fork child,
-                yield = -> match Coop-Yield () do
-                    | Coop-Continue -> ()
-                    | Coop-Abort -> raise :std/task-cancelled
-                end,
-                wait = tid -> match Coop-Wait tid do
-                    | Coop-Continue -> ()
-                    | Coop-Abort -> raise :std/task-cancelled
-                end,
-                cancel = tid -> match Coop-Cancel tid do
-                    | Coop-Continue -> ()
-                    | Coop-Abort -> raise :std/task-cancelled
-                end,
-                new-signal = -> do
-                    sig-id = next-sig
-                    next-sig := next-sig - 1
-                    sig-id
-                end,
-                park = key -> match Coop-Park key do
-                    | Coop-Continue -> ()
-                    | Coop-Abort -> raise :std/task-cancelled
-                end,
-                wake = key -> Coop-Wake (key, false),
-                wake-all = key -> Coop-Wake (key, true),
+                yield = do-yield,
+                wait = do-wait,
+                cancel = do-cancel,
+                new-signal = do-new-signal,
+                park = do-park,
+                wake = do-wake,
+                wake-all = do-wake-all,
             }
 
             mut root-result = None

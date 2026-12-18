@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::kernel::{TermEvent, TermKey};
+pub use crate::kernel::{TermEvent, TermKey};
 
 /// Thin, boxed `Send + Sync` error returned by [`TermDriver`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]

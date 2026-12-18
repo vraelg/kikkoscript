@@ -52,10 +52,10 @@ record Keys-Spec v = {
 
 std = mod do
     spec = mod do
-        use pred.{ Accepts, accepts, matches }
+        @pub use pred.{ Accepts }
+        use pred.{ accepts, matches }
 
         @pub {
-            Accepts,
             spec-pred, spec-pred as pred, matching, named,
             regex-spec, one-of-spec, in-range-spec,
             spec-and, spec-all, spec-or,

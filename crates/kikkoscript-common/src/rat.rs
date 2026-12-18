@@ -165,6 +165,31 @@ impl Rat {
             .ok_or("Arithmetic overflow constructing Rat from decimal literal")
     }
 
+    /// Parses an exact rational string in either decimal/integer form
+    /// (`"0.1"`, `"19.99"`, `"-3.25"`, `"42"`) or fraction form
+    /// (`"1/3"`, `"-7/4"`, `"6/-8"`) with zero floating-point rounding error.
+    pub fn parse_str(raw: &str) -> Result<Self, &'static str> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("Empty rational literal");
+        }
+        if let Some((num_s, den_s)) = s.split_once('/') {
+            if num_s.is_empty() || den_s.is_empty() {
+                return Err("Invalid rational fraction literal");
+            }
+            let num: i128 = num_s.parse().map_err(|_| "Invalid rational numerator")?;
+            if den_s.starts_with('-') {
+                let den: i128 = den_s.parse().map_err(|_| "Invalid rational denominator")?;
+                Self::new(num, den)
+            } else {
+                let den: u128 = den_s.parse().map_err(|_| "Invalid rational denominator")?;
+                Self::from_raw_parts(num, den)
+            }
+        } else {
+            Self::from_decimal_str(s)
+        }
+    }
+
     /// Numerator in lowest terms (carries the sign).
     #[inline]
     pub const fn num(self) -> i128 {
@@ -476,5 +501,21 @@ mod tests {
         assert!(a > b);
         assert!(Rat::new(-1, 2).unwrap() < Rat::new(-1, 3).unwrap());
         assert!(Rat::new(1, 0).is_err());
+
+        // Exact string parsing for decimals, integers, and fractions.
+        assert_eq!(Rat::parse_str("19.99"), Ok(Rat::new(1999, 100).unwrap()));
+        assert_eq!(Rat::parse_str("  -0.25  "), Ok(Rat::new(-1, 4).unwrap()));
+        assert_eq!(Rat::parse_str("+42"), Ok(Rat::from_int(42)));
+        assert_eq!(Rat::parse_str("-1/3"), Ok(Rat::new(-1, 3).unwrap()));
+        assert_eq!(Rat::parse_str("6/-8"), Ok(Rat::new(-3, 4).unwrap()));
+        assert_eq!(Rat::parse_str("0/7"), Ok(Rat::from_int(0)));
+        assert!(Rat::parse_str("").is_err());
+        assert!(Rat::parse_str("   ").is_err());
+        assert!(Rat::parse_str(".").is_err());
+        assert!(Rat::parse_str("1/0").is_err());
+        assert!(Rat::parse_str("1/2/3").is_err());
+        assert!(Rat::parse_str("1.2.3").is_err());
+        assert!(Rat::parse_str("1/").is_err());
+        assert!(Rat::parse_str("/2").is_err());
     }
 }

@@ -192,6 +192,7 @@ define_builtins! {
     FloatToInt => ("float-to-int", 1, Public),
     ParseInt => ("parse-int", 1, Public),
     ParseFloat => ("parse-float", 1, Public),
+    ParseRat => ("parse-rat", 1, Public),
     BitAnd => ("bit-and", 2, Public),
     BitOr => ("bit-or", 2, Public),
     BitXor => ("bit-xor", 2, Public),

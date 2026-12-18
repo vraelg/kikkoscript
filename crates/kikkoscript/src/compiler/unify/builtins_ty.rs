@@ -273,6 +273,10 @@ impl Unifier {
                 let res = self.result_ty(Ty::Float, Ty::String);
                 pure_fn(self, Ty::String, res)
             }
+            Builtin::ParseRat => {
+                let res = self.result_ty(Ty::Rat, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
             Builtin::BitAnd
             | Builtin::BitOr
             | Builtin::BitXor

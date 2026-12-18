@@ -42,7 +42,7 @@ enum RouteAction {
 }
 ```
 
-Use `eval_str_as::<T>`, `eval_file_as::<T>`, `call_fn_as::<A, R>`, and `call_method_as::<A, R>` to decode KikkoScript results directly into typed Rust structs and enums.
+Use `eval_str_as::<T>`, `eval_file_as::<T>`, `call_fn_as::<A, R>`, and `call_method_as::<A, R>` to decode KikkoScript results directly into typed Rust structs and enums. Note that trait-constrained polymorphic `.kk` functions carry a hidden static dictionary parameter; export a monomorphic wrapper (e.g. `f = (x :: Int) -> ...`) when calling from Rust via `call_fn` / `call_method` (otherwise `HostError::TypeMismatch` notes the closure dictionary mismatch). See [`examples/rust-adapter/`](../examples/rust-adapter/) for a complete standalone third-party crate built strictly on the public `kikkoscript-common`, `kikkoscript-derive`, and `kikkoscript` facades.
 
 ## 3. Exposing Rust Functions and Modules (`HostModule`)
 
@@ -88,7 +88,7 @@ let ok: bool = host
     .unwrap();
 ```
 
-Use `on_effect_signal(|req, restarts| ...)` when a Rust host handler needs to inspect active restarts (`&[String]`), invoke a script restart via `ResumeSignal::invoke_restart(name, arg)`, or signal a recoverable KikkoScript condition directly via `ResumeSignal::raise_condition(tag, payload)`. `on_effect_signal` statically validates effect arguments against `E::ty()` while keeping the return type polymorphic; `RaiseCondition` injects a dynamic `Condition` at the suspended effect call site (without modifying `E`'s static `can ...` row, so pure functions cannot trigger `on_effect_signal` or its `RaiseCondition`) and is guarded against unbounded condition/decline ping-pong loops up to `MAX_CONSECUTIVE_HOST_RAISES` even under unbudgeted `Host::new()`. Use `on_condition` and `on_warning` (with `RaisedEffect::condition_tag_and_payload`, `condition_tag`, `condition_payload_as`, `has_restart`, and `is_serious_condition`) for global condition/warning observers, and `#[inject(nominal = "Type-Name")]` when a plain or generic Rust struct or enum must bind to a nominal KikkoScript `opaque record` or `type` ADT across modules (transparent `record`s in KikkoScript expand structurally; use `opaque record` or `type` ADT for strict anti-forgery nominal identity).
+Use `on_effect_signal(|req, restarts| ...)` when a Rust host handler needs to inspect active restarts (`&[String]`), invoke a script restart via `ResumeSignal::invoke_restart(name, arg)`, or signal a recoverable KikkoScript condition directly via `ResumeSignal::raise_condition(tag, payload)`. `on_effect_signal` statically validates effect arguments against `E::ty()` while keeping the return type polymorphic; `RaiseCondition` injects a dynamic `Condition` at the suspended effect call site (without modifying `E`'s static `can ...` row, so pure functions cannot trigger `on_effect_signal` or its `RaiseCondition`) and is guarded against unbounded condition/decline ping-pong loops up to `MAX_CONSECUTIVE_HOST_RAISES` even under unbudgeted `Host::new()`. Use `on_condition` and `on_warning` (with `RaisedEffect::condition_tag_and_payload`, `condition_tag`, `condition_payload_as`, `has_restart`, and `is_serious_condition`) for global condition/warning observers, and `#[inject(nominal = "Type-Name")]` when a plain or generic Rust struct or enum must bind to a KikkoScript `record`, `opaque record`, or `type` ADT across modules (contract-free transparent `record`s unify with matching field rows; use `opaque record` or `type` ADT for strict anti-forgery nominal sealing, and note that non-opaque `record ... where ...` / `type ... where ...` contracts never unseal structurally).
 
 ## 5. Built-In Capability Builders
 
@@ -153,7 +153,7 @@ let outputs: Vec<i64> = host.par_call(&func, inputs).unwrap();
 let outputs2: Vec<i64> = host.par_call_with_threads(&func, vec![5, 6], 2).unwrap();
 ```
 
-Record every host effect yielded during execution (snapshotting mutable closure upvalues in both `EffectEvent.payload` and `EffectEvent.response`) into an `EffectTrace` and deterministically replay the script offline without touching real IO, network, or clocks:
+Record every host effect yielded during execution (snapshotting mutable closure upvalues in both `EffectEvent.payload` and `EffectEvent.response`) into an `EffectTrace` and deterministically replay the script offline without touching real IO, network, or clocks. Typed and bytecode/call variants (`eval_source_recorded_as`, `eval_str_recorded_as`, `run_bytecode_recorded[_as]`, `call_fn_recorded[_as]`, `call_method_recorded[_as]` paired with `replay_source_as`, `replay_str_as`, `replay_bytecode[_as]`, `replay_call_fn[_as]`, `replay_call_method[_as]`) enforce the same `expected_globals` and prelude validation as `run_bytecode`:
 
 ```rust
 use kikkoscript::{Host, Source};

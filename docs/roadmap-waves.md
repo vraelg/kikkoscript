@@ -4,10 +4,11 @@
 > standing invariants, and `/compact`-driven development loop protocol for
 > KikkoScript (`kk`, `kikkoscript`, `kikkoscript-common`, `kikkoscript-derive`).
 >
-> **Status Snapshot (refreshed after `4934868`)**:
+> **Status Snapshot (refreshed after Wave 7)**:
 > - **Group A (Waves 1–6)**: **Complete** (`234c6a0`, `476ccf1`, `a26f63b`, `5fc908c`, `a6fafec`, `136306d`, plus follow-ups `4e4f897` and `4934868`).
-> - **Active Frontier**: **Group B — Wave 7** (Real-World Downstream Dogfooding & FFI Friction), followed by Waves 8, 9, 10, and Group C (optional Wave 11 + Wave 12 Release Engineering).
-> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`), 0 Clippy warnings (`-D warnings`), 280 core integration + 65 core unit (57 `no_std`) + 17 CLI integration + 51 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 3 examples.
+> - **Group B Progress**: **Wave 7 Complete** (Real-World Downstream Dogfooding & FFI Friction; 4 consumer workloads + standalone `examples/rust-adapter/` crate + 9 root-cause seams fixed + 4-round adversarial audit `PASS` with `0C/0H/0M/0L`).
+> - **Active Frontier**: **Group B — Wave 8** (Diagnostics, deferred `~~`, `kk lsp`, `kk doc`, `kk fmt` & Editor UX), followed by Waves 9, 10, and Group C (optional Wave 11 + Wave 12 Release Engineering).
+> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 287 core integration + 65 core unit (57 `no_std`) + 17 CLI integration + 51 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
 
 ---
 
@@ -128,14 +129,14 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 Execute Waves 7–10 one wave per `/compact` batch; re-run targeted passes until dogfooding friction, diagnostics, fuzz budgets, adversarial audits, and benchmarks stabilize.
 
 ### Wave 7 (Circular Loop) — Real-World Downstream Dogfooding & FFI Friction
-- [ ] **Real consumer workloads**:
-  - Build/update realistic `kikko` NixOS policy & config evaluation scripts exercising Wave 1–6 features (`std.ii`, `std.spec`, `~`/`&`/`&&` Raku grammars, `trait Arith`, `std.stream`, `std.os.cmd`).
-  - Build a real `std.term` TUI utility (verified headlessly via `with-mock-term` and exercised over `std.stream` / `std.concurrency`).
-  - Build a standalone third-party Rust crate adapter test/fixture depending strictly on public `kikkoscript-common` + `kikkoscript-derive` + `kikkoscript` facades (exercising `#[derive(Inject)]`, `#[inject(nominal)]`, `HostModule`, `ResumeSignal::RaiseCondition`, `on_effect_signal`, and `EffectTrace` replay).
-  - Realize high-signal Stage-3 dogfooding experiments from `TODO.md` (e.g., streaming CSV ETL using `std.stream` + `trait Arith`, Rust-crate TOML/config bridge, or pure-`.kk` linter/analyzer).
-- [ ] **Ergonomics & seam audit (including Gate 6a watchlist)**:
-  - Log every ergonomic, typing, error-message, and FFI friction seam encountered across all four consumers and fix each root cause before closing Wave 7.
-  - Explicitly evaluate whether real consumer scripts repeatedly ask for `zip3`, `enumerate` / `zip-indexed`, or parenthesized operator sections (`(-)`/`(+)`), deciding strictly from measured dogfooding evidence.
+- [x] **Real consumer workloads**:
+  - Built realistic `kikko` NixOS fleet policy & firewall evaluator ([`examples/kikko-nixos-policy.kk`](../examples/kikko-nixos-policy.kk)) exercising Wave 1–6 features (`std.ii`, `std.spec`, `~`/`&`/`&&` Raku grammars, `trait Arith`, `std.stream`, `std.os.cmd`).
+  - Built a real multi-pane `std.term` fleet monitor TUI ([`examples/kikko-fleet-tui.kk`](../examples/kikko-fleet-tui.kk), Stage-3 Exp #2) verified headlessly via `with-mock-term` and Rust's `MockTermDriver` over `std.stream` + `std.concurrency`.
+  - Built a standalone third-party Rust crate adapter fixture ([`examples/rust-adapter/`](../examples/rust-adapter/), Stage-3 Exp #4) depending strictly on public `kikkoscript-common` + `kikkoscript-derive` + `kikkoscript` facades (`#[derive(Inject)]`, `#[inject(nominal)]`, `HostModule`, `ResumeSignal::RaiseCondition`, `on_effect_signal`, `EffectTrace` replay, `HostBytecode`, `eval_str_async_as`).
+  - Realized both Stage-3 Exp #12 ([`examples/streaming-csv-etl.kk`](../examples/streaming-csv-etl.kk): streaming RFC 4180 CSV ETL + exact `Rat` ledger) and Stage-3 Exp #15 ([`examples/kk-linter.kk`](../examples/kk-linter.kk): pure-`.kk` static style & security linter).
+- [x] **Ergonomics & seam audit (including Gate 6a watchlist)**:
+  - Logged and fixed all 9 root-cause ergonomic, typing, error-message, and FFI seams in [`docs/logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md`](./logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md) (`parse-rat`, `std.grammar` `*-map` reducers, compound-type trait `No impl` diagnostics, `Host` bytecode/call record & replay APIs + `!use_prelude` guards + upvalue freezing, covariant closed-effect preservation & effect-row LUB joins, contract-safe `#[inject(nominal)]` on transparent records, `std.spec` `@pub use pred.{ Accepts }`, `enumerate`/`enumerate-from`, and `kikkoscript-derive` docstring sync), verified by a 4-round independent adversarial audit (`PASS`, `0C/0H/0M/0L`).
+  - Evaluated Gate 6a watchlist strictly from dogfooding evidence: added `enumerate` / `enumerate-from` to `prelude.kk`; rejected `zip3` (0 occurrences) and parenthesized operator sections `(-)` / `(+)` (0 occurrences; `trait Arith` covered every higher-order arithmetic case).
 
 ### Wave 8 (Circular Loop) — Diagnostics, `kk lsp`, `kk doc`, `kk fmt` & Editor UX
 - [ ] **20+ realistic buggy-script diagnostic pass**:
@@ -195,8 +196,9 @@ Execute remaining waves in bounded single-wave batches separated by `/compact` s
    - [x] Batch 2: Wave 2 (`476ccf1`) + Wave 3 (`a26f63b`)
    - [x] Batch 3: Gate 4a + Wave 4 (`5fc908c`) + Wave 5 (`a6fafec`)
    - [x] Batch 4: Gate 6a + Wave 6 Gate 6b (`136306d`, `4e4f897`, `4934868`)
-2. **Next — Batch 5 (Wave 7)**: `/compact` -> `/goal Wave 7` (Dogfooding & FFI Friction). Tick checkboxes, commit locally, review logged ergonomic seams.
-3. **Batch 6 (Wave 8)**: `/compact` -> `/goal Wave 8` (Diagnostics, deferred `~~`, `kk lsp`, `kk doc`, `kk fmt`, editor lockstep). Tick checkboxes, commit locally.
+2. **Completed — Batch 5 (Wave 7)**:
+   - [x] Batch 5: Wave 7 (Real-World Downstream Dogfooding & FFI Friction — 4 consumer workloads, standalone `examples/rust-adapter/`, 9 root-cause seams fixed, Gate 6a watchlist decided, 4-round adversarial audit `PASS`).
+3. **Next — Batch 6 (Wave 8)**: `/compact` -> `/goal Wave 8` (Diagnostics, deferred `~~`, `kk lsp`, `kk doc`, `kk fmt`, editor lockstep). Tick checkboxes, commit locally.
 4. **Batch 7 (Wave 9)**: `/compact` -> `/goal Wave 9` (Fuzzing, 4 differential oracles, Security & Rust Critic re-audit panels). Tick checkboxes, commit locally.
 5. **Batch 8 (Wave 10)**: `/compact` -> `/goal Wave 10` (Flamegraph & `vm_bench.rs`-driven optimization). Tick checkboxes, commit locally.
 6. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.

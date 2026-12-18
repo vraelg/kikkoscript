@@ -6,7 +6,7 @@ members = [
     "crates/kikkoscript",
     "crates/kikkoscript-cli",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "examples/rust-adapter"]
 
 [workspace.package]
 version = "0.1.0"

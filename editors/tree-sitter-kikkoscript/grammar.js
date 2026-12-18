@@ -148,7 +148,7 @@ module.exports = grammar({
           optional(choice('proto', 'multi')),
           choice('token', 'rule', 'regex'),
           repeat($.grammar_adverb),
-          $.identifier,
+          choice($.identifier, $.label),
           optional($.grammar_sym),
           $.grammar_rule_body,
         ),
@@ -655,17 +655,32 @@ module.exports = grammar({
       /[0-9][0-9_]*/,
     )),
 
-    multiline_string: $ => seq(
-      '"""',
-      repeat(choice(
-        $.string_interpolation,
-        /\\./,
-        /[^"\\$]+/,
-        /"[^"]/,
-        /""[^"]/,
-        /\$[^{"]/,
-      )),
-      '"""',
+    multiline_string: $ => choice(
+      seq(
+        '""""',
+        repeat(choice(
+          $.string_interpolation,
+          /\\./,
+          /[^"\\$]+/,
+          /"[^"]/,
+          /""[^"]/,
+          /"""[^"]/,
+          /\$[^{"]/,
+        )),
+        '""""',
+      ),
+      seq(
+        '"""',
+        repeat(choice(
+          $.string_interpolation,
+          /\\./,
+          /[^"\\$]+/,
+          /"[^"]/,
+          /""[^"]/,
+          /\$[^{"]/,
+        )),
+        '"""',
+      ),
     ),
 
     string: $ => seq(
@@ -684,10 +699,17 @@ module.exports = grammar({
       seq('${', $._expression, '}'),
     ),
 
-    multiline_single_string: _ => token(seq(
-      "'''",
-      repeat(choice(/[^']+/, /'[^']/, /''[^']/)),
-      "'''",
+    multiline_single_string: _ => token(choice(
+      seq(
+        "''''",
+        repeat(choice(/[^']+/, /'[^']/, /''[^']/, /'''[^']/)),
+        "''''",
+      ),
+      seq(
+        "'''",
+        repeat(choice(/[^']+/, /'[^']/, /''[^']/)),
+        "'''",
+      ),
     )),
 
     single_string: _ => token(seq("'", repeat(choice(/\\./, /[^'\\]/)), "'")),

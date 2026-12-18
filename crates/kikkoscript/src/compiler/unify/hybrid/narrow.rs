@@ -265,9 +265,10 @@ impl Unifier {
                         return match (then_out, else_out) {
                             (Some(t), Some(e)) => {
                                 if expected.is_none() {
-                                    self.unify(&t, &e, span)?;
+                                    self.join_effect_types(&t, &e, span)
+                                } else {
+                                    Ok(t)
                                 }
-                                Ok(t)
                             }
                             (Some(t), None) => Ok(t),
                             (None, Some(e)) => Ok(e),
@@ -345,9 +346,10 @@ impl Unifier {
                             return match (then_out, else_out) {
                                 (Some(t), Some(e)) => {
                                     if expected.is_none() {
-                                        self.unify(&t, &e, span)?;
+                                        self.join_effect_types(&t, &e, span)
+                                    } else {
+                                        Ok(t)
                                     }
-                                    Ok(t)
                                 }
                                 (Some(t), None) => Ok(t),
                                 (None, Some(e)) => Ok(e),
@@ -396,7 +398,7 @@ impl Unifier {
             let then_ty = then_res?;
             let else_ty = else_res?;
             if expected.is_none() {
-                self.unify(&then_ty, &else_ty, span)?;
+                return self.join_effect_types(&then_ty, &else_ty, span);
             }
             return Ok(then_ty);
         }
@@ -408,8 +410,7 @@ impl Unifier {
         } else {
             let then_ty = self.infer(then_b, eff)?;
             let else_ty = self.infer(else_b, eff)?;
-            self.unify(&then_ty, &else_ty, span)?;
-            Ok(then_ty)
+            self.join_effect_types(&then_ty, &else_ty, span)
         }
     }
 
@@ -427,10 +428,7 @@ impl Unifier {
     ) -> Result<Ty, Syntax> {
         let initial_resolved: Vec<Ty> = scrut_members.iter().map(|m| self.resolve_ty(m)).collect();
         let mut remaining = scrut_members;
-        let result_ty = match expected {
-            Some(exp) => exp.clone(),
-            None => self.fresh_ty_var(VarKind::Any),
-        };
+        let mut result_ty: Option<Ty> = expected.cloned();
 
         let mut guard_kinds: Vec<ArmGuardKind> = Vec::with_capacity(arms.len());
         let mut covered_arm_indices: Vec<usize> = Vec::new();
@@ -503,7 +501,12 @@ impl Unifier {
                         }
                         let body_ty = body_res?;
                         if expected.is_none() {
-                            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            result_ty = Some(match result_ty.take() {
+                                Some(prev) => {
+                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                }
+                                None => body_ty,
+                            });
                         }
                         let resolved_matched: Vec<Ty> =
                             cur_matched.iter().map(|m| self.resolve_ty(m)).collect();
@@ -537,7 +540,12 @@ impl Unifier {
                             None => self.infer(&arm.body, eff)?,
                         };
                         if expected.is_none() {
-                            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            result_ty = Some(match result_ty.take() {
+                                Some(prev) => {
+                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                }
+                                None => body_ty,
+                            });
                         }
                         guard_kinds.push(ArmGuardKind::Normal);
                         covered_arm_indices.push(arm_idx);
@@ -561,7 +569,12 @@ impl Unifier {
                         }
                         let body_ty = body_res?;
                         if expected.is_none() {
-                            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            result_ty = Some(match result_ty.take() {
+                                Some(prev) => {
+                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                }
+                                None => body_ty,
+                            });
                         }
                         guard_kinds.push(ArmGuardKind::Normal);
                         covered_arm_indices.push(arm_idx);
@@ -627,7 +640,10 @@ impl Unifier {
             }
             let body_ty = arm_res?;
             if expected.is_none() {
-                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                result_ty = Some(match result_ty.take() {
+                    Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
+                    None => body_ty,
+                });
             }
 
             let arm_kind = if let Some(opaque_ms) = matched_opaque_named {
@@ -669,7 +685,7 @@ impl Unifier {
             &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
         )?;
 
-        Ok(result_ty)
+        Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
     }
 
     fn recompute_remaining_union(
@@ -914,10 +930,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<Ty, Syntax> {
         let mut remaining = self.resolve_ty(&scrut_ty);
-        let result_ty = match expected {
-            Some(exp) => exp.clone(),
-            None => self.fresh_ty_var(VarKind::Any),
-        };
+        let mut result_ty: Option<Ty> = expected.cloned();
         let in_inter = self.trackers.intersection_arm_ctx.is_some();
         let mut inter_inferred_outputs: Vec<Ty> = Vec::new();
         let mut covered_structural: Vec<usize> = Vec::new();
@@ -992,7 +1005,12 @@ impl Unifier {
                             if in_inter {
                                 inter_inferred_outputs.push(body_ty);
                             } else {
-                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                                result_ty = Some(match result_ty.take() {
+                                    Some(prev) => {
+                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                    }
+                                    None => body_ty,
+                                });
                             }
                         }
                         if is_pure {
@@ -1054,7 +1072,12 @@ impl Unifier {
                             if in_inter {
                                 inter_inferred_outputs.push(body_ty);
                             } else {
-                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                                result_ty = Some(match result_ty.take() {
+                                    Some(prev) => {
+                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                    }
+                                    None => body_ty,
+                                });
                             }
                         }
                         remaining = Ty::subtract(&remaining, &matched);
@@ -1089,7 +1112,12 @@ impl Unifier {
                             if in_inter {
                                 inter_inferred_outputs.push(body_ty);
                             } else {
-                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                                result_ty = Some(match result_ty.take() {
+                                    Some(prev) => {
+                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                    }
+                                    None => body_ty,
+                                });
                             }
                         }
                         remaining = Ty::Never;
@@ -1127,7 +1155,12 @@ impl Unifier {
                             if in_inter {
                                 inter_inferred_outputs.push(body_ty);
                             } else {
-                                self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                                result_ty = Some(match result_ty.take() {
+                                    Some(prev) => {
+                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                    }
+                                    None => body_ty,
+                                });
                             }
                         }
                         remaining = Ty::Never;
@@ -1177,7 +1210,10 @@ impl Unifier {
                     if in_inter {
                         inter_inferred_outputs.push(body_ty);
                     } else {
-                        self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                        result_ty = Some(match result_ty.take() {
+                            Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
+                            None => body_ty,
+                        });
                     }
                 }
                 if arm.guard.is_none() {
@@ -1248,7 +1284,12 @@ impl Unifier {
                         if in_inter {
                             inter_inferred_outputs.push(body_ty);
                         } else {
-                            self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                            result_ty = Some(match result_ty.take() {
+                                Some(prev) => {
+                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
+                                }
+                                None => body_ty,
+                            });
                         }
                     }
                     if arm.guard.is_none() {
@@ -1320,7 +1361,10 @@ impl Unifier {
                 if in_inter {
                     inter_inferred_outputs.push(body_ty);
                 } else {
-                    self.unify(&result_ty, &body_ty, &arm.body.span)?;
+                    result_ty = Some(match result_ty.take() {
+                        Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
+                        None => body_ty,
+                    });
                 }
             }
             if arm.guard.is_none() {
@@ -1400,7 +1444,7 @@ impl Unifier {
                 Ty::union(resolved)
             });
         }
-        Ok(result_ty)
+        Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
     }
 
     /// Sound, type-aware irrefutability check: returns `true` only when `pat` is

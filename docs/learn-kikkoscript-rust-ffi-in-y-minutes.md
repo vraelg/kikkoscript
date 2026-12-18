@@ -43,7 +43,7 @@ kikkoscript = { version = "0.1", optional = true }
 
 - Named Rust struct fields automatically map from `snake_case` to KikkoScript `kebab-case` (`max_retries` <-> `max-retries`), with `#[inject(rename = "...")]` overrides.
 - Rust enums map to nominal KikkoScript `Title-Kebab` labels (`#[inject(name = "Rate-Limited")]`) and bridge automatically into declared non-opaque KikkoScript `type` ADTs with exact constructor-set verification.
-- Add `#[inject(nominal = "Title-Kebab")]` on a struct or enum to enforce strict nominal KikkoScript type identity (`Ty::Named`) instead of structural field/variant matching.
+- Add `#[inject(nominal = "Title-Kebab")]` on a struct or enum to bind its static `Inject::ty()` to a KikkoScript `record`, `opaque record`, or `type` ADT (`Ty::Named`) instead of a structural row (use `opaque record` or `type` ADT for strict anti-forgery nominal sealing; non-opaque `where`-contracted types never unseal structurally).
 - Data-only crates depending solely on `kikkoscript-common` point the derive macro at it via `#[inject(crate = ::kikkoscript_common)]`.
 
 ```rust
@@ -470,19 +470,22 @@ pub fn production_pipeline(script: &str) -> Result<(Vec<i64>, EffectTrace), Host
     let bytes = compiled.to_bytes().expect("encode .kkb v2");
     let verified = HostBytecode::from_bytes_untrusted(&bytes).expect("verify .kkb v2");
 
-    // 3. Execute once while recording every effect and condition restart into `EffectTrace`.
-    let (exported_fn, trace) = host.eval_source_recorded(Source::source(script))?;
+    // 3. Execute precompiled bytecode or module methods while recording every
+    //    effect and condition restart into `EffectTrace` (`eval_source_recorded[_as]`,
+    //    `run_bytecode_recorded[_as]`, `call_fn_recorded[_as]`, `call_method_recorded[_as]`).
+    let (exported_fn, trace) = host.run_bytecode_recorded(verified.clone())?;
 
     // 4. Fan out pure KikkoScript closures across bounded worker threads (`par_call`),
-    //    or invoke repeatedly on the same host via `call_fn_as` / `call_method_as`.
+    //    or invoke repeatedly on the same host via `call_fn_as` / `call_method_as`
+    //    (export monomorphic `.kk` wrappers for trait-constrained functions).
     let outputs: Vec<i64> = host.par_call(&exported_fn, vec![1i64, 2, 3, 4])?;
 
-    // 5. Deterministically replay the recorded trace offline on a sealed zero-cap host.
+    // 5. Deterministically replay the recorded trace offline on a sealed zero-cap host
+    //    via `replay_source[_as]`, `replay_bytecode[_as]`, or `replay_call_*[_as]`.
     let offline = Host::new()
         .with_compile_config(compile_cfg)
         .with_sandbox_config(sandbox_cfg);
-    let _replayed = offline.replay_source(Source::source(script), &trace)?;
-    let _ = verified;
+    let _replayed = offline.replay_bytecode(verified, &trace)?;
 
     Ok((outputs, trace))
 }

@@ -83,6 +83,11 @@ impl Unifier {
             }
             (None, Some(v2)) => {
                 if only1.is_empty() {
+                    if let Some((min_id, ref mut cands)) = self.effects.closed_eff_candidates {
+                        if v2.0 >= min_id {
+                            cands.push(v2);
+                        }
+                    }
                     Ok(())
                 } else {
                     let v2_lvl = self.row_level(v2);
@@ -93,6 +98,11 @@ impl Unifier {
                         v2,
                         RowVarState::LinkEffect(EffectRow::from_tags(only1, Some(fresh_id))),
                     );
+                    if let Some((min_id, ref mut cands)) = self.effects.closed_eff_candidates {
+                        if v2.0 >= min_id {
+                            cands.push(fresh_id);
+                        }
+                    }
                     Ok(())
                 }
             }
@@ -106,8 +116,229 @@ impl Unifier {
                 );
                 Ok(())
             }
+            (Some(v1), Some(v2)) if v1 == v2 && only1.is_empty() => {
+                // `tags1 ∪ v ⊆ tags2 ∪ v` holds for every instantiation of `v`
+                // whenever `tags1 ⊆ tags2` (`only1` is empty). Avoid collapsing
+                // subtyping into row equality, which would trigger a spurious
+                // `Infinite effect row cycle` when a monomorphic callback or
+                // scope handle is invoked both outside and inside an effect
+                // handler (`handle`, `run-state`, `with-mock-term`, etc.).
+                Ok(())
+            }
             (Some(_), Some(_)) => self.unify_effect_row(e1, e2, span),
         }
+    }
+
+    /// Joins two effect rows covariantly (`e1 ⊔ e2`), widening closed/narrower
+    /// rows to their normalized union without mutating open row tails or
+    /// unrelated base types.
+    fn join_effect_rows(
+        &mut self,
+        e1: &EffectRow,
+        e2: &EffectRow,
+        span: &Span,
+    ) -> Result<EffectRow, Syntax> {
+        let (tags1, tail1) = self.flatten_effect_row(e1);
+        let (tags2, tail2) = self.flatten_effect_row(e2);
+        let mut union_tags = tags1;
+        union_tags.extend(tags2);
+        crate::common::EffectTag::normalize_set(&mut union_tags);
+        match (tail1, tail2) {
+            (None, None) => Ok(EffectRow::from_tags(union_tags, None)),
+            (None, Some(v2)) => Ok(EffectRow::from_tags(union_tags, Some(v2))),
+            (Some(v1), None) => Ok(EffectRow::from_tags(union_tags, Some(v1))),
+            (Some(v1), Some(v2)) if v1 == v2 => Ok(EffectRow::from_tags(union_tags, Some(v1))),
+            (Some(_), Some(_)) => {
+                self.unify_effect_row(e1, e2, span)?;
+                Ok(e1.clone())
+            }
+        }
+    }
+
+    /// Joins two branch/element types (`if`, `match`, list literals), permitting
+    /// covariant effect-row widening between structurally identical function
+    /// types while preserving strict Hybrid B rejection of distinct base types
+    /// (zero implicit union widening).
+    pub(in crate::compiler::unify) fn join_effect_types(
+        &mut self,
+        a: &Ty,
+        b: &Ty,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        if self.ty_needs_bidirectional(a) || self.ty_needs_bidirectional(b) {
+            let join_mark = self.begin_trail();
+            if let Ok(joined) = self.join_effect_types_inner(a, b, span, 0) {
+                self.commit_trail(join_mark);
+                return Ok(joined);
+            }
+            self.rollback_trail(join_mark);
+        }
+        self.unify(a, b, span)?;
+        Ok(a.clone())
+    }
+
+    fn join_effect_types_inner(
+        &mut self,
+        a: &Ty,
+        b: &Ty,
+        span: &Span,
+        depth: usize,
+    ) -> Result<Ty, Syntax> {
+        if depth > 64 {
+            self.unify(a, b, span)?;
+            return Ok(a.clone());
+        }
+        let pa = self.prune_ty(a);
+        let pb = self.prune_ty(b);
+        match (pa, pb) {
+            (
+                Ty::Function {
+                    arg: a1,
+                    ret: r1,
+                    effect: e1,
+                },
+                Ty::Function {
+                    arg: a2,
+                    ret: r2,
+                    effect: e2,
+                },
+            ) => {
+                self.unify(&a1, &a2, span)?;
+                let ret = self.join_effect_types_inner(&r1, &r2, span, depth + 1)?;
+                let effect = self.join_effect_rows(&e1, &e2, span)?;
+                Ok(Ty::Function {
+                    arg: a1,
+                    ret: Box::new(ret),
+                    effect,
+                })
+            }
+            (
+                Ty::Function {
+                    arg,
+                    ret,
+                    effect,
+                },
+                Ty::Var(tv),
+            )
+            | (
+                Ty::Var(tv),
+                Ty::Function {
+                    arg,
+                    ret,
+                    effect,
+                },
+            ) => {
+                let (tags, tail) = self.flatten_effect_row(&effect);
+                if tail.is_none() {
+                    let fresh_v = self.fresh_effect_row_var();
+                    let ret_var = self.fresh_ty_var(crate::common::VarKind::Any);
+                    let var_fn = Ty::Function {
+                        arg: arg.clone(),
+                        ret: Box::new(ret_var.clone()),
+                        effect: EffectRow::Var(fresh_v),
+                    };
+                    self.unify(&Ty::Var(tv), &var_fn, span)?;
+                    let joined_ret = self.join_effect_types_inner(&ret, &ret_var, span, depth + 1)?;
+                    Ok(Ty::Function {
+                        arg,
+                        ret: Box::new(joined_ret),
+                        effect: EffectRow::from_tags(tags, Some(fresh_v)),
+                    })
+                } else {
+                    let fn_ty = Ty::Function { arg, ret, effect };
+                    self.unify(&Ty::Var(tv), &fn_ty, span)?;
+                    Ok(fn_ty)
+                }
+            }
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                let mut out = Vec::with_capacity(xs.len());
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    out.push(self.join_effect_types_inner(x, y, span, depth + 1)?);
+                }
+                Ok(Ty::Tuple(out))
+            }
+            (Ty::List(x), Ty::List(y)) => Ok(Ty::List(Box::new(
+                self.join_effect_types_inner(&x, &y, span, depth + 1)?,
+            ))),
+            (Ty::Set(x), Ty::Set(y)) => Ok(Ty::Set(Box::new(
+                self.join_effect_types_inner(&x, &y, span, depth + 1)?,
+            ))),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                self.unify(&k1, &k2, span)?;
+                let v = self.join_effect_types_inner(&v1, &v2, span, depth + 1)?;
+                Ok(Ty::Map(k1, Box::new(v)))
+            }
+            (Ty::Record(r1), Ty::Record(r2)) => {
+                let (f1, t1) = self.flatten_field_row(&r1);
+                let (f2, t2) = self.flatten_field_row(&r2);
+                if t1.is_none() && t2.is_none() && f1.len() == f2.len()
+                    && f1.keys().all(|k| f2.contains_key(k))
+                {
+                    let mut out = BTreeMap::new();
+                    for (k, v1) in &f1 {
+                        let v2 = &f2[k];
+                        out.insert(k.clone(), self.join_effect_types_inner(v1, v2, span, depth + 1)?);
+                    }
+                    Ok(Ty::Record(FieldRow::from_fields(out, None)))
+                } else {
+                    self.unify(&Ty::Record(r1), &Ty::Record(r2), span)?;
+                    Ok(a.clone())
+                }
+            }
+            (pa, pb) => {
+                self.unify(&pa, &pb, span)?;
+                Ok(pa)
+            }
+        }
+    }
+
+    /// Replaces closed effect rows in strictly covariant positions of an
+    /// unannotated `mut` binding's initial type with fresh open effect row
+    /// variables (preserving all explicit tags) so subsequent `:=` reassignments
+    /// to wider-effect functions typecheck while keeping closed-pure calls sound.
+    pub(in crate::compiler::unify) fn open_covariant_closed_effects(&mut self, ty: &Ty) -> Ty {
+        fn walk(u: &mut Unifier, ty: &Ty, depth: usize) -> Ty {
+            if depth > 64 {
+                return ty.clone();
+            }
+            match u.prune_ty(ty) {
+                Ty::Function { arg, ret, effect } => {
+                    let (tags, tail) = u.flatten_effect_row(&effect);
+                    let opened_eff = if tail.is_none() {
+                        let fresh = u.fresh_effect_row_var();
+                        EffectRow::from_tags(tags, Some(fresh))
+                    } else {
+                        effect
+                    };
+                    let opened_ret = walk(u, &ret, depth + 1);
+                    Ty::Function {
+                        arg,
+                        ret: Box::new(opened_ret),
+                        effect: opened_eff,
+                    }
+                }
+                Ty::Tuple(xs) => {
+                    Ty::Tuple(xs.iter().map(|x| walk(u, x, depth + 1)).collect())
+                }
+                Ty::List(e) => Ty::List(Box::new(walk(u, &e, depth + 1))),
+                Ty::Set(e) => Ty::Set(Box::new(walk(u, &e, depth + 1))),
+                Ty::Map(k, v) => Ty::Map(k, Box::new(walk(u, &v, depth + 1))),
+                Ty::Record(r) => {
+                    let (fields, tail) = u.flatten_field_row(&r);
+                    if tail.is_none() {
+                        let mapped = fields
+                            .into_iter()
+                            .map(|(k, v)| (k, walk(u, &v, depth + 1)))
+                            .collect();
+                        Ty::Record(FieldRow::from_fields(mapped, None))
+                    } else {
+                        Ty::Record(r)
+                    }
+                }
+                other => other,
+            }
+        }
+        walk(self, ty, 0)
     }
 
     pub(super) fn ty_matches_pred(&self, ty: &Ty, pred: TypePred) -> bool {

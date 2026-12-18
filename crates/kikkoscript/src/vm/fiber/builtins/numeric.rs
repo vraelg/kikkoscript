@@ -273,6 +273,17 @@ impl Fiber {
                     Err(e) => Ok(Data::label("Err", Data::string(e.to_string()))),
                 }
             }
+            Builtin::ParseRat => {
+                let s = expect_str_ref(span, &arg, "parse-rat")?;
+                self.charge_work_steps(s.len())?;
+                match crate::common::Rat::parse_str(s) {
+                    Ok(r) => {
+                        self.charge_bytes(core::mem::size_of::<Rat>())?;
+                        Ok(Data::label("Ok", Data::rat(r)))
+                    }
+                    Err(msg) => Ok(Data::label("Err", Data::string(msg))),
+                }
+            }
             Builtin::BitAnd => {
                 let (a, b) = expect_tuple2(span, arg, "bit-and")?;
                 Ok(Data::Integer(expect_int(span, a, "bit-and")? & expect_int(span, b, "bit-and")?))

@@ -177,6 +177,7 @@ impl Fiber {
             | Builtin::IntToFloat
             | Builtin::ParseInt
             | Builtin::ParseFloat
+            | Builtin::ParseRat
             | Builtin::BitAnd
             | Builtin::BitOr
             | Builtin::BitXor

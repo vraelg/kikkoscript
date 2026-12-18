@@ -720,6 +720,21 @@ range = start stop -> do
     go (start, [])
 end
 
+;;; Pairs each element of `coll` with its integer index starting from `start`
+;;; (`enumerate-from 1 ["a", "b"] == [(1, "a"), (2, "b")]`) in a single O(N) pass.
+enumerate-from = start coll -> do
+    go = (idx, acc, remaining) -> match remaining do
+        | [] -> acc
+        | [item] -> [..acc, (idx, item)]
+        | [item, ..tail-items] -> go (idx + 1, [..acc, (idx, item)], tail-items)
+    end
+    go (start, [], coll)
+end
+
+;;; Pairs each element of `coll` with its 0-based integer index
+;;; (`enumerate ["a", "b"] == [(0, "a"), (1, "b")]`) in a single O(N) pass.
+enumerate = coll -> enumerate-from 0 coll
+
 ;;; Pairs corresponding elements of `left` and `right`, stopping at the shorter list.
 ;;; Takes arguments in positional `(left, right)` order; in `|>` pipelines where the
 ;;; piped value is the left list, write `xs |> flip zip ys`.

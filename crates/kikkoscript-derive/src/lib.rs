@@ -70,7 +70,8 @@ pub(crate) fn spanned_punct(ch: char, spacing: Spacing, span: Span) -> TokenTree
 ///   - Unit variants (`Red`) -> `Red` (`Data::label("Red", Data::Unit)`)
 ///   - Newtype variants (`Circle(r)`) -> `Circle r`
 ///   - Multi-field tuple variants (`Point(x, y)`) -> `Point (x, y)`
-///   - Named-field variants (`Rect { width, height }`) -> `Rect { width = w, height = h }`
+///   - Named-field variants (`Rect { width, height }`) -> `Data::label("Rect", Data::record(...))`
+///     (constructed in KikkoScript with a declared record payload such as `Rect (Rect-Dims { width = w, height = h })`)
 ///   - Use `#[inject(name = "Not-Found")]` on a variant for explicit Title-Kebab tags
 ///     (deserialization automatically accepts both `PascalCase` and `Title-Kebab`).
 /// - Use `#[inject(nominal = "Title-Kebab")]` on a struct or enum to bind its

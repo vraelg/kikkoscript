@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    decls::{collect_sst_refs, is_non_expansive, pattern_has_mut},
+    decls::{collect_sst_refs, is_non_expansive, pattern_has_mut, pattern_sym_has_ann},
     infer_effects::single_pattern_sym,
     Unifier,
 };
@@ -129,22 +129,28 @@ impl Unifier {
                     let mut seen_tys: Vec<(Ty, Span)> = Vec::with_capacity(items.len());
                     for item in items {
                         let item_ty = self.infer(item, eff)?;
+                        if seen_tys.is_empty() {
+                            elem_ty = item_ty.clone();
+                            seen_tys.push((item_ty, item.span.clone()));
+                            continue;
+                        }
                         let mark = self.begin_trail();
-                        if self.unify(&elem_ty, &item_ty, &item.span).is_ok() {
+                        if let Ok(joined) = self.join_effect_types(&elem_ty, &item_ty, &item.span) {
                             self.commit_trail(mark);
+                            elem_ty = joined;
                             seen_tys.push((item_ty, item.span.clone()));
                         } else {
                             self.rollback_trail(mark);
                             let w_elem = self.widen_set_types_deep(&elem_ty);
                             let w_item = self.widen_set_types_deep(&item_ty);
                             if w_elem != self.prune_ty(&elem_ty) || w_item != self.prune_ty(&item_ty) {
-                                let widened_var = self.fresh_ty_var(VarKind::Any);
+                                let mut widened = w_elem;
                                 for (prev_ty, prev_sp) in &seen_tys {
                                     let w_prev = self.widen_set_types_deep(prev_ty);
-                                    self.unify(&widened_var, &w_prev, prev_sp)?;
+                                    widened = self.join_effect_types(&widened, &w_prev, prev_sp)?;
                                 }
-                                self.unify(&widened_var, &w_item, &item.span)?;
-                                elem_ty = widened_var;
+                                widened = self.join_effect_types(&widened, &w_item, &item.span)?;
+                                elem_ty = widened;
                                 seen_tys.push((item_ty, item.span.clone()));
                             } else {
                                 self.unify(&elem_ty, &item_ty, &item.span)?;
@@ -1191,7 +1197,13 @@ impl Unifier {
                         let ann_ty = self.resolve_type_expr(ann)?;
                         self.unify(&rhs_ty, &ann_ty, &ann.span)?;
                     }
-                    self.unify(&existing.ty, &rhs_ty, &pat.span)?;
+                    if self.ty_needs_bidirectional(&existing.ty)
+                        || self.ty_needs_bidirectional(&rhs_ty)
+                    {
+                        self.check_subtype(&rhs_ty, &existing.ty, &pat.span)?;
+                    } else {
+                        self.unify(&existing.ty, &rhs_ty, &pat.span)?;
+                    }
                 }
                 let mut checks = self
                     .scopes
@@ -1457,11 +1469,16 @@ impl Unifier {
                 scheme.trait_bounds = abstracted?;
                 self.scopes.env.insert(sym, scheme);
             } else {
-                self.clamp_levels(&final_ty, self.arena.level);
+                let stored_ty = if is_mut && ty_ann.is_none() {
+                    self.open_covariant_closed_effects(&final_ty)
+                } else {
+                    final_ty
+                };
+                self.clamp_levels(&stored_ty, self.arena.level);
                 let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
                 self.traits.given_dicts.truncate(prev_givens_len);
                 let _ = res?;
-                self.scopes.env.insert(sym, Scheme::mono(final_ty));
+                self.scopes.env.insert(sym, Scheme::mono(stored_ty));
             }
 
             if pat.span.source().is_builtin_std() {
@@ -1532,7 +1549,14 @@ impl Unifier {
                         }
                     }
                 } else {
-                    self.scopes.env.insert(sym, Scheme::mono(ty));
+                    let stored = if self.scopes.mutable_symbols.contains(&sym)
+                        && !pattern_sym_has_ann(&pat.item, sym)
+                    {
+                        self.open_covariant_closed_effects(&ty)
+                    } else {
+                        ty
+                    };
+                    self.scopes.env.insert(sym, Scheme::mono(stored));
                 }
             }
         }
@@ -2559,8 +2583,16 @@ impl Unifier {
             ));
         }
 
+        let ty_vars_before = self.arena.ty_vars.len();
+        let row_vars_before = self.arena.row_vars.len();
         let fun_ty = self.infer(fun, eff)?;
-        self.infer_call_applied(fun_ty, arg, eff, span)
+        self.infer_call_applied_with_floor(
+            fun_ty,
+            arg,
+            eff,
+            span,
+            Some((ty_vars_before, row_vars_before)),
+        )
     }
 
     pub(super) fn infer_call_applied(
@@ -2569,6 +2601,17 @@ impl Unifier {
         arg: &Spanned<SST>,
         eff: &EffectRow,
         span: &Span,
+    ) -> Result<Ty, Syntax> {
+        self.infer_call_applied_with_floor(fun_ty, arg, eff, span, None)
+    }
+
+    fn infer_call_applied_with_floor(
+        &mut self,
+        fun_ty: Ty,
+        arg: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+        vars_before: Option<(usize, usize)>,
     ) -> Result<Ty, Syntax> {
 
         // Castagna function intersection dispatch: `(A1 -> B1) & (A2 -> B2) & ...`
@@ -2599,7 +2642,7 @@ impl Unifier {
         }
 
         let arg_ty = self.infer(arg, eff)?;
-        self.infer_call_applied_with_arg(fun_ty, arg_ty, &arg.span, eff, span)
+        self.infer_call_applied_with_arg(fun_ty, arg_ty, &arg.span, eff, span, vars_before)
     }
 
     fn infer_call_applied_with_arg(
@@ -2609,6 +2652,7 @@ impl Unifier {
         arg_span: &Span,
         eff: &EffectRow,
         span: &Span,
+        vars_before: Option<(usize, usize)>,
     ) -> Result<Ty, Syntax> {
         // Direct algebraic effect invocation: `Ask x`
         if let Ty::EffectHandle {
@@ -2670,20 +2714,47 @@ impl Unifier {
         } = self.prune_ty(&fun_ty)
         {
             if self.ty_needs_bidirectional(&arg_ty) || self.ty_needs_bidirectional(&fn_arg) {
+                let prev_cands = vars_before.map(|(_, min_rv)| {
+                    self.effects.closed_eff_candidates.replace((min_rv, Vec::new()))
+                });
                 let mark = self.begin_trail();
-                if self.check_subtype(&arg_ty, &fn_arg, arg_span).is_ok() {
+                let sub_res = if self.check_subtype(&arg_ty, &fn_arg, arg_span).is_ok() {
                     self.commit_trail(mark);
+                    Ok(())
                 } else {
                     self.rollback_trail(mark);
+                    if let Some((_, ref mut cands)) = self.effects.closed_eff_candidates {
+                        cands.clear();
+                    }
                     // Sound subsumption fallback: `arg_ty <: widen_set_types_deep(arg_ty)`
                     // lets singleton-typed values pass cleanly to polymorphic HM callees
                     // like `assert-eq t-str True` without losing precision on exact calls.
                     let widened = self.widen_set_types_deep(&arg_ty);
                     if widened != arg_ty {
-                        self.check_subtype(&widened, &fn_arg, arg_span)?;
+                        self.check_subtype(&widened, &fn_arg, arg_span)
                     } else {
-                        self.check_subtype(&arg_ty, &fn_arg, arg_span)?;
+                        self.check_subtype(&arg_ty, &fn_arg, arg_span)
                     }
+                };
+                let collected = if let Some(prev) = prev_cands {
+                    let cur = core::mem::replace(&mut self.effects.closed_eff_candidates, prev);
+                    cur.map(|(_, cands)| cands).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                sub_res?;
+                if let (Some((ty_vars_before, row_vars_before)), false) =
+                    (vars_before, collected.is_empty())
+                {
+                    self.close_covariant_closed_effect_candidates(
+                        &collected,
+                        ty_vars_before,
+                        row_vars_before,
+                        &fn_ret,
+                        &fn_eff,
+                        &arg_ty,
+                        eff,
+                    );
                 }
             } else {
                 self.unify(&arg_ty, &fn_arg, arg_span)?;
@@ -2700,6 +2771,194 @@ impl Unifier {
         };
         self.unify(&fun_ty, &expected_fn, span)?;
         Ok(ret_ty)
+    }
+
+    /// Closes freshly instantiated effect-row tails collected while checking a
+    /// closed-effect argument (`arg_ty <: fn_arg`) whenever the tail remains
+    /// unbound, has not escaped into any pre-existing type/row variable,
+    /// `arg_ty`, `eff`, or pending trait constraints, and occurs strictly
+    /// covariantly in `(fn_ret, fn_eff)`.
+    #[allow(clippy::too_many_arguments)]
+    fn close_covariant_closed_effect_candidates(
+        &mut self,
+        candidates: &[crate::common::RowVarId],
+        ty_vars_before: usize,
+        row_vars_before: usize,
+        fn_ret: &Ty,
+        fn_eff: &EffectRow,
+        arg_ty: &Ty,
+        ambient_eff: &EffectRow,
+    ) {
+        fn ty_contains_eff_rv(
+            u: &Unifier,
+            ty: &Ty,
+            target: crate::common::RowVarId,
+            depth: usize,
+        ) -> bool {
+            if depth > 64 {
+                return true;
+            }
+            match u.prune_ty(ty) {
+                Ty::Function { arg, ret, effect } => {
+                    u.flatten_effect_row(&effect).1 == Some(target)
+                        || ty_contains_eff_rv(u, &arg, target, depth + 1)
+                        || ty_contains_eff_rv(u, &ret, target, depth + 1)
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                    xs.iter().any(|x| ty_contains_eff_rv(u, x, target, depth + 1))
+                }
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => {
+                    ty_contains_eff_rv(u, &e, target, depth + 1)
+                }
+                Ty::Map(k, v)
+                | Ty::EffectHandle {
+                    arg: k, ret: v, ..
+                } => {
+                    ty_contains_eff_rv(u, &k, target, depth + 1)
+                        || ty_contains_eff_rv(u, &v, target, depth + 1)
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let (fields, _) = u.flatten_field_row(&row);
+                    fields
+                        .values()
+                        .any(|ft| ty_contains_eff_rv(u, ft, target, depth + 1))
+                }
+                _ => false,
+            }
+        }
+
+        fn scan_polarity(
+            u: &Unifier,
+            ty: &Ty,
+            target: crate::common::RowVarId,
+            covariant: bool,
+            depth: usize,
+            pos: &mut bool,
+            non_cov: &mut bool,
+        ) {
+            if *non_cov {
+                return;
+            }
+            if depth > 64 {
+                *non_cov = true;
+                return;
+            }
+            match u.prune_ty(ty) {
+                Ty::Function { arg, ret, effect } => {
+                    if u.flatten_effect_row(&effect).1 == Some(target) {
+                        if covariant {
+                            *pos = true;
+                        } else {
+                            *non_cov = true;
+                            return;
+                        }
+                    }
+                    scan_polarity(u, &arg, target, !covariant, depth + 1, pos, non_cov);
+                    scan_polarity(u, &ret, target, covariant, depth + 1, pos, non_cov);
+                }
+                Ty::Neg(inner) => {
+                    scan_polarity(u, &inner, target, !covariant, depth + 1, pos, non_cov);
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    for x in &xs {
+                        scan_polarity(u, x, target, covariant, depth + 1, pos, non_cov);
+                    }
+                }
+                Ty::List(e) | Ty::Set(e) => {
+                    scan_polarity(u, &e, target, covariant, depth + 1, pos, non_cov);
+                }
+                Ty::Map(k, v) => {
+                    if ty_contains_eff_rv(u, &k, target, depth + 1) {
+                        *non_cov = true;
+                        return;
+                    }
+                    scan_polarity(u, &v, target, covariant, depth + 1, pos, non_cov);
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let (fields, _) = u.flatten_field_row(&row);
+                    for ft in fields.values() {
+                        scan_polarity(u, ft, target, covariant, depth + 1, pos, non_cov);
+                    }
+                }
+                Ty::Named(_, args) => {
+                    if args
+                        .iter()
+                        .any(|a| ty_contains_eff_rv(u, a, target, depth + 1))
+                    {
+                        *non_cov = true;
+                    }
+                }
+                Ty::EffectHandle { arg, ret, .. }
+                    if ty_contains_eff_rv(u, &arg, target, depth + 1)
+                        || ty_contains_eff_rv(u, &ret, target, depth + 1) =>
+                {
+                    *non_cov = true;
+                }
+                _ => {}
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for &rv in candidates {
+            if !seen.insert(rv) {
+                continue;
+            }
+            if !matches!(
+                self.arena.row_vars.get(rv.0),
+                Some(super::RowVarState::UnboundEffect { .. })
+            ) {
+                continue;
+            }
+            if self.flatten_effect_row(ambient_eff).1 == Some(rv) {
+                continue;
+            }
+            if ty_contains_eff_rv(self, arg_ty, rv, 0) {
+                continue;
+            }
+            let escaped_ty = (0..ty_vars_before.min(self.arena.ty_vars.len())).any(|i| {
+                matches!(
+                    self.arena.ty_vars.get(i),
+                    Some(super::TyVarState::Link(t)) if ty_contains_eff_rv(self, t, rv, 0)
+                )
+            });
+            if escaped_ty {
+                continue;
+            }
+            let escaped_row = (0..row_vars_before.min(self.arena.row_vars.len())).any(|i| {
+                match self.arena.row_vars.get(i) {
+                    Some(super::RowVarState::LinkEffect(er)) => {
+                        self.flatten_effect_row(er).1 == Some(rv)
+                    }
+                    Some(super::RowVarState::LinkField(fr)) => {
+                        let (fields, _) = self.flatten_field_row(fr);
+                        fields
+                            .values()
+                            .any(|ft| ty_contains_eff_rv(self, ft, rv, 0))
+                    }
+                    _ => false,
+                }
+            });
+            if escaped_row {
+                continue;
+            }
+            let in_wanted = self.traits.wanted_stack.iter().any(|frame| {
+                frame.iter().any(|wc| {
+                    wc.effect
+                        .as_ref()
+                        .is_some_and(|e| self.flatten_effect_row(e).1 == Some(rv))
+                        || ty_contains_eff_rv(self, &wc.ty, rv, 0)
+                })
+            });
+            if in_wanted {
+                continue;
+            }
+            let mut pos = self.flatten_effect_row(fn_eff).1 == Some(rv);
+            let mut non_cov = false;
+            scan_polarity(self, fn_ret, rv, true, 0, &mut pos, &mut non_cov);
+            if pos && !non_cov {
+                self.set_row_var(rv, super::RowVarState::LinkEffect(EffectRow::Empty));
+            }
+        }
     }
 
     pub(super) fn infer_binop(

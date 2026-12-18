@@ -30,6 +30,125 @@ use super::{
     EffectEvent, EffectTrace, Host, HostBytecode, HostError,
 };
 
+fn data_contains_builtin_std_effect(root: &Data) -> bool {
+    use alloc::collections::BTreeSet;
+    use crate::common::{
+        effect::{CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
+        sync::lock_unpoisoned,
+        Upvalue,
+    };
+
+    const MAX_SCAN_NODES: usize = 1_000_000;
+    let mut stack: Vec<Data> = vec![root.clone()];
+    let mut visited: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
+    let mut seen_lambdas: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_upvalues: BTreeSet<u64> = BTreeSet::new();
+    let mut seen_rec_groups: BTreeSet<u64> = BTreeSet::new();
+    let mut scanned = 0usize;
+
+    while let Some(d) = stack.pop() {
+        if let Some(id) = d.value_identity() {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
+        scanned += 1;
+        if scanned > MAX_SCAN_NODES {
+            return true;
+        }
+        match d {
+            Data::Effect(eff) => {
+                let id = eff.0;
+                if id.raw() < 100 && id != CONDITION_EFFECT_ID && id != WARNING_EFFECT_ID {
+                    return true;
+                }
+            }
+            Data::Lambda(inner) => {
+                if seen_lambdas.insert(Arc::as_ptr(&inner) as usize)
+                    && inner.contains_builtin_std_effect()
+                {
+                    return true;
+                }
+            }
+            Data::Closure(c) => {
+                if seen_lambdas.insert(Arc::as_ptr(&c.lambda) as usize)
+                    && c.lambda.contains_builtin_std_effect()
+                {
+                    return true;
+                }
+                for pa in &c.partial_args {
+                    stack.push(pa.clone());
+                }
+                for uv in &c.captures {
+                    match uv {
+                        Upvalue::Strong(cell) => {
+                            if seen_upvalues.insert(cell.id()) {
+                                if let Some(val) = uv.load() {
+                                    stack.push(val);
+                                }
+                            }
+                        }
+                        Upvalue::WeakGroup {
+                            group, group_id, ..
+                        } => {
+                            if seen_rec_groups.insert(*group_id) {
+                                if let Some(strong) = group.upgrade() {
+                                    let slots = lock_unpoisoned(&strong.slots).clone();
+                                    for item in slots.into_iter().flatten() {
+                                        stack.push(item);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for grp in &c.rec_groups {
+                    if seen_rec_groups.insert(grp.id()) {
+                        let slots = lock_unpoisoned(&grp.slots).clone();
+                        for item in slots.into_iter().flatten() {
+                            stack.push(item);
+                        }
+                    }
+                }
+            }
+            Data::Tuple(xs) => {
+                for x in xs.iter() {
+                    stack.push(x.clone());
+                }
+            }
+            Data::List(xs) => {
+                for x in xs.iter() {
+                    stack.push(x.clone());
+                }
+            }
+            Data::Record(rec) => {
+                for (_, v) in rec.iter() {
+                    stack.push(v.clone());
+                }
+            }
+            Data::Map(m) => {
+                for (k, v) in m.iter() {
+                    stack.push(k.clone());
+                    stack.push(v.clone());
+                }
+            }
+            Data::Set(s) => {
+                for x in s.iter() {
+                    stack.push(x.clone());
+                }
+            }
+            Data::Label(lbl) => stack.push(lbl.1.clone()),
+            Data::PartialBuiltin(pb) => {
+                for a in pb.args() {
+                    stack.push(a.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl<'a> Host<'a> {
     fn validate_global_names(&self) -> Result<(), HostError> {
         for name in self.globals.keys() {
@@ -53,10 +172,30 @@ impl<'a> Host<'a> {
                 vec![],
             )));
         }
+        if !self.compile.use_prelude
+            && (closure.lambda.contains_builtin_std_effect()
+                || ((!closure.captures.is_empty()
+                    || !closure.partial_args.is_empty()
+                    || !closure.rec_groups.is_empty())
+                    && data_contains_builtin_std_effect(&Data::Closure(Box::new(closure.clone())))))
+        {
+            return Err(HostError::Runtime(Trace::error(
+                "Security",
+                "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
+                vec![],
+            )));
+        }
         let mut remaining_steps = self.sandbox.step_budget;
         let mut remaining_mem = self.sandbox.memory_budget;
         let mut fiber = if pass_globals {
             if let Some(arg) = self.globals_arg() {
+                if !self.compile.use_prelude && data_contains_builtin_std_effect(&arg) {
+                    return Err(HostError::Runtime(Trace::error(
+                        "Security",
+                        "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
+                        vec![],
+                    )));
+                }
                 // Top-level compiled wrapper evaluates to `Data::Closure(fn)`
                 // taking `globals_arg`; run boot under the same sandbox budgets
                 // and debit whatever steps/bytes boot consumed from the main
@@ -215,10 +354,7 @@ impl<'a> Host<'a> {
         Ok(Closure::wrap(self.compile_module_bytecode(module)?.lambda))
     }
 
-    /// Executes pre-compiled immutable [`HostBytecode`] directly inside a fresh
-    /// sandboxed [`Fiber`], verifying the host's registered global bindings
-    /// match the globals the bytecode was compiled against.
-    pub fn run_bytecode(&mut self, bytecode: HostBytecode) -> Result<Data, HostError> {
+    pub(super) fn validate_bytecode(&self, bytecode: HostBytecode) -> Result<Closure, HostError> {
         let actual = self.global_names();
         if bytecode.expected_globals != actual {
             return Err(HostError::global_mismatch(
@@ -233,7 +369,37 @@ impl<'a> Host<'a> {
                 vec![],
             )));
         }
-        self.run_closure(Closure::wrap(bytecode.lambda))
+        Ok(Closure::wrap(bytecode.lambda))
+    }
+
+    /// Executes pre-compiled immutable [`HostBytecode`] directly inside a fresh
+    /// sandboxed [`Fiber`], verifying the host's registered global bindings
+    /// match the globals the bytecode was compiled against.
+    pub fn run_bytecode(&mut self, bytecode: HostBytecode) -> Result<Data, HostError> {
+        let closure = self.validate_bytecode(bytecode)?;
+        self.run_closure(closure)
+    }
+
+    /// Executes pre-compiled immutable [`HostBytecode`] while recording every
+    /// yielded effect, condition, warning, and host [`ResumeSignal`] into an
+    /// [`EffectTrace`], enforcing the same global-binding fingerprint and
+    /// prelude security checks as [`Host::run_bytecode`].
+    pub fn run_bytecode_recorded(
+        &mut self,
+        bytecode: HostBytecode,
+    ) -> Result<(Data, EffectTrace), HostError> {
+        let closure = self.validate_bytecode(bytecode)?;
+        self.run_closure_recorded(closure)
+    }
+
+    /// Typed convenience wrapper over [`Host::run_bytecode_recorded`] that
+    /// deserializes the result into `T: Inject`.
+    pub fn run_bytecode_recorded_as<T: Inject>(
+        &mut self,
+        bytecode: HostBytecode,
+    ) -> Result<(T, EffectTrace), HostError> {
+        let (data, trace) = self.run_bytecode_recorded(bytecode)?;
+        Ok((deserialize_as::<T>(data)?, trace))
     }
 
     /// Executes a pre-compiled [`Closure`] inside a fresh [`Fiber`] configured
@@ -256,11 +422,20 @@ impl<'a> Host<'a> {
         Ok((val, trace))
     }
 
-    /// Invokes a KikkoScript function value (`Closure`, `HostFn`, `Builtin`, or
-    /// bare `Label`) previously returned by a script with `arg`, reusing
-    /// all host effects, condition hooks, and sandbox guardrails without
-    /// recompiling the script.
-    pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
+    pub(super) fn build_call_fiber(
+        &self,
+        func: &Data,
+        arg: Data,
+    ) -> Result<Result<Fiber, Data>, HostError> {
+        if !self.compile.use_prelude
+            && (data_contains_builtin_std_effect(func) || data_contains_builtin_std_effect(&arg))
+        {
+            return Err(HostError::Runtime(Trace::error(
+                "Security",
+                "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
+                vec![],
+            )));
+        }
         match func {
             Data::Closure(c) => {
                 if let Err(err) = c
@@ -285,7 +460,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
-                self.run_fiber_inner(fiber, None)
+                Ok(Ok(fiber))
             }
             Data::Lambda(l) if l.captures.is_empty() => {
                 if let Err(err) = l.verify_callable_detailed(0) {
@@ -307,7 +482,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
-                self.run_fiber_inner(fiber, None)
+                Ok(Ok(fiber))
             }
             Data::Builtin(_)
             | Data::PartialBuiltin(_)
@@ -326,7 +501,7 @@ impl<'a> Host<'a> {
                 if let Some(ref tags) = self.ii_tags {
                     fiber = fiber.with_ii_tags(Arc::clone(tags));
                 }
-                self.run_fiber_inner(fiber, None)
+                Ok(Ok(fiber))
             }
             Data::Label(lbl) if matches!(lbl.1, Data::Unit) => {
                 if self.sandbox.step_budget == Some(0) {
@@ -346,12 +521,39 @@ impl<'a> Host<'a> {
                         )));
                     }
                 }
-                Ok(Data::label(lbl.0.clone(), arg))
+                Ok(Err(Data::label(lbl.0.clone(), arg)))
             }
             other => Err(HostError::type_mismatch(
                 "Function (Closure, HostFn, Builtin, or bare Label)",
                 other.clone(),
             )),
+        }
+    }
+
+    pub(super) fn lookup_method(exports: &Data, method_name: &str) -> Result<Data, HostError> {
+        match exports {
+            Data::Record(rec) => rec.get(method_name).cloned().ok_or_else(|| {
+                HostError::Runtime(Trace::error(
+                    "Field",
+                    &format!("Exported record has no function `{}`", method_name),
+                    vec![],
+                ))
+            }),
+            other => Err(HostError::type_mismatch(
+                "Record (module exports)",
+                other.clone(),
+            )),
+        }
+    }
+
+    /// Invokes a KikkoScript function value (`Closure`, `HostFn`, `Builtin`, or
+    /// bare `Label`) previously returned by a script with `arg`, reusing
+    /// all host effects, condition hooks, and sandbox guardrails without
+    /// recompiling the script.
+    pub fn call_fn(&mut self, func: &Data, arg: Data) -> Result<Data, HostError> {
+        match self.build_call_fiber(func, arg)? {
+            Ok(fiber) => self.run_fiber_inner(fiber, None),
+            Err(immediate) => Ok(immediate),
         }
     }
 
@@ -366,6 +568,36 @@ impl<'a> Host<'a> {
         deserialize_as::<R>(data)
     }
 
+    /// Invokes a KikkoScript function value while recording every yielded
+    /// effect, condition, warning, and host [`ResumeSignal`] into an
+    /// [`EffectTrace`] for deterministic offline replay via [`Host::replay_call_fn`].
+    ///
+    /// Note: if `func` captures mutable `mut` state that changes during live
+    /// execution, replay against a pre-call module snapshot or fresh instance so
+    /// replay starts from the same initial state.
+    pub fn call_fn_recorded(
+        &mut self,
+        func: &Data,
+        arg: Data,
+    ) -> Result<(Data, EffectTrace), HostError> {
+        let mut trace = EffectTrace::default();
+        let val = match self.build_call_fiber(func, arg)? {
+            Ok(fiber) => self.run_fiber_inner(fiber, Some(&mut trace))?,
+            Err(immediate) => immediate,
+        };
+        Ok((val, trace))
+    }
+
+    /// Typed convenience wrapper over [`Host::call_fn_recorded`].
+    pub fn call_fn_recorded_as<A: Inject, R: Inject>(
+        &mut self,
+        func: &Data,
+        arg: A,
+    ) -> Result<(R, EffectTrace), HostError> {
+        let (data, trace) = self.call_fn_recorded(func, A::serialize(arg))?;
+        Ok((deserialize_as::<R>(data)?, trace))
+    }
+
     /// Looks up exported function `method_name` on a KikkoScript module/record
     /// value and invokes it with `arg`.
     pub fn call_method(
@@ -374,21 +606,7 @@ impl<'a> Host<'a> {
         method_name: &str,
         arg: Data,
     ) -> Result<Data, HostError> {
-        let func = match exports {
-            Data::Record(rec) => rec.get(method_name).cloned().ok_or_else(|| {
-                HostError::Runtime(Trace::error(
-                    "Field",
-                    &format!("Exported record has no function `{}`", method_name),
-                    vec![],
-                ))
-            })?,
-            other => {
-                return Err(HostError::type_mismatch(
-                    "Record (module exports)",
-                    other.clone(),
-                ))
-            }
-        };
+        let func = Self::lookup_method(exports, method_name)?;
         self.call_fn(&func, arg)
     }
 
@@ -401,6 +619,29 @@ impl<'a> Host<'a> {
     ) -> Result<R, HostError> {
         let data = self.call_method(exports, method_name, A::serialize(arg))?;
         deserialize_as::<R>(data)
+    }
+
+    /// Looks up exported function `method_name` on a KikkoScript module/record
+    /// value and invokes it while recording an [`EffectTrace`].
+    pub fn call_method_recorded(
+        &mut self,
+        exports: &Data,
+        method_name: &str,
+        arg: Data,
+    ) -> Result<(Data, EffectTrace), HostError> {
+        let func = Self::lookup_method(exports, method_name)?;
+        self.call_fn_recorded(&func, arg)
+    }
+
+    /// Typed convenience wrapper over [`Host::call_method_recorded`].
+    pub fn call_method_recorded_as<A: Inject, R: Inject>(
+        &mut self,
+        exports: &Data,
+        method_name: &str,
+        arg: A,
+    ) -> Result<(R, EffectTrace), HostError> {
+        let (data, trace) = self.call_method_recorded(exports, method_name, A::serialize(arg))?;
+        Ok((deserialize_as::<R>(data)?, trace))
     }
 
 

@@ -4,25 +4,17 @@ use crate::{
     common::{
         Closure,
         Data,
+        Inject,
         Source,
     },
     compat::*,
-    vm::fiber::ResumeSignal,
+    vm::fiber::{Fiber, ResumeSignal},
 };
 
-use super::{EffectTrace, Host, HostError};
+use super::{types::deserialize_as, EffectTrace, Host, HostBytecode, HostError};
 
 impl<'a> Host<'a> {
-    /// Deterministically replays a pre-compiled [`Closure`] against a recorded
-    /// [`EffectTrace`] with zero real host capabilities, returning
-    /// [`HostError::ReplayDivergence`] if the script yields a different effect
-    /// name, kind, payload, or count than recorded.
-    pub fn replay_closure(
-        &self,
-        closure: Closure,
-        trace: &EffectTrace,
-    ) -> Result<Data, HostError> {
-        let mut fiber = self.build_fiber(closure, true)?;
+    fn replay_fiber(&self, mut fiber: Fiber, trace: &EffectTrace) -> Result<Data, HostError> {
         let mut cursor = 0usize;
         let mut divergence: Option<String> = None;
         let mut replay_upvalues: Vec<Weak<crate::common::UpvalueCell>> = Vec::new();
@@ -82,6 +74,125 @@ impl<'a> Host<'a> {
         Ok(val)
     }
 
+    /// Deterministically replays a pre-compiled [`Closure`] against a recorded
+    /// [`EffectTrace`] with zero real host capabilities, returning
+    /// [`HostError::ReplayDivergence`] if the script yields a different effect
+    /// name, kind, payload, or count than recorded.
+    pub fn replay_closure(
+        &self,
+        closure: Closure,
+        trace: &EffectTrace,
+    ) -> Result<Data, HostError> {
+        let fiber = self.build_fiber(closure, true)?;
+        self.replay_fiber(fiber, trace)
+    }
+
+    /// Deterministically replays pre-compiled [`HostBytecode`] against a
+    /// recorded [`EffectTrace`] while enforcing the same global-binding
+    /// fingerprint and prelude security checks as [`Host::run_bytecode`].
+    pub fn replay_bytecode(
+        &self,
+        bytecode: HostBytecode,
+        trace: &EffectTrace,
+    ) -> Result<Data, HostError> {
+        let closure = self.validate_bytecode(bytecode)?;
+        self.replay_closure(closure, trace)
+    }
+
+    /// Typed convenience wrapper over [`Host::replay_bytecode`].
+    pub fn replay_bytecode_as<T: Inject>(
+        &self,
+        bytecode: HostBytecode,
+        trace: &EffectTrace,
+    ) -> Result<T, HostError> {
+        let data = self.replay_bytecode(bytecode, trace)?;
+        deserialize_as::<T>(data)
+    }
+
+    /// Deterministically replays a function call against a recorded
+    /// [`EffectTrace`] captured via [`Host::call_fn_recorded`].
+    ///
+    /// Snapshots mutable closure upvalues in `func` and `arg` before executing
+    /// so repeated replay calls are idempotent and never mutate live caller
+    /// state. (If `func` captures mutable state that changed during live
+    /// recording, replay against a pre-call module snapshot or fresh instance.)
+    pub fn replay_call_fn(
+        &self,
+        func: &Data,
+        arg: Data,
+        trace: &EffectTrace,
+    ) -> Result<Data, HostError> {
+        // Declared first so any error / early return drops `frozen_pair`,
+        // `frozen_func`, and `frozen_arg` BEFORE breaking isolated cycles.
+        struct FrozenUpvalueGuard(Vec<Weak<crate::common::UpvalueCell>>);
+        impl Drop for FrozenUpvalueGuard {
+            fn drop(&mut self) {
+                if !self.0.is_empty() {
+                    crate::vm::fiber::reclaim_isolated_upvalue_cycles(core::mem::take(&mut self.0));
+                }
+            }
+        }
+        let mut entry_guard = FrozenUpvalueGuard(Vec::new());
+        let frozen_pair =
+            freeze_replay_data(&Data::tuple(vec![func.clone(), arg]), &mut entry_guard.0)
+                .map_err(HostError::replay_divergence)?;
+        let (frozen_func, frozen_arg) = match frozen_pair {
+            Data::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
+            _ => unreachable!("freeze_replay_data preserves 2-element tuple shape"),
+        };
+        match self.build_call_fiber(&frozen_func, frozen_arg)? {
+            Ok(mut fiber) => {
+                fiber.track_frozen_upvalues(core::mem::take(&mut entry_guard.0));
+                self.replay_fiber(fiber, trace)
+            }
+            Err(immediate) => {
+                if !trace.events.is_empty() {
+                    return Err(HostError::replay_divergence(format!(
+                        "Script completed after 0 effect(s), leaving {} unconsumed event(s) in trace",
+                        trace.events.len()
+                    )));
+                }
+                Ok(immediate)
+            }
+        }
+    }
+
+    /// Typed convenience wrapper over [`Host::replay_call_fn`].
+    pub fn replay_call_fn_as<A: Inject, R: Inject>(
+        &self,
+        func: &Data,
+        arg: A,
+        trace: &EffectTrace,
+    ) -> Result<R, HostError> {
+        let data = self.replay_call_fn(func, A::serialize(arg), trace)?;
+        deserialize_as::<R>(data)
+    }
+
+    /// Deterministically replays a module/record method call against a
+    /// recorded [`EffectTrace`] captured via [`Host::call_method_recorded`].
+    pub fn replay_call_method(
+        &self,
+        exports: &Data,
+        method_name: &str,
+        arg: Data,
+        trace: &EffectTrace,
+    ) -> Result<Data, HostError> {
+        let func = Self::lookup_method(exports, method_name)?;
+        self.replay_call_fn(&func, arg, trace)
+    }
+
+    /// Typed convenience wrapper over [`Host::replay_call_method`].
+    pub fn replay_call_method_as<A: Inject, R: Inject>(
+        &self,
+        exports: &Data,
+        method_name: &str,
+        arg: A,
+        trace: &EffectTrace,
+    ) -> Result<R, HostError> {
+        let data = self.replay_call_method(exports, method_name, A::serialize(arg), trace)?;
+        deserialize_as::<R>(data)
+    }
+
     /// Compiles and executes a [`Source`], returning both the resulting [`Data`]
     /// and its recorded [`EffectTrace`].
     pub fn eval_source_recorded(
@@ -92,10 +203,27 @@ impl<'a> Host<'a> {
         self.run_closure_recorded(closure)
     }
 
+    /// Typed convenience wrapper over [`Host::eval_source_recorded`].
+    pub fn eval_source_recorded_as<T: Inject>(
+        &mut self,
+        source: Arc<Source>,
+    ) -> Result<(T, EffectTrace), HostError> {
+        let (data, trace) = self.eval_source_recorded(source)?;
+        Ok((deserialize_as::<T>(data)?, trace))
+    }
+
     /// Compiles and executes an inline KikkoScript snippet while recording its
     /// [`EffectTrace`].
     pub fn eval_str_recorded(&mut self, code: &str) -> Result<(Data, EffectTrace), HostError> {
         self.eval_source_recorded(Source::source(code))
+    }
+
+    /// Typed convenience wrapper over [`Host::eval_str_recorded`].
+    pub fn eval_str_recorded_as<T: Inject>(
+        &mut self,
+        code: &str,
+    ) -> Result<(T, EffectTrace), HostError> {
+        self.eval_source_recorded_as(Source::source(code))
     }
 
     /// Compiles and deterministically replays a [`Source`] against a recorded
@@ -118,10 +246,29 @@ impl<'a> Host<'a> {
         self.replay_closure(closure, trace)
     }
 
+    /// Typed convenience wrapper over [`Host::replay_source`].
+    pub fn replay_source_as<T: Inject>(
+        &self,
+        source: Arc<Source>,
+        trace: &EffectTrace,
+    ) -> Result<T, HostError> {
+        let data = self.replay_source(source, trace)?;
+        deserialize_as::<T>(data)
+    }
+
     /// Compiles and deterministically replays an inline KikkoScript snippet
     /// against a recorded [`EffectTrace`].
     pub fn replay_str(&self, code: &str, trace: &EffectTrace) -> Result<Data, HostError> {
         self.replay_source(Source::source(code), trace)
+    }
+
+    /// Typed convenience wrapper over [`Host::replay_str`].
+    pub fn replay_str_as<T: Inject>(
+        &self,
+        code: &str,
+        trace: &EffectTrace,
+    ) -> Result<T, HostError> {
+        self.replay_source_as(Source::source(code), trace)
     }
 
 }

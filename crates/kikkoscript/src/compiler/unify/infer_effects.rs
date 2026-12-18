@@ -58,10 +58,7 @@ impl Unifier {
             return self.infer_union_match_hybrid(members, arms, expected, eff, span);
         }
 
-        let result_ty = match expected {
-            Some(exp) => exp.clone(),
-            None => self.fresh_ty_var(VarKind::Any),
-        };
+        let mut result_ty: Option<Ty> = expected.cloned();
 
         for arm in arms {
             let mut bound = Vec::new();
@@ -75,11 +72,18 @@ impl Unifier {
                 self.unify(&g_ty, &Ty::Bool, &guard.span)?;
                 narrowed = self.apply_guard_narrowing_for_arm(guard)?;
             }
-            let arm_res = if let Some(exp) = expected {
+            let arm_res: Result<(), Syntax> = if let Some(exp) = expected {
                 self.check_expr(&arm.body, exp, eff)
             } else {
-                let body_ty = self.infer(&arm.body, eff)?;
-                self.unify(&result_ty, &body_ty, &arm.body.span)
+                (|| {
+                    let body_ty = self.infer(&arm.body, eff)?;
+                    let joined = match result_ty.take() {
+                        Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
+                        None => body_ty,
+                    };
+                    result_ty = Some(joined);
+                    Ok(())
+                })()
             };
             for (sym, old) in narrowed.into_iter().rev() {
                 self.scopes.env.insert(sym, old);
@@ -92,7 +96,7 @@ impl Unifier {
             self.resolve_adt_ctors_for_exhaust(name, args)
         })?;
 
-        Ok(result_ty)
+        Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
     }
 
     pub(super) fn infer_restart(
@@ -109,7 +113,7 @@ impl Unifier {
         expected: Option<&Ty>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let body_ty = match expected {
+        let mut body_ty = match expected {
             Some(exp) => {
                 self.check_expr(&sr.body, exp, eff)?;
                 exp.clone()
@@ -140,7 +144,7 @@ impl Unifier {
             }
             let arm_ty = arm_res?;
             if expected.is_none() {
-                self.unify(&body_ty, &arm_ty, &arm.body.span)?;
+                body_ty = self.join_effect_types(&body_ty, &arm_ty, &arm.body.span)?;
             }
         }
         Ok(body_ty)

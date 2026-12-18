@@ -116,6 +116,7 @@ when uniquely owned):
 | `partition` / `partition-all` | `Int -> [a] -> [[a]]` (fixed-size chunks; `partition` drops trailing partial chunk) |
 | `dedupe` / `distinct` | `[a] -> [a]` (consecutive vs. order-preserving global deduplication) |
 | `range` | `Int -> Int -> [Int]` (`start` inclusive, `end` exclusive) |
+| `enumerate` / `enumerate-from` | `[a] -> [(Int, a)]` / `Int -> [a] -> [(Int, a)]` (single-pass O(N) 0-based or custom-start indexed pairing) |
 | `zip` / `zip-with` | `[a] -> [b] -> [(a, b)]` / `(a -> b -> c can e) -> [a] -> [b] -> [c] can e` (positional `(left, right)`; pipe the left list with `flip zip` / `flip (zip-with f)`) |
 | `transpose` | `[[a]] -> [[a]]` (rows to columns, stopping at shortest row) |
 | `map-zip` | `[k] -> [v] -> Map k v` |
@@ -128,6 +129,7 @@ when uniquely owned):
 ```kk
 xs = range 1 6 |> filter is-odd |> map (n -> n * 10)
 assert-eq (xs, sum xs, sum [1.5, 2.5], list-sort [3, 1, 2]) ([10, 30, 50], 90, 4.0, [1, 2, 3])
+assert-eq (enumerate ['a', 'b'], enumerate-from 1 ['x', 'y']) ([(0, 'a'), (1, 'b')], [(1, 'x'), (2, 'y')])
 assert-eq (transpose [[1, 2], [3, 4]], dedupe [1, 1, 2, 1], distinct [3, 1, 2, 1, 3]) ([[1, 3], [2, 4]], [1, 2, 1], [3, 1, 2])
 assert-eq (frequencies [:a, :b, :a], [1, 2, 1] |> into #{}) ({ :a 2, :b 1 }, #{1, 2})
 ```
@@ -193,14 +195,14 @@ assert-eq (regex-match /'(' ~ ')' <ident>/ '(hello)' |> map-option .text) (Some 
 
 - **Math, strict numeric operators & conversions**: Binary `+`/`-`/`*`/`/`/`%`/`**` and tight prefix unary `+x`/`-x` (strictly `Num a =>`; `-2 ** 2 == 4`, `-(2 ** 2) == -4`), `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `int-to-hex`, `parse-int`, `parse-int-radix radix s`, `parse-float`.
 - **Bitwise**: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shl`, `bit-shr`.
-- **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`.
+- **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`, `parse-rat s` (pure `String -> Result Rat String` parsing integers, decimals, and `num/den` fractions without `Condition`).
 - **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
 - **Immutable `Bytes` & SHA-256**: Concatenation via `++` (`Bytes ++ Bytes -> Bytes`), `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`, `sha256-bytes`, `sha256-hex`.
 - **Dense `FloatArray`**: `f64-zeros`, `f64-from-list`, `f64-to-list`, `f64-len`, `f64-get`, `f64-set`, `f64-push`, `f64-slice`, `f64-sum`, `f64-dot`, `f64-add`, `f64-scale`.
 - **Runtime type predicates (flow-sensitive in `if` & `match` guards)**: `is-unit`, `is-int`, `is-float`, `is-rat`, `is-bool`, `is-string`, `is-keyword`, `is-list`, `is-record`, `is-map`, `is-set`, `is-bytes`, `is-f64-array`, `is-regex`.
 
 ```kk
-assert-eq (rat 1 3 + rat 1 6, -2 ** 2, -(2 ** 2)) (0.5, 4, -4)
+assert-eq (rat 1 3 + rat 1 6, parse-rat '19.99', parse-rat '-3/4', -2 ** 2, -(2 ** 2)) (0.5, Ok (rat 1999 100), Ok (rat (-3) 4), 4, -4)
 assert-eq (is-keyword :ok) true
 assert-eq (bytes-from-str 'hi' ++ bytes-from-str 'ok' |> bytes-to-hex) '68696f6b'
 assert-eq (bytes-from-str 'abc' |> sha256-hex) 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
@@ -231,7 +233,7 @@ assert-eq (val, st) (20, 20)
 
 Individually compiled and cached automatically on first reference with zero startup cost when unused:
 
-- **`std.spec`** (pure zero-`mut` data-driven validation module reusing `std.pred.Accepts` (`~~`), qualified `:ns/name` keywords, structured `explain-data` reports, and `:std.spec/invalid` restarts):
+- **`std.spec`** (pure zero-`mut` data-driven validation module re-exporting `std.pred.Accepts` and its built-in impls so `matching` works without a separate `use std.pred`, alongside qualified `:ns/name` keywords, structured `explain-data` reports, and `:std.spec/invalid` restarts):
   - Types: `Spec a { name, desc, check }`, `Spec-Problem { path, via, pred, val, message }`, `Spec-Report { spec, value, problems }`, `Keys-Spec v { req, opt, specs, closed }`.
   - Drivers & `Accepts`: `is-valid spec val` (plus `impl Accepts for (Spec a, a)` enabling `val ~~ spec` and `matches spec`), `explain-data spec val` (`Option Spec-Report`), `explain-str spec val`, `validate spec val` (`Result a Spec-Report`), `assert-spec spec val` (`can raise :std.spec/invalid` with `:use-value` restart).
   - Constructors & combinators: `pred` (`spec-pred`), `matching` (wraps any `Accepts` matcher), `named`, `regex-spec`, `one-of-spec`, `in-range-spec`, `spec-and`, `spec-all`, `spec-or`, `spec-option`, `spec-result`, `spec-by`, `spec-prism`, `coll-of`, `coll-bounded`, `set-of`, `map-of`, `tuple2`, `tuple3`, `spec-keys`, `req-key`, `opt-key`, `closed-keys`.
@@ -285,7 +287,7 @@ Individually compiled and cached automatically on first reference with zero star
   - Types: `Tcp-Read` (`Tcp-Data | Tcp-Eof | Tcp-Would-Block | Tcp-Err`), `Tcp-Target { host, port }`, `Tcp-Write-Req { handle, data }`, `Tcp-Read-Req { handle, max-bytes }`.
 - **`std.grammar`** (pure-KikkoScript grammar CST types and `Actions` reducers; auto-loaded whenever `std.grammar`, `grammar`, or grammar types/builtins are referenced):
   - Types: `Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts { max-depth, max-steps, max-bytes }`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`.
-  - Helpers: `default-grammar-opts` / `default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`.
+  - Helpers: `default-grammar-opts` / `default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-parse-with-opts` / `parse-with-opts`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`, plus string-keyed map action reducers (`reduce-tree-map`, `parse-with-map`, `parse-with-result-map`, `parse-with-opts-map`, `reduce-spans-map`, `walk-with-map`, and `grammar-*` long forms) for uppercase `TOP` and `rule:sym<...>` grammar rules.
 - **`std.map`** (pure-KikkoScript open-map selectors and nested-path operations):
   - Data selection: `Map-Select-Spec { required, defaults }`, `Map-Selected { selected, missing, excess }`, `Map-Selected-All { selected, missing }`, `select-map spec m`, `select-all-map spec m`.
   - Nested paths & deep merge: `map-get-in` / `get-in path m` (`[k] -> Map -> Option v`), `map-assoc-in` / `assoc-in path val m`, `map-update-in` / `update-in path fallback f m`, `deep-merge override base`.

@@ -248,6 +248,7 @@ pub(super) struct TrailMark {
     decimal_lit_vars_len: usize,
     field_access_sites_len: usize,
     wanted_top_len: usize,
+    closed_eff_cands_len: usize,
     level: usize,
 }
 
@@ -341,6 +342,11 @@ struct EffectCtx {
     /// When `true` (Pass 1 of union member matching), covariant effect subtyping
     /// rejects candidates that would mutate an open effect row to absorb extra tags.
     strict_effect_match: bool,
+    /// Optional `(min_fresh_row_var_id, candidates)` collector active during
+    /// call-argument subtyping (`arg_ty <: fn_arg`) so freshly instantiated
+    /// open effect-row tails matched strictly against closed argument effect
+    /// rows can be closed afterward when they occur only covariantly in `fn_ret`/`fn_eff`.
+    closed_eff_candidates: Option<(usize, Vec<crate::common::RowVarId>)>,
     /// Active effect tags in scope keyed by effect name (for `can Eff` annotations).
     effect_tags_by_name: HashMap<String, EffectTag>,
     /// Polymorphic effect handle schemes keyed by generative `EffectTag` (e.g.
@@ -368,6 +374,7 @@ impl Default for EffectCtx {
             local_effect_counter: 0,
             effect_tag_handles: HashMap::new(),
             strict_effect_match: false,
+            closed_eff_candidates: None,
             effect_tags_by_name: HashMap::new(),
             poly_effect_schemes: HashMap::new(),
             skolem_levels: HashMap::new(),
@@ -2213,6 +2220,11 @@ impl Unifier {
             decimal_lit_vars_len: self.trackers.decimal_lit_vars.len(),
             field_access_sites_len: self.trackers.field_access_sites.len(),
             wanted_top_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
+            closed_eff_cands_len: self
+                .effects
+                .closed_eff_candidates
+                .as_ref()
+                .map_or(0, |(_, v)| v.len()),
             level: self.arena.level,
         }
     }
@@ -2244,6 +2256,9 @@ impl Unifier {
         self.trackers.field_access_sites.truncate(mark.field_access_sites_len);
         if let Some(top) = self.traits.wanted_stack.last_mut() {
             top.truncate(mark.wanted_top_len);
+        }
+        if let Some((_, ref mut cands)) = self.effects.closed_eff_candidates {
+            cands.truncate(mark.closed_eff_cands_len);
         }
         self.arena.level = mark.level;
         self.arena.trail_depth -= 1;

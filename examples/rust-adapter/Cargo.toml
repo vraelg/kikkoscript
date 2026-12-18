@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "kikkoscript-third-party-adapter"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+description = "Standalone third-party Rust crate adapter verifying public kikkoscript-common, kikkoscript-derive, and kikkoscript facades."
+
+[dependencies]
+kikkoscript-common = { path = "../../crates/kikkoscript-common", features = ["std"] }
+kikkoscript-derive = { path = "../../crates/kikkoscript-derive" }
+kikkoscript = { path = "../../crates/kikkoscript" }

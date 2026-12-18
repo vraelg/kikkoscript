@@ -207,12 +207,23 @@ impl fmt::Display for HostError {
             HostError::Runtime(trace) => write!(f, "{}", trace),
             #[cfg(feature = "std")]
             HostError::Io(err) => write!(f, "Host IO error: {}", err),
-            HostError::TypeMismatch(err) => write!(
-                f,
-                "Host type mismatch: expected Rust `{}` but script evaluated to `{}`",
-                err.expected,
-                err.actual.format_preview(256)
-            ),
+            HostError::TypeMismatch(err) => {
+                if matches!(err.actual, Data::Closure(_) | Data::Lambda(_)) {
+                    write!(
+                        f,
+                        "Host type mismatch: expected Rust `{}` but script evaluated to `{}` (hint: if invoking via `call_fn`/`call_method`, ensure the KikkoScript function is fully applied and monomorphic with no unresolved trait constraints such as `To-String` or `Arith`)",
+                        err.expected,
+                        err.actual.format_preview(256)
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Host type mismatch: expected Rust `{}` but script evaluated to `{}`",
+                        err.expected,
+                        err.actual.format_preview(256)
+                    )
+                }
+            }
             HostError::ReplayDivergence(msg) => write!(f, "Effect replay divergence: {}", msg),
             HostError::GlobalMismatch(err) => write!(
                 f,
