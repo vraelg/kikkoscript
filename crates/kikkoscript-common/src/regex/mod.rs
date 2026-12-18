@@ -30,6 +30,7 @@
 mod ast;
 mod compiled;
 mod grammar;
+mod highlight;
 mod matcher;
 mod parser;
 mod program;
@@ -41,6 +42,10 @@ pub use ast::{
     RegexProgram, RuleArg, RxNode,
 };
 pub use compiled::{CompiledGrammar, FirstSet};
+pub use highlight::{
+    IncrementalHighlighter, LexerState, LineHighlight, TransitionTarget, ViewportHighlights,
+    MAX_LEXER_STATE_STACK,
+};
 pub use grammar::{
     check_grammar_left_recursion, check_grammar_left_recursion_budgeted, match_grammar_rule_at,
     parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked,

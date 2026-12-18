@@ -1539,3 +1539,155 @@ fn compiled_grammar_first_set_pruning_proto_dispatch_and_ltm_parity() {
         ]
     );
 }
+
+#[test]
+fn incremental_highlighter_multiline_nested_comments_heredocs_and_early_convergence() {
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+
+    // Language grammar with:
+    // - ground mode (keywords, numbers, idents, nested block comment open `/*`, heredoc open `q:to/TAG/`)
+    // - in_comment mode (nested `/*` Push, `*/` Pop, comment text)
+    // - in_heredoc mode (parameterized closing tag `$0` Pop, heredoc body)
+    let mut g = BTreeMap::new();
+    g.insert("kw".to_string(), Arc::new(RegexProgram::compile("[ 'let' | 'fn' ] >>", tok).unwrap()));
+    g.insert("num".to_string(), Arc::new(RegexProgram::compile("<digit>+", tok).unwrap()));
+    g.insert("ident".to_string(), Arc::new(RegexProgram::compile("<alpha + [_]> <alnum + [_]>*", tok).unwrap()));
+    g.insert("ws".to_string(), Arc::new(RegexProgram::compile("<space>+", tok).unwrap()));
+    g.insert("comment_open".to_string(), Arc::new(RegexProgram::compile("'/*'", tok).unwrap()));
+    g.insert("comment_close".to_string(), Arc::new(RegexProgram::compile("'*/'", tok).unwrap()));
+    g.insert(
+        "comment_body".to_string(),
+        Arc::new(RegexProgram::compile("[ <!before '/*' | '*/'> \\N ]+", tok).unwrap()),
+    );
+    g.insert(
+        "heredoc_open".to_string(),
+        Arc::new(RegexProgram::compile("'q:to/' <alpha + [_]> <alnum + [_]>* '/'", tok).unwrap()),
+    );
+    g.insert(
+        "heredoc_close".to_string(),
+        Arc::new(RegexProgram::compile("^^ <hspace>* $0 $$", tok).unwrap()),
+    );
+    g.insert(
+        "heredoc_body".to_string(),
+        Arc::new(RegexProgram::compile("\\N+", tok).unwrap()),
+    );
+    g.insert(
+        "ground".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                "<comment_open> | <heredoc_open> | <kw> | <num> | <ident> | <ws>",
+                tok,
+            )
+            .unwrap(),
+        ),
+    );
+    g.insert(
+        "in_comment".to_string(),
+        Arc::new(
+            RegexProgram::compile("<comment_open> | <comment_close> | <comment_body>", tok)
+                .unwrap(),
+        ),
+    );
+    g.insert(
+        "in_heredoc".to_string(),
+        Arc::new(RegexProgram::compile("<heredoc_close($0)> || <heredoc_body>", tok).unwrap()),
+    );
+
+    let cg = Arc::new(CompiledGrammar::compile(g).expect("compile incremental grammar"));
+    let ground_id = cg.rule_id("ground").unwrap();
+    let in_comment_id = cg.rule_id("in_comment").unwrap();
+    let in_heredoc_id = cg.rule_id("in_heredoc").unwrap();
+    let comment_open_id = cg.rule_id("comment_open").unwrap();
+    let comment_close_id = cg.rule_id("comment_close").unwrap();
+    let heredoc_open_id = cg.rule_id("heredoc_open").unwrap();
+    let heredoc_close_id = cg.rule_id("heredoc_close").unwrap();
+
+    let mut hl = IncrementalHighlighter::new(Arc::clone(&cg), ground_id, GrammarOptions::default())
+        .with_transition(
+            comment_open_id,
+            TransitionTarget::Push {
+                target_rule: in_comment_id,
+                params: alloc::vec![],
+            },
+        )
+        .with_transition(comment_close_id, TransitionTarget::Pop)
+        .with_transition(
+            heredoc_open_id,
+            TransitionTarget::PushCaptureParam {
+                target_rule: in_heredoc_id,
+                strip_prefix_bytes: 5, // "q:to/"
+                strip_suffix_bytes: 1, // "/"
+            },
+        )
+        .with_transition(heredoc_close_id, TransitionTarget::Pop);
+
+    let mut lines: alloc::vec::Vec<String> = alloc::vec![
+        "let a = 1".to_string(),
+        "/* outer".to_string(),
+        "  /* inner */".to_string(),
+        "  still comment".to_string(),
+        "*/ let b = 2".to_string(),
+        "let h = q:to/END/".to_string(),
+        "  let not_a_keyword 999".to_string(),
+        "  END".to_string(),
+        "fn after 42".to_string(),
+    ];
+
+    let mut budget = 1_000_000;
+    let initial = hl
+        .highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i].as_str(), &mut budget)
+        .unwrap();
+    assert_eq!(initial.lines.len(), lines.len());
+    // Line 1 enters comment -> exit is in_comment (stack depth 1).
+    assert_eq!(initial.lines[1].exit_state.rule, in_comment_id);
+    assert_eq!(initial.lines[1].exit_state.stack.len(), 1);
+    // Line 2 opens & closes nested inner comment -> still in_comment (stack depth 1).
+    assert_eq!(initial.lines[2].exit_state.rule, in_comment_id);
+    assert_eq!(initial.lines[2].exit_state.stack.len(), 1);
+    // Line 4 closes outer comment and lexes `let b = 2` in ground mode.
+    assert_eq!(initial.lines[4].exit_state.rule, ground_id);
+    assert!(initial.lines[4].exit_state.stack.is_empty());
+    // Line 5 enters parameterized heredoc with `$0 = "END"`.
+    assert_eq!(initial.lines[5].exit_state.rule, in_heredoc_id);
+    assert_eq!(initial.lines[5].exit_state.params, alloc::vec!["END".to_string()]);
+    // Line 6 stays in heredoc (body, not keywords).
+    assert_eq!(initial.lines[6].exit_state.rule, in_heredoc_id);
+    // Line 7 matches `  END` via `$0` and pops back to ground.
+    assert_eq!(initial.lines[7].exit_state.rule, ground_id);
+    // Line 8 lexes `fn after 42` in ground mode.
+    assert_eq!(initial.lines[8].entry_state.rule, ground_id);
+    let line8_rules: alloc::vec::Vec<&str> = initial.lines[8]
+        .spans
+        .iter()
+        .filter_map(|sp| cg.rule_name(sp.rule_id))
+        .filter(|&n| n != "ground" && n != "ws")
+        .collect();
+    assert_eq!(line8_rules, alloc::vec!["kw", "ident", "num"]);
+
+    // Now test O(1) early convergence on a 1,000-line file after editing line 500.
+    for i in 0..1_000 {
+        lines.push(format!("let v_{} = {}", i, i));
+    }
+    let total = lines.len();
+    let _ = hl
+        .highlight_viewport(total, 0, total, |i| lines[i].as_str(), &mut budget)
+        .unwrap();
+
+    // Edit a single line in the middle without changing its exit state.
+    lines[500] = "let edited = 777".to_string();
+    hl.apply_line_edit(500, 1, 1);
+    let patch = hl
+        .update_from_edit(total, 500, total, |i| lines[i].as_str(), &mut budget)
+        .unwrap();
+    assert_eq!(
+        patch.lines_lexed, 1,
+        "single-line ground edit must converge immediately after 1 line"
+    );
+    assert!(patch.converged_early);
+    assert_eq!(patch.lines.len(), 1);
+    assert_eq!(patch.lines[0].line_index, 500);
+}
