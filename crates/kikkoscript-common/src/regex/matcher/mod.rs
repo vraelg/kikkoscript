@@ -11,8 +11,8 @@ use super::{
         RegexProgram, RxNode,
     },
     types::{
-        format_found_at, line_col_at, ParseError, ParseErrorKind, RegexRuntimeError, SpanNode,
-        TraceEvent, TraceEventKind,
+        format_found_at, line_col_at, ParseError, ParseErrorKind, RegexRuntimeError, SliceContext,
+        SpanNode, TraceEvent, TraceEventKind,
     },
     unicode::{eq_char, is_word_char, is_ws_char, push_unicode_casefold},
 };
@@ -134,6 +134,8 @@ pub(super) struct Matcher<'a> {
     pub(super) track_diagnostics: bool,
     /// Optional byte cap limiting backward scan distance in `<?after>` / `<!after>`.
     pub(super) max_lookbehind_bytes: Option<usize>,
+    /// Boundary context for matching viewport slices copied out of a larger document/rope.
+    pub(super) slice_ctx: SliceContext,
 }
 
 impl<'a> Matcher<'a> {
@@ -176,6 +178,7 @@ impl<'a> Matcher<'a> {
             suppress_failures: 0,
             track_diagnostics: true,
             max_lookbehind_bytes: None,
+            slice_ctx: SliceContext::full_document(),
         }
     }
 
@@ -686,58 +689,81 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    #[inline]
+    fn char_before(&self, pos: usize) -> Option<char> {
+        if pos > 0 {
+            self.input[..pos].chars().next_back()
+        } else {
+            self.slice_ctx.prev_char
+        }
+    }
+
+    #[inline]
+    fn char_after(&self, pos: usize) -> Option<char> {
+        if pos < self.input.len() {
+            self.input[pos..].chars().next()
+        } else {
+            self.slice_ctx.next_char
+        }
+    }
+
     pub(super) fn check_anchor(&self, anchor: Anchor, pos: usize) -> bool {
         match anchor {
-            Anchor::StartOfString => pos == 0,
-            Anchor::EndOfString => pos == self.input.len(),
-            Anchor::StartOfLine => pos == 0 || self.input.as_bytes()[pos - 1] == b'\n',
+            Anchor::StartOfString => pos == 0 && self.slice_ctx.at_doc_start,
+            Anchor::EndOfString => pos == self.input.len() && self.slice_ctx.at_doc_end,
+            Anchor::StartOfLine => {
+                if pos == 0 {
+                    self.slice_ctx.at_doc_start || self.slice_ctx.prev_char == Some('\n')
+                } else {
+                    self.input.as_bytes()[pos - 1] == b'\n'
+                }
+            }
             Anchor::EndOfLine => {
                 let bytes = self.input.as_bytes();
-                pos == bytes.len()
-                    || bytes[pos] == b'\n'
-                    || (bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n'))
+                if pos == bytes.len() {
+                    self.slice_ctx.at_doc_end
+                        || matches!(self.slice_ctx.next_char, Some('\n' | '\r'))
+                } else {
+                    bytes[pos] == b'\n'
+                        || (bytes[pos] == b'\r'
+                            && (bytes.get(pos + 1) == Some(&b'\n')
+                                || (pos + 1 == bytes.len()
+                                    && self.slice_ctx.next_char == Some('\n'))))
+                }
             }
             Anchor::WordBoundary => {
-                let before = self.input[..pos]
-                    .chars()
-                    .next_back()
+                let before = self
+                    .char_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
-                let after = self.input[pos..]
-                    .chars()
-                    .next()
+                let after = self
+                    .char_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before != after
             }
             Anchor::NonWordBoundary => {
-                let before = self.input[..pos]
-                    .chars()
-                    .next_back()
+                let before = self
+                    .char_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
-                let after = self.input[pos..]
-                    .chars()
-                    .next()
+                let after = self
+                    .char_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before == after
             }
             Anchor::LeftWordBoundary => {
-                let before = self.input[..pos]
-                    .chars()
-                    .next_back()
+                let before = self
+                    .char_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
-                let after = self.input[pos..]
-                    .chars()
-                    .next()
+                let after = self
+                    .char_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 !before && after
             }
             Anchor::RightWordBoundary => {
-                let before = self.input[..pos]
-                    .chars()
-                    .next_back()
+                let before = self
+                    .char_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
-                let after = self.input[pos..]
-                    .chars()
-                    .next()
+                let after = self
+                    .char_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before && !after
             }
@@ -745,15 +771,12 @@ impl<'a> Matcher<'a> {
     }
 
     pub(super) fn match_default_ws(&mut self, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
-        let input = self.input;
         let ascii = self.flags.ascii;
-        let before_word = input[..pos]
-            .chars()
-            .next_back()
+        let before_word = self
+            .char_before(pos)
             .is_some_and(|c| is_word_char(c, ascii));
-        let after_word = input[pos..]
-            .chars()
-            .next()
+        let after_word = self
+            .char_after(pos)
             .is_some_and(|c| is_word_char(c, ascii));
         // Raku `<ws>`: fails between two adjacent word characters without whitespace;
         // otherwise consumes `\s*`.

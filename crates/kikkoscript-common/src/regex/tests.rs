@@ -1209,3 +1209,117 @@ fn lookbehind_streaming_and_max_lookbehind_bytes_cap() {
     let (lit_ok, _) = parse_grammar_spans(&g_lit, "top", "abcdef!", opts_lit_ok, &mut budget, false);
     assert!(lit_ok.is_ok());
 }
+
+#[test]
+fn slice_context_start_offset_and_resync_partial_scanning() {
+    let mut budget = 500_000;
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+
+    // 1. SliceContext preserves `^`, `^^`, `$`, `$$`, and `\b` on viewport subslices.
+    let mut g_anchor = BTreeMap::new();
+    g_anchor.insert("bos".to_string(), Arc::new(RegexProgram::compile("^ 'foo'", tok).unwrap()));
+    g_anchor.insert("bol".to_string(), Arc::new(RegexProgram::compile("^^ 'foo'", tok).unwrap()));
+    g_anchor.insert("wb".to_string(), Arc::new(RegexProgram::compile("\\b 'foo' \\b", tok).unwrap()));
+
+    let mid_line_ctx = SliceContext::subslice(10, false, false, Some('x'), Some('y'));
+    assert!(
+        match_grammar_rule_at(&g_anchor, "bos", "foo", 0, mid_line_ctx, GrammarOptions::default(), &mut budget, true)
+            .unwrap()
+            .is_none(),
+        "`^` must not match when at_doc_start is false"
+    );
+    assert!(
+        match_grammar_rule_at(&g_anchor, "bol", "foo", 0, mid_line_ctx, GrammarOptions::default(), &mut budget, true)
+            .unwrap()
+            .is_none(),
+        "`^^` must not match mid-line when prev_char is 'x'"
+    );
+    assert!(
+        match_grammar_rule_at(&g_anchor, "wb", "foo", 0, mid_line_ctx, GrammarOptions::default(), &mut budget, true)
+            .unwrap()
+            .is_none(),
+        "`\\b` must respect prev_char='x' and next_char='y' across slice boundary"
+    );
+
+    let line_start_ctx = SliceContext::subslice(10, false, false, Some('\n'), Some(' '));
+    assert!(
+        match_grammar_rule_at(&g_anchor, "bol", "foo", 0, line_start_ctx, GrammarOptions::default(), &mut budget, true)
+            .unwrap()
+            .is_some(),
+        "`^^` must match when prev_char is '\\n'"
+    );
+    assert!(
+        match_grammar_rule_at(&g_anchor, "wb", "foo", 0, line_start_ctx, GrammarOptions::default(), &mut budget, true)
+            .unwrap()
+            .is_some(),
+        "`\\b` must match between '\\n' and ' '"
+    );
+
+    // 2. Resynchronizing scan preserves valid tokens around malformed/unclosed syntax.
+    let mut g_lex = BTreeMap::new();
+    g_lex.insert("kw".to_string(), Arc::new(RegexProgram::compile("[ 'let' | 'fn' ] >>", tok).unwrap()));
+    g_lex.insert("str".to_string(), Arc::new(RegexProgram::compile("'\"' [ '\\\\' . | <-[\"\n]> ]* '\"'", tok).unwrap()));
+    g_lex.insert("num".to_string(), Arc::new(RegexProgram::compile("<digit>+", tok).unwrap()));
+    g_lex.insert("ident".to_string(), Arc::new(RegexProgram::compile("<alpha + [_]> <alnum + [_]>*", tok).unwrap()));
+    g_lex.insert("ws".to_string(), Arc::new(RegexProgram::compile("<space>+", tok).unwrap()));
+    g_lex.insert(
+        "tok".to_string(),
+        Arc::new(RegexProgram::compile("<kw> | <str> | <num> | <ident> | <ws>", tok).unwrap()),
+    );
+
+    // Live-editing input with an unclosed string on line 1 followed by valid line 2.
+    let broken = "let x = \"unclosed\nfn ok 42";
+    let scan = scan_grammar_spans(
+        &g_lex,
+        "tok",
+        broken,
+        0,
+        broken.len(),
+        SliceContext::full_document(),
+        GrammarOptions::default(),
+        &mut budget,
+    )
+    .expect("scan_grammar_spans must recover from malformed syntax");
+    assert!(scan.truncated_by.is_none());
+    assert_eq!(scan.end_offset, broken.len());
+    // Must still have matched `let`, `x`, `fn`, `ok`, `42` even though `=` and `"` failed.
+    let child_rules: alloc::vec::Vec<(&str, &str)> = scan
+        .nodes
+        .iter()
+        .filter_map(|n| n.children.first())
+        .map(|c| (c.rule.as_str(), &broken[c.start..c.end]))
+        .collect();
+    assert!(child_rules.contains(&("kw", "let")));
+    assert!(child_rules.contains(&("ident", "x")));
+    assert!(child_rules.contains(&("kw", "fn")));
+    assert!(child_rules.contains(&("ident", "ok")));
+    assert!(child_rules.contains(&("num", "42")));
+    assert!(!scan.skipped.is_empty(), "unmatched '=' and '\"' must be recorded in skipped");
+
+    // 3. Budget exhaustion mid-scan preserves already-matched spans and sets `truncated_by`.
+    let mut tiny_budget = 60;
+    let partial = scan_grammar_spans_prechecked(
+        &g_lex,
+        "tok",
+        broken,
+        0,
+        broken.len(),
+        SliceContext::full_document(),
+        GrammarOptions::default(),
+        &mut tiny_budget,
+    )
+    .expect("budget truncation returns partial spans instead of dropping them");
+    assert!(
+        matches!(partial.truncated_by, Some(RegexRuntimeError::StepBudgetExceeded)),
+        "expected StepBudgetExceeded truncation, got {:?}",
+        partial.truncated_by
+    );
+    assert!(
+        !partial.nodes.is_empty(),
+        "already-matched spans before budget exhaustion must be preserved"
+    );
+}

@@ -148,6 +148,84 @@ impl Drop for ParseNode {
     }
 }
 
+/// Boundary metadata describing how an input `&str` slice sits inside a larger
+/// host buffer (such as a Helix `ropey::Rope`), preserving exact anchor (`^`,
+/// `$`, `^^`, `$$`, `\b`, `<<`, `>>`) and `<ws>` word-boundary semantics
+/// without copying the entire document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceContext {
+    /// Byte offset of byte `0` of `input` inside the full document.
+    /// Returned matcher spans remain slice-relative (0-based into `input`);
+    /// hosts add `doc_byte_offset` when mapping back to document coordinates.
+    pub doc_byte_offset: usize,
+    /// `true` if byte `0` of `input` is byte `0` of the full document (`^` matches at 0).
+    pub at_doc_start: bool,
+    /// `true` if `input.len()` is the end of the full document (`$` matches at `input.len()`).
+    pub at_doc_end: bool,
+    /// Optional Unicode scalar immediately preceding `input[0]` in the full document.
+    pub prev_char: Option<char>,
+    /// Optional Unicode scalar immediately following `input[input.len()]` in the full document.
+    pub next_char: Option<char>,
+}
+
+impl Default for SliceContext {
+    fn default() -> Self {
+        SliceContext {
+            doc_byte_offset: 0,
+            at_doc_start: true,
+            at_doc_end: true,
+            prev_char: None,
+            next_char: None,
+        }
+    }
+}
+
+impl SliceContext {
+    /// Full standalone document starting at byte 0 and ending at EOF.
+    pub const fn full_document() -> Self {
+        SliceContext {
+            doc_byte_offset: 0,
+            at_doc_start: true,
+            at_doc_end: true,
+            prev_char: None,
+            next_char: None,
+        }
+    }
+
+    /// Sub-slice of a larger document with optional surrounding boundary chars.
+    pub const fn subslice(
+        doc_byte_offset: usize,
+        at_doc_start: bool,
+        at_doc_end: bool,
+        prev_char: Option<char>,
+        next_char: Option<char>,
+    ) -> Self {
+        SliceContext {
+            doc_byte_offset,
+            at_doc_start,
+            at_doc_end,
+            prev_char,
+            next_char,
+        }
+    }
+}
+
+/// Result of best-effort / resynchronizing grammar scanning over a live-edited
+/// buffer or viewport slice (`scan_grammar_spans`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialScanResult {
+    /// Matched token/rule span trees in document-ascending order (slice-relative offsets).
+    pub nodes: Vec<SpanNode>,
+    /// Coalesced unmatched/error byte ranges `(start, end)` skipped during resynchronization.
+    pub skipped: Vec<(usize, usize)>,
+    /// Byte offset in `input` where scanning stopped (equals `end_offset` unless
+    /// truncated early by a resource cap).
+    pub end_offset: usize,
+    /// Non-`None` when scanning halted early due to a resource cap while preserving
+    /// all spans already collected up to `end_offset`.
+    pub truncated_by: Option<RegexRuntimeError>,
+}
+
 /// Resource limits for [`parse_grammar_spans`] / [`parse_grammar_result`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrammarOptions {

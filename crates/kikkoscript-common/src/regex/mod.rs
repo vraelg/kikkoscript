@@ -40,13 +40,14 @@ pub use ast::{
     RegexProgram, RuleArg, RxNode,
 };
 pub use grammar::{
-    check_grammar_left_recursion, check_grammar_left_recursion_budgeted, parse_grammar,
-    parse_grammar_spans, parse_grammar_spans_prechecked,
+    check_grammar_left_recursion, check_grammar_left_recursion_budgeted, match_grammar_rule_at,
+    parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked, scan_grammar_spans,
+    scan_grammar_spans_prechecked,
 };
 pub use matcher::DEFAULT_MAX_RULE_DEPTH;
 pub use types::{
-    GrammarOptions, ParseError, ParseErrorKind, ParseNode, RegexMatch, RegexRuntimeError, SpanNode,
-    TraceEvent, TraceEventKind,
+    GrammarOptions, ParseError, ParseErrorKind, ParseNode, PartialScanResult, RegexMatch,
+    RegexRuntimeError, SliceContext, SpanNode, TraceEvent, TraceEventKind,
 };
 
 #[cfg(test)]

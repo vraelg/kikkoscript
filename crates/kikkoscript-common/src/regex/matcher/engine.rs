@@ -63,6 +63,7 @@ impl<'a> Matcher<'a> {
             sub.cps_depth = self.cps_depth + 1;
             sub.max_lookbehind_bytes = self.max_lookbehind_bytes;
             sub.track_diagnostics = false;
+            sub.slice_ctx = self.slice_ctx;
             if !self.param_stack.is_empty() {
                 sub.param_stack = self.param_stack.clone();
             }
