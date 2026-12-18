@@ -11,8 +11,8 @@ use super::{
         RegexProgram, RxNode,
     },
     types::{
-        format_found_at, line_col_at, ParseError, ParseErrorKind, RegexRuntimeError, SliceContext,
-        SpanNode, TraceEvent, TraceEventKind,
+        format_found_at, line_col_at, HighlightSpan, ParseError, ParseErrorKind, RegexRuntimeError,
+        RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
     },
     unicode::{eq_char, is_word_char, is_ws_char, push_unicode_casefold},
 };
@@ -23,12 +23,13 @@ mod quant;
 
 pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
 
-/// O(1) Copy backtrack checkpoint into `Matcher`'s flat trails (24 bytes, zero heap allocs).
+/// O(1) Copy backtrack checkpoint into `Matcher`'s flat trails (zero heap allocs).
 #[derive(Debug, Clone, Copy)]
- struct Mark {
+struct Mark {
     cap_len: usize,
     pos_len: usize,
     child_len: usize,
+    span_len: usize,
     pub(super) cap_start_override: Option<usize>,
     pub(super) cap_end_override: Option<usize>,
 }
@@ -109,6 +110,11 @@ pub(super) struct Matcher<'a> {
     pub(super) cap_trail: Vec<(String, usize, usize)>,
     pub(super) pos_trail: Vec<(usize, usize)>,
     pub(super) child_trail: Vec<SpanNode>,
+    /// Flat `Copy` highlight span trail used when `flat_spans` is enabled
+    /// (zero per-node `String` / `BTreeMap` allocations, O(1) rewind via `Mark`).
+    pub(super) span_trail: Vec<HighlightSpan>,
+    pub(super) flat_spans: bool,
+    pub(super) rule_id_lookup: Option<&'a BTreeMap<String, RuleId>>,
     /// Optional `<(` / `)>` capture boundary overrides for the active rule.
     pub(super) cap_start_override: Option<usize>,
     pub(super) cap_end_override: Option<usize>,
@@ -165,6 +171,9 @@ impl<'a> Matcher<'a> {
             cap_trail: Vec::new(),
             pos_trail: Vec::new(),
             child_trail: Vec::new(),
+            span_trail: Vec::new(),
+            flat_spans: false,
+            rule_id_lookup: None,
             cap_start_override: None,
             cap_end_override: None,
             param_stack: Vec::new(),
@@ -203,6 +212,27 @@ impl<'a> Matcher<'a> {
     pub(super) fn push_pos(&mut self, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
         self.charge_alloc(24)?;
         self.pos_trail.push((start, end));
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_highlight_span(
+        &mut self,
+        rule_id: RuleId,
+        depth: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<(), RegexRuntimeError> {
+        if start >= end {
+            return Ok(());
+        }
+        self.charge_alloc(core::mem::size_of::<HighlightSpan>())?;
+        self.span_trail.push(HighlightSpan {
+            rule_id,
+            depth: depth.min(u16::MAX as usize) as u16,
+            start,
+            end,
+        });
         Ok(())
     }
 
@@ -323,6 +353,7 @@ impl<'a> Matcher<'a> {
             cap_len: self.cap_trail.len(),
             pos_len: self.pos_trail.len(),
             child_len: self.child_trail.len(),
+            span_len: self.span_trail.len(),
             cap_start_override: self.cap_start_override,
             cap_end_override: self.cap_end_override,
         }
@@ -333,6 +364,7 @@ impl<'a> Matcher<'a> {
         self.cap_trail.truncate(m.cap_len);
         self.pos_trail.truncate(m.pos_len);
         self.child_trail.truncate(m.child_len);
+        self.span_trail.truncate(m.span_len);
         self.cap_start_override = m.cap_start_override;
         self.cap_end_override = m.cap_end_override;
     }

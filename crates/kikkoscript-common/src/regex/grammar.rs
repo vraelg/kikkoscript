@@ -9,8 +9,9 @@ use super::{
     ast::{builtin_class_name, BuiltinClass, RegexProgram, RuleArg, RxNode},
     matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     types::{
-        runtime_err_to_parse_error, GrammarOptions, ParseError, ParseErrorKind, ParseNode,
-        PartialScanResult, RegexRuntimeError, SliceContext, SpanNode, TraceEvent, TraceEventKind,
+        runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
+        ParseErrorKind, ParseNode, PartialScanResult, RegexRuntimeError, RuleId, SliceContext,
+        SpanNode, TraceEvent, TraceEventKind,
     },
 };
 
@@ -1127,6 +1128,112 @@ fn scan_grammar_spans_inner(
 
     Ok(PartialScanResult {
         nodes,
+        skipped,
+        end_offset: pos,
+        truncated_by,
+    })
+}
+
+/// Scans `input[start_offset..end_offset]` in flat, zero-`SpanNode` highlight
+/// mode using `rule_ids` to intern matched rule names into `Copy` [`HighlightSpan`]s.
+///
+/// Reuses a single [`Matcher`] and flat `span_trail` across the scan range so no
+/// intermediate `SpanNode`, `BTreeMap`, or per-token `String` allocations occur.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_grammar_highlights_prechecked(
+    grammar: &BTreeMap<String, Arc<RegexProgram>>,
+    rule_ids: &BTreeMap<String, RuleId>,
+    token_rule: &str,
+    input: &str,
+    start_offset: usize,
+    end_offset: usize,
+    slice_ctx: SliceContext,
+    options: GrammarOptions,
+    step_budget: &mut usize,
+) -> Result<FlatScanResult, RegexRuntimeError> {
+    if input.len() > options.max_bytes {
+        return Err(RegexRuntimeError::InputTooLarge(options.max_bytes));
+    }
+    let Some(root_prog) = grammar.get(token_rule) else {
+        return Err(RegexRuntimeError::MissingRule(token_rule.to_string()));
+    };
+
+    let initial_outer = *step_budget;
+    let mut effective_budget = initial_outer.min(options.max_steps);
+
+    let limit = end_offset.min(input.len());
+    let mut pos = start_offset.min(limit);
+    while pos < limit && !input.is_char_boundary(pos) {
+        pos += 1;
+    }
+
+    let root_rid = rule_ids.get(token_rule).copied();
+    let mut skipped: Vec<(usize, usize)> = Vec::new();
+    let mut truncated_by: Option<RegexRuntimeError> = None;
+
+    let mut matcher = Matcher::new(
+        input,
+        grammar,
+        root_prog.flags,
+        &mut effective_budget,
+        options.max_depth.max(1),
+        options.max_alloc_bytes,
+        false,
+        token_rule,
+    );
+    matcher.max_lookbehind_bytes = options.max_lookbehind_bytes;
+    matcher.slice_ctx = slice_ctx;
+    matcher.track_diagnostics = false;
+    matcher.flat_spans = true;
+    matcher.rule_id_lookup = Some(rule_ids);
+
+    while pos < limit {
+        let mark_len = matcher.span_trail.len();
+        matcher.cap_start_override = None;
+        matcher.cap_end_override = None;
+        match matcher.match_top(&root_prog.root, pos) {
+            Ok(MatchSignal::Matched(end)) if end > pos => {
+                if let Some(rid) = root_rid {
+                    let (m_start, m_end) = matcher.effective_match_bounds(pos, end);
+                    if let Err(err) = matcher.push_highlight_span(rid, 0, m_start, m_end) {
+                        truncated_by = Some(err);
+                        break;
+                    }
+                }
+                pos = end;
+            }
+            Ok(_) => {
+                matcher.span_trail.truncate(mark_len);
+                let ch_len = input[pos..].chars().next().map_or(1, char::len_utf8);
+                let next_pos = (pos + ch_len).min(limit);
+                if let Some(last) = skipped.last_mut() {
+                    if last.1 == pos {
+                        last.1 = next_pos;
+                    } else {
+                        skipped.push((pos, next_pos));
+                    }
+                } else {
+                    skipped.push((pos, next_pos));
+                }
+                pos = next_pos;
+            }
+            Err(err) => {
+                matcher.span_trail.truncate(mark_len);
+                truncated_by = Some(err);
+                break;
+            }
+        }
+    }
+
+    let spans: Vec<HighlightSpan> = matcher.span_trail;
+    let remaining_budget = *matcher.step_budget;
+    let consumed = initial_outer
+        .min(options.max_steps)
+        .saturating_sub(remaining_budget);
+    *step_budget = initial_outer.saturating_sub(consumed);
+
+    Ok(FlatScanResult {
+        spans,
         skipped,
         end_offset: pos,
         truncated_by,

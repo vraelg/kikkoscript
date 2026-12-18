@@ -41,13 +41,14 @@ pub use ast::{
 };
 pub use grammar::{
     check_grammar_left_recursion, check_grammar_left_recursion_budgeted, match_grammar_rule_at,
-    parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked, scan_grammar_spans,
-    scan_grammar_spans_prechecked,
+    parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked,
+    scan_grammar_highlights_prechecked, scan_grammar_spans, scan_grammar_spans_prechecked,
 };
 pub use matcher::DEFAULT_MAX_RULE_DEPTH;
 pub use types::{
-    GrammarOptions, ParseError, ParseErrorKind, ParseNode, PartialScanResult, RegexMatch,
-    RegexRuntimeError, SliceContext, SpanNode, TraceEvent, TraceEventKind,
+    flatten_non_overlapping, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
+    ParseErrorKind, ParseNode, PartialScanResult, RegexMatch, RegexRuntimeError, RuleId,
+    SliceContext, SpanNode, TraceEvent, TraceEventKind,
 };
 
 #[cfg(test)]

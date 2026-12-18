@@ -1323,3 +1323,83 @@ fn slice_context_start_offset_and_resync_partial_scanning() {
         "already-matched spans before budget exhaustion must be preserved"
     );
 }
+
+#[test]
+fn flat_highlight_span_sink_and_non_overlapping_flattening() {
+    let mut budget = 500_000;
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+
+    // Grammar with nested escape & interpolation tokens inside a string literal.
+    let mut g = BTreeMap::new();
+    g.insert("esc".to_string(), Arc::new(RegexProgram::compile("'\\\\' .", tok).unwrap()));
+    g.insert("ident".to_string(), Arc::new(RegexProgram::compile("<alpha + [_]> <alnum + [_]>*", tok).unwrap()));
+    g.insert("interp".to_string(), Arc::new(RegexProgram::compile("'${' <ident> '}'", tok).unwrap()));
+    g.insert(
+        "str".to_string(),
+        Arc::new(RegexProgram::compile("'\"' [ <esc> | <interp> | <-[\"\\\\]> ]*? '\"'", tok).unwrap()),
+    );
+    g.insert("ws".to_string(), Arc::new(RegexProgram::compile("<space>+", tok).unwrap()));
+    g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<str> | <ident> | <ws>", tok).unwrap()));
+
+    let mut rule_ids = BTreeMap::new();
+    rule_ids.insert("tok".to_string(), RuleId(0));
+    rule_ids.insert("str".to_string(), RuleId(1));
+    rule_ids.insert("esc".to_string(), RuleId(2));
+    rule_ids.insert("interp".to_string(), RuleId(3));
+    rule_ids.insert("ident".to_string(), RuleId(4));
+    rule_ids.insert("ws".to_string(), RuleId(5));
+
+    let src = "x \"a\\n${var}z\"";
+    let res = scan_grammar_highlights_prechecked(
+        &g,
+        &rule_ids,
+        "tok",
+        src,
+        0,
+        src.len(),
+        SliceContext::full_document(),
+        GrammarOptions::default(),
+        &mut budget,
+    )
+    .expect("flat highlight scan must succeed");
+    assert!(res.skipped.is_empty());
+    assert!(res.truncated_by.is_none());
+
+    // Map rules to Helix-style scope IDs (0 = transparent container `tok` / `ws`).
+    let flat = flatten_non_overlapping(&res.spans, |rid| match rid.0 {
+        1 => Some(10), // string
+        2 => Some(20), // constant.character.escape
+        3 => Some(30), // punctuation.special (interpolation delimiters)
+        4 => Some(40), // variable
+        _ => None,     // transparent (`tok`, `ws`)
+    });
+
+    // Verify strictly sorted, non-overlapping intervals with exact nested splitting.
+    for pair in flat.windows(2) {
+        assert!(
+            pair[0].1.end <= pair[1].1.start,
+            "flattened spans must be strictly non-overlapping: {:?}",
+            flat
+        );
+    }
+    let rendered: alloc::vec::Vec<(u32, &str)> = flat
+        .iter()
+        .map(|(sc, r)| (*sc, &src[r.clone()]))
+        .collect();
+    assert_eq!(
+        rendered,
+        alloc::vec![
+            (40, "x"),
+            (10, "\"a"),
+            (20, "\\n"),
+            (30, "${"),
+            (40, "var"),
+            (30, "}"),
+            (10, "z\""),
+        ]
+    );
+}

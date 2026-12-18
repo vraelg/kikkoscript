@@ -148,6 +148,138 @@ impl Drop for ParseNode {
     }
 }
 
+/// Dense 0-based identifier for a rule inside a compiled grammar or scope map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RuleId(pub u32);
+
+/// Compact, zero-allocation `Copy` highlight span emitted directly by flat-span
+/// grammar matching (24 bytes on 64-bit targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub rule_id: RuleId,
+    pub depth: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<HighlightSpan>() <= 24);
+
+/// Result of flat, zero-`SpanNode` highlight scanning over a live-edited buffer
+/// or viewport slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatScanResult {
+    /// Raw matched highlight spans (potentially nested when subrules capture inner tokens).
+    pub spans: Vec<HighlightSpan>,
+    /// Coalesced unmatched/error byte ranges `(start, end)` skipped during resynchronization.
+    pub skipped: Vec<(usize, usize)>,
+    /// Byte offset in `input` where scanning stopped.
+    pub end_offset: usize,
+    /// Non-`None` when scanning halted early due to a resource cap while preserving
+    /// all spans already collected up to `end_offset`.
+    pub truncated_by: Option<RegexRuntimeError>,
+}
+
+/// Flattens potentially nested or overlapping [`HighlightSpan`]s into a strictly
+/// sorted, non-overlapping sequence of `(scope_id, start..end)` ranges ready
+/// for editor overlay renderers such as Helix's `OverlayHighlights::Heterogenous`.
+///
+/// Spans whose `rule_id` maps to `None` via `resolve_scope` act as transparent
+/// containers (their nested children still render). When multiple mapped spans
+/// overlap, the deepest span (highest `depth`, breaking ties by narrower width,
+/// then later emission order) wins, splitting enclosing parent spans cleanly
+/// around nested tokens such as escape sequences or string interpolations.
+/// Adjacent output ranges with the same `scope_id` are coalesced.
+pub fn flatten_non_overlapping<F>(
+    spans: &[HighlightSpan],
+    mut resolve_scope: F,
+) -> Vec<(u32, core::ops::Range<usize>)>
+where
+    F: FnMut(RuleId) -> Option<u32>,
+{
+    struct MappedSpan {
+        start: usize,
+        end: usize,
+        depth: u16,
+        order: usize,
+        scope: u32,
+    }
+
+    let mut mapped: Vec<MappedSpan> = Vec::with_capacity(spans.len());
+    for (order, sp) in spans.iter().enumerate() {
+        if sp.start >= sp.end {
+            continue;
+        }
+        if let Some(scope) = resolve_scope(sp.rule_id) {
+            mapped.push(MappedSpan {
+                start: sp.start,
+                end: sp.end,
+                depth: sp.depth,
+                order,
+                scope,
+            });
+        }
+    }
+    if mapped.is_empty() {
+        return Vec::new();
+    }
+
+    // Event sweep: (byte_pos, is_start, mapped_idx). Process exits (false) before enters (true).
+    let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(mapped.len() * 2);
+    for (idx, m) in mapped.iter().enumerate() {
+        events.push((m.start, true, idx));
+        events.push((m.end, false, idx));
+    }
+    events.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut active: Vec<usize> = Vec::new();
+    let mut out: Vec<(u32, core::ops::Range<usize>)> = Vec::with_capacity(mapped.len());
+    let mut prev_pos = events[0].0;
+    let mut ev_idx = 0usize;
+
+    while ev_idx < events.len() {
+        let cur_pos = events[ev_idx].0;
+        if cur_pos > prev_pos && !active.is_empty() {
+            let mut best_idx = active[0];
+            let mut best = &mapped[best_idx];
+            for &cand_idx in &active[1..] {
+                let cand = &mapped[cand_idx];
+                let better = cand.depth > best.depth
+                    || (cand.depth == best.depth
+                        && ((cand.end - cand.start) < (best.end - best.start)
+                            || ((cand.end - cand.start) == (best.end - best.start)
+                                && cand.order > best.order)));
+                if better {
+                    best_idx = cand_idx;
+                    best = cand;
+                }
+            }
+            let scope = mapped[best_idx].scope;
+            if let Some(last) = out.last_mut() {
+                if last.0 == scope && last.1.end == prev_pos {
+                    last.1.end = cur_pos;
+                } else {
+                    out.push((scope, prev_pos..cur_pos));
+                }
+            } else {
+                out.push((scope, prev_pos..cur_pos));
+            }
+        }
+
+        while ev_idx < events.len() && events[ev_idx].0 == cur_pos {
+            let (_, is_start, idx) = events[ev_idx];
+            if is_start {
+                active.push(idx);
+            } else if let Some(pos) = active.iter().position(|&x| x == idx) {
+                active.swap_remove(pos);
+            }
+            ev_idx += 1;
+        }
+        prev_pos = cur_pos;
+    }
+
+    out
+}
+
 /// Boundary metadata describing how an input `&str` slice sits inside a larger
 /// host buffer (such as a Helix `ropey::Rope`), preserving exact anchor (`^`,
 /// `$`, `^^`, `$$`, `\b`, `<<`, `>>`) and `<ws>` word-boundary semantics

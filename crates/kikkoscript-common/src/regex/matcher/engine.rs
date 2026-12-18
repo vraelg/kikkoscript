@@ -323,6 +323,9 @@ impl<'a> Matcher<'a> {
                 &mut |_, end| Ok(MatchSignal::Matched(end)),
             ),
             RxNode::PosCapture(inner) => {
+                if self.flat_spans {
+                    return self.match_node(inner, pos, depth);
+                }
                 let m = self.mark();
                 match self.match_node(inner, pos, depth)? {
                     MatchSignal::Matched(end) => {
@@ -336,6 +339,9 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::NamedCapture(name, inner) => {
+                if self.flat_spans {
+                    return self.match_node(inner, pos, depth);
+                }
                 let m = self.mark();
                 match self.match_node(inner, pos, depth)? {
                     MatchSignal::Matched(end) => {
@@ -568,6 +574,12 @@ impl<'a> Matcher<'a> {
                 }
                 let node_start = sub_cap_start.unwrap_or(pos).clamp(pos, end);
                 let node_end = sub_cap_end.unwrap_or(end).clamp(node_start, end);
+                if self.flat_spans {
+                    if let Some(&rid) = self.rule_id_lookup.and_then(|m| m.get(rule_name)) {
+                        self.push_highlight_span(rid, depth + 1, node_start, node_end)?;
+                    }
+                    return Ok(MatchSignal::Matched(end));
+                }
                 let mut sub_caps = BTreeMap::new();
                 let mut sub_caps_all: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
                 for (k, s, e) in self.cap_trail.drain(sub_mark.cap_len..) {
@@ -681,6 +693,9 @@ impl<'a> Matcher<'a> {
         match node {
             RxNode::Seq(items) => self.match_seq_with_k(items, 0, pos, depth, k),
             RxNode::PosCapture(inner) => {
+                if self.flat_spans {
+                    return self.match_with_k(inner, pos, depth, k);
+                }
                 let start = pos;
                 let m = self.mark();
                 let res = self.match_with_k(inner, pos, depth, &mut |eng, mid| {
@@ -698,6 +713,9 @@ impl<'a> Matcher<'a> {
                 Ok(res)
             }
             RxNode::NamedCapture(name, inner) => {
+                if self.flat_spans {
+                    return self.match_with_k(inner, pos, depth, k);
+                }
                 let start = pos;
                 let name = name.clone();
                 let m = self.mark();
@@ -1378,6 +1396,7 @@ impl<'a> Matcher<'a> {
                 let saved_caps = eng.cap_trail.split_off(m.cap_len);
                 let saved_pos = eng.pos_trail.split_off(m.pos_len);
                 let saved_children = eng.child_trail.split_off(m.child_len);
+                let saved_spans = eng.span_trail.split_off(m.span_len);
                 let saved_cs =
                     core::mem::replace(&mut eng.cap_start_override, m.cap_start_override);
                 let saved_ce = core::mem::replace(&mut eng.cap_end_override, m.cap_end_override);
@@ -1437,6 +1456,7 @@ impl<'a> Matcher<'a> {
                         eng.cap_trail.extend(saved_caps);
                         eng.pos_trail.extend(saved_pos);
                         eng.child_trail.extend(saved_children);
+                        eng.span_trail.extend(saved_spans);
                         eng.cap_start_override = saved_cs;
                         eng.cap_end_override = saved_ce;
                         Ok(MatchSignal::Fail)
