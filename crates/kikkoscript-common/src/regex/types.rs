@@ -519,6 +519,9 @@ pub enum RegexRuntimeError {
     InputTooLarge(usize),
     MissingRule(String),
     LeftRecursion(Vec<String>),
+    /// Value supplied to [`CompiledGrammar::from_data`](super::CompiledGrammar::from_data)
+    /// was not a grammar Record of `Regex` rules.
+    InvalidGrammar(String),
 }
 
 impl core::error::Error for RegexRuntimeError {}
@@ -554,6 +557,7 @@ impl fmt::Display for RegexRuntimeError {
                 "Left-recursive grammar cycle detected: {}",
                 cycle.join(" -> ")
             ),
+            RegexRuntimeError::InvalidGrammar(msg) => write!(f, "Invalid grammar value: {}", msg),
         }
     }
 }
@@ -644,6 +648,7 @@ pub(super) fn runtime_err_to_parse_error(
         RegexRuntimeError::InputTooLarge(_) => ParseErrorKind::InputTooLarge,
         RegexRuntimeError::MissingRule(_) => ParseErrorKind::MissingRule,
         RegexRuntimeError::LeftRecursion(_) => ParseErrorKind::LeftRecursion,
+        RegexRuntimeError::InvalidGrammar(_) => ParseErrorKind::ParseError,
     };
     let rule = match err {
         RegexRuntimeError::MissingRule(r) => r.clone(),

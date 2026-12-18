@@ -105,7 +105,12 @@ use alloc::sync::Arc;
 pub use common::{
     effect::{Effect as RaisedEffect, CONDITION_EFFECT_ID, WARNING_EFFECT_ID},
     lambda::Lambda,
-    regex::{ParseError, ParseErrorKind, RegexRuntimeError, TraceEvent, TraceEventKind},
+    regex::{
+        flatten_non_overlapping, CompiledGrammar, FirstSet, FlatScanResult, GrammarOptions,
+        HighlightSpan, IncrementalHighlighter, LexerState, LineHighlight, ParseError,
+        ParseErrorKind, PartialScanResult, RegexRuntimeError, RuleId, SliceContext, SpanNode,
+        TraceEvent, TraceEventKind, TransitionTarget, ViewportHighlights,
+    },
     BytecodeError, Bytes, Closure, Data, EffectRow, EffectTag, EffectType, FieldRow, FloatArray,
     HostFnHandle, InferredType, Inject, InvalidOpcodeError, MacroOrigin, Module, ModuleLoadError,
     PackageEntry, Rat, RecordData, RegexCompileError, Scheme, Source, Span, SpanKey, Ty,
@@ -269,6 +274,8 @@ const _: () = {
     assert_send_sync::<Edition>();
     assert_send_sync::<ModuleInterface>();
     assert_send_sync::<CompiledModule>();
+    assert_send_sync::<CompiledGrammar>();
+    assert_send_sync::<IncrementalHighlighter>();
     assert_send_sync::<json::JsonValue>();
 
     assert_error::<Syntax>();

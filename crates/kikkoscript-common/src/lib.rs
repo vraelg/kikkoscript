@@ -61,8 +61,10 @@ pub use module::{
 };
 pub use rat::Rat;
 pub use regex::{
-    ParseError, ParseErrorKind, ParseNode, RegexFlags, RegexMatch, RegexProgram,
-    RegexRuntimeError, TraceEvent, TraceEventKind,
+    flatten_non_overlapping, CompiledGrammar, FirstSet, FlatScanResult, GrammarOptions,
+    HighlightSpan, IncrementalHighlighter, LexerState, LineHighlight, ParseError, ParseErrorKind,
+    ParseNode, PartialScanResult, RegexFlags, RegexMatch, RegexProgram, RegexRuntimeError, RuleId,
+    SliceContext, SpanNode, TraceEvent, TraceEventKind, TransitionTarget, ViewportHighlights,
 };
 pub use source::Source;
 pub use span::{FormattedSpan, MacroOrigin, Span, SpanKey, Spanned};
@@ -89,6 +91,10 @@ const _: () = {
     assert_send_sync::<Ty>();
     assert_send_sync::<Effect>();
     assert_send_sync::<RegexProgram>();
+    assert_send_sync::<CompiledGrammar>();
+    assert_send_sync::<IncrementalHighlighter>();
+    assert_send_sync::<LexerState>();
+    assert_send_sync::<HighlightSpan>();
 
     assert_error::<BytecodeError>();
     assert_error::<VerifyError>();

@@ -1075,6 +1075,40 @@ impl<'a> Host<'a> {
         deserialize_as::<T>(data)
     }
 
+    /// Extracts and compiles a [`CompiledGrammar`](crate::CompiledGrammar) from
+    /// an evaluated KikkoScript grammar [`Data::Record`] (e.g., returned by a
+    /// `grammar Name do ... end` definition or `.kkb` grammar module).
+    pub fn extract_grammar(val: &Data) -> Result<crate::common::CompiledGrammar, HostError> {
+        crate::common::CompiledGrammar::from_data(val).map_err(|err| match err {
+            crate::common::RegexRuntimeError::InvalidGrammar(_) => {
+                HostError::type_mismatch("Grammar", val.clone())
+            }
+            other => HostError::Runtime(Trace::error("Grammar", &other.to_string(), vec![])),
+        })
+    }
+
+    /// Compiles and evaluates an inline `.kk` grammar source snippet under this
+    /// host's sandbox, returning a pre-indexed, `Send + Sync` [`CompiledGrammar`](crate::CompiledGrammar)
+    /// ready for zero-VM direct highlighting or parsing.
+    pub fn eval_grammar_str(
+        &mut self,
+        code: &str,
+    ) -> Result<crate::common::CompiledGrammar, HostError> {
+        let data = self.eval_str(code)?;
+        Self::extract_grammar(&data)
+    }
+
+    /// Runs precompiled `.kkb` v2 [`HostBytecode`] (for example loaded via
+    /// [`HostBytecode::from_bytes_untrusted`]) and compiles the returned grammar
+    /// record into a pre-indexed [`CompiledGrammar`](crate::CompiledGrammar).
+    pub fn eval_grammar_bytecode(
+        &mut self,
+        bytecode: HostBytecode,
+    ) -> Result<crate::common::CompiledGrammar, HostError> {
+        let data = self.run_bytecode(bytecode)?;
+        Self::extract_grammar(&data)
+    }
+
     /// Loads, compiles, and executes a single `.kk` file from disk.
     #[cfg(feature = "std")]
     pub fn eval_file(&mut self, path: impl AsRef<Path>) -> Result<Data, HostError> {

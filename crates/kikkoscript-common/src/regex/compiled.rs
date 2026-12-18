@@ -137,6 +137,44 @@ impl CompiledGrammar {
         Self::compile_budgeted(rules_map, &mut budget)
     }
 
+    /// Extracts a `grammar Name do ... end` [`Data::Record`](crate::Data::Record)
+    /// of [`Data::Regex`](crate::Data::Regex) rules and compiles it into a
+    /// verified, pre-indexed [`CompiledGrammar`].
+    pub fn from_data(data: &crate::Data) -> Result<Self, RegexRuntimeError> {
+        let mut budget = 5_000_000usize;
+        Self::from_data_budgeted(data, &mut budget)
+    }
+
+    /// Same as [`CompiledGrammar::from_data`], charging `step_budget` during
+    /// left-recursion verification and `FirstSet` computation.
+    pub fn from_data_budgeted(
+        data: &crate::Data,
+        step_budget: &mut usize,
+    ) -> Result<Self, RegexRuntimeError> {
+        let crate::Data::Record(rec) = data else {
+            return Err(RegexRuntimeError::InvalidGrammar(format!(
+                "expected a grammar Record of Regex rules, found {}",
+                data.format_preview(128)
+            )));
+        };
+        let mut rules_map = BTreeMap::new();
+        for (k, v) in rec.iter() {
+            match v {
+                crate::Data::Regex(rx) => {
+                    rules_map.insert(k.clone(), Arc::clone(rx));
+                }
+                other => {
+                    return Err(RegexRuntimeError::InvalidGrammar(format!(
+                        "grammar rule `{}` must be a Regex, found {}",
+                        k,
+                        other.format_preview(128)
+                    )));
+                }
+            }
+        }
+        Self::compile_budgeted(rules_map, step_budget)
+    }
+
     /// Same as [`CompiledGrammar::compile`], charging `step_budget` during static
     /// left-recursion verification and `FirstSet` fixed-point computation.
     pub fn compile_budgeted(
