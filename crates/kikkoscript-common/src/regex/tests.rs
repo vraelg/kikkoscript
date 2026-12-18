@@ -1028,3 +1028,48 @@ fn wave6_r1_audit_regressions_cuts_driver_diagnostics_goal_leaks_ltm_and_sanitiz
         paren_fail
     );
 }
+
+#[test]
+fn raku_s05_anychar_matches_newline_and_crlf_end_of_line() {
+    let mut budget = 100_000;
+    let dflt = RegexFlags::default();
+    let tok = RegexFlags {
+        ratchet: true,
+        ..Default::default()
+    };
+
+    // Raku S05: `so "\n" ~~ /./` is `True`; `\N` excludes newlines.
+    let dot = RegexProgram::compile(".", dflt).unwrap();
+    let m_nl = dot
+        .find_first("\n", &mut budget)
+        .unwrap()
+        .expect("`.` must match `\\n` per Raku S05");
+    assert_eq!(m_nl.text, "\n");
+    assert_eq!((m_nl.start, m_nl.end), (0, 1));
+
+    let not_nl = RegexProgram::compile("\\N", dflt).unwrap();
+    assert!(
+        not_nl.find_first("\n", &mut budget).unwrap().is_none(),
+        "`\\N` must continue rejecting `\\n`"
+    );
+
+    // Idiomatic multiline block comment `'/*' .*? '*/'` works across LF and CRLF.
+    let block_comment = RegexProgram::compile("'/*' .*? '*/'", tok).unwrap();
+    let m_lf = block_comment
+        .find_first("/* line 1\nline 2 */ tail", &mut budget)
+        .unwrap()
+        .expect("multiline `.*?` block comment must match across LF");
+    assert_eq!(m_lf.text, "/* line 1\nline 2 */");
+
+    let m_crlf = block_comment
+        .find_first("/* line 1\r\nline 2 */ tail", &mut budget)
+        .unwrap()
+        .expect("multiline `.*?` block comment must match across CRLF");
+    assert_eq!(m_crlf.text, "/* line 1\r\nline 2 */");
+
+    // `$$` (`Anchor::EndOfLine`) matches before `\r\n`, before `\n`, and at EOF.
+    let line_rx = RegexProgram::compile("^^ \\N* $$", tok).unwrap();
+    let all = line_rx.find_all("alpha\r\nbeta\ngamma", &mut budget).unwrap();
+    let texts: alloc::vec::Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, alloc::vec!["alpha", "beta", "gamma"]);
+}

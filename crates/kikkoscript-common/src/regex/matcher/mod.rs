@@ -684,7 +684,12 @@ impl<'a> Matcher<'a> {
             Anchor::StartOfString => pos == 0,
             Anchor::EndOfString => pos == self.input.len(),
             Anchor::StartOfLine => pos == 0 || self.input.as_bytes()[pos - 1] == b'\n',
-            Anchor::EndOfLine => pos == self.input.len() || self.input.as_bytes()[pos] == b'\n',
+            Anchor::EndOfLine => {
+                let bytes = self.input.as_bytes();
+                pos == bytes.len()
+                    || bytes[pos] == b'\n'
+                    || (bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n'))
+            }
             Anchor::WordBoundary => {
                 let before = self.input[..pos]
                     .chars()

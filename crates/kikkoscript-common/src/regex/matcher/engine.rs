@@ -108,15 +108,13 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::AnyChar => {
+                // Raku S05: `.` matches any single character including `\n`
+                // (`\N` / `RxNode::NotNewline` matches any non-newline character).
                 let rest = self.rest_at(pos);
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
-                if ch == '\n' {
-                    self.note_failure(pos, node);
-                    return Ok(MatchSignal::Fail);
-                }
                 Ok(MatchSignal::Matched(pos + ch.len_utf8()))
             }
             RxNode::LogicalNewline => {
