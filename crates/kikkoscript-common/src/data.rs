@@ -2589,7 +2589,15 @@ impl Data {
                             if Arc::ptr_eq(a, b) {
                                 Ordering::Equal
                             } else {
-                                work = work.saturating_add(a.source.len().min(b.source.len()) / 32);
+                                let sym_work = a
+                                    .sym_literal
+                                    .as_deref()
+                                    .map_or(0, str::len)
+                                    .min(b.sym_literal.as_deref().map_or(0, str::len))
+                                    / 32;
+                                work = work.saturating_add(
+                                    a.source.len().min(b.source.len()) / 32 + sym_work,
+                                );
                                 if let Some(limit) = max_work {
                                     if work > limit {
                                         return Err(());
@@ -2597,7 +2605,10 @@ impl Data {
                                 }
                                 a.source
                                     .cmp(&b.source)
-                                    .then_with(|| a.flags.format_adverbs().cmp(&b.flags.format_adverbs()))
+                                    .then_with(|| {
+                                        a.flags.format_adverbs().cmp(&b.flags.format_adverbs())
+                                    })
+                                    .then_with(|| a.sym_literal.cmp(&b.sym_literal))
                             }
                         }
                         (Data::Kind(a), Data::Kind(b)) => {
@@ -2832,7 +2843,7 @@ impl Data {
                 return if w > max_work { Err(()) } else { Ok(w) };
             }
             Data::Regex(r) => {
-                let w = r.source.len() / 32;
+                let w = r.source.len() / 32 + r.sym_literal.as_deref().map_or(0, str::len) / 32;
                 return if w > max_work { Err(()) } else { Ok(w) };
             }
             Data::RestartChecker(v) => {
@@ -2877,7 +2888,9 @@ impl Data {
                     leaf_and_edge_work = leaf_and_edge_work.saturating_add(v.len() / 8);
                 }
                 Data::Regex(r) => {
-                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(r.source.len() / 32);
+                    leaf_and_edge_work = leaf_and_edge_work
+                        .saturating_add(r.source.len() / 32)
+                        .saturating_add(r.sym_literal.as_deref().map_or(0, str::len) / 32);
                 }
                 Data::Lambda(l) => {
                     leaf_and_edge_work = leaf_and_edge_work.saturating_add(l.code.len() / 32);
@@ -3362,5 +3375,46 @@ mod tests {
         let utf8 = KkStr::from("🦀hello_world_0123456789");
         assert!(utf8.slice_bytes(1, 10).is_none());
         assert_eq!(utf8.slice_bytes(0, 4).unwrap().as_str(), "🦀");
+    }
+
+    #[test]
+    fn regex_data_cmp_distinguishes_sym_literal_for_constant_pool_dedup() {
+        use crate::{
+            lambda::Lambda,
+            regex::{RegexFlags, RegexProgram},
+        };
+
+        let flags = RegexFlags {
+            ratchet: true,
+            ascii: true,
+            ..RegexFlags::default()
+        };
+        let rx_fn = Data::Regex(Arc::new(
+            RegexProgram::compile_with_sym("<sym> >>", flags, Some("fn")).unwrap(),
+        ));
+        let rx_let = Data::Regex(Arc::new(
+            RegexProgram::compile_with_sym("<sym> >>", flags, Some("let")).unwrap(),
+        ));
+        let rx_fn_dup = Data::Regex(Arc::new(
+            RegexProgram::compile_with_sym("<sym> >>", flags, Some("fn")).unwrap(),
+        ));
+        let rx_none = Data::Regex(Arc::new(
+            RegexProgram::compile_with_sym("<sym> >>", flags, None).unwrap(),
+        ));
+
+        assert_ne!(rx_fn, rx_let);
+        assert_eq!(rx_fn.cmp(&rx_let), Ordering::Less);
+        assert_eq!(rx_let.cmp(&rx_fn), Ordering::Greater);
+        assert_eq!(rx_fn, rx_fn_dup);
+        assert_ne!(rx_none, rx_fn);
+        assert_eq!(rx_none.cmp(&rx_fn), Ordering::Less);
+
+        // Lambda::index_data must not collapse distinct :sym<...> variants into the same slot.
+        let mut lam = Lambda::empty();
+        let i_fn = lam.index_data(rx_fn);
+        let i_let = lam.index_data(rx_let);
+        let i_fn_dup = lam.index_data(rx_fn_dup);
+        assert_ne!(i_fn, i_let);
+        assert_eq!(i_fn, i_fn_dup);
     }
 }
