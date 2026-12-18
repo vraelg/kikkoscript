@@ -216,10 +216,17 @@ std = mod do
             complete = parts -> str-join sep parts,
         }
 
-        ;;; Sums integer items in O(1) space.
+        ;;; Sums `Arith` items (`Int`, `Rat`, `Float`, or custom `impl Arith`) in O(1) space.
         to-sum = Sink {
-            init = -> 0,
-            step = acc n -> Continue (acc + n),
+            init = -> zero,
+            step = acc n -> Continue (add acc n),
+            complete = identity,
+        }
+
+        ;;; Multiplies `Arith` items (`Int`, `Rat`, `Float`, or custom `impl Arith`) in O(1) space.
+        to-product = Sink {
+            init = -> one,
+            step = acc n -> Continue (mul acc n),
             complete = identity,
         }
 

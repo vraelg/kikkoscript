@@ -220,12 +220,14 @@ scale-ten = linear 10 0
 assert-eq (scale-ten 4) 40
 
 ; Pure curried data-last `|>` pipelines (`x |> f` === `f x`)
+; Reduce explicitly with `reduce`, or use polymorphic `sum` (`trait Arith`: `Int`, `Rat`, `Float`)
 score = range 1 7
     |> filter is-even
     |> map scale-ten
     |> take 2
     |> reduce (acc n -> acc + n) 0
-assert-eq score 60
+score-sum = range 1 7 |> filter is-even |> map scale-ten |> take 2 |> sum
+assert-eq (score, score-sum) (60, 60)
 
 slug = '  Hello World  '
     |> str-trim

@@ -108,13 +108,13 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 
 ### Wave 6 — Raku S05 Completeness & Zip-Family Audit Wave
 - [x] **Gate 6a — Audit Panel (Before Writing Any Metaoperator Code)**:
-  - **Signed-off verdict: zero new surface syntax (keep zip strictly library-only).** Bare `Z` collides with `Token::Label` constructors and multi-clause function equations (`as_fn_clause_line`), `[Z]` collides with list literals, `Zop` collides with Wave 1 `OpSpacing`/`Title-Kebab`/tuples/ascriptions, and non-`Z` prefixes still fail structurally against the closed 15-op binary `ResOp` set, fixed-arity tuples, `|>` precedence, and prelude-less `compile_source`. Verified O(N) / O(R * C) Vaporized scaling for `zip`, `zip-with`, `transpose`, and `map-zip`; clarified positional `(left, right)` `|>` order in docs and upgraded `sum`/`product` via prelude `trait Numeric` (`Int`, `Rat`, `Float`).
+  - **Signed-off verdict: zero new surface syntax (keep zip strictly library-only).** Bare `Z` collides with `Token::Label` constructors and multi-clause function equations (`as_fn_clause_line`), `[Z]` collides with list literals, `Zop` collides with Wave 1 `OpSpacing`/`Title-Kebab`/tuples/ascriptions, and non-`Z` prefixes still fail structurally against the closed 15-op binary `ResOp` set, fixed-arity tuples, `|>` precedence, and prelude-less `compile_source`. Verified O(N) / O(R * C) Vaporized scaling for `zip`, `zip-with`, `transpose`, and `map-zip`; clarified positional `(left, right)` `|>` order in docs and introduced prelude `trait Arith` (`zero`, `one`, `add`, `sub`, `mul` for `Int`, `Rat`, `Float`) backing polymorphic `sum`, `product`, `inc`, `dec`, and `std.stream.{ to-sum, to-product }`.
   - **Explicitly shelved (do NOT implement)**: Value-level `[op]` / `[&fn]` single-list reductions (`[+] nums`, `[++] lists`, `[&fn] items`) remain shelved. *(Existing n-ary prefix type-level `[&]` / `[|]` remain untouched.)*
 - [x] **Gate 6b — Raku S05 Implementation**:
   - Add `&` / `&&` regex conjunction.
   - Add `~` goal-matching (`'(' ~ ')' <expr>` for automatic expected-closer diagnostics).
   - Upgrade interactive stepping, conditional breakpoints, and `Goal`/`Conj`/`Cut` tracing in `kk debug-grammar`.
-  - Apply Gate 6a library-only polish (`trait Numeric` polymorphic `sum`/`product` + `zip`/`zip-with` `|>` order docs).
+  - Apply Gate 6a library-only polish (`trait Arith` polymorphic `sum`/`product`/`inc`/`dec` + `std.stream.{ to-sum, to-product }` + `zip`/`zip-with` `|>` order docs).
 
 ---
 

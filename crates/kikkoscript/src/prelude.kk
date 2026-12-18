@@ -526,11 +526,47 @@ complement = pred value -> not (pred value)
 ;;; Function composition (`compose outer inner value == outer (inner value)`).
 compose = outer inner value -> outer (inner value)
 
-;;; Adds `1` to `n`.
-inc = n -> n + 1
+;;; Open static arithmetic trait (`zero`, `one`, `add`, `sub`, `mul`) covering
+;;; `Int`, `Rat`, and `Float`, and backing polymorphic `inc`, `dec`, `sum`,
+;;; `product`, and `std.stream.{ to-sum, to-product }`. Custom types can
+;;; participate via `impl Arith for My-Type do ... end`.
+trait Arith a = do
+    zero :: a
+    one :: a
+    add :: a -> a -> a
+    sub :: a -> a -> a
+    mul :: a -> a -> a
+end
 
-;;; Subtracts `1` from `n`.
-dec = n -> n - 1
+impl Arith for Int do
+    zero = 0
+    one = 1
+    add = a b -> a + b
+    sub = a b -> a - b
+    mul = a b -> a * b
+end
+
+impl Arith for Rat do
+    zero = 0.0
+    one = 1.0
+    add = a b -> a + b
+    sub = a b -> a - b
+    mul = a b -> a * b
+end
+
+impl Arith for Float do
+    zero = 0.0e0
+    one = 1.0e0
+    add = a b -> a + b
+    sub = a b -> a - b
+    mul = a b -> a * b
+end
+
+;;; Adds `one` to `n` (`Arith a => a -> a`, covering `Int`, `Rat`, `Float`, and custom impls).
+inc = n -> add n one
+
+;;; Subtracts `one` from `n` (`Arith a => a -> a`, covering `Int`, `Rat`, `Float`, and custom impls).
+dec = n -> sub n one
 
 ;;; Returns `true` when `n` is divisible by `2`.
 is-even = n -> n % 2 == 0
@@ -808,29 +844,11 @@ some = probe coll -> do
     go coll
 end
 
-;;; Open static numeric aggregation trait covering `Int`, `Rat`, and `Float`
-;;; (`sum` returns additive identity `0`/`0.0`/`0.0e0` on `[]`; `product` returns
-;;; multiplicative identity `1`/`1.0`/`1.0e0` on `[]`). Custom numeric types can
-;;; participate via `impl Numeric for My-Num do ... end`.
-trait Numeric a = do
-    sum :: [a] -> a
-    product :: [a] -> a
-end
+;;; Sums all elements of `nums` (`Arith a => [a] -> a`, returning `zero` on `[]`).
+sum = nums -> reduce add zero nums
 
-impl Numeric for Int do
-    sum = nums -> reduce (acc n -> acc + n) 0 nums
-    product = nums -> reduce (acc n -> acc * n) 1 nums
-end
-
-impl Numeric for Rat do
-    sum = nums -> reduce (acc n -> acc + n) 0.0 nums
-    product = nums -> reduce (acc n -> acc * n) 1.0 nums
-end
-
-impl Numeric for Float do
-    sum = nums -> reduce (acc n -> acc + n) 0.0e0 nums
-    product = nums -> reduce (acc n -> acc * n) 1.0e0 nums
-end
+;;; Multiplies all elements of `nums` (`Arith a => [a] -> a`, returning `one` on `[]`).
+product = nums -> reduce mul one nums
 
 ; --- Condition-First Partial Accessors (with Named Restarts) -----------------
 

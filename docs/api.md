@@ -72,7 +72,7 @@ assert-eq ((-> first []) |> with-default 42) 42
 - **Optional chaining operator (`|?>`)**: Short-circuiting `Option` pipeline at `|>` precedence (`opt |?> f` evaluates `f v` only on `Some v`, short-circuiting to `None` without evaluating `f` on `None`).
 - **Diagnostic tap**: `tap val` (`a -> a can warn :tap/value`), emitting an advisory `:tap/value` warning and returning `val` unchanged in `|>` pipelines.
 - **Function combinators**: `identity x`, `constantly v _`, `flip f a b`, `not b`, `complement pred x`, `compose f g x`.
-- **Small numeric helpers**: `inc n`, `dec n`, `is-even n`, `is-odd n`.
+- **Arithmetic & numeric helpers (`trait Arith`)**: `zero`, `one`, `add`, `sub`, `mul`, polymorphic `inc n` / `dec n` (`Arith a => a -> a`, covering `Int`, `Rat`, `Float`, and custom `impl Arith`), plus integer parity predicates `is-even n` / `is-odd n`.
 
 ```kk
 assert-eq (compose inc (n -> n * 2) 20) 41
@@ -122,7 +122,7 @@ when uniquely owned):
 | `frequencies` | `[a] -> Map a Int` |
 | `group-by` / `index-by` | `(a -> k can e) -> [a] -> Map k [a] can e` / `Map k a can e` |
 | `into` (`trait Into`) | `Into target source => target -> source -> target` (`src \|> into target` across lists, sets, maps, and custom collections) |
-| `sum` / `product` (`trait Numeric`) | `Numeric a => [a] -> a` (built-in impls for `Int`, `Rat`, `Float`; extensible via `impl Numeric for ...`) |
+| `sum` / `product` (`trait Arith`) | `Arith a => [a] -> a` (built on `zero`/`one`/`add`/`sub`/`mul`; built-in impls for `Int`, `Rat`, `Float`; extensible via `impl Arith for ...`) |
 | `list-sort` / `list-sort-by` | Stable merge sort (`[a] -> [a]` / `(a -> a -> Bool) -> [a] -> [a]`) |
 
 ```kk
@@ -292,7 +292,7 @@ Individually compiled and cached automatically on first reference with zero star
 - **`std.stream`** (pure zero-allocation push-fold transducers & composable `Sink` records; zero `mut`, zero lazy thunks, works across lists and `std.concurrency` queues):
   - Step & composition: `Stream-Step` (`Continue a | Reduced a`), `reduced`, `is-reduced`, `unreduced`, `then-flow`.
   - Transducers: `mapping`, `filtering`, `keeping`, `flat-mapping`, `taking`, `dropping`, `taking-while`, `dropping-while`, `dedupe`, `chunk`.
-  - Sinks (`Sink { init, step, complete }`): `to-list`, `to-set`, `to-map`, `to-map-by`, `to-joined`, `to-sum`, `to-count`, `to-first`, `to-last`, `to-any`, `to-all`, `sink-map`, `sink-both` (single-pass dual aggregation with independent early stop).
+  - Sinks (`Sink { init, step, complete }`): `to-list`, `to-set`, `to-map`, `to-map-by`, `to-joined`, `to-sum` (`Arith`), `to-product` (`Arith`), `to-count`, `to-first`, `to-last`, `to-any`, `to-all`, `sink-map`, `sink-both` (single-pass dual aggregation with independent early stop).
   - Drivers: `collect`, `collect-raw`, `into-list`, `into-set`, `into-map`, `transduce`, `run-stream`, `collect-queue`.
 - **`std.ord`** (comparator combinators & value-level `make-ops` functor):
   - Primitive comparators (`a -> a -> Int`): `compare-num`, `compare-int`, `compare-float`, `compare-rat`, `compare-bool`, `compare-str`, `compare-keyword`.

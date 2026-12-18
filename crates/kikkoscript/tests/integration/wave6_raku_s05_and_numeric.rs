@@ -1,6 +1,6 @@
 //! Wave 6 Gate 6b integration tests: Raku S05 `&`/`&&` conjunction, `~` goal
 //! matching, `goal`/`conj`/`cut` trace events, formatter round-tripping, and
-//! Gate 6a `trait Numeric` polymorphic `sum` / `product`.
+//! Gate 6a `trait Arith` polymorphic `sum` / `product` / `inc` / `dec` and `std.stream` sinks.
 
 use kikkoscript::{
     common::{Data, Module, Rat, Source},
@@ -140,8 +140,10 @@ ok = "abc12" ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/
 }
 
 #[test]
-fn wave6_trait_numeric_sum_and_product_across_int_rat_float_custom_and_separate_compile() {
+fn wave6_trait_arith_sum_product_inc_dec_stream_sinks_custom_and_separate_compile() {
     let src = r#"
+use std.stream.{ collect, collect-raw, mapping, sink-both, to-sum, to-product, to-count }
+
 ; Int, Rat, and Float direct + matrix transpose pipelines
 int-sum = sum [1, 2, 3, 4]
 int-prod = product [2, 3, 4]
@@ -150,25 +152,47 @@ rat-prods = transpose [[0.5, 2.0], [4.0, 1.5]] |> map product
 flt-sum = sum [1.25e0, 2.75e0]
 flt-prod = product [0.5e0, 8.0e0]
 
+; Polymorphic `inc` and `dec` across Int, Rat, Float
+inc-dec-int = (inc 41, dec 43)
+inc-dec-rat = (inc 1.5, dec 3.5)
+inc-dec-flt = (inc 1.5e0, dec 3.5e0)
+
 ; Empty list resolves additive/multiplicative identity from target type
 empty-int = (sum ([] :: [Int]), product ([] :: [Int]))
 empty-rat = (sum ([] :: [Rat]), product ([] :: [Rat]))
 empty-flt = (sum ([] :: [Float]), product ([] :: [Float]))
 
-; Custom numeric record participates via `impl Numeric`
+; Custom arithmetic record participates via `impl Arith`
 record Money = { cents :: Int }
 
-impl Numeric for Money do
-    sum = ms -> Money { cents = ms |> map .cents |> sum }
-    product = ms -> Money { cents = ms |> map .cents |> product }
+impl Arith for Money do
+    zero = Money { cents = 0 }
+    one = Money { cents = 1 }
+    add = a b -> Money { cents = a.cents + b.cents }
+    sub = a b -> Money { cents = a.cents - b.cents }
+    mul = a b -> Money { cents = a.cents * b.cents }
 end
 
 wallet-total = sum [Money { cents = 150 }, Money { cents = 275 }]
 wallet-empty = sum ([] :: [Money])
+(wallet-inc, wallet-dec) = (inc (Money { cents = 99 }), dec (Money { cents = 101 }))
 
-; Positional `(left, right)` pipeline check with `flip zip` and `flip (zip-with f)`
+; Tuple-destructured lambdas calling trait methods resolve monomorphically at use sites
+(tup-inc, tup-str) = (x -> inc x, y -> to-string y)
+tup-trait-res = (tup-inc 1.5, tup-str 42)
+
+; Positional `(left, right)` pipeline check with `flip zip` and first-class `add`/`sub`/`mul`
 piped-zip = [1, 2, 3] |> flip zip [10, 20]
-piped-sub = [10, 20, 30] |> flip (zip-with (a b -> a - b)) [1, 2]
+piped-sub = [10, 20, 30] |> flip (zip-with sub) [1, 2]
+rat-zip-add = zip-with add [0.5, 1.25] [1.5, 0.75]
+flt-zip-mul = zip-with mul [2.0e0, 3.0e0] [4.0e0, 5.0e0]
+
+; Polymorphic `std.stream.{ to-sum, to-product }` across Int, Rat, Float, Money, and qualified access
+stream-int = collect-raw (sink-both to-sum to-product) [2, 3, 4]
+stream-rat = collect (sink-both to-sum to-count) (mapping inc) [0.5, 1.5]
+stream-flt = (collect-raw std.stream.to-sum [1.25e0, 2.75e0], collect-raw std.stream.to-product [2.0e0, 3.5e0])
+stream-money = collect-raw to-sum [Money { cents = 120 }, Money { cents = 80 }]
+stream-empty-rat = (collect-raw to-sum ([] :: [Rat]), collect-raw to-product ([] :: [Rat]))
 
 (
     int-sum,
@@ -184,12 +208,24 @@ piped-sub = [10, 20, 30] |> flip (zip-with (a b -> a - b)) [1, 2]
     wallet-empty.cents,
     piped-zip,
     piped-sub,
+    inc-dec-int,
+    inc-dec-rat,
+    inc-dec-flt,
+    (wallet-inc.cents, wallet-dec.cents),
+    rat-zip-add,
+    flt-zip-mul,
+    stream-int,
+    stream-rat,
+    stream-flt,
+    stream-money.cents,
+    stream-empty-rat,
+    tup-trait-res,
 )
 "#;
 
     let res = Host::sandbox(5_000_000)
         .eval_str(src)
-        .expect("trait Numeric sum/product script must succeed");
+        .expect("trait Arith script must succeed");
     let Data::Tuple(items) = res else {
         panic!("expected tuple result, got {:?}", res);
     };
@@ -221,45 +257,102 @@ piped-sub = [10, 20, 30] |> flip (zip-with (a b -> a - b)) [1, 2]
         items[12],
         Data::list(vec![Data::Integer(9), Data::Integer(18)])
     );
+    assert_eq!(
+        items[13],
+        Data::tuple(vec![Data::Integer(42), Data::Integer(42)])
+    );
+    assert_eq!(items[14], Data::tuple(vec![rat_data(5, 2), rat_data(5, 2)]));
+    assert_eq!(
+        items[15],
+        Data::tuple(vec![Data::Float(2.5), Data::Float(2.5)])
+    );
+    assert_eq!(
+        items[16],
+        Data::tuple(vec![Data::Integer(100), Data::Integer(100)])
+    );
+    assert_eq!(items[17], Data::list(vec![rat_data(2, 1), rat_data(2, 1)]));
+    assert_eq!(
+        items[18],
+        Data::list(vec![Data::Float(8.0), Data::Float(15.0)])
+    );
+    assert_eq!(
+        items[19],
+        Data::tuple(vec![Data::Integer(9), Data::Integer(24)])
+    );
+    assert_eq!(
+        items[20],
+        Data::tuple(vec![rat_data(4, 1), Data::Integer(2)])
+    );
+    assert_eq!(
+        items[21],
+        Data::tuple(vec![Data::Float(4.0), Data::Float(7.0)])
+    );
+    assert_eq!(items[22], Data::Integer(200));
+    assert_eq!(items[23], Data::tuple(vec![rat_data(0, 1), rat_data(1, 1)]));
+    assert_eq!(
+        items[24],
+        Data::tuple(vec![rat_data(5, 2), Data::string("42")])
+    );
 
-    // Verify `trait Numeric` resolves cleanly across separate compilation (`ModuleCache`).
+    // Verify `trait Arith` resolves cleanly across separate compilation (`ModuleCache`).
     let mut cache = ModuleCache::new();
-    let lib_src = "@pub { col-sums }\ncol-sums = rows -> transpose rows |> map sum\n";
-    let main_src = "use math.{ col-sums }\ncol-sums [[1.5, 2.5], [0.5, 1.5]]\n";
+    let lib_src = "@pub { col-sums, bumped-sum }\ncol-sums = rows -> transpose rows |> map sum\nbumped-sum = xs -> xs |> map inc |> sum\n";
+    let main_src = "use math.{ col-sums, bumped-sum }\n(col-sums [[1.5, 2.5], [0.5, 1.5]], bumped-sum [0.5, 1.5])\n";
     let child = Module::from_parts(Source::named(lib_src, "math.kk"), vec![]).with_name("math");
     let root = Module::from_parts(Source::named(main_src, "main.kk"), vec![child]);
     let (closure, _ty) = compile_module_with_prelude_cache(&root, &mut cache)
-        .expect("separate compilation with trait Numeric must succeed");
+        .expect("separate compilation with trait Arith must succeed");
     let val = Fiber::init(closure)
         .with_step_budget(5_000_000)
         .eval()
-        .expect("separately compiled module using trait Numeric must run");
-    assert_eq!(val, Data::list(vec![rat_data(2, 1), rat_data(4, 1)]));
+        .expect("separately compiled module using trait Arith must run");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::list(vec![rat_data(2, 1), rat_data(4, 1)]),
+            rat_data(4, 1),
+        ])
+    );
+
+    // Soundness check: a single tuple-destructured closure holding a trait dictionary
+    // cannot be called at two incompatible types.
+    let bad_poly_pat = "(f, _) = (x -> inc x, 0)\n(f 1, f 1.5)\n";
+    assert!(
+        Host::sandbox(1_000_000).eval_str(bad_poly_pat).is_err(),
+        "tuple-destructured trait closure must stay monomorphic"
+    );
 }
 
 #[test]
-fn wave6_r1_typecheck_false_plain_record_sum_and_product_fields() {
+fn wave6_r1_typecheck_false_plain_record_arith_and_sum_fields() {
     let src = "\
-record Tally = { sum :: Int, product :: Int }
-r = Tally { sum = 11, product = 22 }
+record Tally = { sum :: Int, product :: Int, add :: Int, sub :: Int, mul :: Int, zero :: Int, one :: Int, inc :: Int, dec :: Int }
+r = Tally { sum = 11, product = 22, add = 1, sub = 2, mul = 3, zero = 0, one = 1, inc = 5, dec = 4 }
 m = mod do
   sum = 33
   product = 44
+  add = 55
 end
+add = a b -> a + b
+inc = x -> x + 1
 self-app = x -> x x
-(r.sum, r.product, m.sum, m.product)
+(r.sum, r.product, r.add, m.sum, m.product, m.add, add 2 3, inc 9)
 ";
     let val = Host::new()
         .with_typecheck(false)
         .eval_str(src)
-        .expect("typecheck(false) script accessing plain .sum/.product fields must succeed");
+        .expect("typecheck(false) script shadowing/accessing Arith field names must succeed");
     assert_eq!(
         val,
         Data::tuple(vec![
             Data::Integer(11),
             Data::Integer(22),
+            Data::Integer(1),
             Data::Integer(33),
             Data::Integer(44),
+            Data::Integer(55),
+            Data::Integer(5),
+            Data::Integer(10),
         ])
     );
 }

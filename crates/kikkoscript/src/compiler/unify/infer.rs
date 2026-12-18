@@ -1424,6 +1424,7 @@ impl Unifier {
         // `(a: Int | String, b) = expr`, `[h, ..t] = xs`, etc.).
         let non_exp = is_non_expansive(expr, &self.scopes.mutable_symbols)
             && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols);
+        let prev_wanted_len = self.traits.wanted_stack.last().map_or(0, Vec::len);
         if non_exp {
             self.arena.level += 1;
         }
@@ -1453,6 +1454,31 @@ impl Unifier {
         };
         if non_exp {
             self.arena.level -= 1;
+            // Compound pattern bindings (`(f, g) = ...`) cannot carry per-symbol trait
+            // dictionary parameters; clamp any type/effect variables referenced by newly
+            // emitted trait constraints so they stay monomorphic and unify at call sites
+            // instead of being generalized away from their wanted constraints.
+            let new_constraints: Vec<(Ty, Option<EffectRow>)> = self
+                .traits
+                .wanted_stack
+                .last()
+                .map(|w| {
+                    w.get(prev_wanted_len..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|wc| (wc.ty.clone(), wc.effect.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (wty, weff) in new_constraints {
+                self.clamp_levels(&wty, self.arena.level);
+                if let Some(er) = weff {
+                    let (_, tail) = self.flatten_effect_row(&er);
+                    if let Some(rv) = tail {
+                        self.lower_row_var_level(rv, self.arena.level);
+                    }
+                }
+            }
             for (sym, ty) in bound {
                 let scheme = self.generalize_checked(&ty, &pat.span)?;
                 self.scopes.env.insert(sym, scheme);
