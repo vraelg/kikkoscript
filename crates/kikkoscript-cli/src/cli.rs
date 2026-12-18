@@ -247,6 +247,10 @@ pub struct DebugGrammarOpts {
     pub profile: bool,
     pub trace: bool,
     pub json: bool,
+    pub breaks: Vec<String>,
+    pub break_fail: bool,
+    pub ignores: Vec<String>,
+    pub max_steps: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,7 +440,7 @@ SUBCOMMANDS:
     repl [--sandbox | --allow-shell]         Starts an interactive REPL with condition debugging
     lsp                                      Starts the Language Server Protocol server on stdio
     debug-grammar [OPTS] FILE GRAMMAR RULE [INPUT]
-                                             Debugs a grammar (--input-file, --why, --profile, --trace, --json)
+                                             Debugs a grammar (--input-file, --why, --profile, --trace, --json, --break, --break-fail, --ignore, --max-steps)
 
 TARGET & WORKSPACE OPTIONS (`run`, `build`, `check`, `test`, `tree`, `add`, `update`, `doc`):
     -p, --package PKG                Select a workspace member package
@@ -545,6 +549,10 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
     let mut profile = false;
     let mut trace = false;
     let mut json = false;
+    let mut breaks: Vec<String> = Vec::new();
+    let mut break_fail = false;
+    let mut ignores: Vec<String> = Vec::new();
+    let mut max_steps: Option<usize> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -555,6 +563,64 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
             "--profile" => profile = true,
             "--trace" => trace = true,
             "--json" => json = true,
+            "--break-fail" => break_fail = true,
+            "--break" => {
+                i += 1;
+                let Some(spec) = args.get(i) else {
+                    return Err("`--break` requires a rule name or conditional breakpoint spec".to_string());
+                };
+                if spec.trim().is_empty() {
+                    return Err("`--break` requires a non-empty breakpoint spec".to_string());
+                }
+                breaks.push(spec.clone());
+            }
+            s if s.starts_with("--break=") => {
+                let spec = &s["--break=".len()..];
+                if spec.trim().is_empty() {
+                    return Err("`--break=` requires a non-empty breakpoint spec".to_string());
+                }
+                breaks.push(spec.to_string());
+            }
+            "--ignore" => {
+                i += 1;
+                let Some(rule) = args.get(i) else {
+                    return Err("`--ignore` requires a rule name".to_string());
+                };
+                if rule.trim().is_empty() {
+                    return Err("`--ignore` requires a non-empty rule name".to_string());
+                }
+                ignores.push(rule.trim().to_string());
+            }
+            s if s.starts_with("--ignore=") => {
+                let rule = s["--ignore=".len()..].trim();
+                if rule.is_empty() {
+                    return Err("`--ignore=` requires a non-empty rule name".to_string());
+                }
+                ignores.push(rule.to_string());
+            }
+            "--max-steps" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("`--max-steps` requires a positive integer".to_string());
+                };
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid `--max-steps` value `{}`", raw))?;
+                if parsed == 0 || parsed > 50_000_000 {
+                    return Err("`--max-steps` must be between 1 and 50000000".to_string());
+                }
+                max_steps = Some(parsed);
+            }
+            s if s.starts_with("--max-steps=") => {
+                let raw = &s["--max-steps=".len()..];
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid `--max-steps=` value `{}`", raw))?;
+                if parsed == 0 || parsed > 50_000_000 {
+                    return Err("`--max-steps=` must be between 1 and 50000000".to_string());
+                }
+                max_steps = Some(parsed);
+            }
             "--input-file" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
@@ -583,7 +649,7 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
 
     if positionals.len() < 3 || positionals.len() > 4 {
         return Err(
-            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--trace] [--json] <file.kk> <grammar-expr> <start-rule> [input]`"
+            "Usage: `kk debug-grammar [--input-file PATH|-] [--why] [--profile] [--trace] [--json] [--break SPEC] [--break-fail] [--ignore RULE] [--max-steps N] <file.kk> <grammar-expr> <start-rule> [input]`"
                 .to_string(),
         );
     }
@@ -608,6 +674,10 @@ fn parse_debug_grammar(args: &[String]) -> Result<Cli, String> {
         profile,
         trace,
         json,
+        breaks,
+        break_fail,
+        ignores,
+        max_steps,
     }))
 }
 
@@ -2514,5 +2584,39 @@ mod tests {
         assert_eq!(Cli::parse_args(&s(&["test", "-h"])).unwrap(), Cli::Help);
         assert!(Cli::parse_args(&s(&["bogus"])).is_err());
         assert!(Cli::parse_args(&s(&["check", "--unknown"])).is_err());
+        assert_eq!(
+            Cli::parse_args(&s(&[
+                "debug-grammar",
+                "--break",
+                "paren if fail",
+                "--break=expr @ 4",
+                "--break-fail",
+                "--ignore",
+                "ws",
+                "--max-steps=500000",
+                "g.kk",
+                "Lang",
+                "top",
+                "(a",
+            ]))
+            .unwrap(),
+            Cli::DebugGrammar(DebugGrammarOpts {
+                path: PathBuf::from("g.kk"),
+                grammar_expr: "Lang".to_string(),
+                start_rule: "top".to_string(),
+                input: Some("(a".to_string()),
+                input_file: None,
+                why: false,
+                profile: false,
+                trace: false,
+                json: false,
+                breaks: vec!["paren if fail".to_string(), "expr @ 4".to_string()],
+                break_fail: true,
+                ignores: vec!["ws".to_string()],
+                max_steps: Some(500_000),
+            })
+        );
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--max-steps=0", "g.kk", "G", "top", "x"])).is_err());
+        assert!(Cli::parse_args(&s(&["debug-grammar", "--break", "", "g.kk", "G", "top", "x"])).is_err());
     }
 }

@@ -107,14 +107,14 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 - [x] Least-privilege capability-scoped `kk build` profiles (replacing ambient `with_shell()` in `crates/kikkoscript-cli/src/build.rs`) + optional `[host]` / `[effects]` manifest metadata for `.kk` shims paired with Rust crates.
 
 ### Wave 6 — Raku S05 Completeness & Zip-Family Audit Wave
-- [ ] **Gate 6a — Audit Panel (Before Writing Any Metaoperator Code)**:
-  - **User guidance to panel on Raku zip (`Z`, `Zop`, `[Zop]`)**: User leans strongly in favor of *chilling it* with the zip operator family, noting that `zip`, `zip-with`, `transpose`, and `map-zip` in `prelude.kk` already cover the semantics with zero parser additions. Default recommendation is to keep zip library-only unless the panel presents an overwhelming, concrete reason otherwise.
-  - **Explicitly shelved (do NOT implement)**: Value-level `[op]` / `[&fn]` single-list reductions (`[+] nums`, `[++] lists`, `[&fn] items`) are shelved as largely devoid of merit given `concat`, `sum`, `str-concat`, and `reduce` already take lists. *(Existing type-level `[&]` / `[|]` reductions remain untouched.)*
-- [ ] **Gate 6b — Raku S05 Implementation**:
+- [x] **Gate 6a — Audit Panel (Before Writing Any Metaoperator Code)**:
+  - **Signed-off verdict: zero new surface syntax (keep zip strictly library-only).** Bare `Z` collides with `Token::Label` constructors and multi-clause function equations (`as_fn_clause_line`), `[Z]` collides with list literals, `Zop` collides with Wave 1 `OpSpacing`/`Title-Kebab`/tuples/ascriptions, and non-`Z` prefixes still fail structurally against the closed 15-op binary `ResOp` set, fixed-arity tuples, `|>` precedence, and prelude-less `compile_source`. Verified O(N) / O(R * C) Vaporized scaling for `zip`, `zip-with`, `transpose`, and `map-zip`; clarified positional `(left, right)` `|>` order in docs and upgraded `sum`/`product` via prelude `trait Numeric` (`Int`, `Rat`, `Float`).
+  - **Explicitly shelved (do NOT implement)**: Value-level `[op]` / `[&fn]` single-list reductions (`[+] nums`, `[++] lists`, `[&fn] items`) remain shelved. *(Existing n-ary prefix type-level `[&]` / `[|]` remain untouched.)*
+- [x] **Gate 6b — Raku S05 Implementation**:
   - Add `&` / `&&` regex conjunction.
   - Add `~` goal-matching (`'(' ~ ')' <expr>` for automatic expected-closer diagnostics).
-  - Add interactive stepping and breakpoints in `kk debug-grammar`.
-  - Apply whatever narrow verdict (likely zero new syntax) comes out of Gate 6a.
+  - Upgrade interactive stepping, conditional breakpoints, and `Goal`/`Conj`/`Cut` tracing in `kk debug-grammar`.
+  - Apply Gate 6a library-only polish (`trait Numeric` polymorphic `sum`/`product` + `zip`/`zip-with` `|>` order docs).
 
 ---
 
@@ -128,6 +128,7 @@ Re-run Waves 7–10 after every 2–3 feature waves until all dogfooding seams, 
 
 ### Wave 8 (Circular Loop) — Diagnostics, `kk lsp`, `kk doc`, `kk fmt` & Editor UX
 - [ ] Run 20+ realistic buggy scripts through `kk check`, `kk lsp`, `kk fmt`, and `kk doc`; tighten diagnostics and fix-it hints.
+- [ ] Defer `BinOp::SmartMatch` (`~~`) constraint dispatch on unresolved `Ty::Var` RHS so unannotated higher-order uses like `zip-with (a b -> a ~~ b)` infer polymorphically across `Regex`, `Set`, `Map`, predicates, and custom `Accepts` impls (matching `std.pred.matches`).
 - [ ] Improve LSP semantic tokens, code actions, rename, and cross-module go-to-def.
 - [ ] Keep `editors/vscode/` and `editors/tree-sitter-kikkoscript/` in lockstep with every syntax change.
 

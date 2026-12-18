@@ -685,6 +685,8 @@ range = start stop -> do
 end
 
 ;;; Pairs corresponding elements of `left` and `right`, stopping at the shorter list.
+;;; Takes arguments in positional `(left, right)` order; in `|>` pipelines where the
+;;; piped value is the left list, write `xs |> flip zip ys`.
 zip = left right -> do
     go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) do
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
@@ -695,7 +697,8 @@ zip = left right -> do
 end
 
 ;;; Combines corresponding elements of `left` and `right` with `combine`,
-;;; stopping at the shorter list.
+;;; stopping at the shorter list. Takes lists in positional `(left, right)` order;
+;;; when piping the left list into `|>`, write `xs |> flip (zip-with combine) ys`.
 zip-with = combine left right -> do
     go = (acc, left-rem, right-rem) -> match (left-rem, right-rem) do
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
@@ -805,11 +808,29 @@ some = probe coll -> do
     go coll
 end
 
-;;; Sums a list of integers (`0` for `[]`).
-sum = nums -> reduce (acc n -> acc + n) 0 nums
+;;; Open static numeric aggregation trait covering `Int`, `Rat`, and `Float`
+;;; (`sum` returns additive identity `0`/`0.0`/`0.0e0` on `[]`; `product` returns
+;;; multiplicative identity `1`/`1.0`/`1.0e0` on `[]`). Custom numeric types can
+;;; participate via `impl Numeric for My-Num do ... end`.
+trait Numeric a = do
+    sum :: [a] -> a
+    product :: [a] -> a
+end
 
-;;; Multiplies a list of integers (`1` for `[]`).
-product = nums -> reduce (acc n -> acc * n) 1 nums
+impl Numeric for Int do
+    sum = nums -> reduce (acc n -> acc + n) 0 nums
+    product = nums -> reduce (acc n -> acc * n) 1 nums
+end
+
+impl Numeric for Rat do
+    sum = nums -> reduce (acc n -> acc + n) 0.0 nums
+    product = nums -> reduce (acc n -> acc * n) 1.0 nums
+end
+
+impl Numeric for Float do
+    sum = nums -> reduce (acc n -> acc + n) 0.0e0 nums
+    product = nums -> reduce (acc n -> acc * n) 1.0e0 nums
+end
 
 ; --- Condition-First Partial Accessors (with Named Restarts) -----------------
 

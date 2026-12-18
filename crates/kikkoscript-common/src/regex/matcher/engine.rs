@@ -1,13 +1,13 @@
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     vec::Vec,
 };
 use super::{LtmScore, MatchSignal, Matcher, MAX_CPS_DEPTH};
 use crate::regex::{
-    ast::{builtin_class_name, BuiltinClass, RuleArg, RxNode},
-    types::{RegexRuntimeError, SpanNode, TraceEvent, TraceEventKind},
+    ast::{builtin_class_name, node_is_non_greedy_driver, BuiltinClass, RuleArg, RxNode},
+    types::{line_col_at, RegexRuntimeError, SpanNode, TraceEvent, TraceEventKind},
 };
 
 impl<'a> Matcher<'a> {
@@ -245,6 +245,7 @@ impl<'a> Matcher<'a> {
             RxNode::Lookahead { positive, body } => {
                 let m = self.mark();
                 let saved_committed = self.committed_fail.clone();
+                let saved_goal = self.goal_fail.clone();
                 if !*positive {
                     self.suppress_failures += 1;
                 }
@@ -254,6 +255,7 @@ impl<'a> Matcher<'a> {
                 }
                 self.rewind(m);
                 self.committed_fail = saved_committed;
+                self.goal_fail = saved_goal;
                 let sig = res?;
                 let matched = matches!(sig, MatchSignal::Matched(_));
                 if matched == *positive {
@@ -267,7 +269,11 @@ impl<'a> Matcher<'a> {
                     Ok(MatchSignal::Matched(end))
                 })
             }
-            RxNode::AltOrdered(_) | RxNode::AltLongest(_) => {
+            RxNode::AltOrdered(_)
+            | RxNode::AltLongest(_)
+            | RxNode::ConjOrdered(_)
+            | RxNode::ConjLongest(_)
+            | RxNode::Goal { .. } => {
                 self.match_with_k(node, pos, depth, &mut |_, end| {
                     Ok(MatchSignal::Matched(end))
                 })
@@ -426,6 +432,12 @@ impl<'a> Matcher<'a> {
         } else {
             None
         };
+        let saved_goal = if zero_width {
+            Some(self.goal_fail.clone())
+        } else {
+            None
+        };
+        let prev_goal_seq = self.goal_fail_seq;
         self.furthest_pos = pos;
         self.furthest_rule = rule_name.to_string();
         self.flags = prog.flags;
@@ -456,6 +468,9 @@ impl<'a> Matcher<'a> {
         if let Some(prev_cf) = saved_committed {
             self.committed_fail = prev_cf;
         }
+        if let Some(prev_gf) = saved_goal {
+            self.goal_fail = prev_gf;
+        }
 
         let sig = sub_res?;
 
@@ -481,9 +496,10 @@ impl<'a> Matcher<'a> {
                 MatchSignal::Matched(end) => {
                     sub_furthest_pos > end && !sub_furthest_expected.is_empty()
                 }
-                MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::CutRule => {
-                    !sub_furthest_expected.is_empty()
-                }
+                MatchSignal::Fail
+                | MatchSignal::CutAlt
+                | MatchSignal::CutRule
+                | MatchSignal::RatchetAbort => !sub_furthest_expected.is_empty(),
             };
             if should_merge {
                 if sub_furthest_pos > self.furthest_pos {
@@ -548,20 +564,46 @@ impl<'a> Matcher<'a> {
                 })?;
                 Ok(MatchSignal::Matched(end))
             }
-            MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::CutRule => {
+            MatchSignal::Fail
+            | MatchSignal::CutAlt
+            | MatchSignal::CutRule
+            | MatchSignal::RatchetAbort => {
                 self.rewind(sub_mark);
                 if self.record_trace && !silent {
-                    let detail = if sub_furthest_expected.is_empty() {
-                        String::new()
+                    let goal_detail = if self.goal_fail_seq != prev_goal_seq {
+                        self.goal_fail.as_ref().and_then(|gf| {
+                            if gf.rule == rule_name && gf.offset >= sub_furthest_pos.max(pos) {
+                                let (ol, oc) = line_col_at(self.input, gf.open_offset);
+                                Some((
+                                    gf.offset,
+                                    format!(
+                                        "expected closing {} (to match {} at line {}:{})",
+                                        gf.goal_desc, gf.open_desc, ol, oc
+                                    ),
+                                ))
+                            } else {
+                                None
+                            }
+                        })
                     } else {
-                        format!("expected {}", sub_furthest_expected.join(" or "))
+                        None
+                    };
+                    let (fail_end, detail) = if let Some((goff, gmsg)) = goal_detail {
+                        (goff, gmsg)
+                    } else if sub_furthest_expected.is_empty() {
+                        (sub_furthest_pos.max(pos), String::new())
+                    } else {
+                        (
+                            sub_furthest_pos.max(pos),
+                            format!("expected {}", sub_furthest_expected.join(" or ")),
+                        )
                     };
                     self.push_trace(TraceEvent {
                         kind: TraceEventKind::Fail,
                         rule: rule_name.to_string(),
                         depth: depth + 1,
                         offset: pos,
-                        end: sub_furthest_pos.max(pos),
+                        end: fail_end,
                         detail,
                         captures: BTreeMap::new(),
                     })?;
@@ -673,6 +715,7 @@ impl<'a> Matcher<'a> {
                 let saved_furthest_rule = self.furthest_rule.clone();
                 let saved_furthest_expected = self.furthest_expected.clone();
                 let saved_committed = self.committed_fail.clone();
+                let saved_goal = self.goal_fail.clone();
                 self.record_trace = false;
 
                 let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(cands.len());
@@ -708,12 +751,14 @@ impl<'a> Matcher<'a> {
 
                 if ranked.is_empty() {
                     self.committed_fail = saved_committed;
+                    self.goal_fail = saved_goal;
                     return Ok(MatchSignal::Fail);
                 }
                 self.furthest_pos = saved_furthest_pos;
                 self.furthest_rule = saved_furthest_rule;
                 self.furthest_expected = saved_furthest_expected;
                 self.committed_fail = saved_committed.clone();
+                self.goal_fail = saved_goal.clone();
 
                 ranked.sort_by(|a, b| {
                     b.0.cmp(&a.0)
@@ -727,11 +772,27 @@ impl<'a> Matcher<'a> {
                     let sig = self.match_subrule(cname, false, false, false, &[], pos, depth)?;
                     match sig {
                         MatchSignal::Matched(mid) => {
+                            if self
+                                .committed_fail
+                                .as_ref()
+                                .is_some_and(|(p, _, _)| *p < mid)
+                            {
+                                self.committed_fail = saved_committed.clone();
+                            }
+                            if self.goal_fail.as_ref().is_some_and(|gf| gf.offset <= mid) {
+                                self.goal_fail = saved_goal.clone();
+                            }
                             let r = k(self, mid)?;
                             if matches!(r, MatchSignal::Matched(_)) {
                                 return Ok(r);
                             }
                             self.rewind(m);
+                            if matches!(r, MatchSignal::CutRule | MatchSignal::RatchetAbort) {
+                                return Ok(r);
+                            }
+                            if matches!(r, MatchSignal::CutAlt) {
+                                return Ok(MatchSignal::Fail);
+                            }
                             if self.flags.ratchet {
                                 return Ok(MatchSignal::Fail);
                             }
@@ -744,6 +805,10 @@ impl<'a> Matcher<'a> {
                             self.rewind(m);
                             return Ok(MatchSignal::CutRule);
                         }
+                        MatchSignal::RatchetAbort => {
+                            self.rewind(m);
+                            return Ok(MatchSignal::RatchetAbort);
+                        }
                         MatchSignal::Fail => {
                             self.rewind(m);
                         }
@@ -754,13 +819,17 @@ impl<'a> Matcher<'a> {
             RxNode::AltOrdered(branches) => {
                 let m = self.mark();
                 let saved_committed = self.committed_fail.clone();
+                let saved_goal = self.goal_fail.clone();
                 for b in branches {
                     let mut body_matched = false;
                     let sig = self.match_with_k(b, pos, depth, &mut |eng, mid| {
                         body_matched = true;
-                        // Branch body succeeded; any earlier abandoned inner cut is superseded.
+                        // Branch body succeeded; any earlier abandoned inner cut or goal failure is superseded.
                         if eng.committed_fail.as_ref().is_some_and(|(p, _, _)| *p < mid) {
                             eng.committed_fail = saved_committed.clone();
+                        }
+                        if eng.goal_fail.as_ref().is_some_and(|gf| gf.offset <= mid) {
+                            eng.goal_fail = saved_goal.clone();
                         }
                         k(eng, mid)
                     })?;
@@ -779,6 +848,10 @@ impl<'a> Matcher<'a> {
                         MatchSignal::CutRule => {
                             self.rewind(m);
                             return Ok(MatchSignal::CutRule);
+                        }
+                        MatchSignal::RatchetAbort => {
+                            self.rewind(m);
+                            return Ok(MatchSignal::RatchetAbort);
                         }
                     }
                 }
@@ -799,6 +872,7 @@ impl<'a> Matcher<'a> {
                 let saved_furthest_rule = self.furthest_rule.clone();
                 let saved_furthest_expected = self.furthest_expected.clone();
                 let saved_committed = self.committed_fail.clone();
+                let saved_goal = self.goal_fail.clone();
                 self.record_trace = false;
 
                 let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(branches.len());
@@ -822,6 +896,7 @@ impl<'a> Matcher<'a> {
                     // Keep the probe failure expectations so the error reports
                     // every branch token that could have started at `pos`.
                     self.committed_fail = saved_committed;
+                    self.goal_fail = saved_goal;
                     return Ok(MatchSignal::Fail);
                 }
 
@@ -831,6 +906,7 @@ impl<'a> Matcher<'a> {
                 self.furthest_rule = saved_furthest_rule;
                 self.furthest_expected = saved_furthest_expected;
                 self.committed_fail = saved_committed.clone();
+                self.goal_fail = saved_goal.clone();
 
                 ranked.sort_by(|a, b| {
                     b.0.cmp(&a.0)
@@ -874,6 +950,9 @@ impl<'a> Matcher<'a> {
                         if eng.committed_fail.as_ref().is_some_and(|(p, _, _)| *p < mid) {
                             eng.committed_fail = saved_committed.clone();
                         }
+                        if eng.goal_fail.as_ref().is_some_and(|gf| gf.offset <= mid) {
+                            eng.goal_fail = saved_goal.clone();
+                        }
                         k(eng, mid)
                     })?;
                     match sig {
@@ -886,6 +965,10 @@ impl<'a> Matcher<'a> {
                             self.rewind(m);
                             return Ok(MatchSignal::CutRule);
                         }
+                        MatchSignal::RatchetAbort => {
+                            self.rewind(m);
+                            return Ok(MatchSignal::RatchetAbort);
+                        }
                         MatchSignal::Fail => {
                             self.rewind(m);
                             if self.flags.ratchet && body_matched {
@@ -896,6 +979,19 @@ impl<'a> Matcher<'a> {
                 }
                 Ok(MatchSignal::Fail)
             }
+            RxNode::ConjOrdered(branches) => {
+                self.match_conj_ordered_with_k(branches, pos, depth, k)
+            }
+            RxNode::ConjLongest(branches) => {
+                self.match_conj_longest_with_k(branches, pos, depth, k)
+            }
+            RxNode::Goal {
+                open,
+                goal,
+                inner,
+                sigspace,
+                ..
+            } => self.match_goal_with_k(open, goal, inner, *sigspace, pos, depth, k),
             RxNode::Quant {
                 body,
                 min,
@@ -935,6 +1031,505 @@ impl<'a> Matcher<'a> {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_conj_exact(
+        &mut self,
+        branches: &[RxNode],
+        idx: usize,
+        base_idx: usize,
+        start_pos: usize,
+        target_end: usize,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
+        if idx >= branches.len() {
+            return k(self, target_end);
+        }
+        let m = self.mark();
+        let mut hit_target = false;
+        let sig = self.match_with_k(&branches[idx], start_pos, depth, &mut |eng, mid| {
+            if mid != target_end {
+                return Ok(MatchSignal::Fail);
+            }
+            hit_target = true;
+            eng.match_conj_exact(
+                branches,
+                idx + 1,
+                base_idx,
+                start_pos,
+                target_end,
+                depth,
+                k,
+            )
+        })?;
+        if !matches!(sig, MatchSignal::Matched(_)) {
+            if self.record_trace && !hit_target && matches!(sig, MatchSignal::Fail) {
+                self.push_trace_from_trail(
+                    TraceEventKind::Backtrack,
+                    "<conj>",
+                    depth,
+                    start_pos,
+                    target_end,
+                    format!(
+                        "branch #{} rejected span [{}..{}]",
+                        base_idx + idx,
+                        start_pos,
+                        target_end
+                    ),
+                )?;
+            }
+            self.rewind(m);
+        }
+        Ok(sig)
+    }
+
+    fn match_conj_ordered_with_k(
+        &mut self,
+        branches: &[RxNode],
+        pos: usize,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
+        if branches.is_empty() {
+            return k(self, pos);
+        }
+        if branches.len() == 1 {
+            return self.match_with_k(&branches[0], pos, depth, k);
+        }
+        if self.record_trace {
+            self.push_trace_from_trail(
+                TraceEventKind::Conj,
+                "<conj>",
+                depth,
+                pos,
+                pos,
+                format!("&& ordered ({} branches)", branches.len()),
+            )?;
+        }
+        let m = self.mark();
+        let saved_committed = self.committed_fail.clone();
+        let saved_goal = self.goal_fail.clone();
+        let mut own_ratchet_abort = false;
+        let sig = self.match_with_k(&branches[0], pos, depth, &mut |eng, target_end| {
+            eng.match_conj_exact(
+                &branches[1..],
+                0,
+                1,
+                pos,
+                target_end,
+                depth,
+                &mut |eng2, end| {
+                    if eng2
+                        .committed_fail
+                        .as_ref()
+                        .is_some_and(|(p, _, _)| *p < end)
+                    {
+                        eng2.committed_fail = saved_committed.clone();
+                    }
+                    if eng2.goal_fail.as_ref().is_some_and(|gf| gf.offset <= end) {
+                        eng2.goal_fail = saved_goal.clone();
+                    }
+                    let r = k(eng2, end)?;
+                    if matches!(r, MatchSignal::Fail) && eng2.flags.ratchet {
+                        own_ratchet_abort = true;
+                        return Ok(MatchSignal::RatchetAbort);
+                    }
+                    Ok(r)
+                },
+            )
+        })?;
+        if !matches!(sig, MatchSignal::Matched(_)) {
+            self.rewind(m);
+        }
+        Ok(if own_ratchet_abort && sig == MatchSignal::RatchetAbort {
+            MatchSignal::Fail
+        } else {
+            sig
+        })
+    }
+
+    fn match_conj_longest_with_k(
+        &mut self,
+        branches: &[RxNode],
+        pos: usize,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
+        if branches.is_empty() {
+            return k(self, pos);
+        }
+        if branches.len() == 1 {
+            return self.match_with_k(&branches[0], pos, depth, k);
+        }
+
+        // Probe every branch's declarative prefix without emitting speculative trace events.
+        // If any branch cannot start at `pos`, fail fast while preserving probe expectations.
+        let orig_trace = self.record_trace;
+        let saved_furthest_pos = self.furthest_pos;
+        let saved_furthest_rule = self.furthest_rule.clone();
+        let saved_furthest_expected = self.furthest_expected.clone();
+        let saved_committed = self.committed_fail.clone();
+        let saved_goal = self.goal_fail.clone();
+        self.record_trace = false;
+
+        let mut probes: Vec<LtmScore> = Vec::with_capacity(branches.len());
+        let probe_res: Result<bool, RegexRuntimeError> = (|| {
+            for b in branches {
+                let pm = self.mark();
+                let cand = self.probe_declarative_prefix(b, pos, depth, LtmScore::zero())?;
+                self.rewind(pm);
+                let Some((_, score)) = cand else {
+                    return Ok(false);
+                };
+                probes.push(score);
+            }
+            Ok(true)
+        })();
+
+        self.record_trace = orig_trace;
+        if !probe_res? {
+            self.committed_fail = saved_committed;
+            self.goal_fail = saved_goal;
+            return Ok(MatchSignal::Fail);
+        }
+
+        self.furthest_pos = saved_furthest_pos;
+        self.furthest_rule = saved_furthest_rule;
+        self.furthest_expected = saved_furthest_expected;
+        self.committed_fail = saved_committed.clone();
+        self.goal_fail = saved_goal.clone();
+
+        // Pick the tightest non-terminated declarative driver branch (smallest
+        // decl_len, then highest lit_prefix, then leftmost). If all branches
+        // were terminated (e.g. backtracking quant / `||`), prefer a greedy
+        // branch recursively (looking through captures, flags, and `Seq`s) so
+        // `&` favors longest match over a lazy or ordered left branch.
+        let driver_idx = probes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.terminated)
+            .min_by(|(i, a), (j, b)| {
+                a.decl_len
+                    .cmp(&b.decl_len)
+                    .then_with(|| b.lit_prefix.cmp(&a.lit_prefix))
+                    .then_with(|| i.cmp(j))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| {
+                branches
+                    .iter()
+                    .position(|b| !node_is_non_greedy_driver(b))
+                    .unwrap_or(0)
+            });
+
+        if self.record_trace {
+            self.push_trace_from_trail(
+                TraceEventKind::Conj,
+                "<conj>",
+                depth,
+                pos,
+                pos,
+                format!("& ltm ({} branches, driver #{})", branches.len(), driver_idx),
+            )?;
+        }
+
+        let m = self.mark();
+        if driver_idx == 0 {
+            let mut own_ratchet_abort = false;
+            let sig = self.match_with_k(&branches[0], pos, depth, &mut |eng, target_end| {
+                eng.match_conj_exact(
+                    &branches[1..],
+                    0,
+                    1,
+                    pos,
+                    target_end,
+                    depth,
+                    &mut |eng2, end| {
+                        if eng2
+                            .committed_fail
+                            .as_ref()
+                            .is_some_and(|(p, _, _)| *p < end)
+                        {
+                            eng2.committed_fail = saved_committed.clone();
+                        }
+                        if eng2.goal_fail.as_ref().is_some_and(|gf| gf.offset <= end) {
+                            eng2.goal_fail = saved_goal.clone();
+                        }
+                        let r = k(eng2, end)?;
+                        if matches!(r, MatchSignal::Fail) && eng2.flags.ratchet {
+                            own_ratchet_abort = true;
+                            return Ok(MatchSignal::RatchetAbort);
+                        }
+                        Ok(r)
+                    },
+                )
+            })?;
+            if !matches!(sig, MatchSignal::Matched(_)) {
+                self.rewind(m);
+            }
+            return Ok(if own_ratchet_abort && sig == MatchSignal::RatchetAbort {
+                MatchSignal::Fail
+            } else {
+                sig
+            });
+        }
+
+        // Non-zero driver: generate candidate `target_end`s from `branches[driver_idx]`
+        // (preserving failure diagnostics if the driver itself fails), then evaluate
+        // all `branches[0..n]` strictly left-to-right on a clean trail so captures
+        // and trace order are exact.
+        let orig_suppress = self.suppress_failures;
+        let pre_driver_furthest = if orig_trace {
+            Some((
+                self.furthest_pos,
+                self.furthest_rule.clone(),
+                self.furthest_expected.clone(),
+            ))
+        } else {
+            None
+        };
+        let mut seen_ends: BTreeSet<usize> = BTreeSet::new();
+        let mut exact_override: Option<MatchSignal> = None;
+
+        self.record_trace = false;
+        let driver_res =
+            self.match_with_k(&branches[driver_idx], pos, depth, &mut |eng, target_end| {
+                if exact_override.is_some() {
+                    return Ok(MatchSignal::CutRule);
+                }
+                if !seen_ends.insert(target_end) {
+                    return Ok(MatchSignal::Fail);
+                }
+                eng.charge_alloc(core::mem::size_of::<usize>() * 2)?;
+
+                let saved_caps = eng.cap_trail.split_off(m.cap_len);
+                let saved_pos = eng.pos_trail.split_off(m.pos_len);
+                let saved_children = eng.child_trail.split_off(m.child_len);
+                let saved_cs =
+                    core::mem::replace(&mut eng.cap_start_override, m.cap_start_override);
+                let saved_ce = core::mem::replace(&mut eng.cap_end_override, m.cap_end_override);
+
+                eng.record_trace = orig_trace;
+                let mut own_ratchet_abort = false;
+                let exact_res = eng.match_conj_exact(
+                    branches,
+                    0,
+                    0,
+                    pos,
+                    target_end,
+                    depth,
+                    &mut |eng2, end| {
+                        if eng2
+                            .committed_fail
+                            .as_ref()
+                            .is_some_and(|(p, _, _)| *p < end)
+                        {
+                            eng2.committed_fail = saved_committed.clone();
+                        }
+                        if eng2.goal_fail.as_ref().is_some_and(|gf| gf.offset <= end) {
+                            eng2.goal_fail = saved_goal.clone();
+                        }
+                        let r = k(eng2, end)?;
+                        if matches!(r, MatchSignal::Fail) && eng2.flags.ratchet {
+                            own_ratchet_abort = true;
+                            return Ok(MatchSignal::RatchetAbort);
+                        }
+                        Ok(r)
+                    },
+                );
+                eng.record_trace = false;
+
+                let sig = exact_res?;
+                match sig {
+                    MatchSignal::Matched(final_end) => Ok(MatchSignal::Matched(final_end)),
+                    MatchSignal::RatchetAbort => {
+                        exact_override = Some(if own_ratchet_abort {
+                            MatchSignal::Fail
+                        } else {
+                            MatchSignal::RatchetAbort
+                        });
+                        // Unwind the driver generator with `CutRule` (never downgraded by
+                        // `::` or `Alt*`) and suppress diagnostics so `branches[driver_idx]`
+                        // cannot double-record cuts already evaluated.
+                        eng.suppress_failures = orig_suppress + 1;
+                        Ok(MatchSignal::CutRule)
+                    }
+                    cut @ (MatchSignal::CutAlt | MatchSignal::CutRule) => {
+                        exact_override = Some(cut);
+                        eng.suppress_failures = orig_suppress + 1;
+                        Ok(MatchSignal::CutRule)
+                    }
+                    MatchSignal::Fail => {
+                        eng.rewind(m);
+                        eng.cap_trail.extend(saved_caps);
+                        eng.pos_trail.extend(saved_pos);
+                        eng.child_trail.extend(saved_children);
+                        eng.cap_start_override = saved_cs;
+                        eng.cap_end_override = saved_ce;
+                        Ok(MatchSignal::Fail)
+                    }
+                }
+            });
+        self.record_trace = orig_trace;
+        self.suppress_failures = orig_suppress;
+
+        let driver_sig = driver_res?;
+        if let Some(ov) = exact_override {
+            self.rewind(m);
+            return Ok(ov);
+        }
+        if matches!(driver_sig, MatchSignal::Matched(_)) {
+            return Ok(driver_sig);
+        }
+        self.rewind(m);
+        // If the driver failed without yielding any candidate span while tracing
+        // is enabled, replay it once with tracing active from the pre-driver
+        // diagnostic state (then restore post-driver diagnostics) so subrule
+        // `Fail` / `Goal` / `Cut` trace events carry complete `end` and `detail`.
+        if orig_trace && seen_ends.is_empty() {
+            let post_furthest_pos = self.furthest_pos;
+            let post_furthest_rule = self.furthest_rule.clone();
+            let post_furthest_expected = self.furthest_expected.clone();
+            let post_committed = self.committed_fail.clone();
+            let post_goal = self.goal_fail.clone();
+            let post_goal_seq = self.goal_fail_seq;
+            if let Some((pre_pos, pre_rule, pre_exp)) = pre_driver_furthest {
+                self.furthest_pos = pre_pos;
+                self.furthest_rule = pre_rule;
+                self.furthest_expected = pre_exp;
+            }
+            self.committed_fail = saved_committed;
+            self.goal_fail = saved_goal;
+            let replay_res = self.match_with_k(&branches[driver_idx], pos, depth, &mut |_, _| {
+                Ok(MatchSignal::Fail)
+            });
+            self.furthest_pos = post_furthest_pos;
+            self.furthest_rule = post_furthest_rule;
+            self.furthest_expected = post_furthest_expected;
+            self.committed_fail = post_committed;
+            self.goal_fail = post_goal;
+            self.goal_fail_seq = post_goal_seq;
+            self.rewind(m);
+            let _ = replay_res?;
+        }
+        Ok(driver_sig)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_goal_with_k(
+        &mut self,
+        open: &RxNode,
+        goal: &RxNode,
+        inner: &RxNode,
+        sigspace: bool,
+        pos: usize,
+        depth: usize,
+        k: &mut dyn FnMut(&mut Self, usize) -> Result<MatchSignal, RegexRuntimeError>,
+    ) -> Result<MatchSignal, RegexRuntimeError> {
+        let start_mark = self.mark();
+        let saved_goal = self.goal_fail.clone();
+        let open_pos = pos;
+        let goal_desc = self.describe_goal_node(goal);
+        let sig = self.match_with_k(open, pos, depth, &mut |eng, after_open| {
+            let open_desc = eng.describe_open_node(open, open_pos, after_open);
+            if eng.record_trace {
+                let cur_rule = eng.current_rule.clone();
+                eng.push_trace_from_trail(
+                    TraceEventKind::Goal,
+                    &cur_rule,
+                    depth,
+                    open_pos,
+                    after_open,
+                    format!("open {} expecting {}", open_desc, goal_desc),
+                )?;
+            }
+            let after_open_ws = if sigspace {
+                match eng.match_ws(after_open, depth)? {
+                    MatchSignal::Matched(p) => p,
+                    other => return Ok(other),
+                }
+            } else {
+                after_open
+            };
+
+            let mut goal_ever_matched = false;
+            let mut deepest_goal_miss: Option<usize> = None;
+
+            let inner_sig =
+                eng.match_with_k(inner, after_open_ws, depth, &mut |eng2, after_inner| {
+                    let before_goal = if sigspace {
+                        match eng2.match_ws(after_inner, depth)? {
+                            MatchSignal::Matched(p) => p,
+                            other => return Ok(other),
+                        }
+                    } else {
+                        after_inner
+                    };
+
+                    let mut matched_this_goal = false;
+                    let g_sig =
+                        eng2.match_with_k(goal, before_goal, depth, &mut |eng3, after_goal| {
+                            matched_this_goal = true;
+                            goal_ever_matched = true;
+                            if eng3.goal_fail.as_ref().is_some_and(|gf| gf.offset <= after_goal) {
+                                eng3.goal_fail = saved_goal.clone();
+                            }
+                            if eng3.record_trace {
+                                let cur_rule = eng3.current_rule.clone();
+                                eng3.push_trace_from_trail(
+                                    TraceEventKind::Goal,
+                                    &cur_rule,
+                                    depth,
+                                    before_goal,
+                                    after_goal,
+                                    format!("matched closing {}", goal_desc),
+                                )?;
+                            }
+                            k(eng3, after_goal)
+                        })?;
+                    if !matched_this_goal && matches!(g_sig, MatchSignal::Fail) {
+                        deepest_goal_miss = Some(
+                            deepest_goal_miss.map_or(before_goal, |prev| prev.max(before_goal)),
+                        );
+                    }
+                    Ok(g_sig)
+                })?;
+
+            if !matches!(inner_sig, MatchSignal::Matched(_)) && !goal_ever_matched {
+                if let Some(miss_pos) = deepest_goal_miss {
+                    let cur_rule = eng.current_rule.clone();
+                    eng.record_goal_fail(
+                        miss_pos,
+                        cur_rule.clone(),
+                        goal_desc.clone(),
+                        open_desc.clone(),
+                        open_pos,
+                    );
+                    eng.note_failure_desc(miss_pos, goal_desc.clone());
+                    if eng.record_trace {
+                        let (ol, oc) = line_col_at(eng.input, open_pos);
+                        eng.push_trace_from_trail(
+                            TraceEventKind::Goal,
+                            &cur_rule,
+                            depth,
+                            miss_pos,
+                            miss_pos,
+                            format!(
+                                "missing closing {} (to match {} at line {}:{})",
+                                goal_desc, open_desc, ol, oc
+                            ),
+                        )?;
+                    }
+                }
+            }
+            Ok(inner_sig)
+        })?;
+        if !matches!(sig, MatchSignal::Matched(_)) {
+            self.rewind(start_mark);
+        }
+        Ok(sig)
     }
 
 }

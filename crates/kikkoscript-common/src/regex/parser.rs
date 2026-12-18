@@ -69,11 +69,17 @@ impl<'a> RxParser<'a> {
         }
         self.depth += 1;
         let res = (|| {
-            // Parse `||` (lowest precedence, ordered) over `|` (longest-match).
+            // Parse `||` (lowest precedence, ordered) over `|` (longest-match),
+            // `&&` (sequential conjunction), and `&` (declarative LTM conjunction).
             let mut ordered = vec![self.parse_ltm_alt(stop)?];
-            while self.rest().starts_with("||") {
-                self.pos += 2;
-                ordered.push(self.parse_ltm_alt(stop)?);
+            loop {
+                self.skip_ws_and_comments();
+                if self.rest().starts_with("||") {
+                    self.pos += 2;
+                    ordered.push(self.parse_ltm_alt(stop)?);
+                } else {
+                    break;
+                }
             }
             if ordered.len() == 1 {
                 Ok(ordered.pop().unwrap())
@@ -86,12 +92,12 @@ impl<'a> RxParser<'a> {
     }
 
     fn parse_ltm_alt(&mut self, stop: Option<char>) -> Result<RxNode, String> {
-        let mut branches = vec![self.parse_seq(stop)?];
+        let mut branches = vec![self.parse_seq_conj(stop)?];
         loop {
             self.skip_ws_and_comments();
             if self.rest().starts_with('|') && !self.rest().starts_with("||") {
                 self.pos += 1;
-                branches.push(self.parse_seq(stop)?);
+                branches.push(self.parse_seq_conj(stop)?);
             } else {
                 break;
             }
@@ -103,33 +109,141 @@ impl<'a> RxParser<'a> {
         }
     }
 
+    fn parse_seq_conj(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        let mut branches = vec![self.parse_ltm_conj(stop)?];
+        loop {
+            self.skip_ws_and_comments();
+            if self.rest().starts_with("&&&") {
+                return Err(
+                    "Unexpected `&&&` in regex (use `&` for declarative conjunction or `&&` for sequential conjunction)"
+                        .to_string(),
+                );
+            }
+            if self.rest().starts_with("&&") {
+                self.pos += 2;
+                branches.push(self.parse_ltm_conj(stop)?);
+            } else {
+                break;
+            }
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RxNode::ConjOrdered(branches))
+        }
+    }
+
+    fn parse_ltm_conj(&mut self, stop: Option<char>) -> Result<RxNode, String> {
+        let mut branches = vec![self.parse_seq(stop)?];
+        loop {
+            self.skip_ws_and_comments();
+            if self.rest().starts_with('&') && !self.rest().starts_with("&&") {
+                self.pos += 1;
+                branches.push(self.parse_seq(stop)?);
+            } else {
+                break;
+            }
+        }
+        if branches.len() == 1 {
+            Ok(branches.pop().unwrap())
+        } else {
+            Ok(RxNode::ConjLongest(branches))
+        }
+    }
+
+    fn is_seq_boundary(&self, stop: Option<char>) -> bool {
+        let Some(ch) = self.peek() else {
+            return true;
+        };
+        if Some(ch) == stop {
+            if ch == ')' && self.in_capture_markers > 0 && self.rest().starts_with(")>") {
+                // `)>` closes a `<( ... )>` capture marker, not an enclosing `(...)`.
+                return false;
+            }
+            if ch == '>'
+                && self.rest().starts_with(">>")
+                && self.rest()[2..].trim_start().starts_with('>')
+            {
+                // `>>` is a right word boundary before the closing `>` of `<?before ...>`.
+                return false;
+            }
+            return true;
+        }
+        ch == '|' || ch == '&'
+    }
+
+    fn parse_goal_or_quantified(&mut self, stop: Option<char>) -> Result<(RxNode, bool), String> {
+        let open = self.parse_quantified()?;
+        let ws_after_open = self.skip_ws_and_comments();
+        if self.peek() != Some('~') || stop == Some('~') {
+            return Ok((open, ws_after_open));
+        }
+        if matches!(open, RxNode::Commit | RxNode::CommitRule) {
+            return Err("Goal operator `~` cannot use `::` or `:::` as opener".to_string());
+        }
+        if self.depth >= MAX_RX_PARSE_DEPTH {
+            return Err("Regex nesting exceeded maximum parser depth".to_string());
+        }
+        self.bump(); // '~'
+        let ws_after_tilde = self.skip_ws_and_comments();
+        if self.is_seq_boundary(stop) || self.peek() == Some('~') {
+            return Err(
+                "Goal operator `~` requires a closing goal atom after `~` (e.g. `'(' ~ ')' <expr>`)"
+                    .to_string(),
+            );
+        }
+        let goal = self.parse_quantified()?;
+        if matches!(goal, RxNode::Commit | RxNode::CommitRule) {
+            return Err("Goal operator `~` cannot use `::` or `:::` as closing goal".to_string());
+        }
+        let ws_after_goal = self.skip_ws_and_comments();
+        if self.is_seq_boundary(stop) || self.peek() == Some('~') {
+            return Err(
+                "Goal operator `~` requires a body pattern after the closing goal (e.g. `'(' ~ ')' <expr>`)"
+                    .to_string(),
+            );
+        }
+        self.depth += 1;
+        let inner_res = self.parse_goal_or_quantified(stop);
+        self.depth -= 1;
+        let (inner, ws_after_inner) = inner_res?;
+        if matches!(inner, RxNode::Commit | RxNode::CommitRule) {
+            return Err("Goal operator `~` cannot use bare `::` or `:::` as body".to_string());
+        }
+        let sigspace = self.flags.sigspace && (ws_after_open || ws_after_tilde || ws_after_goal);
+        let has_backtracking = node_has_internal_backtracking(&open)
+            || node_has_internal_backtracking(&inner)
+            || node_has_internal_backtracking(&goal);
+        Ok((
+            RxNode::Goal {
+                open: Box::new(open),
+                goal: Box::new(goal),
+                inner: Box::new(inner),
+                sigspace,
+                has_backtracking,
+            },
+            ws_after_inner,
+        ))
+    }
+
     fn parse_seq(&mut self, stop: Option<char>) -> Result<RxNode, String> {
         let mut items: Vec<RxNode> = Vec::new();
         let mut had_leading_ws = self.skip_ws_and_comments();
 
-        while let Some(ch) = self.peek() {
-            if Some(ch) == stop {
-                if ch == ')' && self.in_capture_markers > 0 && self.rest().starts_with(")>") {
-                    // `)>` closes a `<( ... )>` capture marker, not an enclosing `(...)`.
-                } else if ch == '>'
-                    && self.rest().starts_with(">>")
-                    && self.rest()[2..].trim_start().starts_with('>')
-                {
-                    // `>>` is a right word boundary before the closing `>` of `<?before ...>`.
-                } else {
-                    break;
-                }
-            }
-            if ch == '|' {
-                break;
+        while !self.is_seq_boundary(stop) {
+            if self.peek() == Some('~') {
+                return Err(
+                    "Goal operator `~` requires a preceding opener atom (e.g. `'(' ~ ')' <expr>`)"
+                        .to_string(),
+                );
             }
             // In `:s` / `:rule` mode, whitespace between items inserts `SigSpace`.
             if self.flags.sigspace && had_leading_ws && !items.is_empty() {
                 items.push(RxNode::SigSpace);
             }
-            let atom = self.parse_quantified()?;
+            let (atom, trailing_ws) = self.parse_goal_or_quantified(stop)?;
             items.push(atom);
-            had_leading_ws = self.skip_ws_and_comments();
+            had_leading_ws = trailing_ws;
         }
 
         // In `:s` / `:rule` mode, trailing whitespace after an atom inside a

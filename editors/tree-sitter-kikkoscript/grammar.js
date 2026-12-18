@@ -170,11 +170,14 @@ module.exports = grammar({
         /'(?:\\.|[^'\\])*'/,
         /"(?:\\.|[^"\\])*"/,
         /<-?\[[^\]]*\]>/,
-        /[^{}\\"';<\n]+/,
+        $.grammar_operator,
+        /[^{}\\"';<&|~\n]+/,
         /</,
       )),
       '}',
     ),
+
+    grammar_operator: _ => choice('&&', '&', '||', '|', '~'),
 
     _type_body: $ => choice(
       seq($._type_expr, 'where', $._expression),

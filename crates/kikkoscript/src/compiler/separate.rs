@@ -175,6 +175,7 @@ fn build_wrapped_ast<'a>(
     HashMap<String, PortableModuleShape>,
     Vec<ExternalDep<'a>>,
     bool,
+    usize,
 ) {
     let body_span = body_ast.span.clone();
     let host_set: HashSet<&str> = host_global_names.iter().map(|s| s.as_str()).collect();
@@ -344,6 +345,7 @@ fn build_wrapped_ast<'a>(
         }
     }
 
+    let rebind_count = rebind_stmts.len();
     let combined_body = if rebind_stmts.is_empty() {
         // Always wrap inside a `Block` when `force_outer_lambda` is true or
         // external params exist so `uncurry.rs` never collapses our synthetic
@@ -420,6 +422,7 @@ fn build_wrapped_ast<'a>(
         external_shapes,
         external_deps,
         has_outer_lambda,
+        rebind_count,
     )
 }
 
@@ -491,7 +494,7 @@ pub(crate) fn compile_module_unit(
         parsed_span.clone(),
     );
 
-    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer) =
+    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer, _) =
         build_wrapped_ast(module_ast, &mut symbols, deps, &[], true);
 
     let dep_order: Vec<(String, ModuleId)> = active_dep_indices
@@ -722,179 +725,410 @@ fn emit_arg_from_locals(
     Ok(())
 }
 
-fn collect_external_elab_names(
+fn collect_iface_elab_names(
     iface: &ModuleInterface,
-    names: &mut HashSet<String>,
+    target_names: &mut HashSet<String>,
+    module_field_names: &mut HashSet<String>,
+    contract_names: &mut HashSet<String>,
     has_contracts: &mut bool,
 ) {
     for method in iface.trait_exports.method_to_trait.keys() {
-        names.insert(method.clone());
+        target_names.insert(method.clone());
     }
     for def in iface.trait_exports.traits.values() {
         for (method, _) in &def.methods {
-            names.insert(method.clone());
+            target_names.insert(method.clone());
         }
     }
     for (name, sch) in &iface.value_schemes {
         if !sch.trait_bounds.is_empty() {
-            names.insert(name.clone());
+            target_names.insert(name.clone());
         }
     }
     for name in iface.trait_exports.contracts.keys() {
-        names.insert(name.clone());
+        contract_names.insert(name.clone());
         *has_contracts = true;
     }
     for (name, (td, _)) in &iface.type_exports {
         match td {
             crate::compiler::interface::PortableTypeDef::Contract { .. } => {
-                names.insert(name.clone());
+                contract_names.insert(name.clone());
                 *has_contracts = true;
             }
             crate::compiler::interface::PortableTypeDef::Record(r)
                 if r.contract_field_name.is_some() =>
             {
-                names.insert(name.clone());
+                contract_names.insert(name.clone());
                 *has_contracts = true;
             }
             _ => {}
         }
     }
     for sub in iface.nested.values() {
-        collect_external_elab_names(sub, names, has_contracts);
+        collect_nested_elab_names(sub, module_field_names, contract_names, has_contracts);
+    }
+}
+
+fn collect_nested_elab_names(
+    iface: &ModuleInterface,
+    module_field_names: &mut HashSet<String>,
+    contract_names: &mut HashSet<String>,
+    has_contracts: &mut bool,
+) {
+    for method in iface.trait_exports.method_to_trait.keys() {
+        module_field_names.insert(method.clone());
+    }
+    for def in iface.trait_exports.traits.values() {
+        for (method, _) in &def.methods {
+            module_field_names.insert(method.clone());
+        }
+    }
+    for (name, sch) in &iface.value_schemes {
+        if !sch.trait_bounds.is_empty() {
+            module_field_names.insert(name.clone());
+        }
+    }
+    for name in iface.trait_exports.contracts.keys() {
+        contract_names.insert(name.clone());
+        *has_contracts = true;
+    }
+    for (name, (td, _)) in &iface.type_exports {
+        match td {
+            crate::compiler::interface::PortableTypeDef::Contract { .. } => {
+                contract_names.insert(name.clone());
+                *has_contracts = true;
+            }
+            crate::compiler::interface::PortableTypeDef::Record(r)
+                if r.contract_field_name.is_some() =>
+            {
+                contract_names.insert(name.clone());
+                *has_contracts = true;
+            }
+            _ => {}
+        }
+    }
+    for sub in iface.nested.values() {
+        collect_nested_elab_names(sub, module_field_names, contract_names, has_contracts);
     }
 }
 
 fn pat_uses_elab_names(
     pat: &Pattern<UniqueSymbol>,
-    names: &HashSet<String>,
+    module_field_names: &HashSet<String>,
+    contract_names: &HashSet<String>,
     has_contracts: bool,
 ) -> bool {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
-        Pattern::Label(_, inner) => pat_uses_elab_names(&inner.item, names, has_contracts),
-        Pattern::Tuple(elems) => elems
-            .iter()
-            .any(|p| pat_uses_elab_names(&p.item, names, has_contracts)),
+        Pattern::Label(_, inner) => {
+            pat_uses_elab_names(&inner.item, module_field_names, contract_names, has_contracts)
+        }
+        Pattern::Tuple(elems) => elems.iter().any(|p| {
+            pat_uses_elab_names(&p.item, module_field_names, contract_names, has_contracts)
+        }),
         Pattern::List { head, rest } => {
-            head.iter()
-                .any(|p| pat_uses_elab_names(&p.item, names, has_contracts))
-                || rest
-                    .as_ref()
-                    .is_some_and(|r| pat_uses_elab_names(&r.item, names, has_contracts))
+            head.iter().any(|p| {
+                pat_uses_elab_names(&p.item, module_field_names, contract_names, has_contracts)
+            }) || rest.as_ref().is_some_and(|r| {
+                pat_uses_elab_names(&r.item, module_field_names, contract_names, has_contracts)
+            })
         }
         Pattern::Record { name, fields } => {
             (has_contracts && name.is_some())
-                || name.as_ref().is_some_and(|n| names.contains(n))
-                || fields
-                    .iter()
-                    .any(|(k, p)| names.contains(k) || pat_uses_elab_names(&p.item, names, has_contracts))
+                || name.as_ref().is_some_and(|n| contract_names.contains(n))
+                || fields.iter().any(|(k, p)| {
+                    module_field_names.contains(k)
+                        || pat_uses_elab_names(
+                            &p.item,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                })
         }
         Pattern::Typed(inner, _) => {
-            has_contracts || pat_uses_elab_names(&inner.item, names, has_contracts)
+            has_contracts
+                || pat_uses_elab_names(
+                    &inner.item,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
         }
-        Pattern::As(_, inner) => pat_uses_elab_names(&inner.item, names, has_contracts),
+        Pattern::As(_, inner) => {
+            pat_uses_elab_names(&inner.item, module_field_names, contract_names, has_contracts)
+        }
+    }
+}
+
+fn is_dep_rebind_rhs(sst: &SST, meta: &crate::compiler::hoist::HoistMeta) -> bool {
+    let mut cur = sst;
+    loop {
+        match cur {
+            SST::Base(Base::Field(base, _)) => cur = &base.item,
+            SST::Base(Base::Symbol(sym)) => {
+                return meta
+                    .symbol_names
+                    .get(sym)
+                    .is_some_and(|n| n.starts_with(DEP_PARAM_PREFIX));
+            }
+            _ => return false,
+        }
     }
 }
 
 fn sst_uses_elab_names(
     sst: &SST,
-    meta: &crate::compiler::hoist::HoistMeta,
-    names: &HashSet<String>,
+    imported_elab_syms: &HashSet<UniqueSymbol>,
+    module_field_names: &HashSet<String>,
+    contract_names: &HashSet<String>,
     has_contracts: bool,
 ) -> bool {
     match sst {
         SST::Base(base) => match base {
-            Base::Symbol(sym) => meta
-                .symbol_names
-                .get(sym)
-                .is_some_and(|n| names.contains(n)),
+            Base::Symbol(sym) => imported_elab_syms.contains(sym),
             Base::Field(r, field) => {
-                names.contains(field) || sst_uses_elab_names(&r.item, meta, names, has_contracts)
+                module_field_names.contains(field)
+                    || sst_uses_elab_names(
+                        &r.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
             }
             Base::BinOp(crate::construct::tree::BinOp::SmartMatch, _, _) => true,
             Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                sst_uses_elab_names(&l.item, meta, names, has_contracts)
-                    || sst_uses_elab_names(&r.item, meta, names, has_contracts)
+                sst_uses_elab_names(
+                    &l.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || sst_uses_elab_names(
+                    &r.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
             }
             Base::NominalRecord(name, fs) => {
                 has_contracts
-                    || names.contains(name)
-                    || fs
-                        .iter()
-                        .any(|(_, v)| sst_uses_elab_names(&v.item, meta, names, has_contracts))
+                    || contract_names.contains(name)
+                    || fs.iter().any(|(_, v)| {
+                        sst_uses_elab_names(
+                            &v.item,
+                            imported_elab_syms,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                    })
             }
             Base::NominalRecordUpdate(name, base, fs) => {
                 has_contracts
-                    || names.contains(name)
-                    || sst_uses_elab_names(&base.item, meta, names, has_contracts)
-                    || fs
-                        .iter()
-                        .any(|(_, v)| sst_uses_elab_names(&v.item, meta, names, has_contracts))
+                    || contract_names.contains(name)
+                    || sst_uses_elab_names(
+                        &base.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
+                    || fs.iter().any(|(_, v)| {
+                        sst_uses_elab_names(
+                            &v.item,
+                            imported_elab_syms,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                    })
             }
             Base::TypeAscribe(e, _) => {
-                has_contracts || sst_uses_elab_names(&e.item, meta, names, has_contracts)
+                has_contracts
+                    || sst_uses_elab_names(
+                        &e.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
             }
             Base::TypeUse(_) => has_contracts,
-            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs
-                .iter()
-                .any(|x| sst_uses_elab_names(&x.item, meta, names, has_contracts)),
-            Base::Record(fs) => fs
-                .iter()
-                .any(|(_, v)| sst_uses_elab_names(&v.item, meta, names, has_contracts)),
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| {
+                sst_uses_elab_names(
+                    &x.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
+            }),
+            Base::Record(fs) => fs.iter().any(|(_, v)| {
+                sst_uses_elab_names(
+                    &v.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
+            }),
             Base::RecordUpdate(base, fs) => {
-                sst_uses_elab_names(&base.item, meta, names, has_contracts)
-                    || fs
-                        .iter()
-                        .any(|(_, v)| sst_uses_elab_names(&v.item, meta, names, has_contracts))
+                sst_uses_elab_names(
+                    &base.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || fs.iter().any(|(_, v)| {
+                    sst_uses_elab_names(
+                        &v.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
+                })
             }
             Base::Assign(pat, r) | Base::DeclareMut(pat, r) => {
-                pat_uses_elab_names(&pat.item, names, has_contracts)
-                    || sst_uses_elab_names(&r.item, meta, names, has_contracts)
+                pat_uses_elab_names(&pat.item, module_field_names, contract_names, has_contracts)
+                    || sst_uses_elab_names(
+                        &r.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
             }
             Base::UnaryOp(_, r)
             | Base::Module(r, _)
             | Base::Raise(r)
             | Base::Warn(r)
             | Base::Defer(r)
-            | Base::MutAssign(_, r) => sst_uses_elab_names(&r.item, meta, names, has_contracts),
+            | Base::MutAssign(_, r) => sst_uses_elab_names(
+                &r.item,
+                imported_elab_syms,
+                module_field_names,
+                contract_names,
+                has_contracts,
+            ),
             Base::If(c, t, e) => {
-                sst_uses_elab_names(&c.item, meta, names, has_contracts)
-                    || sst_uses_elab_names(&t.item, meta, names, has_contracts)
-                    || sst_uses_elab_names(&e.item, meta, names, has_contracts)
+                sst_uses_elab_names(
+                    &c.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || sst_uses_elab_names(
+                    &t.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || sst_uses_elab_names(
+                    &e.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
             }
             Base::Match(scrut, arms) => {
-                sst_uses_elab_names(&scrut.item, meta, names, has_contracts)
-                    || arms.iter().any(|a| {
-                        pat_uses_elab_names(&a.pattern.item, names, has_contracts)
-                            || a.guard.as_ref().is_some_and(|g| {
-                                sst_uses_elab_names(&g.item, meta, names, has_contracts)
-                            })
-                            || sst_uses_elab_names(&a.body.item, meta, names, has_contracts)
-                    })
+                sst_uses_elab_names(
+                    &scrut.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || arms.iter().any(|a| {
+                    pat_uses_elab_names(
+                        &a.pattern.item,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    ) || a.guard.as_ref().is_some_and(|g| {
+                        sst_uses_elab_names(
+                            &g.item,
+                            imported_elab_syms,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                    }) || sst_uses_elab_names(
+                        &a.body.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
+                })
             }
             Base::Handle { body, arms, .. } => {
-                sst_uses_elab_names(&body.item, meta, names, has_contracts)
-                    || arms.iter().any(|a| {
-                        let eff_hit = match &a.kind {
-                            crate::construct::tree::HandleArmKind::Effect(e) => {
-                                sst_uses_elab_names(&e.item, meta, names, has_contracts)
-                            }
-                            _ => false,
-                        };
-                        eff_hit
-                            || pat_uses_elab_names(&a.pattern.item, names, has_contracts)
-                            || a.guard.as_ref().is_some_and(|g| {
-                                sst_uses_elab_names(&g.item, meta, names, has_contracts)
-                            })
-                            || sst_uses_elab_names(&a.body.item, meta, names, has_contracts)
-                    })
+                sst_uses_elab_names(
+                    &body.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || arms.iter().any(|a| {
+                    let eff_hit = match &a.kind {
+                        crate::construct::tree::HandleArmKind::Effect(e) => sst_uses_elab_names(
+                            &e.item,
+                            imported_elab_syms,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        ),
+                        _ => false,
+                    };
+                    eff_hit
+                        || pat_uses_elab_names(
+                            &a.pattern.item,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                        || a.guard.as_ref().is_some_and(|g| {
+                            sst_uses_elab_names(
+                                &g.item,
+                                imported_elab_syms,
+                                module_field_names,
+                                contract_names,
+                                has_contracts,
+                            )
+                        })
+                        || sst_uses_elab_names(
+                            &a.body.item,
+                            imported_elab_syms,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                })
             }
             Base::Restart { body, arms } => {
-                sst_uses_elab_names(&body.item, meta, names, has_contracts)
-                    || arms.iter().any(|a| {
-                        pat_uses_elab_names(&a.pattern.item, names, has_contracts)
-                            || sst_uses_elab_names(&a.body.item, meta, names, has_contracts)
-                    })
+                sst_uses_elab_names(
+                    &body.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || arms.iter().any(|a| {
+                    pat_uses_elab_names(
+                        &a.pattern.item,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    ) || sst_uses_elab_names(
+                        &a.body.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
+                })
             }
             Base::Lit(_)
             | Base::Wildcard
@@ -909,34 +1143,93 @@ fn sst_uses_elab_names(
             | Base::Pub(_) => false,
         },
         SST::ScopedLambda(l) => {
-            pat_uses_elab_names(&l.arg.item, names, has_contracts)
-                || sst_uses_elab_names(&l.body.item, meta, names, has_contracts)
+            pat_uses_elab_names(&l.arg.item, module_field_names, contract_names, has_contracts)
+                || sst_uses_elab_names(
+                    &l.body.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
         }
-        SST::ScopedDefer(l) => sst_uses_elab_names(&l.body.item, meta, names, has_contracts),
-        SST::ScopedModule(m) => sst_uses_elab_names(&m.body.item, meta, names, has_contracts),
+        SST::ScopedDefer(l) => sst_uses_elab_names(
+            &l.body.item,
+            imported_elab_syms,
+            module_field_names,
+            contract_names,
+            has_contracts,
+        ),
+        SST::ScopedModule(m) => sst_uses_elab_names(
+            &m.body.item,
+            imported_elab_syms,
+            module_field_names,
+            contract_names,
+            has_contracts,
+        ),
         SST::ScopedHandle(h) => {
-            sst_uses_elab_names(&h.body.item, meta, names, has_contracts)
-                || h.arms.iter().any(|a| {
-                    let eff_hit = match &a.matcher {
-                        crate::construct::tree::HandleArmMatch::Effect(e) => {
-                            sst_uses_elab_names(&e.item, meta, names, has_contracts)
-                        }
-                        _ => false,
-                    };
-                    eff_hit
-                        || pat_uses_elab_names(&a.pattern.item, names, has_contracts)
-                        || a.guard.as_ref().is_some_and(|g| {
-                            sst_uses_elab_names(&g.item, meta, names, has_contracts)
-                        })
-                        || sst_uses_elab_names(&a.body.item, meta, names, has_contracts)
-                })
+            sst_uses_elab_names(
+                &h.body.item,
+                imported_elab_syms,
+                module_field_names,
+                contract_names,
+                has_contracts,
+            ) || h.arms.iter().any(|a| {
+                let eff_hit = match &a.matcher {
+                    crate::construct::tree::HandleArmMatch::Effect(e) => sst_uses_elab_names(
+                        &e.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    ),
+                    _ => false,
+                };
+                eff_hit
+                    || pat_uses_elab_names(
+                        &a.pattern.item,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
+                    || a.guard.as_ref().is_some_and(|g| {
+                        sst_uses_elab_names(
+                            &g.item,
+                            imported_elab_syms,
+                            module_field_names,
+                            contract_names,
+                            has_contracts,
+                        )
+                    })
+                    || sst_uses_elab_names(
+                        &a.body.item,
+                        imported_elab_syms,
+                        module_field_names,
+                        contract_names,
+                        has_contracts,
+                    )
+            })
         }
         SST::ScopedRestart(r) => {
-            sst_uses_elab_names(&r.body.item, meta, names, has_contracts)
-                || r.arms.iter().any(|a| {
-                    pat_uses_elab_names(&a.pattern.item, names, has_contracts)
-                        || sst_uses_elab_names(&a.body.item, meta, names, has_contracts)
-                })
+            sst_uses_elab_names(
+                &r.body.item,
+                imported_elab_syms,
+                module_field_names,
+                contract_names,
+                has_contracts,
+            ) || r.arms.iter().any(|a| {
+                pat_uses_elab_names(
+                    &a.pattern.item,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                ) || sst_uses_elab_names(
+                    &a.body.item,
+                    imported_elab_syms,
+                    module_field_names,
+                    contract_names,
+                    has_contracts,
+                )
+            })
         }
     }
 }
@@ -945,16 +1238,94 @@ fn sst_references_external_trait_or_contract(
     sst: &SST,
     meta: &crate::compiler::hoist::HoistMeta,
     deps: &[DepInput<'_>],
+    has_outer: bool,
+    rebind_count: usize,
 ) -> bool {
-    let mut names = HashSet::new();
+    let mut open_names = HashSet::new();
+    let mut module_field_names = HashSet::new();
+    let mut contract_names = HashSet::new();
     let mut has_contracts = false;
     for dep in deps {
-        collect_external_elab_names(dep.interface, &mut names, &mut has_contracts);
+        match &dep.kind {
+            DepBindingKind::OpenTopLevel { .. } => {
+                collect_iface_elab_names(
+                    dep.interface,
+                    &mut open_names,
+                    &mut module_field_names,
+                    &mut contract_names,
+                    &mut has_contracts,
+                );
+            }
+            DepBindingKind::BindNestedAs { local_name, .. } => {
+                open_names.insert(local_name.clone());
+                collect_nested_elab_names(
+                    dep.interface,
+                    &mut module_field_names,
+                    &mut contract_names,
+                    &mut has_contracts,
+                );
+            }
+            DepBindingKind::StdRoot { .. } | DepBindingKind::SiblingMod { .. } => {
+                collect_nested_elab_names(
+                    dep.interface,
+                    &mut module_field_names,
+                    &mut contract_names,
+                    &mut has_contracts,
+                );
+            }
+        }
     }
-    if names.is_empty() && !has_contracts {
+    if open_names.is_empty()
+        && module_field_names.is_empty()
+        && contract_names.is_empty()
+        && !has_contracts
+    {
         return false;
     }
-    sst_uses_elab_names(sst, meta, &names, has_contracts)
+    let body = if has_outer {
+        match sst {
+            SST::ScopedLambda(l) => &l.body.item,
+            other => other,
+        }
+    } else {
+        sst
+    };
+    let mut imported_elab_syms: HashSet<UniqueSymbol> = HashSet::new();
+    if rebind_count > 0 {
+        if let SST::Base(Base::Block(stmts)) = body {
+            let split = rebind_count.min(stmts.len());
+            for stmt in &stmts[..split] {
+                if let SST::Base(Base::Assign(pat, rhs)) = &stmt.item {
+                    if let Pattern::Symbol(sym) = pat.item {
+                        if is_dep_rebind_rhs(&rhs.item, meta)
+                            && meta
+                                .symbol_names
+                                .get(&sym)
+                                .is_some_and(|n| open_names.contains(n))
+                        {
+                            imported_elab_syms.insert(sym);
+                        }
+                    }
+                }
+            }
+            return stmts[split..].iter().any(|stmt| {
+                sst_uses_elab_names(
+                    &stmt.item,
+                    &imported_elab_syms,
+                    &module_field_names,
+                    &contract_names,
+                    has_contracts,
+                )
+            });
+        }
+    }
+    sst_uses_elab_names(
+        body,
+        &imported_elab_syms,
+        &module_field_names,
+        &contract_names,
+        has_contracts,
+    )
 }
 
 fn intern_const_u16(lam: &mut Lambda, data: Data, span: &Span) -> Result<u16, Syntax> {
@@ -981,15 +1352,15 @@ pub(crate) fn compile_unit_with_deps<'a>(
     run_typecheck: bool,
 ) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
     let user_span = user_ast.span.clone();
-    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer) =
+    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer, rebind_count) =
         build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
 
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, scope, meta, _) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
 
-    let ext_needs_traits =
-        !run_typecheck && sst_references_external_trait_or_contract(&sst.item, &meta, deps);
+    let ext_needs_traits = !run_typecheck
+        && sst_references_external_trait_or_contract(&sst.item, &meta, deps, has_outer, rebind_count);
 
     let (entry_lambda, inferred) = if run_typecheck {
         let out = Unifier::check_with_external_deps(
@@ -1083,7 +1454,7 @@ pub(crate) fn typecheck_unit_with_deps<'a>(
     global_tys: &BTreeMap<String, Ty>,
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
 ) -> Result<(InferredType, HashSet<crate::common::SpanKey>), Syntax> {
-    let (wrapped_ast, _active, external_shapes, external_deps, has_outer) =
+    let (wrapped_ast, _active, external_shapes, external_deps, has_outer, _) =
         build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, _scope, meta, _) =
@@ -1113,7 +1484,7 @@ pub(crate) fn inspect_unit_with_deps<'a>(
     mut symbols: HashMap<String, SharedSymbol>,
     deps: &'a [DepInput<'a>],
 ) -> Result<SeparateInspectOutput, Syntax> {
-    let (wrapped_ast, _active, external_shapes, external_deps, has_outer) =
+    let (wrapped_ast, _active, external_shapes, external_deps, has_outer, _) =
         build_wrapped_ast(user_ast, &mut symbols, deps, &[], false);
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, _scope, meta, _) =

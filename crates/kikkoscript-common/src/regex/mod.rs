@@ -11,15 +11,18 @@
 //!   only `(start, end)` byte offsets on flat append-only trails; no substrings
 //!   or AST maps are cloned during backtracking.
 //! - **Raku S05 constructs**: Longest-Token Matching `|` vs ordered `||`,
-//!   cut/commit operators `::` (alternation cut) and `:::` (rule cut),
+//!   declarative conjunction `&` vs sequential conjunction `&&`,
+//!   goal matching `~` (`'(' ~ ')' <expr>` with automatic expected-closer
+//!   diagnostics), cut/commit operators `::` (alternation cut) and `:::` (rule cut),
 //!   lookaheads `<?before ...>` / `<!before ...>`, silent/negated subrules
 //!   `<?rule>` / `<!rule>`, composite character classes `<alpha + [_ -]>` and
 //!   `<[\x20..\x7E] - ["\\]>`, hex/Unicode escapes `\xHH` / `\x[HHHH]`,
 //!   separator quantifiers `%` / `%%`, and pure parameterized rules
 //!   (`<val('lambda')>`, `$0`, `<?eq($0, 'lambda')>`).
-//! - **Always-on farthest-failure diagnostics** with `::` cut priority,
-//!   1-based `line`/`col`, failing rule name, expected tokens, and `found`
-//!   preview (highlighting invisible `\r`, NUL, NBSP, and UTF-8 BiDi overrides).
+//! - **Always-on farthest-failure diagnostics** with `~` goal-matching and
+//!   `::` cut priority, 1-based `line`/`col`, failing rule name, expected
+//!   tokens, and `found` preview (highlighting invisible `\r`, NUL, NBSP,
+//!   and UTF-8 BiDi overrides).
 //! - **Configurable resource bounds** (`max_depth`, `max_steps`, `max_bytes`)
 //!   and static iterative left-recursion detection.
 

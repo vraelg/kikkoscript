@@ -1018,11 +1018,13 @@ assert-eq tmp 32
 ; Ruby whitespace disambiguation keeps `a / b` division distinct from `regex-match /pat/ s`.
 assert-eq (regex-match /:i cat ; case-insensitive/ 'CAT' |> map-option .text) (Some 'CAT')
 assert-eq (regex-match /^'/nix/store/' <[a..z0..9]>+/ '/nix/store/abc123' |> map-option .text) (Some '/nix/store/abc123')
+; Raku S05 conjunction (`&` declarative, `&&` sequential) and goal matching (`~`)
+assert-eq ('abc12' ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/) true
 
 ; Zero-dep Raku `grammar Name do ... end` blocks (`token` = ratchet, `rule` = ratchet + sigspace,
-; `regex` = backtracking, `;` line comments, `:a` strict ASCII, S05 LTM `|` vs. `||`, `::` cuts,
-; custom `<ws>`, parameterized rules), `include` multi-mixin composition, `Name.rule` exports,
-; and pure `Actions`.
+; `regex` = backtracking, `;` line comments, `:a` strict ASCII, S05 LTM `|` vs. `||`,
+; conjunction `&` vs. `&&`, goal matching `~`, `::` cuts, custom `<ws>`, parameterized rules),
+; `include` multi-mixin composition, `Name.rule` exports, and pure `Actions`.
 grammar Base-Ini do
     rule:a pair {
         ; Match `key = digits` with cut after `=`
@@ -1032,7 +1034,7 @@ grammar Base-Ini do
 end
 
 grammar Hdr-Mixin do
-    rule:a hdr { '[' $<name>=<ident> ']' }
+    rule:a hdr { '[' ~ ']' $<name>=<ident> }
 end
 
 grammar Ini do

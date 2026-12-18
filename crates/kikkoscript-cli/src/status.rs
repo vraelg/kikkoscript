@@ -83,6 +83,14 @@ pub fn cyan_underline_bold(text: &str) -> String {
     style("1;4;36", text)
 }
 
+pub fn magenta_bold(text: &str) -> String {
+    style("1;35", text)
+}
+
+pub fn magenta_underline_bold(text: &str) -> String {
+    style("1;4;35", text)
+}
+
 pub fn dimmed(text: &str) -> String {
     style("2", text)
 }

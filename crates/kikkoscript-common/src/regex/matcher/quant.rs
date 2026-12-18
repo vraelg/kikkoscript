@@ -45,6 +45,20 @@ impl<'a> Matcher<'a> {
                             continue;
                         }
                     }
+                    if self.record_trace {
+                        self.push_trace_from_trail(
+                            TraceEventKind::Cut,
+                            "<cut>",
+                            depth,
+                            pos,
+                            pos,
+                            if is_rule_cut {
+                                "::: rule commit".into()
+                            } else {
+                                ":: alt commit".into()
+                            },
+                        )?;
+                    }
                     self.charge_alloc(64)?;
                     let saved_pos = self.furthest_pos;
                     let saved_rule = core::mem::take(&mut self.furthest_rule);
@@ -98,11 +112,14 @@ impl<'a> Matcher<'a> {
                 }
             }
             if is_rule_cut {
-                if matches!(sig, MatchSignal::Fail | MatchSignal::CutAlt) {
+                if matches!(
+                    sig,
+                    MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::RatchetAbort
+                ) {
                     self.record_committed_cand(post_pos, post_rule, post_expected);
                     sig = MatchSignal::CutRule;
                 }
-            } else if matches!(sig, MatchSignal::Fail) {
+            } else if matches!(sig, MatchSignal::Fail | MatchSignal::RatchetAbort) {
                 self.record_committed_cand(post_pos, post_rule, post_expected);
                 sig = MatchSignal::CutAlt;
             }
@@ -146,7 +163,9 @@ impl<'a> Matcher<'a> {
                                 self.rewind(iter_mark);
                                 break;
                             }
-                            cut @ (MatchSignal::CutAlt | MatchSignal::CutRule) => {
+                            cut @ (MatchSignal::CutAlt
+                            | MatchSignal::CutRule
+                            | MatchSignal::RatchetAbort) => {
                                 self.rewind(iter_mark);
                                 return Ok(cut);
                             }
@@ -170,7 +189,9 @@ impl<'a> Matcher<'a> {
                         self.rewind(iter_mark);
                         break;
                     }
-                    cut @ (MatchSignal::CutAlt | MatchSignal::CutRule) => {
+                    cut @ (MatchSignal::CutAlt
+                    | MatchSignal::CutRule
+                    | MatchSignal::RatchetAbort) => {
                         self.rewind(iter_mark);
                         return Ok(cut);
                     }
@@ -538,6 +559,10 @@ impl<'a> Matcher<'a> {
                 MatchSignal::CutRule => {
                     self.rewind(m);
                     return Ok(MatchSignal::CutRule);
+                }
+                MatchSignal::RatchetAbort => {
+                    self.rewind(m);
+                    return Ok(MatchSignal::RatchetAbort);
                 }
                 MatchSignal::CutAlt => {
                     self.rewind(m);

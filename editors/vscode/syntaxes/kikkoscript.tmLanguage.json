@@ -71,6 +71,7 @@
         { "name": "string.quoted.double.regexp.kikkoscript", "match": "\"(?:\\\\.|[^\"\\\\])*\"" },
         { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[[^\\]]*\\]>" },
         { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";.*$" },
+        { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%)" },
         {
           "begin": "\\{",
           "end": "\\}",
@@ -151,7 +152,8 @@
             { "name": "string.quoted.single.regexp.kikkoscript", "match": "'(?:\\\\.|[^'\\\\])*'" },
             { "name": "string.quoted.double.regexp.kikkoscript", "match": "\"(?:\\\\.|[^\"\\\\])*\"" },
             { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[[^\\]]*\\]>" },
-            { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";[^\\n/]*" }
+            { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";[^\\n/]*" },
+            { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%)" }
           ]
         }
       ]

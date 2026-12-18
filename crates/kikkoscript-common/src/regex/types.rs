@@ -246,6 +246,9 @@ pub enum TraceEventKind {
     Fail,
     Backtrack,
     Ltm,
+    Conj,
+    Goal,
+    Cut,
 }
 
 impl TraceEventKind {
@@ -257,6 +260,9 @@ impl TraceEventKind {
             TraceEventKind::Fail => "fail",
             TraceEventKind::Backtrack => "backtrack",
             TraceEventKind::Ltm => "ltm",
+            TraceEventKind::Conj => "conj",
+            TraceEventKind::Goal => "goal",
+            TraceEventKind::Cut => "cut",
         }
     }
 }

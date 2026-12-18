@@ -6,7 +6,10 @@ use alloc::{
     vec::Vec,
 };
 use super::{
-    ast::{describe_expected_atom, Anchor, BuiltinClass, RegexFlags, RegexProgram, RxNode},
+    ast::{
+        describe_expected_atom, sanitize_display_snippet, Anchor, BuiltinClass, RegexFlags,
+        RegexProgram, RxNode,
+    },
     types::{
         format_found_at, line_col_at, ParseError, ParseErrorKind, RegexRuntimeError, SpanNode,
         TraceEvent, TraceEventKind,
@@ -31,13 +34,15 @@ pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
 }
 
 /// Control-flow signal returned by matcher operations so `::` and `:::` cut
-/// cleanly across sequences, alternations, quantifiers, and subrules.
+/// cleanly across sequences, alternations, quantifiers, and subrules, while
+/// `:r` ratchet stops inside conjunctions unwind without suppressing active cuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MatchSignal {
     Matched(usize),
     Fail,
     CutAlt,
     CutRule,
+    RatchetAbort,
 }
 
 /// Hard ceiling on cumulative CPS recursion frames inside `Matcher` so neither
@@ -72,6 +77,17 @@ impl LtmScore {
 }
 
 
+/// Recorded Raku S05 `~` goal-matching failure (`open` and `inner` matched,
+/// `goal` closer could not match after exhausting inner backtracking).
+#[derive(Debug, Clone)]
+pub(super) struct GoalFail {
+    pub(super) offset: usize,
+    pub(super) rule: String,
+    pub(super) goal_desc: String,
+    pub(super) open_desc: String,
+    pub(super) open_offset: usize,
+}
+
 pub(super) struct Matcher<'a> {
     pub(super) input: &'a str,
     pub(super) grammar: &'a BTreeMap<String, Arc<RegexProgram>>,
@@ -101,6 +117,11 @@ pub(super) struct Matcher<'a> {
     pub(super) furthest_expected: Vec<String>,
     /// Highest committed (`::` / `:::`) failure, taking precedence over non-committed misses.
     pub(super) committed_fail: Option<(usize, String, Vec<String>)>,
+    /// Deepest Raku S05 `~` goal-matching expected-closer failure (`FAILGOAL`).
+    pub(super) goal_fail: Option<GoalFail>,
+    /// Monotonic counter incremented on every `goal_fail` update so subrule
+    /// `Fail` traces never attach a stale `goal_fail` from an earlier call.
+    pub(super) goal_fail_seq: u64,
     /// Non-zero inside negative lookahead (`<!before>` / `<!rule>`) or `<ws>` so
     /// rejected speculative probes never pollute expected tokens or committed cuts.
     pub(super) suppress_failures: usize,
@@ -140,6 +161,8 @@ impl<'a> Matcher<'a> {
             furthest_rule: start_rule.to_string(),
             furthest_expected: Vec::new(),
             committed_fail: None,
+            goal_fail: None,
+            goal_fail_seq: 0,
             suppress_failures: 0,
         }
     }
@@ -377,7 +400,147 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    pub(super) fn record_goal_fail(
+        &mut self,
+        offset: usize,
+        rule: String,
+        goal_desc: String,
+        open_desc: String,
+        open_offset: usize,
+    ) {
+        if self.suppress_failures > 0 {
+            return;
+        }
+        let cand = GoalFail {
+            offset,
+            rule,
+            goal_desc,
+            open_desc,
+            open_offset,
+        };
+        match &self.goal_fail {
+            None => {
+                self.goal_fail = Some(cand);
+                self.goal_fail_seq = self.goal_fail_seq.wrapping_add(1);
+            }
+            Some(prev) if cand.offset >= prev.offset => {
+                self.goal_fail = Some(cand);
+                self.goal_fail_seq = self.goal_fail_seq.wrapping_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn describe_goal_node(&self, node: &RxNode) -> String {
+        match node {
+            RxNode::PosCapture(inner)
+            | RxNode::NamedCapture(_, inner)
+            | RxNode::WithFlags { body: inner, .. } => self.describe_goal_node(inner),
+            RxNode::ParamRef(idx) => match self.current_param(*idx) {
+                Some(lit) => format!("'{}'", sanitize_display_snippet(lit)),
+                None => format!("${}", idx),
+            },
+            RxNode::Literal(s) => format!("'{}'", sanitize_display_snippet(s)),
+            RxNode::Seq(xs) => {
+                let mut combined = String::new();
+                let mut all_lit = !xs.is_empty();
+                for x in xs {
+                    match x {
+                        RxNode::Literal(s) => combined.push_str(s),
+                        RxNode::ParamRef(idx) => {
+                            if let Some(s) = self.current_param(*idx) {
+                                combined.push_str(s);
+                            } else {
+                                all_lit = false;
+                                break;
+                            }
+                        }
+                        RxNode::SigSpace => {}
+                        _ => {
+                            all_lit = false;
+                            break;
+                        }
+                    }
+                }
+                if all_lit && !combined.is_empty() {
+                    format!("'{}'", sanitize_display_snippet(&combined))
+                } else {
+                    let parts: Vec<String> = xs
+                        .iter()
+                        .filter(|x| !matches!(x, RxNode::SigSpace))
+                        .take(4)
+                        .map(|x| self.describe_goal_node(x))
+                        .collect();
+                    if parts.is_empty() {
+                        "closing goal".to_string()
+                    } else {
+                        parts.join(" ")
+                    }
+                }
+            }
+            other => describe_expected_atom(other).unwrap_or_else(|| "closing goal".to_string()),
+        }
+    }
+
+    pub(super) fn describe_open_node(&self, open: &RxNode, start: usize, end: usize) -> String {
+        match open {
+            RxNode::PosCapture(inner)
+            | RxNode::NamedCapture(_, inner)
+            | RxNode::WithFlags { body: inner, .. } => {
+                return self.describe_open_node(inner, start, end);
+            }
+            RxNode::Literal(s) => return format!("'{}'", sanitize_display_snippet(s)),
+            RxNode::ParamRef(idx) => {
+                if let Some(lit) = self.current_param(*idx) {
+                    return format!("'{}'", sanitize_display_snippet(lit));
+                }
+            }
+            _ => {}
+        }
+        if let Some(desc) = describe_expected_atom(open) {
+            return desc;
+        }
+        let slice = self.input.get(start..end).unwrap_or("");
+        if slice.is_empty() {
+            self.describe_goal_node(open)
+        } else {
+            format!("'{}'", sanitize_display_snippet(slice))
+        }
+    }
+
     pub(super) fn build_parse_error(&self, start_rule: &str) -> ParseError {
+        if let Some(gf) = &self.goal_fail {
+            if gf.offset >= self.furthest_pos
+                && self
+                    .committed_fail
+                    .as_ref()
+                    .is_none_or(|(cp, _, _)| gf.offset >= *cp)
+            {
+                let (line, col) = line_col_at(self.input, gf.offset);
+                let (open_line, open_col) = line_col_at(self.input, gf.open_offset);
+                let found = format_found_at(self.input, gf.offset);
+                let rule = if gf.rule.is_empty() {
+                    start_rule.to_string()
+                } else {
+                    gf.rule.clone()
+                };
+                let message = format!(
+                    "Expected closing {} (to match {} at line {}:{}) in <{}> at line {}:{} (found {})",
+                    gf.goal_desc, gf.open_desc, open_line, open_col, rule, line, col, found
+                );
+                return ParseError {
+                    kind: ParseErrorKind::ParseError,
+                    offset: gf.offset,
+                    line,
+                    col,
+                    rule,
+                    expected: alloc::vec![gf.goal_desc.clone()],
+                    found,
+                    committed: true,
+                    message,
+                };
+            }
+        }
         let (offset, rule, expected, committed) = if let Some((p, r, exp)) = &self.committed_fail {
             (*p, r.clone(), exp.clone(), true)
         } else {

@@ -468,3 +468,563 @@ fn kikko_alpha_custom_ws_ascii_cut_lookahead_params_large_linear_and_bounds() {
         "rhs"
     );
 }
+
+#[test]
+fn raku_s05_conjunction_amp_and_double_amp_ltm_captures_and_left_recursion() {
+    let mut budget = 500_000;
+    let dflt = RegexFlags::default();
+
+    // Basic `&` same-span conjunction: 4..8 lowercase alnum containing a digit.
+    let rx_pw = RegexProgram::compile(
+        "^ <[a..z0..9]> ** 4..8 & .* <digit> .* $",
+        dflt,
+    )
+    .unwrap();
+    assert!(rx_pw.find_first("abc12", &mut budget).unwrap().is_some());
+    assert!(rx_pw.find_first("abcdef", &mut budget).unwrap().is_none());
+    assert!(rx_pw.find_first("ab1", &mut budget).unwrap().is_none());
+    assert!(rx_pw.find_first("Abc12", &mut budget).unwrap().is_none());
+
+    // Precedence: `&` binds tighter than `|`, so `a & b | c & d` == `(a & b) | (c & d)`.
+    let rx_prec = RegexProgram::compile(
+        "^ [ 'ab' & <alpha>+ | '12' & <digit>+ ] $",
+        dflt,
+    )
+    .unwrap();
+    assert!(rx_prec.find_first("ab", &mut budget).unwrap().is_some());
+    assert!(rx_prec.find_first("12", &mut budget).unwrap().is_some());
+    assert!(rx_prec.find_first("a1", &mut budget).unwrap().is_none());
+
+    // Declarative `&` vs sequential `&&` on lazy + greedy conjuncts.
+    let rx_decl = RegexProgram::compile("'a'+? & 'a'+", dflt).unwrap();
+    let rx_seq = RegexProgram::compile("'a'+? && 'a'+", dflt).unwrap();
+    assert_eq!(
+        rx_decl.find_first("aaa", &mut budget).unwrap().unwrap().text,
+        "aaa"
+    );
+    assert_eq!(
+        rx_seq.find_first("aaa", &mut budget).unwrap().unwrap().text,
+        "a"
+    );
+
+    // Captures across both conjuncts preserve left-to-right order even with tight RHS driver.
+    let rx_caps = RegexProgram::compile(
+        "$<left>=[.*] & $<right>='hello'",
+        dflt,
+    )
+    .unwrap();
+    let m = rx_caps
+        .find_first("hello world", &mut budget)
+        .unwrap()
+        .expect("conjunction with tight literal RHS must match");
+    assert_eq!(m.text, "hello");
+    assert_eq!(m.captures.get("left").map(String::as_str), Some("hello"));
+    assert_eq!(m.captures.get("right").map(String::as_str), Some("hello"));
+
+    // Outer continuation backtracking across both branches of `&&` and `&`.
+    let rx_bt = RegexProgram::compile(
+        "[ 'a'+ && .* ] 'a'",
+        dflt,
+    )
+    .unwrap();
+    assert_eq!(
+        rx_bt.find_first("aaaa", &mut budget).unwrap().unwrap().text,
+        "aaaa"
+    );
+
+    // LTM specificity: `<ident> & 'while'` wins over `<ident>` on `"while"`,
+    // while `<ident>` wins on `"whilex"`.
+    let mut g_ltm = BTreeMap::new();
+    g_ltm.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                "$<kw>=[<ident> & 'while'] | $<id>=<ident>",
+                RegexFlags::parse_adverbs(":r").unwrap(),
+            )
+            .unwrap(),
+        ),
+    );
+    let (res_kw, _) = parse_grammar_spans(
+        &g_ltm,
+        "top",
+        "while",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let kw_node = res_kw.unwrap();
+    assert!(kw_node.captures.contains_key("kw"));
+    assert!(!kw_node.captures.contains_key("id"));
+
+    let (res_id, _) = parse_grammar_spans(
+        &g_ltm,
+        "top",
+        "whilex",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let id_node = res_id.unwrap();
+    assert!(id_node.captures.contains_key("id"));
+    assert!(!id_node.captures.contains_key("kw"));
+
+    // Compile error on `&&&`.
+    assert!(RegexProgram::compile("'a' &&& 'a'", dflt).is_err());
+
+    // Static left-recursion catches cycle in the second branch of `&` and `&&`.
+    let mut g_lr = BTreeMap::new();
+    g_lr.insert(
+        "expr".to_string(),
+        Arc::new(RegexProgram::compile("'x' & <expr>", dflt).unwrap()),
+    );
+    assert!(matches!(
+        check_grammar_left_recursion(&g_lr),
+        Err(RegexRuntimeError::LeftRecursion(_))
+    ));
+}
+
+#[test]
+fn raku_s05_goal_matching_tilde_diagnostics_sigspace_nesting_and_traces() {
+    let mut budget = 500_000;
+    let dflt = RegexFlags::default();
+    let rule_flags = RegexFlags::parse_adverbs(":rule").unwrap();
+    let tok_flags = RegexFlags::parse_adverbs(":token").unwrap();
+
+    // Grammar with nested goal-matching delimiters (`(` ~ `)` and `[` ~ `]`).
+    let mut g = BTreeMap::new();
+    g.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile(" ^ <expr> $ ", rule_flags).unwrap()),
+    );
+    g.insert(
+        "expr".to_string(),
+        Arc::new(
+            RegexProgram::compile(" <paren> | <bracket> | <ident> | <digit>+ ", rule_flags)
+                .unwrap(),
+        ),
+    );
+    g.insert(
+        "paren".to_string(),
+        Arc::new(RegexProgram::compile(" '(' ~ ')' <expr>* ", rule_flags).unwrap()),
+    );
+    g.insert(
+        "bracket".to_string(),
+        Arc::new(RegexProgram::compile(" '[' ~ ']' <expr>* ", rule_flags).unwrap()),
+    );
+
+    // Valid nested sigspace input matches cleanly.
+    let (ok_res, ok_trace) = parse_grammar_spans(
+        &g,
+        "top",
+        "( foo [ 1 2 ] )",
+        GrammarOptions::default(),
+        &mut budget,
+        true,
+    );
+    assert!(ok_res.is_ok(), "nested goal match failed: {:?}", ok_res);
+    assert!(
+        ok_trace.iter().any(|ev| ev.kind == TraceEventKind::Goal),
+        "goal trace events must be recorded"
+    );
+
+    // Missing outer closer pinpoints opener line/col and EOF.
+    let (miss_outer, miss_trace) = parse_grammar_spans(
+        &g,
+        "top",
+        "(a (b c)",
+        GrammarOptions::default(),
+        &mut budget,
+        true,
+    );
+    let err_outer = miss_outer.expect_err("unclosed outer paren must fail");
+    assert!(err_outer.committed);
+    assert_eq!(err_outer.offset, 8);
+    assert_eq!(err_outer.line, 1);
+    assert_eq!(err_outer.col, 9);
+    assert_eq!(err_outer.rule, "paren");
+    assert_eq!(err_outer.expected, vec!["')'".to_string()]);
+    assert!(
+        err_outer.message.contains("Expected closing ')'")
+            && err_outer.message.contains("to match '(' at line 1:1"),
+        "unexpected goal error: {}",
+        err_outer.message
+    );
+    assert!(
+        miss_trace
+            .iter()
+            .any(|ev| ev.kind == TraceEventKind::Goal && ev.detail.contains("missing closing ')'")),
+        "trace must record missing closing goal event"
+    );
+
+    // Mismatched inner closer `([1 2)` reports missing `']'` opened at line 1:2, found `')'`.
+    let (mismatch_res, _) = parse_grammar_spans(
+        &g,
+        "top",
+        "([1 2)",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let err_mm = mismatch_res.expect_err("mismatched bracket must fail");
+    assert_eq!(err_mm.offset, 5);
+    assert_eq!(err_mm.rule, "bracket");
+    assert!(
+        err_mm.message.contains("Expected closing ']'")
+            && err_mm.message.contains("to match '[' at line 1:2")
+            && err_mm.found.contains(')'),
+        "unexpected mismatch error: {}",
+        err_mm.message
+    );
+
+    // Inner body failure must NOT falsely report missing closer when closer is present.
+    let mut g_num = BTreeMap::new();
+    g_num.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("^ '(' ~ ')' <digit>+ $", tok_flags).unwrap()),
+    );
+    let (inner_fail, _) = parse_grammar_spans(
+        &g_num,
+        "top",
+        "(abc)",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let err_inner = inner_fail.expect_err("non-digit body must fail");
+    assert_eq!(err_inner.offset, 1);
+    assert!(
+        !err_inner.message.contains("Expected closing ')'"),
+        "inner body failure must not be misreported as missing closer: {}",
+        err_inner.message
+    );
+
+    // Post-goal continuation failure must NOT falsely report missing closer.
+    let mut g_semi = BTreeMap::new();
+    g_semi.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("^ '(' ~ ')' <ident> ';' $", tok_flags).unwrap()),
+    );
+    let (semi_fail, _) = parse_grammar_spans(
+        &g_semi,
+        "top",
+        "(foo)",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let err_semi = semi_fail.expect_err("missing semicolon must fail");
+    assert_eq!(err_semi.offset, 5);
+    assert!(
+        err_semi.message.contains("';'"),
+        "expected semicolon failure, got: {}",
+        err_semi.message
+    );
+
+    // Greedy inner backtracking (`'"' ~ '"' .*`) finds closing quote and still
+    // scans past broken openers in `regex-match`.
+    let rx_q = RegexProgram::compile("'\"' ~ '\"' .*", dflt).unwrap();
+    assert_eq!(
+        rx_q.find_first("\"hello\" world", &mut budget)
+            .unwrap()
+            .unwrap()
+            .text,
+        "\"hello\""
+    );
+    let rx_p = RegexProgram::compile("'(' ~ ')' <digit>+", dflt).unwrap();
+    assert_eq!(
+        rx_p.find_first("broken (123 valid (456)", &mut budget)
+            .unwrap()
+            .unwrap()
+            .text,
+        "(456)"
+    );
+
+    // Consecutive and right-associative nested `~`, plus parameterized `$0 ~ $1`.
+    let rx_consec =
+        RegexProgram::compile("'if' '(' ~ ')' <ident> '{' ~ '}' <digit>+", rule_flags).unwrap();
+    assert!(rx_consec
+        .find_first("if ( ok ) { 42 }", &mut budget)
+        .unwrap()
+        .is_some());
+    let rx_nested = RegexProgram::compile("'(' ~ ')' '[' ~ ']' <ident>", tok_flags).unwrap();
+    assert_eq!(
+        rx_nested.find_first("([hi])", &mut budget).unwrap().unwrap().text,
+        "([hi])"
+    );
+
+    let mut g_param = BTreeMap::new();
+    g_param.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("^ <wrap('<<', '>>')> $", tok_flags).unwrap()),
+    );
+    g_param.insert(
+        "wrap".to_string(),
+        Arc::new(RegexProgram::compile("$0 ~ $1 <ident>", tok_flags).unwrap()),
+    );
+    let (p_err, _) = parse_grammar_spans(
+        &g_param,
+        "top",
+        "<<hello",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let err_p = p_err.expect_err("missing parameterized closer must fail");
+    assert!(
+        err_p.message.contains("Expected closing '>>'")
+            && err_p.message.contains("to match '<<' at line 1:1"),
+        "parameterized goal error must resolve $0/$1: {}",
+        err_p.message
+    );
+
+    // Compile-time rejections for malformed `~` forms.
+    assert!(RegexProgram::compile("~ ')' <ident>", dflt).is_err());
+    assert!(RegexProgram::compile("'(' ~", dflt).is_err());
+    assert!(RegexProgram::compile("'(' ~ ')'", dflt).is_err());
+    assert!(RegexProgram::compile(":: ~ ')' <ident>", dflt).is_err());
+    assert!(RegexProgram::compile("'(' ~ :: <ident>", dflt).is_err());
+
+    // `Cut` trace event recorded for `::` and `:::`.
+    let mut g_cut = BTreeMap::new();
+    g_cut.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("'let' :: <ident> | 'let'", rule_flags).unwrap()),
+    );
+    let (cut_res, cut_trace) = parse_grammar_spans(
+        &g_cut,
+        "top",
+        "let 123",
+        GrammarOptions::default(),
+        &mut budget,
+        true,
+    );
+    assert!(cut_res.is_err());
+    assert!(
+        cut_trace.iter().any(|ev| ev.kind == TraceEventKind::Cut),
+        "cut trace event must be recorded"
+    );
+}
+
+#[test]
+fn wave6_r1_audit_regressions_cuts_driver_diagnostics_goal_leaks_ltm_and_sanitization() {
+    let mut budget = 1_000_000;
+    let dflt = RegexFlags::default();
+    let tok = RegexFlags::parse_adverbs(":token").unwrap();
+
+    // H1: `&` and `&&` under `:r` must preserve `::` and `:::` cuts and `committed_fail`
+    // (across both `||` and LTM `|` tiebreaks, plus `driver_idx == 0` and `driver_idx != 0`).
+    for pat in [
+        "[ ['a' :: 'b' && 'a' 'b'] 'c' ] || 'a' 'b' 'X'",
+        "[ ['a' ::: 'b' && 'a' 'b'] 'c' ] || 'a' 'b' 'X'",
+        "[ ['a' :: 'b' & 'a' 'b'] 'c' ] || 'a' 'b' 'X'",
+        "[ ['a' 'b' & 'a' :: 'b'] 'c' ] || 'a' 'b' 'X'",
+        "[ [.+? & 'a' :: 'b'] 'c' ] || 'a' 'b' 'X'",
+        "[ ['a' :: 'b' & 'a' 'b'] 'c' ] | ['a' .+? 'X']",
+    ] {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(pat, tok).unwrap()));
+        let (res, _) = parse_grammar_spans(&g, "top", "abX", GrammarOptions::default(), &mut budget, false);
+        let err = res.expect_err("cut inside ratcheted conjunction must block fallback branch");
+        assert!(err.committed, "pat `{}` must record committed_fail: {:?}", pat, err);
+        assert_eq!(err.offset, 2, "pat `{}` must point at offset 2: {:?}", pat, err);
+        assert!(err.expected.contains(&"'c'".to_string()), "got {:?}", err);
+    }
+
+    // H2: `&` with `driver_idx != 0` preserves FAILGOAL, `::` cuts, furthest expected, and Goal traces.
+    let mut g_h2a = BTreeMap::new();
+    g_h2a.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile(".+? & '(' ~ ')' 'a'", dflt).unwrap()),
+    );
+    let (h2a_res, h2a_trace) =
+        parse_grammar_spans(&g_h2a, "top", "(a", GrammarOptions::default(), &mut budget, true);
+    let h2a_err = h2a_res.expect_err("missing closer in RHS driver must fail");
+    assert!(h2a_err.committed);
+    assert_eq!(h2a_err.offset, 2);
+    assert!(h2a_err.message.contains("Expected closing ')'"));
+    assert!(
+        h2a_trace
+            .iter()
+            .any(|ev| ev.kind == TraceEventKind::Goal && ev.detail.contains("missing closing ')'")),
+        "trace must record Goal failure from RHS driver"
+    );
+
+    let mut g_h2b = BTreeMap::new();
+    g_h2b.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("\\w+? & ['a' 'b' :: 'c']", dflt).unwrap()),
+    );
+    let (h2b_res, _) =
+        parse_grammar_spans(&g_h2b, "top", "ab", GrammarOptions::default(), &mut budget, false);
+    let h2b_err = h2b_res.expect_err("cut in RHS driver must fail");
+    assert!(h2b_err.committed);
+    assert_eq!(h2b_err.offset, 2);
+    assert!(h2b_err.expected.contains(&"'c'".to_string()));
+
+    let mut g_h2c = BTreeMap::new();
+    g_h2c.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile(".+? & ['a' .+? 'z']", dflt).unwrap()),
+    );
+    let (h2c_res, _) =
+        parse_grammar_spans(&g_h2c, "top", "ab", GrammarOptions::default(), &mut budget, false);
+    let h2c_err = h2c_res.expect_err("failed RHS driver must report furthest expected");
+    assert_eq!(h2c_err.offset, 2);
+    assert!(h2c_err.expected.contains(&"'z'".to_string()));
+
+    // H3: Abandoned `goal_fail` must not override strictly deeper failures or taint backtracked subrule traces.
+    for pat in [
+        "^ ['(' ~ ')' 'a']? '(' 'a' 'b' ';' $",
+        "^ [ ['(' ~ ')' 'a'] | ['(' 'a'] ] 'b' ';' $",
+    ] {
+        let mut g = BTreeMap::new();
+        g.insert("top".to_string(), Arc::new(RegexProgram::compile(pat, dflt).unwrap()));
+        let (res, _) = parse_grammar_spans(&g, "top", "(ab?", GrammarOptions::default(), &mut budget, false);
+        let err = res.expect_err("must fail on '?' instead of ';'");
+        assert_eq!(err.offset, 3, "pat `{}` reported stale offset: {:?}", pat, err);
+        assert!(err.expected.contains(&"';'".to_string()), "got {:?}", err);
+    }
+
+    let mut g_h3_trace = BTreeMap::new();
+    g_h3_trace.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("[ 'a'+ <paren> ] | [ 'a' <paren> ]", dflt).unwrap()),
+    );
+    g_h3_trace.insert(
+        "paren".to_string(),
+        Arc::new(RegexProgram::compile("'(' ~ ')' '1'", tok).unwrap()),
+    );
+    let (_, h3_trace) =
+        parse_grammar_spans(&g_h3_trace, "top", "aa(1", GrammarOptions::default(), &mut budget, true);
+    for ev in &h3_trace {
+        if ev.kind == TraceEventKind::Fail && ev.rule == "paren" && ev.offset == 1 {
+            assert!(
+                !ev.detail.contains("expected closing ')'"),
+                "backtracked paren failure at offset 1 must not reuse stale goal_fail: {:?}",
+                ev
+            );
+        }
+    }
+
+    // H4: Multi-yield `Quant` inside `Seq` under `ConjLongest` under `AltLongest` must not drop valid matches.
+    let rx_h4 = RegexProgram::compile("[ ['a'+ 'a' & 'a'+ 'a'] 'a' ] | 'x'", dflt).unwrap();
+    assert_eq!(
+        rx_h4.find_first("aaa", &mut budget).unwrap().unwrap().text,
+        "aaa"
+    );
+
+    // M1: Wrapped lazy/ordered branches in `&` still select the greedy driver.
+    for (pat, input, expected) in [
+        ("('a'+?) & 'a'+", "aaa", "aaa"),
+        ("$<x>='a'+? & 'a'+", "aaa", "aaa"),
+        ("['a' .+? 'a'] & ['a' ['a' | 'aa'] 'a']", "aaaa", "aaaa"),
+        ("['a' .+? 'b'] & ['a' .+ 'b']", "abxb", "abxb"),
+    ] {
+        let rx = RegexProgram::compile(pat, dflt).unwrap();
+        assert_eq!(
+            rx.find_first(input, &mut budget).unwrap().unwrap().text,
+            expected,
+            "pat `{}` must match longest",
+            pat
+        );
+    }
+
+    // M2: Control chars, ANSI ESC, newlines, and BiDi overrides in opener/closer are sanitized.
+    let mut g_bidi = BTreeMap::new();
+    g_bidi.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile("'\x1b[31m\n\u{202E}' ~ ']' 'a'", tok).unwrap()),
+    );
+    let (bidi_res, _) = parse_grammar_spans(
+        &g_bidi,
+        "top",
+        "\x1b[31m\n\u{202E}a",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let bidi_err = bidi_res.expect_err("unclosed opener must fail");
+    assert!(!bidi_err.message.contains('\x1b'), "ESC leaked: {:?}", bidi_err.message);
+    assert!(!bidi_err.message.contains('\n'), "newline leaked: {:?}", bidi_err.message);
+    assert!(!bidi_err.message.contains('\u{202E}'), "BiDi leaked: {:?}", bidi_err.message);
+    assert!(bidi_err.message.contains("\\u{202E}"));
+
+    // L2: Bare `::` / `:::` rejected as `~` body.
+    assert!(RegexProgram::compile("'(' ~ ')' ::", dflt).is_err());
+    assert!(RegexProgram::compile("'(' ~ ')' :::", dflt).is_err());
+
+    // R2-H1: `ConjLongest` (`driver_idx != 0`) unwinds with `CutRule` so `::` inside
+    // `branches[driver_idx]` cannot downgrade an outer `:::` cut to `Fail` and overwrite
+    // `exact_override`.
+    let mut g_r2h1 = BTreeMap::new();
+    g_r2h1.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                "[ .+? & [ [ 'a' 'b' :: 'c' | 'z' ] | 'a' ] ] [ 'b' 'c' :: 'W' | '' ::: 'Y' ] || 'a' 'b' 'c'",
+                tok,
+            )
+            .unwrap(),
+        ),
+    );
+    let (r2h1_res, _) = parse_grammar_spans(
+        &g_r2h1,
+        "top",
+        "abc",
+        GrammarOptions::default(),
+        &mut budget,
+        false,
+    );
+    let r2h1_err = r2h1_res.expect_err("outer ::: cut must not be downgraded by driver ::");
+    assert!(r2h1_err.committed, "must remain committed: {:?}", r2h1_err);
+    assert_eq!(r2h1_err.offset, 3, "must report EOF cut: {:?}", r2h1_err);
+    assert!(r2h1_err.expected.contains(&"'Y'".to_string()), "got {:?}", r2h1_err);
+
+    // R2-M1: `node_is_non_greedy_driver` inspects through `Goal`, `AltLongest`, and `Quant`.
+    for (pat, input, expected) in [
+        ("['(' ~ ')' .*?] & ['(' .* ')']", "(a)b)", "(a)b)"),
+        ("['a'+? | 'b'] & 'a'+", "aaa", "aaa"),
+        ("['a'+?]+ & 'a'+", "aaa", "aaa"),
+    ] {
+        let rx = RegexProgram::compile(pat, dflt).unwrap();
+        assert_eq!(
+            rx.find_first(input, &mut budget).unwrap().unwrap().text,
+            expected,
+            "pat `{}` must choose greedy driver",
+            pat
+        );
+    }
+
+    // R2-L1: Driver trace replay preserves subrule `Fail` `end` and `detail` symmetrically.
+    let mut g_r2l1 = BTreeMap::new();
+    g_r2l1.insert(
+        "top".to_string(),
+        Arc::new(RegexProgram::compile(".+? & <paren>", dflt).unwrap()),
+    );
+    g_r2l1.insert(
+        "paren".to_string(),
+        Arc::new(RegexProgram::compile("'(' ~ ')' 'a'", dflt).unwrap()),
+    );
+    let (r2l1_res, r2l1_trace) = parse_grammar_spans(
+        &g_r2l1,
+        "top",
+        "(a",
+        GrammarOptions::default(),
+        &mut budget,
+        true,
+    );
+    let r2l1_err = r2l1_res.expect_err("missing closer in RHS subrule driver must fail");
+    assert!(r2l1_err.committed);
+    assert_eq!(r2l1_err.offset, 2);
+    let paren_fail = r2l1_trace
+        .iter()
+        .find(|ev| ev.kind == TraceEventKind::Fail && ev.rule == "paren")
+        .expect("replayed driver trace must include Fail event for <paren>");
+    assert_eq!(paren_fail.end, 2, "paren Fail end must match offset 2: {:?}", paren_fail);
+    assert!(
+        paren_fail.detail.contains("expected closing ')'"),
+        "paren Fail detail must match <paren> & .+? symmetrically: {:?}",
+        paren_fail
+    );
+}

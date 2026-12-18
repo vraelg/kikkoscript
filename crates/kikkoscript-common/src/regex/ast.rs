@@ -366,6 +366,28 @@ pub enum RxNode {
     /// declarative prefix length, then exact literal prefix specificity, then
     /// declaration order, with full CPS backtracking (or ratchet cut under `:r`).
     AltLongest(Vec<RxNode>),
+    /// Raku S05 sequential conjunction (`&&`): evaluates branches strictly left
+    /// to right, requiring every branch to match the exact same `[pos..end]` span
+    /// (rightmost branch varies fastest during backtracking).
+    ConjOrdered(Vec<RxNode>),
+    /// Raku S05 declarative / LTM conjunction (`&`): participates in outer LTM
+    /// declarative prefix scoring and requires every branch to match the exact
+    /// same `[pos..end]` span, selecting the tightest declarative driver and
+    /// preserving left-to-right capture order.
+    ConjLongest(Vec<RxNode>),
+    /// Raku S05 goal matching (`open ~ goal inner`): matches `open`, then
+    /// `inner`, then `goal` (inserting `<ws>` around `inner` when `:sigspace`
+    /// whitespace is present). When `open` and `inner` match but `goal` cannot
+    /// match after backtracking, records a committed expected-closer diagnostic
+    /// pointing back to `open`'s line/column (`FAILGOAL` semantics).
+    Goal {
+        open: Box<RxNode>,
+        goal: Box<RxNode>,
+        inner: Box<RxNode>,
+        sigspace: bool,
+        /// Precomputed at compile time so `match_seq_with_k` never walks ASTs.
+        has_backtracking: bool,
+    },
     Quant {
         body: Box<RxNode>,
         min: usize,
@@ -429,7 +451,14 @@ impl proptest::arbitrary::Arbitrary for RegexProgram {
 /// so matching never walks ASTs dynamically.
 pub(super) fn node_has_internal_backtracking(node: &RxNode) -> bool {
     match node {
-        RxNode::AltOrdered(_) | RxNode::AltLongest(_) | RxNode::ProtoDispatch => true,
+        RxNode::AltOrdered(_)
+        | RxNode::AltLongest(_)
+        | RxNode::ConjOrdered(_)
+        | RxNode::ConjLongest(_)
+        | RxNode::ProtoDispatch => true,
+        RxNode::Goal {
+            has_backtracking, ..
+        } => *has_backtracking,
         RxNode::Quant {
             mode,
             body_backtracks,
@@ -444,9 +473,37 @@ pub(super) fn node_has_internal_backtracking(node: &RxNode) -> bool {
     }
 }
 
+pub(super) fn node_is_non_greedy_driver(node: &RxNode) -> bool {
+    match node {
+        RxNode::AltOrdered(_) => true,
+        RxNode::Quant {
+            mode, body, sep, ..
+        } => {
+            *mode == QuantMode::Lazy
+                || node_is_non_greedy_driver(body)
+                || sep.as_deref().is_some_and(node_is_non_greedy_driver)
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            node_is_non_greedy_driver(open)
+                || node_is_non_greedy_driver(inner)
+                || node_is_non_greedy_driver(goal)
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => node_is_non_greedy_driver(inner),
+        RxNode::Seq(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered(xs)
+        | RxNode::ConjLongest(xs) => xs.iter().any(node_is_non_greedy_driver),
+        _ => false,
+    }
+}
+
 pub(super) fn describe_expected_atom(node: &RxNode) -> Option<String> {
     match node {
-        RxNode::Literal(s) => Some(format!("'{}'", s)),
+        RxNode::Literal(s) => Some(format!("'{}'", sanitize_display_snippet(s))),
         RxNode::AnyChar => Some(".".to_string()),
         RxNode::LogicalNewline => Some("\\R".to_string()),
         RxNode::NotNewline => Some("\\N".to_string()),
@@ -484,6 +541,7 @@ pub(super) fn describe_expected_atom(node: &RxNode) -> Option<String> {
             negated: false,
             ..
         } => Some(format!("<{}>", name)),
+        RxNode::Goal { open, .. } => describe_expected_atom(open),
         _ => None,
     }
 }
@@ -508,4 +566,30 @@ pub(super) fn builtin_class_name(cls: BuiltinClass) -> &'static str {
         BuiltinClass::Ws => "ws",
         BuiltinClass::Ident => "ident",
     }
+}
+
+pub(super) fn sanitize_display_snippet(s: &str) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= 24 {
+            out.push_str("...");
+            break;
+        }
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if super::types::is_invisible_or_bidi(c) => {
+                let code = c as u32;
+                if code <= 0xFF {
+                    out.push_str(&format!("\\x{:02X}", code));
+                } else {
+                    out.push_str(&format!("\\u{{{:X}}}", code));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }

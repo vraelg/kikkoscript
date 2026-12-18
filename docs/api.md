@@ -116,18 +116,18 @@ when uniquely owned):
 | `partition` / `partition-all` | `Int -> [a] -> [[a]]` (fixed-size chunks; `partition` drops trailing partial chunk) |
 | `dedupe` / `distinct` | `[a] -> [a]` (consecutive vs. order-preserving global deduplication) |
 | `range` | `Int -> Int -> [Int]` (`start` inclusive, `end` exclusive) |
-| `zip` / `zip-with` | `[a] -> [b] -> [(a, b)]` / `(a -> b -> c can e) -> [a] -> [b] -> [c] can e` |
+| `zip` / `zip-with` | `[a] -> [b] -> [(a, b)]` / `(a -> b -> c can e) -> [a] -> [b] -> [c] can e` (positional `(left, right)`; pipe the left list with `flip zip` / `flip (zip-with f)`) |
 | `transpose` | `[[a]] -> [[a]]` (rows to columns, stopping at shortest row) |
 | `map-zip` | `[k] -> [v] -> Map k v` |
 | `frequencies` | `[a] -> Map a Int` |
 | `group-by` / `index-by` | `(a -> k can e) -> [a] -> Map k [a] can e` / `Map k a can e` |
 | `into` (`trait Into`) | `Into target source => target -> source -> target` (`src \|> into target` across lists, sets, maps, and custom collections) |
-| `sum` / `product` | `[Int] -> Int` |
+| `sum` / `product` (`trait Numeric`) | `Numeric a => [a] -> a` (built-in impls for `Int`, `Rat`, `Float`; extensible via `impl Numeric for ...`) |
 | `list-sort` / `list-sort-by` | Stable merge sort (`[a] -> [a]` / `(a -> a -> Bool) -> [a] -> [a]`) |
 
 ```kk
 xs = range 1 6 |> filter is-odd |> map (n -> n * 10)
-assert-eq (xs, sum xs, list-sort [3, 1, 2]) ([10, 30, 50], 90, [1, 2, 3])
+assert-eq (xs, sum xs, sum [1.5, 2.5], list-sort [3, 1, 2]) ([10, 30, 50], 90, 4.0, [1, 2, 3])
 assert-eq (transpose [[1, 2], [3, 4]], dedupe [1, 1, 2, 1], distinct [3, 1, 2, 1, 3]) ([[1, 3], [2, 4]], [1, 2, 1], [3, 1, 2])
 assert-eq (frequencies [:a, :b, :a], [1, 2, 1] |> into #{}) ({ :a 2, :b 1 }, #{1, 2})
 ```
@@ -183,6 +183,8 @@ assert-eq ('hello' ~ ' ' ~ to-string 42, inspect 'hi') ('hello 42', "\"hi\"")
 assert-eq (str-grapheme-len "👨‍👩‍👧‍👦", str-display-width "漢字") (1, 4)
 assert-eq (str-index-of 'ko' 'kikko', str-scrub-ansi "\x1b[31mred\x1b[0m") (Some 3, 'red')
 assert-eq (regex-match /:i cat ; ignore case/ 'CAT' |> map-option .text, 'CAT' ~~ /:i cat/) (Some 'CAT', true)
+assert-eq ('abc12' ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/, 'abcdef' ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/) (true, false)
+assert-eq (regex-match /'(' ~ ')' <ident>/ '(hello)' |> map-option .text) (Some '(hello)')
 ```
 
 ---

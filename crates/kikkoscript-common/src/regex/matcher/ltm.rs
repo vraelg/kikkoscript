@@ -49,11 +49,13 @@ impl<'a> Matcher<'a> {
             RxNode::Lookahead { positive, body } => {
                 let m = self.mark();
                 let saved_committed = self.committed_fail.clone();
+                let saved_goal = self.goal_fail.clone();
                 self.suppress_failures += 1;
                 let res = self.match_node(body, pos, depth);
                 self.suppress_failures -= 1;
                 self.rewind(m);
                 self.committed_fail = saved_committed;
+                self.goal_fail = saved_goal;
                 let matched = matches!(res?, MatchSignal::Matched(_));
                 if matched == *positive {
                     Ok(Some((pos, score)))
@@ -233,6 +235,83 @@ impl<'a> Matcher<'a> {
                 }
                 Ok(best)
             }
+            RxNode::ConjOrdered(branches) => {
+                if branches.is_empty() {
+                    return Ok(Some((pos, score)));
+                }
+                // Raku S05: `&&` is procedural; probe branch 0 and verify remaining
+                // branches can start at `pos`, terminating the declarative prefix.
+                let m0 = self.mark();
+                let first = self.probe_declarative_prefix(&branches[0], pos, depth, score)?;
+                self.rewind(m0);
+                let Some((end0, mut s0)) = first else {
+                    return Ok(None);
+                };
+                for b in &branches[1..] {
+                    let mb = self.mark();
+                    let ok = self
+                        .probe_declarative_prefix(b, pos, depth, LtmScore::zero())?
+                        .is_some();
+                    self.rewind(mb);
+                    if !ok {
+                        return Ok(None);
+                    }
+                }
+                s0.terminated = true;
+                Ok(Some((end0, s0)))
+            }
+            RxNode::ConjLongest(branches) => {
+                if branches.is_empty() {
+                    return Ok(Some((pos, score)));
+                }
+                let mut probed: Vec<(usize, LtmScore)> = Vec::with_capacity(branches.len());
+                for b in branches {
+                    let mb = self.mark();
+                    let cand = self.probe_declarative_prefix(b, pos, depth, LtmScore::zero())?;
+                    self.rewind(mb);
+                    let Some(c) = cand else {
+                        return Ok(None);
+                    };
+                    probed.push(c);
+                }
+                let min_end = probed.iter().map(|(e, _)| *e).min().unwrap_or(pos);
+                let min_decl = min_end.saturating_sub(pos);
+                let all_same_end = probed.iter().all(|(e, _)| *e == min_end);
+                let any_terminated = probed.iter().any(|(_, s)| s.terminated);
+                let best_lit_inc = probed
+                    .iter()
+                    .map(|(_, s)| s.lit_prefix.min(min_decl))
+                    .max()
+                    .unwrap_or(0);
+                let any_full_lit = probed
+                    .iter()
+                    .any(|(_, s)| s.still_lit && s.lit_prefix >= min_decl);
+                Ok(Some((
+                    min_end,
+                    LtmScore {
+                        decl_len: score.decl_len + min_decl,
+                        lit_prefix: if score.still_lit {
+                            score.lit_prefix + best_lit_inc
+                        } else {
+                            score.lit_prefix
+                        },
+                        still_lit: score.still_lit && any_full_lit,
+                        terminated: score.terminated || any_terminated || !all_same_end,
+                    },
+                )))
+            }
+            RxNode::Goal { open, .. } => {
+                // Raku S05: `open ~ goal inner` is declarative through `open` and
+                // procedural at the `~` goal boundary so outer LTM always runs the
+                // branch once `open` matches (preserving expected-closer diagnostics).
+                let Some((after_open, mut s)) =
+                    self.probe_declarative_prefix(open, pos, depth, score)?
+                else {
+                    return Ok(None);
+                };
+                s.terminated = true;
+                Ok(Some((after_open, s)))
+            }
             RxNode::Quant {
                 mode: QuantMode::Lazy,
                 ..
@@ -407,6 +486,7 @@ impl<'a> Matcher<'a> {
                         && sep.is_none()
                         && *max == Some(*min);
                     let mut best: Option<(usize, LtmScore)> = None;
+                    let mut yields = 0usize;
                     let m = self.mark();
                     self.cps_depth += 1;
                     let quant_res = self.match_quant_with_k(
@@ -435,6 +515,7 @@ impl<'a> Matcher<'a> {
                             if let Some(done) =
                                 eng.probe_seq_declarative(items, idx + 1, mid, depth, mid_score)?
                             {
+                                yields += 1;
                                 if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
                                     best = Some(done);
                                 }
@@ -445,6 +526,12 @@ impl<'a> Matcher<'a> {
                     self.cps_depth -= 1;
                     let _ = quant_res?;
                     self.rewind(m);
+                    if yields > 1 {
+                        if let Some((end, mut s)) = best {
+                            s.terminated = true;
+                            return Ok(Some((end, s)));
+                        }
+                    }
                     return Ok(best);
                 }
                 other => {

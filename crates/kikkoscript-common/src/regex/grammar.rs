@@ -155,13 +155,24 @@ fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, Re
         RxNode::Subrule { args, .. } => args
             .iter()
             .any(|a| matches!(a, RuleArg::Lit(s) if s.is_empty())),
-        RxNode::Seq(xs) | RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered(xs)
+        | RxNode::ConjLongest(xs) => {
             for x in xs {
                 if node_has_empty_arg(x, step_budget)? {
                     return Ok(true);
                 }
             }
             false
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            node_has_empty_arg(open, step_budget)?
+                || node_has_empty_arg(goal, step_budget)?
+                || node_has_empty_arg(inner, step_budget)?
         }
         RxNode::Quant { body, sep, .. } => {
             node_has_empty_arg(body, step_budget)?
@@ -237,6 +248,27 @@ fn node_nullable(
                 }
             }
             false
+        }
+        RxNode::ConjOrdered(xs) | RxNode::ConjLongest(xs) => {
+            for x in xs {
+                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        RxNode::Goal {
+            open,
+            goal,
+            inner,
+            sigspace,
+            ..
+        } => {
+            let ws_ok = !*sigspace || !defined_rules.contains("ws") || nullable_rules.contains("ws");
+            ws_ok
+                && node_nullable(open, nullable_rules, defined_rules, has_empty_arg, step_budget)?
+                && node_nullable(inner, nullable_rules, defined_rules, has_empty_arg, step_budget)?
+                && node_nullable(goal, nullable_rules, defined_rules, has_empty_arg, step_budget)?
         }
         RxNode::Quant { body, min, sep, .. } => {
             if *min == 0 {
@@ -344,7 +376,10 @@ fn collect_left_calls(
                 }
             }
         }
-        RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+        RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered(xs)
+        | RxNode::ConjLongest(xs) => {
             for x in xs {
                 collect_left_calls(
                     current_rule,
@@ -356,6 +391,66 @@ fn collect_left_calls(
                     out,
                     step_budget,
                 )?;
+            }
+        }
+        RxNode::Goal {
+            open,
+            goal,
+            inner,
+            sigspace,
+            ..
+        } => {
+            collect_left_calls(
+                current_rule,
+                open,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
+            if node_nullable(open, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                let ws_null = if *sigspace {
+                    if defined_rules.contains("ws") {
+                        out.insert("ws".to_string());
+                        nullable_rules.contains("ws")
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if ws_null {
+                    collect_left_calls(
+                        current_rule,
+                        inner,
+                        nullable_rules,
+                        defined_rules,
+                        has_empty_arg,
+                        param_guard,
+                        out,
+                        step_budget,
+                    )?;
+                    if node_nullable(
+                        inner,
+                        nullable_rules,
+                        defined_rules,
+                        has_empty_arg,
+                        step_budget,
+                    )? {
+                        collect_left_calls(
+                            current_rule,
+                            goal,
+                            nullable_rules,
+                            defined_rules,
+                            has_empty_arg,
+                            param_guard,
+                            out,
+                            step_budget,
+                        )?;
+                    }
+                }
             }
         }
         RxNode::Quant { body, max, sep, .. } => {
@@ -584,7 +679,12 @@ fn parse_grammar_spans_inner(
             };
             (Ok(node), matcher.trace)
         }
-        Ok(MatchSignal::Fail | MatchSignal::CutAlt | MatchSignal::CutRule) => {
+        Ok(
+            MatchSignal::Fail
+            | MatchSignal::CutAlt
+            | MatchSignal::CutRule
+            | MatchSignal::RatchetAbort,
+        ) => {
             let err = matcher.build_parse_error(start_rule);
             if record_trace {
                 if let Err(rt_err) = matcher.push_trace(TraceEvent {

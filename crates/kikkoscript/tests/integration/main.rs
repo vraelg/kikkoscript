@@ -24,6 +24,7 @@ mod wave3_stdlib_spec;
 mod wave4_ii_format;
 mod wave5_raku_completeness;
 mod wave6_cli_tui_os;
+mod wave6_raku_s05_and_numeric;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;
