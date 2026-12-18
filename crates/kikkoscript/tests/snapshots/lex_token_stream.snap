@@ -40,7 +40,7 @@
 87..88: Sep
 88..91: Iden("pat")
 92..93: Op("=", Spaced)
-94..104: Lit(Regex(RegexProgram { source: "<digit>+", flags: RegexFlags { ignore_case: false, ratchet: false, sigspace: false, ascii: false }, root: Quant { body: Builtin(Digit), min: 1, max: None, mode: Greedy, sep: None, trailing_sep: false, body_backtracks: false, sep_backtracks: false } }))
+94..104: Lit(Regex(RegexProgram { source: "<digit>+", flags: RegexFlags { ignore_case: false, ratchet: false, sigspace: false, ascii: false }, sym_literal: None, root: Quant { body: Builtin(Digit), min: 1, max: None, mode: Greedy, sep: None, trailing_sep: false, body_backtracks: false, sep_backtracks: false } }))
 104..105: Sep
 105..108: Iden("tag")
 109..110: Op("=", Spaced)

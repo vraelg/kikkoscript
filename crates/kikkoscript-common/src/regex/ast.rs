@@ -417,6 +417,8 @@ pub enum RxNode {
 pub struct RegexProgram {
     pub source: String,
     pub flags: RegexFlags,
+    /// Optional `:sym<...>` literal bound for `<sym>` inside `multi` grammar rules.
+    pub sym_literal: Option<String>,
     pub root: RxNode,
 }
 

@@ -570,8 +570,14 @@ fn encode_data(
             if rx.flags.ascii {
                 flags_bits |= 1 << 3;
             }
+            if rx.sym_literal.is_some() {
+                flags_bits |= 1 << 4;
+            }
             out.push(flags_bits);
             write_str(out, &rx.source)?;
+            if let Some(ref sym) = rx.sym_literal {
+                write_str(out, sym)?;
+            }
         }
         Data::Lambda(lam) => {
             out.push(TAG_LAMBDA);
@@ -895,7 +901,7 @@ fn decode_data(
         }
         TAG_REGEX => {
             let flags_bits = cur.read_u8()?;
-            if (flags_bits & !0x0F) != 0 {
+            if (flags_bits & !0x1F) != 0 {
                 return Err(format!(
                     "Invalid regex flag bits 0x{:02x} in .kkb bytecode",
                     flags_bits
@@ -907,8 +913,14 @@ fn decode_data(
                 sigspace: (flags_bits & (1 << 2)) != 0,
                 ascii: (flags_bits & (1 << 3)) != 0,
             };
+            let has_sym = (flags_bits & (1 << 4)) != 0;
             let source = cur.read_str(65_536)?;
-            let prog = RegexProgram::compile(&source, flags)
+            let sym_literal = if has_sym {
+                Some(cur.read_str(1_024)?)
+            } else {
+                None
+            };
+            let prog = RegexProgram::compile_with_sym(&source, flags, sym_literal.as_deref())
                 .map_err(|e| format!("Invalid regex in .kkb bytecode: {}", e))?;
             Ok(Data::Regex(Arc::new(prog)))
         }
@@ -1191,5 +1203,42 @@ mod tests {
         bomb_frame.extend_from_slice(&bomb);
         bomb_frame.extend_from_slice(&Sha256::digest_bytes(&bomb_frame));
         assert!(decode_lambda(&bomb_frame).is_err());
+    }
+
+    #[test]
+    fn round_trip_regex_sym_literal_preserves_multi_sym_dispatch() {
+        let sym_rx = RegexProgram::compile_with_sym(
+            "<sym>",
+            RegexFlags {
+                ratchet: true,
+                ascii: true,
+                ..RegexFlags::default()
+            },
+            Some("true"),
+        )
+        .expect("compile_with_sym");
+        assert_eq!(sym_rx.sym_literal.as_deref(), Some("true"));
+
+        let mut lam = Lambda::empty();
+        lam.constants.push(Data::Regex(Arc::new(sym_rx)));
+        lam.emit(Opcode::Con);
+        lam.emit_u16(0);
+
+        let encoded = encode_host_bytecode(&lam, &[]).expect("encode sym regex");
+        let (decoded, _) = decode_host_bytecode(&encoded).expect("decode sym regex");
+        assert_eq!(*decoded, lam);
+
+        let Data::Regex(decoded_rx) = &decoded.constants[0] else {
+            panic!("expected Data::Regex constant");
+        };
+        assert_eq!(decoded_rx.sym_literal.as_deref(), Some("true"));
+        let mut budget = 10_000;
+        let hit = decoded_rx
+            .find_first("true", &mut budget)
+            .expect("decoded <sym> regex must not fail with MissingRule(\"sym\")")
+            .expect("decoded <sym> regex must match \"true\"");
+        assert_eq!(hit.text, "true");
+        assert_eq!(hit.captures.get("sym").map(String::as_str), Some("true"));
+        assert!(decoded_rx.find_first("false", &mut budget).unwrap().is_none());
     }
 }

@@ -47,6 +47,7 @@ impl RegexProgram {
         Ok(RegexProgram {
             source: pattern.to_string(),
             flags,
+            sym_literal: sym_literal.map(str::to_string),
             root,
         })
     }
