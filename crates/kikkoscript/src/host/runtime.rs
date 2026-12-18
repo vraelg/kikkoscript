@@ -169,6 +169,25 @@ impl<'a> Host<'a> {
     /// [`HostBytecode`] according to this host's prelude, type-checking, and
     /// registered global bindings.
     pub fn compile_module_bytecode(&self, module: &Module) -> Result<HostBytecode, HostError> {
+        self.compile_module_bytecode_inner(module, None)
+    }
+
+    /// Like [`Host::compile_module_bytecode`], reusing an incremental
+    /// [`ModuleCache`](crate::ModuleCache) across multi-binary or workspace
+    /// compilations.
+    pub fn compile_module_bytecode_with_cache(
+        &self,
+        module: &Module,
+        cache: &mut crate::ModuleCache,
+    ) -> Result<HostBytecode, HostError> {
+        self.compile_module_bytecode_inner(module, Some(cache))
+    }
+
+    fn compile_module_bytecode_inner(
+        &self,
+        module: &Module,
+        cache: Option<&mut crate::ModuleCache>,
+    ) -> Result<HostBytecode, HostError> {
         self.validate_global_names()?;
         let names = self.global_names();
         let (lambda, inferred) = compile_module_with_full_options(
@@ -179,7 +198,7 @@ impl<'a> Host<'a> {
             &names,
             &self.global_tys,
             &self.effect_sigs,
-            None,
+            cache,
         )?;
         if let Some(inferred) = inferred {
             self.verify_strict_effects(&inferred, module.source())?;

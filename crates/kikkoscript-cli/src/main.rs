@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 // argument parser and configuration
+mod cache;
 mod cli;
 mod deps;
 mod error;
@@ -15,6 +16,7 @@ mod doc;
 mod fmt;
 mod lsp;
 mod new;
+mod pkg_ops;
 mod repl;
 mod run;
 mod test;
@@ -45,12 +47,19 @@ fn main() {
 
     let result: Result<(), CliError> = match subcommand {
         Cli::New(opts) => new::new(opts).map_err(CliError::from),
-        Cli::Fetch(package) => deps::fetch(package.path).map_err(CliError::from),
-        Cli::Lock(package) => deps::lock(package.path).map_err(CliError::from),
-        Cli::Check(opts) => check::check(opts.path, opts.json, opts.strict_effects),
+        Cli::Init(opts) => pkg_ops::init(opts).map_err(CliError::from),
+        Cli::Add(opts) => pkg_ops::add(opts).map_err(CliError::from),
+        Cli::Update(opts) => pkg_ops::update(opts).map_err(CliError::from),
+        Cli::Tree(opts) => pkg_ops::tree(opts).map_err(CliError::from),
+        Cli::Clean(opts) => pkg_ops::clean(opts).map_err(CliError::from),
+        Cli::Fetch(opts) => {
+            deps::fetch_with_opts(opts.path, opts.locked, opts.offline).map_err(CliError::from)
+        }
+        Cli::Lock(opts) => deps::lock_with_opts(opts.path, opts.offline).map_err(CliError::from),
+        Cli::Check(opts) => check::check_with_opts(opts),
         Cli::Fmt(opts) => fmt::fmt(opts.path, opts.check).map_err(CliError::from),
-        Cli::Doc(opts) => doc::doc(opts.path, opts.output).map_err(CliError::from),
-        Cli::Test(package) => test::test(package.path).map_err(CliError::from),
+        Cli::Doc(opts) => doc::doc_with_opts(opts).map_err(CliError::from),
+        Cli::Test(opts) => test::test_with_opts(opts).map_err(CliError::from),
         Cli::Run(opts) => match run::run(opts) {
             Ok(0) => Ok(()),
             Ok(code) => Err(CliError::SilentExit(code)),

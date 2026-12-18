@@ -100,11 +100,11 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
   - `:ns/kw` keywords, `[...]` lists, `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps, `#_` discard, nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals (`#inst`, `#uuid`, host-registered custom tags via `TagRegistry` / `Host`, and script-level `std.ii.{ parse-with, parse-strict, resolve-tags }`).
 
 ### Wave 5 — Umibudo Package Manager & `kk` CLI Cargo-Parity Wave
-- [ ] Multi-binary packages: `src/bin/<name>.kk`, `src/bin/<name>/main.kk`, `[[bin]]` in `Umibudo.toml`, `--bin <name>` on `kk run` / `kk build`, plus `tests/` and `examples/` target discovery.
-- [ ] Workspaces (`[workspace]` members, shared `Umibudo.lock`, `-p <pkg>`) and isolated `[dev-dependencies]`.
-- [ ] Persistent on-disk incremental compile/typecheck cache (`.umibudo/cache/`) backed by `ModuleInterface` + `ModuleCache`.
-- [ ] CLI ergonomics: `--locked`, `--offline`, `kk init`, `kk add`, `kk update` (resolving git refs to pinned 40-hex SHAs), `kk tree`, `kk clean`, `kk test <filter>`.
-- [ ] Least-privilege capability-scoped `kk build` profiles (replacing ambient `with_shell()` in `crates/kikkoscript-cli/src/build.rs`) + optional `[host]` / `[effects]` manifest metadata for `.kk` shims paired with Rust crates.
+- [x] Multi-binary packages: `src/bin/<name>.kk`, `src/bin/<name>/main.kk`, `[[bin]]` in `Umibudo.toml`, `--bin <name>` on `kk run` / `kk build`, plus `tests/` and `examples/` target discovery.
+- [x] Workspaces (`[workspace]` members, shared `Umibudo.lock`, `-p <pkg>`) and isolated `[dev-dependencies]`.
+- [x] Persistent on-disk incremental compile/typecheck cache (`.umibudo/cache/`) backed by `ModuleInterface` + `ModuleCache`.
+- [x] CLI ergonomics: `--locked`, `--offline`, `kk init`, `kk add`, `kk update` (resolving git refs to pinned 40-hex SHAs), `kk tree`, `kk clean`, `kk test <filter>`.
+- [x] Least-privilege capability-scoped `kk build` profiles (replacing ambient `with_shell()` in `crates/kikkoscript-cli/src/build.rs`) + optional `[host]` / `[effects]` manifest metadata for `.kk` shims paired with Rust crates.
 
 ### Wave 6 — Raku S05 Completeness & Zip-Family Audit Wave
 - [ ] **Gate 6a — Audit Panel (Before Writing Any Metaoperator Code)**:

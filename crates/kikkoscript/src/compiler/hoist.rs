@@ -167,6 +167,10 @@ pub struct Hoister {
     has_synthetic_outer_lambda: bool,
     /// Active stack of module-level `@pub` contexts (root + nested modules).
     module_pub_stack: Vec<ModulePubContext>,
+    /// Stack of scope depths where an isolated external dependency module
+    /// (`ModuleVisibility::PrivateIsolated`) began; `#mod` bindings at strictly
+    /// shallower depths are hidden inside isolated dependencies.
+    isolated_mod_floor: Vec<usize>,
     /// Root `@pub` summary captured from a synthetic top-level wrapper lambda
     /// (`__kikko_dep_*` / `<name>#mod`) so `HoistMeta` preserves `@pub` lint
     /// metadata after the wrapper scope exits.
@@ -203,6 +207,7 @@ impl Hoister {
             external_shapes: HashMap::new(),
             has_synthetic_outer_lambda: false,
             module_pub_stack: vec![root_pub],
+            isolated_mod_floor: Vec::new(),
             wrapper_root_has_pub: false,
             wrapper_root_pub_locals: HashSet::new(),
             mutable_symbols: HashSet::new(),
@@ -247,32 +252,7 @@ impl Hoister {
         }
 
         if !hoister.unresolved_hoists.is_empty() {
-            let num_unresolved = hoister.unresolved_hoists.len();
-
-            let mut error = Syntax::error_no_note(&format!(
-                "{} variable{} referenced before assignment",
-                num_unresolved,
-                if num_unresolved == 1 { "" } else { "s" }
-            ));
-
-            for (symbol, spanned) in hoister.unresolved_hoists.iter() {
-                let note = match hoister.shared_names.get(symbol) {
-                    Some(name) if name.contains('-') => {
-                        let spaced = name.replace('-', " - ");
-                        Note::new_with_hint(
-                            &format!(
-                                "Identifiers support kebab-case (`{}`); put spaces around `-` for subtraction (`{}`)",
-                                name, spaced
-                            ),
-                            &spanned.span,
-                        )
-                    }
-                    _ => Note::new(spanned.span.clone()),
-                };
-                error = error.add_note(note);
-            }
-
-            Err(error)
+            Err(hoister.format_unresolved_hoists_error(&hoister.unresolved_hoists))
         } else {
             let exported_shape = hoister.extract_root_module_shape(&sst);
             let mut symbol_names = HashMap::new();
@@ -301,6 +281,35 @@ impl Hoister {
             };
             Ok((sst, scope, meta, exported_shape))
         }
+    }
+
+    fn format_unresolved_hoists_error(
+        &self,
+        unresolved: &HashMap<SharedSymbol, Spanned<UniqueSymbol>>,
+    ) -> Syntax {
+        let num_unresolved = unresolved.len();
+        let mut error = Syntax::error_no_note(&format!(
+            "{} variable{} referenced before assignment",
+            num_unresolved,
+            if num_unresolved == 1 { "" } else { "s" }
+        ));
+        for (symbol, spanned) in unresolved.iter() {
+            let note = match self.shared_names.get(symbol) {
+                Some(name) if name.contains('-') => {
+                    let spaced = name.replace('-', " - ");
+                    Note::new_with_hint(
+                        &format!(
+                            "Identifiers support kebab-case (`{}`); put spaces around `-` for subtraction (`{}`)",
+                            name, spaced
+                        ),
+                        &spanned.span,
+                    )
+                }
+                _ => Note::new(spanned.span.clone()),
+            };
+            error = error.add_note(note);
+        }
+        error
     }
 
     fn portable_to_shape(&mut self, p: &PortableModuleShape) -> ModuleShape {
@@ -976,9 +985,20 @@ impl Hoister {
             .is_some()
     }
 
+    fn is_hidden_mod_symbol(&self, sym: SharedSymbol) -> bool {
+        self.shared_names
+            .get(&sym)
+            .is_some_and(|name| name.ends_with("#mod"))
+    }
+
+    fn hidden_mod_visible_floor(&self) -> usize {
+        self.isolated_mod_floor.last().copied().unwrap_or(0)
+    }
+
     /// Resolves the root identifier of a `use` import. Walks lexical scopes
     /// innermost-to-outermost, preferring an explicit local binding `name` at a
-    /// given scope over a compiler-injected hidden sibling module `<name>#mod`.
+    /// given scope over a compiler-injected hidden sibling module `<name>#mod`,
+    /// while respecting [`ModuleVisibility::PrivateIsolated`] boundaries.
     fn resolve_use_root(
         &mut self,
         root_name: &str,
@@ -989,12 +1009,13 @@ impl Hoister {
             .name_to_shared
             .get(&crate::compiler::hidden_mod_name(root_name))
             .copied();
+        let mod_floor = self.hidden_mod_visible_floor();
         if let Some(hs) = hidden_shared {
             for depth in (0..self.scopes.len()).rev() {
                 if self.scope_has_symbol_at(depth, root_shared) {
                     return self.resolve_symbol(root_shared, span);
                 }
-                if self.scope_has_symbol_at(depth, hs) {
+                if depth >= mod_floor && self.scope_has_symbol_at(depth, hs) {
                     return self.resolve_symbol(hs, span);
                 }
             }
@@ -1451,18 +1472,41 @@ impl Hoister {
         body: Spanned<CST>,
         visibility: crate::construct::tree::ModuleVisibility,
     ) -> Result<SST, Syntax> {
-        let private_by_default =
-            visibility == crate::construct::tree::ModuleVisibility::PrivateByDefault;
+        let private_by_default = matches!(
+            visibility,
+            crate::construct::tree::ModuleVisibility::PrivateByDefault
+                | crate::construct::tree::ModuleVisibility::PrivateIsolated
+        );
+        let is_isolated =
+            visibility == crate::construct::tree::ModuleVisibility::PrivateIsolated;
         self.enter_scope();
         let depth = self.scopes.len();
+        if is_isolated {
+            self.isolated_mod_floor.push(depth - 1);
+        }
         self.module_pub_stack.push(ModulePubContext {
             scope_depth: depth,
             ..ModulePubContext::default()
         });
+        let saved_unresolved = if private_by_default {
+            Some(core::mem::take(&mut self.unresolved_hoists))
+        } else {
+            None
+        };
         let walk_res = self.walk(body);
         let pub_ctx = self.module_pub_stack.pop().unwrap();
+        if is_isolated {
+            self.isolated_mod_floor.pop();
+        }
         let scope = self.exit_scope().unwrap();
+        let leaked_unresolved =
+            saved_unresolved.map(|prev| core::mem::replace(&mut self.unresolved_hoists, prev));
         let sst_body = walk_res?;
+        if let Some(leaked) = leaked_unresolved {
+            if !leaked.is_empty() {
+                return Err(self.format_unresolved_hoists_error(&leaked));
+            }
+        }
 
         let explicit_pub = private_by_default || pub_ctx.has_pub;
         let (exports, type_exports) = if explicit_pub {
@@ -1678,7 +1722,12 @@ impl Hoister {
             return Some(unique_symbol);
         }
 
-        for depth in (0..top).rev() {
+        let min_depth = if self.is_hidden_mod_symbol(name) {
+            self.hidden_mod_visible_floor()
+        } else {
+            0
+        };
+        for depth in (min_depth..top).rev() {
             if let Some(unique_symbol) = self.scope_indices[depth]
                 .lookup_local(&self.scopes[depth], name)
                 .or_else(|| self.scope_indices[depth].lookup_nonlocal(name))

@@ -2,3 +2,4 @@
 
 mod build_standalone;
 mod cli_security_audit;
+mod wave5_umibudo_cargo_parity;

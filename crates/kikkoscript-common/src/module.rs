@@ -40,6 +40,8 @@ pub struct Module {
     source: Arc<Source>,
     children: Vec<Module>,
     name_override: Option<String>,
+    isolated_scope: bool,
+    root_only: bool,
 }
 
 pub const ENTRY_POINT: &str = "main";
@@ -55,6 +57,8 @@ impl Module {
             source,
             children,
             name_override: None,
+            isolated_scope: false,
+            root_only: false,
         }
     }
 
@@ -64,6 +68,30 @@ impl Module {
     pub fn with_name(mut self, name: impl Into<String>) -> Module {
         self.name_override = Some(name.into());
         self
+    }
+
+    /// Marks this module as an isolated package boundary whose compilation sees
+    /// only prelude, `std.*`, and its own declared `children` (never sibling
+    /// modules belonging to its consumer).
+    pub fn with_isolated_scope(mut self) -> Module {
+        self.isolated_scope = true;
+        self
+    }
+
+    /// Marks this module as visible exclusively to the direct enclosing root
+    /// module (used for `[dev-dependencies]` so library and sibling modules can
+    /// never import dev-only packages).
+    pub fn with_root_only(mut self) -> Module {
+        self.root_only = true;
+        self
+    }
+
+    pub fn is_isolated_scope(&self) -> bool {
+        self.isolated_scope
+    }
+
+    pub fn is_root_only(&self) -> bool {
+        self.root_only
     }
 
     pub fn source(&self) -> &Arc<Source> {
@@ -290,17 +318,9 @@ impl Module {
                     )));
                 }
                 let nested = Self::scan_companion_children(&sub_dir, visited, total_dirs)?;
-                children.push(Module {
-                    source,
-                    children: nested,
-                    name_override: None,
-                });
+                children.push(Module::from_parts(source, nested));
             } else {
-                children.push(Module {
-                    source,
-                    children: Vec::new(),
-                    name_override: None,
-                });
+                children.push(Module::from_parts(source, Vec::new()));
             }
         }
 
@@ -452,11 +472,7 @@ impl Module {
                 }
             }
             children.sort_by_key(|a| a.name());
-            Ok(Module {
-                source,
-                children,
-                name_override: None,
-            })
+            Ok(Module::from_parts(source, children))
         } else {
             let (entry, children) =
                 Self::scan_children_entries(entry_path, visited, total_dirs, true)?;
@@ -470,11 +486,7 @@ impl Module {
                     entry_path.display()
                 ))
             })?;
-            Ok(Module {
-                source,
-                children,
-                name_override: None,
-            })
+            Ok(Module::from_parts(source, children))
         };
 
         visited.remove(&canonical);

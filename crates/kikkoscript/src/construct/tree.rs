@@ -318,8 +318,14 @@ pub enum UnaryOp {
 pub enum ModuleVisibility {
     /// Inline `mod do ... end`: top-level bindings are exported unless `@pub` is used.
     PublicByDefault,
-    /// File module: bindings are private unless explicitly exported via `@pub`.
+    /// Local file module (`src/` sibling or `lib`): bindings are private unless
+    /// explicitly exported via `@pub`, while enclosing sibling `#mod` bindings
+    /// remain visible.
     PrivateByDefault,
+    /// Isolated external dependency file module (`[dependencies]` / `[dev-dependencies]`):
+    /// bindings are private unless explicitly exported via `@pub`, and enclosing
+    /// sibling `#mod` bindings from outer scopes are hidden.
+    PrivateIsolated,
 }
 
 /// Prefix type reduction operator (`[&]` intersection or `[|]` union).
@@ -461,6 +467,10 @@ impl<T, S> Base<T, S> {
 
     pub fn file_module(module: T) -> Self {
         Base::Module(Box::new(module), ModuleVisibility::PrivateByDefault)
+    }
+
+    pub fn isolated_file_module(module: T) -> Self {
+        Base::Module(Box::new(module), ModuleVisibility::PrivateIsolated)
     }
 
     pub fn field(record: T, name: String) -> Self {

@@ -98,10 +98,10 @@ patterns, and discarding whatever doesn't survive scrutiny.
 
 | Element | Convention |
 |---|---|
-| Source / bytecode extensions | `.kk` (source), `.kkb` (verified SHA-256 bytecode) |
-| CLI binary | `kk` (`kk new`, `kk run`, `kk build`, `kk check`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`) |
-| Package manifest | `Umibudo.toml` |
-| Entrypoints | `src/lib.kk` (library `@pub` root) and `src/main.kk` (binary entrypoint) |
+| Source / data / bytecode extensions | `.kk` (source), `.ii` (inert data), `.kkb` (verified SHA-256 bytecode) |
+| CLI binary | `kk` (`kk new`, `kk init`, `kk add`, `kk update`, `kk tree`, `kk clean`, `kk run`, `kk build`, `kk check`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`) |
+| Package manifest | `Umibudo.toml` (supports `[workspace]`, `[[bin]]`, `[dependencies]`, `[dev-dependencies]`, `[host]`, `[effects]`, `[build]`) |
+| Entrypoints | `src/lib.kk` (library `@pub` root), `src/main.kk`, `src/bin/<name>.kk`, `src/bin/<name>/main.kk`, `examples/`, `tests/` |
 | Naming style | `kebab-case` values/keys/files; `Title-Kebab` labels/types/effects; `:ns/name` keywords/conditions ([Style Guide](./docs/style-guide.md)) |
 | License | MIT |
 
@@ -111,7 +111,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 crates/
 ├── kikkoscript-common/   # Shared IR, compact 16B KkStr / 24B Data, Rat/Bytes/FloatArray, Effect/Inject, .kkb v2, Raku regex
 ├── kikkoscript-derive/   # Zero-dep hygienic #[derive(Effect)] and #[derive(Inject)] proc-macros (optional `derive` feature)
-├── kikkoscript/          # Core compiler pipeline, separate compilation, bytecode VM, prelude + 16 std modules, Host & json API
+├── kikkoscript/          # Core compiler pipeline, separate compilation, bytecode VM, prelude + 18 std modules, Host, ii & json API
 └── kikkoscript-cli/      # `kk` CLI, LSP, formatter, docgen, debug-grammar, umibudo resolver
 docs/
 ├── adr/                  # Architecture Decision Records

@@ -777,12 +777,18 @@ fn build_module_block_inner(
     let mut use_spans: HashMap<String, Span> = HashMap::new();
 
     for name in &child_names {
+        if child_refs[name].is_isolated_scope() {
+            continue;
+        }
         let tree = &child_trees[name];
         let mut all_uses = Vec::new();
         collect_module_tree_uses(child_refs[name], tree, &mut all_uses);
         let mut seen_deps = BTreeSet::new();
         for (dep, span) in all_uses {
             if dep != *name && sibling_set.contains(&dep) && seen_deps.insert(dep.clone()) {
+                if child_refs[&dep].is_root_only() {
+                    continue;
+                }
                 *in_degree.get_mut(name).unwrap() += 1;
                 dependents.entry(dep).or_default().push(name.clone());
                 use_spans.entry(name.clone()).or_insert(span);
@@ -831,26 +837,65 @@ fn build_module_block_inner(
         return Err(Syntax::error_no_note(&message));
     }
 
-    // Expand and parse children in topological order, threading exported macros
-    // into hidden sibling slots (reachable ONLY via explicit `use` / `@pub use`,
-    // enforcing zero ambient sibling injection).
+    // Expand and parse children in three visibility phases:
+    // 1. Isolated runtime dependencies (`isolated_scope && !root_only`)
+    // 2. Local package siblings (`!isolated_scope && !root_only`)
+    // 3. Root-only `[dev-dependencies]` (`root_only`, strictly AFTER phases 1 & 2
+    //    so neither runtime deps nor `src/` modules can ever import dev-deps).
+    let mut phased_ordered: Vec<String> = Vec::with_capacity(ordered.len());
+    phased_ordered.extend(
+        ordered
+            .iter()
+            .filter(|n| child_refs[*n].is_isolated_scope() && !child_refs[*n].is_root_only())
+            .cloned(),
+    );
+    phased_ordered.extend(
+        ordered
+            .iter()
+            .filter(|n| !child_refs[*n].is_isolated_scope() && !child_refs[*n].is_root_only())
+            .cloned(),
+    );
+    phased_ordered.extend(
+        ordered
+            .iter()
+            .filter(|n| child_refs[*n].is_root_only())
+            .cloned(),
+    );
+
     let mut sibling_env = inherited_macros.clone();
+    let mut root_only_macros: Vec<(String, MacroModule)> = Vec::new();
     let mut stmts = Vec::new();
 
-    for name in ordered {
+    for name in phased_ordered {
         let child = child_refs[&name];
+        let child_macro_env = if child.is_isolated_scope() {
+            inherited_macros
+        } else {
+            &sibling_env
+        };
         let (child_ast, child_macros) =
-            build_module_block_inner(child, &sibling_env, symbols, true, allow_user_macros)?;
+            build_module_block_inner(child, child_macro_env, symbols, true, allow_user_macros)?;
         if !child_macros.is_empty() {
-            sibling_env
-                .hidden_submodules
-                .insert(name.clone(), child_macros);
+            if child.is_root_only() {
+                root_only_macros.push((name.clone(), child_macros));
+            } else {
+                sibling_env
+                    .hidden_submodules
+                    .insert(name.clone(), child_macros);
+            }
         }
         let span = child_ast.span.clone();
         let sym = intern_shared(symbols, &hidden_mod_name(&name));
-        let mod_expr = Spanned::new(AST::Base(Base::file_module(child_ast)), span.clone());
+        let mod_expr = if child.is_isolated_scope() {
+            Spanned::new(AST::Base(Base::isolated_file_module(child_ast)), span.clone())
+        } else {
+            Spanned::new(AST::Base(Base::file_module(child_ast)), span.clone())
+        };
         let pat = Spanned::new(Pattern::Symbol(sym), span.clone());
         stmts.push(Spanned::new(AST::Base(Base::assign(pat, mod_expr)), span));
+    }
+    for (name, macs) in root_only_macros {
+        sibling_env.hidden_submodules.insert(name, macs);
     }
 
     let (expanded_root, root_macros) =
@@ -867,4 +912,98 @@ fn build_module_block_inner(
         Spanned::new(AST::Base(Base::Block(stmts)), root_span),
         root_macros,
     ))
+}
+
+#[cfg(test)]
+mod r2_isolation_tests {
+    use super::*;
+    use crate::common::Source;
+    use alloc::vec;
+
+    #[test]
+    fn whole_program_module_tree_isolates_external_and_root_only_siblings() {
+        let mk = |name: &str, code: &str| {
+            Module::from_parts(Source::named(code, name), Vec::new()).with_name(name)
+        };
+
+        // 1. Isolated sibling `dep-b` must NOT see isolated sibling `dep-a`.
+        let dep_a = mk("dep-a", "@pub { a }\na = 10\n").with_isolated_scope();
+        let bad_dep_b = mk("dep-b", "use dep-a.{ a }\n@pub { b }\nb = a\n").with_isolated_scope();
+        let root_ab = Module::from_parts(
+            Source::named("use dep-b.{ b }\nb\n", "root.kk"),
+            vec![dep_a.clone(), bad_dep_b],
+        );
+        assert!(
+            typecheck_module_tree(&root_ab).is_err(),
+            "isolated sibling dep-b must not resolve sibling dep-a"
+        );
+        assert!(
+            compile_module_tree(&root_ab).is_err(),
+            "compile_module_tree must reject isolated sibling cross-leak"
+        );
+
+        // 2. Phase 3 `root_only` + `isolated_scope` `dev-kit` must NOT see Phase 1 `dep-a` or Phase 2 `lib`.
+        let lib_ok = mk("lib", "use dep-a.{ a }\n@pub { x }\nx = a + 1\n");
+        let bad_dev_sees_lib = mk("dev-kit", "use lib.{ x }\n@pub { d }\nd = x\n")
+            .with_isolated_scope()
+            .with_root_only();
+        let root_dev_leak = Module::from_parts(
+            Source::named("use dev-kit.{ d }\nd\n", "test.kk"),
+            vec![dep_a.clone(), lib_ok.clone(), bad_dev_sees_lib],
+        );
+        assert!(
+            typecheck_module_tree(&root_dev_leak).is_err(),
+            "isolated dev-kit must not resolve consumer lib"
+        );
+
+        let bad_dev_sees_dep = mk("dev-kit", "use dep-a.{ a }\n@pub { d }\nd = a\n")
+            .with_isolated_scope()
+            .with_root_only();
+        let root_dev_dep_leak = Module::from_parts(
+            Source::named("use dev-kit.{ d }\nd\n", "test.kk"),
+            vec![dep_a.clone(), bad_dev_sees_dep],
+        );
+        assert!(
+            typecheck_module_tree(&root_dev_dep_leak).is_err(),
+            "isolated dev-kit must not resolve consumer runtime dep-a"
+        );
+
+        // 3. Phase 2 `lib` must NOT forward-capture `dev-kit` even when root `test.kk` imports `dev-kit`.
+        let dev_ok = mk("dev-kit", "@pub { d }\nd = 99\n")
+            .with_isolated_scope()
+            .with_root_only();
+        let bad_lib_sees_dev = mk("lib", "use dev-kit.{ d }\n@pub { x }\nx = d\n");
+        let root_lib_leak = Module::from_parts(
+            Source::named("use dev-kit.{ d }\nuse lib.{ x }\nx + d\n", "test.kk"),
+            vec![dep_a.clone(), bad_lib_sees_dev, dev_ok.clone()],
+        );
+        assert!(
+            typecheck_module_tree(&root_lib_leak).is_err(),
+            "Phase 2 lib must not forward-capture dev-kit from root scope"
+        );
+
+        // 4. Clean tree (including an isolated dep with its own internal child `inner`) succeeds.
+        let inner = mk("inner", "@pub { k }\nk = 5\n");
+        let dep_b_with_inner = Module::from_parts(
+            Source::named("use inner.{ k }\n@pub { b }\nb = k + 2\n", "dep-b.kk"),
+            vec![inner],
+        )
+        .with_name("dep-b")
+        .with_isolated_scope();
+        let clean_root = Module::from_parts(
+            Source::named(
+                "use dep-a.{ a }\nuse dep-b.{ b }\nuse lib.{ x }\nuse dev-kit.{ d }\na + b + x + d\n",
+                "test.kk",
+            ),
+            vec![dep_a, dep_b_with_inner, lib_ok, dev_ok],
+        );
+        assert!(
+            typecheck_module_tree(&clean_root).is_ok(),
+            "clean isolated tree must typecheck"
+        );
+        assert!(
+            compile_module_tree(&clean_root).is_ok(),
+            "clean isolated tree must compile"
+        );
+    }
 }

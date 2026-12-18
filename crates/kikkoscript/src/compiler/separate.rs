@@ -1238,12 +1238,21 @@ fn topo_sort_siblings(children: &[(String, PreReadModule<'_>)]) -> Result<Vec<us
     let mut use_spans: HashMap<usize, Span> = HashMap::new();
 
     for (idx, (name, node)) in children.iter().enumerate() {
+        // Isolated external dependencies only depend on their own nested children,
+        // never on outer consumer siblings.
+        if node.module.is_isolated_scope() {
+            continue;
+        }
         let mut all_uses = Vec::new();
         node.collect_uses(&mut all_uses);
         let mut seen_deps = BTreeSet::new();
         for (dep, span) in all_uses {
             if dep != *name {
                 if let Some(&dep_idx) = name_to_idx.get(dep.as_str()) {
+                    // Non-root siblings can never depend on `root_only` (`[dev-dependencies]`).
+                    if children[dep_idx].1.module.is_root_only() {
+                        continue;
+                    }
                     if seen_deps.insert(dep_idx) {
                         in_degree[idx] += 1;
                         dependents[dep_idx].push(idx);
@@ -1440,6 +1449,7 @@ pub(crate) fn compile_module_tree_separate(
         &prelude_mod,
         &std_mods,
         &std_bundle_iface,
+        &base_macros,
         &mut sibling_macros,
         &mut compiled_siblings,
         &mut all_by_id,
@@ -1502,6 +1512,7 @@ fn compile_children_separate(
     prelude_mod: &Option<Arc<CompiledModule>>,
     std_mods: &[(crate::prelude::StdMod, Arc<CompiledModule>)],
     std_bundle_iface: &Option<ModuleInterface>,
+    base_macros: &MacroModule,
     inherited_macros: &mut MacroModule,
     visible_siblings: &mut Vec<(String, Arc<CompiledModule>)>,
     all_by_id: &mut HashMap<ModuleId, Arc<CompiledModule>>,
@@ -1511,7 +1522,30 @@ fn compile_children_separate(
         return Ok(());
     }
     let order = topo_sort_siblings(children)?;
-    for idx in order {
+    let mut root_only_siblings: Vec<(String, Arc<CompiledModule>)> = Vec::new();
+    let mut root_only_macros: Vec<(String, MacroModule)> = Vec::new();
+    // Phase 1: non-root_only isolated runtime deps; Phase 2: local siblings; Phase 3: root_only dev-deps.
+    let mut phased_order: Vec<usize> = Vec::with_capacity(order.len());
+    phased_order.extend(
+        order
+            .iter()
+            .copied()
+            .filter(|&i| children[i].1.module.is_isolated_scope() && !children[i].1.module.is_root_only()),
+    );
+    phased_order.extend(
+        order
+            .iter()
+            .copied()
+            .filter(|&i| !children[i].1.module.is_isolated_scope() && !children[i].1.module.is_root_only()),
+    );
+    phased_order.extend(
+        order
+            .iter()
+            .copied()
+            .filter(|&i| children[i].1.module.is_root_only()),
+    );
+
+    for idx in phased_order {
         let (ref name, ref node) = children[idx];
         let canonical = if path_prefix.is_empty() {
             name.clone()
@@ -1519,11 +1553,18 @@ fn compile_children_separate(
             format!("{}.{}", path_prefix, name)
         };
 
-        // Nested directory modules (`dir/main.kk` + `dir/sub.kk`): compile
-        // nested children first (they can see outer siblings already compiled),
-        // then compile `dir/main.kk` against both outer siblings and its own children.
-        let mut inner_macros = inherited_macros.clone();
-        let mut inner_siblings = visible_siblings.clone();
+        // Isolated package dependencies start from clean prelude/std scope and
+        // see only their own nested `node.children`, never outer consumer siblings.
+        let mut inner_macros = if node.module.is_isolated_scope() {
+            base_macros.clone()
+        } else {
+            inherited_macros.clone()
+        };
+        let mut inner_siblings = if node.module.is_isolated_scope() {
+            Vec::new()
+        } else {
+            visible_siblings.clone()
+        };
         if !node.children.is_empty() {
             compile_children_separate(
                 &node.children,
@@ -1533,6 +1574,7 @@ fn compile_children_separate(
                 prelude_mod,
                 std_mods,
                 std_bundle_iface,
+                base_macros,
                 &mut inner_macros,
                 &mut inner_siblings,
                 all_by_id,
@@ -1635,14 +1677,25 @@ fn compile_children_separate(
             built
         };
 
-        if !compiled.interface.macros.is_empty() {
-            inherited_macros
-                .hidden_submodules
-                .insert(name.clone(), compiled.interface.macros.clone());
-        }
         all_by_id.insert(compiled.interface.id, Arc::clone(&compiled));
-        visible_siblings.push((name.clone(), compiled));
+        if node.module.is_root_only() {
+            if !compiled.interface.macros.is_empty() {
+                root_only_macros.push((name.clone(), compiled.interface.macros.clone()));
+            }
+            root_only_siblings.push((name.clone(), compiled));
+        } else {
+            if !compiled.interface.macros.is_empty() {
+                inherited_macros
+                    .hidden_submodules
+                    .insert(name.clone(), compiled.interface.macros.clone());
+            }
+            visible_siblings.push((name.clone(), compiled));
+        }
     }
+    for (name, macs) in root_only_macros {
+        inherited_macros.hidden_submodules.insert(name, macs);
+    }
+    visible_siblings.extend(root_only_siblings);
     Ok(())
 }
 

@@ -42,7 +42,12 @@ use kikkoscript::{
 };
 
 use crate::{
-    manifest::{validate_git_url, DependencySpec, Manifest},
+    manifest::{
+        is_valid_git_rev, strip_trailing_slashes, validate_git_url,
+        verify_no_symlink_components_under, verify_relative_path_no_symlinks,
+        write_bytes_atomic_excl, DependencySpec, EffectsMetadata, HostMetadata, Manifest,
+        ResolvedTarget, WorkspaceContext, WorkspaceMember,
+    },
     MANIFEST, SOURCE,
 };
 
@@ -260,6 +265,55 @@ impl Lockfile {
     }
 }
 
+/// Controls dependency resolution, lockfile verification, offline mode, and
+/// non-transitive `[dev-dependencies]` visibility.
+#[derive(Debug, Clone)]
+pub struct ResolveOptions {
+    /// Root directory owning `Umibudo.lock` and `.umibudo/deps/`.
+    pub lock_root: PathBuf,
+    /// Permits fetching uncached Git dependencies over the network/local git.
+    pub allow_fetch: bool,
+    /// Requires `Umibudo.lock` to exist and match the entire workspace 1-to-1.
+    pub locked: bool,
+    /// Verifies against `Umibudo.lock` when present (always true when `locked`).
+    pub verify_lock_if_present: bool,
+    /// Exposes the top-level package's `[dev-dependencies]` (for `kk test`,
+    /// `--example`, `kk check --tests`, `kk tree --dev`). Never propagated to
+    /// transitive dependencies.
+    pub include_dev: bool,
+}
+
+/// One node in the deterministic dependency tree rendered by `kk tree`.
+#[derive(Debug, Clone)]
+pub struct DepTreeNode {
+    pub name: String,
+    pub version: String,
+    pub source_label: String,
+    pub is_dev: bool,
+    pub deduped: bool,
+    pub host: Option<HostMetadata>,
+    pub effects: Option<EffectsMetadata>,
+    pub children: Vec<DepTreeNode>,
+}
+
+fn read_existing_lockfile(lock_path: &Path) -> Result<Option<Lockfile>, String> {
+    let meta = match fs::symlink_metadata(lock_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Could not inspect {}: {}", LOCKFILE, e)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing to read {} because it is a symlink or non-regular file",
+            LOCKFILE
+        ));
+    }
+    let bytes = read_regular_file_bounded(lock_path, MAX_MANIFEST_BYTES * 8)?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|_| format!("{} is not valid UTF-8", lock_path.display()))?;
+    Ok(Some(Lockfile::parse(&raw)?))
+}
+
 /// Resolves all dependencies declared by `manifest` under `root`, builds the
 /// combined root [`Module`] from single-pass in-memory hashed sources, and
 /// returns the deterministic [`Lockfile`].
@@ -273,19 +327,10 @@ pub fn resolve_package_module(
     allow_fetch: bool,
     verify_existing_lock: bool,
 ) -> Result<(Module, Lockfile), String> {
+    let pkg = manifest.pkg()?;
     let lock_path = root.join(LOCKFILE);
-    let existing_lock = if verify_existing_lock && lock_path.exists() {
-        let meta = fs::symlink_metadata(&lock_path)
-            .map_err(|e| format!("Could not inspect {}: {}", LOCKFILE, e))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(format!(
-                "Refusing to read {} because it is a symlink or non-regular file",
-                LOCKFILE
-            ));
-        }
-        let raw = fs::read_to_string(&lock_path)
-            .map_err(|e| format!("Could not read {}: {}", LOCKFILE, e))?;
-        Some(Lockfile::parse(&raw)?)
+    let existing_lock = if verify_existing_lock {
+        read_existing_lockfile(&lock_path)?
     } else {
         None
     };
@@ -293,23 +338,283 @@ pub fn resolve_package_module(
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut state = ResolveState {
         workspace_root: root.to_path_buf(),
+        canon_workspace_root: canon_root.clone(),
         allow_fetch,
-        active_stack: vec![(manifest.package.name.clone(), canon_root)],
+        expected_lock: existing_lock.clone(),
+        active_stack: vec![(pkg.name.clone(), canon_root)],
         memo: BTreeMap::new(),
         resolved_edges: 0,
         lock: Lockfile::empty(),
+        lock_canon_origins: BTreeMap::new(),
     };
 
-    let module = load_module_recursive(&mut state, root, manifest, false, None)?;
+    let module = load_module_recursive(&mut state, root, manifest, false, false, None)?;
 
     if let Some(expected) = existing_lock {
-        verify_lockfile_exact(&expected, &state.lock)?;
+        verify_lockfile_subset(&expected, &state.lock)?;
+        if manifest.dev_dependencies.is_empty() {
+            verify_lockfile_exact(&expected, &state.lock)?;
+        }
     }
 
     Ok((module, state.lock))
 }
 
-fn verify_lockfile_exact(expected: &Lockfile, actual: &Lockfile) -> Result<(), String> {
+/// Resolves a workspace member package (with optional explicit binary/example
+/// entrypoint) under workspace-aware [`ResolveOptions`], enforcing `--locked`,
+/// `--offline`, and strict `[dev-dependencies]` isolation.
+pub fn load_target_module(
+    ws_ctx: &WorkspaceContext,
+    member: &WorkspaceMember,
+    entry_target: Option<&ResolvedTarget>,
+    opts: &ResolveOptions,
+) -> Result<Module, String> {
+    let pkg = member.manifest.pkg()?;
+    let lock_path = opts.lock_root.join(LOCKFILE);
+    let existing_lock = if opts.locked || opts.verify_lock_if_present {
+        read_existing_lockfile(&lock_path)?
+    } else {
+        None
+    };
+    if opts.locked && existing_lock.is_none() {
+        return Err(format!(
+            "`--locked` requires `{}` to exist and be up to date (run `kk lock` first)",
+            lock_path.display()
+        ));
+    }
+
+    let canon_ws = fs::canonicalize(&opts.lock_root).unwrap_or_else(|_| opts.lock_root.clone());
+    let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+    let mut state = ResolveState {
+        workspace_root: opts.lock_root.clone(),
+        canon_workspace_root: canon_ws,
+        allow_fetch: opts.allow_fetch,
+        expected_lock: existing_lock.clone(),
+        active_stack: vec![(pkg.name.clone(), canon_pkg)],
+        memo: BTreeMap::new(),
+        resolved_edges: 0,
+        lock: Lockfile::empty(),
+        lock_canon_origins: BTreeMap::new(),
+    };
+
+    let module = match entry_target {
+        Some(target) => load_explicit_target_module(
+            &mut state,
+            &member.root,
+            &member.manifest,
+            target,
+            opts.include_dev,
+        )?,
+        None => load_module_recursive(
+            &mut state,
+            &member.root,
+            &member.manifest,
+            false,
+            opts.include_dev,
+            None,
+        )?,
+    };
+
+    if let Some(expected) = existing_lock {
+        verify_lockfile_subset(&expected, &state.lock)?;
+        if opts.locked {
+            let full_lock = resolve_workspace_lock_inner(ws_ctx, false, Some(&expected))?;
+            verify_lockfile_exact(&expected, &full_lock)?;
+        } else if !ws_ctx.is_workspace
+            && (member.manifest.dev_dependencies.is_empty() || opts.include_dev)
+        {
+            verify_lockfile_exact(&expected, &state.lock)?;
+        }
+    }
+
+    Ok(module)
+}
+
+/// Resolves a workspace member's runtime `[dependencies]` and (when
+/// `opts.include_dev` is `true`) direct `[dev-dependencies]` WITHOUT requiring
+/// `src/main.kk` or `src/lib.kk` to exist (used by test-only packages and
+/// `kk doc`), while always enforcing `--locked` and `Umibudo.lock` verification.
+pub fn resolve_member_dep_modules(
+    ws_ctx: &WorkspaceContext,
+    member: &WorkspaceMember,
+    opts: &ResolveOptions,
+) -> Result<(Vec<Module>, Vec<Module>), String> {
+    let pkg = member.manifest.pkg()?;
+    let lock_path = opts.lock_root.join(LOCKFILE);
+    let existing_lock = if opts.locked || opts.verify_lock_if_present {
+        read_existing_lockfile(&lock_path)?
+    } else {
+        None
+    };
+    if opts.locked && existing_lock.is_none() {
+        return Err(format!(
+            "`--locked` requires `{}` to exist and be up to date (run `kk lock` first)",
+            lock_path.display()
+        ));
+    }
+
+    let canon_ws = fs::canonicalize(&opts.lock_root).unwrap_or_else(|_| opts.lock_root.clone());
+    let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+    let mut state = ResolveState {
+        workspace_root: opts.lock_root.clone(),
+        canon_workspace_root: canon_ws,
+        allow_fetch: opts.allow_fetch,
+        expected_lock: existing_lock.clone(),
+        active_stack: vec![(pkg.name.clone(), canon_pkg)],
+        memo: BTreeMap::new(),
+        resolved_edges: 0,
+        lock: Lockfile::empty(),
+        lock_canon_origins: BTreeMap::new(),
+    };
+
+    let dummy = Module::from_parts(Source::named("", "<deps>"), Vec::new());
+    let combined = resolve_children_recursive(
+        &mut state,
+        dummy,
+        &member.root,
+        &member.manifest,
+        opts.include_dev,
+        None,
+    )?;
+
+    if let Some(expected) = existing_lock {
+        verify_lockfile_subset(&expected, &state.lock)?;
+        if opts.locked {
+            let full_lock = resolve_workspace_lock_inner(ws_ctx, false, Some(&expected))?;
+            verify_lockfile_exact(&expected, &full_lock)?;
+        } else if !ws_ctx.is_workspace
+            && (member.manifest.dev_dependencies.is_empty() || opts.include_dev)
+        {
+            verify_lockfile_exact(&expected, &state.lock)?;
+        }
+    }
+
+    let mut runtime_deps = Vec::new();
+    let mut dev_deps = Vec::new();
+    for child in combined.children() {
+        if child.is_root_only() {
+            dev_deps.push(child.clone());
+        } else {
+            runtime_deps.push(child.clone());
+        }
+    }
+    Ok((runtime_deps, dev_deps))
+}
+
+/// Resolves all `[dependencies]` and direct `[dev-dependencies]` of every
+/// member in `ws_ctx` into a single deterministic workspace [`Lockfile`].
+pub fn resolve_workspace_lock(
+    ws_ctx: &WorkspaceContext,
+    allow_fetch: bool,
+) -> Result<Lockfile, String> {
+    resolve_workspace_lock_inner(ws_ctx, allow_fetch, None)
+}
+
+fn resolve_workspace_lock_inner(
+    ws_ctx: &WorkspaceContext,
+    allow_fetch: bool,
+    expected_lock: Option<&Lockfile>,
+) -> Result<Lockfile, String> {
+    let canon_ws =
+        fs::canonicalize(&ws_ctx.lock_root).unwrap_or_else(|_| ws_ctx.lock_root.clone());
+    let mut state = ResolveState {
+        workspace_root: ws_ctx.lock_root.clone(),
+        canon_workspace_root: canon_ws,
+        allow_fetch,
+        expected_lock: expected_lock.cloned(),
+        active_stack: Vec::new(),
+        memo: BTreeMap::new(),
+        resolved_edges: 0,
+        lock: Lockfile::empty(),
+        lock_canon_origins: BTreeMap::new(),
+    };
+
+    for member in &ws_ctx.members {
+        let pkg = member.manifest.pkg()?;
+        let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+        state.active_stack.clear();
+        state.active_stack.push((pkg.name.clone(), canon_pkg));
+        // Resolve runtime dependencies + direct dev-dependencies (never transitive dev-deps).
+        let dummy = Module::from_parts(Source::named("", "<lock>"), Vec::new());
+        let _ = resolve_children_recursive(
+            &mut state,
+            dummy,
+            &member.root,
+            &member.manifest,
+            true,
+            None,
+        )?;
+    }
+
+    Ok(state.lock)
+}
+
+/// Builds a deterministic dependency tree for `member` (used by `kk tree`).
+pub fn build_dep_tree(
+    ws_ctx: &WorkspaceContext,
+    member: &WorkspaceMember,
+    opts: &ResolveOptions,
+) -> Result<DepTreeNode, String> {
+    let lock_path = opts.lock_root.join(LOCKFILE);
+    let existing_lock = if opts.locked || opts.verify_lock_if_present {
+        read_existing_lockfile(&lock_path)?
+    } else {
+        None
+    };
+    if opts.locked && existing_lock.is_none() {
+        return Err(format!(
+            "`--locked` requires `{}` to exist and be up to date (run `kk lock` first)",
+            lock_path.display()
+        ));
+    }
+
+    let pkg = member.manifest.pkg()?;
+    let canon_ws = fs::canonicalize(&opts.lock_root).unwrap_or_else(|_| opts.lock_root.clone());
+    let canon_pkg = fs::canonicalize(&member.root).unwrap_or_else(|_| member.root.clone());
+    let mut state = ResolveState {
+        workspace_root: opts.lock_root.clone(),
+        canon_workspace_root: canon_ws,
+        allow_fetch: opts.allow_fetch,
+        expected_lock: existing_lock.clone(),
+        active_stack: vec![(pkg.name.clone(), canon_pkg.clone())],
+        memo: BTreeMap::new(),
+        resolved_edges: 0,
+        lock: Lockfile::empty(),
+        lock_canon_origins: BTreeMap::new(),
+    };
+    let mut seen_tree: BTreeSet<PathBuf> = BTreeSet::new();
+    seen_tree.insert(canon_pkg);
+
+    let children = build_dep_tree_children(
+        &mut state,
+        &mut seen_tree,
+        &member.root,
+        &member.manifest,
+        opts.include_dev,
+        None,
+    )?;
+
+    if let Some(expected) = existing_lock {
+        verify_lockfile_subset(&expected, &state.lock)?;
+        if opts.locked {
+            let full_lock = resolve_workspace_lock_inner(ws_ctx, false, Some(&expected))?;
+            verify_lockfile_exact(&expected, &full_lock)?;
+        }
+    }
+
+    Ok(DepTreeNode {
+        name: pkg.name.clone(),
+        version: pkg.version.clone(),
+        source_label: member.root.display().to_string(),
+        is_dev: false,
+        deduped: false,
+        host: member.manifest.host.clone(),
+        effects: member.manifest.effects.clone(),
+        children,
+    })
+}
+
+fn verify_lockfile_subset(expected: &Lockfile, actual: &Lockfile) -> Result<(), String> {
     for (key, act_pkg) in &actual.packages {
         let Some(prev) = expected.packages.get(key) else {
             return Err(format!(
@@ -328,6 +633,11 @@ fn verify_lockfile_exact(expected: &Lockfile, actual: &Lockfile) -> Result<(), S
             ));
         }
     }
+    Ok(())
+}
+
+fn verify_lockfile_exact(expected: &Lockfile, actual: &Lockfile) -> Result<(), String> {
+    verify_lockfile_subset(expected, actual)?;
     for (key, exp_pkg) in &expected.packages {
         if !actual.packages.contains_key(key) {
             return Err(format!(
@@ -339,7 +649,7 @@ fn verify_lockfile_exact(expected: &Lockfile, actual: &Lockfile) -> Result<(), S
     Ok(())
 }
 
-/// Convenience helper for `kk run` and `kk check`.
+/// Convenience helper for `kk run`, `kk check`, and `kk doc` on single packages.
 pub fn load_package_module(
     root: &Path,
     manifest: &Manifest,
@@ -349,66 +659,58 @@ pub fn load_package_module(
     Ok(module)
 }
 
-/// Atomically writes `Umibudo.lock` via a sibling temporary file + `rename` so
-/// interrupted runs never leave a truncated lockfile.
-fn write_lockfile_atomic(lock_path: &Path, content: &str) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(lock_path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to overwrite symlink `{}`",
-                lock_path.display()
-            ));
-        }
-    }
-    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{}.tmp-{}-{}", LOCKFILE, std::process::id(), seq));
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("Could not write temporary lockfile {}: {}", tmp_path.display(), e))?;
-    if let Err(err) = fs::rename(&tmp_path, lock_path) {
-        let _ = fs::remove_file(&tmp_path);
+/// Atomically writes `Umibudo.lock` via an `O_CREAT | O_EXCL` sibling
+/// temporary file + `rename`, refusing symlinks.
+pub fn write_lockfile_atomic(lock_path: &Path, content: &str) -> Result<(), String> {
+    write_bytes_atomic_excl(lock_path, content.as_bytes(), false)
+}
+
+/// Implements `kk fetch [--locked] [--offline] [PATH]`.
+pub fn fetch_with_opts(path: PathBuf, locked: bool, offline: bool) -> Result<(), String> {
+    let ws_ctx = WorkspaceContext::discover(&path)?;
+    let lock_path = ws_ctx.lock_root.join(LOCKFILE);
+    let existing = read_existing_lockfile(&lock_path)?;
+    if locked && existing.is_none() {
         return Err(format!(
-            "Could not commit {}: {}",
-            lock_path.display(),
-            err
+            "`--locked` requires `{}` to exist (run `kk lock` first)",
+            lock_path.display()
         ));
     }
-    Ok(())
-}
-
-/// Implements `kk fetch [PATH]`: fetches all commit-pinned git dependencies
-/// into `.umibudo/deps/` while verifying against an existing `Umibudo.lock`
-/// (refusing silent checksum drift unless the user explicitly runs `kk lock`).
-/// Creates `Umibudo.lock` only when absent.
-pub fn fetch(path: PathBuf) -> Result<(), String> {
-    let (manifest, root) = Manifest::package(&path)?;
-    let root_buf = root.to_path_buf();
-    let lock_path = root_buf.join(LOCKFILE);
-    let had_lock = lock_path.exists();
-    let (_module, lock) = resolve_package_module(&root_buf, &manifest, true, had_lock)?;
-    if !had_lock {
-        write_lockfile_atomic(&lock_path, &lock.to_toml_string())?;
+    let allow_fetch = !offline;
+    let lockfile = resolve_workspace_lock_inner(&ws_ctx, allow_fetch, existing.as_ref())?;
+    if let Some(expected) = existing {
+        verify_lockfile_exact(&expected, &lockfile)?;
+        println!(
+            "Fetched {} dependenc{} (verified against {})",
+            lockfile.packages.len(),
+            if lockfile.packages.len() == 1 { "y" } else { "ies" },
+            lock_path.display()
+        );
+    } else {
+        write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
+        println!(
+            "Fetched {} dependenc{} (wrote {})",
+            lockfile.packages.len(),
+            if lockfile.packages.len() == 1 { "y" } else { "ies" },
+            lock_path.display()
+        );
     }
-    println!(
-        "Fetched {} dependenc{} ({})",
-        lock.packages.len(),
-        if lock.packages.len() == 1 { "y" } else { "ies" },
-        if had_lock {
-            format!("verified against {}", lock_path.display())
-        } else {
-            format!("wrote {}", lock_path.display())
-        }
-    );
     Ok(())
 }
 
-/// Implements `kk lock [PATH]`: resolves/fetches dependencies and intentionally
-/// regenerates `Umibudo.lock` deterministically and atomically.
-pub fn lock(path: PathBuf) -> Result<(), String> {
-    let (manifest, root) = Manifest::package(&path)?;
-    let root_buf = root.to_path_buf();
-    let (_module, lockfile) = resolve_package_module(&root_buf, &manifest, true, false)?;
-    let lock_path = root_buf.join(LOCKFILE);
+/// Implements `kk fetch [PATH]`.
+#[cfg(test)]
+pub fn fetch(path: PathBuf) -> Result<(), String> {
+    fetch_with_opts(path, false, false)
+}
+
+/// Implements `kk lock [--offline] [PATH]`: resolves/fetches workspace
+/// dependencies and intentionally regenerates `Umibudo.lock` deterministically
+/// and atomically.
+pub fn lock_with_opts(path: PathBuf, offline: bool) -> Result<(), String> {
+    let ws_ctx = WorkspaceContext::discover(&path)?;
+    let lockfile = resolve_workspace_lock(&ws_ctx, !offline)?;
+    let lock_path = ws_ctx.lock_root.join(LOCKFILE);
     write_lockfile_atomic(&lock_path, &lockfile.to_toml_string())?;
     println!(
         "Wrote {} ({} locked package{})",
@@ -419,13 +721,124 @@ pub fn lock(path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// Implements `kk lock [PATH]`.
+#[cfg(test)]
+pub fn lock(path: PathBuf) -> Result<(), String> {
+    lock_with_opts(path, false)
+}
+
+/// Resolves a Git branch, tag, or `HEAD` ref at `git_url` into an exact
+/// lowercase 40-character hexadecimal commit SHA using hardened `git ls-remote`,
+/// automatically peeling annotated tags (`^{}`) to their underlying commit SHA
+/// while refusing ambiguous branch-vs-tag matches.
+pub fn resolve_git_ref(
+    git_url: &str,
+    git_ref: &str,
+    allow_file_scheme: bool,
+) -> Result<String, String> {
+    let is_file = validate_git_url(git_url, allow_file_scheme)
+        .map_err(|reason| format!("Disallowed git URL `{}`: {}", git_url, reason))?;
+    validate_git_ref_name(git_ref)?;
+
+    let peeled_pattern = format!("{}^{{}}", git_ref);
+    let out = run_git_hardened(
+        &["ls-remote", "--", git_url, git_ref, &peeled_pattern],
+        is_file,
+        DEFAULT_GIT_TIMEOUT,
+    )?;
+
+    let mut peeled_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut exact: Vec<(String, String)> = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((sha, refname)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let sha = sha.trim();
+        let refname = refname.trim();
+        if !is_valid_git_rev(sha) {
+            continue;
+        }
+        if let Some(base_ref) = refname.strip_suffix("^{}") {
+            if base_ref == git_ref || base_ref == format!("refs/tags/{}", git_ref) {
+                peeled_map.insert(base_ref.to_string(), sha.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if refname == git_ref
+            || refname == format!("refs/heads/{}", git_ref)
+            || refname == format!("refs/tags/{}", git_ref)
+        {
+            exact.push((sha.to_ascii_lowercase(), refname.to_string()));
+        }
+    }
+
+    if exact.len() > 1 {
+        let refs: Vec<&str> = exact.iter().map(|(_, r)| r.as_str()).collect();
+        return Err(format!(
+            "Ambiguous git ref `{}` at `{}` matched multiple refs ({}); pass a full ref name such as `refs/heads/{}` or `refs/tags/{}`",
+            git_ref,
+            git_url,
+            refs.join(", "),
+            git_ref,
+            git_ref
+        ));
+    }
+    if exact.len() == 1 {
+        let (sha, refname) = exact.remove(0);
+        if let Some(peeled_sha) = peeled_map.get(&refname) {
+            return Ok(peeled_sha.clone());
+        }
+        return Ok(sha);
+    }
+    Err(format!(
+        "Could not resolve git ref `{}` at `{}` to a 40-hex commit SHA",
+        git_ref, git_url
+    ))
+}
+
+pub fn validate_git_ref_name(git_ref: &str) -> Result<(), String> {
+    if git_ref.is_empty() {
+        return Err("Git ref cannot be empty".to_string());
+    }
+    if git_ref.starts_with('-') {
+        return Err(format!("Invalid git ref `{}`: cannot start with `-`", git_ref));
+    }
+    if git_ref.contains("..") || git_ref.contains("@{") {
+        return Err(format!("Invalid git ref `{}`", git_ref));
+    }
+    if git_ref.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    }) {
+        return Err(format!(
+            "Invalid git ref `{}`: contains whitespace, control, or ref-operator characters",
+            git_ref
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct GitBoundary {
+    source_prefix: String,
+    canon_root: PathBuf,
+}
+
 struct ResolveState {
     workspace_root: PathBuf,
+    canon_workspace_root: PathBuf,
     allow_fetch: bool,
+    expected_lock: Option<Lockfile>,
     active_stack: Vec<(String, PathBuf)>,
     memo: BTreeMap<(PathBuf, bool), (Module, String, String)>,
     resolved_edges: usize,
     lock: Lockfile,
+    lock_canon_origins: BTreeMap<(String, String), PathBuf>,
 }
 
 fn load_module_recursive(
@@ -433,10 +846,439 @@ fn load_module_recursive(
     pkg_root: &Path,
     manifest: &Manifest,
     is_dependency: bool,
-    enclosing_git_root: Option<&Path>,
+    include_dev: bool,
+    enclosing_git: Option<&GitBoundary>,
 ) -> Result<Module, String> {
     let (base, _, _) = load_and_hash_package_in_memory(pkg_root, is_dependency)?;
-    resolve_children_recursive(state, base, pkg_root, manifest, enclosing_git_root)
+    resolve_children_recursive(state, base, pkg_root, manifest, include_dev, enclosing_git)
+}
+
+fn load_explicit_target_module(
+    state: &mut ResolveState,
+    pkg_root: &Path,
+    manifest: &Manifest,
+    target: &ResolvedTarget,
+    include_dev: bool,
+) -> Result<Module, String> {
+    let pkg = manifest.pkg()?;
+    verify_no_symlink_components_under(pkg_root, &target.path)?;
+    let target_bytes = read_regular_file_bounded(&target.path, MAX_KK_SOURCE_BYTES)?;
+    let target_text = String::from_utf8(target_bytes).map_err(|_| {
+        format!(
+            "Target source file `{}` is not valid UTF-8",
+            target.path.display()
+        )
+    })?;
+    let target_source = Source::named(&target_text, &target.path.to_string_lossy());
+
+    let mut children: Vec<Module> = Vec::new();
+    let mut existing_names: BTreeSet<String> = BTreeSet::new();
+
+    // If this is a directory-style binary or example (`.../name/main.kk`), load
+    // its local sibling modules first.
+    if target.path.file_name().and_then(|n| n.to_str()) == Some("main.kk") {
+        if let Some(target_dir) = target.path.parent() {
+            let src_dir = pkg_root.join(SOURCE);
+            let canon_target_dir = fs::canonicalize(target_dir).ok();
+            let canon_src_dir = fs::canonicalize(&src_dir).ok();
+            if canon_target_dir != canon_src_dir {
+                let mut dummy_files = 0usize;
+                let mut dummy_hashed = BTreeMap::new();
+                let target_tree = scan_src_dir_in_memory(
+                    pkg_root,
+                    target_dir,
+                    0,
+                    &mut dummy_files,
+                    &mut dummy_hashed,
+                )?;
+                let target_mod = build_in_memory_module(&target_tree, target_dir, false, false)?;
+                for c in target_mod.children() {
+                    if let Some(name) = c.name() {
+                        if existing_names.insert(name) {
+                            children.push(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Load package `src/` tree (if present) so binaries/examples can import
+    // `lib`, `<pkg-name>`, and `src/` sibling modules.
+    let src_dir = pkg_root.join(SOURCE);
+    if fs::symlink_metadata(&src_dir).is_ok() {
+        let (src_tree, _, _) = scan_and_hash_package_in_memory(pkg_root)?;
+        let lib_file = src_tree.files.get(LIB_ENTRY_POINT);
+        let mut src_file_children: BTreeMap<String, &(PathBuf, Arc<Source>)> = BTreeMap::new();
+        for (stem, entry) in &src_tree.files {
+            if matches!(stem.as_str(), ENTRY_POINT | LIB_ENTRY_POINT | MOD_ENTRY_POINT) {
+                continue;
+            }
+            src_file_children.insert(stem.clone(), entry);
+        }
+        let mut src_subdirs = BTreeMap::new();
+        for (dname, sub) in &src_tree.subdirs {
+            if dname != "bin" {
+                src_subdirs.insert(dname.clone(), sub);
+            }
+        }
+        let src_siblings =
+            resolve_in_memory_children_refs(&src_file_children, &src_subdirs, &src_dir)?;
+
+        // Attach `src/lib.kk` (with its `src/` siblings and runtime `[dependencies]`,
+        // NEVER `[dev-dependencies]`) under `"lib"` and `pkg.name` unless the
+        // target itself IS `src/lib.kk`.
+        let target_is_lib = fs::canonicalize(&target.path).ok()
+            == fs::canonicalize(src_dir.join("lib.kk")).ok();
+        if !target_is_lib {
+            if let Some((_, lib_src)) = lib_file {
+                let lib_base = Module::from_parts(Arc::clone(lib_src), src_siblings.clone());
+                let lib_mod = resolve_children_recursive(
+                    state,
+                    lib_base,
+                    pkg_root,
+                    manifest,
+                    false,
+                    None,
+                )?;
+                if existing_names.insert(LIB_ENTRY_POINT.to_string()) {
+                    children.push(lib_mod.clone().with_name(LIB_ENTRY_POINT));
+                }
+                let dep_uses_pkg_name = manifest.dependencies.contains_key(&pkg.name)
+                    || (include_dev && manifest.dev_dependencies.contains_key(&pkg.name));
+                if !dep_uses_pkg_name
+                    && pkg.name != LIB_ENTRY_POINT
+                    && existing_names.insert(pkg.name.clone())
+                {
+                    children.push(lib_mod.with_name(pkg.name.clone()));
+                }
+            }
+        }
+
+        // Attach `src/` sibling modules (non-colliding) directly as well.
+        for sib in src_siblings {
+            if let Some(name) = sib.name() {
+                if existing_names.insert(name) {
+                    children.push(sib);
+                }
+            }
+        }
+    }
+
+    let base = Module::from_parts(target_source, children);
+    resolve_children_recursive(state, base, pkg_root, manifest, include_dev, None)
+}
+
+struct ResolvedDepLocation {
+    dep_dir: PathBuf,
+    canon_dep: PathBuf,
+    source_str: String,
+    rev_opt: Option<String>,
+    child_git_boundary: Option<GitBoundary>,
+}
+
+fn compute_relative_path(from_canon: &Path, to_canon: &Path) -> String {
+    let from_comps: Vec<_> = from_canon.components().collect();
+    let to_comps: Vec<_> = to_canon.components().collect();
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..from_comps.len() {
+        out.push("..".to_string());
+    }
+    for comp in &to_comps[common..] {
+        out.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+fn record_locked_package(
+    state: &mut ResolveState,
+    canon_dep: &Path,
+    pkg: LockedPackage,
+) -> Result<(), String> {
+    let key = (pkg.name.clone(), pkg.source.clone());
+    if let Some(prev_canon) = state.lock_canon_origins.get(&key) {
+        if prev_canon != canon_dep {
+            return Err(format!(
+                "Lockfile key collision for `{}` ({}): `{}` and `{}` map to different directories",
+                pkg.name,
+                pkg.source,
+                prev_canon.display(),
+                canon_dep.display()
+            ));
+        }
+    } else {
+        state
+            .lock_canon_origins
+            .insert(key.clone(), canon_dep.to_path_buf());
+    }
+    state.lock.packages.insert(key, pkg);
+    Ok(())
+}
+
+fn resolve_single_dep_location(
+    state: &mut ResolveState,
+    pkg_name: &str,
+    pkg_root: &Path,
+    dep_name: &str,
+    spec: &DependencySpec,
+    enclosing_git: Option<&GitBoundary>,
+) -> Result<ResolvedDepLocation, String> {
+    state.resolved_edges += 1;
+    if state.resolved_edges > MAX_RESOLVED_DEPS {
+        return Err(format!(
+            "Dependency graph exceeded maximum limit of {} resolved dependency edges",
+            MAX_RESOLVED_DEPS
+        ));
+    }
+
+    let (dep_dir, raw_source_str, rev_opt, child_git_boundary, is_path_dep): (
+        PathBuf,
+        String,
+        Option<String>,
+        Option<GitBoundary>,
+        bool,
+    ) = match spec {
+        DependencySpec::Path { path } => {
+            let raw_path = Path::new(path);
+            if enclosing_git.is_some()
+                && (raw_path.is_absolute()
+                    || raw_path
+                        .components()
+                        .any(|c| matches!(c, Component::RootDir | Component::Prefix(_))))
+            {
+                return Err(format!(
+                    "Security error: Git dependency `{}` cannot declare absolute path dependency `{}` (`{}`)",
+                    pkg_name, dep_name, path
+                ));
+            }
+            if let Some(git_b) = enclosing_git {
+                let rel_path = Path::new(path);
+                if rel_path.is_absolute() {
+                    return Err(format!(
+                        "Security error: absolute path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                        dep_name, path, pkg_name
+                    ));
+                }
+                let canon_pkg = fs::canonicalize(pkg_root).map_err(|e| {
+                    format!("Could not verify package root `{}`: {}", pkg_root.display(), e)
+                })?;
+                let base_rel = canon_pkg.strip_prefix(&git_b.canon_root).map_err(|_| {
+                    format!(
+                        "Security error: package `{}` is outside its Git checkout root",
+                        pkg_name
+                    )
+                })?;
+                let mut lexical_depth: usize = base_rel
+                    .components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .count();
+                for comp in rel_path.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::Normal(_) => lexical_depth += 1,
+                        Component::ParentDir => {
+                            if lexical_depth == 0 {
+                                return Err(format!(
+                                    "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                                    dep_name, path, pkg_name
+                                ));
+                            }
+                            lexical_depth -= 1;
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            return Err(format!(
+                                "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                                dep_name, path, pkg_name
+                            ));
+                        }
+                    }
+                }
+            }
+            // Strip trailing slashes so POSIX `lstat()` never dereferences a
+            // symlinked directory specified as `../sym/`.
+            let resolved =
+                verify_relative_path_no_symlinks(pkg_root, Path::new(path)).map_err(|e| {
+                    if e.contains("Security error") {
+                        e
+                    } else {
+                        format!(
+                            "Path dependency `{}` not found at `{}` ({})",
+                            dep_name,
+                            pkg_root.join(path).display(),
+                            e
+                        )
+                    }
+                })?;
+            let meta = fs::symlink_metadata(&resolved).map_err(|_| {
+                format!(
+                    "Path dependency `{}` not found at `{}`",
+                    dep_name,
+                    resolved.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Security error: path dependency `{}` at `{}` cannot be a symlink",
+                    dep_name,
+                    resolved.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "Path dependency `{}` at `{}` is not a directory",
+                    dep_name,
+                    resolved.display()
+                ));
+            }
+            if let Some(git_b) = enclosing_git {
+                let canon_resolved = fs::canonicalize(&resolved).map_err(|e| {
+                    format!(
+                        "Could not canonicalize path dependency `{}` at `{}`: {}",
+                        dep_name,
+                        resolved.display(),
+                        e
+                    )
+                })?;
+                if !canon_resolved.starts_with(&git_b.canon_root) {
+                    return Err(format!(
+                        "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
+                        dep_name, path, pkg_name
+                    ));
+                }
+                let rel_in_git = canon_resolved
+                    .strip_prefix(&git_b.canon_root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.clone());
+                let qualified_src = format!("{}/{}", git_b.source_prefix, rel_in_git);
+                (resolved, qualified_src, None, Some(git_b.clone()), true)
+            } else {
+                (resolved, format!("path:{}", path), None, None, true)
+            }
+        }
+        DependencySpec::Git { git, rev } => {
+            let allow_file = enclosing_git.is_none();
+            let is_file_scheme = validate_git_url(git, allow_file).map_err(|reason| {
+                format!(
+                    "Dependency `{}` has disallowed git URL `{}`: {}",
+                    dep_name, git, reason
+                )
+            })?;
+            let git_source = format!("git+{}#{}", git, rev);
+            // Enforce pre-fetch lockfile verification BEFORE contacting any remote
+            // or writing to `.umibudo/deps/` whenever an existing lockfile is active.
+            if let Some(ref expected) = state.expected_lock {
+                let key = (dep_name.to_string(), git_source.clone());
+                match expected.packages.get(&key) {
+                    Some(prev) if prev.rev.as_deref() == Some(rev.as_str()) => {}
+                    Some(prev) => {
+                        return Err(format!(
+                            "Umibudo.lock mismatch for git dependency `{}` (locked rev {:?}, manifest rev `{}`); refusing to fetch unapproved commit",
+                            dep_name, prev.rev, rev
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "Umibudo.lock is missing dependency `{}` ({}); refusing to fetch unapproved git repository (run `kk lock` intentionally)",
+                            dep_name, git_source
+                        ));
+                    }
+                }
+            }
+            let url_hash = Sha256::digest_hex(git.as_bytes());
+            let cache_dir = state
+                .workspace_root
+                .join(DEPS_CACHE_REL)
+                .join(format!("{}-{}-{}", dep_name, rev, &url_hash[..8]));
+            ensure_git_checkout(
+                &state.workspace_root,
+                &cache_dir,
+                git,
+                rev,
+                state.allow_fetch,
+                is_file_scheme,
+            )?;
+            let canon_cache = fs::canonicalize(&cache_dir).map_err(|e| {
+                format!(
+                    "Could not canonicalize Git cache `{}`: {}",
+                    cache_dir.display(),
+                    e
+                )
+            })?;
+            let boundary = GitBoundary {
+                source_prefix: git_source.clone(),
+                canon_root: canon_cache,
+            };
+            (
+                cache_dir,
+                git_source,
+                Some(rev.clone()),
+                Some(boundary),
+                false,
+            )
+        }
+        DependencySpec::Unsupported(raw) => {
+            return Err(format!(
+                "Unsupported dependency spec `{}` for `{}`",
+                raw, dep_name
+            ));
+        }
+    };
+
+    let canon_dep = fs::canonicalize(&dep_dir).map_err(|e| {
+        format!(
+            "Could not canonicalize dependency `{}` at `{}`: {}",
+            dep_name,
+            dep_dir.display(),
+            e
+        )
+    })?;
+
+    // Canonicalize local path sources relative to workspace root so diamond
+    // dependencies and distinct external trees never collide on `Umibudo.lock`.
+    let source_str = if is_path_dep && enclosing_git.is_none() {
+        format!(
+            "path:{}",
+            compute_relative_path(&state.canon_workspace_root, &canon_dep)
+        )
+    } else {
+        raw_source_str
+    };
+
+    if let Some(cycle_start) = state
+        .active_stack
+        .iter()
+        .position(|(_, p)| *p == canon_dep)
+    {
+        let mut chain: Vec<String> = state.active_stack[cycle_start..]
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        chain.push(dep_name.to_string());
+        return Err(format!(
+            "Cyclic package dependency detected: {} ({})",
+            chain.join(" -> "),
+            canon_dep.display()
+        ));
+    }
+
+    Ok(ResolvedDepLocation {
+        dep_dir,
+        canon_dep,
+        source_str,
+        rev_opt,
+        child_git_boundary,
+    })
 }
 
 fn resolve_children_recursive(
@@ -444,221 +1286,65 @@ fn resolve_children_recursive(
     base: Module,
     pkg_root: &Path,
     manifest: &Manifest,
-    enclosing_git_root: Option<&Path>,
+    include_dev: bool,
+    enclosing_git: Option<&GitBoundary>,
 ) -> Result<Module, String> {
-    if manifest.dependencies.is_empty() {
+    let pkg = manifest.pkg()?;
+    let has_dev = include_dev && !manifest.dev_dependencies.is_empty();
+    if manifest.dependencies.is_empty() && !has_dev {
         return Ok(base);
     }
 
     let mut children: Vec<Module> = base.children().to_vec();
     let mut existing_names: BTreeSet<String> = children.iter().filter_map(|c| c.name()).collect();
 
-    for (dep_name, spec) in &manifest.dependencies {
+    let mut dep_entries: Vec<(&String, &DependencySpec, bool)> = manifest
+        .dependencies
+        .iter()
+        .map(|(k, v)| (k, v, false))
+        .collect();
+    if has_dev {
+        dep_entries.extend(manifest.dev_dependencies.iter().map(|(k, v)| (k, v, true)));
+    }
+
+    for (dep_name, spec, is_dev) in dep_entries {
         if !existing_names.insert(dep_name.clone()) {
             return Err(format!(
                 "Dependency `{}` in `{}` collides with an existing child module of the same name",
-                dep_name, manifest.package.name
+                dep_name, pkg.name
             ));
         }
 
-        state.resolved_edges += 1;
-        if state.resolved_edges > MAX_RESOLVED_DEPS {
-            return Err(format!(
-                "Dependency graph exceeded maximum limit of {} resolved dependency edges",
-                MAX_RESOLVED_DEPS
-            ));
-        }
+        let loc = resolve_single_dep_location(
+            state,
+            &pkg.name,
+            pkg_root,
+            dep_name,
+            spec,
+            enclosing_git,
+        )?;
 
-        let (dep_dir, source_str, rev_opt, child_git_boundary): (
-            PathBuf,
-            String,
-            Option<String>,
-            Option<PathBuf>,
-        ) = match spec {
-            DependencySpec::Path { path } => {
-                let raw_path = Path::new(path);
-                if enclosing_git_root.is_some()
-                    && (raw_path.is_absolute()
-                        || raw_path
-                            .components()
-                            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_))))
-                {
-                    return Err(format!(
-                        "Security error: Git dependency `{}` cannot declare absolute path dependency `{}` (`{}`)",
-                        manifest.package.name, dep_name, path
-                    ));
-                }
-                if let Some(git_root) = enclosing_git_root {
-                    let rel_path = Path::new(path);
-                    if rel_path.is_absolute() {
-                        return Err(format!(
-                            "Security error: absolute path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
-                            dep_name, path, manifest.package.name
-                        ));
-                    }
-                    let canon_git = fs::canonicalize(git_root).map_err(|e| {
-                        format!("Could not verify Git boundary `{}`: {}", git_root.display(), e)
-                    })?;
-                    let canon_pkg = fs::canonicalize(pkg_root).map_err(|e| {
-                        format!("Could not verify package root `{}`: {}", pkg_root.display(), e)
-                    })?;
-                    let base_rel = canon_pkg.strip_prefix(&canon_git).map_err(|_| {
-                        format!(
-                            "Security error: package `{}` is outside its Git checkout root",
-                            manifest.package.name
-                        )
-                    })?;
-                    let mut lexical_depth: usize = base_rel
-                        .components()
-                        .filter(|c| matches!(c, Component::Normal(_)))
-                        .count();
-                    for comp in rel_path.components() {
-                        match comp {
-                            Component::CurDir => {}
-                            Component::Normal(_) => lexical_depth += 1,
-                            Component::ParentDir => {
-                                if lexical_depth == 0 {
-                                    return Err(format!(
-                                        "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
-                                        dep_name, path, manifest.package.name
-                                    ));
-                                }
-                                lexical_depth -= 1;
-                            }
-                            Component::RootDir | Component::Prefix(_) => {
-                                return Err(format!(
-                                    "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
-                                    dep_name, path, manifest.package.name
-                                ));
-                            }
-                        }
-                    }
-                }
-                let resolved = pkg_root.join(path);
-                let meta = fs::symlink_metadata(&resolved).map_err(|_| {
-                    format!(
-                        "Path dependency `{}` not found at `{}`",
-                        dep_name,
-                        resolved.display()
-                    )
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Security error: path dependency `{}` at `{}` cannot be a symlink",
-                        dep_name,
-                        resolved.display()
-                    ));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "Path dependency `{}` at `{}` is not a directory",
-                        dep_name,
-                        resolved.display()
-                    ));
-                }
-                if let Some(git_root) = enclosing_git_root {
-                    let canon_git = fs::canonicalize(git_root).map_err(|e| {
-                        format!("Could not verify Git boundary `{}`: {}", git_root.display(), e)
-                    })?;
-                    let canon_resolved = fs::canonicalize(&resolved).map_err(|e| {
-                        format!(
-                            "Could not canonicalize path dependency `{}` at `{}`: {}",
-                            dep_name,
-                            resolved.display(),
-                            e
-                        )
-                    })?;
-                    if !canon_resolved.starts_with(&canon_git) {
-                        return Err(format!(
-                            "Security error: path dependency `{}` (`{}`) inside Git package `{}` escapes its checkout root",
-                            dep_name, path, manifest.package.name
-                        ));
-                    }
-                    // Also check no intermediate symlink component inside the git boundary.
-                    verify_no_symlink_components(&canon_git, &canon_resolved)?;
-                    (resolved, format!("path:{}", path), None, Some(canon_git))
-                } else {
-                    (resolved, format!("path:{}", path), None, None)
-                }
-            }
-            DependencySpec::Git { git, rev } => {
-                let allow_file = enclosing_git_root.is_none();
-                let is_file_scheme = validate_git_url(git, allow_file).map_err(|reason| {
-                    format!(
-                        "Dependency `{}` has disallowed git URL `{}`: {}",
-                        dep_name, git, reason
-                    )
-                })?;
-                let cache_dir = state
-                    .workspace_root
-                    .join(DEPS_CACHE_REL)
-                    .join(format!("{}-{}", dep_name, &rev[..12]));
-                ensure_git_checkout(&cache_dir, git, rev, state.allow_fetch, is_file_scheme)?;
-                let canon_cache = fs::canonicalize(&cache_dir).map_err(|e| {
-                    format!(
-                        "Could not canonicalize Git cache `{}`: {}",
-                        cache_dir.display(),
-                        e
-                    )
-                })?;
-                (
-                    cache_dir,
-                    format!("git+{}#{}", git, rev),
-                    Some(rev.clone()),
-                    Some(canon_cache),
-                )
-            }
-            DependencySpec::Unsupported(raw) => {
-                return Err(format!(
-                    "Unsupported dependency spec `{}` for `{}`",
-                    raw, dep_name
-                ));
-            }
-        };
-
-        let canon_dep = fs::canonicalize(&dep_dir).map_err(|e| {
-            format!(
-                "Could not canonicalize dependency `{}` at `{}`: {}",
-                dep_name,
-                dep_dir.display(),
-                e
-            )
-        })?;
-
-        if let Some(cycle_start) = state
-            .active_stack
-            .iter()
-            .position(|(_, p)| *p == canon_dep)
-        {
-            let mut chain: Vec<String> = state.active_stack[cycle_start..]
-                .iter()
-                .map(|(n, _)| n.clone())
-                .collect();
-            chain.push(dep_name.clone());
-            return Err(format!(
-                "Cyclic package dependency detected: {} ({})",
-                chain.join(" -> "),
-                canon_dep.display()
-            ));
-        }
-
-        let memo_key = (canon_dep.clone(), true);
-        let (dep_mod, dep_version, checksum) = if let Some((cached_mod, ver, sum)) =
+        let memo_key = (loc.canon_dep.clone(), true);
+        let (mut dep_mod, dep_version, checksum) = if let Some((cached_mod, ver, sum)) =
             state.memo.get(&memo_key).cloned()
         {
             (cached_mod.with_name(dep_name.clone()), ver, sum)
         } else {
-            state.active_stack.push((dep_name.clone(), canon_dep.clone()));
+            state
+                .active_stack
+                .push((dep_name.clone(), loc.canon_dep.clone()));
             let load_res = (|| -> Result<(Module, String, String), String> {
                 let (dep_base, dep_manifest, checksum) =
-                    load_and_hash_package_in_memory(&dep_dir, true)?;
-                let ver = dep_manifest.package.version.clone();
+                    load_and_hash_package_in_memory(&loc.dep_dir, true)?;
+                let ver = dep_manifest.pkg()?.version.clone();
+                // Transitive dependencies NEVER receive `include_dev = true`.
                 let resolved_mod = resolve_children_recursive(
                     state,
                     dep_base,
-                    &dep_dir,
+                    &loc.dep_dir,
                     &dep_manifest,
-                    child_git_boundary.as_deref(),
+                    false,
+                    loc.child_git_boundary.as_ref(),
                 )?;
                 Ok((resolved_mod, ver, checksum))
             })();
@@ -670,17 +1356,25 @@ fn resolve_children_recursive(
             (resolved_mod.with_name(dep_name.clone()), ver, sum)
         };
 
-        let lock_key = (dep_name.clone(), source_str.clone());
-        state.lock.packages.insert(
-            lock_key,
+        // Isolate external dependencies so they never see consumer siblings,
+        // and mark `[dev-dependencies]` root-only so `lib`, `src/` siblings,
+        // and runtime `[dependencies]` can never import them.
+        dep_mod = dep_mod.with_isolated_scope();
+        if is_dev {
+            dep_mod = dep_mod.with_root_only();
+        }
+
+        record_locked_package(
+            state,
+            &loc.canon_dep,
             LockedPackage {
                 name: dep_name.clone(),
                 version: dep_version,
-                source: source_str,
-                rev: rev_opt,
+                source: loc.source_str,
+                rev: loc.rev_opt,
                 checksum,
             },
-        );
+        )?;
         children.push(dep_mod);
     }
 
@@ -688,27 +1382,80 @@ fn resolve_children_recursive(
     Ok(Module::from_parts(base.source().clone(), children))
 }
 
-fn verify_no_symlink_components(base: &Path, target: &Path) -> Result<(), String> {
-    let rel = target.strip_prefix(base).map_err(|_| {
-        format!(
-            "Path `{}` escapes root `{}`",
-            target.display(),
-            base.display()
-        )
-    })?;
-    let mut cur = base.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|e| format!("Could not inspect `{}`: {}", cur.display(), e))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Security error: symlink component `{}` is forbidden inside dependency package",
-                cur.display()
-            ));
-        }
+fn build_dep_tree_children(
+    state: &mut ResolveState,
+    seen_tree: &mut BTreeSet<PathBuf>,
+    pkg_root: &Path,
+    manifest: &Manifest,
+    include_dev: bool,
+    enclosing_git: Option<&GitBoundary>,
+) -> Result<Vec<DepTreeNode>, String> {
+    let pkg = manifest.pkg()?;
+    let mut entries: Vec<(&String, &DependencySpec, bool)> = manifest
+        .dependencies
+        .iter()
+        .map(|(k, v)| (k, v, false))
+        .collect();
+    if include_dev {
+        entries.extend(manifest.dev_dependencies.iter().map(|(k, v)| (k, v, true)));
     }
-    Ok(())
+
+    let mut nodes = Vec::new();
+    for (dep_name, spec, is_dev) in entries {
+        let loc = resolve_single_dep_location(
+            state,
+            &pkg.name,
+            pkg_root,
+            dep_name,
+            spec,
+            enclosing_git,
+        )?;
+        let (_, dep_manifest, checksum) = load_and_hash_package_in_memory(&loc.dep_dir, true)?;
+        let dep_pkg = dep_manifest.pkg()?;
+
+        record_locked_package(
+            state,
+            &loc.canon_dep,
+            LockedPackage {
+                name: dep_name.clone(),
+                version: dep_pkg.version.clone(),
+                source: loc.source_str.clone(),
+                rev: loc.rev_opt.clone(),
+                checksum,
+            },
+        )?;
+
+        let already_expanded = !seen_tree.insert(loc.canon_dep.clone());
+        let children = if already_expanded {
+            Vec::new()
+        } else {
+            state
+                .active_stack
+                .push((dep_name.clone(), loc.canon_dep.clone()));
+            let sub = build_dep_tree_children(
+                state,
+                seen_tree,
+                &loc.dep_dir,
+                &dep_manifest,
+                false,
+                loc.child_git_boundary.as_ref(),
+            );
+            state.active_stack.pop();
+            sub?
+        };
+
+        nodes.push(DepTreeNode {
+            name: dep_name.clone(),
+            version: dep_pkg.version.clone(),
+            source_label: loc.source_str,
+            is_dev,
+            deduped: already_expanded,
+            host: dep_manifest.host.clone(),
+            effects: dep_manifest.effects.clone(),
+            children,
+        });
+    }
+    Ok(nodes)
 }
 
 /// Reads a bounded regular non-symlink file into memory in a single pass.
@@ -760,12 +1507,13 @@ struct InMemoryDir {
 
 /// Walks `pkg_root/src` ONCE in memory, rejecting every symlink, enforcing
 /// strict depth/file-count/size bounds, hashing `Umibudo.toml` + every sorted
-/// `src/**/*.kk` file, and returning the in-memory `Module` + parsed `Manifest`
-/// + `sha256:<64-hex>` checksum with zero TOCTOU second read.
-fn load_and_hash_package_in_memory(
+/// `src/**/*.kk` file, and returning the in-memory `InMemoryDir` + parsed
+/// `Manifest` + `sha256:<64-hex>` checksum with zero TOCTOU second read.
+fn scan_and_hash_package_in_memory(
     pkg_root: &Path,
-    prefer_lib: bool,
-) -> Result<(Module, Manifest, String), String> {
+) -> Result<(InMemoryDir, Manifest, String), String> {
+    let clean_root = strip_trailing_slashes(pkg_root);
+    let pkg_root = clean_root.as_path();
     let root_meta = fs::symlink_metadata(pkg_root)
         .map_err(|e| format!("Could not inspect package root `{}`: {}", pkg_root.display(), e))?;
     if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
@@ -815,6 +1563,15 @@ fn load_and_hash_package_in_memory(
     }
     let checksum = format!("sha256:{}", hasher.finalize_hex());
 
+    Ok((src_tree, manifest, checksum))
+}
+
+fn load_and_hash_package_in_memory(
+    pkg_root: &Path,
+    prefer_lib: bool,
+) -> Result<(Module, Manifest, String), String> {
+    let (src_tree, manifest, checksum) = scan_and_hash_package_in_memory(pkg_root)?;
+    let src_dir = pkg_root.join(SOURCE);
     let module = build_in_memory_module(&src_tree, &src_dir, true, prefer_lib)?;
     Ok((module, manifest, checksum))
 }
@@ -964,13 +1721,21 @@ fn build_in_memory_module(
             })?
     };
 
-    let children = resolve_in_memory_children(&file_children, &dir.subdirs, dir_path)?;
+    // Skip `src/bin/` directory as a library submodule at package root (it holds
+    // multi-binary targets, though its files are still hashed in checksums).
+    let subdirs_refs: BTreeMap<String, &InMemoryDir> = dir
+        .subdirs
+        .iter()
+        .filter(|(k, _)| !(is_pkg_root && k.as_str() == "bin"))
+        .map(|(k, v)| (k.clone(), v))
+        .collect();
+    let children = resolve_in_memory_children_refs(&file_children, &subdirs_refs, dir_path)?;
     Ok(Module::from_parts(root_source, children))
 }
 
-fn resolve_in_memory_children(
+fn resolve_in_memory_children_refs(
     file_children: &BTreeMap<String, &(PathBuf, Arc<Source>)>,
-    subdirs: &BTreeMap<String, InMemoryDir>,
+    subdirs: &BTreeMap<String, &InMemoryDir>,
     parent_path: &Path,
 ) -> Result<Vec<Module>, String> {
     let mut children = Vec::new();
@@ -994,8 +1759,13 @@ fn resolve_in_memory_children(
                 .iter()
                 .map(|(k, v)| (k.clone(), v))
                 .collect();
+            let nested_subdirs: BTreeMap<String, &InMemoryDir> = sub_dir
+                .subdirs
+                .iter()
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
             let nested =
-                resolve_in_memory_children(&sub_files, &sub_dir.subdirs, &parent_path.join(name))?;
+                resolve_in_memory_children_refs(&sub_files, &nested_subdirs, &parent_path.join(name))?;
             children.push(Module::from_parts(Arc::clone(source), nested).with_name(name.clone()));
         } else {
             children.push(Module::from_parts(Arc::clone(source), Vec::new()).with_name(name.clone()));
@@ -1046,6 +1816,7 @@ fn is_transient_git_error(err: &str) -> bool {
 }
 
 fn ensure_git_checkout(
+    workspace_root: &Path,
     cache_dir: &Path,
     git_url: &str,
     rev: &str,
@@ -1054,7 +1825,27 @@ fn ensure_git_checkout(
 ) -> Result<(), String> {
     validate_git_url(git_url, is_file_scheme)?;
 
-    if cache_dir.exists() {
+    // Reject symlinks on `.umibudo` and `.umibudo/deps` before inspecting or creating cache entries.
+    let umibudo_dir = workspace_root.join(".umibudo");
+    if let Ok(m) = fs::symlink_metadata(&umibudo_dir) {
+        if m.file_type().is_symlink() || !m.file_type().is_dir() {
+            return Err(format!(
+                "Security error: `{}` must be a real directory (not a symlink)",
+                umibudo_dir.display()
+            ));
+        }
+    }
+    let deps_dir = workspace_root.join(DEPS_CACHE_REL);
+    if let Ok(m) = fs::symlink_metadata(&deps_dir) {
+        if m.file_type().is_symlink() || !m.file_type().is_dir() {
+            return Err(format!(
+                "Security error: `{}` must be a real directory (not a symlink)",
+                deps_dir.display()
+            ));
+        }
+    }
+
+    if fs::symlink_metadata(cache_dir).is_ok() {
         let meta = fs::symlink_metadata(cache_dir)
             .map_err(|e| format!("Could not inspect cache dir `{}`: {}", cache_dir.display(), e))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1064,20 +1855,32 @@ fn ensure_git_checkout(
             ));
         }
         if cache_dir.join(MANIFEST).is_file() {
+            let dir_str = cache_dir.to_string_lossy();
             let head = run_git_hardened(
-                &["-C", &cache_dir.to_string_lossy(), "rev-parse", "HEAD"],
+                &["-C", &dir_str, "rev-parse", "HEAD"],
                 false,
                 DEFAULT_GIT_TIMEOUT,
             )?;
-            if head.trim().eq_ignore_ascii_case(rev) {
-                return Ok(());
+            if !head.trim().eq_ignore_ascii_case(rev) {
+                return Err(format!(
+                    "Cached git checkout at `{}` is at rev `{}`, expected `{}` (remove `.umibudo/deps` and run `kk fetch`)",
+                    cache_dir.display(),
+                    head.trim(),
+                    rev
+                ));
             }
-            return Err(format!(
-                "Cached git checkout at `{}` is at rev `{}`, expected `{}` (remove `.umibudo/deps` and run `kk fetch`)",
-                cache_dir.display(),
-                head.trim(),
-                rev
-            ));
+            let status_out = run_git_hardened(
+                &["-C", &dir_str, "status", "--porcelain", "--untracked-files=all"],
+                false,
+                DEFAULT_GIT_TIMEOUT,
+            )?;
+            if !status_out.trim().is_empty() {
+                return Err(format!(
+                    "Security error: cached git checkout at `{}` has local modifications or untracked files (run `kk clean --deps` and `kk fetch`)",
+                    cache_dir.display()
+                ));
+            }
+            return Ok(());
         }
     }
 
@@ -1168,15 +1971,43 @@ fn ensure_git_checkout(
             return Err(err);
         }
 
-        if cache_dir.exists() {
-            // Another process or prior incomplete dir existed: remove incomplete dir, or keep valid match.
-            if cache_dir.join(MANIFEST).is_file() {
+        if let Ok(existing_meta) = fs::symlink_metadata(cache_dir) {
+            if existing_meta.file_type().is_symlink() || !existing_meta.file_type().is_dir() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(format!(
+                    "Security error: cache entry `{}` is a symlink or non-directory",
+                    cache_dir.display()
+                ));
+            }
+            let manifest_is_real_file = fs::symlink_metadata(cache_dir.join(MANIFEST))
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false);
+            if manifest_is_real_file {
+                let cache_str = cache_dir.to_string_lossy();
                 if let Ok(existing_head) = run_git_hardened(
-                    &["-C", &cache_dir.to_string_lossy(), "rev-parse", "HEAD"],
+                    &["-C", &cache_str, "rev-parse", "HEAD"],
                     false,
                     DEFAULT_GIT_TIMEOUT,
                 ) {
                     if existing_head.trim().eq_ignore_ascii_case(rev) {
+                        let status_out = match run_git_hardened(
+                            &["-C", &cache_str, "status", "--porcelain", "--untracked-files=all"],
+                            false,
+                            DEFAULT_GIT_TIMEOUT,
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let _ = fs::remove_dir_all(&staging_dir);
+                                return Err(err);
+                            }
+                        };
+                        if !status_out.trim().is_empty() {
+                            let _ = fs::remove_dir_all(&staging_dir);
+                            return Err(format!(
+                                "Security error: cached git checkout at `{}` has local modifications or untracked files (run `kk clean --deps` and `kk fetch`)",
+                                cache_dir.display()
+                            ));
+                        }
                         let _ = fs::remove_dir_all(&staging_dir);
                         return Ok(());
                     }
@@ -1354,6 +2185,8 @@ fn quote_str(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
     }
@@ -1371,11 +2204,18 @@ fn unquote_str(val: &str, line_no: usize) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = val[1..val.len() - 1].chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
+        if ch == '"' {
+            return Err(format!(
+                "Unescaped quote on line {} of Umibudo.lock",
+                line_no
+            ));
+        } else if ch == '\\' {
             match chars.next() {
                 Some('"') => out.push('"'),
                 Some('\\') => out.push('\\'),
                 Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
                 _ => {
                     return Err(format!(
                         "Unsupported escape on line {} of Umibudo.lock",

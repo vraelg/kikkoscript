@@ -1189,12 +1189,12 @@ systems host; KikkoScript is the sandboxed functional guest:
 ## Where to Go Next
 
 - **Architecture & Invariants**: [`ARCHITECTURE.md`](../ARCHITECTURE.md) (crate DAG, compiler pipeline, layout and safety invariants)
-- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 16 lazy `std.*` modules)
-- **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run` & `kk build`)
+- **Standard API & Conditions**: [`docs/api.md`](./api.md) (every built-in, prelude function, condition, restart, and all 18 lazy `std.*` modules)
+- **Language Reference**: [`docs/reference.md`](./reference.md) (normative grammar, precedence, effects, stdlib, `kk run`, `kk build`, and Umibudo workspaces)
 - **Rust FFI & Conditions Mini-Tutorial**: [`docs/learn-kikkoscript-rust-ffi-in-y-minutes.md`](./learn-kikkoscript-rust-ffi-in-y-minutes.md) (data-only `kikkoscript-common` derives, `HostModule`, crate tie-in with KikkoScript conditions & restarts, async supervision)
-- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `CompileConfig`, `SandboxConfig`, `Inject`, `Effect`, `.kkb` v2 bytecode, `kikkoscript::json`, replay, async, `par_call`)
+- **Rust Embedder's Guide**: [`docs/embedding-rust.md`](./embedding-rust.md) (`Host`, `CompileConfig`, `SandboxConfig`, `Inject`, `Effect`, `.kkb` v2 bytecode, `kikkoscript::ii`, `kikkoscript::json`, replay, async, `par_call`)
 - **Stability Contract**: [`docs/stability.md`](./stability.md) (SemVer, editions, `.kkb` v2 bytecode versioning, MSRV `1.82`)
 - **Style & Naming**: [`docs/style-guide.md`](./style-guide.md) (kebab-case, Title-Kebab, `:keywords`, ML Curried Data-Last)
 - **Type System Spec**: [`docs/bidirectional-types.md`](./bidirectional-types.md) (1-page Hybrid B & Castagna reference)
 - **Standard Prelude**: [`crates/kikkoscript/src/prelude.kk`](../crates/kikkoscript/src/prelude.kk) (zero-`mut`, pure `.kk`)
-- **CLI**: `kk new`, `kk run`, `kk build`, `kk check --json`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`
+- **CLI**: `kk new`, `kk init`, `kk add`, `kk update`, `kk tree`, `kk clean`, `kk run`, `kk build`, `kk check --json`, `kk test`, `kk fmt`, `kk doc`, `kk repl`, `kk lsp`, `kk debug-grammar`, `kk fetch`, `kk lock`

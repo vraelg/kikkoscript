@@ -13,7 +13,12 @@ use kikkoscript::{
     render_module_markdown, render_package_markdown, Module, ModuleDoc, Source,
 };
 
-use crate::{deps, manifest::Manifest, SOURCE};
+use crate::{
+    cli::DocOpts,
+    deps::{self, ResolveOptions},
+    manifest::{Manifest, ResolvedTarget, TargetKind, WorkspaceContext, WorkspaceMember},
+    SOURCE,
+};
 
 /// Extracts module names referenced by `source` via `use <mod>...` or
 /// `<mod>.<member>` (excluding built-in `std`).
@@ -24,21 +29,39 @@ pub(crate) fn referenced_module_names(source: &Arc<Source>) -> BTreeSet<String> 
 /// Selects the transitive closure of sibling/dependency modules referenced by
 /// `target_source` from `candidates` (excluding `exclude_name` to prevent
 /// self-import cycles).
+///
+/// `[dev-dependencies]` (`is_root_only()`) are only selected when directly
+/// referenced by `target_source`, never transitively through `lib` or `src/`
+/// sibling modules. External dependencies (`is_isolated_scope()`) already carry
+/// their own resolved transitive child graph inside `m.children()` and never
+/// pull consumer-local siblings into scope.
 pub(crate) fn select_referenced_siblings(
     target_source: &Arc<Source>,
     exclude_name: Option<&str>,
     candidates: &BTreeMap<String, Module>,
 ) -> Vec<Module> {
     let mut selected: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<String> = referenced_module_names(target_source).into_iter().collect();
-    while let Some(name) = queue.pop() {
-        if exclude_name == Some(name.as_str()) || !selected.insert(name.clone()) {
+    let mut queue: Vec<(String, bool)> = referenced_module_names(target_source)
+        .into_iter()
+        .map(|name| (name, true))
+        .collect();
+    while let Some((name, is_direct)) = queue.pop() {
+        if exclude_name == Some(name.as_str()) {
             continue;
         }
-        if let Some(m) = candidates.get(&name) {
+        let Some(m) = candidates.get(&name) else {
+            continue;
+        };
+        if m.is_root_only() && !is_direct {
+            continue;
+        }
+        if !selected.insert(name) {
+            continue;
+        }
+        if !m.is_isolated_scope() {
             for dep in referenced_module_names(m.source()) {
                 if !selected.contains(&dep) && exclude_name != Some(dep.as_str()) {
-                    queue.push(dep);
+                    queue.push((dep, false));
                 }
             }
         }
@@ -47,6 +70,122 @@ pub(crate) fn select_referenced_siblings(
         .into_iter()
         .filter_map(|name| candidates.get(&name).cloned())
         .collect()
+}
+
+/// Loads candidate sibling modules, `src/lib.kk` (under `"lib"` and package
+/// name), `[dependencies]`, and (when `opts.include_dev` is `true`) direct
+/// `[dev-dependencies]` for `member`, returning any dependency or lock error.
+pub(crate) fn load_workspace_member_candidates(
+    ws_ctx: &WorkspaceContext,
+    member: &WorkspaceMember,
+    opts: &ResolveOptions,
+) -> Result<BTreeMap<String, Module>, String> {
+    let mut candidates: BTreeMap<String, Module> = BTreeMap::new();
+    let pkg = member.manifest.pkg()?;
+    let src_dir = member.root.join(SOURCE);
+
+    if let Ok(sm) = fs::symlink_metadata(&src_dir) {
+        if sm.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: `{}` cannot be a symlink",
+                src_dir.display()
+            ));
+        }
+    }
+
+    // Always resolve package `[dependencies]` and (when requested) direct
+    // `[dev-dependencies]`, even for test-only or `src/mod.kk` packages, so
+    // `--locked` and checksum verification are unconditionally enforced.
+    let (runtime_deps, dev_deps) = deps::resolve_member_dep_modules(ws_ctx, member, opts)?;
+    for dep in runtime_deps {
+        if let Some(name) = dep.name() {
+            candidates.insert(name, dep);
+        }
+    }
+
+    // Load `src/lib.kk` (if present) strictly WITHOUT `[dev-dependencies]` so
+    // library code can never access `[dev-dependencies]`.
+    let lib_kk = src_dir.join("lib.kk");
+    if let Ok(lm) = fs::symlink_metadata(&lib_kk) {
+        if lm.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: `{}` cannot be a symlink",
+                lib_kk.display()
+            ));
+        }
+        if lm.file_type().is_file() {
+            let lib_target = ResolvedTarget {
+                name: pkg.name.clone(),
+                path: lib_kk,
+                kind: TargetKind::Lib,
+            };
+            let mut lib_opts = opts.clone();
+            lib_opts.include_dev = false;
+            let lib_mod =
+                deps::load_target_module(ws_ctx, member, Some(&lib_target), &lib_opts)?;
+            for child in lib_mod.children() {
+                if let Some(name) = child.name() {
+                    if !child.is_root_only() {
+                        candidates.entry(name).or_insert_with(|| child.clone());
+                    }
+                }
+            }
+            candidates.insert("lib".to_string(), lib_mod.clone().with_name("lib"));
+            let dep_uses_pkg_name = member.manifest.dependencies.contains_key(&pkg.name)
+                || (opts.include_dev && member.manifest.dev_dependencies.contains_key(&pkg.name));
+            if !dep_uses_pkg_name && pkg.name != "lib" && !candidates.contains_key(&pkg.name) {
+                candidates.insert(pkg.name.clone(), lib_mod.with_name(pkg.name.clone()));
+            }
+        }
+    }
+
+    // Pick up standalone non-test `.kk` files directly in `src/`, refusing
+    // symlinked `.kk` sources.
+    if let Ok(entries) = fs::read_dir(&src_dir) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if p.extension().and_then(|e| e.to_str()) == Some("kk") {
+                    return Err(format!(
+                        "Security error: `{}` cannot be a symlink",
+                        p.display()
+                    ));
+                }
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("kk") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem == "main" || stem == "lib" || stem.ends_with("-test") || stem.ends_with("_test") {
+                continue;
+            }
+            let src = Source::path(&p)
+                .map_err(|_| format!("Could not read source file '{}'", p.display()))?;
+            candidates
+                .entry(stem.to_string())
+                .or_insert_with(|| Module::from_parts(src, Vec::new()).with_name(stem));
+        }
+    }
+
+    if opts.include_dev {
+        for dep in dev_deps {
+            if let Some(name) = dep.name() {
+                candidates.insert(name, dep);
+            }
+        }
+    }
+
+    Ok(candidates)
 }
 
 /// Loads available sibling modules in `dir` (non-symlink `.kk` files) plus any
@@ -59,23 +198,25 @@ pub(crate) fn load_candidate_sibling_modules(
     let mut candidates: BTreeMap<String, Module> = BTreeMap::new();
 
     if let Some((root, manifest)) = pkg_context {
-        if let Ok(pkg_mod) = deps::load_package_module(root, manifest, false) {
-            for child in pkg_mod.children() {
-                if let Some(name) = child.name() {
-                    candidates.insert(name, child.clone());
+        if let Ok(pkg) = manifest.pkg() {
+            if let Ok(pkg_mod) = deps::load_package_module(root, manifest, false) {
+                for child in pkg_mod.children() {
+                    if let Some(name) = child.name() {
+                        candidates.insert(name, child.clone());
+                    }
                 }
-            }
-            let src_lib = root.join(SOURCE).join("lib.kk");
-            if src_lib.is_file() {
-                if let Ok(lib_src) = Source::path(&src_lib) {
-                    let lib_mod = Module::from_parts(lib_src, Vec::new());
-                    candidates
-                        .entry("lib".to_string())
-                        .or_insert_with(|| lib_mod.clone().with_name("lib"));
-                    if manifest.package.name != "lib" {
+                let src_lib = root.join(SOURCE).join("lib.kk");
+                if src_lib.is_file() {
+                    if let Ok(lib_src) = Source::path(&src_lib) {
+                        let lib_mod = Module::from_parts(lib_src, Vec::new());
                         candidates
-                            .entry(manifest.package.name.clone())
-                            .or_insert_with(|| lib_mod.with_name(manifest.package.name.clone()));
+                            .entry("lib".to_string())
+                            .or_insert_with(|| lib_mod.clone().with_name("lib"));
+                        if pkg.name != "lib" {
+                            candidates
+                                .entry(pkg.name.clone())
+                                .or_insert_with(|| lib_mod.with_name(pkg.name.clone()));
+                        }
                     }
                 }
             }
@@ -202,19 +343,126 @@ fn collect_kk_files_depth(
     Ok(())
 }
 
+fn render_manifest_metadata_markdown(manifest: &Manifest) -> String {
+    let mut out = String::new();
+    if let Some(ref host) = manifest.host {
+        out.push_str("## Host Crate Integration (`[host]`)\n\n");
+        out.push_str(&format!("- Rust crate: `{}`\n", host.crate_name));
+        if let Some(ref ver) = host.version {
+            out.push_str(&format!("- Version: `{}`\n", ver));
+        }
+        if let Some(ref feat) = host.feature {
+            out.push_str(&format!("- Cargo feature: `{}`\n", feat));
+        }
+        if let Some(ref shim) = host.shim {
+            out.push_str(&format!("- Shim entrypoint: `{}`\n", shim));
+        }
+        out.push('\n');
+    }
+    if let Some(ref eff) = manifest.effects {
+        if !eff.requires.is_empty() || !eff.provides.is_empty() {
+            out.push_str("## Declared Effects (`[effects]`)\n\n");
+            if !eff.requires.is_empty() {
+                let reqs: Vec<String> = eff.requires.iter().map(|e| format!("`{}`", e)).collect();
+                out.push_str(&format!("- Requires: {}\n", reqs.join(", ")));
+            }
+            if !eff.provides.is_empty() {
+                let provs: Vec<String> = eff.provides.iter().map(|e| format!("`{}`", e)).collect();
+                out.push_str(&format!("- Provides: {}\n", provs.join(", ")));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Generates Markdown documentation for `path` (a single `.kk` file or a
 /// package/directory) and returns the rendered Markdown string.
+#[cfg(test)]
 pub fn generate_markdown(path: &Path) -> Result<String, String> {
-    let mut files = Vec::new();
-    collect_kk_files(path, &mut files)?;
-    if files.is_empty() {
+    generate_markdown_with_package(path, None)
+}
+
+pub fn generate_markdown_with_package(
+    path: &Path,
+    package: Option<&str>,
+) -> Result<String, String> {
+    let clean_path = crate::manifest::strip_trailing_slashes(path);
+    let path_meta = fs::symlink_metadata(&clean_path)
+        .map_err(|_| format!("Path '{}' does not exist", path.display()))?;
+    if path_meta.file_type().is_symlink() {
         return Err(format!(
-            "No `.kk` source files found under '{}'",
+            "Refusing to document symlink '{}' directly",
             path.display()
         ));
     }
 
-    let pkg_ctx = Manifest::package(path).ok();
+    let resolved_pkg: Option<(WorkspaceContext, WorkspaceMember)> = if path_meta.is_dir() {
+        match WorkspaceContext::discover(&clean_path) {
+            Ok(ws_ctx) => {
+                let member = ws_ctx.select_single_package(package, "kk doc")?;
+                Some((ws_ctx, member))
+            }
+            Err(err) if package.is_none() && err == "The manifest file could not be found" => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        if package.is_some() {
+            return Err(
+                "`-p` / `--package` can only be used on a package or workspace directory"
+                    .to_string(),
+            );
+        }
+        let parent = clean_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match WorkspaceContext::discover(parent) {
+            Ok(ws_ctx) => match ws_ctx.select_single_package(None, "kk doc") {
+                Ok(member) => Some((ws_ctx, member)),
+                Err(_) => None,
+            },
+            Err(err) if err == "The manifest file could not be found" => None,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let (target_path, resolved_manifest, pkg_candidates) =
+        if let Some((ref ws_ctx, ref member)) = resolved_pkg {
+            let doc_resolve_opts = ResolveOptions {
+                lock_root: ws_ctx.lock_root.clone(),
+                allow_fetch: false,
+                locked: false,
+                verify_lock_if_present: true,
+                include_dev: false,
+            };
+            let cands = load_workspace_member_candidates(ws_ctx, member, &doc_resolve_opts)?;
+            let doc_target = if path_meta.is_dir() {
+                member.root.join(SOURCE)
+            } else {
+                clean_path.clone()
+            };
+            (doc_target, Some(member.manifest.clone()), Some(cands))
+        } else {
+            (clean_path.clone(), None, None)
+        };
+
+    let mut files = Vec::new();
+    collect_kk_files(&target_path, &mut files)?;
+    if path_meta.is_dir() && resolved_pkg.is_some() {
+        files.retain(|f| {
+            f.file_stem()
+                .and_then(|s| s.to_str())
+                .is_none_or(|stem| !stem.ends_with("-test") && !stem.ends_with("_test"))
+        });
+    }
+    if files.is_empty() {
+        return Err(format!(
+            "No `.kk` source files found under '{}'",
+            target_path.display()
+        ));
+    }
+
     let empty_overrides = BTreeMap::new();
     let mut dir_cache: BTreeMap<PathBuf, BTreeMap<String, Module>> = BTreeMap::new();
 
@@ -226,8 +474,11 @@ pub fn generate_markdown(path: &Path) -> Result<String, String> {
         let src = Source::named(&contents, &display_path);
         let parent_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let candidates = dir_cache.entry(parent_dir.clone()).or_insert_with(|| {
-            let ctx_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
-            load_candidate_sibling_modules(&parent_dir, ctx_ref, &empty_overrides)
+            let mut merged = pkg_candidates.clone().unwrap_or_default();
+            for (k, v) in load_candidate_sibling_modules(&parent_dir, None, &empty_overrides) {
+                merged.entry(k).or_insert(v);
+            }
+            merged
         });
         let self_stem = file.file_stem().and_then(|s| s.to_str());
         let siblings = select_referenced_siblings(&src, self_stem, candidates);
@@ -242,30 +493,48 @@ pub fn generate_markdown(path: &Path) -> Result<String, String> {
             return Err(format!(
                 "Static error in '{}' at {}:{}: {}",
                 display_path,
-                first.range.start_line + 1,
-                first.range.start_col + 1,
+                first.range.start_line.saturating_add(1),
+                first.range.start_col.saturating_add(1),
                 first.message
             ));
         }
         modules.push(doc);
     }
 
-    if modules.len() == 1 {
-        Ok(render_module_markdown(&modules[0]))
+    let mut body = if modules.len() == 1 {
+        render_module_markdown(&modules[0])
     } else {
-        let pkg_title = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
+        let pkg_title = resolved_manifest
+            .as_ref()
+            .and_then(|m| m.package.as_ref().map(|p| p.name.as_str()))
+            .or_else(|| {
+                target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("KikkoScript Package");
-        Ok(render_package_markdown(pkg_title, &modules))
+        render_package_markdown(pkg_title, &modules)
+    };
+
+    if let Some(ref m) = resolved_manifest {
+        let meta_md = render_manifest_metadata_markdown(m);
+        if !meta_md.is_empty() {
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push('\n');
+            body.push_str(&meta_md);
+        }
     }
+
+    Ok(body)
 }
 
-/// CLI entrypoint for `kk doc [--output FILE] [PATH]`.
-pub fn doc(path: PathBuf, output: Option<PathBuf>) -> Result<(), String> {
-    let markdown = generate_markdown(&path)?;
-    match output {
+/// CLI entrypoint for `kk doc [-p PKG] [--output FILE] [PATH]`.
+pub fn doc_with_opts(opts: DocOpts) -> Result<(), String> {
+    let markdown = generate_markdown_with_package(&opts.path, opts.package.as_deref())?;
+    match opts.output {
         Some(out_path) => {
             if let Some(parent) = out_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -278,8 +547,7 @@ pub fn doc(path: PathBuf, output: Option<PathBuf>) -> Result<(), String> {
                     })?;
                 }
             }
-            fs::write(&out_path, markdown)
-                .map_err(|e| format!("Could not write '{}': {}", out_path.display(), e))?;
+            crate::manifest::write_bytes_atomic_excl(&out_path, markdown.as_bytes(), false)?;
             Ok(())
         }
         None => {
@@ -287,6 +555,16 @@ pub fn doc(path: PathBuf, output: Option<PathBuf>) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Legacy single-path helper used by unit tests.
+#[cfg(test)]
+pub fn doc(path: PathBuf, output: Option<PathBuf>) -> Result<(), String> {
+    doc_with_opts(DocOpts {
+        path,
+        output,
+        package: None,
+    })
 }
 
 #[cfg(test)]

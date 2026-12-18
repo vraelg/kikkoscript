@@ -682,18 +682,17 @@ pub fn run_kk_doctests(label: &str, source: &str) -> Vec<DocTestResult> {
         .collect()
 }
 
-/// Discovers sorted top-level `test-*` / `test_*` binding names declared in `source`.
-pub fn discover_test_functions(source: &alloc::sync::Arc<Source>) -> Vec<String> {
+/// Discovers sorted top-level `test-*` / `test_*` binding names declared in
+/// `source`, propagating any lex/read syntax error instead of silently hiding it.
+pub fn try_discover_test_functions(
+    source: &alloc::sync::Arc<Source>,
+) -> Result<Vec<String>, crate::Syntax> {
     use crate::{
         compiler::{Lexer, Reader},
         construct::token::TokenTree,
     };
-    let Ok(tokens) = Lexer::lex(alloc::sync::Arc::clone(source)) else {
-        return Vec::new();
-    };
-    let Ok(tree) = Reader::read(tokens) else {
-        return Vec::new();
-    };
+    let tokens = Lexer::lex(alloc::sync::Arc::clone(source))?;
+    let tree = Reader::read(tokens)?;
     let mut names = Vec::new();
     if let TokenTree::Block(lines) = &tree.item {
         for line in lines {
@@ -711,7 +710,12 @@ pub fn discover_test_functions(source: &alloc::sync::Arc<Source>) -> Vec<String>
         }
     }
     names.sort();
-    names
+    Ok(names)
+}
+
+/// Discovers sorted top-level `test-*` / `test_*` binding names declared in `source`.
+pub fn discover_test_functions(source: &alloc::sync::Arc<Source>) -> Vec<String> {
+    try_discover_test_functions(source).unwrap_or_default()
 }
 
 #[cfg(test)]

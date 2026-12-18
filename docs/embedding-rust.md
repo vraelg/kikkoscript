@@ -128,7 +128,7 @@ Every built-in kernel capability is opt-in and scoped:
 
 ## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v2), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
 
-Compile once, optionally serialize to deterministic `.kkb` v2 bytes (checked via constant-time FIPS 180-4 SHA-256 and `Lambda::verify_detailed()` on load), and execute repeatedly across many inputs or threads with zero recompilation. For untrusted third-party `.kkb` files, use `HostBytecode::from_bytes_untrusted(&kkb_bytes)` to reject reserved `std.*` `EffectId` forgery and remap user effect IDs:
+Compile once (or incrementally across modules via `Host::compile_module_bytecode_with_cache(&module, &mut ModuleCache::new())`), optionally serialize to deterministic `.kkb` v2 bytes (checked via constant-time FIPS 180-4 SHA-256 and `Lambda::verify_detailed()` on load), and execute repeatedly across many inputs or threads with zero recompilation. For untrusted third-party `.kkb` files, use `HostBytecode::from_bytes_untrusted(&kkb_bytes)` to reject reserved `std.*` `EffectId` forgery and remap user effect IDs:
 
 ```rust
 use kikkoscript::{Host, HostBytecode, Source};

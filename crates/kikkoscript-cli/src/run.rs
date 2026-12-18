@@ -7,10 +7,15 @@ use std::{
 use kikkoscript::{
     host::{current_os_all_uids, Host, HostError},
     kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
-    Data,
+    Data, Edition, ModuleCache,
 };
 
-use crate::{cli::RunOpts, deps, manifest::Manifest};
+use crate::{
+    cache::PersistentCache,
+    cli::RunOpts,
+    deps::{self, ResolveOptions},
+    manifest::{select_run_target, TargetKind, WorkspaceContext},
+};
 
 /// Default VM instruction step budget when `kk run --sandbox` is active.
 const CLI_SANDBOX_STEPS: usize = 5_000_000;
@@ -44,7 +49,8 @@ fn enforce_forbid_root(uids_res: Result<[i64; 4], String>) -> Result<(), String>
 /// directory (not a symlink), and has no symlink components along its path
 /// before any script is read or compiled.
 fn validate_cli_dir(flag: &str, dir: &Path) -> Result<(), String> {
-    let lmeta = fs::symlink_metadata(dir).map_err(|err| {
+    let clean_dir = crate::manifest::strip_trailing_slashes(dir);
+    let lmeta = fs::symlink_metadata(&clean_dir).map_err(|err| {
         format!(
             "Invalid directory '{}' for `{}`: {}",
             dir.display(),
@@ -296,8 +302,14 @@ pub fn run_with_streams<'a>(
         return Err(format!("Path '{}' does not exist", opts.path.display()));
     }
 
-    let allow_fetch = !opts.sandbox && !opts.forbid_net;
+    let allow_fetch = !opts.sandbox && !opts.forbid_net && !opts.offline;
     let eval_res = if opts.path.is_file() {
+        if opts.package.is_some() || opts.bin.is_some() || opts.example.is_some() {
+            return Err(
+                "`-p` / `--bin` / `--example` can only be used when running an Umibudo package or workspace"
+                    .to_string(),
+            );
+        }
         let is_kkb_ext = opts
             .path
             .extension()
@@ -334,12 +346,77 @@ pub fn run_with_streams<'a>(
             host.eval_file(&opts.path)
         }
     } else {
-        let (manifest, root) = Manifest::package(&opts.path)?;
-        if let Some(ref ed) = manifest.package.edition {
-            host = host.with_edition(kikkoscript::Edition::parse(ed).map_err(|e| e.to_string())?);
+        let ws_ctx = WorkspaceContext::discover(&opts.path)?;
+        let member = ws_ctx.select_single_package(opts.package.as_deref(), "kk run")?;
+        let target = select_run_target(
+            &member.root,
+            &member.manifest,
+            opts.bin.as_deref(),
+            opts.example.as_deref(),
+        )?;
+        let edition = match member.manifest.pkg()?.edition.as_deref() {
+            Some(ed) => Edition::parse(ed).map_err(|e| e.to_string())?,
+            None => Edition::default(),
+        };
+        host = host.with_edition(edition);
+        let resolve_opts = ResolveOptions {
+            lock_root: ws_ctx.lock_root.clone(),
+            allow_fetch,
+            locked: opts.locked,
+            verify_lock_if_present: true,
+            include_dev: target.kind == TargetKind::Example,
+        };
+        let module = deps::load_target_module(&ws_ctx, &member, Some(&target), &resolve_opts)?;
+
+        // Under `--sandbox`, never read from or write to `.umibudo/cache/`.
+        if opts.sandbox {
+            let mut mod_cache = ModuleCache::new();
+            match host.compile_module_bytecode_with_cache(&module, &mut mod_cache) {
+                Ok(bc) => host.run_bytecode(bc),
+                Err(err) => Err(err),
+            }
+        } else {
+            // Key persistent bytecode cache by module tree, edition, macro policy,
+            // host-bound Dir-Cap global names, registered effect handlers, and
+            // explicit forbid flags.
+            let mut fp = String::from("run:");
+            if opts.forbid_shell {
+                fp.push_str("forbid_shell;");
+            }
+            if opts.forbid_net {
+                fp.push_str("forbid_net;");
+            }
+            for name in &bound_names {
+                fp.push_str("dir=");
+                fp.push_str(name);
+                fp.push(';');
+            }
+            for eff in host.registered_effect_names() {
+                fp.push_str("eff=");
+                fp.push_str(&eff);
+                fp.push(';');
+            }
+            let cache = PersistentCache::new(ws_ctx.lock_root.clone());
+            let key = PersistentCache::compute_module_tree_key(
+                &module,
+                edition,
+                true,
+                fp.as_bytes(),
+            );
+            if let Some(cached_bc) = cache.load_bytecode(key, false) {
+                host.run_bytecode(cached_bc)
+            } else {
+                let mut mod_cache = ModuleCache::new();
+                match host.compile_module_bytecode_with_cache(&module, &mut mod_cache) {
+                    Ok(bc) => {
+                        let _ = cache.store_bytecode(key, &bc);
+                        let _ = cache.store_module_interfaces(&mod_cache);
+                        host.run_bytecode(bc)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
         }
-        let module = deps::load_package_module(root, &manifest, allow_fetch)?;
-        host.eval_module(&module)
     };
 
     match eval_res {
