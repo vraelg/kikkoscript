@@ -1403,3 +1403,139 @@ fn flat_highlight_span_sink_and_non_overlapping_flattening() {
         ]
     );
 }
+
+#[test]
+fn compiled_grammar_first_set_pruning_proto_dispatch_and_ltm_parity() {
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+
+    let mut g = BTreeMap::new();
+    g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", tok).unwrap()));
+    g.insert(
+        "tok:sym<comment>".to_string(),
+        Arc::new(RegexProgram::compile("'//' \\N*", tok).unwrap()),
+    );
+    g.insert(
+        "tok:sym<block>".to_string(),
+        Arc::new(RegexProgram::compile("'/*' .*? '*/'", tok).unwrap()),
+    );
+    g.insert(
+        "tok:sym<str>".to_string(),
+        Arc::new(RegexProgram::compile("'\"' [ '\\\\' . | <-[\"]> ]*? '\"'", tok).unwrap()),
+    );
+    g.insert(
+        "tok:sym<hex>".to_string(),
+        Arc::new(RegexProgram::compile("'0x' <xdigit>+", tok).unwrap()),
+    );
+    g.insert(
+        "tok:sym<num>".to_string(),
+        Arc::new(RegexProgram::compile("<digit>+", tok).unwrap()),
+    );
+    g.insert(
+        "tok:sym<fn>".to_string(),
+        Arc::new(RegexProgram::compile_with_sym("<sym> >>", tok, Some("fn")).unwrap()),
+    );
+    g.insert(
+        "tok:sym<for>".to_string(),
+        Arc::new(RegexProgram::compile_with_sym("<sym> >>", tok, Some("for")).unwrap()),
+    );
+    g.insert(
+        "tok:sym<ident>".to_string(),
+        Arc::new(RegexProgram::compile("<alpha + [_]> <alnum + [_]>*", tok).unwrap()),
+    );
+    g.insert(
+        "tok:sym<ws>".to_string(),
+        Arc::new(RegexProgram::compile("<space>+", tok).unwrap()),
+    );
+
+    let cg = CompiledGrammar::compile(g.clone()).expect("CompiledGrammar::compile must succeed");
+    let tok_id = cg.rule_id("tok").unwrap();
+    assert_eq!(cg.proto_candidates(tok_id).len(), 9);
+
+    // Verify FirstSet accurately includes `\n` for `.` and prunes disjoint tokens.
+    let block_id = cg.rule_id("tok:sym<block>").unwrap();
+    let block_fs = cg.first_set(block_id).unwrap();
+    assert!(block_fs.may_match_at("/*", 0));
+    assert!(!block_fs.may_match_at("fn", 0));
+
+    let src = "fn foo 0xFF 42 \"hi\\n\" /* a\nb */ // end\nfor foo2";
+
+    // Compare step counts: CompiledGrammar pruning uses strictly fewer steps than uncompiled scan.
+    let mut rule_ids = BTreeMap::new();
+    for (idx, k) in g.keys().enumerate() {
+        rule_ids.insert(k.clone(), RuleId(idx as u32));
+    }
+    let mut uncompiled_budget = 500_000usize;
+    let uncompiled = scan_grammar_highlights_prechecked(
+        &g,
+        &rule_ids,
+        "tok",
+        src,
+        0,
+        src.len(),
+        SliceContext::full_document(),
+        GrammarOptions::default(),
+        &mut uncompiled_budget,
+    )
+    .unwrap();
+    let uncompiled_steps = 500_000 - uncompiled_budget;
+
+    let mut compiled_budget = 500_000usize;
+    let compiled = cg
+        .scan_highlights(
+            tok_id,
+            src,
+            0,
+            src.len(),
+            SliceContext::full_document(),
+            GrammarOptions::default(),
+            &mut compiled_budget,
+        )
+        .unwrap();
+    let compiled_steps = 500_000 - compiled_budget;
+
+    assert!(
+        compiled_steps < uncompiled_steps,
+        "CompiledGrammar FirstSet pruning must reduce steps ({} vs {})",
+        compiled_steps,
+        uncompiled_steps
+    );
+
+    // Exact LTM tie-breaking parity: `fn` wins over `ident`, `0xFF` wins over `num`,
+    // `foo2` matches `ident` (not `for`), and flattened spans match identically.
+    let map_scope = |rid: RuleId| -> Option<u32> {
+        match cg.rule_name(rid)? {
+            "tok:sym<comment>" | "tok:sym<block>" => Some(1),
+            "tok:sym<str>" => Some(2),
+            "tok:sym<hex>" | "tok:sym<num>" => Some(3),
+            "tok:sym<fn>" | "tok:sym<for>" => Some(4),
+            "tok:sym<ident>" => Some(5),
+            _ => None,
+        }
+    };
+    let flat_compiled = flatten_non_overlapping(&compiled.spans, map_scope);
+    let flat_uncompiled = flatten_non_overlapping(&uncompiled.spans, map_scope);
+    assert_eq!(flat_compiled, flat_uncompiled);
+
+    let tokens: alloc::vec::Vec<(u32, &str)> = flat_compiled
+        .iter()
+        .map(|(sc, r)| (*sc, &src[r.clone()]))
+        .collect();
+    assert_eq!(
+        tokens,
+        alloc::vec![
+            (4, "fn"),
+            (5, "foo"),
+            (3, "0xFF"),
+            (3, "42"),
+            (2, "\"hi\\n\""),
+            (1, "/* a\nb */"),
+            (1, "// end"),
+            (4, "for"),
+            (5, "foo2"),
+        ]
+    );
+}

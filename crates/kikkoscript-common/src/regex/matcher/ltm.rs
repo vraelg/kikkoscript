@@ -81,6 +81,43 @@ impl<'a> Matcher<'a> {
                 res
             }
             RxNode::ProtoDispatch => {
+                if let (Some(cg), Some(cur_rid)) = (self.compiled, self.current_rule_id) {
+                    let cands = cg.proto_candidates(cur_rid);
+                    let mut best: Option<(usize, LtmScore)> = None;
+                    let mut match_count = 0usize;
+                    for &cid in cands {
+                        let crule = cg.rule(cid);
+                        if !self.first_set_may_match_at(crule.first_set, pos) {
+                            continue;
+                        }
+                        let prev_flags = self.flags;
+                        let prev_rid = self.current_rule_id.replace(cid);
+                        self.flags = crule.program.flags;
+                        self.param_stack.push(Vec::new());
+                        let cand = self.probe_declarative_prefix(
+                            &crule.program.root,
+                            pos,
+                            depth + 1,
+                            score,
+                        );
+                        self.param_stack.pop();
+                        self.flags = prev_flags;
+                        self.current_rule_id = prev_rid;
+                        if let Some(c) = cand? {
+                            match_count += 1;
+                            if best.is_none_or(|(_, cur)| c.1.key() > cur.key()) {
+                                best = Some(c);
+                            }
+                        }
+                    }
+                    if match_count > 1 {
+                        if let Some((end, mut s)) = best {
+                            s.terminated = true;
+                            return Ok(Some((end, s)));
+                        }
+                    }
+                    return Ok(best);
+                }
                 let cands = self.proto_candidates();
                 let mut best: Option<(usize, LtmScore)> = None;
                 let mut match_count = 0usize;
@@ -473,6 +510,42 @@ impl<'a> Matcher<'a> {
                 }
                 if depth >= self.max_depth {
                     return Err(RegexRuntimeError::MaxDepthExceeded);
+                }
+                if let Some(cg) = self.compiled {
+                    if let Some(rid) = cg.rule_id(name) {
+                        let crule = cg.rule(rid);
+                        if args.is_empty() && !self.first_set_may_match_at(crule.first_set, pos) {
+                            return Ok(None);
+                        }
+                        let eval_args = if args.is_empty() {
+                            Vec::new()
+                        } else {
+                            let mut v = Vec::with_capacity(args.len());
+                            for a in args {
+                                match a {
+                                    RuleArg::Lit(s) => v.push(s.clone()),
+                                    RuleArg::Param(i) => {
+                                        v.push(self.current_param(*i).unwrap_or("").to_string());
+                                    }
+                                }
+                            }
+                            v
+                        };
+                        let prev_flags = self.flags;
+                        let prev_rid = self.current_rule_id.replace(rid);
+                        self.flags = crule.program.flags;
+                        self.param_stack.push(eval_args);
+                        let res = self.probe_declarative_prefix(
+                            &crule.program.root,
+                            pos,
+                            depth + 1,
+                            score,
+                        );
+                        self.param_stack.pop();
+                        self.flags = prev_flags;
+                        self.current_rule_id = prev_rid;
+                        return res;
+                    }
                 }
                 let Some(prog) = self.grammar.get(name).cloned() else {
                     if args.is_empty() {

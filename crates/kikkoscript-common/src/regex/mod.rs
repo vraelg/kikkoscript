@@ -28,6 +28,7 @@
 
 
 mod ast;
+mod compiled;
 mod grammar;
 mod matcher;
 mod parser;
@@ -39,6 +40,7 @@ pub use ast::{
     Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags,
     RegexProgram, RuleArg, RxNode,
 };
+pub use compiled::{CompiledGrammar, FirstSet};
 pub use grammar::{
     check_grammar_left_recursion, check_grammar_left_recursion_budgeted, match_grammar_rule_at,
     parse_grammar, parse_grammar_spans, parse_grammar_spans_prechecked,

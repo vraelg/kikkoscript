@@ -10,6 +10,7 @@ use super::{
         describe_expected_atom, sanitize_display_snippet, Anchor, BuiltinClass, RegexFlags,
         RegexProgram, RxNode,
     },
+    compiled::CompiledGrammar,
     types::{
         format_found_at, line_col_at, HighlightSpan, ParseError, ParseErrorKind, RegexRuntimeError,
         RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
@@ -142,6 +143,11 @@ pub(super) struct Matcher<'a> {
     pub(super) max_lookbehind_bytes: Option<usize>,
     /// Boundary context for matching viewport slices copied out of a larger document/rope.
     pub(super) slice_ctx: SliceContext,
+    /// Optional pre-indexed `CompiledGrammar` for O(1) `RuleId` dispatch,
+    /// precomputed `proto_candidates`, and 128-bit `FirstSet` LTM branch pruning.
+    pub(super) compiled: Option<&'a CompiledGrammar>,
+    /// Active rule's dense `RuleId` when `compiled` is `Some(...)`.
+    pub(super) current_rule_id: Option<RuleId>,
 }
 
 impl<'a> Matcher<'a> {
@@ -188,6 +194,8 @@ impl<'a> Matcher<'a> {
             track_diagnostics: true,
             max_lookbehind_bytes: None,
             slice_ctx: SliceContext::full_document(),
+            compiled: None,
+            current_rule_id: None,
         }
     }
 
@@ -645,6 +653,11 @@ impl<'a> Matcher<'a> {
         } else {
             &self.input[pos..self.match_end]
         }
+    }
+
+    #[inline]
+    pub(super) fn first_set_may_match_at(&self, fs: super::compiled::FirstSet, pos: usize) -> bool {
+        fs.may_match_at(&self.input[..self.match_end], pos)
     }
 
     #[inline]

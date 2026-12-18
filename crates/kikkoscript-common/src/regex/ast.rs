@@ -185,7 +185,26 @@ pub struct CharSet {
 }
 
 impl CharSet {
+    /// Computes a 128-bit ASCII membership bitmask for fast single-instruction
+    /// ASCII checks (for non-ASCII scalars, callers fall back to [`CharSet::matches`]).
+    pub fn ascii_mask(&self, ignore_case: bool, ascii: bool) -> u128 {
+        let mut mask = 0u128;
+        for b in 0u8..128 {
+            if self.matches(b as char, ignore_case, ascii) {
+                mask |= 1u128 << b;
+            }
+        }
+        mask
+    }
+
     pub(super) fn matches(&self, ch: char, ignore_case: bool, ascii: bool) -> bool {
+        if !ignore_case {
+            let mut hit = self.chars.contains(&ch);
+            if !hit {
+                hit = self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+            }
+            return if self.negated { !hit } else { hit };
+        }
         let mut hit = self
             .chars
             .iter()
