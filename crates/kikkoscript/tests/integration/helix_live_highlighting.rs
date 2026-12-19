@@ -436,3 +436,88 @@ end
         );
     }
 }
+
+#[test]
+fn regex_compile_match_at_and_match_from_end_to_end() {
+    let mut host = Host::sandbox(2_000_000);
+    let ok: bool = host
+        .eval_str_as(
+            r#"
+; 1. Runtime compilation with inline adverbs and multiline comments
+r-ci = match regex-compile ':i:a cat' do
+    | Ok rx -> rx
+    | Err _ -> /never/
+end
+c1 = ('CAT' ~~ r-ci) and (r-ci 'cat') and (not (r-ci 'dog'))
+
+r-multi = match regex-compile '''
+    :a
+    ; match key = digits across lines
+    $<k>=<ident>
+    <hspace>* '=' <hspace>*
+    $<v>=<digit>+
+    ''' do
+    | Ok rx -> rx
+    | Err _ -> /never/
+end
+c2 = match regex-match r-multi 'port = 8080' do
+    | Some m -> (map-get 'k' m.captures == Some 'port') and (map-get 'v' m.captures == Some '8080')
+    | None   -> false
+end
+
+; 2. Invalid pattern and oversized pattern return Err (never panic)
+c3 = match regex-compile '[unclosed' do
+    | Err msg -> str-len msg > 0
+    | Ok _    -> false
+end
+big = str-repeat 70000 'a'
+c4 = match regex-compile big do
+    | Err msg -> str-contains 'exceeds maximum' msg
+    | Ok _    -> false
+end
+
+; 3. regex-match-at (anchored :p) vs regex-match-from (search :c) with full-string anchors/lookbehind
+text = 'abc 123 def 456'
+c5 = (regex-match-at /\d+/ 0 text == None)
+c6 = match regex-match-at /\d+/ 4 text do
+    | Some m -> (m.text == '123') and (m.start == 4) and (m.end == 7)
+    | None   -> false
+end
+c7 = match regex-match-from /\d+/ 0 text do
+    | Some m -> (m.text == '123') and (m.start == 4) and (m.end == 7)
+    | None   -> false
+end
+c8 = match regex-match-from /\d+/ 7 text do
+    | Some m -> (m.text == '456') and (m.start == 12) and (m.end == 15)
+    | None   -> false
+end
+
+; Full-string anchor and lookbehind fidelity at non-zero byte offset:
+; `^` must fail at offset 4, while `<?after 'abc '>` and `<<` must succeed.
+c9 = (regex-match-at /^ \d+/ 4 text == None)
+c10 = match regex-match-at /<?after 'abc '> << \d+ >>/ 4 text do
+    | Some m -> (m.text == '123') and (m.start == 4)
+    | None   -> false
+end
+; Boundary safety: negative, out-of-bounds, and mid-UTF-8-scalar offsets return None cleanly.
+utf = '🦀12'
+c11 = (regex-match-at /\d+/ (-1) utf == None)
+    and (regex-match-at /\d+/ 1 utf == None)
+    and (regex-match-at /\d+/ 99 utf == None)
+    and (regex-match-from /\d+/ 1 utf == None)
+c12 = match regex-match-at /\d+/ 4 utf do
+    | Some m -> (m.text == '12') and (m.start == 4) and (m.end == 6)
+    | None   -> false
+end
+; End-of-string zero-width match at offset == byte-len succeeds
+c13 = match regex-match-at /$/ 6 utf do
+    | Some m -> (m.text == '') and (m.start == 6) and (m.end == 6)
+    | None   -> false
+end
+
+c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8 and c9 and c10 and c11 and c12 and c13
+"#,
+        )
+        .expect("regex-compile / regex-match-at / regex-match-from script must evaluate");
+    assert!(ok, "all regex-compile, regex-match-at, and regex-match-from assertions must hold");
+}

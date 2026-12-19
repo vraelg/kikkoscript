@@ -269,7 +269,10 @@ define_builtins! {
     U64Rotr => ("u64-rotr", 2, Public),
     U64ToString => ("u64-to-string", 1, Public),
     // Raku-style regex & composable grammar builtins
+    RegexCompile => ("regex-compile", 1, Public),
     RegexMatch => ("regex-match", 2, Public),
+    RegexMatchAt => ("regex-match-at", 3, Public),
+    RegexMatchFrom => ("regex-match-from", 3, Public),
     RegexFindAll => ("regex-find-all", 2, Public),
     RegexReplace => ("regex-replace", 3, Public),
     GrammarParse => ("grammar-parse", 3, Public),

@@ -13,7 +13,10 @@ use crate::{
 };
 
 use super::{
-    helpers::{expect_str_ref, expect_tuple2, expect_tuple3, expect_tuple4, simple_condition, type_err},
+    helpers::{
+        expect_int, expect_str_ref, expect_tuple2, expect_tuple3, expect_tuple4, simple_condition,
+        type_err,
+    },
     BuiltinOutcome,
 };
 use crate::vm::fiber::Fiber;
@@ -647,6 +650,22 @@ impl Fiber {
         span: &Span,
     ) -> Result<BuiltinOutcome, Trace> {
         match builtin {
+            Builtin::RegexCompile => {
+                let raw = expect_str_ref(span, &arg, "regex-compile")?;
+                self.charge_work_steps(raw.len().max(1))?;
+                let est_bytes = raw.len().saturating_mul(4).saturating_add(256);
+                self.charge_bytes(est_bytes)?;
+                match crate::common::regex::RegexProgram::compile_with_inline_adverbs(raw) {
+                    Ok(prog) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Ok",
+                        Data::Regex(Arc::new(prog)),
+                    ))),
+                    Err(err) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Err",
+                        Data::string(err.message()),
+                    ))),
+                }
+            }
             Builtin::RegexMatch => {
                 let (rx_data, txt_data) = expect_tuple2(span, arg, "regex-match")?;
                 let Data::Regex(rx) = rx_data else {
@@ -669,6 +688,40 @@ impl Fiber {
                     }
                     Ok(None) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
                     Err(e) => regex_err_to_outcome(e, "regex-match", span),
+                }
+            }
+            Builtin::RegexMatchAt | Builtin::RegexMatchFrom => {
+                let op = builtin.name();
+                let (rx_data, off_data, txt_data) = expect_tuple3(span, arg, op)?;
+                let Data::Regex(rx) = rx_data else {
+                    return Err(type_err(span, &format!(
+                        "`{}` expects a Regex, found '{}'",
+                        op,
+                        rx_data.format_preview(256)
+                    )));
+                };
+                let offset_i64 = expect_int(span, off_data, op)?;
+                let text = expect_str_ref(span, &txt_data, op)?;
+                let Ok(offset) = usize::try_from(offset_i64) else {
+                    return Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit)));
+                };
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_out = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let res = if builtin == Builtin::RegexMatchAt {
+                    rx.match_at_bounded(text, offset, &mut budget, max_out)
+                } else {
+                    rx.find_from_bounded(text, offset, &mut budget, max_out)
+                };
+                self.commit_op_step_budget(init_budget, budget);
+                match res {
+                    Ok(Some(m)) => {
+                        let out = Data::label("Some", regex_match_to_data(m));
+                        self.charge_host_value(&out)?;
+                        Ok(BuiltinOutcome::Value(out))
+                    }
+                    Ok(None) => Ok(BuiltinOutcome::Value(Data::label("None", Data::Unit))),
+                    Err(e) => regex_err_to_outcome(e, op, span),
                 }
             }
             Builtin::RegexFindAll => {

@@ -36,7 +36,10 @@ impl Fiber {
     ) -> Result<BuiltinOutcome, Trace> {
         let span = self.current_span();
         match builtin {
-            Builtin::RegexMatch
+            Builtin::RegexCompile
+            | Builtin::RegexMatch
+            | Builtin::RegexMatchAt
+            | Builtin::RegexMatchFrom
             | Builtin::RegexFindAll
             | Builtin::RegexReplace
             | Builtin::GrammarParse

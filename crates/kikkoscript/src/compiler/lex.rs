@@ -8,7 +8,7 @@ use crate::{
     common::{
         Lit,
         Rat,
-        regex::{RegexFlags, RegexProgram},
+        regex::{split_inline_regex_adverbs, RegexFlags, RegexProgram},
         Source,
         Span, Spanned,
     },
@@ -1725,32 +1725,6 @@ fn find_multi_quote_close_inner(
         pos += contents[pos..limit].chars().next().unwrap().len_utf8();
     }
     None
-}
-
-fn split_inline_regex_adverbs(body: &str) -> (&str, &str) {
-    let bytes = body.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() && bytes[pos] == b':' {
-        let mut j = pos + 1;
-        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-            j += 1;
-        }
-        if j == pos + 1 {
-            break;
-        }
-        // Only treat `:word` as a leading regex adverb if followed by `:`, whitespace, or end.
-        if j < bytes.len() && bytes[j] != b':' && !bytes[j].is_ascii_whitespace() {
-            break;
-        }
-        pos = j;
-    }
-    if pos == 0 {
-        ("", body)
-    } else {
-        let adv = &body[..pos];
-        let rest = body[pos..].trim_start_matches([' ', '\t']);
-        (adv, rest)
-    }
 }
 
 /// Scans an ad-hoc `/regex/` body starting immediately after the opening `/` at

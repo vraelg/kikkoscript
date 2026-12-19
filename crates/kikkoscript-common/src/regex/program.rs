@@ -14,10 +14,61 @@ use super::{
 
 // -----------------------------------------------------------------------------
 
+/// Splits optional leading inline regex adverbs (`:i`, `:a`, `:r`, `:s`,
+/// `:token`, `:rule`, `:ascii`, `:ignorecase`) from a regex pattern body
+/// (e.g., `":i:a cat"` -> `(":i:a", "cat")`). Only treats a leading `:word`
+/// token as an adverb if followed by `:`, whitespace, or end-of-string.
+pub fn split_inline_regex_adverbs(body: &str) -> (&str, &str) {
+    let trimmed = body.trim_start_matches([' ', '\t']);
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos] == b':' {
+        let mut j = pos + 1;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j == pos + 1 {
+            break;
+        }
+        if j < bytes.len() && bytes[j] != b':' && !bytes[j].is_ascii_whitespace() {
+            break;
+        }
+        pos = j;
+    }
+    if pos == 0 {
+        ("", body)
+    } else {
+        let adv = &trimmed[..pos];
+        let rest = trimmed[pos..].trim_start_matches([' ', '\t']);
+        (adv, rest)
+    }
+}
+
+/// Maximum source length accepted by runtime [`RegexProgram::compile_with_inline_adverbs`],
+/// matching the `.kkb` v2 `TAG_REGEX` anti-DoS limit.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 65_536;
+
 impl RegexProgram {
     /// Parses and compiles a Raku-style regex pattern with optional adverbs.
     pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Self, RegexCompileError> {
         Self::compile_with_sym(pattern, flags, None)
+    }
+
+    /// Parses and compiles a Raku-style regex string that may begin with inline
+    /// adverbs (e.g., `":i:a <ident>"`, `":s 'let' <ident>"`, or multiline
+    /// patterns with `;` line comments), enforcing [`MAX_REGEX_PATTERN_BYTES`].
+    pub fn compile_with_inline_adverbs(raw: &str) -> Result<Self, RegexCompileError> {
+        if raw.len() > MAX_REGEX_PATTERN_BYTES {
+            return Err(RegexCompileError::new(format!(
+                "Regex pattern length ({} bytes) exceeds maximum limit ({} bytes)",
+                raw.len(),
+                MAX_REGEX_PATTERN_BYTES
+            )));
+        }
+        let normalized = raw.replace("\r\n", "\n");
+        let (adverbs_str, pattern_slice) = split_inline_regex_adverbs(&normalized);
+        let flags = RegexFlags::parse_adverbs(adverbs_str)?;
+        Self::compile(pattern_slice, flags)
     }
 
     /// Parses and compiles a Raku-style regex pattern with optional `:sym<...>`
@@ -68,48 +119,86 @@ impl RegexProgram {
         step_budget: &mut usize,
         max_alloc_bytes: usize,
     ) -> Result<Option<RegexMatch>, RegexRuntimeError> {
+        self.find_from_bounded(input, 0, step_budget, max_alloc_bytes)
+    }
+
+    /// Matches strictly anchored at UTF-8 byte offset `offset` (Raku `:p`/`:pos`
+    /// semantics) while preserving full-string context for anchors (`^`, `$`,
+    /// `^^`, `$$`, `<<`, `>>`, `\b`, `\B`) and lookbehinds (`<?after ...>`).
+    /// Returns `Ok(None)` if `offset > input.len()` or `offset` is not a valid
+    /// UTF-8 scalar boundary.
+    pub fn match_at_bounded(
+        &self,
+        input: &str,
+        offset: usize,
+        step_budget: &mut usize,
+        max_alloc_bytes: usize,
+    ) -> Result<Option<RegexMatch>, RegexRuntimeError> {
+        if offset > input.len() || !input.is_char_boundary(offset) {
+            return Ok(None);
+        }
         let empty = BTreeMap::new();
-        let mut pos = 0usize;
+        let mut engine = Matcher::new(
+            input,
+            &empty,
+            self.flags,
+            step_budget,
+            DEFAULT_MAX_RULE_DEPTH,
+            max_alloc_bytes,
+            false,
+            "<regex>",
+        );
+        if let MatchSignal::Matched(end) = engine.match_top(&self.root, offset)? {
+            let (m_start, m_end) = engine.effective_match_bounds(offset, end);
+            let mut total_bytes = m_end.saturating_sub(m_start);
+            for (k, s, e) in &engine.cap_trail {
+                total_bytes = total_bytes.saturating_add(k.len() + (*e - *s) + 48);
+            }
+            for (s, e) in &engine.pos_trail {
+                total_bytes = total_bytes.saturating_add((*e - *s) + 24);
+            }
+            if total_bytes > max_alloc_bytes {
+                return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
+            }
+            let captures = engine
+                .cap_trail
+                .into_iter()
+                .map(|(k, s, e)| (k, input[s..e].to_string()))
+                .collect();
+            let pos_caps = engine
+                .pos_trail
+                .into_iter()
+                .map(|(s, e)| input[s..e].to_string())
+                .collect();
+            return Ok(Some(RegexMatch {
+                text: input[m_start..m_end].to_string(),
+                start: m_start,
+                end: m_end,
+                captures,
+                pos: pos_caps,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Searches `input` forward starting at UTF-8 byte offset `start_offset`
+    /// (Raku `:c`/`:continue` semantics) while preserving full-string context
+    /// for anchors and lookbehinds. Returns `Ok(None)` if `start_offset > input.len()`
+    /// or `start_offset` is not a valid UTF-8 scalar boundary.
+    pub fn find_from_bounded(
+        &self,
+        input: &str,
+        start_offset: usize,
+        step_budget: &mut usize,
+        max_alloc_bytes: usize,
+    ) -> Result<Option<RegexMatch>, RegexRuntimeError> {
+        if start_offset > input.len() || !input.is_char_boundary(start_offset) {
+            return Ok(None);
+        }
+        let mut pos = start_offset;
         loop {
-            let mut engine = Matcher::new(
-                input,
-                &empty,
-                self.flags,
-                step_budget,
-                DEFAULT_MAX_RULE_DEPTH,
-                max_alloc_bytes,
-                false,
-                "<regex>",
-            );
-            if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
-                let (m_start, m_end) = engine.effective_match_bounds(pos, end);
-                let mut total_bytes = m_end.saturating_sub(m_start);
-                for (k, s, e) in &engine.cap_trail {
-                    total_bytes = total_bytes.saturating_add(k.len() + (*e - *s) + 48);
-                }
-                for (s, e) in &engine.pos_trail {
-                    total_bytes = total_bytes.saturating_add((*e - *s) + 24);
-                }
-                if total_bytes > max_alloc_bytes {
-                    return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
-                }
-                let captures = engine
-                    .cap_trail
-                    .into_iter()
-                    .map(|(k, s, e)| (k, input[s..e].to_string()))
-                    .collect();
-                let pos_caps = engine
-                    .pos_trail
-                    .into_iter()
-                    .map(|(s, e)| input[s..e].to_string())
-                    .collect();
-                return Ok(Some(RegexMatch {
-                    text: input[m_start..m_end].to_string(),
-                    start: m_start,
-                    end: m_end,
-                    captures,
-                    pos: pos_caps,
-                }));
+            if let Some(m) = self.match_at_bounded(input, pos, step_budget, max_alloc_bytes)? {
+                return Ok(Some(m));
             }
             if pos >= input.len() {
                 return Ok(None);

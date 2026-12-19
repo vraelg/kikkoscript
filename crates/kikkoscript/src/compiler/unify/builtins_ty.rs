@@ -526,6 +526,10 @@ impl Unifier {
                 curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Bool, None)
             }
             Builtin::U64ToString => pure_fn(self, Ty::Int, Ty::String),
+            Builtin::RegexCompile => {
+                let res = self.result_ty(Ty::Regex, Ty::String);
+                pure_fn(self, Ty::String, res)
+            }
             Builtin::RegexMatch => {
                 let mut m_fields = BTreeMap::new();
                 m_fields.insert("text".to_string(), Ty::String);
@@ -539,6 +543,20 @@ impl Unifier {
                 let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
                 let opt = self.option_ty(match_rec);
                 curried_fn(self, vec![Ty::Regex, Ty::String], opt, None)
+            }
+            Builtin::RegexMatchAt | Builtin::RegexMatchFrom => {
+                let mut m_fields = BTreeMap::new();
+                m_fields.insert("text".to_string(), Ty::String);
+                m_fields.insert("start".to_string(), Ty::Int);
+                m_fields.insert("end".to_string(), Ty::Int);
+                m_fields.insert(
+                    "captures".to_string(),
+                    Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                );
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
+                let opt = self.option_ty(match_rec);
+                curried_fn(self, vec![Ty::Regex, Ty::Int, Ty::String], opt, None)
             }
             Builtin::RegexFindAll => {
                 let mut m_fields = BTreeMap::new();

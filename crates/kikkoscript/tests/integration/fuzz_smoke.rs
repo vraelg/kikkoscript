@@ -11,7 +11,11 @@ use kikkoscript::{
     common::{
         lambda::Lambda,
         opcode::Opcode,
-        regex::{parse_grammar, RegexFlags, RegexProgram},
+        regex::{
+            flatten_non_overlapping, parse_grammar, parse_grammar_spans,
+            scan_grammar_highlights_prechecked, CompiledGrammar, GrammarOptions,
+            IncrementalHighlighter, ParseErrorKind, RegexFlags, RegexProgram, RuleId, SliceContext,
+        },
         Closure, Data, Source,
     },
     compile_source, format_source,
@@ -186,6 +190,103 @@ proptest! {
                 prop_assert_eq!(&tn.text, &un.text);
                 prop_assert_eq!(tn.start, un.start);
                 prop_assert_eq!(tn.end, un.end);
+            }
+
+            // Differential mirror: CompiledGrammar vs uncompiled matcher + flatten_non_overlapping
+            // + IncrementalHighlighter invariants.
+            let mut b_compile = 20_000usize;
+            if let Ok(cg) = CompiledGrammar::compile_budgeted(g.clone(), &mut b_compile) {
+                let opts = GrammarOptions {
+                    max_steps: 10_000,
+                    max_alloc_bytes: 32 * 1024,
+                    ..GrammarOptions::default()
+                };
+                let mut bu = 10_000usize;
+                let (unc, _) = parse_grammar_spans(&g, "top", &text, opts, &mut bu, false);
+                let mut bc = 10_000usize;
+                let cmp = cg.parse_spans("top", &text, opts, &mut bc);
+                match (unc, cmp) {
+                    (Ok(u), Ok(c)) => {
+                        prop_assert_eq!(u.start, c.start);
+                        prop_assert_eq!(u.end, c.end);
+                        prop_assert_eq!(&u.captures, &c.captures);
+                    }
+                    (Err(_), Err(_)) => {}
+                    (Err(e), Ok(_))
+                        if matches!(e.kind, ParseErrorKind::StepBudget | ParseErrorKind::OutputLimit) => {}
+                    (Ok(_), Err(e))
+                        if matches!(e.kind, ParseErrorKind::StepBudget | ParseErrorKind::OutputLimit) => {}
+                    (u, c) => prop_assert!(false, "compiled vs uncompiled parse_spans diverged: {:?} vs {:?}", u, c),
+                }
+
+                if let Some(top_id) = cg.rule_id("top") {
+                    let mut rule_ids = std::collections::BTreeMap::new();
+                    for i in 0..cg.rule_count() {
+                        let rid = RuleId(i as u32);
+                        if let Some(name) = cg.rule_name(rid) {
+                            rule_ids.insert(name.to_string(), rid);
+                        }
+                    }
+                    let mut bsu = 10_000usize;
+                    let su = scan_grammar_highlights_prechecked(
+                        &g,
+                        &rule_ids,
+                        "top",
+                        &text,
+                        0,
+                        text.len(),
+                        SliceContext::full_document(),
+                        opts,
+                        &mut bsu,
+                    );
+                    let mut bsc = 10_000usize;
+                    let sc = cg.scan_highlights(
+                        top_id,
+                        &text,
+                        0,
+                        text.len(),
+                        SliceContext::full_document(),
+                        opts,
+                        &mut bsc,
+                    );
+                    if let (Ok(su), Ok(sc)) = (su, sc) {
+                        if su.truncated_by.is_none() && sc.truncated_by.is_none() {
+                            prop_assert_eq!(&su.spans, &sc.spans);
+                            prop_assert_eq!(&su.skipped, &sc.skipped);
+                            prop_assert_eq!(su.end_offset, sc.end_offset);
+                        }
+                        let flat = flatten_non_overlapping(&sc.spans, |rid| Some(rid.0));
+                        let mut prev_end = 0usize;
+                        for (_, r) in flat {
+                            prop_assert!(r.start < r.end);
+                            prop_assert!(r.start >= prev_end);
+                            prop_assert!(r.end <= text.len());
+                            prop_assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+                            prev_end = r.end;
+                        }
+                    }
+
+                    let mut hl = IncrementalHighlighter::new(Arc::new(cg), top_id, opts);
+                    let lines: Vec<&str> = text.split('\n').collect();
+                    let mut bhl = 10_000usize;
+                    if let Ok(vp) = hl.highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut bhl) {
+                        for lh in &vp.lines {
+                            let line = lines[lh.line_index];
+                            let flat = flatten_non_overlapping(&lh.spans, |rid| Some(rid.0));
+                            let mut prev_end = 0usize;
+                            for (_, r) in flat {
+                                prop_assert!(r.start < r.end && r.start >= prev_end && r.end <= line.len());
+                                prop_assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
+                                prev_end = r.end;
+                            }
+                        }
+                    }
+                    if !lines.is_empty() {
+                        hl.apply_line_edit(0, 1, 1);
+                        let mut bed = 10_000usize;
+                        let _ = hl.update_from_edit(lines.len(), 0, lines.len(), |i| lines[i], &mut bed);
+                    }
+                }
             }
         }
     }
