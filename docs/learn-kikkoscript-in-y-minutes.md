@@ -1065,6 +1065,8 @@ parsed = "[net]\nport = 443" |> grammar-parse-with-result Ini 'top' actions (_ -
 assert-eq parsed (Ok '[net] port=443')
 ```
 
+See [Language Reference — Differences From Raku](./reference.md#differences-from-raku) for a full list of intentional differences between KikkoScript's lex-time S05 subset and full Raku (no runtime interpolation or embedded code blocks, `;` comments, pure record grammars + post-parse `Actions`, bounded ReDoS limits).
+
 ---
 
 ## 13. Embedding in Rust & Comparing with Lua
