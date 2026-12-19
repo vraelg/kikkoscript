@@ -22,6 +22,7 @@ pub(super) struct RxParser<'a> {
     pub(super) flags: RegexFlags,
     pub(super) depth: usize,
     pub(super) sym_literal: Option<&'a str>,
+    pub(super) params: &'a [String],
     pub(super) in_capture_markers: usize,
 }
 
@@ -431,6 +432,18 @@ impl<'a> RxParser<'a> {
                 {
                     self.bump(); // '$'
                     let idx = self.parse_usize()?;
+                    Err(format!(
+                        "Positional capture backreference `${}` is not yet supported inside patterns; declare named rule parameters instead (e.g. `token name($delim) {{ ... $delim ... }}`)",
+                        idx
+                    ))
+                } else if self
+                    .rest()
+                    .chars()
+                    .nth(1)
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+                {
+                    self.bump(); // '$'
+                    let idx = self.parse_param_name_after_dollar()?;
                     Ok(RxNode::ParamRef(idx))
                 } else {
                     self.bump();
@@ -777,22 +790,22 @@ impl<'a> RxParser<'a> {
             if kw == "eq" {
                 self.skip_ws_and_comments();
                 if self.bump() != Some('(') {
-                    return Err("Expected `($0, 'value')` after `<?eq` / `<!eq`".to_string());
+                    return Err("Expected `($param, 'value')` after `<?eq` / `<!eq`".to_string());
                 }
                 self.skip_ws_and_comments();
                 if self.bump() != Some('$') {
-                    return Err("Expected `$0` parameter reference as first argument of `<?eq(...)>`".to_string());
+                    return Err("Expected `$param` rule parameter reference as first argument of `<?eq(...)>`".to_string());
                 }
-                let index = self.parse_usize()?;
+                let index = self.parse_param_name_after_dollar()?;
                 self.skip_ws_and_comments();
                 if self.bump() != Some(',') {
-                    return Err("Expected `,` in `<?eq($n, 'value')>`".to_string());
+                    return Err("Expected `,` in `<?eq($param, 'value')>`".to_string());
                 }
                 self.skip_ws_and_comments();
                 let quote = match self.peek() {
                     Some(q @ ('\'' | '"')) => q,
                     _ => {
-                        return Err("Expected quoted string literal as second argument of `<?eq($n, 'value')>`".to_string())
+                        return Err("Expected quoted string literal as second argument of `<?eq($param, 'value')>`".to_string())
                     }
                 };
                 let value = self.parse_quoted_string_raw(quote)?;
@@ -977,6 +990,65 @@ impl<'a> RxParser<'a> {
         })
     }
 
+    fn parse_param_name_after_dollar(&mut self) -> Result<usize, String> {
+        if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            let idx = self.parse_usize()?;
+            return Err(format!(
+                "Positional `${}` is reserved for capture backreferences; declare named rule parameters instead (e.g. `token name($delim) {{ ... $delim ... }}`)",
+                idx
+            ));
+        }
+        let start = self.pos;
+        match self.peek() {
+            Some(c) if c.is_alphabetic() || c == '_' => {
+                self.bump();
+            }
+            _ => {
+                return Err(
+                    "Expected named rule parameter after `$` (e.g. `$delim`)".to_string(),
+                );
+            }
+        }
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || c == '_' {
+                self.bump();
+            } else if c == '-' {
+                let next_pos = self.pos + 1;
+                if self.src[next_pos..]
+                    .chars()
+                    .next()
+                    .is_some_and(|nc| nc.is_alphanumeric())
+                {
+                    self.bump();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let name = &self.src[start..self.pos];
+        if let Some(idx) = self.params.iter().position(|p| p == name) {
+            Ok(idx)
+        } else if self.params.is_empty() {
+            Err(format!(
+                "Unknown rule parameter `${}` (this regex/rule declares no parameters; declare parameters on a grammar rule header such as `token rule-name(${}) {{ ... }}`)",
+                name, name
+            ))
+        } else {
+            let declared = self
+                .params
+                .iter()
+                .map(|p| format!("${}", p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "Unknown rule parameter `${}` (declared parameters: {})",
+                name, declared
+            ))
+        }
+    }
+
     fn parse_optional_rule_args(&mut self) -> Result<Vec<RuleArg>, String> {
         if self.peek() != Some('(') {
             return Ok(Vec::new());
@@ -993,11 +1065,11 @@ impl<'a> RxParser<'a> {
                 Some(q @ ('\'' | '"')) => RuleArg::Lit(self.parse_quoted_string_raw(q)?),
                 Some('$') => {
                     self.bump();
-                    RuleArg::Param(self.parse_usize()?)
+                    RuleArg::Param(self.parse_param_name_after_dollar()?)
                 }
                 Some(other) => {
                     return Err(format!(
-                        "Expected quoted literal or `$n` parameter in subrule arguments, found `{}`",
+                        "Expected quoted literal or `$param` rule parameter in subrule arguments, found `{}`",
                         other
                     ))
                 }

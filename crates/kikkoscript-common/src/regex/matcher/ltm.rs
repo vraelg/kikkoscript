@@ -81,6 +81,9 @@ impl<'a> Matcher<'a> {
                 res
             }
             RxNode::ProtoDispatch => {
+                if depth >= self.max_depth {
+                    return Err(RegexRuntimeError::MaxDepthExceeded);
+                }
                 if let (Some(cg), Some(cur_rid)) = (self.compiled, self.current_rule_id) {
                     let cands = cg.proto_candidates(cur_rid);
                     let mut best: Option<(usize, LtmScore)> = None;
@@ -525,7 +528,10 @@ impl<'a> Matcher<'a> {
                                 match a {
                                     RuleArg::Lit(s) => v.push(s.clone()),
                                     RuleArg::Param(i) => {
-                                        v.push(self.current_param(*i).unwrap_or("").to_string());
+                                        let Some(val) = self.current_param(*i) else {
+                                            return Ok(None);
+                                        };
+                                        v.push(val.to_string());
                                     }
                                 }
                             }
@@ -574,7 +580,10 @@ impl<'a> Matcher<'a> {
                     match a {
                         RuleArg::Lit(s) => eval_args.push(s.clone()),
                         RuleArg::Param(i) => {
-                            eval_args.push(self.current_param(*i).unwrap_or("").to_string());
+                            let Some(val) = self.current_param(*i) else {
+                                return Ok(None);
+                            };
+                            eval_args.push(val.to_string());
                         }
                     }
                 }

@@ -153,7 +153,7 @@ module.exports = grammar({
           choice('token', 'rule', 'regex'),
           repeat($.grammar_adverb),
           choice($.identifier, $.label),
-          optional($.grammar_sym),
+          optional(choice($.grammar_sym, $.grammar_params)),
           $.grammar_rule_body,
         ),
       )),
@@ -165,6 +165,12 @@ module.exports = grammar({
     grammar_sym: _ => token.immediate(choice(
       seq(':sym<', /[^>]+/, '>'),
       seq(":sym('", /(?:\\['\\]|[^'\r\n])+/, "')"),
+    )),
+
+    grammar_params: _ => token.immediate(seq(
+      '(',
+      /[ \t]*\$[a-zA-Z_][a-zA-Z0-9_-]*(?:[ \t]*,[ \t]*\$[a-zA-Z_][a-zA-Z0-9_-]*)*[ \t]*/,
+      ')',
     )),
 
     grammar_rule_body: $ => seq(

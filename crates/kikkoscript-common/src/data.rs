@@ -2595,8 +2595,11 @@ impl Data {
                                     .map_or(0, str::len)
                                     .min(b.sym_literal.as_deref().map_or(0, str::len))
                                     / 32;
+                                let param_work = a.params.len().min(b.params.len());
                                 work = work.saturating_add(
-                                    a.source.len().min(b.source.len()) / 32 + sym_work,
+                                    a.source.len().min(b.source.len()) / 32
+                                        + sym_work
+                                        + param_work,
                                 );
                                 if let Some(limit) = max_work {
                                     if work > limit {
@@ -2609,6 +2612,7 @@ impl Data {
                                         a.flags.format_adverbs().cmp(&b.flags.format_adverbs())
                                     })
                                     .then_with(|| a.sym_literal.cmp(&b.sym_literal))
+                                    .then_with(|| a.params.cmp(&b.params))
                             }
                         }
                         (Data::Kind(a), Data::Kind(b)) => {
@@ -2843,7 +2847,9 @@ impl Data {
                 return if w > max_work { Err(()) } else { Ok(w) };
             }
             Data::Regex(r) => {
-                let w = r.source.len() / 32 + r.sym_literal.as_deref().map_or(0, str::len) / 32;
+                let w = r.source.len() / 32
+                    + r.sym_literal.as_deref().map_or(0, str::len) / 32
+                    + r.params.len();
                 return if w > max_work { Err(()) } else { Ok(w) };
             }
             Data::RestartChecker(v) => {
@@ -2890,7 +2896,8 @@ impl Data {
                 Data::Regex(r) => {
                     leaf_and_edge_work = leaf_and_edge_work
                         .saturating_add(r.source.len() / 32)
-                        .saturating_add(r.sym_literal.as_deref().map_or(0, str::len) / 32);
+                        .saturating_add(r.sym_literal.as_deref().map_or(0, str::len) / 32)
+                        .saturating_add(r.params.len());
                 }
                 Data::Lambda(l) => {
                     leaf_and_edge_work = leaf_and_edge_work.saturating_add(l.code.len() / 32);

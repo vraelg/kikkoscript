@@ -441,7 +441,14 @@ impl<'a> Matcher<'a> {
                 match a {
                     RuleArg::Lit(s) => v.push(s.clone()),
                     RuleArg::Param(i) => {
-                        v.push(self.current_param(*i).unwrap_or("").to_string());
+                        let Some(val) = self.current_param(*i) else {
+                            return Ok(if negated {
+                                MatchSignal::Matched(pos)
+                            } else {
+                                MatchSignal::Fail
+                            });
+                        };
+                        v.push(val.to_string());
                     }
                 }
             }
@@ -725,7 +732,14 @@ impl<'a> Matcher<'a> {
             match a {
                 RuleArg::Lit(s) => eval_args.push(s.clone()),
                 RuleArg::Param(i) => {
-                    eval_args.push(self.current_param(*i).unwrap_or("").to_string());
+                    let Some(val) = self.current_param(*i) else {
+                        return Ok(if negated {
+                            MatchSignal::Matched(pos)
+                        } else {
+                            MatchSignal::Fail
+                        });
+                    };
+                    eval_args.push(val.to_string());
                 }
             }
         }
@@ -1448,7 +1462,8 @@ impl<'a> Matcher<'a> {
                 // Fast FirstSet pruning when executing against a pre-indexed `CompiledGrammar`.
                 let compiled_bsets = self
                     .compiled
-                    .and_then(|cg| cg.alt_branch_first_sets(branches))
+                    .zip(self.current_rule_id)
+                    .and_then(|(cg, rid)| cg.alt_branch_first_sets(rid, branches))
                     .filter(|bs| bs.len() == branches.len());
                 let mut filter_bsets: Option<&[crate::regex::compiled::FirstSet]> = None;
                 if let Some(bsets) = compiled_bsets {

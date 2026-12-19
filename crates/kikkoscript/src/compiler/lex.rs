@@ -851,7 +851,7 @@ impl Lexer {
         Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - start))
     }
 
-    /// Lexes one `[proto|multi] token|rule|regex[:adverbs] name[:sym<...>|:sym('...')] { ... }`
+    /// Lexes one `[proto|multi] token|rule|regex[:adverbs] name[:sym<...>|:sym('...')][($p1, ...)] { ... }`
     /// declaration inside a `grammar ... do ... end` body.
     fn lex_grammar_rule(&mut self) -> Result<(), Syntax> {
         let start = self.index;
@@ -1098,6 +1098,138 @@ impl Lexer {
                 &Span::new(&self.source, name_start, pos - name_start),
             ));
         }
+        // Optional named rule parameter list: `token hclose($delim) { ... }` or
+        // `rule pair($open, $close) { $open ~ $close <ident> }`.
+        let mut rule_params: Vec<String> = Vec::new();
+        if pos < self.end && bytes[pos] == b'(' {
+            if sym_lit.is_some() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot declare parameters on `:sym` variant `{} {}`",
+                        kind, rule_name
+                    ),
+                    &Span::new(&self.source, pos, 1),
+                ));
+            }
+            let params_open = pos;
+            pos += 1; // skip '('
+            loop {
+                while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                if pos >= self.end {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unterminated parameter list on `{} {}` (expected `)`)",
+                            kind, rule_name
+                        ),
+                        &Span::new(&self.source, params_open, pos - params_open),
+                    ));
+                }
+                if bytes[pos] == b')' {
+                    if rule_params.is_empty() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Empty parameter list `()` on `{} {}` (omit `()` when a rule takes no parameters)",
+                                kind, rule_name
+                            ),
+                            &Span::new(&self.source, params_open, pos + 1 - params_open),
+                        ));
+                    }
+                    pos += 1;
+                    break;
+                }
+                if bytes[pos] != b'$' {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Grammar rule parameter names must start with `$` on `{} {}` (e.g. `{} {}($delim) {{ ... }}`)",
+                            kind, rule_name, kind, rule_name
+                        ),
+                        &Span::point(&self.source, pos),
+                    ));
+                }
+                let p_dollar = pos;
+                pos += 1;
+                if pos >= self.end {
+                    return Err(Syntax::error(
+                        &format!("Expected parameter name after `$` on `{} {}`", kind, rule_name),
+                        &Span::point(&self.source, p_dollar),
+                    ));
+                }
+                let first_p = self.source.contents[pos..self.end].chars().next().unwrap();
+                if !(first_p.is_alphabetic() || first_p == '_') {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected alphabetic or `_` parameter name after `$` on `{} {}` (numeric `$0` is reserved for capture backreferences)",
+                            kind, rule_name
+                        ),
+                        &Span::new(&self.source, p_dollar, 1 + first_p.len_utf8()),
+                    ));
+                }
+                let plen = take_ident_len_at(&self.source.contents, pos, self.end, first_p);
+                let pname = self.source.contents[pos..pos + plen].to_string();
+                if pname.len() > 128 {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Grammar rule parameter `${}` exceeds maximum length of 128 bytes",
+                            pname
+                        ),
+                        &Span::new(&self.source, p_dollar, 1 + plen),
+                    ));
+                }
+                if rule_params.iter().any(|prev| prev == &pname) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Duplicate grammar rule parameter `${}` on `{} {}`",
+                            pname, kind, rule_name
+                        ),
+                        &Span::new(&self.source, p_dollar, 1 + plen),
+                    ));
+                }
+                if rule_params.len() >= 32 {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Grammar rule `{} {}` declares more than 32 parameters",
+                            kind, rule_name
+                        ),
+                        &Span::new(&self.source, p_dollar, 1 + plen),
+                    ));
+                }
+                rule_params.push(pname);
+                pos += plen;
+
+                while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                if pos >= self.end {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unterminated parameter list on `{} {}` (expected `,` or `)`)",
+                            kind, rule_name
+                        ),
+                        &Span::new(&self.source, params_open, pos - params_open),
+                    ));
+                }
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                    }
+                    b')' => {
+                        pos += 1;
+                        break;
+                    }
+                    _ => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected `,` or `)` in parameter list on `{} {}`",
+                                kind, rule_name
+                            ),
+                            &Span::point(&self.source, pos),
+                        ));
+                    }
+                }
+            }
+        }
         let name_span = Span::new(&self.source, name_start, pos - name_start);
 
         // Skip horizontal whitespace before `{`.
@@ -1131,12 +1263,14 @@ impl Lexer {
 
         let pattern = self.source.contents[body_start..body_end].replace("\r\n", "\n");
         let compiled =
-            RegexProgram::compile_with_sym(&pattern, flags, sym_lit.as_deref()).map_err(|msg| {
-                Syntax::error(
-                    &format!("Invalid regex in `{} {}`: {}", kind, rule_name, msg),
-                    &Span::new(&self.source, body_open, close_end - body_open),
-                )
-            })?;
+            RegexProgram::compile_full(&pattern, flags, sym_lit.as_deref(), &rule_params).map_err(
+                |msg| {
+                    Syntax::error(
+                        &format!("Invalid regex in `{} {}`: {}", kind, rule_name, msg),
+                        &Span::new(&self.source, body_open, close_end - body_open),
+                    )
+                },
+            )?;
 
         self.tokens
             .push(Spanned::new(Token::Iden(kind.to_string()), kw_span));

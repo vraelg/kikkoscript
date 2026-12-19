@@ -281,9 +281,10 @@ fn kikko_alpha_custom_ws_ascii_cut_lookahead_params_large_linear_and_bounds() {
     g.insert(
         "val".to_string(),
         Arc::new(
-            RegexProgram::compile(
-                " <?eq($0, 'lambda')> <ident> ':' :: '[' [ <ident> ]* ']' | 'lib.mkDefault' :: <scalar> | <scalar> ",
+            RegexProgram::compile_with_params(
+                " <?eq($mode, 'lambda')> <ident> ':' :: '[' [ <ident> ]* ']' | 'lib.mkDefault' :: <scalar> | <scalar> ",
                 rule_a,
+                &["mode"],
             )
             .unwrap(),
         ),
@@ -291,9 +292,10 @@ fn kikko_alpha_custom_ws_ascii_cut_lookahead_params_large_linear_and_bounds() {
     g.insert(
         "attr".to_string(),
         Arc::new(
-            RegexProgram::compile(
-                " $<k>=<ident> '=' :: [ <?eq($0, 'pkgs')> <val('lambda')> | <val('scalar')> ] ';' ",
+            RegexProgram::compile_with_params(
+                " $<k>=<ident> '=' :: [ <?eq($ctx, 'pkgs')> <val('lambda')> | <val('scalar')> ] ';' ",
                 rule_a,
+                &["ctx"],
             )
             .unwrap(),
         ),
@@ -760,7 +762,10 @@ fn raku_s05_goal_matching_tilde_diagnostics_sigspace_nesting_and_traces() {
     );
     g_param.insert(
         "wrap".to_string(),
-        Arc::new(RegexProgram::compile("$0 ~ $1 <ident>", tok_flags).unwrap()),
+        Arc::new(
+            RegexProgram::compile_with_params("$open ~ $close <ident>", tok_flags, &["open", "close"])
+                .unwrap(),
+        ),
     );
     let (p_err, _) = parse_grammar_spans(
         &g_param,
@@ -1569,7 +1574,7 @@ fn incremental_highlighter_multiline_nested_comments_heredocs_and_early_converge
     );
     g.insert(
         "heredoc_close".to_string(),
-        Arc::new(RegexProgram::compile("^^ <hspace>* $0 $$", tok).unwrap()),
+        Arc::new(RegexProgram::compile_with_params("^^ <hspace>* $delim $$", tok, &["delim"]).unwrap()),
     );
     g.insert(
         "heredoc_body".to_string(),
@@ -1594,7 +1599,10 @@ fn incremental_highlighter_multiline_nested_comments_heredocs_and_early_converge
     );
     g.insert(
         "in_heredoc".to_string(),
-        Arc::new(RegexProgram::compile("<heredoc_close($0)> || <heredoc_body>", tok).unwrap()),
+        Arc::new(
+            RegexProgram::compile_with_params("<heredoc_close($delim)> || <heredoc_body>", tok, &["delim"])
+                .unwrap(),
+        ),
     );
 
     let cg = Arc::new(CompiledGrammar::compile(g).expect("compile incremental grammar"));

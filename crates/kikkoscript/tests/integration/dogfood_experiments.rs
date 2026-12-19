@@ -1502,8 +1502,8 @@ grammar kikko-opts-grammar do
     rule:a mk-default    { 'lib.mkDefault' :: <scalar> }
     rule:a opt-attrs     { 'lib.optionalAttrs' '(' 'hasBrick' $<brick>=<str> ')' :: <attrset> }
     token:a var-ref      { <ident> }
-    rule:a val {
-        <?eq($0, 'lambda')> <pkg-lambda>
+    rule:a val($mode) {
+        <?eq($mode, 'lambda')> <pkg-lambda>
         | <mk-default>
         | <opt-attrs>
         | <attrset>
@@ -1511,9 +1511,9 @@ grammar kikko-opts-grammar do
         | <var-ref>
     }
     rule:a inherit-stmt { 'inherit' :: [ <var-ref> ]+ ';' }
-    rule:a attr-assign {
+    rule:a attr-assign($ctx) {
         $<key>=<ident> '=' :: [
-            <?eq($0, 'pkgs')> <val('lambda')>
+            <?eq($ctx, 'pkgs')> <val('lambda')>
             | <val('scalar')>
         ] ';'
     }

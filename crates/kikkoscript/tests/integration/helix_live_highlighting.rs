@@ -36,9 +36,9 @@ grammar Helix-Demo-Lang do
     token:a bbody         { [ <!before '/*' | '*/'> \N ]+ }
     token:a in-comment    { <bopen-nested> | <bclose> | <bbody> }
 
-    token:a hclose        { ^^ <hspace>* $0 $$ }
-    token:a hbody         { \N+ }
-    token:a in-heredoc    { <hclose($0)> || <hbody> }
+    token:a hclose($delim)     { ^^ <hspace>* $delim $$ }
+    token:a hbody              { \N+ }
+    token:a in-heredoc($delim) { <hclose($delim)> || <hbody> }
 end
 Helix-Demo-Lang
 "#;
@@ -520,4 +520,164 @@ c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8 and c9 and c10 and c11 and c
         )
         .expect("regex-compile / regex-match-at / regex-match-from script must evaluate");
     assert!(ok, "all regex-compile, regex-match-at, and regex-match-from assertions must hold");
+}
+
+#[test]
+fn named_rule_params_reserve_dollar_digits_and_audit_fixes() {
+    let param_grammar = r#"grammar Param-Demo do
+    token:a wrap($open, $close) { $open ~ $close <ident> }
+    rule:a  choose($mode) { <?eq($mode, 'hi')> <wrap('<<', '>>')> | <wrap('[', ']')> }
+    rule:a  top { ^ <choose('hi')> <choose('lo')> $ }
+end
+Param-Demo
+"#;
+
+    // 1. Formatter preserves `name($p1, $p2)` verbatim and is idempotent.
+    let fmt1 = kikkoscript::format::format_source(param_grammar)
+        .expect("format_source must accept named rule parameters");
+    let fmt2 = kikkoscript::format::format_source(&fmt1)
+        .expect("format_source must be idempotent on named rule parameters");
+    assert_eq!(fmt1, fmt2);
+    assert!(fmt1.contains("wrap($open, $close)"));
+    assert!(fmt1.contains("choose($mode)"));
+
+    // 2. `.kkb` v2 untrusted round-trip preserves declared `params` and executes accurately.
+    let compiler_host = Host::sandbox(2_000_000);
+    let bc = compiler_host
+        .compile_bytecode(Source::source(param_grammar))
+        .expect("compile named-param grammar");
+    let kkb = bc.to_bytes().expect("encode .kkb v2");
+    let reloaded = HostBytecode::from_bytes_untrusted(&kkb).expect("decode untrusted .kkb v2");
+    let mut run_host = Host::sandbox(500_000);
+    let cg = run_host
+        .eval_grammar_bytecode(reloaded)
+        .expect("eval_grammar_bytecode");
+    let wrap_id = cg.rule_id("wrap").unwrap();
+    assert_eq!(cg.rule_params(wrap_id), &["open".to_string(), "close".to_string()]);
+
+    let mut budget = 200_000;
+    let parsed = cg
+        .parse_spans("top", "<<alpha>> [beta]", GrammarOptions::default(), &mut budget)
+        .expect("named-param grammar must match");
+    assert_eq!(parsed.end, "<<alpha>> [beta]".len());
+
+    // 3. `$0` / `$1` are strictly reserved for capture backreferences across patterns, `<?eq>`, and subrule args.
+    for (bad, needle) in [
+        ("x = /(<alpha>+) $0/", "reserved"),
+        (
+            "grammar G do\n    token:a t { $0 }\nend\n",
+            "Positional capture backreference `$0`",
+        ),
+        (
+            "grammar G do\n    token:a t { <?eq($0, 'a')> 'x' }\nend\n",
+            "reserved for capture backreferences",
+        ),
+        (
+            "grammar G do\n    token:a t($a) { <t($0)> }\nend\n",
+            "reserved for capture backreferences",
+        ),
+        (
+            "grammar G do\n    token:a t($a) { $unknown }\nend\n",
+            "Unknown rule parameter `$unknown`",
+        ),
+        (
+            "grammar G do\n    token:a t(a) { 'x' }\nend\n",
+            "must start with `$`",
+        ),
+        (
+            "grammar G do\n    token:a t() { 'x' }\nend\n",
+            "Empty parameter list `()`",
+        ),
+        (
+            "grammar G do\n    token:a t($a, $a) { $a }\nend\n",
+            "Duplicate grammar rule parameter `$a`",
+        ),
+        (
+            "grammar G do\n    multi token:a op:sym<x>($a) { <sym> }\nend\n",
+            "Cannot declare parameters on `:sym` variant",
+        ),
+    ] {
+        let err = compiler_host
+            .compile_bytecode(Source::source(bad))
+            .expect_err(&format!("invalid param syntax must fail: {}", bad));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle) || msg.contains("Positional") || msg.contains("Unknown"),
+            "expected `{}` in error `{}`",
+            needle,
+            msg
+        );
+    }
+
+    // 4. Audit companion fix: unbound forwarded `$delim` fails cleanly (no silent `""` coercion / infinite recursion).
+    let unbound_src = r#"grammar Unbound-Loop do
+    token:a loop($d) { $d <loop($d)> }
+    token:a top($d)  { <loop($d)> }
+end
+Unbound-Loop
+"#;
+    let cg_unbound = run_host
+        .eval_grammar_str(unbound_src)
+        .expect("compile Unbound-Loop");
+    let mut b_u = 100_000;
+    let err_u = cg_unbound
+        .parse_spans("top", "xxxx", GrammarOptions::default(), &mut b_u)
+        .expect_err("unbound param forwarding must fail cleanly rather than coercing to empty string");
+    assert_eq!(err_u.kind, kikkoscript::ParseErrorKind::ParseError);
+
+    // 5. Audit companion fix: `ProtoDispatch` inside `probe_declarative_prefix` respects `max_depth` (no native stack overflow).
+    let deep_proto_src = r#"grammar Deep-Proto do
+    proto token:a p { 'a' <*> | 'z' }
+    multi token:a p:sym<a> { <p> }
+    token:a top { <p> | 'b' }
+end
+Deep-Proto
+"#;
+    let cg_deep = run_host
+        .eval_grammar_str(deep_proto_src)
+        .expect("compile Deep-Proto");
+    let deep_input = format!("{}z", "a".repeat(200));
+    let mut b_d = 1_000_000;
+    let deep_err = cg_deep
+        .parse_spans(
+            "top",
+            &deep_input,
+            GrammarOptions {
+                max_depth: 16,
+                ..GrammarOptions::default()
+            },
+            &mut b_d,
+        )
+        .expect_err("deep consuming proto recursion in LTM probe must hit MaxDepth cleanly");
+    assert_eq!(deep_err.kind, kikkoscript::ParseErrorKind::MaxDepth);
+
+    // 6. Audit companion fix: `alt_first_sets` keys by `(RuleId, ptr)` so two rules sharing an `Arc<RegexProgram>`
+    //    containing `AltLongest` wrapping `<*>` keep independent branch FirstSets.
+    use kikkoscript_common::regex::{RegexFlags, RegexProgram};
+    use std::collections::BTreeMap;
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..RegexFlags::default()
+    };
+    let shared_proto = Arc::new(RegexProgram::compile("<*> | '!'", tok).unwrap());
+    let mut g_shared = BTreeMap::new();
+    g_shared.insert("alpha".to_string(), Arc::clone(&shared_proto));
+    g_shared.insert(
+        "alpha:sym<a>".to_string(),
+        Arc::new(RegexProgram::compile_with_sym("<sym>", tok, Some("a")).unwrap()),
+    );
+    g_shared.insert("beta".to_string(), Arc::clone(&shared_proto));
+    g_shared.insert(
+        "beta:sym<b>".to_string(),
+        Arc::new(RegexProgram::compile_with_sym("<sym>", tok, Some("b")).unwrap()),
+    );
+    let cg_shared = CompiledGrammar::compile(g_shared).expect("compile shared proto grammar");
+    let mut b_s = 100_000;
+    assert!(cg_shared
+        .parse_spans("alpha", "a", GrammarOptions::default(), &mut b_s)
+        .is_ok());
+    assert!(cg_shared
+        .parse_spans("beta", "b", GrammarOptions::default(), &mut b_s)
+        .is_ok());
 }

@@ -314,7 +314,7 @@ pub enum QuantMode {
     Ratchet,
 }
 
-/// Argument passed to a parameterized grammar subrule (`<val('lambda')>` or `<list($0)>`).
+/// Argument passed to a parameterized grammar subrule (`<val('lambda')>` or `<hclose($delim)>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RuleArg {
     Lit(String),
@@ -370,9 +370,9 @@ pub enum RxNode {
     /// Raku proto dispatch placeholder `<*>` invoking all `<rule>:sym<...>`
     /// candidates in the grammar ranked by Longest-Token Matching.
     ProtoDispatch,
-    /// Matches the literal string passed as rule parameter `$0`, `$1`, ...
+    /// Matches the literal string passed as named rule parameter `$name` (lowered to slot index).
     ParamRef(usize),
-    /// Pure zero-width equality guard `<?eq($0, 'val')>` / `<!eq($0, 'val')>`.
+    /// Pure zero-width equality guard `<?eq($mode, 'val')>` / `<!eq($mode, 'val')>`.
     ParamEq {
         index: usize,
         value: String,
@@ -436,8 +436,10 @@ pub enum RxNode {
 pub struct RegexProgram {
     pub source: String,
     pub flags: RegexFlags,
-    /// Optional `:sym<...>` literal bound for `<sym>` inside `multi` grammar rules.
+    /// Optional `:sym<...>` / `:sym('...')` literal bound for `<sym>` inside `multi` grammar rules.
     pub sym_literal: Option<String>,
+    /// Declared named rule parameter list (without leading `$`, e.g., `["delim"]` for `token hclose($delim)`).
+    pub params: Vec<String>,
     pub root: RxNode,
 }
 

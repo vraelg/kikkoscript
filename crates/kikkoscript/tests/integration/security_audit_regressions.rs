@@ -865,16 +865,25 @@ match map-get "k" grouped do | Some xs -> count xs | None -> -1 end
         .unwrap();
     assert_eq!(fbip_out, Data::Integer(2000));
 
-    // P2-1: Parameterized `$0` & `<?eq>` mode transitions pass left-recursion check.
+    // P2-1: Parameterized `$delim` & `<?eq($mode, ...)>` mode transitions pass left-recursion check.
     let mut g_param_lr = BTreeMap::new();
     let ascii_only = RegexFlags::parse_adverbs(":a").unwrap();
     g_param_lr.insert(
         "delim".to_string(),
-        Arc::new(RegexProgram::compile("$0 <delim($0)>? $0", ascii_only).unwrap()),
+        Arc::new(
+            RegexProgram::compile_with_params("$d <delim($d)>? $d", ascii_only, &["d"]).unwrap(),
+        ),
     );
     g_param_lr.insert(
         "val".to_string(),
-        Arc::new(RegexProgram::compile("<?eq($0, 'a')> <val('b')> | <digit>+", tok_a).unwrap()),
+        Arc::new(
+            RegexProgram::compile_with_params(
+                "<?eq($mode, 'a')> <val('b')> | <digit>+",
+                tok_a,
+                &["mode"],
+            )
+            .unwrap(),
+        ),
     );
     g_param_lr.insert(
         "top".to_string(),
@@ -916,14 +925,20 @@ match map-get "k" grouped do | Some xs -> count xs | None -> -1 end
     assert!(RegexProgram::compile("<[a..]>", tok_a).is_err());
 
     let mut g_scope = BTreeMap::new();
-    g_scope.insert("inner".to_string(), Arc::new(RegexProgram::compile("$0", tok_a).unwrap()));
-    g_scope.insert("outer".to_string(), Arc::new(RegexProgram::compile("<inner>", tok_a).unwrap()));
+    g_scope.insert(
+        "inner".to_string(),
+        Arc::new(RegexProgram::compile_with_params("$x", tok_a, &["x"]).unwrap()),
+    );
+    g_scope.insert(
+        "outer".to_string(),
+        Arc::new(RegexProgram::compile_with_params("<inner>", tok_a, &["x"]).unwrap()),
+    );
     g_scope.insert("top".to_string(), Arc::new(RegexProgram::compile("<outer('leak')>", tok_a).unwrap()));
     assert!(
         parse_grammar_spans(&g_scope, "top", "leak", GrammarOptions::default(), &mut b2, false)
             .0
             .is_err(),
-        "0-arg subrule must not dynamically inherit caller's $0"
+        "0-arg subrule must not dynamically inherit caller's parameter"
     );
 
     // Sanity check compiled execution of multi-mixin `record-merge` still works cleanly.

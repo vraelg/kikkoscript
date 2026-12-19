@@ -573,10 +573,22 @@ fn encode_data(
             if rx.sym_literal.is_some() {
                 flags_bits |= 1 << 4;
             }
+            if !rx.params.is_empty() {
+                flags_bits |= 1 << 5;
+            }
             out.push(flags_bits);
             write_str(out, &rx.source)?;
             if let Some(ref sym) = rx.sym_literal {
                 write_str(out, sym)?;
+            }
+            if !rx.params.is_empty() {
+                if rx.params.len() > 32 {
+                    return Err("Regex parameter count exceeds .kkb limit (32)".to_string());
+                }
+                write_u16(out, rx.params.len() as u16);
+                for p in &rx.params {
+                    write_str(out, p)?;
+                }
             }
         }
         Data::Lambda(lam) => {
@@ -901,7 +913,7 @@ fn decode_data(
         }
         TAG_REGEX => {
             let flags_bits = cur.read_u8()?;
-            if (flags_bits & !0x1F) != 0 {
+            if (flags_bits & !0x3F) != 0 {
                 return Err(format!(
                     "Invalid regex flag bits 0x{:02x} in .kkb bytecode",
                     flags_bits
@@ -914,14 +926,32 @@ fn decode_data(
                 ascii: (flags_bits & (1 << 3)) != 0,
             };
             let has_sym = (flags_bits & (1 << 4)) != 0;
+            let has_params = (flags_bits & (1 << 5)) != 0;
             let source = cur.read_str(65_536)?;
             let sym_literal = if has_sym {
                 Some(cur.read_str(1_024)?)
             } else {
                 None
             };
-            let prog = RegexProgram::compile_with_sym(&source, flags, sym_literal.as_deref())
-                .map_err(|e| format!("Invalid regex in .kkb bytecode: {}", e))?;
+            let params = if has_params {
+                let count = cur.read_u16()? as usize;
+                if count == 0 || count > 32 {
+                    return Err(format!(
+                        "Invalid regex parameter count {} in .kkb bytecode",
+                        count
+                    ));
+                }
+                let mut ps = Vec::with_capacity(count);
+                for _ in 0..count {
+                    ps.push(cur.read_str(128)?);
+                }
+                ps
+            } else {
+                Vec::new()
+            };
+            let prog =
+                RegexProgram::compile_full(&source, flags, sym_literal.as_deref(), &params)
+                    .map_err(|e| format!("Invalid regex in .kkb bytecode: {}", e))?;
             Ok(Data::Regex(Arc::new(prog)))
         }
         TAG_LAMBDA => {
@@ -1240,5 +1270,33 @@ mod tests {
         assert_eq!(hit.text, "true");
         assert_eq!(hit.captures.get("sym").map(String::as_str), Some("true"));
         assert!(decoded_rx.find_first("false", &mut budget).unwrap().is_none());
+    }
+
+    #[test]
+    fn round_trip_regex_named_params_preserves_parameterized_rules() {
+        let param_rx = RegexProgram::compile_with_params(
+            "^^ <hspace>* $delim $$",
+            RegexFlags {
+                ratchet: true,
+                ascii: true,
+                ..RegexFlags::default()
+            },
+            &["delim"],
+        )
+        .expect("compile_with_params");
+        assert_eq!(param_rx.params.as_slice(), &["delim".to_string()]);
+
+        let mut lam = Lambda::empty();
+        lam.constants.push(Data::Regex(Arc::new(param_rx)));
+        lam.emit(Opcode::Con);
+        lam.emit_u16(0);
+
+        let encoded = encode_host_bytecode(&lam, &[]).expect("encode parameterized regex");
+        let (decoded, _) = decode_host_bytecode(&encoded).expect("decode parameterized regex");
+        assert_eq!(*decoded, lam);
+        let Data::Regex(decoded_rx) = &decoded.constants[0] else {
+            panic!("expected Data::Regex constant");
+        };
+        assert_eq!(decoded_rx.params.as_slice(), &["delim".to_string()]);
     }
 }

@@ -78,12 +78,54 @@ impl RegexProgram {
         flags: RegexFlags,
         sym_literal: Option<&str>,
     ) -> Result<Self, RegexCompileError> {
+        Self::compile_full(pattern, flags, sym_literal, &[])
+    }
+
+    /// Parses and compiles a Raku-style regex pattern with declared named rule
+    /// parameters (e.g., `&["delim"]` for `token hclose($delim) { ... $delim ... }`).
+    pub fn compile_with_params(
+        pattern: &str,
+        flags: RegexFlags,
+        params: &[&str],
+    ) -> Result<Self, RegexCompileError> {
+        let owned: Vec<String> = params.iter().map(|p| (*p).to_string()).collect();
+        Self::compile_full(pattern, flags, None, &owned)
+    }
+
+    /// Parses and compiles a Raku-style regex pattern with optional `:sym`
+    /// literal binding and declared named rule parameters.
+    pub fn compile_full(
+        pattern: &str,
+        flags: RegexFlags,
+        sym_literal: Option<&str>,
+        params: &[String],
+    ) -> Result<Self, RegexCompileError> {
+        if params.len() > 32 {
+            return Err(RegexCompileError::new(
+                "Grammar rule declares more than 32 parameters".to_string(),
+            ));
+        }
+        for (i, p) in params.iter().enumerate() {
+            if p.is_empty() || p.len() > 128 {
+                return Err(RegexCompileError::new(format!(
+                    "Invalid grammar rule parameter name `{}`",
+                    p
+                )));
+            }
+            if params[..i].iter().any(|prev| prev == p) {
+                return Err(RegexCompileError::new(format!(
+                    "Duplicate grammar rule parameter `${}`",
+                    p
+                )));
+            }
+        }
         let mut parser = RxParser {
             src: pattern,
             pos: 0,
             flags,
             depth: 0,
             sym_literal,
+            params,
             in_capture_markers: 0,
         };
         let root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
@@ -99,6 +141,7 @@ impl RegexProgram {
             source: pattern.to_string(),
             flags,
             sym_literal: sym_literal.map(str::to_string),
+            params: params.to_vec(),
             root,
         })
     }

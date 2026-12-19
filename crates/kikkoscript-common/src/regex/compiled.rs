@@ -126,8 +126,9 @@ pub struct CompiledGrammar {
     /// Precomputed `RuleId` for custom `"ws"` rule if defined.
     pub(super) ws_rule: Option<RuleId>,
     /// Precomputed `FirstSet` slices for `RxNode::AltLongest` nodes, keyed by
-    /// the pinned slice pointer address (`branches.as_ptr() as usize`).
-    pub(super) alt_first_sets: BTreeMap<usize, Vec<FirstSet>>,
+    /// `(owner_rule_id, pinned_slice_ptr)` so rules sharing an `Arc<RegexProgram>`
+    /// never overwrite each other's `<*>`-dependent branch sets.
+    pub(super) alt_first_sets: BTreeMap<(RuleId, usize), Vec<FirstSet>>,
 }
 
 impl CompiledGrammar {
@@ -244,7 +245,7 @@ impl CompiledGrammar {
         }
 
         // Precompute per-branch `FirstSet` tables for every `AltLongest` in the grammar.
-        let mut alt_first_sets: BTreeMap<usize, Vec<FirstSet>> = BTreeMap::new();
+        let mut alt_first_sets: BTreeMap<(RuleId, usize), Vec<FirstSet>> = BTreeMap::new();
         for i in 0..rules.len() {
             collect_alt_first_sets(
                 &rules[i].program.root,
@@ -306,14 +307,26 @@ impl CompiledGrammar {
         &self.rules_map
     }
 
+    /// Returns the declared named parameter list for rule `id` (empty if unparameterized).
+    #[inline]
+    pub fn rule_params(&self, id: RuleId) -> &[String] {
+        self.rules
+            .get(id.0 as usize)
+            .map_or(&[], |r| r.program.params.as_slice())
+    }
+
     #[inline]
     pub(super) fn rule(&self, id: RuleId) -> &CompiledRule {
         &self.rules[id.0 as usize]
     }
 
     #[inline]
-    pub(super) fn alt_branch_first_sets(&self, branches: &[RxNode]) -> Option<&[FirstSet]> {
-        let key = branches.as_ptr() as usize;
+    pub(super) fn alt_branch_first_sets(
+        &self,
+        owner: RuleId,
+        branches: &[RxNode],
+    ) -> Option<&[FirstSet]> {
+        let key = (owner, branches.as_ptr() as usize);
         self.alt_first_sets.get(&key).map(Vec::as_slice)
     }
 
@@ -1066,13 +1079,13 @@ fn collect_alt_first_sets(
     name_to_id: &BTreeMap<String, RuleId>,
     ws_rule: Option<RuleId>,
     rule_first: &[FirstSet],
-    out: &mut BTreeMap<usize, Vec<FirstSet>>,
+    out: &mut BTreeMap<(RuleId, usize), Vec<FirstSet>>,
     step_budget: &mut usize,
 ) -> Result<(), RegexRuntimeError> {
     tick_budget(step_budget)?;
     match node {
         RxNode::AltLongest(branches) => {
-            let key = branches.as_ptr() as usize;
+            let key = (rules[cur_rule_idx].id, branches.as_ptr() as usize);
             let mut bsets = Vec::with_capacity(branches.len());
             for b in branches {
                 bsets.push(compute_node_first_set(
