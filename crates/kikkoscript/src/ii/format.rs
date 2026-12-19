@@ -445,10 +445,9 @@ fn push_multiquote_reindented(
     line_indent: usize,
     budget: &mut FormatBudget,
 ) -> Result<(), IIError> {
+    budget.charge_steps(raw.len().max(1))?;
     if !raw.contains('\n') || has_bare_cr(raw) {
-        budget.charge_bytes(raw.len())?;
-        out.push_str(raw);
-        return Ok(());
+        return push_str_budgeted(out, raw, budget);
     }
     let open_end = qcount;
     let body_end = raw.len().saturating_sub(qcount);
@@ -458,18 +457,14 @@ fn push_multiquote_reindented(
     // line and where every non-empty raw body line starts with `old_indent`, so
     // the re-indented heredoc is guaranteed 100% semantically identical.
     if content_end == body_end {
-        budget.charge_bytes(raw.len())?;
-        out.push_str(raw);
-        return Ok(());
+        return push_str_budgeted(out, raw, budget);
     }
     let body = &raw[content_start..content_end];
     if !body.is_empty() {
         for raw_line in body.split('\n') {
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if !line.is_empty() && !line.starts_with(&old_indent) {
-                budget.charge_bytes(raw.len())?;
-                out.push_str(raw);
-                return Ok(());
+            if !line.is_empty() && !line.starts_with(old_indent) {
+                return push_str_budgeted(out, raw, budget);
             }
         }
     }
@@ -538,6 +533,7 @@ fn needs_space_between(prev: TokKind, next: TokKind) -> bool {
 #[inline]
 fn push_str_budgeted(out: &mut String, s: &str, budget: &mut FormatBudget) -> Result<(), IIError> {
     budget.charge_bytes(s.len())?;
+    budget.charge_steps(s.len().max(1))?;
     out.push_str(s);
     Ok(())
 }
@@ -552,6 +548,7 @@ fn push_spaces_budgeted(
         return Ok(());
     }
     budget.charge_bytes(cols)?;
+    budget.charge_steps(cols)?;
     for _ in 0..cols {
         out.push(' ');
     }
@@ -718,6 +715,8 @@ pub(crate) fn format_ii_bounded(
         out.pop();
     }
 
-    let total_steps = budget.steps.max(out.len());
-    Ok((out, total_steps))
+    if out.len() > budget.steps {
+        budget.charge_steps(out.len() - budget.steps)?;
+    }
+    Ok((out, budget.steps))
 }

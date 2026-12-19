@@ -90,6 +90,10 @@ pub(super) struct GoalFail {
 
 pub(super) struct Matcher<'a> {
     pub(super) input: &'a str,
+    /// Exclusive upper byte bound for character consumption (`input.len()`
+    /// normally, or `pos` inside `<?after ...>` lookbehind so consumption never
+    /// crosses `pos` while anchors still observe the full `input`).
+    pub(super) match_end: usize,
     pub(super) grammar: &'a BTreeMap<String, Arc<RegexProgram>>,
     pub(super) flags: RegexFlags,
     pub(super) step_budget: &'a mut usize,
@@ -141,6 +145,7 @@ impl<'a> Matcher<'a> {
     ) -> Self {
         Matcher {
             input,
+            match_end: input.len(),
             grammar,
             flags,
             step_budget,
@@ -592,8 +597,17 @@ impl<'a> Matcher<'a> {
 
 
     #[inline]
+    pub(super) fn rest_at(&self, pos: usize) -> &'a str {
+        if pos >= self.match_end {
+            ""
+        } else {
+            &self.input[pos..self.match_end]
+        }
+    }
+
+    #[inline]
     pub(super) fn match_literal(&mut self, lit: &str, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
-        let rest = &self.input[pos..];
+        let rest = self.rest_at(pos);
         if !self.flags.ignore_case {
             if rest.len() < lit.len() {
                 return Ok(None);
@@ -736,7 +750,7 @@ impl<'a> Matcher<'a> {
         }
         let mut cur = pos;
         let mut scanned = 0usize;
-        for ch in input[cur..].chars() {
+        for ch in self.rest_at(cur).chars() {
             if is_ws_char(ch, ascii) {
                 cur += ch.len_utf8();
                 scanned += 1;
@@ -755,12 +769,12 @@ impl<'a> Matcher<'a> {
         cls: BuiltinClass,
         pos: usize,
     ) -> Result<Option<usize>, RegexRuntimeError> {
-        let input = self.input;
+        let rest = self.rest_at(pos);
         let ascii = self.flags.ascii;
         match cls {
             BuiltinClass::Ws => self.match_default_ws(pos),
             BuiltinClass::Ident => {
-                let mut chars = input[pos..].chars();
+                let mut chars = rest.chars();
                 let Some(first) = chars.next() else {
                     return Ok(None);
                 };
@@ -788,7 +802,7 @@ impl<'a> Matcher<'a> {
                 Ok(Some(cur))
             }
             other => {
-                let Some(ch) = input[pos..].chars().next() else {
+                let Some(ch) = rest.chars().next() else {
                     return Ok(None);
                 };
                 if other.matches_char(ch, self.flags.ignore_case, ascii) {

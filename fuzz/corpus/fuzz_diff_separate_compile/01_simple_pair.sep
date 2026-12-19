@@ -1,0 +1,4 @@
+@pub { base }
+base = 10
+use a.{ base }
+base + 5

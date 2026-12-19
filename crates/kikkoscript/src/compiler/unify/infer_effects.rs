@@ -66,28 +66,31 @@ impl Unifier {
             for (sym, ty) in bound {
                 self.scopes.env.insert(sym, Scheme::mono(ty));
             }
-            let mut narrowed = Vec::new();
-            if let Some(guard) = &arm.guard {
-                let g_ty = self.infer(guard, eff)?;
-                self.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                narrowed = self.apply_guard_narrowing_for_arm(guard)?;
-            }
-            let arm_res: Result<(), Syntax> = if let Some(exp) = expected {
-                self.check_expr(&arm.body, exp, eff)
-            } else {
-                (|| {
-                    let body_ty = self.infer(&arm.body, eff)?;
-                    let joined = match result_ty.take() {
-                        Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
-                        None => body_ty,
-                    };
-                    result_ty = Some(joined);
-                    Ok(())
-                })()
-            };
-            for (sym, old) in narrowed.into_iter().rev() {
-                self.scopes.env.insert(sym, old);
-            }
+            let arm_res: Result<(), Syntax> = self.with_decl_scope(|u| {
+                let mut narrowed = Vec::new();
+                if let Some(guard) = &arm.guard {
+                    let g_ty = u.infer(guard, eff)?;
+                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    narrowed = u.apply_guard_narrowing_for_arm(guard)?;
+                }
+                let body_res = (|| -> Result<(), Syntax> {
+                    if let Some(exp) = expected {
+                        u.check_expr(&arm.body, exp, eff)
+                    } else {
+                        let body_ty = u.infer(&arm.body, eff)?;
+                        let joined = match result_ty.take() {
+                            Some(prev) => u.join_effect_types(&prev, &body_ty, &arm.body.span)?,
+                            None => body_ty,
+                        };
+                        result_ty = Some(joined);
+                        Ok(())
+                    }
+                })();
+                for (sym, old) in narrowed.into_iter().rev() {
+                    u.scopes.env.insert(sym, old);
+                }
+                body_res
+            });
             arm_res?;
         }
 
@@ -113,13 +116,13 @@ impl Unifier {
         expected: Option<&Ty>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let mut body_ty = match expected {
+        let mut body_ty = self.with_decl_scope(|u| match expected {
             Some(exp) => {
-                self.check_expr(&sr.body, exp, eff)?;
-                exp.clone()
+                u.check_expr(&sr.body, exp, eff)?;
+                Ok(exp.clone())
             }
-            None => self.infer(&sr.body, eff)?,
-        };
+            None => u.infer(&sr.body, eff),
+        })?;
         for arm in &sr.arms {
             let arg_ty = self.fresh_ty_var(VarKind::Any);
             let mut bound = Vec::new();
@@ -128,10 +131,10 @@ impl Unifier {
             for (sym, ty) in bound {
                 saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
             }
-            let arm_res = match expected {
-                Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
-                None => self.infer(&arm.body, eff),
-            };
+            let arm_res = self.with_decl_scope(|u| match expected {
+                Some(exp) => u.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                None => u.infer(&arm.body, eff),
+            });
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
@@ -214,13 +217,13 @@ impl Unifier {
         span: &Span,
     ) -> Result<Ty, Syntax> {
         let body_eff = self.fresh_effect_row();
-        let handle_ret = match expected {
+        let handle_ret = self.with_decl_scope(|u| match expected {
             Some(exp) => {
-                self.check_expr(&sh.body, exp, &body_eff)?;
-                exp.clone()
+                u.check_expr(&sh.body, exp, &body_eff)?;
+                Ok(exp.clone())
             }
-            None => self.infer(&sh.body, &body_eff)?,
-        };
+            None => u.infer(&sh.body, &body_eff),
+        })?;
 
         let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
 
@@ -496,25 +499,25 @@ impl Unifier {
                 ));
             }
 
-            let arm_res = (|| -> Result<(), Syntax> {
+            let arm_res = self.with_decl_scope(|u| -> Result<(), Syntax> {
                 let mut narrowed = Vec::new();
                 if let Some(guard) = &arm.guard {
-                    let g_ty = self.infer(guard, outer_eff)?;
-                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                    narrowed = self.apply_guard_narrowing_for_arm(guard)?;
+                    let g_ty = u.infer(guard, outer_eff)?;
+                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    narrowed = u.apply_guard_narrowing_for_arm(guard)?;
                 }
                 let res = match expected {
-                    Some(exp) => self.check_expr(&arm.body, exp, outer_eff),
+                    Some(exp) => u.check_expr(&arm.body, exp, outer_eff),
                     None => {
-                        let arm_ty = self.infer(&arm.body, outer_eff)?;
-                        self.unify(&handle_ret, &arm_ty, &arm.body.span)
+                        let arm_ty = u.infer(&arm.body, outer_eff)?;
+                        u.unify(&handle_ret, &arm_ty, &arm.body.span)
                     }
                 };
                 for (sym, old) in narrowed.into_iter().rev() {
-                    self.scopes.env.insert(sym, old);
+                    u.scopes.env.insert(sym, old);
                 }
                 res
-            })();
+            });
 
             if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
                 match prev_schemes {

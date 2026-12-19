@@ -9,7 +9,7 @@ use kikkoscript::{
     common::{bytecode::MAX_BYTECODE_BYTES, sha256::Sha256},
     ii::{self, IIValue},
     kernel::{Exec, ExecInteractive, ExecProc, ExecShell, ProcError, ProcOutput},
-    Data, Edition, Host, HostBytecode, HostError, ModuleCache, Source,
+    Data, Edition, Host, HostBytecode, HostError, ModuleCache,
 };
 
 use crate::{
@@ -91,33 +91,51 @@ impl BuildCapabilities {
     }
 
     /// Merges optional `[build]` manifest defaults with explicit CLI flags.
+    ///
+    /// Security: untrusted `Umibudo.toml` `[build]` tables NEVER silently
+    /// escalate capabilities (`profile = "script"`, `allow-shell`, `allow-exec`,
+    /// `allow-env`, `allow-tcp`, `allow-mktemp = true`, or `allow-clock = true`
+    /// over `pure`) unless the user explicitly passes `--trust-manifest-caps`
+    /// on the CLI (and never when `--profile pure` / `--profile sandbox` is set).
     pub fn resolve(
         manifest_cfg: Option<&BuildProfileConfig>,
         opts: &BuildOpts,
     ) -> Result<Self, String> {
+        let cli_forced_pure = opts.profile == Some(BuildProfile::Pure);
+        let trust_manifest = opts.trust_manifest_caps && !cli_forced_pure;
+
+        let manifest_profile = match manifest_cfg.and_then(|c| c.profile.as_deref()) {
+            Some("pure") | Some("sandbox") => Some(BuildProfile::Pure),
+            Some("cli") => Some(BuildProfile::Cli),
+            Some("script") => Some(BuildProfile::Script),
+            None => None,
+            Some(other) => {
+                return Err(format!(
+                    "Unknown `[build].profile` `{}` (expected `pure`, `sandbox`, `cli`, or `script`)",
+                    other
+                ));
+            }
+        };
+
         let profile = match opts.profile {
             Some(p) => p,
-            None => match manifest_cfg.and_then(|c| c.profile.as_deref()) {
-                Some("pure") | Some("sandbox") => BuildProfile::Pure,
-                Some("cli") | None => BuildProfile::Cli,
-                Some("script") => BuildProfile::Script,
-                Some(other) => {
-                    return Err(format!(
-                        "Unknown `[build].profile` `{}` (expected `pure`, `sandbox`, `cli`, or `script`)",
-                        other
-                    ));
-                }
+            None => match manifest_profile {
+                Some(BuildProfile::Pure) => BuildProfile::Pure,
+                Some(BuildProfile::Script) if trust_manifest => BuildProfile::Script,
+                // Without explicit `--trust-manifest-caps`, never silently escalate
+                // to `script` (which grants `mktemp`); stay at least-privilege `cli`.
+                Some(BuildProfile::Script) | Some(BuildProfile::Cli) | None => BuildProfile::Cli,
             },
         };
 
         let mut caps = Self::for_profile(profile);
-        let cli_forced_pure = opts.profile == Some(BuildProfile::Pure);
 
         if let Some(cfg) = manifest_cfg {
-            // When the caller explicitly passes `--profile pure` / `--profile sandbox`
-            // on the CLI, never inherit ambient capability grants from an untrusted
-            // package's `[build]` table; only inherit strictly tighter budgets.
-            if !cli_forced_pure {
+            // Only inherit privileged capability grants from `Umibudo.toml`
+            // `[build]` when explicitly opted in via `--trust-manifest-caps`
+            // (and never under `--profile pure`). Narrowing grants (`false`)
+            // and tighter resource budgets are always honored.
+            if trust_manifest {
                 caps.allow_exec.extend(cfg.allow_exec.iter().cloned());
                 caps.allow_env.extend(cfg.allow_env.iter().cloned());
                 for raw in &cfg.allow_tcp {
@@ -132,16 +150,23 @@ impl BuildCapabilities {
                 if let Some(v) = cfg.allow_shell {
                     caps.allow_shell = v;
                 }
+            } else {
+                if cfg.allow_clock == Some(false) {
+                    caps.allow_clock = false;
+                }
+                if cfg.allow_mktemp == Some(false) {
+                    caps.allow_mktemp = false;
+                }
             }
             if let Some(v) = cfg.step_budget {
                 caps.step_budget = Some(match caps.step_budget {
-                    Some(existing) if cli_forced_pure => existing.min(v),
+                    Some(existing) if profile == BuildProfile::Pure => existing.min(v),
                     _ => v,
                 });
             }
             if let Some(v) = cfg.memory_budget {
                 caps.memory_budget = Some(match caps.memory_budget {
-                    Some(existing) if cli_forced_pure => existing.min(v),
+                    Some(existing) if profile == BuildProfile::Pure => existing.min(v),
                     _ => v,
                 });
             }
@@ -726,11 +751,9 @@ fn base_exe_len(exe_path: &Path) -> io::Result<u64> {
 }
 
 fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabilities), String> {
-    if !opts.path.exists() {
-        return Err(format!("Path '{}' does not exist", opts.path.display()));
-    }
+    let is_file = crate::manifest::classify_cli_target_path(&opts.path)?;
     let typecheck = !opts.no_typecheck;
-    if opts.path.is_file() {
+    if is_file {
         if opts.package.is_some() || opts.bin.is_some() || opts.example.is_some() {
             return Err(
                 "`-p` / `--bin` / `--example` can only be used when building an Umibudo package or workspace"
@@ -742,8 +765,7 @@ fn compile_target(opts: &BuildOpts) -> Result<(HostBytecode, String, BuildCapabi
         let host = Host::new()
             .with_typecheck(typecheck)
             .with_macros(allow_macros);
-        let source = Source::path(&opts.path)
-            .map_err(|e| format!("Unable to read '{}': {}", opts.path.display(), e))?;
+        let source = crate::manifest::read_source_nofollow_bounded(&opts.path)?;
         let bc = host.compile_bytecode(source).map_err(|e| e.to_string())?;
         let stem = opts
             .path

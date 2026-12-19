@@ -26,6 +26,278 @@ pub fn strip_trailing_slashes(path: &Path) -> PathBuf {
     }
 }
 
+/// Opens `path` without following leaf symlinks (`O_NOFOLLOW | O_NONBLOCK` on
+/// Unix), verifies the opened descriptor is a regular file via `fstat`, and
+/// reads at most `max_bytes` bytes (preventing symlink/FIFO TOCTOU and OOM).
+pub fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let clean = strip_trailing_slashes(path);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let o_nofollow = platform_o_nofollow().ok_or_else(|| {
+            format!(
+                "Security error: unsupported Unix platform for `O_NOFOLLOW` reading `{}`",
+                clean.display()
+            )
+        })?;
+        let o_nonblock = platform_o_nonblock().ok_or_else(|| {
+            format!(
+                "Security error: unsupported Unix platform for `O_NONBLOCK` reading `{}`",
+                clean.display()
+            )
+        })?;
+        opts.custom_flags(o_nofollow | o_nonblock);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(&clean)
+            .map_err(|e| format!("Could not inspect `{}`: {}", clean.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: symlink `{}` is forbidden",
+                clean.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing to read `{}` because it is not a regular file",
+                clean.display()
+            ));
+        }
+    }
+    let file = opts.open(&clean).map_err(|e| {
+        if fs::symlink_metadata(&clean).is_ok_and(|m| m.file_type().is_symlink()) {
+            format!(
+                "Security error: symlink `{}` is forbidden",
+                clean.display()
+            )
+        } else {
+            format!("Could not open `{}`: {}", clean.display(), e)
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect `{}`: {}", clean.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Refusing to read `{}` because it is a symlink or non-regular file",
+            clean.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "File `{}` exceeds maximum size limit ({} > {} bytes)",
+            clean.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(64 * 1024));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read `{}`: {}", clean.display(), e))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "File `{}` exceeded maximum size limit ({} bytes)",
+            clean.display(),
+            max_bytes
+        ));
+    }
+    Ok(buf)
+}
+
+/// Maximum size of a single `.kk`, `.ii`, or `.md` source file read by CLI commands (16 MiB).
+pub const MAX_SOURCE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// UTF-8 wrapper around [`read_regular_nofollow_bounded`].
+pub fn read_regular_utf8_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let raw = read_regular_nofollow_bounded(path, max_bytes)?;
+    String::from_utf8(raw).map_err(|_| format!("File `{}` is not valid UTF-8", path.display()))
+}
+
+/// Reads a regular UTF-8 KikkoScript source file without following symlinks
+/// or blocking on FIFOs and wraps it in a named [`kikkoscript::common::Source`].
+pub fn read_source_nofollow_bounded(
+    path: &Path,
+) -> Result<std::sync::Arc<kikkoscript::common::Source>, String> {
+    let contents = read_regular_utf8_nofollow_bounded(path, MAX_SOURCE_FILE_BYTES)?;
+    Ok(kikkoscript::common::Source::named(
+        &contents,
+        &path.display().to_string(),
+    ))
+}
+
+/// Classifies a CLI target path via `symlink_metadata`, refusing symlinks and
+/// non-regular/non-directory special files (FIFOs, sockets, devices) before
+/// single-file vs package-directory dispatch.
+///
+/// Returns `Ok(true)` for a regular file and `Ok(false)` for a directory.
+pub fn classify_cli_target_path(path: &Path) -> Result<bool, String> {
+    let clean = strip_trailing_slashes(path);
+    let meta = fs::symlink_metadata(&clean)
+        .map_err(|_| format!("Path '{}' does not exist", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Security error: refusing symlink target '{}'",
+            path.display()
+        ));
+    }
+    if meta.is_file() {
+        Ok(true)
+    } else if meta.is_dir() {
+        Ok(false)
+    } else {
+        Err(format!(
+            "Security error: refusing non-regular, non-directory path '{}'",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn platform_o_nofollow() -> Option<i32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        Some(0x0000_8000)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )
+    ))]
+    {
+        Some(0x0002_0000)
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn platform_o_nonblock() -> Option<i32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        Some(0x0000_0800)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        Some(0x0000_0080)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+    {
+        Some(0x0000_4000)
+    }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    ))]
+    {
+        Some(0x0004)
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "loongarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "macos"
+    )))]
+    {
+        None
+    }
+}
+
 /// Atomically writes `bytes` to `dest` via an `O_CREAT | O_EXCL` (`create_new`)
 /// sibling temporary file + `rename`, refusing symlinks on `dest` and its parent.
 pub fn write_bytes_atomic_excl(
@@ -521,39 +793,18 @@ impl Manifest {
     }
 
     /// Reads and validates the `Umibudo.toml` directly inside `dir` (no upward
-    /// walk), refusing symlinks and oversized files.
+    /// walk), atomically refusing symlinks, FIFOs, and oversized files.
     pub fn load_from_dir(dir: &Path) -> Result<Manifest, String> {
         let path = dir.join(MANIFEST);
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|_| format!("The manifest file could not be found in '{}'", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(format!(
-                "Refusing to read `{}` because it is a symlink or non-regular file",
-                path.display()
-            ));
-        }
-        if meta.len() > MAX_MANIFEST_BYTES as u64 {
-            return Err(format!(
-                "Manifest `{}` exceeds maximum size limit ({} bytes)",
-                path.display(),
-                MAX_MANIFEST_BYTES
-            ));
-        }
-        let file = fs::File::open(&path)
-            .map_err(|e| format!("The manifest file could not be read: {}", e))?;
-        let mut raw = Vec::new();
-        file.take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("The manifest file could not be read: {}", e))?;
-        if raw.len() > MAX_MANIFEST_BYTES {
-            return Err(format!(
-                "Manifest `{}` exceeds maximum size limit ({} bytes)",
-                path.display(),
-                MAX_MANIFEST_BYTES
-            ));
-        }
-        let source = String::from_utf8(raw)
-            .map_err(|_| format!("Manifest `{}` is not valid UTF-8", path.display()))?;
+        let source = read_regular_utf8_nofollow_bounded(&path, MAX_MANIFEST_BYTES).map_err(
+            |err| {
+                if fs::symlink_metadata(&path).is_err() {
+                    format!("The manifest file could not be found in '{}'", dir.display())
+                } else {
+                    err
+                }
+            },
+        )?;
         let manifest = Manifest::parse(&source)?;
         manifest.validate()?;
         Ok(manifest)

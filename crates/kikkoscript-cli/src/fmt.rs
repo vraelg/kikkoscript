@@ -94,8 +94,11 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
     let mut changed_count = 0usize;
 
     for file in &files {
-        let original = fs::read_to_string(file)
-            .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
+        let original = crate::manifest::read_regular_utf8_nofollow_bounded(
+            file,
+            crate::manifest::MAX_SOURCE_FILE_BYTES,
+        )
+        .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
         let is_ii = file.extension().and_then(|e| e.to_str()) == Some("ii");
         let formatted = if is_ii {
             kikkoscript::ii::format(&original)
@@ -109,7 +112,7 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
             if check {
                 unformatted.push(file.display().to_string());
             } else {
-                fs::write(file, &formatted)
+                crate::manifest::write_bytes_atomic_excl(file, formatted.as_bytes(), false)
                     .map_err(|e| format!("Could not write '{}': {}", file.display(), e))?;
                 println!("formatted {}", file.display());
                 changed_count += 1;

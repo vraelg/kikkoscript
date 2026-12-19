@@ -182,6 +182,23 @@ impl Unifier {
 
     /// Hybrid B `if` inference with flow-sensitive occurrence typing on
     /// `is-* x`, `not (is-* x)`, `and (is-* x) cond2`, and singleton `x == lit` /
+    /// Evaluates a conditional branch (`if` / `match` arm) inside a lexical
+    /// declaration scope so local `trait`/`impl`/`type`/`effect` declarations
+    /// inside one branch never leak into sibling branches or outer scopes.
+    fn infer_or_check_scoped_branch(
+        &mut self,
+        expr: &Spanned<SST>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        in_inter: bool,
+    ) -> Result<Ty, Syntax> {
+        self.with_decl_scope(|u| match expected {
+            Some(exp) => u.check_expr(expr, exp, eff).map(|()| exp.clone()),
+            None if in_inter => u.refine_expr_ty_shallow(expr, eff),
+            None => u.infer(expr, eff),
+        })
+    }
+
     /// `x != lit` guards, plus dead-branch skipping inside Castagna intersection arms.
     pub(in crate::compiler::unify) fn infer_if_hybrid(
         &mut self,
@@ -234,10 +251,7 @@ impl Unifier {
                                 .as_mut()
                                 .map(|c| c.active_input.replace(then_ty_sym.clone()));
                             self.scopes.env.insert(sym, Scheme::mono(then_ty_sym));
-                            let res = match expected {
-                                Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
-                                None => self.infer(then_b, eff),
-                            };
+                            let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
                             self.scopes.env.insert(sym, orig_scheme.clone());
                             if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                                 ctx.active_input = old;
@@ -252,10 +266,7 @@ impl Unifier {
                                 .as_mut()
                                 .map(|c| c.active_input.replace(else_ty_sym.clone()));
                             self.scopes.env.insert(sym, Scheme::mono(else_ty_sym));
-                            let res = match expected {
-                                Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
-                                None => self.infer(else_b, eff),
-                            };
+                            let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
                             self.scopes.env.insert(sym, orig_scheme);
                             if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                                 ctx.active_input = old;
@@ -309,12 +320,7 @@ impl Unifier {
                                     c.active_input.replace(then_sym_ty.clone())
                                 });
                                 self.scopes.env.insert(g.sym, Scheme::mono(then_sym_ty));
-                                let res = match expected {
-                                    Some(exp) => {
-                                        self.check_expr(then_b, exp, eff).map(|()| exp.clone())
-                                    }
-                                    None => self.infer(then_b, eff),
-                                };
+                                let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
                                 self.scopes.env.insert(g.sym, orig_scheme.clone());
                                 if let (Some(ctx), Some(old)) =
                                     (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
@@ -329,12 +335,7 @@ impl Unifier {
                                     c.active_input.replace(else_sym_ty.clone())
                                 });
                                 self.scopes.env.insert(g.sym, Scheme::mono(else_sym_ty));
-                                let res = match expected {
-                                    Some(exp) => {
-                                        self.check_expr(else_b, exp, eff).map(|()| exp.clone())
-                                    }
-                                    None => self.infer(else_b, eff),
-                                };
+                                let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
                                 self.scopes.env.insert(g.sym, orig_scheme);
                                 if let (Some(ctx), Some(old)) =
                                     (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
@@ -373,10 +374,7 @@ impl Unifier {
                     }
                 }
             }
-            let then_res = match expected {
-                Some(exp) => self.check_expr(then_b, exp, eff).map(|()| exp.clone()),
-                None => self.infer(then_b, eff),
-            };
+            let then_res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
             for (sym, old) in saved_then.into_iter().rev() {
                 self.scopes.env.insert(sym, old);
             }
@@ -387,10 +385,7 @@ impl Unifier {
                     saved_else = Some(prev);
                 }
             }
-            let else_res = match expected {
-                Some(exp) => self.check_expr(else_b, exp, eff).map(|()| exp.clone()),
-                None => self.infer(else_b, eff),
-            };
+            let else_res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
             if let Some((sym, old)) = saved_else {
                 self.scopes.env.insert(sym, old);
             }
@@ -404,12 +399,12 @@ impl Unifier {
         }
 
         if let Some(exp) = expected {
-            self.check_expr(then_b, exp, eff)?;
-            self.check_expr(else_b, exp, eff)?;
+            self.with_decl_scope(|u| u.check_expr(then_b, exp, eff))?;
+            self.with_decl_scope(|u| u.check_expr(else_b, exp, eff))?;
             Ok(exp.clone())
         } else {
-            let then_ty = self.infer(then_b, eff)?;
-            let else_ty = self.infer(else_b, eff)?;
+            let then_ty = self.with_decl_scope(|u| u.infer(then_b, eff))?;
+            let else_ty = self.with_decl_scope(|u| u.infer(else_b, eff))?;
             self.join_effect_types(&then_ty, &else_ty, span).map_err(|err| {
                 let t_res = self.resolve_ty(&then_ty);
                 let e_res = self.resolve_ty(&else_ty);
@@ -489,18 +484,13 @@ impl Unifier {
                         // `infer_if_hybrid`, then bind `sym` to `cur_matched` for the body.
                         let orig_for_guard = Ty::union(remaining.clone());
                         let prev = self.scopes.env.insert(*sym, Scheme::mono(orig_for_guard));
-                        let g_res = self
-                            .infer(guard, eff)
-                            .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
-                        let body_res = g_res.and_then(|()| {
-                            self.scopes.env
+                        let body_res = self.with_decl_scope(|u| {
+                            let g_ty = u.infer(guard, eff)?;
+                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                            u.scopes
+                                .env
                                 .insert(*sym, Scheme::mono(Ty::union(cur_matched.clone())));
-                            match expected {
-                                Some(exp) => {
-                                    self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
-                                }
-                                None => self.infer(&arm.body, eff),
-                            }
+                            u.infer_or_check_scoped_branch(&arm.body, expected, eff, false)
                         });
                         match prev {
                             Some(old) => {
@@ -543,13 +533,8 @@ impl Unifier {
             if arm.guard.is_none() {
                 match &arm.pattern.item {
                     Pattern::Wildcard => {
-                        let body_ty = match expected {
-                            Some(exp) => {
-                                self.check_expr(&arm.body, exp, eff)?;
-                                exp.clone()
-                            }
-                            None => self.infer(&arm.body, eff)?,
-                        };
+                        let body_ty =
+                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, false)?;
                         if expected.is_none() {
                             result_ty = Some(match result_ty.take() {
                                 Some(prev) => {
@@ -566,10 +551,8 @@ impl Unifier {
                     Pattern::Symbol(sym) => {
                         let cur_ty = Ty::union(remaining.clone());
                         let prev = self.scopes.env.insert(*sym, Scheme::mono(cur_ty));
-                        let body_res = match expected {
-                            Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
-                            None => self.infer(&arm.body, eff),
-                        };
+                        let body_res =
+                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, false);
                         match prev {
                             Some(old) => {
                                 self.scopes.env.insert(*sym, old);
@@ -626,19 +609,19 @@ impl Unifier {
             for (sym, ty) in bound {
                 saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
             }
-            let arm_res = (|| -> Result<Ty, Syntax> {
+            let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
                 if let Some(guard) = &arm.guard {
-                    let g_ty = self.infer(guard, eff)?;
-                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    let g_ty = u.infer(guard, eff)?;
+                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                 }
                 match expected {
                     Some(exp) => {
-                        self.check_expr(&arm.body, exp, eff)?;
+                        u.check_expr(&arm.body, exp, eff)?;
                         Ok(exp.clone())
                     }
-                    None => self.infer(&arm.body, eff),
+                    None => u.infer(&arm.body, eff),
                 }
-            })();
+            });
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
@@ -982,27 +965,21 @@ impl Unifier {
                             ));
                         }
                         let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
-                        let g_res = self
-                            .infer(guard, eff)
-                            .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
-                        let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                            c.active_input.replace(matched.clone())
-                        });
-                        let body_res = g_res.and_then(|()| {
-                            self.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
-                            match expected {
-                                Some(exp) => {
-                                    self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
-                                }
-                                None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                                None => self.infer(&arm.body, eff),
+                        let body_res = self.with_decl_scope(|u| {
+                            let g_ty = u.infer(guard, eff)?;
+                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                            let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
+                                c.active_input.replace(matched.clone())
+                            });
+                            u.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
+                            let res = u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
+                            if let (Some(ctx), Some(old)) =
+                                (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+                            {
+                                ctx.active_input = old;
                             }
+                            res
                         });
-                        if let (Some(ctx), Some(old)) =
-                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                        {
-                            ctx.active_input = old;
-                        }
                         match prev {
                             Some(old) => {
                                 self.scopes.env.insert(*sym, old);
@@ -1049,27 +1026,21 @@ impl Unifier {
                             ));
                         }
                         let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
-                        let g_res = self
-                            .infer(guard, eff)
-                            .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
-                        let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                            c.active_input.replace(matched.clone())
-                        });
-                        let body_res = g_res.and_then(|()| {
-                            self.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
-                            match expected {
-                                Some(exp) => {
-                                    self.check_expr(&arm.body, exp, eff).map(|()| exp.clone())
-                                }
-                                None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                                None => self.infer(&arm.body, eff),
+                        let body_res = self.with_decl_scope(|u| {
+                            let g_ty = u.infer(guard, eff)?;
+                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                            let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
+                                c.active_input.replace(matched.clone())
+                            });
+                            u.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
+                            let res = u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
+                            if let (Some(ctx), Some(old)) =
+                                (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+                            {
+                                ctx.active_input = old;
                             }
+                            res
                         });
-                        if let (Some(ctx), Some(old)) =
-                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                        {
-                            ctx.active_input = old;
-                        }
                         match prev {
                             Some(old) => {
                                 self.scopes.env.insert(*sym, old);
@@ -1107,11 +1078,8 @@ impl Unifier {
                                 c.catchall_pat_span.replace(arm.pattern.span.clone()),
                             )
                         });
-                        let body_res = match expected {
-                            Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
-                            None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                            None => self.infer(&arm.body, eff),
-                        };
+                        let body_res =
+                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
                         if let (Some(ctx), Some((old_inp, old_pat))) =
                             (self.trackers.intersection_arm_ctx.as_mut(), prev_state)
                         {
@@ -1142,11 +1110,8 @@ impl Unifier {
                                 c.catchall_pat_span.replace(arm.pattern.span.clone()),
                             )
                         });
-                        let body_res = match expected {
-                            Some(exp) => self.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
-                            None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                            None => self.infer(&arm.body, eff),
-                        };
+                        let body_res =
+                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
                         if let (Some(ctx), Some((old_inp, old_pat))) =
                             (self.trackers.intersection_arm_ctx.as_mut(), prev_state)
                         {
@@ -1199,20 +1164,20 @@ impl Unifier {
                 let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                     c.active_input.replace(matched.clone())
                 });
-                let arm_res = (|| -> Result<Ty, Syntax> {
+                let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
                     if let Some(guard) = &arm.guard {
-                        let g_ty = self.infer(guard, eff)?;
-                        self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                        let g_ty = u.infer(guard, eff)?;
+                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                     }
                     match expected {
                         Some(exp) => {
-                            self.check_expr(&arm.body, exp, eff)?;
+                            u.check_expr(&arm.body, exp, eff)?;
                             Ok(exp.clone())
                         }
-                        None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                        None => self.infer(&arm.body, eff),
+                        None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
+                        None => u.infer(&arm.body, eff),
                     }
-                })();
+                });
                 if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                     ctx.active_input = old;
                 }
@@ -1263,20 +1228,20 @@ impl Unifier {
                     let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                         c.active_input.replace(matched.clone())
                     });
-                    let arm_res = (|| -> Result<Ty, Syntax> {
+                    let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
                         if let Some(guard) = &arm.guard {
-                            let g_ty = self.infer(guard, eff)?;
-                            self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                            let g_ty = u.infer(guard, eff)?;
+                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                         }
                         match expected {
                             Some(exp) => {
-                                self.check_expr(&arm.body, exp, eff)?;
+                                u.check_expr(&arm.body, exp, eff)?;
                                 Ok(exp.clone())
                             }
-                            None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                            None => self.infer(&arm.body, eff),
+                            None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
+                            None => u.infer(&arm.body, eff),
                         }
-                    })();
+                    });
                     if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                         ctx.active_input = old;
                     }
@@ -1340,20 +1305,20 @@ impl Unifier {
             let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                 c.active_input.replace(target_ty.clone())
             });
-            let arm_res = (|| -> Result<Ty, Syntax> {
+            let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
                 if let Some(guard) = &arm.guard {
-                    let g_ty = self.infer(guard, eff)?;
-                    self.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    let g_ty = u.infer(guard, eff)?;
+                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                 }
                 match expected {
                     Some(exp) => {
-                        self.check_expr(&arm.body, exp, eff)?;
+                        u.check_expr(&arm.body, exp, eff)?;
                         Ok(exp.clone())
                     }
-                    None if in_inter => self.refine_expr_ty_shallow(&arm.body, eff),
-                    None => self.infer(&arm.body, eff),
+                    None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
+                    None => u.infer(&arm.body, eff),
                 }
-            })();
+            });
             if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                 ctx.active_input = old;
             }

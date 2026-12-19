@@ -298,12 +298,9 @@ pub fn run_with_streams<'a>(
         host = host.with_tcp_host_port_allowlist(opts.allow_tcp.iter().cloned());
     }
 
-    if !opts.path.exists() {
-        return Err(format!("Path '{}' does not exist", opts.path.display()));
-    }
-
+    let is_file = crate::manifest::classify_cli_target_path(&opts.path)?;
     let allow_fetch = !opts.sandbox && !opts.forbid_net && !opts.offline;
-    let eval_res = if opts.path.is_file() {
+    let eval_res = if is_file {
         if opts.package.is_some() || opts.bin.is_some() || opts.example.is_some() {
             return Err(
                 "`-p` / `--bin` / `--example` can only be used when running an Umibudo package or workspace"
@@ -315,26 +312,13 @@ pub fn run_with_streams<'a>(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("kkb"));
-        let mut head = [0u8; 4];
-        let has_magic = fs::File::open(&opts.path)
-            .and_then(|mut f| {
-                use std::io::Read as _;
-                f.read_exact(&mut head)
-            })
-            .is_ok()
-            && kikkoscript::common::bytecode::has_bytecode_magic(&head);
+        let raw = crate::manifest::read_regular_nofollow_bounded(
+            &opts.path,
+            kikkoscript::common::bytecode::MAX_BYTECODE_BYTES,
+        )?;
+        let has_magic =
+            raw.len() >= 4 && kikkoscript::common::bytecode::has_bytecode_magic(&raw[..4]);
         if is_kkb_ext || has_magic {
-            let meta = fs::metadata(&opts.path)
-                .map_err(|e| format!("Unable to inspect '{}': {}", opts.path.display(), e))?;
-            if meta.len() > kikkoscript::common::bytecode::MAX_BYTECODE_BYTES as u64 {
-                return Err(format!(
-                    "Bytecode file '{}' exceeds maximum limit of {} bytes",
-                    opts.path.display(),
-                    kikkoscript::common::bytecode::MAX_BYTECODE_BYTES
-                ));
-            }
-            let raw = fs::read(&opts.path)
-                .map_err(|e| format!("Unable to read '{}': {}", opts.path.display(), e))?;
             let bc = if opts.sandbox {
                 kikkoscript::HostBytecode::from_bytes_untrusted(&raw)
                     .map_err(|e| e.to_string())?
@@ -343,7 +327,14 @@ pub fn run_with_streams<'a>(
             };
             host.run_bytecode(bc)
         } else {
-            host.eval_file(&opts.path)
+            let contents = String::from_utf8(raw).map_err(|_| {
+                format!(
+                    "Source file '{}' is not valid UTF-8",
+                    opts.path.display()
+                )
+            })?;
+            let display_path = opts.path.display().to_string();
+            host.eval_source(kikkoscript::common::Source::named(&contents, &display_path))
         }
     } else {
         let ws_ctx = WorkspaceContext::discover(&opts.path)?;

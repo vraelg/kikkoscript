@@ -32,7 +32,9 @@ fn kk_token_strategy() -> impl Strategy<Value = String> {
         Just("\"hi ${x}\"".to_string()),
         Just("/<digit>+/".to_string()),
         Just("'''hi'''".to_string()),
+        Just("\"\"\"\n  hi ${= 1 =}\n  \"\"\"".to_string()),
         Just(":k".to_string()),
+        Just(":ns/k".to_string()),
         Just("(".to_string()),
         Just(")".to_string()),
         Just("{".to_string()),
@@ -42,6 +44,7 @@ fn kk_token_strategy() -> impl Strategy<Value = String> {
         Just("->".to_string()),
         Just("|>".to_string()),
         Just("|?>".to_string()),
+        Just("~~".to_string()),
         Just("#_".to_string()),
         Just("#{".to_string()),
         Just("#:ns{".to_string()),
@@ -49,10 +52,20 @@ fn kk_token_strategy() -> impl Strategy<Value = String> {
         Just("::".to_string()),
         Just("|".to_string()),
         Just("&".to_string()),
+        Just("&&".to_string()),
         Just("+".to_string()),
         Just("-".to_string()),
         Just("~".to_string()),
         Just("++".to_string()),
+        Just("trait".to_string()),
+        Just("impl".to_string()),
+        Just("Arith".to_string()),
+        Just("Accepts".to_string()),
+        Just("sum".to_string()),
+        Just("std.ii".to_string()),
+        Just("std.spec".to_string()),
+        Just("zip-with".to_string()),
+        Just("@pub".to_string()),
         Just("if".to_string()),
         Just("if-let".to_string()),
         Just("when-match".to_string()),
@@ -142,21 +155,38 @@ proptest! {
 
     #[test]
     fn fuzz_smoke_5_regex_and_grammar_never_panic_or_hang(
-        pat in "[a-z0-9()\\[\\]{}<>*+?|^$\\\\:=.,; -]{0,48}",
-        text in "[a-z0-9 _-]{0,48}",
+        flag_bits in 0u8..16u8,
+        pat in "[a-z0-9()\\[\\]{}<>*+?|^$\\\\:=.,;&~' -]{0,48}",
+        text in "[a-z0-9() _-]{0,48}",
     ) {
-        if let Ok(rx) = RegexProgram::compile(&pat, RegexFlags::default()) {
+        let flags = RegexFlags {
+            ignore_case: (flag_bits & 1) != 0,
+            ratchet: (flag_bits & 2) != 0,
+            sigspace: (flag_bits & 4) != 0,
+            ascii: (flag_bits & 8) != 0,
+        };
+        if let Ok(rx) = RegexProgram::compile(&pat, flags) {
             let mut b1 = 10_000usize;
             let _ = rx.find_first(&text, &mut b1);
             let mut b2 = 10_000usize;
             let _ = rx.find_all(&text, &mut b2);
             let mut b3 = 10_000usize;
-            let _ = rx.replace_all_bounded(&text, "$0!", &mut b3, 16 * 1024);
+            let _ = rx.replace_all_bounded(&text, "$0", &mut b3, 16 * 1024);
 
             let mut g = BTreeMap::new();
             g.insert("top".to_string(), Arc::new(rx));
+            if let Ok(sub) = RegexProgram::compile("<alpha>+", flags) {
+                g.insert("sub".to_string(), Arc::new(sub));
+            }
             let mut b4 = 10_000usize;
-            let _ = parse_grammar(&g, "top", &text, &mut b4, true);
+            let traced = parse_grammar(&g, "top", &text, &mut b4, true);
+            let mut b5 = 10_000usize;
+            let untraced = parse_grammar(&g, "top", &text, &mut b5, false);
+            if let (Ok((Some(tn), _)), Ok((Some(un), _))) = (traced, untraced) {
+                prop_assert_eq!(&tn.text, &un.text);
+                prop_assert_eq!(tn.start, un.start);
+                prop_assert_eq!(tn.end, un.end);
+            }
         }
     }
 

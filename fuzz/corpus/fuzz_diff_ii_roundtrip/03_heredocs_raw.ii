@@ -1,0 +1,11 @@
+{
+  :raw 'no ${interp}\n',
+  :dq "hello\n\tworld",
+  :h1 '''
+    alpha
+      beta
+    ''',
+  :h2 """
+    gamma\t1
+    """
+}

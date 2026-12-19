@@ -143,6 +143,10 @@ struct ModuleExports {
     pub traits: ModuleTraitExports,
     pub nested: HashMap<String, ModuleExports>,
     pub is_pure_init: bool,
+    /// `true` exclusively for inline `mod do ... end` blocks without `@pub`
+    /// whose locally declared types/contracts are exposed to the immediately
+    /// enclosing lexical scope upon assignment (`m = mod do ... end`).
+    pub expose_types_to_outer: bool,
 }
 
 /// Per-imported-module substitution context preserving sharing of unquantified
@@ -254,7 +258,30 @@ pub(super) struct TrailMark {
     smartmatch_top_len: usize,
     smartmatch_sites_trail_len: usize,
     closed_eff_cands_len: usize,
+    decl_undo_len: usize,
+    impls_len: usize,
     level: usize,
+}
+
+/// Isolated snapshot of per-site elaboration maps in [`TraitPlan`], used to
+/// keep failed speculative probes and Castagna intersection arms from leaking
+/// or silently overwriting each other's static dispatch sites.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TraitPlanSitesSnapshot {
+    pub method_sites: HashMap<(crate::common::SpanKey, UniqueSymbol), (String, DictExpr)>,
+    pub field_method_sites: HashMap<crate::common::SpanKey, (String, DictExpr)>,
+    pub call_sites: HashMap<(crate::common::SpanKey, UniqueSymbol), Vec<DictExpr>>,
+    pub field_call_sites: HashMap<crate::common::SpanKey, Vec<DictExpr>>,
+    pub fn_dict_params: HashMap<UniqueSymbol, Vec<UniqueSymbol>>,
+    pub impl_info: HashMap<UniqueSymbol, traits::ImplElabInfo>,
+    pub contract_defs: HashMap<UniqueSymbol, traits::ContractKind>,
+    pub contract_ascribe_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_assign_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ctor_arg_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_ctor_fn_sites:
+        HashMap<crate::common::SpanKey, (String, Vec<(String, DictAccess)>)>,
+    pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<(String, DictAccess)>>,
+    pub contract_param_checks: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +417,29 @@ impl Default for EffectCtx {
     }
 }
 
+/// Undo entry restoring lexical declaration tables (`trait_defs`, `type_defs`,
+/// `canonical_type_defs`, `ctor_to_adt`, `effect_aliases`, `effect_tags_by_name`)
+/// when leaving a nested scope or rolling back a speculative trail.
+#[derive(Debug, Clone)]
+enum DeclUndoEntry {
+    TraitDef(String, Option<TraitDef>),
+    TypeDef(String, Option<TypeDef>),
+    CanonicalTypeDef(String, Option<TypeDef>),
+    CtorToAdt(String, Option<String>),
+    EffectAlias(String, Option<Vec<EffectTag>>),
+    EffectTagByName(String, Option<EffectTag>),
+}
+
+/// Checkpoint saved when entering a nested lexical declaration scope.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::compiler::unify) struct DeclScopeMark {
+    undo_len: usize,
+    impls_len: usize,
+    wanted_len: usize,
+    sm_len: usize,
+    prev_scope_id: usize,
+}
+
 /// Lexical value/module/type environments, prelude authentication anchors, and
 /// scoped type-annotation bindings.
 #[derive(Debug, Clone)]
@@ -434,11 +484,24 @@ struct TypeEnv {
     /// opaque sealing and private-type restoration remain exact even when a
     /// module shadows a prelude or outer-scope type name (`Option`, `Result`, etc.).
     local_declared_types_stack: Vec<HashSet<String>>,
+    /// Stack of trait names declared inside each active `mod do ... end` body so
+    /// shadowed or renamed `@pub` traits are exported accurately.
+    local_declared_traits_stack: Vec<HashSet<String>>,
     /// Reverse index from ADT constructor name (`"Leaf"`) to owning ADT (`"Tree"`).
     ctor_to_adt: HashMap<String, String>,
     /// Tracks boundary contracts attached to `mut` bindings so later `x := ...`
     /// mutations enforce the same contract as the initial declaration.
     mut_sym_contracts: HashMap<UniqueSymbol, Vec<(String, DictAccess)>>,
+    /// Active nested lexical declaration scope depth (`0` at program/module root).
+    decl_scope_depth: usize,
+    /// Unique monotonic identifier of the active nested declaration scope (`0` at root).
+    decl_scope_id: usize,
+    /// Counter generating fresh `decl_scope_id`s so sibling nested scopes never
+    /// collide on nominal type provenance.
+    next_decl_scope_id: usize,
+    /// Undo log restoring declaration table mutations upon leaving nested scopes
+    /// or rolling back speculative trails.
+    decl_undo_stack: Vec<DeclUndoEntry>,
 }
 
 /// Static trait/impl tables, wanted constraint stacks, and elaboration plan.
@@ -450,6 +513,10 @@ struct TraitCtx {
     trait_method_syms: HashMap<UniqueSymbol, (String, String)>,
     /// In-scope static `impl` declarations (ordered lexically).
     impl_defs: Vec<ImplDef>,
+    /// Per-module stack capturing `@pub use` re-exported impl dictionaries bound
+    /// to local symbols even when the same-origin impl was already imported into
+    /// `impl_defs` via a prior non-pub `use` or enclosing scope.
+    reexported_impls_stack: Vec<Vec<ImplDef>>,
     /// Local given dictionaries (from constrained `impl`s and `Trait a => ...`).
     given_dicts: Vec<GivenDict>,
     /// Enclosing `impl` blocks allowing zero-allocation direct recursive method calls.
@@ -571,13 +638,19 @@ impl Unifier {
                 module_provenance_prefix: String::from("root"),
                 next_local_mod_id: 0,
                 local_declared_types_stack: Vec::new(),
+                local_declared_traits_stack: Vec::new(),
                 ctor_to_adt: HashMap::new(),
                 mut_sym_contracts: HashMap::new(),
+                decl_scope_depth: 0,
+                decl_scope_id: 0,
+                next_decl_scope_id: 0,
+                decl_undo_stack: Vec::new(),
             },
             traits: TraitCtx {
                 trait_defs: HashMap::new(),
                 trait_method_syms: HashMap::new(),
                 impl_defs: Vec::new(),
+                reexported_impls_stack: Vec::new(),
                 given_dicts: Vec::new(),
                 active_self_impls: Vec::new(),
                 wanted_stack: vec![Vec::new()],
@@ -588,6 +661,385 @@ impl Unifier {
                 trait_plan: TraitPlan::default(),
             },
             trackers: ElaborateTrackers::default(),
+        }
+    }
+
+    #[inline]
+    fn should_record_decl_undo(&self) -> bool {
+        self.scopes.decl_scope_depth > 0 || self.arena.trail_depth > 0
+    }
+
+    /// Records a `trait_defs` insertion with automatic undo when inside a
+    /// nested lexical declaration scope or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_trait_def(
+        &mut self,
+        name: String,
+        def: TraitDef,
+    ) {
+        let prev = self.traits.trait_defs.insert(name.clone(), def);
+        if self.should_record_decl_undo() {
+            self.scopes
+                .decl_undo_stack
+                .push(DeclUndoEntry::TraitDef(name, prev));
+        }
+    }
+
+    /// Records a `type_defs` insertion with automatic undo when inside a nested
+    /// lexical declaration scope or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_type_def(
+        &mut self,
+        name: String,
+        def: TypeDef,
+    ) {
+        let prev = self.scopes.type_defs.insert(name.clone(), def);
+        if self.should_record_decl_undo() {
+            self.scopes
+                .decl_undo_stack
+                .push(DeclUndoEntry::TypeDef(name, prev));
+        }
+    }
+
+    /// Records a `canonical_type_defs` insertion with automatic undo when inside
+    /// a nested lexical declaration scope or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_canonical_type_def(
+        &mut self,
+        qualified_name: String,
+        def: TypeDef,
+    ) {
+        let prev = self
+            .scopes
+            .canonical_type_defs
+            .insert(qualified_name.clone(), def);
+        if self.should_record_decl_undo() {
+            self.scopes
+                .decl_undo_stack
+                .push(DeclUndoEntry::CanonicalTypeDef(qualified_name, prev));
+        }
+    }
+
+    /// Records a `ctor_to_adt` insertion with automatic undo when inside a
+    /// nested lexical declaration scope or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_ctor_to_adt(
+        &mut self,
+        ctor: String,
+        adt: String,
+    ) {
+        let prev = self.scopes.ctor_to_adt.insert(ctor.clone(), adt);
+        if self.should_record_decl_undo() {
+            self.scopes
+                .decl_undo_stack
+                .push(DeclUndoEntry::CtorToAdt(ctor, prev));
+        }
+    }
+
+    /// Records an `effect_aliases` insertion with automatic undo when inside a
+    /// nested lexical declaration scope or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_effect_alias(
+        &mut self,
+        name: String,
+        tags: Vec<EffectTag>,
+    ) {
+        let prev = self.effects.effect_aliases.insert(name.clone(), tags);
+        if self.should_record_decl_undo() {
+            self.scopes
+                .decl_undo_stack
+                .push(DeclUndoEntry::EffectAlias(name, prev));
+        }
+    }
+
+    /// Records an `effect_tags_by_name` insertion with automatic undo when
+    /// inside a nested lexical declaration scope or speculative trail.
+    pub(in crate::compiler::unify) fn insert_scoped_effect_tag_by_name(
+        &mut self,
+        name: String,
+        tag: EffectTag,
+    ) {
+        let prev = self.effects.effect_tags_by_name.insert(name.clone(), tag);
+        if self.should_record_decl_undo() {
+            self.scopes
+                .decl_undo_stack
+                .push(DeclUndoEntry::EffectTagByName(name, prev));
+        }
+    }
+
+    /// Enters a nested lexical declaration scope (`lambda`, non-root block,
+    /// `if` branch, `match` arm, `handle`, `restart`, `defer`) in O(1) with
+    /// zero allocations on the fast path.
+    pub(in crate::compiler::unify) fn push_decl_scope(&mut self) -> DeclScopeMark {
+        self.scopes.decl_scope_depth += 1;
+        let prev_scope_id = self.scopes.decl_scope_id;
+        self.scopes.next_decl_scope_id += 1;
+        self.scopes.decl_scope_id = self.scopes.next_decl_scope_id;
+        DeclScopeMark {
+            undo_len: self.scopes.decl_undo_stack.len(),
+            impls_len: self.traits.impl_defs.len(),
+            wanted_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
+            sm_len: self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+            prev_scope_id,
+        }
+    }
+
+    fn replay_decl_undo_to(&mut self, target_len: usize) {
+        while self.scopes.decl_undo_stack.len() > target_len {
+            if let Some(entry) = self.scopes.decl_undo_stack.pop() {
+                match entry {
+                    DeclUndoEntry::TraitDef(k, prev) => match prev {
+                        Some(v) => {
+                            self.traits.trait_defs.insert(k, v);
+                        }
+                        None => {
+                            self.traits.trait_defs.remove(&k);
+                        }
+                    },
+                    DeclUndoEntry::TypeDef(k, prev) => match prev {
+                        Some(v) => {
+                            self.scopes.type_defs.insert(k, v);
+                        }
+                        None => {
+                            self.scopes.type_defs.remove(&k);
+                        }
+                    },
+                    DeclUndoEntry::CanonicalTypeDef(k, prev) => match prev {
+                        Some(v) => {
+                            self.scopes.canonical_type_defs.insert(k, v);
+                        }
+                        None => {
+                            self.scopes.canonical_type_defs.remove(&k);
+                        }
+                    },
+                    DeclUndoEntry::CtorToAdt(k, prev) => match prev {
+                        Some(v) => {
+                            self.scopes.ctor_to_adt.insert(k, v);
+                        }
+                        None => {
+                            self.scopes.ctor_to_adt.remove(&k);
+                        }
+                    },
+                    DeclUndoEntry::EffectAlias(k, prev) => match prev {
+                        Some(v) => {
+                            self.effects.effect_aliases.insert(k, v);
+                        }
+                        None => {
+                            self.effects.effect_aliases.remove(&k);
+                        }
+                    },
+                    DeclUndoEntry::EffectTagByName(k, prev) => match prev {
+                        Some(v) => {
+                            self.effects.effect_tags_by_name.insert(k, v);
+                        }
+                        None => {
+                            self.effects.effect_tags_by_name.remove(&k);
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    /// Exits a nested lexical declaration scope, resolving any concrete or
+    /// local-trait constraints added inside the scope while local `impl`
+    /// dictionaries are still in scope, then rolling back all local `impl`,
+    /// `trait`, `type`, `ctor`, and `effect` declarations so no inner
+    /// dictionary or contract checker symbol can ever escape to an outer scope.
+    pub(in crate::compiler::unify) fn pop_decl_scope(
+        &mut self,
+        mark: DeclScopeMark,
+        resolve_local: bool,
+    ) -> Result<(), Syntax> {
+        self.scopes.decl_scope_depth = self.scopes.decl_scope_depth.saturating_sub(1);
+        self.scopes.decl_scope_id = mark.prev_scope_id;
+        let has_undo = self.scopes.decl_undo_stack.len() > mark.undo_len;
+        let has_impls = self.traits.impl_defs.len() > mark.impls_len;
+        if !has_undo && !has_impls {
+            return Ok(());
+        }
+
+        let mut resolve_res: Result<(), Syntax> = Ok(());
+        if resolve_local {
+            let local_trait_names: HashSet<String> = self.scopes.decl_undo_stack[mark.undo_len..]
+                .iter()
+                .filter_map(|e| match e {
+                    DeclUndoEntry::TraitDef(name, _) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            let has_local_trait = !local_trait_names.is_empty();
+            if has_impls || has_local_trait {
+                resolve_res = (|| {
+                    if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
+                        if top_sm.len() > mark.sm_len {
+                            let new_sms = top_sm.split_off(mark.sm_len);
+                            let mut extra_wanted = Vec::new();
+                            let pending =
+                                self.drain_resolved_smartmatches(new_sms, &mut extra_wanted, false)?;
+                            if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
+                                top_sm.extend(pending);
+                            }
+                            if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                                top_w.extend(extra_wanted);
+                            }
+                        }
+                    }
+                    let new_wanted = if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                        if top_w.len() > mark.wanted_len {
+                            top_w.split_off(mark.wanted_len)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !new_wanted.is_empty() {
+                        let _ = self.resolve_wanted_for_scope(
+                            new_wanted,
+                            None,
+                            &[],
+                            &[],
+                            None,
+                            false,
+                        )?;
+                    }
+                    if has_local_trait {
+                        if let Some(top_w) = self.traits.wanted_stack.last() {
+                            for wc in top_w.get(mark.wanted_len..).unwrap_or(&[]) {
+                                if local_trait_names.contains(&wc.trait_name) {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Local trait `{}` constraint cannot escape its lexical scope",
+                                            wc.trait_name
+                                        ),
+                                        &wc.span,
+                                    )
+                                    .with_hint(
+                                        "constrain the operand to a concrete type with an in-scope `impl`, or move `trait` to an outer scope",
+                                    ));
+                                }
+                            }
+                        }
+                        if local_trait_names.contains("Accepts") {
+                            if let Some(top_sm) = self.traits.smartmatch_stack.last() {
+                                if let Some(sm) = top_sm.get(mark.sm_len..).and_then(|s| s.first())
+                                {
+                                    return Err(Syntax::error(
+                                        "Local trait `Accepts` smartmatch constraint cannot escape its lexical scope",
+                                        &sm.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+            }
+        }
+
+        self.traits.impl_defs.truncate(mark.impls_len);
+        self.replay_decl_undo_to(mark.undo_len);
+        resolve_res
+    }
+
+    pub(in crate::compiler::unify) fn take_trait_plan_sites(&mut self) -> TraitPlanSitesSnapshot {
+        let p = &mut self.traits.trait_plan;
+        TraitPlanSitesSnapshot {
+            method_sites: core::mem::take(&mut p.method_sites),
+            field_method_sites: core::mem::take(&mut p.field_method_sites),
+            call_sites: core::mem::take(&mut p.call_sites),
+            field_call_sites: core::mem::take(&mut p.field_call_sites),
+            fn_dict_params: core::mem::take(&mut p.fn_dict_params),
+            impl_info: core::mem::take(&mut p.impl_info),
+            contract_defs: core::mem::take(&mut p.contract_defs),
+            contract_ascribe_sites: core::mem::take(&mut p.contract_ascribe_sites),
+            contract_assign_sites: core::mem::take(&mut p.contract_assign_sites),
+            contract_ctor_arg_sites: core::mem::take(&mut p.contract_ctor_arg_sites),
+            contract_ctor_fn_sites: core::mem::take(&mut p.contract_ctor_fn_sites),
+            contract_return_sites: core::mem::take(&mut p.contract_return_sites),
+            contract_param_checks: core::mem::take(&mut p.contract_param_checks),
+        }
+    }
+
+    pub(in crate::compiler::unify) fn restore_trait_plan_sites(
+        &mut self,
+        snap: TraitPlanSitesSnapshot,
+    ) {
+        let p = &mut self.traits.trait_plan;
+        p.method_sites = snap.method_sites;
+        p.field_method_sites = snap.field_method_sites;
+        p.call_sites = snap.call_sites;
+        p.field_call_sites = snap.field_call_sites;
+        p.fn_dict_params = snap.fn_dict_params;
+        p.impl_info = snap.impl_info;
+        p.contract_defs = snap.contract_defs;
+        p.contract_ascribe_sites = snap.contract_ascribe_sites;
+        p.contract_assign_sites = snap.contract_assign_sites;
+        p.contract_ctor_arg_sites = snap.contract_ctor_arg_sites;
+        p.contract_ctor_fn_sites = snap.contract_ctor_fn_sites;
+        p.contract_return_sites = snap.contract_return_sites;
+        p.contract_param_checks = snap.contract_param_checks;
+    }
+
+    pub(in crate::compiler::unify) fn merge_trait_plan_sites(
+        &mut self,
+        additions: TraitPlanSitesSnapshot,
+    ) {
+        let p = &mut self.traits.trait_plan;
+        for (k, v) in additions.method_sites {
+            p.method_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.field_method_sites {
+            p.field_method_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.call_sites {
+            p.call_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.field_call_sites {
+            p.field_call_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.fn_dict_params {
+            p.fn_dict_params.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.impl_info {
+            p.impl_info.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_defs {
+            p.contract_defs.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_ascribe_sites {
+            p.contract_ascribe_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_assign_sites {
+            p.contract_assign_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_ctor_arg_sites {
+            p.contract_ctor_arg_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_ctor_fn_sites {
+            p.contract_ctor_fn_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_return_sites {
+            p.contract_return_sites.entry(k).or_insert(v);
+        }
+        for (k, v) in additions.contract_param_checks {
+            p.contract_param_checks.entry(k).or_insert(v);
+        }
+    }
+
+    /// Runs `f` inside a nested lexical declaration scope, rolling back any
+    /// local `trait`, `impl`, `type`, `ctor`, or `effect` alias declarations
+    /// on both success and error.
+    pub(in crate::compiler::unify) fn with_decl_scope<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Syntax>,
+    ) -> Result<T, Syntax> {
+        let mark = self.push_decl_scope();
+        match f(self) {
+            Ok(val) => {
+                self.pop_decl_scope(mark, true)?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.pop_decl_scope(mark, false);
+                Err(err)
+            }
         }
     }
 
@@ -829,6 +1281,16 @@ impl Unifier {
             if !sch.trait_bounds.is_empty() {
                 unifier.traits.trait_plan.constrained_syms.insert(sym);
             }
+        }
+        let fn_dict_keys: Vec<UniqueSymbol> = unifier
+            .traits
+            .trait_plan
+            .fn_dict_params
+            .keys()
+            .copied()
+            .collect();
+        for sym in fn_dict_keys {
+            unifier.traits.trait_plan.constrained_syms.insert(sym);
         }
         let float_spans = unifier.collect_decimal_float_spans();
         unifier.traits.trait_plan.field_slots = unifier.collect_field_slots();
@@ -1905,7 +2367,7 @@ impl Unifier {
         EffectRow::from_tags(tags, tail)
     }
 
-    fn resolve_scheme(&self, scheme: &Scheme) -> Scheme {
+    fn resolve_scheme_inner(&self, scheme: &Scheme, quantify_free_for_display: bool) -> Scheme {
         let ty = self.resolve_ty(&scheme.ty);
         let mut ty_vars = Vec::new();
         let mut seen_ty = HashSet::new();
@@ -1920,21 +2382,46 @@ impl Unifier {
                 }
             }
         }
-        // Also collect any remaining unbound constrained vars in `ty` so printing
-        // always displays `Num a => ...` / `Add a => ...` accurately.
-        let mut free_ty = Vec::new();
-        let mut free_row = Vec::new();
-        let mut budget = MAX_RESOLVE_NODES;
-        self.collect_unbound_vars(&ty, 0, &mut free_ty, &mut free_row, &mut budget);
-        for (id, kind) in free_ty {
-            if seen_ty.insert(id) {
-                ty_vars.push((id, kind));
+        if quantify_free_for_display {
+            // Also collect any remaining unbound constrained vars in `ty` so
+            // human-facing display always prints `Numeric a => ...` accurately.
+            let mut free_ty = Vec::new();
+            let mut free_row = Vec::new();
+            let mut budget = MAX_RESOLVE_NODES;
+            self.collect_unbound_vars(&ty, 0, &mut free_ty, &mut free_row, &mut budget);
+            for (id, kind) in free_ty {
+                if seen_ty.insert(id) {
+                    ty_vars.push((id, kind));
+                }
+            }
+        }
+        let resolve_row_var = |rv: RowVarId| -> Option<RowVarId> {
+            match self.arena.row_vars.get(rv.0)? {
+                RowVarState::UnboundField { .. }
+                | RowVarState::SkolemField { .. }
+                | RowVarState::UnboundEffect { .. } => Some(rv),
+                RowVarState::LinkField(_) => self.flatten_field_row(&FieldRow::Var(rv)).1,
+                RowVarState::LinkEffect(_) => self.flatten_effect_row(&EffectRow::Var(rv)).1,
+            }
+        };
+        let mut row_vars = Vec::new();
+        let mut seen_rows = HashSet::new();
+        for &rv in &scheme.row_vars {
+            if let Some(resolved_rv) = resolve_row_var(rv) {
+                if seen_rows.insert(resolved_rv) {
+                    row_vars.push(resolved_rv);
+                }
             }
         }
         let homogeneous_rows = scheme
             .homogeneous_rows
             .iter()
-            .map(|(rv, ety)| (*rv, self.resolve_ty(ety)))
+            .filter_map(|(rv, ety)| Some((resolve_row_var(*rv)?, self.resolve_ty(ety))))
+            .collect();
+        let lacks_rows = scheme
+            .lacks_rows
+            .iter()
+            .filter_map(|(rv, lacks)| Some((resolve_row_var(*rv)?, lacks.clone())))
             .collect();
         let trait_bounds = scheme
             .trait_bounds
@@ -1960,12 +2447,25 @@ impl Unifier {
             .collect();
         Scheme {
             ty_vars,
-            row_vars: scheme.row_vars.clone(),
+            row_vars,
             homogeneous_rows,
-            lacks_rows: scheme.lacks_rows.clone(),
+            lacks_rows,
             trait_bounds,
             ty,
         }
+    }
+
+    /// Resolves a scheme for human/LSP display (including free constrained
+    /// variables in `ty_vars` so constraints print clearly).
+    fn resolve_scheme(&self, scheme: &Scheme) -> Scheme {
+        self.resolve_scheme_inner(scheme, true)
+    }
+
+    /// Resolves a scheme for portable [`ModuleInterface`] export without
+    /// promoting unquantified module-shared free variables (such as `mut`
+    /// storage or monomorphic `effect` handle parameters) into `ty_vars`.
+    fn resolve_scheme_for_export(&self, scheme: &Scheme) -> Scheme {
+        self.resolve_scheme_inner(scheme, false)
     }
 
     fn flatten_field_row(&self, row: &FieldRow) -> (BTreeMap<String, Ty>, Option<RowVarId>) {
@@ -2249,6 +2749,8 @@ impl Unifier {
                 .closed_eff_candidates
                 .as_ref()
                 .map_or(0, |(_, v)| v.len()),
+            decl_undo_len: self.scopes.decl_undo_stack.len(),
+            impls_len: self.traits.impl_defs.len(),
             level: self.arena.level,
         }
     }
@@ -2259,6 +2761,9 @@ impl Unifier {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
             self.traits.smartmatch_sites_trail.clear();
+            if self.scopes.decl_scope_depth == 0 {
+                self.scopes.decl_undo_stack.clear();
+            }
         }
     }
 
@@ -2299,12 +2804,17 @@ impl Unifier {
         if let Some((_, ref mut cands)) = self.effects.closed_eff_candidates {
             cands.truncate(mark.closed_eff_cands_len);
         }
+        self.traits.impl_defs.truncate(mark.impls_len);
+        self.replay_decl_undo_to(mark.decl_undo_len);
         self.arena.level = mark.level;
         self.arena.trail_depth -= 1;
         if self.arena.trail_depth == 0 {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
             self.traits.smartmatch_sites_trail.clear();
+            if self.scopes.decl_scope_depth == 0 {
+                self.scopes.decl_undo_stack.clear();
+            }
         }
     }
 
@@ -2471,6 +2981,22 @@ impl Unifier {
         let mut visited_row = HashSet::new();
         let mut budget = MAX_RESOLVE_NODES;
         self.clamp_levels_inner(ty, max_level, &mut visited_ty, &mut visited_row, &mut budget);
+    }
+
+    /// Clamps every unquantified (free) type/row variable in `scheme` down to
+    /// `max_level`, leaving variables explicitly quantified in `scheme.ty_vars`
+    /// and `scheme.row_vars` untouched.
+    pub(super) fn clamp_scheme_free_levels(&mut self, scheme: &Scheme, max_level: usize) {
+        let mut visited_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|(id, _)| *id).collect();
+        let mut visited_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
+        let mut budget = MAX_RESOLVE_NODES;
+        self.clamp_levels_inner(
+            &scheme.ty,
+            max_level,
+            &mut visited_ty,
+            &mut visited_row,
+            &mut budget,
+        );
     }
 
     fn clamp_levels_inner(

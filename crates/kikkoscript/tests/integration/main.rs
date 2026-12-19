@@ -27,6 +27,7 @@ mod wave6_cli_tui_os;
 mod wave6_raku_s05_and_numeric;
 mod wave7_dogfooding_and_ffi;
 mod wave8_diagnostics_lsp_doc_smartmatch;
+mod wave9_differential_oracles;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;

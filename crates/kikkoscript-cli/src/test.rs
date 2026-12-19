@@ -595,20 +595,13 @@ pub fn run_tests_with_opts(
 ) -> Result<TestRunSummary, String> {
     let path = &opts.path;
     let clean_path = crate::manifest::strip_trailing_slashes(path);
-    let path_meta = fs::symlink_metadata(&clean_path)
-        .map_err(|_| format!("Path '{}' does not exist", path.display()))?;
-    if path_meta.file_type().is_symlink() {
-        return Err(format!(
-            "Security error: refusing to run tests on symlink '{}'",
-            path.display()
-        ));
-    }
+    let is_file = crate::manifest::classify_cli_target_path(path)?;
     let filter = opts.filter.as_deref();
     let mut all_cases = Vec::new();
     let mut filtered_out = 0usize;
     let mut found_any_files = false;
 
-    if path_meta.is_file() {
+    if is_file {
         if opts.package.is_some() {
             return Err(
                 "`-p` / `--package` can only be used on a package or workspace directory"
@@ -623,8 +616,10 @@ pub fn run_tests_with_opts(
             .display()
             .to_string();
         if is_markdown_path(&clean_path) {
-            let markdown = fs::read_to_string(&clean_path)
-                .map_err(|_| format!("Could not read Markdown file '{}'", path.display()))?;
+            let markdown = crate::manifest::read_regular_utf8_nofollow_bounded(
+                &clean_path,
+                crate::manifest::MAX_SOURCE_FILE_BYTES,
+            )?;
             for case in run_markdown_file(&label, &markdown) {
                 if matches_filter(&case.name, filter) {
                     all_cases.push(case);
@@ -633,8 +628,7 @@ pub fn run_tests_with_opts(
                 }
             }
         } else {
-            let source = Source::path(&clean_path)
-                .map_err(|_| format!("Could not read test file '{}'", path.display()))?;
+            let source = crate::manifest::read_source_nofollow_bounded(&clean_path)?;
             let siblings = if let Some(parent) = clean_path.parent() {
                 let search_dir = if parent.as_os_str().is_empty() {
                     Path::new(".")
@@ -740,8 +734,7 @@ pub fn run_tests_with_opts(
                     let cands = load_workspace_member_candidates(&ws_ctx, member, &resolve_opts)?;
 
                     for file in test_kk_files {
-                        let source = Source::path(&file)
-                            .map_err(|_| format!("Could not read test file '{}'", file.display()))?;
+                        let source = crate::manifest::read_source_nofollow_bounded(&file)?;
                         let rel_label = file
                             .strip_prefix(&member.root)
                             .unwrap_or(&file)
@@ -764,9 +757,10 @@ pub fn run_tests_with_opts(
                     }
 
                     for file in doc_kk_files {
-                        let contents = fs::read_to_string(&file).map_err(|_| {
-                            format!("Could not read source file '{}'", file.display())
-                        })?;
+                        let contents = crate::manifest::read_regular_utf8_nofollow_bounded(
+                            &file,
+                            crate::manifest::MAX_SOURCE_FILE_BYTES,
+                        )?;
                         let rel_label = file
                             .strip_prefix(&member.root)
                             .unwrap_or(&file)
@@ -809,8 +803,7 @@ pub fn run_tests_with_opts(
                     found_any_files = true;
                 }
                 for file in test_kk_files {
-                    let source = Source::path(&file)
-                        .map_err(|_| format!("Could not read test file '{}'", file.display()))?;
+                    let source = crate::manifest::read_source_nofollow_bounded(&file)?;
                     let label = file
                         .strip_prefix(&clean_path)
                         .unwrap_or(&file)
@@ -824,9 +817,10 @@ pub fn run_tests_with_opts(
                     ));
                 }
                 for file in md_files {
-                    let markdown = fs::read_to_string(&file).map_err(|_| {
-                        format!("Could not read Markdown file '{}'", file.display())
-                    })?;
+                    let markdown = crate::manifest::read_regular_utf8_nofollow_bounded(
+                        &file,
+                        crate::manifest::MAX_SOURCE_FILE_BYTES,
+                    )?;
                     let label = file
                         .strip_prefix(&clean_path)
                         .unwrap_or(&file)

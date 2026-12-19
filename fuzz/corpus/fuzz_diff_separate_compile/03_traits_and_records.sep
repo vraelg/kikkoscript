@@ -1,0 +1,10 @@
+@pub { Tag, tag-of, Item }
+record Item = { n :: Int }
+trait Tag a = do
+    tag-of :: a -> Int
+end
+impl Tag Item = do
+    tag-of = i -> i.n + 1
+end
+use a.{ tag-of, Item }
+tag-of (Item { n = 41 })

@@ -1,0 +1,11 @@
+@pub { k }
+k = 7
+@pub { doubled }
+use a.{ k }
+doubled = k * 2
+@pub { tripled }
+use a.{ k }
+tripled = k * 3
+use b.{ doubled }
+use c.{ tripled }
+doubled + tripled

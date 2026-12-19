@@ -207,6 +207,7 @@ pub struct BuildOpts {
     pub allow_clock: Option<bool>,
     pub allow_mktemp: Option<bool>,
     pub allow_shell: bool,
+    pub trust_manifest_caps: bool,
     pub step_budget: Option<usize>,
     pub memory_budget: Option<usize>,
 }
@@ -230,6 +231,7 @@ impl Default for BuildOpts {
             allow_clock: None,
             allow_mktemp: None,
             allow_shell: false,
+            trust_manifest_caps: false,
             step_budget: None,
             memory_budget: None,
         }
@@ -458,6 +460,7 @@ BUILD PROFILE OPTIONS (`kk build`):
     --allow-clock / --no-clock       Enable or disable wall/monotonic clock in built binary
     --allow-mktemp                   Enable temp dir creation in built binary
     --allow-shell                    Explicitly opt in to `Exec-Shell` in built binary
+    --trust-manifest-caps            Explicitly opt in to `[build]` capability grants from `Umibudo.toml`
     --step-budget N                  Set VM instruction step budget in built binary
     --memory-budget BYTES            Set VM heap memory budget in built binary
 
@@ -1839,6 +1842,7 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
             "--no-clock" => opts.allow_clock = Some(false),
             "--allow-mktemp" => opts.allow_mktemp = Some(true),
             "--allow-shell" => opts.allow_shell = true,
+            "--trust-manifest-caps" => opts.trust_manifest_caps = true,
             "-p" | "--package" => {
                 let Some(next) = args.get(i + 1) else {
                     return Err("Expected package name after `-p` / `--package` for `kk build`".to_string());
@@ -2001,6 +2005,12 @@ fn parse_build(args: &[String]) -> Result<Cli, String> {
         return Err("Cannot combine `--bin` with `--example` on `kk build`".to_string());
     }
     if opts.profile == Some(BuildProfile::Pure) {
+        if opts.trust_manifest_caps {
+            return Err(
+                "Cannot combine `--profile pure` with `--trust-manifest-caps` on `kk build`"
+                    .to_string(),
+            );
+        }
         if opts.allow_shell {
             return Err(
                 "Cannot combine `--profile pure` with `--allow-shell` on `kk build`".to_string(),

@@ -74,6 +74,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run deterministic proptest fuzz smoke suite
         run: cargo test -p kikkoscript --test integration fuzz_smoke
+      - name: Run Wave 9 differential fuzzing oracles
+        run: cargo test -p kikkoscript --test integration wave9_differential_oracles
+      - name: Run Wave 9 malformed LSP JSON-RPC fuzz suite
+        run: cargo test -p kikkoscript-cli --test integration wave9_lsp_fuzz
       - name: Run soundness fuzzer
         run: cargo test -p kikkoscript --test integration soundness_fuzzer
 

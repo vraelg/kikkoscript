@@ -1,0 +1,7 @@
+@pub { Tick, bump }
+effect Tick
+bump = x -> x + Tick ()
+use a.{ Tick, bump }
+handle (bump 10) with k do
+    | Tick () -> k.resume 32
+end

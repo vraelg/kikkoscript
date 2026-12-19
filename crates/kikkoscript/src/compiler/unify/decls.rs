@@ -720,10 +720,26 @@ impl Unifier {
     }
 
     /// Builds the provenance-qualified canonical identifier for a type declared
-    /// in the active module (`"Name"` for built-in `prelude`/`std.*`, or
-    /// `"Name\x1f<module_provenance_prefix>"` for user modules and inline `mod`s).
+    /// in the active module (`"Name"` for built-in `prelude`/`std.*`,
+    /// `"Name\x1f<module_provenance_prefix>"` for user modules and inline `mod`s,
+    /// and `"Name\x1f<prefix>.s<decl_scope_id>"` for nested lexical scopes),
+    /// disambiguating any same-scope redeclaration already present in
+    /// `canonical_type_defs`.
     pub(super) fn qualify_type_name(&self, name: &str) -> String {
-        if self.scopes.module_provenance_prefix.is_empty() {
+        let base = if self.scopes.decl_scope_depth > 0 {
+            let prefix = if self.scopes.module_provenance_prefix.is_empty() {
+                "root"
+            } else {
+                self.scopes.module_provenance_prefix.as_str()
+            };
+            format!(
+                "{}{}{}.s{}",
+                name,
+                crate::common::NOMINAL_PROVENANCE_SEP,
+                prefix,
+                self.scopes.decl_scope_id
+            )
+        } else if self.scopes.module_provenance_prefix.is_empty() {
             String::from(name)
         } else {
             format!(
@@ -732,6 +748,17 @@ impl Unifier {
                 crate::common::NOMINAL_PROVENANCE_SEP,
                 self.scopes.module_provenance_prefix
             )
+        };
+        if !self.scopes.canonical_type_defs.contains_key(&base) {
+            return base;
+        }
+        let mut idx = 1usize;
+        loop {
+            let candidate = format!("{}.{}", base, idx);
+            if !self.scopes.canonical_type_defs.contains_key(&candidate) {
+                return candidate;
+            }
+            idx += 1;
         }
     }
 
@@ -1186,6 +1213,17 @@ impl Unifier {
         &mut self,
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
+    ) -> Result<String, Syntax> {
+        let qualified_name = self.qualify_type_name(&td.name);
+        self.register_type_decl_with_qname(td, span, &qualified_name)?;
+        Ok(qualified_name)
+    }
+
+    pub(super) fn register_type_decl_with_qname(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        span: &Span,
+        qualified_name: &str,
     ) -> Result<(), Syntax> {
         if crate::common::is_reserved_builtin_type_name(&td.name) {
             return Err(Syntax::error(
@@ -1193,10 +1231,12 @@ impl Unifier {
                 span,
             ));
         }
-        if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
-            frame.insert(td.name.clone());
+        if self.scopes.decl_scope_depth == 0 {
+            if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
+                frame.insert(td.name.clone());
+            }
         }
-        let qualified_name = self.qualify_type_name(&td.name);
+        let qualified_name = String::from(qualified_name);
         let self_decl = (td.name.as_str(), qualified_name.as_str());
         let def = match &td.body {
             TypeDeclBody::Adt(variants) => {
@@ -1211,7 +1251,7 @@ impl Unifier {
                     });
                     constructors.insert(v.name.clone(), portable);
                     ctor_order.push(v.name.clone());
-                    self.scopes.ctor_to_adt.insert(v.name.clone(), td.name.clone());
+                    self.insert_scoped_ctor_to_adt(v.name.clone(), td.name.clone());
                 }
                 TypeDef::Adt(AdtDef {
                     name: td.name.clone(),
@@ -1279,10 +1319,8 @@ impl Unifier {
                 })
             }
         };
-        self.scopes
-            .canonical_type_defs
-            .insert(qualified_name, def.clone());
-        self.scopes.type_defs.insert(td.name.clone(), def);
+        self.insert_scoped_canonical_type_def(qualified_name, def.clone());
+        self.insert_scoped_type_def(td.name.clone(), def);
         Ok(())
     }
 
@@ -1384,7 +1422,7 @@ impl Unifier {
             .resolve_effect_tag_names(&row.tags, span)?
             .into_iter()
             .collect();
-        self.effects.effect_aliases.insert(name.to_string(), expanded);
+        self.insert_scoped_effect_alias(name.to_string(), expanded);
         Ok(())
     }
 

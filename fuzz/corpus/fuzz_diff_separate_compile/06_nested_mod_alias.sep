@@ -1,0 +1,7 @@
+@pub { inner as sub }
+inner = mod do
+    @pub { val }
+    val = 99
+end
+use a.{ sub }
+sub.val + 1

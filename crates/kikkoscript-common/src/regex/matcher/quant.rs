@@ -200,7 +200,23 @@ impl<'a> Matcher<'a> {
             if count < min {
                 return Ok(MatchSignal::Fail);
             }
-            return self.match_quant_finish_k(cur_pos, count, sep, trailing_sep, depth, k);
+            // Under `:ratchet`, commit to an optional trailing separator (`%%`)
+            // once matched rather than backtracking it on `k` failure, matching
+            // `node_has_internal_backtracking` and Raku `:ratchet` semantics.
+            if trailing_sep && count > 0 {
+                if let Some(sep_node) = sep {
+                    let m = self.mark();
+                    match self.match_node(sep_node, cur_pos, depth)? {
+                        MatchSignal::Matched(after_sep) => cur_pos = after_sep,
+                        MatchSignal::Fail => self.rewind(m),
+                        cut => {
+                            self.rewind(m);
+                            return Ok(cut);
+                        }
+                    }
+                }
+            }
+            return k(self, cur_pos);
         }
 
         // Fast iterative path for Greedy & Lazy whenever `body` and `sep` do not

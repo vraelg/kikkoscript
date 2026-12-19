@@ -161,12 +161,41 @@ impl Unifier {
                 let arm_spans = self.trackers.pending_inter_arm_spans.take();
                 let total_arms = arms.len();
                 let mut failures: Vec<Syntax> = Vec::new();
-                // Track per-`SpanKey` smartmatch (`~~`) dispatch decisions across
-                // committed intersection arms so two arms never silently overwrite
-                // or erase each other's static `Accepts` dictionary elaboration.
+                #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+                enum InterElabSiteKey {
+                    Method(crate::common::SpanKey, UniqueSymbol),
+                    FieldMethod(crate::common::SpanKey),
+                    Call(crate::common::SpanKey, UniqueSymbol),
+                    FieldCall(crate::common::SpanKey),
+                    ImplInfo(UniqueSymbol),
+                    ContractDef(UniqueSymbol),
+                    ContractAscribe(crate::common::SpanKey),
+                    ContractAssign(crate::common::SpanKey),
+                    ContractCtorArg(crate::common::SpanKey),
+                    ContractCtorFn(crate::common::SpanKey),
+                    ContractReturn(crate::common::SpanKey),
+                    ContractParam(UniqueSymbol),
+                }
+                // Track per-`SpanKey` smartmatch (`~~`), static trait/contract
+                // dispatch decisions, local helper dict-param arities, and
+                // decimal literal representations (`Rat` vs `Float`) across
+                // committed intersection arms so two arms never silently
+                // overwrite or mismatch each other's elaboration sites.
                 let mut committed_sm_decisions: HashMap<
                     crate::common::SpanKey,
                     (Option<String>, usize, String),
+                > = HashMap::new();
+                let mut committed_site_decisions: HashMap<
+                    InterElabSiteKey,
+                    (String, String, usize, String),
+                > = HashMap::new();
+                let mut committed_fn_dict_params: HashMap<
+                    UniqueSymbol,
+                    (Vec<UniqueSymbol>, Vec<String>, usize, String),
+                > = HashMap::new();
+                let mut committed_decimal_kinds: HashMap<
+                    crate::common::SpanKey,
+                    (bool, usize, String),
                 > = HashMap::new();
                 for (idx, arm) in arms.iter().enumerate() {
                     let Ty::Function {
@@ -188,9 +217,11 @@ impl Unifier {
                         active_input: Some(self.resolve_ty(&exp_arg)),
                         catchall_pat_span: None,
                     });
+                    let dec_vars_start = self.trackers.decimal_lit_vars.len();
                     let sm_trail_start = self.traits.smartmatch_sites_trail.len();
                     let sm_stack_start = self.traits.smartmatch_stack.last().map_or(0, Vec::len);
                     let mark = self.begin_trail();
+                    let saved_sites = self.take_trait_plan_sites();
                     let saved_env = self.scopes.env.clone();
                     let saved_mut_contracts = self.scopes.mut_sym_contracts.clone();
                     self.push_ann_scope(HashMap::new());
@@ -201,7 +232,7 @@ impl Unifier {
                         for (sym, ty) in bound {
                             self.scopes.env.insert(sym, Scheme::mono(ty));
                         }
-                        self.check_expr(body, &exp_ret, &exp_eff)?;
+                        self.with_decl_scope(|u| u.check_expr(body, &exp_ret, &exp_eff))?;
                         // Drain deferred smartmatches created inside this arm
                         // before inspecting `smartmatch_sites_trail`, so higher-order
                         // or helper-deferred `~~` calls (e.g. `zip-with (a b -> a ~~ b)`)
@@ -228,17 +259,116 @@ impl Unifier {
                         }
                         Ok(())
                     })();
+                    let mut arm_local_bound_syms: Vec<(UniqueSymbol, Vec<String>)> = self
+                        .scopes
+                        .env
+                        .iter()
+                        .filter(|(k, _)| !saved_env.contains_key(*k))
+                        .map(|(&k, sch)| {
+                            (
+                                k,
+                                sch.trait_bounds
+                                    .iter()
+                                    .map(|b| b.trait_name.clone())
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    let mut arm_sites = self.take_trait_plan_sites();
+                    for &sym in arm_sites.fn_dict_params.keys() {
+                        if !arm_local_bound_syms.iter().any(|(s, _)| *s == sym) {
+                            let bounds = self
+                                .scopes
+                                .env
+                                .get(&sym)
+                                .map(|sch| {
+                                    sch.trait_bounds
+                                        .iter()
+                                        .map(|b| b.trait_name.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            arm_local_bound_syms.push((sym, bounds));
+                        }
+                    }
+                    self.restore_trait_plan_sites(saved_sites);
                     self.scopes.env = saved_env;
                     self.scopes.mut_sym_contracts = saved_mut_contracts;
                     self.pop_ann_scope();
                     self.trackers.intersection_arm_ctx = prev_ctx;
                     let arm_res = match arm_res {
                         Ok(()) => {
+                            let mut conflict: Option<Syntax> = None;
+                            let mut arm_param_canon: HashMap<UniqueSymbol, (UniqueSymbol, usize)> =
+                                HashMap::new();
+                            for (&owner, params) in &arm_sites.fn_dict_params {
+                                for (slot, &p) in params.iter().enumerate() {
+                                    arm_param_canon.insert(p, (owner, slot));
+                                }
+                            }
+                            let mut arm_param_remap: HashMap<UniqueSymbol, UniqueSymbol> =
+                                HashMap::new();
+                            for (sym, cur_bounds) in &arm_local_bound_syms {
+                                let cur_params: &[UniqueSymbol] = arm_sites
+                                    .fn_dict_params
+                                    .get(sym)
+                                    .map_or(&[], Vec::as_slice);
+                                if let Some((prev_params, prev_bounds, prev_idx, prev_sig)) =
+                                    committed_fn_dict_params.get(sym)
+                                {
+                                    if prev_params.len() != cur_params.len()
+                                        || prev_bounds != cur_bounds
+                                    {
+                                        let bname = self
+                                            .scopes
+                                            .symbol_names
+                                            .get(sym)
+                                            .map(|s| s.as_str())
+                                            .unwrap_or("<local>");
+                                        conflict = Some(
+                                            Syntax::error(
+                                                &format!(
+                                                    "Conflicting trait dictionary parameters for local binding `{}` across intersection arms {} (`{}`) and {} (`{}`): arm {} expects {} ({:?}), while arm {} expects {} ({:?})",
+                                                    bname,
+                                                    prev_idx,
+                                                    prev_sig,
+                                                    idx + 1,
+                                                    arm_sig,
+                                                    prev_idx,
+                                                    prev_params.len(),
+                                                    prev_bounds,
+                                                    idx + 1,
+                                                    cur_params.len(),
+                                                    cur_bounds
+                                                ),
+                                                &body.span,
+                                            )
+                                            .with_hint(
+                                                "give the local helper an explicit type annotation or separate it per match branch so every arm compiles the same dictionary calling convention",
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                    for (&p_prev, &p_cur) in
+                                        prev_params.iter().zip(cur_params.iter())
+                                    {
+                                        if p_cur != p_prev {
+                                            arm_param_remap.insert(p_cur, p_prev);
+                                        }
+                                    }
+                                }
+                            }
                             let mut touched: Vec<(crate::common::SpanKey, Option<String>)> =
                                 Vec::new();
                             for (k, _) in &self.traits.smartmatch_sites_trail[sm_trail_start..] {
                                 if !touched.iter().any(|(ek, _)| ek == k) {
-                                    touched.push((*k, self.smartmatch_site_dispatch_key(*k)));
+                                    touched.push((
+                                        *k,
+                                        self.smartmatch_site_dispatch_key_canon(
+                                            *k,
+                                            &arm_param_canon,
+                                        ),
+                                    ));
                                 }
                             }
                             if let Some(sframe) = self.traits.smartmatch_stack.last() {
@@ -254,52 +384,311 @@ impl Unifier {
                                     }
                                 }
                             }
-                            let mut conflict: Option<Syntax> = None;
                             let mut arm_entries: Vec<(crate::common::SpanKey, Option<String>)> =
                                 Vec::with_capacity(touched.len());
-                            for (k, cur_dec) in touched {
-                                if let Some((prev_dec, prev_idx, prev_sig)) =
-                                    committed_sm_decisions.get(&k)
-                                {
-                                    if prev_dec != &cur_dec {
-                                        let prev_desc = prev_dec
-                                            .as_deref()
-                                            .unwrap_or("native/equality `~~`");
-                                        let cur_desc = cur_dec
-                                            .as_deref()
-                                            .unwrap_or("native/equality `~~`");
-                                        conflict = Some(
-                                            Syntax::error(
-                                                &format!(
-                                                    "Conflicting smartmatch `~~` dispatch across intersection arms {} (`{}`) and {} (`{}`): arm {} uses {}, while arm {} uses {}",
-                                                    prev_idx,
-                                                    prev_sig,
-                                                    idx + 1,
-                                                    arm_sig,
-                                                    prev_idx,
-                                                    prev_desc,
-                                                    idx + 1,
-                                                    cur_desc
+                            if conflict.is_none() {
+                                for (k, cur_dec) in touched {
+                                    if let Some((prev_dec, prev_idx, prev_sig)) =
+                                        committed_sm_decisions.get(&k)
+                                    {
+                                        if prev_dec != &cur_dec {
+                                            let prev_desc = prev_dec
+                                                .as_deref()
+                                                .unwrap_or("native/equality `~~`");
+                                            let cur_desc = cur_dec
+                                                .as_deref()
+                                                .unwrap_or("native/equality `~~`");
+                                            conflict = Some(
+                                                Syntax::error(
+                                                    &format!(
+                                                        "Conflicting smartmatch `~~` dispatch across intersection arms {} (`{}`) and {} (`{}`): arm {} uses {}, while arm {} uses {}",
+                                                        prev_idx,
+                                                        prev_sig,
+                                                        idx + 1,
+                                                        arm_sig,
+                                                        prev_idx,
+                                                        prev_desc,
+                                                        idx + 1,
+                                                        cur_desc
+                                                    ),
+                                                    &body.span,
+                                                )
+                                                .with_hint(
+                                                    "branch on the operand type with `match` or `if is-...` so each `~~` site has a single static dispatch target",
                                                 ),
-                                                &body.span,
-                                            )
-                                            .with_hint(
-                                                "branch on the operand type with `match` or `if is-...` so each `~~` site has a single static dispatch target",
-                                            ),
-                                        );
-                                        break;
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    arm_entries.push((k, cur_dec));
+                                }
+                            }
+                            let mut site_entries: Vec<(InterElabSiteKey, String, String)> =
+                                Vec::new();
+                            if conflict.is_none() {
+                                for ((sk, sym), (mname, dict)) in &arm_sites.method_sites {
+                                    let (dk, dd) =
+                                        self.dict_expr_dispatch_key_canon(dict, &arm_param_canon);
+                                    site_entries.push((
+                                        InterElabSiteKey::Method(*sk, *sym),
+                                        format!("method:{}:{}", mname, dk),
+                                        format!("trait method `{}` ({})", mname, dd),
+                                    ));
+                                }
+                                for (sk, (mname, dict)) in &arm_sites.field_method_sites {
+                                    let (dk, dd) =
+                                        self.dict_expr_dispatch_key_canon(dict, &arm_param_canon);
+                                    site_entries.push((
+                                        InterElabSiteKey::FieldMethod(*sk),
+                                        format!("fmethod:{}:{}", mname, dk),
+                                        format!("module trait method `.{}` ({})", mname, dd),
+                                    ));
+                                }
+                                for ((sk, sym), dicts) in &arm_sites.call_sites {
+                                    let parts: Vec<(String, String)> = dicts
+                                        .iter()
+                                        .map(|d| {
+                                            self.dict_expr_dispatch_key_canon(d, &arm_param_canon)
+                                        })
+                                        .collect();
+                                    let ck = parts
+                                        .iter()
+                                        .map(|(k, _)| k.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let cd = parts
+                                        .iter()
+                                        .map(|(_, d)| d.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    site_entries.push((
+                                        InterElabSiteKey::Call(*sk, *sym),
+                                        format!("call:[{}]", ck),
+                                        format!("constrained call [{}]", cd),
+                                    ));
+                                }
+                                for (sk, dicts) in &arm_sites.field_call_sites {
+                                    let parts: Vec<(String, String)> = dicts
+                                        .iter()
+                                        .map(|d| {
+                                            self.dict_expr_dispatch_key_canon(d, &arm_param_canon)
+                                        })
+                                        .collect();
+                                    let ck = parts
+                                        .iter()
+                                        .map(|(k, _)| k.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let cd = parts
+                                        .iter()
+                                        .map(|(_, d)| d.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    site_entries.push((
+                                        InterElabSiteKey::FieldCall(*sk),
+                                        format!("fcall:[{}]", ck),
+                                        format!("module constrained call [{}]", cd),
+                                    ));
+                                }
+                                for (sym, info) in &arm_sites.impl_info {
+                                    let mnames: Vec<&str> = info
+                                        .method_syms
+                                        .iter()
+                                        .map(|(n, _)| n.as_str())
+                                        .collect();
+                                    let key = format!(
+                                        "impl:{}:{}",
+                                        info.param_syms.len(),
+                                        mnames.join(",")
+                                    );
+                                    site_entries.push((
+                                        InterElabSiteKey::ImplInfo(*sym),
+                                        key.clone(),
+                                        key,
+                                    ));
+                                }
+                                for (sym, kind) in &arm_sites.contract_defs {
+                                    let key = format!("cdef:{:?}", kind);
+                                    site_entries.push((
+                                        InterElabSiteKey::ContractDef(*sym),
+                                        key.clone(),
+                                        key,
+                                    ));
+                                }
+                                let fmt_checks = |checks: &[(String, super::super::DictAccess)]| {
+                                    let names: Vec<&str> =
+                                        checks.iter().map(|(n, _)| n.as_str()).collect();
+                                    (
+                                        format!("{:?}", checks),
+                                        format!("contract check(s) [{}]", names.join(", ")),
+                                    )
+                                };
+                                for (sk, checks) in &arm_sites.contract_ascribe_sites {
+                                    let (ck, cd) = fmt_checks(checks);
+                                    site_entries.push((InterElabSiteKey::ContractAscribe(*sk), ck, cd));
+                                }
+                                for (sk, checks) in &arm_sites.contract_assign_sites {
+                                    let (ck, cd) = fmt_checks(checks);
+                                    site_entries.push((InterElabSiteKey::ContractAssign(*sk), ck, cd));
+                                }
+                                for (sk, checks) in &arm_sites.contract_ctor_arg_sites {
+                                    let (ck, cd) = fmt_checks(checks);
+                                    site_entries.push((InterElabSiteKey::ContractCtorArg(*sk), ck, cd));
+                                }
+                                for (sk, (cname, checks)) in &arm_sites.contract_ctor_fn_sites {
+                                    let (ck, cd) = fmt_checks(checks);
+                                    site_entries.push((
+                                        InterElabSiteKey::ContractCtorFn(*sk),
+                                        format!("{}:{}", cname, ck),
+                                        format!("constructor `{}` {}", cname, cd),
+                                    ));
+                                }
+                                for (sk, checks) in &arm_sites.contract_return_sites {
+                                    let (ck, cd) = fmt_checks(checks);
+                                    site_entries.push((InterElabSiteKey::ContractReturn(*sk), ck, cd));
+                                }
+                                for (sym, checks) in &arm_sites.contract_param_checks {
+                                    let (ck, cd) = fmt_checks(checks);
+                                    site_entries.push((InterElabSiteKey::ContractParam(*sym), ck, cd));
+                                }
+                                for (sk, cur_canon, cur_desc) in &site_entries {
+                                    if let Some((prev_canon, prev_desc, prev_idx, prev_sig)) =
+                                        committed_site_decisions.get(sk)
+                                    {
+                                        if prev_canon != cur_canon {
+                                            conflict = Some(
+                                                Syntax::error(
+                                                    &format!(
+                                                        "Conflicting static dispatch across intersection arms {} (`{}`) and {} (`{}`): arm {} uses {}, while arm {} uses {}",
+                                                        prev_idx,
+                                                        prev_sig,
+                                                        idx + 1,
+                                                        arm_sig,
+                                                        prev_idx,
+                                                        prev_desc,
+                                                        idx + 1,
+                                                        cur_desc
+                                                    ),
+                                                    &body.span,
+                                                )
+                                                .with_hint(
+                                                    "branch on the operand type with `match` or `if is-...` so each trait or contract site has a single static dispatch target",
+                                                ),
+                                            );
+                                            break;
+                                        }
                                     }
                                 }
-                                arm_entries.push((k, cur_dec));
+                            }
+                            let mut arm_dec_entries: Vec<(crate::common::SpanKey, bool)> =
+                                Vec::new();
+                            if conflict.is_none() {
+                                for &(sk, var_id) in
+                                    &self.trackers.decimal_lit_vars[dec_vars_start..]
+                                {
+                                    let is_float =
+                                        matches!(self.prune_ty(&Ty::Var(var_id)), Ty::Float);
+                                    if let Some(&(prev_float, prev_idx, ref prev_sig)) =
+                                        committed_decimal_kinds.get(&sk)
+                                    {
+                                        if prev_float != is_float {
+                                            conflict = Some(
+                                                Syntax::error(
+                                                    &format!(
+                                                        "Conflicting decimal literal representation across intersection arms {} (`{}`) and {} (`{}`): arm {} compiles it as `{}`, while arm {} compiles it as `{}`",
+                                                        prev_idx,
+                                                        prev_sig,
+                                                        idx + 1,
+                                                        arm_sig,
+                                                        prev_idx,
+                                                        if prev_float { "Float" } else { "Rat" },
+                                                        idx + 1,
+                                                        if is_float { "Float" } else { "Rat" },
+                                                    ),
+                                                    &body.span,
+                                                )
+                                                .with_hint(
+                                                    "branch on the operand type so each decimal literal has a single runtime representation (`Rat` or `Float`)",
+                                                ),
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    if !arm_dec_entries.iter().any(|(ek, _)| *ek == sk) {
+                                        arm_dec_entries.push((sk, is_float));
+                                    }
+                                }
                             }
                             if let Some(err) = conflict {
                                 Err(err)
                             } else {
+                                if !arm_param_remap.is_empty() {
+                                    for (_, dict) in arm_sites.method_sites.values_mut() {
+                                        self.remap_dict_expr_params(dict, &arm_param_remap, 0);
+                                    }
+                                    for (_, dict) in arm_sites.field_method_sites.values_mut() {
+                                        self.remap_dict_expr_params(dict, &arm_param_remap, 0);
+                                    }
+                                    for dicts in arm_sites.call_sites.values_mut() {
+                                        for dict in dicts {
+                                            self.remap_dict_expr_params(dict, &arm_param_remap, 0);
+                                        }
+                                    }
+                                    for dicts in arm_sites.field_call_sites.values_mut() {
+                                        for dict in dicts {
+                                            self.remap_dict_expr_params(dict, &arm_param_remap, 0);
+                                        }
+                                    }
+                                    for (k, _) in &arm_entries {
+                                        if let Some(mut dict) =
+                                            self.traits.trait_plan.smartmatch_sites.remove(k)
+                                        {
+                                            self.remap_dict_expr_params(
+                                                &mut dict,
+                                                &arm_param_remap,
+                                                0,
+                                            );
+                                            self.traits
+                                                .trait_plan
+                                                .smartmatch_sites
+                                                .insert(*k, dict);
+                                        }
+                                    }
+                                }
+                                for (sym, bounds) in arm_local_bound_syms {
+                                    let params = arm_sites
+                                        .fn_dict_params
+                                        .get(&sym)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    committed_fn_dict_params.entry(sym).or_insert((
+                                        params,
+                                        bounds,
+                                        idx + 1,
+                                        arm_sig.clone(),
+                                    ));
+                                }
+                                for (k, is_float) in arm_dec_entries {
+                                    committed_decimal_kinds.entry(k).or_insert((
+                                        is_float,
+                                        idx + 1,
+                                        arm_sig.clone(),
+                                    ));
+                                }
                                 for (k, dec) in arm_entries {
                                     committed_sm_decisions
                                         .entry(k)
                                         .or_insert((dec, idx + 1, arm_sig.clone()));
                                 }
+                                for (sk, canon, desc) in site_entries {
+                                    committed_site_decisions.entry(sk).or_insert((
+                                        canon,
+                                        desc,
+                                        idx + 1,
+                                        arm_sig.clone(),
+                                    ));
+                                }
+                                self.merge_trait_plan_sites(arm_sites);
                                 Ok(())
                             }
                         }
@@ -376,7 +765,7 @@ impl Unifier {
                 for (sym, ty) in bound {
                     saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
                 }
-                let res = self.check_expr(body, exp_ret, exp_eff);
+                let res = self.with_decl_scope(|u| u.check_expr(body, exp_ret, exp_eff));
                 for (sym, prev) in saved {
                     match prev {
                         Some(old) => {
@@ -959,13 +1348,18 @@ impl Unifier {
                 let mut budget_err: Option<Syntax> = None;
                 for candidate in members {
                     let mark = self.begin_trail();
+                    let saved_sites = self.take_trait_plan_sites();
                     match self.check_expr(expr, candidate, eff) {
                         Ok(()) => {
+                            let cand_sites = self.take_trait_plan_sites();
+                            self.restore_trait_plan_sites(saved_sites);
+                            self.merge_trait_plan_sites(cand_sites);
                             self.commit_trail(mark);
                             matched = true;
                             break;
                         }
                         Err(err) => {
+                            self.restore_trait_plan_sites(saved_sites);
                             self.rollback_trail(mark);
                             if err.reason().contains("exceeded") {
                                 budget_err = Some(err);
@@ -1043,7 +1437,7 @@ impl Unifier {
                 Ok(Ty::Bool)
             }
             SST::Base(Base::Call(fun, arg))
-                if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.scopes.symbol_names.get(s).is_some_and(|n| n == "not")) =>
+                if matches!(&fun.item, SST::Base(Base::Symbol(s)) if self.scopes.prelude_not_sym == Some(*s)) =>
             {
                 let arg_ty = self.refine_expr_ty_shallow(arg, eff)?;
                 let w_arg = self.widen_singleton_or_refinement(&arg_ty);

@@ -3,11 +3,17 @@
 // so `#![forbid(unsafe_code)]` cannot be placed on the fuzz harness binary itself
 // (the `kikkoscript` and `kikkoscript-common` crates remain strictly `#![forbid(unsafe_code)]`).
 
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-use kikkoscript::{
-    common::{closure::Closure, data::{Bytes, Data, FloatArray}, lambda::Lambda, rat::Rat},
-    vm::fiber::Fiber,
+use kikkoscript::Fiber;
+use kikkoscript_common::{
+    bytecode::{decode_lambda, encode_lambda},
+    lambda::Lambda,
+    regex::{RegexFlags, RegexProgram},
+    Closure, Data, Rat,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -24,6 +30,7 @@ fuzz_target!(|data: &[u8]| {
     sample_set.insert(Data::keyword("k"));
     let mut sample_rec = BTreeMap::new();
     sample_rec.insert("x".to_string(), Data::Integer(1));
+    let sample_rx = RegexProgram::compile("<digit>+", RegexFlags::default()).unwrap();
 
     let mut lambda = Lambda::empty();
     lambda.decls = decls;
@@ -36,12 +43,13 @@ fuzz_target!(|data: &[u8]| {
         Data::Integer(1),
         Data::Integer(-1),
         Data::Float(1.5),
-        Data::Rat(Rat::new(3, 4).unwrap()),
+        Data::rat(Rat::new(3, 4).unwrap()),
         Data::string("x"),
         Data::keyword("tag"),
         Data::kind("Tag"),
-        Data::bytes(Bytes(vec![1, 2, 3])),
-        Data::float_array(FloatArray(vec![1.0, 2.0])),
+        Data::bytes(vec![1, 2, 3]),
+        Data::float_array(vec![1.0, 2.0]),
+        Data::Regex(Arc::new(sample_rx)),
         Data::list(vec![Data::Integer(1), Data::Integer(2)]),
         Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
         Data::map(sample_map),
@@ -50,10 +58,21 @@ fuzz_target!(|data: &[u8]| {
     ];
 
     if lambda.verify_detailed().is_ok() {
-        let mut fiber = Fiber::init(Closure::wrap(Arc::new(lambda)))
+        let mut fiber = Fiber::init(Closure::wrap(Arc::new(lambda.clone())))
             .with_max_frames(64)
             .with_step_budget(10_000)
             .with_memory_budget(256 * 1024);
         let _ = fiber.eval();
+
+        if let Ok(encoded) = encode_lambda(&lambda) {
+            let decoded =
+                decode_lambda(&encoded).expect("verified encoded lambda must decode cleanly");
+            assert!(decoded.verify_detailed().is_ok());
+            let mut fiber2 = Fiber::init(Closure::wrap(decoded))
+                .with_max_frames(64)
+                .with_step_budget(10_000)
+                .with_memory_budget(256 * 1024);
+            let _ = fiber2.eval();
+        }
     }
 });

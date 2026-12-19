@@ -1,0 +1,7 @@
+@pub { score, matcher }
+use std.pred.{ Accepts }
+score = xs -> sum xs
+matcher = xs pats -> zip-with (x p -> x ~~ p) xs pats
+use a.{ score, matcher }
+use std.pred.{ Accepts }
+(score [1, 2, 3], matcher ["ab", "12"] [/<alpha>+/, /<digit>+/])

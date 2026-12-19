@@ -26,8 +26,14 @@ runtimes).
      builders (`with_io`, `with_env_map`, `with_read_root`, `with_tcp_allowlist`,
      `with_exec_allowlist`, `with_shell`, `with_seed`, `with_clock`, `on_effect`).
    - The CLI (`kk run`, `kk repl`) disables `Exec-Shell` and `Exec` by default
-     unless `--allow-shell` is explicitly passed, and offers `--sandbox` for
-     resource-bounded, macro-disabled execution.
+     unless `--allow-shell` is explicitly passed, offers `--sandbox` for
+     resource-bounded, macro-disabled execution, requires explicit
+     `--trust-manifest-caps` before `kk build` honors capability escalations
+     from `Umibudo.toml` `[build]`, authenticates `.umibudo/cache/` entries
+     with HMAC-SHA256 before decoding/parsing, strips `.git` and verifies
+     cached `.umibudo/deps/` checkouts purely in Rust via HMAC-sealed full-tree
+     SHA-256 digests, and opens CLI targets with `O_NOFOLLOW | O_NONBLOCK`
+     bounded regular-file checks.
 3. **Bounded CPU, Stack, and Heap Execution**:
    - **Instruction steps**: `with_step_budget` caps VM steps, regex/grammar
      backtracking steps, and proportional `O(N)` collection/string builtin work.
@@ -96,7 +102,7 @@ runtimes).
    register. Keep host callbacks bounded and avoid panics.
 6. **Legacy Shell Execution (`std.os.exec-shell` / `Exec-Shell`)**: `Exec-Shell` passes
    strings to `/bin/sh -c`. Never enable `with_shell()` for untrusted scripts;
-   prefer shell-free backticks (`` `prog ${arg}` ``) and structured `argv`
+   prefer shell-free `std.os.cmd` (`cmd ["prog", arg]`) and structured `argv`
    `std.os.exec-proc` (`Exec-Proc`) with `with_exec_proc_allowlist` plus
    `with_exec_timeout` and `with_exec_env_allowlist`.
 

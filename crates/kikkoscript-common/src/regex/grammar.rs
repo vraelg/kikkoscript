@@ -42,6 +42,15 @@ pub fn check_grammar_left_recursion_budgeted(
         }
     }
 
+    let mut proto_owners: BTreeSet<&str> = BTreeSet::new();
+    for &rule_name in &defined {
+        if let Some((owner, rest)) = rule_name.split_once(":sym<") {
+            if rest.ends_with('>') {
+                proto_owners.insert(owner);
+            }
+        }
+    }
+
     let mut nullable: BTreeSet<String> = BTreeSet::new();
     // Bounded fixed-point nullability over grammar rules with per-pass Arc dedup.
     for _ in 0..=grammar.len() {
@@ -52,18 +61,31 @@ pub fn check_grammar_left_recursion_budgeted(
                 continue;
             }
             let ptr = Arc::as_ptr(prog) as usize;
-            let is_null = if let Some(&cached) = pass_cache.get(&ptr) {
-                cached
+            let uses_proto_owner = proto_owners.contains(name.as_str());
+            let is_null = if !uses_proto_owner {
+                if let Some(&cached) = pass_cache.get(&ptr) {
+                    cached
+                } else {
+                    let v = node_nullable(
+                        name,
+                        &prog.root,
+                        &nullable,
+                        &defined,
+                        has_empty_arg,
+                        step_budget,
+                    )?;
+                    pass_cache.insert(ptr, v);
+                    v
+                }
             } else {
-                let v = node_nullable(
+                node_nullable(
+                    name,
                     &prog.root,
                     &nullable,
                     &defined,
                     has_empty_arg,
                     step_budget,
-                )?;
-                pass_cache.insert(ptr, v);
-                v
+                )?
             };
             if is_null {
                 nullable.insert(name.clone());
@@ -191,6 +213,7 @@ fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, Re
 }
 
 fn node_nullable(
+    current_rule: &str,
     node: &RxNode,
     nullable_rules: &BTreeSet<String>,
     defined_rules: &BTreeSet<&str>,
@@ -232,10 +255,22 @@ fn node_nullable(
         | RxNode::NegBuiltin(_)
         | RxNode::Class(_)
         | RxNode::CompositeClass(_) => false,
-        RxNode::ProtoDispatch => false,
+        RxNode::ProtoDispatch => {
+            let prefix = format!("{}:sym<", current_rule);
+            nullable_rules
+                .iter()
+                .any(|r| r.starts_with(&prefix) && r.ends_with('>'))
+        }
         RxNode::Seq(xs) => {
             for x in xs {
-                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                if !node_nullable(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )? {
                     return Ok(false);
                 }
             }
@@ -243,7 +278,14 @@ fn node_nullable(
         }
         RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
             for x in xs {
-                if node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                if node_nullable(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )? {
                     return Ok(true);
                 }
             }
@@ -251,7 +293,14 @@ fn node_nullable(
         }
         RxNode::ConjOrdered(xs) | RxNode::ConjLongest(xs) => {
             for x in xs {
-                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                if !node_nullable(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )? {
                     return Ok(false);
                 }
             }
@@ -266,18 +315,53 @@ fn node_nullable(
         } => {
             let ws_ok = !*sigspace || !defined_rules.contains("ws") || nullable_rules.contains("ws");
             ws_ok
-                && node_nullable(open, nullable_rules, defined_rules, has_empty_arg, step_budget)?
-                && node_nullable(inner, nullable_rules, defined_rules, has_empty_arg, step_budget)?
-                && node_nullable(goal, nullable_rules, defined_rules, has_empty_arg, step_budget)?
+                && node_nullable(
+                    current_rule,
+                    open,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )?
+                && node_nullable(
+                    current_rule,
+                    inner,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )?
+                && node_nullable(
+                    current_rule,
+                    goal,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )?
         }
         RxNode::Quant { body, min, sep, .. } => {
             if *min == 0 {
                 true
-            } else if !node_nullable(body, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+            } else if !node_nullable(
+                current_rule,
+                body,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                step_budget,
+            )? {
                 false
             } else if *min >= 2 {
                 match sep {
-                    Some(s) => node_nullable(s, nullable_rules, defined_rules, has_empty_arg, step_budget)?,
+                    Some(s) => node_nullable(
+                        current_rule,
+                        s,
+                        nullable_rules,
+                        defined_rules,
+                        has_empty_arg,
+                        step_budget,
+                    )?,
                     None => true,
                 }
             } else {
@@ -286,9 +370,14 @@ fn node_nullable(
         }
         RxNode::PosCapture(inner)
         | RxNode::NamedCapture(_, inner)
-        | RxNode::WithFlags { body: inner, .. } => {
-            node_nullable(inner, nullable_rules, defined_rules, has_empty_arg, step_budget)?
-        }
+        | RxNode::WithFlags { body: inner, .. } => node_nullable(
+            current_rule,
+            inner,
+            nullable_rules,
+            defined_rules,
+            has_empty_arg,
+            step_budget,
+        )?,
         RxNode::Subrule {
             name,
             zero_width,
@@ -338,7 +427,7 @@ fn collect_left_calls(
                 out.insert(name.to_string());
             }
         }
-        RxNode::Lookahead { body, .. } => {
+        RxNode::Lookahead { body, .. } | RxNode::Lookbehind { body, .. } => {
             collect_left_calls(
                 current_rule,
                 body,
@@ -371,7 +460,14 @@ fn collect_left_calls(
                     out,
                     step_budget,
                 )?;
-                if !node_nullable(x, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+                if !node_nullable(
+                    current_rule,
+                    x,
+                    nullable_rules,
+                    defined_rules,
+                    has_empty_arg,
+                    step_budget,
+                )? {
                     break;
                 }
             }
@@ -410,7 +506,14 @@ fn collect_left_calls(
                 out,
                 step_budget,
             )?;
-            if node_nullable(open, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+            if node_nullable(
+                current_rule,
+                open,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                step_budget,
+            )? {
                 let ws_null = if *sigspace {
                     if defined_rules.contains("ws") {
                         out.insert("ws".to_string());
@@ -433,6 +536,7 @@ fn collect_left_calls(
                         step_budget,
                     )?;
                     if node_nullable(
+                        current_rule,
                         inner,
                         nullable_rules,
                         defined_rules,
@@ -467,7 +571,14 @@ fn collect_left_calls(
                 out,
                 step_budget,
             )?;
-            if node_nullable(body, nullable_rules, defined_rules, has_empty_arg, step_budget)? {
+            if node_nullable(
+                current_rule,
+                body,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                step_budget,
+            )? {
                 if let Some(s) = sep {
                     collect_left_calls(
                         current_rule,

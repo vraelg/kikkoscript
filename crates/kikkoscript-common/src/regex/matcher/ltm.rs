@@ -50,9 +50,11 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 let saved_committed = self.committed_fail.clone();
                 let saved_goal = self.goal_fail.clone();
+                let saved_end = core::mem::replace(&mut self.match_end, self.input.len());
                 self.suppress_failures += 1;
                 let res = self.match_node(body, pos, depth);
                 self.suppress_failures -= 1;
+                self.match_end = saved_end;
                 self.rewind(m);
                 self.committed_fail = saved_committed;
                 self.goal_fail = saved_goal;
@@ -326,50 +328,125 @@ impl<'a> Matcher<'a> {
                 body,
                 min,
                 max,
-                mode,
                 sep,
                 trailing_sep,
-                body_backtracks,
-                sep_backtracks,
+                ..
             } => {
                 let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
                     && sep.is_none()
                     && *max == Some(*min);
+                let mut cur_pos = pos;
+                let mut cur_score = LtmScore {
+                    still_lit: score.still_lit && is_fixed_lit,
+                    ..score
+                };
                 let mut best: Option<(usize, LtmScore)> = None;
-                let mut yields = 0usize;
-                let m = self.mark();
-                let _ = self.match_quant_with_k(
-                    body,
-                    *min,
-                    *max,
-                    *mode,
-                    sep.as_deref(),
-                    *trailing_sep,
-                    *body_backtracks,
-                    *sep_backtracks,
-                    pos,
-                    depth,
-                    &mut |_, mid| {
-                        yields += 1;
-                        let consumed = mid - pos;
-                        let cand_score = LtmScore {
-                            decl_len: score.decl_len + consumed,
-                            lit_prefix: if score.still_lit && is_fixed_lit {
-                                score.lit_prefix + consumed
-                            } else {
-                                score.lit_prefix
-                            },
-                            still_lit: score.still_lit && is_fixed_lit,
-                            terminated: score.terminated,
-                        };
-                        if best.is_none_or(|(_, cur)| cand_score.key() > cur.key()) {
-                            best = Some((mid, cand_score));
+                let mut valid_counts = 0usize;
+                let mut count = 0usize;
+                let mut hit_barrier = false;
+                if *min == 0 {
+                    best = Some((cur_pos, cur_score));
+                    valid_counts += 1;
+                }
+                while max.is_none_or(|m| count < m) {
+                    self.tick()?;
+                    let mut trailing_cand: Option<(usize, LtmScore)> = None;
+                    let (iter_pos, iter_score) = if count > 0 {
+                        if let Some(sep_node) = sep.as_deref() {
+                            match self.probe_declarative_prefix(
+                                sep_node, cur_pos, depth, cur_score,
+                            )? {
+                                Some((after_sep, mut sep_score)) => {
+                                    if !is_fixed_lit {
+                                        sep_score.lit_prefix = score.lit_prefix;
+                                        sep_score.still_lit = false;
+                                    }
+                                    if sep_score.terminated {
+                                        hit_barrier = true;
+                                        if best.is_none_or(|(_, cur)| {
+                                            sep_score.key() > cur.key()
+                                        }) {
+                                            best = Some((after_sep, sep_score));
+                                        }
+                                        break;
+                                    }
+                                    if *trailing_sep {
+                                        trailing_cand = Some((after_sep, sep_score));
+                                    }
+                                    (after_sep, sep_score)
+                                }
+                                None => break,
+                            }
+                        } else {
+                            (cur_pos, cur_score)
                         }
-                        Ok(MatchSignal::Fail)
-                    },
-                )?;
-                self.rewind(m);
-                if yields > 1 {
+                    } else {
+                        (cur_pos, cur_score)
+                    };
+                    match self.probe_declarative_prefix(body, iter_pos, depth, iter_score)? {
+                        Some((after_body, mut body_score)) => {
+                            if !is_fixed_lit {
+                                body_score.lit_prefix = score.lit_prefix;
+                                body_score.still_lit = false;
+                            }
+                            count += 1;
+                            if body_score.terminated {
+                                hit_barrier = true;
+                                if best.is_none_or(|(_, cur)| body_score.key() > cur.key()) {
+                                    best = Some((after_body, body_score));
+                                }
+                                break;
+                            }
+                            if count >= *min {
+                                valid_counts += 1;
+                                if best.is_none_or(|(_, cur)| body_score.key() > cur.key()) {
+                                    best = Some((after_body, body_score));
+                                }
+                            }
+                            if after_body == cur_pos {
+                                if count >= *min {
+                                    break;
+                                }
+                                count = *min;
+                                valid_counts += 1;
+                                if best.is_none_or(|(_, cur)| body_score.key() > cur.key()) {
+                                    best = Some((after_body, body_score));
+                                }
+                                break;
+                            }
+                            cur_pos = after_body;
+                            cur_score = body_score;
+                        }
+                        None => {
+                            if count >= *min {
+                                if let Some((after_sep, sep_score)) = trailing_cand {
+                                    valid_counts += 1;
+                                    if best.is_none_or(|(_, cur)| sep_score.key() > cur.key()) {
+                                        best = Some((after_sep, sep_score));
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !hit_barrier && *max == Some(count) && count >= *min && *trailing_sep {
+                    if let Some(sep_node) = sep.as_deref() {
+                        if let Some((after_sep, mut sep_score)) =
+                            self.probe_declarative_prefix(sep_node, cur_pos, depth, cur_score)?
+                        {
+                            if !is_fixed_lit {
+                                sep_score.lit_prefix = score.lit_prefix;
+                                sep_score.still_lit = false;
+                            }
+                            valid_counts += 1;
+                            if best.is_none_or(|(_, cur)| sep_score.key() > cur.key()) {
+                                best = Some((after_sep, sep_score));
+                            }
+                        }
+                    }
+                }
+                if valid_counts > 1 {
                     if let Some((end, mut s)) = best {
                         s.terminated = true;
                         return Ok(Some((end, s)));
@@ -476,8 +553,7 @@ impl<'a> Matcher<'a> {
                     mode,
                     sep,
                     trailing_sep,
-                    body_backtracks,
-                    sep_backtracks,
+                    ..
                 } => {
                     if self.cps_depth >= MAX_CPS_DEPTH {
                         return Err(RegexRuntimeError::MaxDepthExceeded);
@@ -485,47 +561,177 @@ impl<'a> Matcher<'a> {
                     let is_fixed_lit = matches!(body.as_ref(), RxNode::Literal(_))
                         && sep.is_none()
                         && *max == Some(*min);
-                    let mut best: Option<(usize, LtmScore)> = None;
-                    let mut yields = 0usize;
-                    let m = self.mark();
-                    self.cps_depth += 1;
-                    let quant_res = self.match_quant_with_k(
-                        body,
-                        *min,
-                        *max,
-                        *mode,
-                        sep.as_deref(),
-                        *trailing_sep,
-                        *body_backtracks,
-                        *sep_backtracks,
-                        pos,
-                        depth,
-                        &mut |eng, mid| {
-                            let consumed = mid - pos;
-                            let mid_score = LtmScore {
-                                decl_len: score.decl_len + consumed,
-                                lit_prefix: if score.still_lit && is_fixed_lit {
-                                    score.lit_prefix + consumed
-                                } else {
-                                    score.lit_prefix
-                                },
-                                still_lit: score.still_lit && is_fixed_lit,
-                                terminated: score.terminated,
-                            };
-                            if let Some(done) =
-                                eng.probe_seq_declarative(items, idx + 1, mid, depth, mid_score)?
+                    let mut cur_pos = pos;
+                    let mut cur_score = LtmScore {
+                        still_lit: score.still_lit && is_fixed_lit,
+                        ..score
+                    };
+                    let mut candidates: Vec<(usize, LtmScore)> = Vec::new();
+                    let mut barrier_best: Option<(usize, LtmScore)> = None;
+                    let mut count = 0usize;
+                    let mut hit_barrier = false;
+
+                    if *min == 0 {
+                        self.charge_alloc(core::mem::size_of::<(usize, LtmScore)>())?;
+                        candidates.push((cur_pos, cur_score));
+                    }
+
+                    while max.is_none_or(|m| count < m) {
+                        self.tick()?;
+                        let mut trailing_cand: Option<(usize, LtmScore)> = None;
+                        let (iter_pos, iter_score) = if count > 0 {
+                            if let Some(sep_node) = sep.as_deref() {
+                                match self.probe_declarative_prefix(
+                                    sep_node, cur_pos, depth, cur_score,
+                                )? {
+                                    Some((after_sep, mut sep_score)) => {
+                                        if !is_fixed_lit {
+                                            sep_score.lit_prefix = score.lit_prefix;
+                                            sep_score.still_lit = false;
+                                        }
+                                        if sep_score.terminated {
+                                            hit_barrier = true;
+                                            if barrier_best.is_none_or(|(_, cur)| {
+                                                sep_score.key() > cur.key()
+                                            }) {
+                                                barrier_best = Some((after_sep, sep_score));
+                                            }
+                                            break;
+                                        }
+                                        if *trailing_sep {
+                                            trailing_cand = Some((after_sep, sep_score));
+                                        }
+                                        (after_sep, sep_score)
+                                    }
+                                    None => break,
+                                }
+                            } else {
+                                (cur_pos, cur_score)
+                            }
+                        } else {
+                            (cur_pos, cur_score)
+                        };
+
+                        match self.probe_declarative_prefix(body, iter_pos, depth, iter_score)? {
+                            Some((after_body, mut body_score)) => {
+                                if !is_fixed_lit {
+                                    body_score.lit_prefix = score.lit_prefix;
+                                    body_score.still_lit = false;
+                                }
+                                count += 1;
+                                if body_score.terminated {
+                                    hit_barrier = true;
+                                    if barrier_best
+                                        .is_none_or(|(_, cur)| body_score.key() > cur.key())
+                                    {
+                                        barrier_best = Some((after_body, body_score));
+                                    }
+                                    break;
+                                }
+                                if count >= *min {
+                                    self.charge_alloc(core::mem::size_of::<(usize, LtmScore)>())?;
+                                    candidates.push((after_body, body_score));
+                                }
+                                if after_body == cur_pos {
+                                    if count < *min {
+                                        count = *min;
+                                        self.charge_alloc(core::mem::size_of::<(
+                                            usize,
+                                            LtmScore,
+                                        )>())?;
+                                        candidates.push((after_body, body_score));
+                                    }
+                                    break;
+                                }
+                                cur_pos = after_body;
+                                cur_score = body_score;
+                            }
+                            None => {
+                                if count >= *min {
+                                    if let Some((after_sep, sep_score)) = trailing_cand {
+                                        self.charge_alloc(core::mem::size_of::<(
+                                            usize,
+                                            LtmScore,
+                                        )>())?;
+                                        candidates.push((after_sep, sep_score));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if !hit_barrier && *max == Some(count) && count >= *min && *trailing_sep {
+                        if let Some(sep_node) = sep.as_deref() {
+                            if let Some((after_sep, mut sep_score)) =
+                                self.probe_declarative_prefix(sep_node, cur_pos, depth, cur_score)?
                             {
-                                yields += 1;
-                                if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
-                                    best = Some(done);
+                                if !is_fixed_lit {
+                                    sep_score.lit_prefix = score.lit_prefix;
+                                    sep_score.still_lit = false;
+                                }
+                                if sep_score.terminated {
+                                    hit_barrier = true;
+                                    if barrier_best
+                                        .is_none_or(|(_, cur)| sep_score.key() > cur.key())
+                                    {
+                                        barrier_best = Some((after_sep, sep_score));
+                                    }
+                                } else {
+                                    self.charge_alloc(core::mem::size_of::<(usize, LtmScore)>())?;
+                                    candidates.push((after_sep, sep_score));
                                 }
                             }
-                            Ok(MatchSignal::Fail)
-                        },
-                    );
+                        }
+                    }
+
+                    let mut best = barrier_best;
+                    let mut yields = usize::from(barrier_best.is_some());
+                    self.cps_depth += 1;
+                    let tail_res: Result<(), RegexRuntimeError> = (|| {
+                        match mode {
+                            QuantMode::Ratchet => {
+                                if !hit_barrier {
+                                    if let Some(&(mid, mid_score)) = candidates.last() {
+                                        if let Some(done) = self.probe_seq_declarative(
+                                            items,
+                                            idx + 1,
+                                            mid,
+                                            depth,
+                                            mid_score,
+                                        )? {
+                                            yields += 1;
+                                            if best
+                                                .is_none_or(|(_, cur)| done.1.key() > cur.key())
+                                            {
+                                                best = Some(done);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                for &(mid, mid_score) in candidates.iter().rev() {
+                                    self.tick()?;
+                                    if let Some(done) = self.probe_seq_declarative(
+                                        items,
+                                        idx + 1,
+                                        mid,
+                                        depth,
+                                        mid_score,
+                                    )? {
+                                        yields += 1;
+                                        if best.is_none_or(|(_, cur)| done.1.key() > cur.key()) {
+                                            best = Some(done);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
                     self.cps_depth -= 1;
-                    let _ = quant_res?;
-                    self.rewind(m);
+                    tail_res?;
                     if yields > 1 {
                         if let Some((end, mut s)) = best {
                             s.terminated = true;

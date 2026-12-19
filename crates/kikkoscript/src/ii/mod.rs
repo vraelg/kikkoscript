@@ -31,7 +31,7 @@ mod emit;
 mod format;
 mod parse;
 
-pub use emit::{stringify, stringify_pretty};
+pub use emit::{stringify, stringify_pretty, try_stringify, try_stringify_pretty};
 pub use format::format;
 pub use parse::{is_valid_inst, is_valid_tag_name, is_valid_uuid};
 
@@ -265,14 +265,29 @@ impl IIValue {
         }
     }
 
-    /// Serializes `self` into compact single-line `.ii` text.
+    /// Serializes `self` into compact single-line `.ii` text (see [`stringify`]
+    /// for identifier/tag preconditions, or [`Self::try_to_string_compact`] for
+    /// validated emission).
     pub fn to_string_compact(&self) -> String {
         stringify(self)
     }
 
-    /// Serializes `self` into canonical 4-space indented `.ii` text.
+    /// Serializes `self` into canonical 4-space indented `.ii` text (see
+    /// [`stringify_pretty`] for preconditions, or [`Self::try_to_string_pretty`]
+    /// for validated emission).
     pub fn to_string_pretty(&self) -> String {
         stringify_pretty(self)
+    }
+
+    /// Validates identifiers/tags and serializes `self` into compact `.ii` text.
+    pub fn try_to_string_compact(&self) -> Result<String, IIError> {
+        try_stringify(self)
+    }
+
+    /// Validates identifiers/tags and serializes `self` into canonical 4-space
+    /// indented `.ii` text.
+    pub fn try_to_string_pretty(&self) -> Result<String, IIError> {
+        try_stringify_pretty(self)
     }
 
     /// Converts this [`IIValue`] iteratively into a KikkoScript `II` ADT [`Data`]
@@ -282,9 +297,20 @@ impl IIValue {
     }
 
     /// Converts a KikkoScript `II` ADT [`Data`] value iteratively into an
-    /// [`IIValue`] (enforcing [`MAX_SAFE_II_DEPTH`]).
+    /// [`IIValue`] while enforcing [`MAX_SAFE_II_DEPTH`] and
+    /// [`DEFAULT_MAX_II_BYTES`] (preventing shared-DAG host OOM amplification).
     pub fn from_ii_data(data: &Data) -> Result<IIValue, IIError> {
-        data_to_ii_value(data)
+        data_to_ii_value_bounded(data, MAX_SAFE_II_DEPTH, DEFAULT_MAX_II_BYTES)
+    }
+
+    /// Converts a KikkoScript `II` ADT [`Data`] value iteratively into an
+    /// [`IIValue`] with explicit `max_depth` and `max_bytes` caps.
+    pub fn from_ii_data_bounded(
+        data: &Data,
+        max_depth: usize,
+        max_bytes: usize,
+    ) -> Result<IIValue, IIError> {
+        data_to_ii_value_bounded(data, max_depth, max_bytes)
     }
 
     /// Drops an arbitrarily deep [`IIValue`] iteratively using an explicit heap
@@ -1234,8 +1260,26 @@ pub(crate) fn ii_value_to_data(root: &IIValue) -> Data {
     }
 }
 
-/// Iteratively converts a KikkoScript `II` ADT [`Data`] value into an [`IIValue`].
-pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
+/// Iteratively converts a KikkoScript `II` ADT [`Data`] value into an [`IIValue`]
+/// while enforcing explicit depth and cumulative byte/node caps (preventing
+/// shared-`Arc` DAG amplification from exhausting host memory).
+pub(crate) fn data_to_ii_value_bounded(
+    root: &Data,
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<IIValue, IIError> {
+    let capped_depth = max_depth.min(MAX_SAFE_II_DEPTH);
+    let node_cost = core::mem::size_of::<IIValue>().max(32);
+    let mut bytes_used: usize = 0;
+    let charge = |used: &mut usize, delta: usize| -> Result<(), IIError> {
+        let next = used.saturating_add(delta);
+        if next > max_bytes {
+            return Err(IIError::MemoryLimit(max_bytes));
+        }
+        *used = next;
+        Ok(())
+    };
+
     enum BuildFrame<'a> {
         List {
             items: &'a [Data],
@@ -1272,12 +1316,13 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
 
     loop {
         if let Some(val) = cur.take() {
-            if frames.len() > MAX_SAFE_II_DEPTH {
+            if frames.len() > capped_depth {
                 return Err(IIError::syntax(format!(
                     "ii nesting depth limit ({}) exceeded",
-                    MAX_SAFE_II_DEPTH
+                    capped_depth
                 )));
             }
+            charge(&mut bytes_used, node_cost)?;
             let Data::Label(lbl) = val else {
                 return Err(IIError::type_error(format!(
                     "Expected an `II` ADT value, found '{}'",
@@ -1306,11 +1351,17 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
                     _ => return Err(IIError::type_error("Invalid `II-Float` payload".into())),
                 },
                 "II-Str" => match &lbl.1 {
-                    Data::String(s) => produced = Some(IIValue::Str(s.as_str().to_string())),
+                    Data::String(s) => {
+                        charge(&mut bytes_used, s.as_str().len())?;
+                        produced = Some(IIValue::Str(s.as_str().to_string()));
+                    }
                     _ => return Err(IIError::type_error("Invalid `II-Str` payload".into())),
                 },
                 "II-Keyword" => match &lbl.1 {
-                    Data::Keyword(k) => produced = Some(IIValue::Keyword(k.as_str().to_string())),
+                    Data::Keyword(k) => {
+                        charge(&mut bytes_used, k.as_str().len())?;
+                        produced = Some(IIValue::Keyword(k.as_str().to_string()));
+                    }
                     _ => return Err(IIError::type_error("Invalid `II-Keyword` payload".into())),
                 },
                 "II-None" => match lbl.1 {
@@ -1329,6 +1380,7 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
                                 "`II-Tag` expects `(String, II)` payload".into(),
                             ));
                         };
+                        charge(&mut bytes_used, tag.as_str().len())?;
                         frames.push(BuildFrame::TagWrap(tag.as_str().to_string()));
                         cur = Some(&items[1]);
                         continue;
@@ -1344,10 +1396,11 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
                         if xs.is_empty() {
                             produced = Some(IIValue::List(Vec::new()));
                         } else {
+                            let cap = xs.len().min(64);
                             frames.push(BuildFrame::List {
                                 items: xs.as_slice(),
                                 idx: 1,
-                                built: Vec::with_capacity(xs.len()),
+                                built: Vec::with_capacity(cap),
                             });
                             cur = Some(&xs[0]);
                             continue;
@@ -1395,6 +1448,7 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
                                 "`II-Record` expects `(String, Map String II)` payload".into(),
                             ));
                         };
+                        charge(&mut bytes_used, name.as_str().len())?;
                         let mut iter = fields.iter();
                         if let Some((k, v)) = iter.next() {
                             let Data::String(ks) = k else {
@@ -1402,6 +1456,7 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
                                     "`II-Record` field keys must be Strings".into(),
                                 ));
                             };
+                            charge(&mut bytes_used, ks.as_str().len().saturating_add(32))?;
                             frames.push(BuildFrame::Record {
                                 name: name.as_str().to_string(),
                                 iter,
@@ -1512,6 +1567,7 @@ pub(crate) fn data_to_ii_value(root: &Data) -> Result<IIValue, IIError> {
                             "`II-Record` field keys must be Strings".into(),
                         ));
                     };
+                    charge(&mut bytes_used, ks.as_str().len().saturating_add(32))?;
                     frames.push(BuildFrame::Record {
                         name,
                         iter,

@@ -238,17 +238,41 @@ fn needs_prefix_parens_data(v: &Data) -> bool {
 }
 
 /// Serializes an [`IIValue`] into compact single-line `.ii` text (iteratively).
+///
+/// Preconditions: assumes `IIValue::Keyword`, `IIValue::Record` names/field names,
+/// and `IIValue::Tag` names (and built-in `#inst`/`#uuid` payloads) are valid
+/// `.ii` identifiers/tags. For untrusted or programmatically constructed
+/// [`IIValue`]s, prefer [`try_stringify`].
 pub fn stringify(val: &IIValue) -> String {
-    stringify_value_inner(val, false)
+    stringify_value_inner(val, false, false).expect("infallible stringify")
 }
 
 /// Serializes an [`IIValue`] into canonical 4-space indented `.ii` text
 /// (iteratively).
+///
+/// Preconditions: assumes `IIValue::Keyword`, `IIValue::Record` names/field names,
+/// and `IIValue::Tag` names (and built-in `#inst`/`#uuid` payloads) are valid
+/// `.ii` identifiers/tags. For untrusted or programmatically constructed
+/// [`IIValue`]s, prefer [`try_stringify_pretty`].
 pub fn stringify_pretty(val: &IIValue) -> String {
-    stringify_value_inner(val, true)
+    stringify_value_inner(val, true, false).expect("infallible stringify_pretty")
 }
 
-fn stringify_value_inner(root: &IIValue, pretty: bool) -> String {
+/// Validates and serializes an [`IIValue`] into compact single-line `.ii` text,
+/// enforcing the same identifier, tag, and reserved-tag (`#rat`, `#float`,
+/// `#inst`, `#uuid`) validators as the VM `std.ii.stringify` builtin.
+pub fn try_stringify(val: &IIValue) -> Result<String, IIError> {
+    stringify_value_inner(val, false, true)
+}
+
+/// Validates and serializes an [`IIValue`] into canonical 4-space indented `.ii`
+/// text, enforcing the same identifier, tag, and reserved-tag validators as the
+/// VM `std.ii.stringify-pretty` builtin.
+pub fn try_stringify_pretty(val: &IIValue) -> Result<String, IIError> {
+    stringify_value_inner(val, true, true)
+}
+
+fn stringify_value_inner(root: &IIValue, pretty: bool, validate: bool) -> Result<String, IIError> {
     enum Task<'a> {
         Val(&'a IIValue, usize),
         Literal(&'static str),
@@ -364,6 +388,12 @@ fn stringify_value_inner(root: &IIValue, pretty: bool) -> String {
                 level,
             } => {
                 if let Some((k, v)) = iter.next() {
+                    if validate && !is_valid_field_name(k.as_str()) {
+                        return Err(IIError::type_error(format!(
+                            "Invalid `II-Record` field name `{}`",
+                            k.as_str()
+                        )));
+                    }
                     if !first {
                         out.push_str(if pretty { ",\n" } else { ", " });
                     }
@@ -401,6 +431,12 @@ fn stringify_value_inner(root: &IIValue, pretty: bool) -> String {
                     let _ = push_escaped_ii_str(&mut out, s, usize::MAX);
                 }
                 IIValue::Keyword(k) => {
+                    if validate && !is_valid_keyword_name(k.as_str()) {
+                        return Err(IIError::type_error(format!(
+                            "Invalid `II-Keyword` name `{}`",
+                            k.as_str()
+                        )));
+                    }
                     out.push(':');
                     out.push_str(k);
                 }
@@ -416,6 +452,47 @@ fn stringify_value_inner(root: &IIValue, pretty: bool) -> String {
                     }
                 }
                 IIValue::Tag(tag, inner) => {
+                    if validate {
+                        if !is_valid_tag_name(tag.as_str()) {
+                            return Err(IIError::type_error(format!(
+                                "Invalid `II-Tag` name `{}`",
+                                tag.as_str()
+                            )));
+                        }
+                        match tag.as_str() {
+                            "rat" => {
+                                return Err(IIError::type_error(
+                                    "Use `IIValue::Rat` instead of `IIValue::Tag(\"rat\", ...)`"
+                                        .into(),
+                                ));
+                            }
+                            "float" => {
+                                return Err(IIError::type_error(
+                                    "Use `IIValue::Float` instead of `IIValue::Tag(\"float\", ...)`"
+                                        .into(),
+                                ));
+                            }
+                            "inst" => match inner.as_ref() {
+                                IIValue::Str(s) if is_valid_inst(s.as_str()) => {}
+                                _ => {
+                                    return Err(IIError::type_error(
+                                        "`IIValue::Tag(\"inst\", ...)` requires a valid RFC 3339 `IIValue::Str` timestamp"
+                                            .into(),
+                                    ));
+                                }
+                            },
+                            "uuid" => match inner.as_ref() {
+                                IIValue::Str(s) if is_valid_uuid(s.as_str()) => {}
+                                _ => {
+                                    return Err(IIError::type_error(
+                                        "`IIValue::Tag(\"uuid\", ...)` requires a valid 36-char hex `IIValue::Str` UUID"
+                                            .into(),
+                                    ));
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
                     out.push('#');
                     out.push_str(tag);
                     if needs_prefix_parens_val(inner) {
@@ -464,6 +541,12 @@ fn stringify_value_inner(root: &IIValue, pretty: bool) -> String {
                     }
                 }
                 IIValue::Record { name, fields } => {
+                    if validate && !is_valid_record_name(name.as_str()) {
+                        return Err(IIError::type_error(format!(
+                            "Invalid `II-Record` name `{}`",
+                            name.as_str()
+                        )));
+                    }
                     out.push_str(name);
                     if fields.is_empty() {
                         out.push_str(" {}");
@@ -479,7 +562,7 @@ fn stringify_value_inner(root: &IIValue, pretty: bool) -> String {
             },
         }
     }
-    out
+    Ok(out)
 }
 
 /// Iteratively serializes a KikkoScript `II` ADT [`Data`] value with full

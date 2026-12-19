@@ -284,6 +284,8 @@ pub(super) struct ModuleTraitExports {
     /// Maps exported nominal type / record / opaque / contract name ->
     /// `(TypeDef, [(ctor_name, adt_name)])`.
     pub types: HashMap<String, (super::TypeDef, Vec<(String, String)>)>,
+    /// Maps exported effect alias name (`"App-IO"`) -> expanded effect tags.
+    pub effect_aliases: HashMap<String, Vec<EffectTag>>,
 }
 
 impl Unifier {
@@ -330,24 +332,152 @@ impl Unifier {
     /// `None` when handled dynamically by `Opcode::SmartMatch` (`==`, `Regex`,
     /// `Set`, `Map`, or function predicate), or `Some(resolved_accepts_target)`
     /// when elaborated statically to an `Accepts` dictionary call.
-    pub(super) fn smartmatch_site_dispatch_key(
+    pub(super) fn smartmatch_site_dispatch_key_canon(
         &self,
         key: crate::common::SpanKey,
+        param_canon: &HashMap<UniqueSymbol, (UniqueSymbol, usize)>,
     ) -> Option<String> {
         let dict = self.traits.trait_plan.smartmatch_sites.get(&key)?;
-        match dict {
-            DictExpr::Deferred(cid) => {
-                for frame in self.traits.wanted_stack.iter().rev() {
-                    if let Some(wc) = frame.iter().find(|w| w.id == *cid) {
-                        return Some(format!("Accepts<{}>", self.resolve_ty(&wc.ty)));
+        Some(self.dict_expr_dispatch_key_canon(dict, param_canon).0)
+    }
+
+    /// Computes `(canonical_key, human_description)` for a static trait
+    /// dictionary expression, chasing `DictExpr::Deferred` through both
+    /// `resolved_constraints` and active `wanted_stack` frames and
+    /// canonicalizing arm-local synthetic dictionary parameters via
+    /// `param_canon` so Castagna intersection arms can verify that every shared
+    /// AST call site resolves to an identical static dictionary.
+    pub(super) fn dict_expr_dispatch_key_canon(
+        &self,
+        dict: &DictExpr,
+        param_canon: &HashMap<UniqueSymbol, (UniqueSymbol, usize)>,
+    ) -> (String, String) {
+        fn go(
+            u: &Unifier,
+            expr: &DictExpr,
+            param_canon: &HashMap<UniqueSymbol, (UniqueSymbol, usize)>,
+            depth: usize,
+        ) -> (String, String) {
+            if depth > 32 {
+                let s = format!("{:?}", expr);
+                return (s.clone(), s);
+            }
+            match expr {
+                DictExpr::Deferred(cid) => {
+                    if let Some(resolved) = u.traits.trait_plan.resolved_constraints.get(cid) {
+                        return go(u, resolved, param_canon, depth + 1);
+                    }
+                    for frame in u.traits.wanted_stack.iter().rev() {
+                        if let Some(wc) = frame.iter().find(|w| w.id == *cid) {
+                            let resolved_ty = u.resolve_ty(&wc.ty);
+                            return match &wc.effect {
+                                Some(e) => {
+                                    let resolved_eff = u.resolve_effect_row(e);
+                                    (
+                                        format!(
+                                            "{}<{:?} / {:?}>",
+                                            wc.trait_name, resolved_ty, resolved_eff
+                                        ),
+                                        format!(
+                                            "{}<{} can {:?}>",
+                                            wc.trait_name, resolved_ty, resolved_eff
+                                        ),
+                                    )
+                                }
+                                None => (
+                                    format!("{}<{:?}>", wc.trait_name, resolved_ty),
+                                    format!("{}<{}>", wc.trait_name, resolved_ty),
+                                ),
+                            };
+                        }
+                    }
+                    let s = format!("Deferred({})", cid);
+                    (s.clone(), s)
+                }
+                DictExpr::ImplRef(access) => {
+                    let s = format!("ImplRef({:?})", access);
+                    (s.clone(), s)
+                }
+                DictExpr::LocalParam(sym) => {
+                    if let Some((owner, slot)) = param_canon.get(sym) {
+                        let k = format!("LocalParamSlot({:?}#{})", owner, slot);
+                        let d = format!("dictionary parameter #{}", slot);
+                        (k, d)
+                    } else {
+                        let s = format!("LocalParam({:?})", sym);
+                        (s.clone(), s)
                     }
                 }
-                if let Some(resolved) = self.traits.trait_plan.resolved_constraints.get(cid) {
-                    return Some(format!("{:?}", resolved));
+                DictExpr::SelfImplMethod(sym) => {
+                    let s = format!("SelfImplMethod({:?})", sym);
+                    (s.clone(), s)
                 }
-                Some(format!("Deferred({})", cid))
+                DictExpr::ImplApp(access, args) => {
+                    let parts: Vec<(String, String)> = args
+                        .iter()
+                        .map(|a| go(u, a, param_canon, depth + 1))
+                        .collect();
+                    let k = format!(
+                        "ImplApp({:?}, [{}])",
+                        access,
+                        parts
+                            .iter()
+                            .map(|(k, _)| k.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    let d = format!(
+                        "ImplApp({:?}, [{}])",
+                        access,
+                        parts
+                            .iter()
+                            .map(|(_, d)| d.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    (k, d)
+                }
             }
-            other => Some(format!("{:?}", other)),
+        }
+        go(self, dict, param_canon, 0)
+    }
+
+    /// Rewrites synthetic `DictExpr::LocalParam(old)` references into their
+    /// canonical committed `UniqueSymbol` across a `DictExpr` (and any
+    /// `Deferred(cid)` entries it references in `resolved_constraints`).
+    pub(super) fn remap_dict_expr_params(
+        &mut self,
+        expr: &mut DictExpr,
+        remap: &HashMap<UniqueSymbol, UniqueSymbol>,
+        depth: usize,
+    ) {
+        if remap.is_empty() || depth > 32 {
+            return;
+        }
+        match expr {
+            DictExpr::LocalParam(sym) => {
+                if let Some(&canon) = remap.get(sym) {
+                    *sym = canon;
+                }
+            }
+            DictExpr::ImplApp(_, args) => {
+                for a in args {
+                    self.remap_dict_expr_params(a, remap, depth + 1);
+                }
+            }
+            DictExpr::Deferred(cid) => {
+                let cid_val = *cid;
+                if let Some(mut resolved) =
+                    self.traits.trait_plan.resolved_constraints.remove(&cid_val)
+                {
+                    self.remap_dict_expr_params(&mut resolved, remap, depth + 1);
+                    self.traits
+                        .trait_plan
+                        .resolved_constraints
+                        .insert(cid_val, resolved);
+                }
+            }
+            DictExpr::ImplRef(_) | DictExpr::SelfImplMethod(_) => {}
         }
     }
 
@@ -562,7 +692,12 @@ impl Unifier {
             method_defs.push((m.name.clone(), portable_sig));
         }
 
-        self.traits.trait_defs.insert(
+        if self.scopes.decl_scope_depth == 0 {
+            if let Some(frame) = self.scopes.local_declared_traits_stack.last_mut() {
+                frame.insert(decl.name.clone());
+            }
+        }
+        self.insert_scoped_trait_def(
             decl.name.clone(),
             TraitDef {
                 name: decl.name.clone(),

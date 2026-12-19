@@ -4,11 +4,11 @@
 > standing invariants, and `/compact`-driven development loop protocol for
 > KikkoScript (`kk`, `kikkoscript`, `kikkoscript-common`, `kikkoscript-derive`).
 >
-> **Status Snapshot (refreshed after Wave 8)**:
+> **Status Snapshot (refreshed after Wave 9)**:
 > - **Group A (Waves 1–6)**: **Complete** (`234c6a0`, `476ccf1`, `a26f63b`, `5fc908c`, `a6fafec`, `136306d`, plus follow-ups `4e4f897` and `4934868`).
-> - **Group B Progress**: **Waves 7–8 Complete** (Wave 7 `059297e`: Real-World Downstream Dogfooding & FFI Friction; Wave 8: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`) constraint dispatch, `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib authentication & compact summaries, editor grammar lockstep, and 4-round adversarial audit `PASS` with `0C/0H/0M/0L`).
-> - **Active Frontier**: **Group B — Wave 9** (Continuous Fuzzing, Differential Oracles & Adversarial Re-Audit), followed by Wave 10 and Group C (optional Wave 11 + Wave 12 Release Engineering).
-> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 300 core integration + 65 core unit (57 `no_std`) + 17 CLI integration + 59 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
+> - **Group B Progress**: **Waves 7–9 Complete** (Wave 7 `059297e`: Real-World Downstream Dogfooding & FFI Friction; Wave 8 `058d61f`: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp`, `kk doc`, editor grammar lockstep; Wave 9: 10 fuzz targets with 92 refreshed Wave 1–8 seeds, 4 differential fuzzing oracles + offline CI mirrors, 302.4M+ cumulative clean post-fix release soak executions catching & fixing 9 real bugs including separate-compilation `resolve_scheme_for_export`, and dual independent Security & Infrastructure + Rust FOSS Critic re-audit panels both closing at `VERDICT: PASS (0C/0H/0M/0L)`).
+> - **Active Frontier**: **Group B — Wave 10** (Profile-Guided VM, Compiler & Startup Optimization), followed by Group C (optional Wave 11 + Wave 12 Release Engineering).
+> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 312 core integration + 65 core unit (57 `no_std`) + 24 CLI integration + 59 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
 
 ---
 
@@ -150,15 +150,15 @@ Execute Waves 7–10 one wave per `/compact` batch; re-run targeted passes until
   - Synchronized `editors/tree-sitter-kikkoscript/grammar.js` (verified cleanly via `tree-sitter generate` and `tree-sitter parse`), `editors/vscode/syntaxes/kikkoscript.tmLanguage.json`, `editors/README.md`, and `docs/reference.md`, passing a 4-round independent adversarial audit (`PASS`, `0C/0H/0M/0L`).
 
 ### Wave 9 (Circular Loop) — Continuous Fuzzing, Differential Oracles & Adversarial Re-Audit
-- [ ] **Existing 6 `fuzz/fuzz_targets/` corpus refresh & soak**:
-  - Refresh seeds across `fuzz_lex_read`, `fuzz_parse_expand`, `fuzz_typecheck`, `fuzz_bytecode_verify_vm`, `fuzz_regex_grammar`, and `fuzz_format_idempotent` to cover Wave 1–8 constructs (`true`/`false`, `#:ns{}`, `#_`, heredocs, `~`/`&`/`&&` grammars, `trait Arith`, `std.ii`, deferred `~~`), and run to target budgets (documenting exact execution counts and any hardware/CI split for the full `>= 10^8` soak).
-- [ ] **Add and run 4 differential fuzzing oracles**:
-  - Formatter semantic equivalence (`eval(s) == eval(format(s))`)
-  - Separate-compilation vs. whole-program equivalence (`ModuleCache` vs. `compile_module_tree`)
-  - Wave 4 `.ii` inert data format round-trip and canonical-format fuzzing (`parse` -> `stringify`/`format` -> `parse`)
-  - Malformed LSP JSON-RPC and untrusted `.kkb` v2 bytecode fuzzing
-- [ ] **Independent adversarial re-audit panels**:
-  - Run fresh Security & Infrastructure + Rust FOSS Critic audit panels covering all Wave 1–8 additions (`ii`, `umibudo` workspaces/cache/build profiles, Raku S05 `&`/`&&`/`~`, `kk debug-grammar`, `trait Arith`, `infer.rs` clamping, Wave 8 LSP/SmartMatch); iterate until `PASS` (`0 Critical, 0 High, 0 Medium, 0 Low`).
+- [x] **Existing 6 `fuzz/fuzz_targets/` corpus refresh & soak**:
+  - Refreshed seeds across `fuzz_lex_read`, `fuzz_parse_expand`, `fuzz_typecheck`, `fuzz_bytecode_verify_vm`, `fuzz_regex_grammar`, and `fuzz_format_idempotent` (92 total curated seeds across all 10 targets under `fuzz/corpus/<target>/`), verified 302.4M+ cumulative clean post-fix release soak executions (`> 1.64 × 10^8` in the single post-R1 pass) with exact counts and PR/nightly CI split logged in [`docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md`](./logs/2026-12-18-wave9-fuzzing-and-reaudit.md).
+- [x] **Add and run 4 differential fuzzing oracles**:
+  - Formatter semantic equivalence (`fuzz_diff_format_eval` + `oracle_1_*`: `eval(s) == eval(format(s))`)
+  - Separate-compilation vs. whole-program equivalence (`fuzz_diff_separate_compile` + `oracle_2_*`: bidirectional `ModuleCache` vs. `compile_module_tree_checked`, catching & fixing `resolve_scheme_for_export`)
+  - Wave 4 `.ii` inert data format round-trip and canonical-format fuzzing (`fuzz_diff_ii_roundtrip` + `oracle_3_*`: `parse` -> `stringify`/`format` -> `parse` + Rust/`std.ii` parity)
+  - Malformed LSP JSON-RPC and untrusted `.kkb` v2 bytecode fuzzing (`fuzz_lsp_and_kkb` + `wave9_lsp_fuzz.rs` + `oracle_4b_*`), wired into `.github/workflows/ci.yml`
+- [x] **Independent adversarial re-audit panels**:
+  - Executed dual independent Security & Infrastructure (3 rounds: `1C/2H/5M/2L` -> `0C/0H/1M/1L` -> `PASS`) and Rust FOSS Critic (3 rounds: `6C/5H/6M/2L` -> `5C/1H/3M/0L` -> `PASS`) re-audit panels covering Waves 1–8 + Wave 9; both independently returned `VERDICT: PASS (0C/0H/0M/0L)` with all remediations and regressions logged in [`docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md`](./logs/2026-12-18-wave9-fuzzing-and-reaudit.md).
 
 ### Wave 10 (Circular Loop) — Profile-Guided VM, Compiler & Startup Optimization
 - [ ] **Strictly flamegraph- and `crates/kikkoscript/benches/vm_bench.rs`-driven** (capture before/after benchmarks; keep only verified wins):
@@ -196,10 +196,10 @@ Execute remaining waves in bounded single-wave batches separated by `/compact` s
    - [x] Batch 2: Wave 2 (`476ccf1`) + Wave 3 (`a26f63b`)
    - [x] Batch 3: Gate 4a + Wave 4 (`5fc908c`) + Wave 5 (`a6fafec`)
    - [x] Batch 4: Gate 6a + Wave 6 Gate 6b (`136306d`, `4e4f897`, `4934868`)
-2. **Completed — Batch 5 (Wave 7) & Batch 6 (Wave 8)**:
+2. **Completed — Batch 5 (Wave 7), Batch 6 (Wave 8) & Batch 7 (Wave 9)**:
    - [x] Batch 5: Wave 7 (`059297e` — Real-World Downstream Dogfooding & FFI Friction — 4 consumer workloads, standalone `examples/rust-adapter/`, 9 root-cause seams fixed, Gate 6a watchlist decided, 4-round adversarial audit `PASS`).
-   - [x] Batch 6: Wave 8 (35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib rendering, editor grammar lockstep, 4-round adversarial audit `PASS`).
-3. **Next — Batch 7 (Wave 9)**: `/compact` -> `/goal Wave 9` (Fuzzing, 4 differential oracles, Security & Rust Critic re-audit panels). Tick checkboxes, commit locally.
-4. **Batch 8 (Wave 10)**: `/compact` -> `/goal Wave 10` (Flamegraph & `vm_bench.rs`-driven optimization). Tick checkboxes, commit locally.
+   - [x] Batch 6: Wave 8 (`058d61f` — 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib rendering, editor grammar lockstep, 4-round adversarial audit `PASS`).
+   - [x] Batch 7: Wave 9 (10 fuzz targets with 92 refreshed seeds, 4 differential oracles + CI mirrors, 302.4M+ clean post-fix release soak executions catching 9 real bugs, dual independent Security & Infrastructure + Rust FOSS Critic re-audit panels both closing at `VERDICT: PASS (0C/0H/0M/0L)`).
+3. **Next — Batch 8 (Wave 10)**: `/compact` -> `/goal Wave 10` (Flamegraph & `vm_bench.rs`-driven optimization). Tick checkboxes, commit locally.
 5. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.
 6. **Batch 9 (Wave 11 decision + Wave 12 Release)**: `/compact` -> quick opt-in/defer decision on Wave 11 items -> `/goal Wave 12` (Release Engineering).

@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use kikkoscript::{
     analyze_document,
     inspect::{lint_module_with_prelude, DiagnosticInfo},
-    typecheck_module_with_prelude, typecheck_with_prelude, Edition, Module, Source, Syntax,
+    typecheck_module_with_prelude, typecheck_with_prelude, Edition, Module, Syntax,
 };
 
 use crate::{
@@ -148,14 +148,9 @@ fn collect_test_kk_files_for_check(
 
 fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
     let path = &opts.path;
-    if !path.exists() {
-        return Err(CheckFailure::Io(format!(
-            "Path '{}' does not exist",
-            path.display()
-        )));
-    }
+    let is_file = crate::manifest::classify_cli_target_path(path).map_err(CheckFailure::Io)?;
 
-    if path.is_file() {
+    if is_file {
         if opts.package.is_some() {
             return Err(CheckFailure::Io(
                 "`-p` / `--package` can only be used on a package or workspace directory"
@@ -168,9 +163,8 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
                     .to_string(),
             ));
         }
-        let source = Source::path(path).map_err(|_| {
-            CheckFailure::Io(format!("Could not find source file '{}'", path.display()))
-        })?;
+        let source = crate::manifest::read_source_nofollow_bounded(path)
+            .map_err(CheckFailure::Io)?;
         let inf = typecheck_with_prelude(Arc::clone(&source)).map_err(CheckFailure::Syntax)?;
         let analysis = analyze_document(Arc::clone(&source));
         let display_path = source.path_display();
@@ -295,9 +289,8 @@ fn run_check_opts(opts: &CheckOpts) -> Result<CheckSuccess, CheckFailure> {
                     load_workspace_member_candidates(&ws_ctx, member, &dev_resolve)
                         .map_err(CheckFailure::Io)?;
                 for tf in &test_files {
-                    let src = Source::path(tf).map_err(|_| {
-                        CheckFailure::Io(format!("Could not read test file '{}'", tf.display()))
-                    })?;
+                    let src = crate::manifest::read_source_nofollow_bounded(tf)
+                        .map_err(CheckFailure::Io)?;
                     let self_stem = tf.file_stem().and_then(|s| s.to_str());
                     let siblings = select_referenced_siblings(&src, self_stem, &candidates);
                     let test_mod = Module::from_parts(src, siblings);
@@ -519,6 +512,7 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kikkoscript::Source;
 
     #[test]
     fn json_escape_handles_special_chars() {

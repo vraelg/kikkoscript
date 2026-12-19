@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 kikkoscript = { path = "../crates/kikkoscript" }
 kikkoscript-common = { path = "../crates/kikkoscript-common" }
+kikkoscript-cli = { path = "../crates/kikkoscript-cli" }
 
 [[bin]]
 name = "fuzz_lex_read"
@@ -50,6 +51,34 @@ bench = false
 [[bin]]
 name = "fuzz_format_idempotent"
 path = "fuzz_targets/fuzz_format_idempotent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_format_eval"
+path = "fuzz_targets/fuzz_diff_format_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_separate_compile"
+path = "fuzz_targets/fuzz_diff_separate_compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_diff_ii_roundtrip"
+path = "fuzz_targets/fuzz_diff_ii_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lsp_and_kkb"
+path = "fuzz_targets/fuzz_lsp_and_kkb.rs"
 test = false
 doc = false
 bench = false

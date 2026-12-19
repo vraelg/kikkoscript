@@ -17,9 +17,11 @@ impl<'a> Matcher<'a> {
         pos: usize,
         depth: usize,
     ) -> Result<bool, RegexRuntimeError> {
+        let rem_depth = self.max_depth.saturating_sub(depth.saturating_add(1));
+        if rem_depth == 0 || self.cps_depth + 1 >= MAX_CPS_DEPTH {
+            return Err(RegexRuntimeError::MaxDepthExceeded);
+        }
         let prefix = &self.input[..pos];
-        let mut rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used);
-        let max_depth = self.max_depth.saturating_sub(depth).max(1);
         // Fast path for a literal lookbehind when case-sensitive: check exact suffix.
         if !self.flags.ignore_case {
             if let RxNode::Literal(lit) = body {
@@ -27,35 +29,36 @@ impl<'a> Matcher<'a> {
                 return Ok(prefix.ends_with(lit.as_str()));
             }
         }
-        // Scan backwards over UTF-8 char boundaries from `pos` down to `0` so
-        // nearby matches succeed in O(suffix_len) without scanning the whole prefix.
-        let mut starts = Vec::new();
-        starts.push(pos);
-        for (idx, _) in prefix.char_indices().rev() {
-            starts.push(idx);
-        }
-        for start in starts {
+        // Scan backwards lazily over UTF-8 char boundaries from `pos` down to `0`
+        // (zero heap allocation) while preserving full `self.input` for anchors
+        // (`$`, `\b`, `\B`, `>>`) and bounding character consumption at `pos`.
+        for start in core::iter::once(pos).chain(prefix.char_indices().rev().map(|(i, _)| i)) {
             self.tick()?;
+            let rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used);
             let mut sub = Matcher::new(
-                prefix,
+                self.input,
                 self.grammar,
                 self.flags,
                 self.step_budget,
-                max_depth,
+                rem_depth,
                 rem_alloc,
                 false,
                 &self.current_rule,
             );
+            sub.match_end = pos.min(self.match_end);
+            sub.cps_depth = self.cps_depth + 1;
             sub.param_stack = self.param_stack.clone();
             sub.suppress_failures = 1;
-            let sig = sub.match_with_k(body, start, 0, &mut |_, end| {
+            let res = sub.match_with_k(body, start, 0, &mut |_, end| {
                 if end == pos {
                     Ok(MatchSignal::Matched(end))
                 } else {
                     Ok(MatchSignal::Fail)
                 }
-            })?;
-            rem_alloc = rem_alloc.saturating_sub(sub.alloc_used);
+            });
+            let sub_alloc = sub.alloc_used;
+            self.charge_alloc(sub_alloc)?;
+            let sig = res?;
             if matches!(sig, MatchSignal::Matched(e) if e == pos) {
                 return Ok(true);
             }
@@ -105,7 +108,7 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::AnyChar => {
-                let rest = &self.input[pos..];
+                let rest = self.rest_at(pos);
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
@@ -117,7 +120,7 @@ impl<'a> Matcher<'a> {
                 Ok(MatchSignal::Matched(pos + ch.len_utf8()))
             }
             RxNode::LogicalNewline => {
-                let rest = &self.input[pos..];
+                let rest = self.rest_at(pos);
                 if rest.starts_with("\r\n") {
                     Ok(MatchSignal::Matched(pos + 2))
                 } else if let Some(ch) = rest.chars().next() {
@@ -133,7 +136,7 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::NotNewline => {
-                let rest = &self.input[pos..];
+                let rest = self.rest_at(pos);
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
@@ -204,7 +207,7 @@ impl<'a> Matcher<'a> {
                 }
             },
             RxNode::NegBuiltin(cls) => {
-                let rest = &self.input[pos..];
+                let rest = self.rest_at(pos);
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
@@ -217,7 +220,7 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::Class(set) => {
-                let rest = &self.input[pos..];
+                let rest = self.rest_at(pos);
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
@@ -230,7 +233,7 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::CompositeClass(cc) => {
-                let rest = &self.input[pos..];
+                let rest = self.rest_at(pos);
                 let Some(ch) = rest.chars().next() else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
@@ -246,10 +249,12 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 let saved_committed = self.committed_fail.clone();
                 let saved_goal = self.goal_fail.clone();
+                let saved_end = core::mem::replace(&mut self.match_end, self.input.len());
                 if !*positive {
                     self.suppress_failures += 1;
                 }
                 let res = self.match_node(body, pos, depth);
+                self.match_end = saved_end;
                 if !*positive {
                     self.suppress_failures -= 1;
                 }

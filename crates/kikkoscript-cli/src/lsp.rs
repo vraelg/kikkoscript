@@ -85,6 +85,13 @@ struct OpenDocument {
 pub struct LspServer {
     docs: HashMap<String, OpenDocument>,
     shutdown_requested: bool,
+    allow_disk_reads: bool,
+}
+
+impl Default for LspServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LspServer {
@@ -92,6 +99,19 @@ impl LspServer {
         LspServer {
             docs: HashMap::new(),
             shutdown_requested: false,
+            allow_disk_reads: true,
+        }
+    }
+
+    /// Creates an in-memory LSP server that never reads sibling or workspace
+    /// files from the host filesystem (ideal for fuzzing untrusted JSON-RPC
+    /// streams containing arbitrary `file://` URIs while still exercising
+    /// cross-document siblings and rename across open buffers).
+    pub fn new_in_memory() -> Self {
+        LspServer {
+            docs: HashMap::new(),
+            shutdown_requested: false,
+            allow_disk_reads: false,
         }
     }
 
@@ -388,7 +408,11 @@ impl LspServer {
         let Some(parent_dir) = file_path.parent() else {
             return analyze_document(source);
         };
-        let pkg_ctx = Manifest::package(parent_dir).ok();
+        let pkg_ctx = if self.allow_disk_reads {
+            Manifest::package(parent_dir).ok()
+        } else {
+            None
+        };
         let pkg_src_dir = pkg_ctx.as_ref().map(|(_, r)| r.join(crate::SOURCE));
         let mut overrides: BTreeMap<PathBuf, Arc<Source>> = BTreeMap::new();
         for (open_uri, open_doc) in &self.docs {
@@ -405,8 +429,24 @@ impl LspServer {
                 overrides.insert(open_path, Source::named(&open_doc.text, &open_disp));
             }
         }
-        let pkg_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
-        let candidates = load_candidate_sibling_modules(parent_dir, pkg_ref, &overrides);
+        let candidates = if self.allow_disk_reads {
+            let pkg_ref = pkg_ctx.as_ref().map(|(m, r)| (*r, m));
+            load_candidate_sibling_modules(parent_dir, pkg_ref, &overrides)
+        } else {
+            let mut in_mem = BTreeMap::new();
+            for (path, src) in overrides {
+                if path.extension().and_then(|e| e.to_str()) != Some("kk") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    in_mem.insert(
+                        stem.to_string(),
+                        Module::from_parts(src, Vec::new()).with_name(stem),
+                    );
+                }
+            }
+            in_mem
+        };
         let self_stem = file_path.file_stem().and_then(|s| s.to_str());
         let siblings = select_referenced_siblings(&source, self_stem, &candidates);
         if siblings.is_empty() {
@@ -718,8 +758,10 @@ impl LspServer {
             let mut visited_canon_paths: BTreeSet<PathBuf> = BTreeSet::new();
             visited_uris.insert(uri.clone());
             let active_path = PathBuf::from(uri_to_display_path(&uri));
-            if let Ok(canon) = fs::canonicalize(&active_path) {
-                visited_canon_paths.insert(canon);
+            if self.allow_disk_reads {
+                if let Ok(canon) = fs::canonicalize(&active_path) {
+                    visited_canon_paths.insert(canon);
+                }
             }
 
             // 2a. Open buffers first (in deterministic URI order).
@@ -727,7 +769,11 @@ impl LspServer {
             open_uris.sort();
             for other_uri in open_uris {
                 let other_path = PathBuf::from(uri_to_display_path(&other_uri));
-                let other_canon = fs::canonicalize(&other_path).ok();
+                let other_canon = if self.allow_disk_reads {
+                    fs::canonicalize(&other_path).ok()
+                } else {
+                    None
+                };
                 if !visited_uris.insert(other_uri.clone()) {
                     continue;
                 }
@@ -753,36 +799,38 @@ impl LspServer {
             // 2b. Bounded on-disk sibling / package `.kk` files (refusing `..`
             //     traversal, ancestor/leaf symlinks, FIFOs, oversized files,
             //     and already-open buffers).
-            let anchor_pb = PathBuf::from(anchor_path);
-            let mut disk_candidates = collect_workspace_rename_files(&active_path, &anchor_pb);
-            disk_candidates.sort();
-            disk_candidates.dedup();
+            if self.allow_disk_reads {
+                let anchor_pb = PathBuf::from(anchor_path);
+                let mut disk_candidates = collect_workspace_rename_files(&active_path, &anchor_pb);
+                disk_candidates.sort();
+                disk_candidates.dedup();
 
-            for path in disk_candidates {
-                let disk_disp = path.display().to_string();
-                let disk_uri = path_to_file_uri(&disk_disp);
-                let disk_canon = fs::canonicalize(&path).ok();
-                if !visited_uris.insert(disk_uri.clone()) {
-                    continue;
-                }
-                if let Some(ref c) = disk_canon {
-                    if !visited_canon_paths.insert(c.clone()) {
+                for path in disk_candidates {
+                    let disk_disp = path.display().to_string();
+                    let disk_uri = path_to_file_uri(&disk_disp);
+                    let disk_canon = fs::canonicalize(&path).ok();
+                    if !visited_uris.insert(disk_uri.clone()) {
                         continue;
                     }
-                }
-                let Some(contents) = read_kk_file_nofollow_bounded(&path) else {
-                    continue;
-                };
-                if !contents.contains(&old_name) {
-                    continue;
-                }
-                let disk_src = Source::named(&contents, &disk_disp);
-                let disk_analysis = self.analyze_with_siblings(&disk_uri, &disk_disp, disk_src);
-                let disk_edits =
-                    collect_matching_rename_edits(&disk_analysis, &target_key, new_name);
-                if !disk_edits.is_empty() {
-                    check_rename_collisions(&disk_analysis, &target_key, &old_name, new_name)?;
-                    edits_by_uri.insert(disk_uri, disk_edits);
+                    if let Some(ref c) = disk_canon {
+                        if !visited_canon_paths.insert(c.clone()) {
+                            continue;
+                        }
+                    }
+                    let Some(contents) = read_kk_file_nofollow_bounded(&path) else {
+                        continue;
+                    };
+                    if !contents.contains(&old_name) {
+                        continue;
+                    }
+                    let disk_src = Source::named(&contents, &disk_disp);
+                    let disk_analysis = self.analyze_with_siblings(&disk_uri, &disk_disp, disk_src);
+                    let disk_edits =
+                        collect_matching_rename_edits(&disk_analysis, &target_key, new_name);
+                    if !disk_edits.is_empty() {
+                        check_rename_collisions(&disk_analysis, &target_key, &old_name, new_name)?;
+                        edits_by_uri.insert(disk_uri, disk_edits);
+                    }
                 }
             }
         }
@@ -1247,171 +1295,11 @@ fn path_confined_without_symlinks(root: &Path, root_canon: &Path, path: &Path) -
 /// Unix) and reads up to `MAX_WORKSPACE_RENAME_FILE_BYTES` bytes from regular
 /// files only, preventing symlink TOCTOU, FIFO hangs, and size-growth races.
 fn read_kk_file_nofollow_bounded(path: &Path) -> Option<String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let o_nofollow = lsp_platform_o_nofollow()?;
-        let o_nonblock = lsp_platform_o_nonblock()?;
-        opts.custom_flags(o_nofollow | o_nonblock);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_WORKSPACE_RENAME_FILE_BYTES {
-        return None;
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    let n = file
-        .take(MAX_WORKSPACE_RENAME_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if (n as u64) > MAX_WORKSPACE_RENAME_FILE_BYTES {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
-#[cfg(unix)]
-fn lsp_platform_o_nofollow() -> Option<i32> {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        Some(0x0000_8000)
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        )
-    ))]
-    {
-        Some(0x0002_0000)
-    }
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    ))]
-    {
-        Some(0x0100)
-    }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "riscv32",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )
-        ),
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    )))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
-fn lsp_platform_o_nonblock() -> Option<i32> {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "loongarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "s390x"
-        )
-    ))]
-    {
-        Some(0x0000_0800)
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    {
-        Some(0x0000_0080)
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
-    {
-        Some(0x0000_4000)
-    }
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    ))]
-    {
-        Some(0x0004)
-    }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "riscv64",
-                target_arch = "riscv32",
-                target_arch = "loongarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "s390x",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )
-        ),
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "macos"
-    )))]
-    {
-        None
-    }
+    crate::manifest::read_regular_utf8_nofollow_bounded(
+        path,
+        MAX_WORKSPACE_RENAME_FILE_BYTES as usize,
+    )
+    .ok()
 }
 
 /// Discovers bounded, non-symlink `.kk` files strictly confined inside the
@@ -1871,13 +1759,33 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Json>, String> 
 
     let len = content_length
         .ok_or_else(|| "Missing Content-Length header in LSP message".to_string())?;
-    let mut buf = vec![0u8; len];
+    // Cap initial preallocation so a truncated frame claiming a huge
+    // `Content-Length` cannot trigger multi-MiB allocation amplification.
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
     reader
-        .read_exact(&mut buf)
+        .take(len as u64)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Failed reading LSP message body: {}", e))?;
+    if buf.len() != len {
+        return Err(format!(
+            "Failed reading LSP message body: expected {} bytes, got {}",
+            len,
+            buf.len()
+        ));
+    }
     let body = String::from_utf8(buf).map_err(|_| "Invalid UTF-8 in LSP message".to_string())?;
     let val = parse_json(&body)?;
     Ok(Some(val))
+}
+
+/// Decodes all framed JSON-RPC messages from a raw LSP byte stream.
+pub(crate) fn read_all_lsp_messages(raw: &[u8]) -> Result<Vec<Json>, String> {
+    let mut cursor = io::Cursor::new(raw);
+    let mut out = Vec::new();
+    while let Some(msg) = read_lsp_message(&mut cursor)? {
+        out.push(msg);
+    }
+    Ok(out)
 }
 
 fn write_lsp_message<W: Write>(writer: &mut W, val: &Json) -> Result<(), String> {

@@ -27,58 +27,107 @@ pub fn new(opts: NewOpts) -> Result<(), String> {
             .to_owned(),
     };
 
-    // create the directory
-    fs::create_dir_all(&package).map_err(|_| "Unable to create package directory")?;
+    let clean_pkg = crate::manifest::strip_trailing_slashes(&package);
+    if let Ok(meta) = fs::symlink_metadata(&clean_pkg) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: refusing to create package at symlink '{}'",
+                package.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Package path '{}' already exists and is not a directory",
+                package.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&clean_pkg).map_err(|_| "Unable to create package directory")?;
+    }
 
-    if package.join(MANIFEST).is_file() {
+    let manifest_path = clean_pkg.join(MANIFEST);
+    if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: refusing symlink at '{}'",
+                manifest_path.display()
+            ));
+        }
         Status::warn().log(&format!(
             "The manifest file ({}) has already been created",
             MANIFEST
         ))
     } else {
-        // write the manifest
         let manifest = Manifest::new(name.clone());
-        fs::write(package.join(MANIFEST), manifest.to_toml_string())
-            .map_err(|_| "Could not write manifest file")?;
+        crate::manifest::write_bytes_atomic_excl(
+            &manifest_path,
+            manifest.to_toml_string().as_bytes(),
+            false,
+        )
+        .map_err(|e| format!("Could not write manifest file: {}", e))?;
     }
 
-    if package.join(SOURCE).is_dir() {
+    let src_dir = clean_pkg.join(SOURCE);
+    if let Ok(meta) = fs::symlink_metadata(&src_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: refusing symlink at '{}'",
+                src_dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Expected directory at '{}'",
+                src_dir.display()
+            ));
+        }
         Status::warn().log(&format!(
             "The source directory ({}/) has already been created",
             SOURCE
         ))
     } else {
-        // create the source directory
-        fs::create_dir(package.join(SOURCE)).map_err(|_| "Could not create source directory")?;
+        fs::create_dir(&src_dir).map_err(|_| "Could not create source directory")?;
     }
 
     let entry_file = if opts.lib { "lib.kk" } else { ENTRYPOINT };
-    let entry_path = package.join(SOURCE).join(entry_file);
-    if entry_path.is_file() {
+    let entry_path = src_dir.join(entry_file);
+    if let Ok(meta) = fs::symlink_metadata(&entry_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: refusing symlink at '{}'",
+                entry_path.display()
+            ));
+        }
         Status::warn().log(&format!(
             "The source entrypoint ({}/{}) has already been created",
             SOURCE, entry_file
         ));
     } else if opts.lib {
-        fs::write(
-            &entry_path,
-            format!(
-                ";;;; Public library module for `{name}`.\n\n@pub {{ greet }}\n\n;;; Greets `who` by name.\n;;;\n;;; ```kk\n;;; assert-eq (\"Hello, \" ~ \"KikkoScript.\") \"Hello, KikkoScript.\"\n;;; ```\ngreet :: String -> String\ngreet = who -> \"Hello, \" ~ who ~ \".\"\n"
-            ),
-        )
-        .map_err(|_| "Could not create library entrypoint")?;
+        let lib_src = format!(
+            ";;;; Public library module for `{name}`.\n\n@pub {{ greet }}\n\n;;; Greets `who` by name.\n;;;\n;;; ```kk\n;;; assert-eq (\"Hello, \" ~ \"KikkoScript.\") \"Hello, KikkoScript.\"\n;;; ```\ngreet :: String -> String\ngreet = who -> \"Hello, \" ~ who ~ \".\"\n"
+        );
+        crate::manifest::write_bytes_atomic_excl(&entry_path, lib_src.as_bytes(), false)
+            .map_err(|e| format!("Could not create library entrypoint: {}", e))?;
     } else {
-        fs::write(
+        crate::manifest::write_bytes_atomic_excl(
             &entry_path,
-            "effect Write\n\nWrite \"Hello, KikkoScript.\\n\"\n",
+            b"effect Write\n\nWrite \"Hello, KikkoScript.\\n\"\n",
+            false,
         )
-        .map_err(|_| "Could not create source entrypoint")?;
+        .map_err(|e| format!("Could not create source entrypoint: {}", e))?;
     }
 
-    let gitignore_path = package.join(".gitignore");
-    if !gitignore_path.exists() {
-        fs::write(&gitignore_path, ".umibudo/\n*.kkb\n")
-            .map_err(|_| "Could not create .gitignore")?;
+    let gitignore_path = clean_pkg.join(".gitignore");
+    if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: refusing symlink at '{}'",
+                gitignore_path.display()
+            ));
+        }
+    } else {
+        crate::manifest::write_bytes_atomic_excl(&gitignore_path, b".umibudo/\n*.kkb\n", false)
+            .map_err(|e| format!("Could not create .gitignore: {}", e))?;
     }
 
     Status(Kind::Success, "Finished")

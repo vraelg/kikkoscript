@@ -247,8 +247,11 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         "docs/benchmarks.md",
         "docs/roadmap-waves.md",
         "docs/logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md",
+        "docs/logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md",
+        "docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md",
         "docs/stability.md",
         "editors/README.md",
+        "fuzz/README.md",
         "SECURITY.md",
     ] {
         if let Ok(text) = fs::read_to_string(workspace_root.join(rel)) {

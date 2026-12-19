@@ -1458,45 +1458,10 @@ fn build_dep_tree_children(
     Ok(nodes)
 }
 
-/// Reads a bounded regular non-symlink file into memory in a single pass.
+/// Reads a bounded regular non-symlink file into memory atomically
+/// (`O_NOFOLLOW | O_NONBLOCK` + `fstat` regular check + `.take(max_bytes + 1)`).
 fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Could not inspect `{}`: {}", path.display(), e))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Security error: symlink `{}` is forbidden in Umibudo package",
-            path.display()
-        ));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "Expected regular file at `{}`",
-            path.display()
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "File `{}` exceeds maximum size limit ({} > {} bytes)",
-            path.display(),
-            meta.len(),
-            max_bytes
-        ));
-    }
-    let file = fs::File::open(path)
-        .map_err(|e| format!("Could not open `{}`: {}", path.display(), e))?;
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-    let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Could not read `{}`: {}", path.display(), e))?;
-    if buf.len() > max_bytes {
-        return Err(format!(
-            "File `{}` exceeded maximum size limit ({} bytes)",
-            path.display(),
-            max_bytes
-        ));
-    }
-    Ok(buf)
+    crate::manifest::read_regular_nofollow_bounded(path, max_bytes)
 }
 
 #[derive(Default)]
@@ -1815,6 +1780,291 @@ fn is_transient_git_error(err: &str) -> bool {
         || lower.contains("504")
 }
 
+const CHECKOUT_SEAL_FILE: &str = ".umibudo-checkout-seal";
+const MAX_SEAL_TREE_FILES: usize = 4096;
+const MAX_SEAL_TREE_DEPTH: usize = 32;
+const MAX_SEAL_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SEAL_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+fn remove_git_metadata(dir: &Path) -> Result<(), String> {
+    let git_path = dir.join(".git");
+    match fs::symlink_metadata(&git_path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                fs::remove_dir_all(&git_path).map_err(|e| {
+                    format!(
+                        "Could not strip `.git` metadata from `{}`: {}",
+                        dir.display(),
+                        e
+                    )
+                })
+            } else {
+                fs::remove_file(&git_path).map_err(|e| {
+                    format!(
+                        "Could not strip `.git` entry from `{}`: {}",
+                        dir.display(),
+                        e
+                    )
+                })
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Could not inspect `{}`: {}",
+            git_path.display(),
+            e
+        )),
+    }
+}
+
+fn hash_tree_recursive(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    file_count: &mut usize,
+    total_bytes: &mut usize,
+    hasher: &mut Sha256,
+) -> Result<(), String> {
+    if depth > MAX_SEAL_TREE_DEPTH {
+        return Err(format!(
+            "Cached git checkout `{}` exceeds maximum directory depth ({})",
+            dir.display(),
+            MAX_SEAL_TREE_DEPTH
+        ));
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)
+        .map_err(|e| format!("Could not read directory `{}`: {}", dir.display(), e))?
+    {
+        let entry = entry.map_err(|e| format!("Directory entry error in `{}`: {}", dir.display(), e))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if depth == 0 && name == CHECKOUT_SEAL_FILE {
+            continue;
+        }
+        entries.push((name, entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        if name == ".git" {
+            return Err(format!(
+                "Security error: cached git checkout contains forbidden `.git` metadata at `{}` (run `kk clean --deps` and `kk fetch`)",
+                path.display()
+            ));
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", rel_prefix, name)
+        };
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Could not inspect `{}`: {}", path.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security error: symlink `{}` is forbidden inside cached git checkout",
+                path.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            hasher.update(b"D\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(&[0u8]);
+            hash_tree_recursive(&path, &rel, depth + 1, file_count, total_bytes, hasher)?;
+        } else if meta.file_type().is_file() {
+            *file_count += 1;
+            if *file_count > MAX_SEAL_TREE_FILES {
+                return Err(format!(
+                    "Cached git checkout exceeds maximum file limit ({})",
+                    MAX_SEAL_TREE_FILES
+                ));
+            }
+            let bytes = read_regular_file_bounded(&path, MAX_SEAL_FILE_BYTES)?;
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            if *total_bytes > MAX_SEAL_TOTAL_BYTES {
+                return Err(format!(
+                    "Cached git checkout exceeds total size limit ({} bytes)",
+                    MAX_SEAL_TOTAL_BYTES
+                ));
+            }
+            hasher.update(b"F\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(&[0u8]);
+            hasher.update(&(bytes.len() as u64).to_be_bytes());
+            hasher.update(&bytes);
+            hasher.update(&[0u8]);
+        } else {
+            return Err(format!(
+                "Security error: non-regular entry `{}` is forbidden inside cached git checkout",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn compute_full_tree_digest(root: &Path) -> Result<[u8; 32], String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"umibudo-git-tree-v1\0");
+    let mut files = 0usize;
+    let mut total_bytes = 0usize;
+    hash_tree_recursive(root, "", 0, &mut files, &mut total_bytes, &mut hasher)?;
+    Ok(hasher.finalize_bytes())
+}
+
+fn write_checkout_seal(
+    dir: &Path,
+    git_url: &str,
+    rev: &str,
+    tree_digest: &[u8; 32],
+) -> Result<(), String> {
+    let auth_key = crate::cache::local_cache_auth_key();
+    let tree_hex = crate::cache::hex_encode_32(tree_digest);
+    let mac = crate::cache::hmac_sha256(
+        &auth_key,
+        &[
+            b"umibudo-git-seal-v1\0",
+            git_url.as_bytes(),
+            b"\0",
+            rev.as_bytes(),
+            b"\0",
+            tree_hex.as_bytes(),
+        ],
+    );
+    let content = format!(
+        "v1\nrev={}\ntree={}\nmac={}\n",
+        rev,
+        tree_hex,
+        crate::cache::hex_encode_32(&mac)
+    );
+    crate::manifest::write_bytes_atomic_excl(
+        &dir.join(CHECKOUT_SEAL_FILE),
+        content.as_bytes(),
+        false,
+    )
+}
+
+/// Verifies a pre-existing `.umibudo/deps/<dep>` directory purely in Rust
+/// without EVER invoking `git` (preventing `.git/config` filter/hook RCE):
+/// rejects symlinks, rejects any `.git` metadata, verifies the locally
+/// HMAC-authenticated checkout seal for `(git_url, rev)`, and checks the full
+/// directory tree SHA-256 against local modifications or untracked files.
+fn verify_cached_git_checkout(
+    cache_dir: &Path,
+    git_url: &str,
+    rev: &str,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(cache_dir)
+        .map_err(|e| format!("Could not inspect cache dir `{}`: {}", cache_dir.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "Security error: cache entry `{}` is a symlink or non-directory",
+            cache_dir.display()
+        ));
+    }
+    if fs::symlink_metadata(cache_dir.join(".git")).is_ok() {
+        return Err(format!(
+            "Security error: cached git checkout at `{}` contains forbidden `.git` metadata (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        ));
+    }
+    // Atomically verify `Umibudo.toml` is a real regular file (no symlink follow).
+    let _ = read_regular_file_bounded(&cache_dir.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+
+    let seal_raw = read_regular_file_bounded(&cache_dir.join(CHECKOUT_SEAL_FILE), 4096)
+        .map_err(|_| {
+            format!(
+                "Security error: cached git checkout at `{}` is missing or has an unreadable local authenticity seal (run `kk clean --deps` and `kk fetch`)",
+                cache_dir.display()
+            )
+        })?;
+    let seal_text = String::from_utf8(seal_raw).map_err(|_| {
+        format!(
+            "Security error: cached git checkout at `{}` has a malformed seal (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        )
+    })?;
+    let mut lines = seal_text.lines();
+    if lines.next() != Some("v1") {
+        return Err(format!(
+            "Security error: cached git checkout at `{}` has an unsupported seal version (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        ));
+    }
+    let sealed_rev = lines
+        .next()
+        .and_then(|l| l.strip_prefix("rev="))
+        .ok_or_else(|| {
+            format!(
+                "Security error: cached git checkout at `{}` has a malformed seal (run `kk clean --deps` and `kk fetch`)",
+                cache_dir.display()
+            )
+        })?;
+    if !sealed_rev.eq_ignore_ascii_case(rev) {
+        return Err(format!(
+            "Cached git checkout at `{}` is at rev `{}`, expected `{}` (remove `.umibudo/deps` and run `kk fetch`)",
+            cache_dir.display(),
+            sealed_rev,
+            rev
+        ));
+    }
+    let sealed_tree_hex = lines
+        .next()
+        .and_then(|l| l.strip_prefix("tree="))
+        .ok_or_else(|| {
+            format!(
+                "Security error: cached git checkout at `{}` has a malformed seal (run `kk clean --deps` and `kk fetch`)",
+                cache_dir.display()
+            )
+        })?;
+    let expected_tree = crate::cache::hex_decode_32(sealed_tree_hex).ok_or_else(|| {
+        format!(
+            "Security error: cached git checkout at `{}` has a malformed tree digest (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        )
+    })?;
+    let sealed_mac_hex = lines
+        .next()
+        .and_then(|l| l.strip_prefix("mac="))
+        .ok_or_else(|| {
+            format!(
+                "Security error: cached git checkout at `{}` has a malformed seal (run `kk clean --deps` and `kk fetch`)",
+                cache_dir.display()
+            )
+        })?;
+    let stored_mac = crate::cache::hex_decode_32(sealed_mac_hex).ok_or_else(|| {
+        format!(
+            "Security error: cached git checkout at `{}` has a malformed seal MAC (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        )
+    })?;
+    let auth_key = crate::cache::local_cache_auth_key();
+    let expected_mac = crate::cache::hmac_sha256(
+        &auth_key,
+        &[
+            b"umibudo-git-seal-v1\0",
+            git_url.as_bytes(),
+            b"\0",
+            rev.as_bytes(),
+            b"\0",
+            sealed_tree_hex.as_bytes(),
+        ],
+    );
+    if !crate::cache::ct_eq_32(&stored_mac, &expected_mac) {
+        return Err(format!(
+            "Security error: cached git checkout at `{}` failed local authenticity verification (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        ));
+    }
+    let actual_tree = compute_full_tree_digest(cache_dir)?;
+    if !crate::cache::ct_eq_32(&actual_tree, &expected_tree) {
+        return Err(format!(
+            "Security error: cached git checkout at `{}` has local modifications or untracked files (run `kk clean --deps` and `kk fetch`)",
+            cache_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_git_checkout(
     workspace_root: &Path,
     cache_dir: &Path,
@@ -1846,42 +2096,7 @@ fn ensure_git_checkout(
     }
 
     if fs::symlink_metadata(cache_dir).is_ok() {
-        let meta = fs::symlink_metadata(cache_dir)
-            .map_err(|e| format!("Could not inspect cache dir `{}`: {}", cache_dir.display(), e))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(format!(
-                "Security error: cache entry `{}` is a symlink or non-directory",
-                cache_dir.display()
-            ));
-        }
-        if cache_dir.join(MANIFEST).is_file() {
-            let dir_str = cache_dir.to_string_lossy();
-            let head = run_git_hardened(
-                &["-C", &dir_str, "rev-parse", "HEAD"],
-                false,
-                DEFAULT_GIT_TIMEOUT,
-            )?;
-            if !head.trim().eq_ignore_ascii_case(rev) {
-                return Err(format!(
-                    "Cached git checkout at `{}` is at rev `{}`, expected `{}` (remove `.umibudo/deps` and run `kk fetch`)",
-                    cache_dir.display(),
-                    head.trim(),
-                    rev
-                ));
-            }
-            let status_out = run_git_hardened(
-                &["-C", &dir_str, "status", "--porcelain", "--untracked-files=all"],
-                false,
-                DEFAULT_GIT_TIMEOUT,
-            )?;
-            if !status_out.trim().is_empty() {
-                return Err(format!(
-                    "Security error: cached git checkout at `{}` has local modifications or untracked files (run `kk clean --deps` and `kk fetch`)",
-                    cache_dir.display()
-                ));
-            }
-            return Ok(());
-        }
+        return verify_cached_git_checkout(cache_dir, git_url, rev);
     }
 
     if !allow_fetch {
@@ -1964,9 +2179,27 @@ fn ensure_git_checkout(
             ));
         }
 
+        // Strip `.git` metadata immediately after verified checkout so `git`
+        // never executes against `.umibudo/deps/` again.
+        if let Err(err) = remove_git_metadata(&staging_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
         // Validate staged package contents (reject symlinks / malformed manifests)
-        // BEFORE promoting into `.umibudo/deps/`.
+        // and seal the full directory tree digest BEFORE promoting into `.umibudo/deps/`.
         if let Err(err) = load_and_hash_package_in_memory(&staging_dir, true) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+        let tree_digest = match compute_full_tree_digest(&staging_dir) {
+            Ok(d) => d,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
+        if let Err(err) = write_checkout_seal(&staging_dir, git_url, rev, &tree_digest) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -1979,39 +2212,9 @@ fn ensure_git_checkout(
                     cache_dir.display()
                 ));
             }
-            let manifest_is_real_file = fs::symlink_metadata(cache_dir.join(MANIFEST))
-                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                .unwrap_or(false);
-            if manifest_is_real_file {
-                let cache_str = cache_dir.to_string_lossy();
-                if let Ok(existing_head) = run_git_hardened(
-                    &["-C", &cache_str, "rev-parse", "HEAD"],
-                    false,
-                    DEFAULT_GIT_TIMEOUT,
-                ) {
-                    if existing_head.trim().eq_ignore_ascii_case(rev) {
-                        let status_out = match run_git_hardened(
-                            &["-C", &cache_str, "status", "--porcelain", "--untracked-files=all"],
-                            false,
-                            DEFAULT_GIT_TIMEOUT,
-                        ) {
-                            Ok(s) => s,
-                            Err(err) => {
-                                let _ = fs::remove_dir_all(&staging_dir);
-                                return Err(err);
-                            }
-                        };
-                        if !status_out.trim().is_empty() {
-                            let _ = fs::remove_dir_all(&staging_dir);
-                            return Err(format!(
-                                "Security error: cached git checkout at `{}` has local modifications or untracked files (run `kk clean --deps` and `kk fetch`)",
-                                cache_dir.display()
-                            ));
-                        }
-                        let _ = fs::remove_dir_all(&staging_dir);
-                        return Ok(());
-                    }
-                }
+            if verify_cached_git_checkout(cache_dir, git_url, rev).is_ok() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Ok(());
             }
             let _ = fs::remove_dir_all(cache_dir);
         }

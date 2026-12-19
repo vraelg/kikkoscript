@@ -1124,15 +1124,16 @@ impl<'a> IIParser<'a> {
             }
             let key_pos = self.pos;
             let mut key = self.parse_value_no_discard(depth, discarded)?;
-            if let (Some(ns), IIValue::Keyword(ref mut kw)) = (namespace, &mut key) {
-                if let Some(opt_out) = kw.strip_prefix("_/") {
-                    *kw = opt_out.to_string();
-                } else if !kw.contains('/') {
-                    let expanded = format!("{}/{}", ns, kw);
-                    if !discarded {
-                        self.charge_bytes(ns.len() + 1)?;
+            if !discarded {
+                if let (Some(ns), IIValue::Keyword(ref mut kw)) = (namespace, &mut key) {
+                    if let Some(opt_out) = kw.strip_prefix("_/") {
+                        *kw = opt_out.to_string();
+                    } else if !kw.contains('/') {
+                        let extra = ns.len().saturating_add(1);
+                        self.charge_bytes(extra)?;
+                        self.charge_steps(extra)?;
+                        *kw = format!("{}/{}", ns, kw);
                     }
-                    *kw = expanded;
                 }
             }
             self.skip_ws_and_discards(depth, false)?;
@@ -1144,6 +1145,12 @@ impl<'a> IIParser<'a> {
             }
             let val = self.parse_value_no_discard(depth, discarded)?;
             if !discarded {
+                let key_cmp_cost = match &key {
+                    IIValue::Keyword(s) | IIValue::Str(s) => s.len() / 8 + 1,
+                    _ => 1,
+                };
+                let log_n = (usize::BITS - map.len().leading_zeros()) as usize + 1;
+                self.charge_steps(key_cmp_cost.saturating_mul(log_n))?;
                 if map.contains_key(&key) {
                     return Err(self.syntax_at(key_pos, "Duplicate key in map literal"));
                 }
@@ -1379,9 +1386,10 @@ impl<'a> IIParser<'a> {
         if discarded {
             return Ok(String::new());
         }
+        let src = self.src;
         let (content_start, content_end, indent) =
-            compute_multiquote_dedent(self.src, open_end, body_end);
-        let raw_body = &self.src[content_start..content_end];
+            compute_multiquote_dedent(src, open_end, body_end);
+        let raw_body = &src[content_start..content_end];
         if raw_body.is_empty() {
             return Ok(String::new());
         }
@@ -1396,10 +1404,10 @@ impl<'a> IIParser<'a> {
             let raw_line = raw_body[pos..line_end]
                 .strip_suffix('\r')
                 .unwrap_or(&raw_body[pos..line_end]);
-            let stripped = if let Some(s) = raw_line.strip_prefix(&indent) {
+            let stripped = if let Some(s) = raw_line.strip_prefix(indent) {
                 s
             } else {
-                let m = matched_indent_len(raw_line, &indent);
+                let m = matched_indent_len(raw_line, indent);
                 &raw_line[m..]
             };
             if !first_line {
@@ -1481,8 +1489,9 @@ impl<'a> IIParser<'a> {
             return Err(self.syntax_at(start, "Unterminated multi-quote string literal"));
         };
         self.charge_steps(close_end - start)?;
+        let src = self.src;
         let (content_start, content_end, indent) =
-            compute_multiquote_dedent(self.src, open_end, body_end);
+            compute_multiquote_dedent(src, open_end, body_end);
 
         let mut out = String::new();
         let saved_pos = self.pos;
@@ -1491,7 +1500,7 @@ impl<'a> IIParser<'a> {
         while self.pos < content_end {
             if at_line_start {
                 at_line_start = false;
-                self.pos += matched_indent_len(&self.src[self.pos..content_end], &indent);
+                self.pos += matched_indent_len(&src[self.pos..content_end], indent);
                 if self.pos >= content_end {
                     break;
                 }
@@ -1715,7 +1724,7 @@ pub(super) fn compute_multiquote_dedent(
     contents: &str,
     open_end: usize,
     body_end: usize,
-) -> (usize, usize, String) {
+) -> (usize, usize, &str) {
     let mut content_start = open_end;
     if content_start < body_end {
         if contents[content_start..body_end].starts_with("\r\n") {
@@ -1725,12 +1734,12 @@ pub(super) fn compute_multiquote_dedent(
         }
     }
     let mut content_end = body_end;
-    let mut indent = String::new();
+    let mut indent = "";
     if let Some(last_nl_rel) = contents[content_start..body_end].rfind('\n') {
         let last_line_start = content_start + last_nl_rel + 1;
         let trailing = &contents[last_line_start..body_end];
         if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
-            indent = trailing.to_string();
+            indent = trailing;
             content_end = content_start + last_nl_rel;
             if content_end > content_start && contents.as_bytes()[content_end - 1] == b'\r' {
                 content_end -= 1;
@@ -1739,7 +1748,7 @@ pub(super) fn compute_multiquote_dedent(
     } else if content_start > open_end {
         let trailing = &contents[content_start..body_end];
         if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
-            indent = trailing.to_string();
+            indent = trailing;
             content_end = content_start;
         }
     }

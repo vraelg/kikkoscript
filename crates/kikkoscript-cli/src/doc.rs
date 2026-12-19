@@ -169,8 +169,9 @@ pub(crate) fn load_workspace_member_candidates(
             if stem == "main" || stem == "lib" || stem.ends_with("-test") || stem.ends_with("_test") {
                 continue;
             }
-            let src = Source::path(&p)
-                .map_err(|_| format!("Could not read source file '{}'", p.display()))?;
+            let text = crate::manifest::read_regular_utf8_nofollow_bounded(&p, MAX_DOC_SOURCE_BYTES)
+                .map_err(|e| format!("Could not read source file '{}': {}", p.display(), e))?;
+            let src = Source::named(&text, &p.display().to_string());
             candidates
                 .entry(stem.to_string())
                 .or_insert_with(|| Module::from_parts(src, Vec::new()).with_name(stem));
@@ -188,8 +189,13 @@ pub(crate) fn load_workspace_member_candidates(
     Ok(candidates)
 }
 
-/// Loads available sibling modules in `dir` (non-symlink `.kk` files) plus any
-/// offline Umibudo package dependencies when `pkg_root` is provided.
+const MAX_DOC_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SIBLING_DIR_ENTRIES: usize = 512;
+const MAX_SIBLING_KK_FILES: usize = 64;
+
+/// Loads available sibling modules in `dir` (non-symlink `.kk` files, capped in
+/// entry scan count, loaded file count, and per-file bytes) plus any offline
+/// Umibudo package dependencies when `pkg_root` is provided.
 pub(crate) fn load_candidate_sibling_modules(
     dir: &Path,
     pkg_context: Option<(&Path, &Manifest)>,
@@ -206,17 +212,19 @@ pub(crate) fn load_candidate_sibling_modules(
                     }
                 }
                 let src_lib = root.join(SOURCE).join("lib.kk");
-                if src_lib.is_file() {
-                    if let Ok(lib_src) = Source::path(&src_lib) {
-                        let lib_mod = Module::from_parts(lib_src, Vec::new());
+                if let Ok(contents) = crate::manifest::read_regular_utf8_nofollow_bounded(
+                    &src_lib,
+                    MAX_DOC_SOURCE_BYTES,
+                ) {
+                    let lib_src = Source::named(&contents, &src_lib.display().to_string());
+                    let lib_mod = Module::from_parts(lib_src, Vec::new());
+                    candidates
+                        .entry("lib".to_string())
+                        .or_insert_with(|| lib_mod.clone().with_name("lib"));
+                    if pkg.name != "lib" {
                         candidates
-                            .entry("lib".to_string())
-                            .or_insert_with(|| lib_mod.clone().with_name("lib"));
-                        if pkg.name != "lib" {
-                            candidates
-                                .entry(pkg.name.clone())
-                                .or_insert_with(|| lib_mod.with_name(pkg.name.clone()));
-                        }
+                            .entry(pkg.name.clone())
+                            .or_insert_with(|| lib_mod.with_name(pkg.name.clone()));
                     }
                 }
             }
@@ -224,14 +232,16 @@ pub(crate) fn load_candidate_sibling_modules(
     }
 
     if let Ok(entries) = fs::read_dir(dir) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let mut paths: Vec<PathBuf> = entries
+            .take(MAX_SIBLING_DIR_ENTRIES)
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         paths.sort();
+        let mut loaded_count = 0usize;
         for p in paths {
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
+            if loaded_count >= MAX_SIBLING_KK_FILES {
+                break;
             }
             if p.extension().and_then(|e| e.to_str()) != Some("kk") {
                 continue;
@@ -244,11 +254,15 @@ pub(crate) fn load_candidate_sibling_modules(
             }
             let src = if let Some(ov) = overrides.get(&p) {
                 Arc::clone(ov)
-            } else if let Ok(loaded) = Source::path(&p) {
-                loaded
+            } else if let Ok(contents) = crate::manifest::read_regular_utf8_nofollow_bounded(
+                &p,
+                MAX_DOC_SOURCE_BYTES,
+            ) {
+                Source::named(&contents, &p.display().to_string())
             } else {
                 continue;
             };
+            loaded_count += 1;
             candidates
                 .entry(stem.to_string())
                 .or_insert_with(|| Module::from_parts(src, Vec::new()).with_name(stem));
@@ -485,8 +499,9 @@ pub fn generate_markdown_with_package(
 
     let mut modules: Vec<ModuleDoc> = Vec::with_capacity(files.len());
     for file in &files {
-        let contents = fs::read_to_string(file)
-            .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
+        let contents =
+            crate::manifest::read_regular_utf8_nofollow_bounded(file, MAX_DOC_SOURCE_BYTES)
+                .map_err(|e| format!("Could not read '{}': {}", file.display(), e))?;
         let display_path = file.display().to_string();
         let src = Source::named(&contents, &display_path);
         let parent_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();

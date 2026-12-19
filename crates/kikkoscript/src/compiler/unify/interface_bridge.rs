@@ -530,6 +530,16 @@ impl Unifier {
                 self.traits.trait_plan.constrained_syms.insert(sym);
             }
         }
+        let fn_dict_keys: Vec<UniqueSymbol> = self
+            .traits
+            .trait_plan
+            .fn_dict_params
+            .keys()
+            .copied()
+            .collect();
+        for sym in fn_dict_keys {
+            self.traits.trait_plan.constrained_syms.insert(sym);
+        }
         let float_spans = self.collect_decimal_float_spans();
         self.traits.trait_plan.field_slots = self.collect_field_slots();
         let resolved_eff = self.resolve_effect_row(&root_eff);
@@ -540,9 +550,14 @@ impl Unifier {
                 let is_pure_init =
                     spec.deps_all_pure && body_non_expansive && effects.is_empty();
                 let mut new_aliases = BTreeMap::new();
+                for (name, tags) in &exports.traits.effect_aliases {
+                    new_aliases.insert(name.clone(), tags.clone());
+                }
                 for (name, tags) in &self.effects.effect_aliases {
                     if !prev_aliases.contains_key(name) {
-                        new_aliases.insert(name.clone(), tags.clone());
+                        new_aliases
+                            .entry(name.clone())
+                            .or_insert_with(|| tags.clone());
                     }
                 }
                 Some(self.build_module_interface(
@@ -686,6 +701,9 @@ impl Unifier {
                 .entry(tname.clone())
                 .or_insert_with(|| (tdef, ctors.clone()));
         }
+        for (aname, tags) in &iface.effect_aliases {
+            traits.effect_aliases.insert(aname.clone(), tags.clone());
+        }
 
         let mut nested = HashMap::new();
         for (sub_name, sub_iface) in &iface.nested {
@@ -705,6 +723,7 @@ impl Unifier {
             traits,
             nested,
             is_pure_init: iface.is_pure_init,
+            expose_types_to_outer: false,
         }
     }
 
@@ -880,7 +899,7 @@ impl Unifier {
         let mut value_schemes = BTreeMap::new();
         let mut effect_exports = BTreeMap::new();
         for (name, sch) in &exports.schemes {
-            let resolved = self.resolve_scheme(sch);
+            let resolved = self.resolve_scheme_for_export(sch);
             self.collect_scheme_free_constraints(
                 &resolved,
                 free_var_kinds,
@@ -955,7 +974,12 @@ impl Unifier {
             type_exports,
             trait_exports,
             effect_exports,
-            effect_aliases: BTreeMap::new(),
+            effect_aliases: exports
+                .traits
+                .effect_aliases
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             nested,
             is_pure_init: exports.is_pure_init,
             is_builtin_std,

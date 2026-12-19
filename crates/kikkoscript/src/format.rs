@@ -79,25 +79,22 @@ pub fn format_kk_string_literal(s: &str) -> String {
 /// formatting, and verifies the formatted result remains balanced. Formatting
 /// is idempotent: `format_source(&format_source(s)?)? == format_source(s)?`.
 pub fn format_source(input: &str) -> Result<String, Syntax> {
-    let normalized_input;
-    let src_str: &str = if input.contains('\r') {
-        normalized_input = input.replace("\r\n", "\n").replace('\r', "\n");
-        &normalized_input
-    } else {
-        input
-    };
-
     // Strip at most ONE leading `#!` shebang line non-recursively so hostile
     // inputs with thousands of `#!` lines cannot overflow the native stack, and
     // verify the complete final output (including the shebang) after formatting.
-    let (shebang_opt, body_str): (Option<&str>, &str) = if src_str.starts_with("#!") {
-        if let Some(nl) = src_str.find('\n') {
-            (Some(&src_str[..nl]), &src_str[nl + 1..])
+    // Do NOT blindly replace bare `\r` with `\n` across raw source: the lexer
+    // treats bare `\r` as horizontal whitespace in code and preserves it
+    // verbatim inside string literals. Only `\r\n` line endings are normalized.
+    let (shebang_opt, body_str): (Option<&str>, &str) = if input.starts_with("#!") {
+        if let Some(nl) = input.find('\n') {
+            let shebang = input[..nl].strip_suffix('\r').unwrap_or(&input[..nl]);
+            (Some(shebang), &input[nl + 1..])
         } else {
-            return Ok(format!("{}\n", src_str));
+            let shebang = input.strip_suffix('\r').unwrap_or(input);
+            return Ok(format!("{}\n", shebang));
         }
     } else {
-        (None, src_str)
+        (None, input)
     };
 
     let source = Source::named(body_str, "<format>");
@@ -374,7 +371,14 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             push_indent(&mut out, current_line_indent);
             at_line_start = false;
         } else if let Some(prev) = prev_on_line {
-            if needs_space_between(prev, tok, prev_was_unary_sign, delim_stack.last()) {
+            if needs_space_between(
+                src,
+                prev,
+                tok,
+                tokens.get(idx + 1),
+                prev_was_unary_sign,
+                delim_stack.last(),
+            ) {
                 out.push(' ');
             }
         }
@@ -530,23 +534,97 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
     true
 }
 
+/// Returns `true` when an interpolated multi-quote double-quoted string body
+/// contains an unescaped `${...}` interpolation that spans a newline.
+/// Delegates directly to `compiler::lex::find_interpolation_close` so quoted
+/// strings (`"..."`, `'...'`, `"""..."""`, `'''...'''`), nested `${...}`,
+/// custom `${=...=}` delimiters, and `;` comments inside `${...}` match the
+/// compiler lexer identically.
+fn multiquote_has_multiline_interp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let qcount = bytes.iter().take_while(|&&b| b == b'"').count();
+    let limit = bytes.len().saturating_sub(qcount);
+    let mut i = qcount;
+    while i < limit {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(limit);
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < limit && bytes[i + 1] == b'{' {
+            match crate::compiler::lex::find_interpolation_close(text, i, limit) {
+                Ok((expr_start, _expr_end, after_close)) => {
+                    if text[expr_start..after_close].contains('\n') {
+                        return true;
+                    }
+                    i = after_close;
+                    continue;
+                }
+                Err(_) => return true,
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Emits a multi-line `"""..."""` or `'''...'''` (`N >= 3`) dedenting string
 /// literal re-indented cleanly to `base_indent + 1` while preserving its exact
 /// runtime dedented string value and remaining idempotent across repeated passes.
+///
+/// Falls back to verbatim emission whenever the literal does not match the
+/// canonical dedenting heredoc layout (for instance, non-whitespace content
+/// before the closing delimiter, content on the opening line, extra trailing
+/// quotes, bare `\r`, or multi-line `${...}` interpolation) so re-indenting can
+/// never alter the evaluated string value.
 fn emit_multiquote(out: &mut String, text: &str, base_indent: usize) {
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.len() < 2 {
         out.push_str(text);
         return;
     }
-    let header = lines[0];
+    let header_raw = lines[0];
+    let header = header_raw.strip_suffix('\r').unwrap_or(header_raw);
+    let Some(&quote_byte) = header.as_bytes().first() else {
+        out.push_str(text);
+        return;
+    };
+    if (quote_byte != b'"' && quote_byte != b'\'')
+        || header.len() < 3
+        || !header.bytes().all(|b| b == quote_byte)
+    {
+        out.push_str(text);
+        return;
+    }
+    let qcount = header.len();
+
     let closing = lines[lines.len() - 1];
     let trimmed_closing = closing.trim_start_matches([' ', '\t']);
+    // Only re-indent when the closing line has exclusively `[ ' ' | '\t' ]*`
+    // followed by the exact `qcount` closing quotes (matching `compute_multiquote_dedent`
+    // in `lex.rs`). Non-whitespace prefixes (e.g. `" '''`) or extra quotes
+    // (`''''`) have dedent margin 0 and MUST be preserved verbatim.
+    if trimmed_closing.len() != qcount || !trimmed_closing.bytes().all(|b| b == quote_byte) {
+        out.push_str(text);
+        return;
+    }
+    if lines[1..lines.len() - 1]
+        .iter()
+        .any(|l| l.strip_suffix('\r').unwrap_or(l).contains('\r'))
+    {
+        out.push_str(text);
+        return;
+    }
+    if quote_byte == b'"' && multiquote_has_multiline_interp(text) {
+        out.push_str(text);
+        return;
+    }
+
     let old_indent = &closing[..closing.len() - trimmed_closing.len()];
-    let delim = trimmed_closing.trim_end_matches([' ', '\t']);
+    let delim = trimmed_closing;
 
     out.push_str(header);
-    for &body_line in &lines[1..lines.len() - 1] {
+    for &raw_body_line in &lines[1..lines.len() - 1] {
+        let body_line = raw_body_line.strip_suffix('\r').unwrap_or(raw_body_line);
         let dedented = if let Some(stripped) = body_line.strip_prefix(old_indent) {
             stripped
         } else {
@@ -656,8 +734,10 @@ fn should_continuation_indent(
 }
 
 fn needs_space_between(
+    src: &str,
     prev: &RawToken<'_>,
     curr: &RawToken<'_>,
+    next: Option<&RawToken<'_>>,
     prev_was_unary_sign: bool,
     enclosing: Option<&OpenDelim>,
 ) -> bool {
@@ -676,14 +756,37 @@ fn needs_space_between(
         return true;
     }
 
-    // Tight unary `-` / `+` (`-1`, `+3`, `-x`, `(-42)`), except before `:keyword`,
-    // `/regex/`, or `#{set}` where `-:`, `-/`, or `-#` would re-lex as a merged operator.
+    // An operator starting with `/` (other than `//`, e.g. `/<` or single-char
+    // `/` directly before `,`/`)`/`]`/`}` with no following space) only lexed
+    // as `Token::Op` because it was tightly attached to the previous value
+    // token; inserting whitespace before it would trigger ad-hoc `/regex/`
+    // lexing on the second pass.
+    if let Token::Op(op, _) = &curr.token {
+        if op.starts_with('/')
+            && !op.starts_with("//")
+            && prev.end == curr.start
+            && !matches!(prev.token, Token::Op(_, _) | Token::Open(_) | Token::Discard)
+        {
+            let next_attaches_same_line = next.is_some_and(|n| {
+                !src[curr.end..n.start].contains('\n')
+                    && (matches!(&n.token, Token::Op(nop, _) if nop == ",")
+                        || matches!(&n.token, Token::Close(Delim::Paren | Delim::Square))
+                        || (matches!(&n.token, Token::Close(Delim::Curly))
+                            && enclosing.is_some_and(|d| d.delim == Delim::Set)))
+            });
+            if op.len() >= 2 || next_attaches_same_line {
+                return false;
+            }
+        }
+    }
+
+    // Tight unary `-` / `+` (`-1`, `+3`, `-x`, `(-42)`, `-#{1}`), except before
+    // `:keyword` or `/regex/` where `-:` or `-/` would re-lex as a merged
+    // operator (`#` is not in `OP_CHARS`, so `-#{` / `-#:ns{` / `-#_` stay split).
     if prev_was_unary_sign
         && !matches!(
             &curr.token,
-            Token::Lit(
-                crate::common::Lit::Keyword(_) | crate::common::Lit::Regex(_)
-            ) | Token::Open(Delim::Set)
+            Token::Lit(crate::common::Lit::Keyword(_) | crate::common::Lit::Regex(_))
         )
     {
         return false;
@@ -704,6 +807,19 @@ fn needs_space_between(
     ) && matches!(curr.token, Token::Close(Delim::Curly))
     {
         return false;
+    }
+
+    // Preserve trailing space after single-char `/` before closing delimiters
+    // or `,` when originally spaced so `( / )`, `[ / , / ]`, and `#{ / , / }`
+    // never collapse into ad-hoc `/regex/` syntax on re-lexing.
+    if matches!(&prev.token, Token::Op(op, _) if op == "/")
+        && prev.end < curr.start
+        && (matches!(&curr.token, Token::Op(op, _) if op == ",")
+            || matches!(&curr.token, Token::Close(Delim::Paren | Delim::Square))
+            || (matches!(&curr.token, Token::Close(Delim::Curly))
+                && enclosing.is_some_and(|d| d.delim == Delim::Set)))
+    {
+        return true;
     }
 
     // No interior padding for `(...)`, `[...]`, and `#{...}`.
@@ -734,28 +850,50 @@ fn needs_space_between(
 
     // Tight field/module access `.`, while preserving leading space before
     // prefix field-accessor sections (`filter .active`, `= .host`, `map .db.port`).
+    // Only insert a space after `.` before `:keyword` or `/regex/` (the only
+    // non-`Op` tokens starting with an `OP_CHARS` byte where `.` would merge
+    // into `.:` or `./`). Keeping `.#_` tight preserves `OpSpacing::Tight`.
     if matches!(&prev.token, Token::Op(op, _) if op == ".") {
-        return false;
+        return matches!(
+            curr.token,
+            Token::Lit(crate::common::Lit::Keyword(_) | crate::common::Lit::Regex(_))
+        );
     }
     if let Token::Op(op, spacing) = &curr.token {
         if op == "." {
             if matches!(prev.token, Token::Op(_, _)) {
                 return true;
             }
-            return spacing.is_prefix();
+            return matches!(
+                spacing,
+                crate::construct::token::OpSpacing::Prefix
+                    | crate::construct::token::OpSpacing::Spaced
+            );
         }
     }
 
-    // Spread/rest `..` attaches tightly to following identifier, label, group, or `$`.
+    // Spread/rest `..` attaches tightly to following identifier, label, standard
+    // group (`(`, `[`, `{`), or `$`, never to `#{`, `#:ns{`, `/regex/`, or `:kw`.
     if matches!(&prev.token, Token::Op(op, _) if op == "..") {
-        let attaches = matches!(&curr.token, Token::Iden(_) | Token::Label(_) | Token::Open(_))
-            || matches!(&curr.token, Token::Op(op, _) if op == "$");
+        let attaches = matches!(
+            &curr.token,
+            Token::Iden(_)
+                | Token::Label(_)
+                | Token::Open(Delim::Paren | Delim::Square | Delim::Curly)
+        ) || matches!(&curr.token, Token::Op(op, _) if op == "$");
         return !attaches;
     }
 
-    // Macro splice `$`, `..$`, and `$$` attach tightly to their operand (`$name`, `..$xs`, `$$x`).
+    // Macro splice `$`, `..$`, and `$$` attach tightly only to identifier,
+    // label, or standard delimiter targets so `$/regex/` or `$:kw` never merge.
     if matches!(&prev.token, Token::Op(op, _) if op == "$" || op == "..$" || op == "$$") {
-        return false;
+        let attaches = matches!(
+            &curr.token,
+            Token::Iden(_)
+                | Token::Label(_)
+                | Token::Open(Delim::Paren | Delim::Square | Delim::Curly)
+        );
+        return !attaches;
     }
 
     true

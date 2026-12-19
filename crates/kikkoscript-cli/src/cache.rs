@@ -22,9 +22,10 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    io::Read,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use kikkoscript::{
@@ -37,7 +38,9 @@ use kikkoscript::{
     Edition, HostBytecode, Module, ModuleCache, ModuleId, ModuleInterface,
 };
 
-use crate::manifest::{strip_trailing_slashes, write_bytes_atomic_excl};
+use crate::manifest::{
+    read_regular_nofollow_bounded, strip_trailing_slashes, write_bytes_atomic_excl,
+};
 
 pub const UMIBUDO_DIR: &str = ".umibudo";
 pub const CACHE_SUBDIR: &str = "cache";
@@ -47,6 +50,229 @@ const IFACE_DIR: &str = "iface";
 
 const CACHE_SCHEMA_VERSION: i64 = 2;
 const MAX_CHECK_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const KKB_CACHE_MAGIC: &[u8; 9] = b"KKBCACHE\x01";
+const KKB_CACHE_HEADER_LEN: usize = 9 + 32;
+const CHECK_MAC_PREFIX: &str = "; kk-cache-mac-v1:";
+
+static EPHEMERAL_CACHE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// Computes RFC 2104 HMAC-SHA256 over a sequence of slices using a 32-byte key
+/// without concatenating the message in memory.
+pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    for p in parts {
+        inner.update(p);
+    }
+    let inner_digest = inner.finalize_bytes();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize_bytes()
+}
+
+/// Constant-time comparison of two 32-byte MAC tags.
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+pub(crate) fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+pub(crate) fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn generate_csprng_key_32() -> [u8; 32] {
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            let mut key = [0u8; 32];
+            if f.read_exact(&mut key).is_ok() {
+                return key;
+            }
+        }
+    }
+    use std::{
+        collections::hash_map::RandomState,
+        hash::{BuildHasher, Hasher},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let mut h = Sha256::new();
+    h.update(b"kk-cache-fallback-entropy-v1\0");
+    h.update(&std::process::id().to_le_bytes());
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        h.update(&d.as_nanos().to_le_bytes());
+    }
+    for i in 0u8..4 {
+        let rs = RandomState::new();
+        let mut hasher = rs.build_hasher();
+        hasher.write_u8(i);
+        h.update(&hasher.finish().to_le_bytes());
+    }
+    h.finalize_bytes()
+}
+
+fn ephemeral_cache_key() -> [u8; 32] {
+    *EPHEMERAL_CACHE_KEY.get_or_init(generate_csprng_key_32)
+}
+
+fn user_private_cache_key_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return Some(p.join("kikkoscript").join("cache.key"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home);
+        if p.is_absolute() {
+            return Some(p.join(".cache").join("kikkoscript").join("cache.key"));
+        }
+    }
+    None
+}
+
+fn read_verified_key_file(path: &Path) -> Option<[u8; 32]> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let o_nofollow = crate::manifest::platform_o_nofollow()?;
+        let o_nonblock = crate::manifest::platform_o_nonblock()?;
+        opts.custom_flags(o_nofollow | o_nonblock);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() != 32 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity(32);
+    file.take(33).read_to_end(&mut buf).ok()?;
+    if buf.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&buf);
+    Some(key)
+}
+
+fn ensure_private_key_dir(dir: &Path) -> Result<(), ()> {
+    if let Some(parent) = dir.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(());
+            }
+        } else {
+            fs::create_dir_all(parent).map_err(|_| ())?;
+        }
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir).map_err(|_| ())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(_) => return Err(()),
+    }
+    Ok(())
+}
+
+/// Loads or lazily initializes the user-private 32-byte HMAC authentication key
+/// stored outside any workspace at `$XDG_CACHE_HOME/kikkoscript/cache.key`
+/// (falling back to `$HOME/.cache/kikkoscript/cache.key`, or a per-process
+/// ephemeral CSPRNG key if no private cache directory is available/safe).
+pub(crate) fn local_cache_auth_key() -> [u8; 32] {
+    let Some(key_path) = user_private_cache_key_path() else {
+        return ephemeral_cache_key();
+    };
+    if let Some(existing) = read_verified_key_file(&key_path) {
+        return existing;
+    }
+    let Some(parent) = key_path.parent() else {
+        return ephemeral_cache_key();
+    };
+    if ensure_private_key_dir(parent).is_err() {
+        return ephemeral_cache_key();
+    }
+    let fresh = generate_csprng_key_32();
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        if let Some(nf) = crate::manifest::platform_o_nofollow() {
+            opts.custom_flags(nf);
+        }
+    }
+    match opts.open(&key_path) {
+        Ok(mut f) => {
+            if f.write_all(&fresh).is_ok() && f.sync_all().is_ok() {
+                fresh
+            } else {
+                let _ = fs::remove_file(&key_path);
+                ephemeral_cache_key()
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_verified_key_file(&key_path).unwrap_or_else(ephemeral_cache_key)
+        }
+        Err(_) => ephemeral_cache_key(),
+    }
+}
 
 /// Cached result of statically checking and linting a package module tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,15 +282,22 @@ pub struct CheckCacheEntry {
     pub warnings: Vec<(String, DiagnosticInfo)>,
 }
 
-/// Persistent on-disk cache rooted at `<lock_root>/.umibudo/cache/`.
+/// Persistent on-disk cache rooted at `<lock_root>/.umibudo/cache/`,
+/// cryptographically authenticated with a user-private local HMAC-SHA256 key
+/// stored outside the workspace so attacker-shipped `.umibudo/cache/` files
+/// cannot poison `kk run`, `kk build`, or `kk check`.
 #[derive(Debug, Clone)]
 pub struct PersistentCache {
     lock_root: PathBuf,
+    auth_key: [u8; 32],
 }
 
 impl PersistentCache {
     pub fn new(lock_root: PathBuf) -> Self {
-        Self { lock_root }
+        Self {
+            lock_root,
+            auth_key: local_cache_auth_key(),
+        }
     }
 
     /// Formats a 32-byte [`ModuleId`] as lowercase 64-character hex.
@@ -140,8 +373,9 @@ impl PersistentCache {
         Ok(sub)
     }
 
-    /// Loads a previously cached static check entry if present and valid.
-    /// Returns `None` on cache miss or any integrity/format mismatch.
+    /// Loads a previously cached static check entry if present, HMAC-verified
+    /// against this user's private local cache key, and schema-valid.
+    /// Returns `None` on cache miss or any authenticity/integrity mismatch.
     pub fn load_check(&self, key: ModuleId) -> Option<CheckCacheEntry> {
         Self::verify_cache_root_not_symlink(&self.lock_root).ok()?;
         let sub = self.subdir_path(CHECK_DIR);
@@ -149,24 +383,46 @@ impl PersistentCache {
         if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_dir() {
             return None;
         }
-        let file_path = sub.join(format!("{}.ii", Self::id_hex(key)));
-        let raw = read_regular_bounded(&file_path, MAX_CHECK_CACHE_BYTES).ok()?;
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("{}.ii", key_hex));
+        let raw = read_regular_nofollow_bounded(&file_path, MAX_CHECK_CACHE_BYTES + 128).ok()?;
         let text = String::from_utf8(raw).ok()?;
-        let val = ii::parse(&text).ok()?;
+        let (first_line, payload) = text.split_once('\n')?;
+        let mac_hex = first_line.strip_prefix(CHECK_MAC_PREFIX)?;
+        let stored_mac = hex_decode_32(mac_hex)?;
+        let expected_mac = hmac_sha256(
+            &self.auth_key,
+            &[b"umibudo-check-v1\0", key_hex.as_bytes(), b"\0", payload.as_bytes()],
+        );
+        if !ct_eq_32(&stored_mac, &expected_mac) {
+            return None;
+        }
+        let val = ii::parse(payload).ok()?;
         decode_check_entry(&val)
     }
 
-    /// Persists a static check entry atomically in `.ii` format.
+    /// Persists a static check entry atomically in HMAC-authenticated `.ii` format.
     pub fn store_check(&self, key: ModuleId, entry: &CheckCacheEntry) -> Result<(), String> {
         let sub = self.ensure_safe_subdir(CHECK_DIR)?;
-        let file_path = sub.join(format!("{}.ii", Self::id_hex(key)));
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("{}.ii", key_hex));
         let val = encode_check_entry(entry);
         let rendered = ii::stringify_pretty(&val);
-        write_atomic_no_symlink(&file_path, rendered.as_bytes())
+        let mac = hmac_sha256(
+            &self.auth_key,
+            &[b"umibudo-check-v1\0", key_hex.as_bytes(), b"\0", rendered.as_bytes()],
+        );
+        let mut out = String::with_capacity(CHECK_MAC_PREFIX.len() + 65 + rendered.len());
+        out.push_str(CHECK_MAC_PREFIX);
+        out.push_str(&hex_encode_32(&mac));
+        out.push('\n');
+        out.push_str(&rendered);
+        write_atomic_no_symlink(&file_path, out.as_bytes())
     }
 
-    /// Loads a verified `.kkb` v2 [`HostBytecode`] from `.umibudo/cache/kkb/`.
-    /// Returns `None` on cache miss, symlink, or SHA-256/verifier failure.
+    /// Loads a locally HMAC-authenticated, verified `.kkb` v2 [`HostBytecode`]
+    /// from `.umibudo/cache/kkb/`. Returns `None` on cache miss, symlink,
+    /// missing/invalid HMAC, or SHA-256/verifier failure.
     pub fn load_bytecode(&self, key: ModuleId, untrusted: bool) -> Option<HostBytecode> {
         Self::verify_cache_root_not_symlink(&self.lock_root).ok()?;
         let sub = self.subdir_path(KKB_DIR);
@@ -174,21 +430,48 @@ impl PersistentCache {
         if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_dir() {
             return None;
         }
-        let file_path = sub.join(format!("{}.kkb", Self::id_hex(key)));
-        let raw = read_regular_bounded(&file_path, MAX_BYTECODE_BYTES).ok()?;
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("{}.kkb", key_hex));
+        let raw = read_regular_nofollow_bounded(
+            &file_path,
+            MAX_BYTECODE_BYTES.saturating_add(KKB_CACHE_HEADER_LEN),
+        )
+        .ok()?;
+        if raw.len() < KKB_CACHE_HEADER_LEN || &raw[..KKB_CACHE_MAGIC.len()] != KKB_CACHE_MAGIC {
+            return None;
+        }
+        let mut stored_mac = [0u8; 32];
+        stored_mac.copy_from_slice(&raw[KKB_CACHE_MAGIC.len()..KKB_CACHE_HEADER_LEN]);
+        let payload = &raw[KKB_CACHE_HEADER_LEN..];
+        let expected_mac = hmac_sha256(
+            &self.auth_key,
+            &[b"umibudo-kkb-v1\0", key_hex.as_bytes(), b"\0", payload],
+        );
+        if !ct_eq_32(&stored_mac, &expected_mac) {
+            return None;
+        }
         if untrusted {
-            HostBytecode::from_bytes_untrusted(&raw).ok()
+            HostBytecode::from_bytes_untrusted(payload).ok()
         } else {
-            HostBytecode::from_bytes(&raw).ok()
+            HostBytecode::from_bytes(payload).ok()
         }
     }
 
-    /// Persists verified `.kkb` v2 bytecode atomically under `.umibudo/cache/kkb/`.
+    /// Persists HMAC-authenticated `.kkb` v2 bytecode atomically under `.umibudo/cache/kkb/`.
     pub fn store_bytecode(&self, key: ModuleId, bc: &HostBytecode) -> Result<(), String> {
         let sub = self.ensure_safe_subdir(KKB_DIR)?;
-        let file_path = sub.join(format!("{}.kkb", Self::id_hex(key)));
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("{}.kkb", key_hex));
         let bytes = bc.to_bytes().map_err(|e| e.to_string())?;
-        write_atomic_no_symlink(&file_path, &bytes)
+        let mac = hmac_sha256(
+            &self.auth_key,
+            &[b"umibudo-kkb-v1\0", key_hex.as_bytes(), b"\0", &bytes],
+        );
+        let mut out = Vec::with_capacity(KKB_CACHE_HEADER_LEN + bytes.len());
+        out.extend_from_slice(KKB_CACHE_MAGIC);
+        out.extend_from_slice(&mac);
+        out.extend_from_slice(&bytes);
+        write_atomic_no_symlink(&file_path, &out)
     }
 
     /// Persists portable [`ModuleInterface`] summaries from a [`ModuleCache`]
@@ -201,13 +484,23 @@ impl PersistentCache {
         let mut written = 0usize;
         for compiled in cache.values() {
             let iface = &compiled.interface;
-            let file_path = sub.join(format!("{}.ii", Self::id_hex(iface.id)));
+            let key_hex = Self::id_hex(iface.id);
+            let file_path = sub.join(format!("{}.ii", key_hex));
             if fs::symlink_metadata(&file_path).is_ok() {
                 continue;
             }
             let val = encode_interface_summary(iface);
             let rendered = ii::stringify_pretty(&val);
-            write_atomic_no_symlink(&file_path, rendered.as_bytes())?;
+            let mac = hmac_sha256(
+                &self.auth_key,
+                &[b"umibudo-iface-v1\0", key_hex.as_bytes(), b"\0", rendered.as_bytes()],
+            );
+            let mut out = String::with_capacity(CHECK_MAC_PREFIX.len() + 65 + rendered.len());
+            out.push_str(CHECK_MAC_PREFIX);
+            out.push_str(&hex_encode_32(&mac));
+            out.push('\n');
+            out.push_str(&rendered);
+            write_atomic_no_symlink(&file_path, out.as_bytes())?;
             written += 1;
         }
         Ok(written)
@@ -272,38 +565,6 @@ fn ensure_real_dir(dir: &Path) -> Result<(), String> {
             .map_err(|err| format!("Could not create cache directory `{}`: {}", dir.display(), err)),
         Err(e) => Err(format!("Could not inspect `{}`: {}", dir.display(), e)),
     }
-}
-
-fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Could not inspect `{}`: {}", path.display(), e))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(format!(
-            "Refusing to read `{}` (symlink or non-regular file)",
-            path.display()
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(format!(
-            "Cache entry `{}` exceeds size bound ({} bytes)",
-            path.display(),
-            max_bytes
-        ));
-    }
-    let file =
-        fs::File::open(path).map_err(|e| format!("Could not open `{}`: {}", path.display(), e))?;
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Could not read `{}`: {}", path.display(), e))?;
-    if buf.len() > max_bytes {
-        return Err(format!(
-            "Cache entry `{}` exceeded size bound ({} bytes)",
-            path.display(),
-            max_bytes
-        ));
-    }
-    Ok(buf)
 }
 
 fn write_atomic_no_symlink(dest: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -512,11 +512,12 @@ pub fn render_debug_frame_with_stack(
             .captures
             .iter()
             .map(|(k, v)| {
-                format!(
-                    "$<{}>=\"{}\"",
-                    sanitize_terminal_text(k),
-                    escape_kk_string(v)
-                )
+                let safe_key = truncate_chars(&sanitize_terminal_text(k), 48);
+                let safe_val = truncate_chars(
+                    &sanitize_terminal_text(&escape_kk_string(&truncate_chars(v, 72))),
+                    96,
+                );
+                format!("$<{}>=\"{}\"", safe_key, safe_val)
             })
             .collect();
         out.push_str(&format!(
@@ -1468,12 +1469,9 @@ fn load_input_text(opts: &DebugGrammarOpts) -> Result<String, String> {
         if path == Path::new("-") {
             read_bounded_utf8(io::stdin(), MAX_DEBUG_GRAMMAR_BYTES, "stdin")
         } else {
-            let file = std::fs::File::open(path)
-                .map_err(|e| format!("Could not read input file '{}': {}", path.display(), e))?;
-            read_bounded_utf8(
-                file,
-                MAX_DEBUG_GRAMMAR_BYTES,
-                &format!("input file '{}'", path.display()),
+            crate::manifest::read_regular_utf8_nofollow_bounded(
+                path,
+                MAX_DEBUG_GRAMMAR_BYTES as usize,
             )
         }
     } else {
@@ -1555,12 +1553,9 @@ pub fn debug_grammar(opts: DebugGrammarOpts) -> Result<(), String> {
         break_on_goal: false,
     };
 
-    let grammar_file = std::fs::File::open(&opts.path)
-        .map_err(|e| format!("Could not read '{}': {}", opts.path.display(), e))?;
-    let file_src = read_bounded_utf8(
-        grammar_file,
-        MAX_DEBUG_GRAMMAR_BYTES,
-        &format!("'{}'", opts.path.display()),
+    let file_src = crate::manifest::read_regular_utf8_nofollow_bounded(
+        &opts.path,
+        MAX_DEBUG_GRAMMAR_BYTES as usize,
     )?;
     let input = load_input_text(&opts)?;
     let driver = format!("{}\n({})\n", file_src, opts.grammar_expr);
