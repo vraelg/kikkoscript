@@ -8,7 +8,7 @@ use alloc::{
 use super::{
     ast::{
         describe_expected_atom, sanitize_display_snippet, Anchor, BuiltinClass, RegexFlags,
-        RegexProgram, RxNode,
+        RegexProgram, RuleArg, RxNode,
     },
     compiled::CompiledGrammar,
     types::{
@@ -23,6 +23,26 @@ mod ltm;
 mod quant;
 
 pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
+
+/// Compares two parameter strings honoring `:i` (`ignore_case`) and `:a` (`ascii`),
+/// matching `Matcher::match_literal` semantics (including full Unicode casefold).
+pub(super) fn eq_param_strings(lhs: &str, rhs: &str, flags: RegexFlags) -> bool {
+    if !flags.ignore_case {
+        lhs == rhs
+    } else if flags.ascii {
+        lhs.eq_ignore_ascii_case(rhs)
+    } else {
+        let mut fl = String::with_capacity(lhs.len());
+        for c in lhs.chars() {
+            push_unicode_casefold(c, &mut fl);
+        }
+        let mut fr = String::with_capacity(rhs.len());
+        for c in rhs.chars() {
+            push_unicode_casefold(c, &mut fr);
+        }
+        fl == fr
+    }
+}
 
 /// O(1) Copy backtrack checkpoint into `Matcher`'s flat trails (zero heap allocs).
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +130,13 @@ pub(super) struct Matcher<'a> {
     /// Flat zero-copy span trails (rolled back in O(1) via `Mark`).
     pub(super) cap_trail: Vec<(String, usize, usize)>,
     pub(super) pos_trail: Vec<(usize, usize)>,
+    /// Start index in `pos_trail` belonging to the currently active rule frame,
+    /// isolating within-rule `$0`, `$1`, ... capture backreferences across subrule calls.
+    pub(super) pos_base: usize,
+    /// When `true`, `RxNode::PosCapture` records `(start, end)` in `pos_trail`
+    /// even while `flat_spans` is enabled so rules containing `$0` backreferences
+    /// work identically in Helix flat highlight scanning.
+    pub(super) record_pos_in_flat: bool,
     pub(super) child_trail: Vec<SpanNode>,
     /// Flat `Copy` highlight span trail used when `flat_spans` is enabled
     /// (zero per-node `String` / `BTreeMap` allocations, O(1) rewind via `Mark`).
@@ -176,6 +203,8 @@ impl<'a> Matcher<'a> {
             trace: Vec::new(),
             cap_trail: Vec::new(),
             pos_trail: Vec::new(),
+            pos_base: 0,
+            record_pos_in_flat: false,
             child_trail: Vec::new(),
             span_trail: Vec::new(),
             flat_spans: false,
@@ -402,6 +431,40 @@ impl<'a> Matcher<'a> {
             .map(String::as_str)
     }
 
+    /// Resolves positional capture backreference `$index` in the active rule frame
+    /// directly as a zero-copy `&'a str` slice into `self.input`.
+    #[inline]
+    pub(super) fn current_backref(&self, index: usize) -> Option<&'a str> {
+        let (s, e) = self.pos_trail.get(self.pos_base + index).copied()?;
+        self.input.get(s..e)
+    }
+
+    /// Evaluates `<?eq($param, rhs)>` / `<!eq($param, rhs)>`, honoring `:i` and `:a`.
+    #[inline]
+    pub(super) fn eval_param_eq(&self, index: usize, rhs: &RuleArg, positive: bool) -> bool {
+        let Some(lhs) = self.current_param(index) else {
+            return !positive;
+        };
+        let rhs_str = match rhs {
+            RuleArg::Lit(s) => s.as_str(),
+            RuleArg::Param(rhs_idx) => match self.current_param(*rhs_idx) {
+                Some(s) => s,
+                None => return !positive,
+            },
+        };
+        eq_param_strings(lhs, rhs_str, self.flags) == positive
+    }
+
+    /// Builds `RuleArg::Param(0..N)` forwarding descriptors for the active parameter frame
+    /// (zero allocations when the current rule has no parameters).
+    #[inline]
+    pub(super) fn current_param_forward_args(&self) -> Vec<RuleArg> {
+        match self.param_stack.last() {
+            Some(frame) if !frame.is_empty() => (0..frame.len()).map(RuleArg::Param).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     #[inline]
     pub(super) fn tick(&mut self) -> Result<(), RegexRuntimeError> {
         if *self.step_budget == 0 {
@@ -495,6 +558,10 @@ impl<'a> Matcher<'a> {
                 Some(lit) => format!("'{}'", sanitize_display_snippet(lit)),
                 None => format!("${}", idx),
             },
+            RxNode::Backref(idx) => match self.current_backref(*idx) {
+                Some(lit) => format!("'{}'", sanitize_display_snippet(lit)),
+                None => format!("${}", idx),
+            },
             RxNode::Literal(s) => format!("'{}'", sanitize_display_snippet(s)),
             RxNode::Seq(xs) => {
                 let mut combined = String::new();
@@ -504,6 +571,14 @@ impl<'a> Matcher<'a> {
                         RxNode::Literal(s) => combined.push_str(s),
                         RxNode::ParamRef(idx) => {
                             if let Some(s) = self.current_param(*idx) {
+                                combined.push_str(s);
+                            } else {
+                                all_lit = false;
+                                break;
+                            }
+                        }
+                        RxNode::Backref(idx) => {
+                            if let Some(s) = self.current_backref(*idx) {
                                 combined.push_str(s);
                             } else {
                                 all_lit = false;
@@ -547,6 +622,11 @@ impl<'a> Matcher<'a> {
             RxNode::Literal(s) => return format!("'{}'", sanitize_display_snippet(s)),
             RxNode::ParamRef(idx) => {
                 if let Some(lit) = self.current_param(*idx) {
+                    return format!("'{}'", sanitize_display_snippet(lit));
+                }
+            }
+            RxNode::Backref(idx) => {
+                if let Some(lit) = self.current_backref(*idx) {
                     return format!("'{}'", sanitize_display_snippet(lit));
                 }
             }

@@ -177,7 +177,7 @@ assert-eq (:cfg/c m |> option-or 0, :raw m, :cfg/d m2, keyword-ns :cfg/c, keywor
   - `trait To-String a = do to-string :: a -> String end` lives in `prelude.kk` with built-in impls for `()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `Bytes`, `[a]`, `Option a`, `Result a e`, `Set a`, `Map k v`, and 2/3/4-tuples. String interpolation (`"${expr}"`), `std.io` (`print`/`println`/`eprint`/`eprintln`), `std.fmt`, and `std.os.cmd` all dispatch statically through `To-String` (respecting custom `impl To-String` and refusing sealed `opaque` types without an explicit impl).
   - `inspect :: a -> String` is the universal bounded, DAG-safe diagnostic/debug formatter (quotes strings as `"hi"`, shows record fields, renders `<fn>` for closures).
 - **Explicit UTF-8, Unicode 15.1 grapheme & display-width layers**: `str-bytes s` (`[Int]`), `str-codepoints s` (`[Int]`), `str-from-codepoints cps` (`Result String String`), `str-chars s` / `str-scalars s` (`[String]`), `str-graphemes s` (UAX #29 extended grapheme clusters `[String]`), `str-grapheme-len s`, `str-grapheme-at idx s`, `str-grapheme-slice start end s`, `str-display-width s` (UAX #11 terminal column width, ANSI-aware).
-- **Ad-hoc `/regex/` & Raku `grammar` builtins**: Line comments inside `/regex/` and `grammar` blocks use `;` (quote literal `;` as `';'`, `\;`, or `<[;]>`). `regex-compile pattern` (`String -> Result Regex String`, supporting leading inline adverbs such as `":i:a cat"` and multiline `'''...'''` patterns up to 65,536 bytes), `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-match-at rx offset s` (anchored strictly at UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-match-from rx offset s` (searches forward from UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-find-all rx s`, `regex-replace rx repl s`, `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
+- **Ad-hoc `/regex/` & Raku `grammar` builtins**: Line comments inside `/regex/` and `grammar` blocks use `;` (quote literal `;` as `';'`, `\;`, or `<[;]>`). `regex-compile pattern` (`String -> Result Regex String`, supporting leading inline adverbs such as `":i:a cat"` and multiline `'''...'''` patterns up to 65,536 bytes), `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-match-at rx offset s` (anchored strictly at UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-match-from rx offset s` (searches forward from UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-find-all rx s`, `regex-replace rx repl s`, `regex-replace-with rx f s` (pure effect-polymorphic prelude helper applying `f :: Match -> String can e` to each non-overlapping match), `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
@@ -242,7 +242,7 @@ Individually compiled and cached automatically on first reference with zero star
 
 - **`std.fmt`** (pure zero-`mut` explicit formatting builders re-exporting prelude `To-String`):
   - Re-exports: `To-String` trait and `to-string :: To-String a => a -> String` from `prelude.kk`.
-  - Functions: `fmt-concat xs` (`To-String a => [a] -> String`), `fmt-join sep xs` (`To-String a => String -> [a] -> String`), `fmt-lines lines` (`[String] -> String`), `fmt-bracket open close body`, `fmt-kv key val` (`To-String a => String -> a -> String`), `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`.
+  - Functions: `fmt-concat xs` (`To-String a => [a] -> String`), `fmt-join sep xs` (`To-String a => String -> [a] -> String`), `fmt-lines lines` (`[String] -> String`), `fmt-bracket open close body`, `fmt-kv key val` (`To-String a => String -> a -> String`), `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`, `transfer-case template target` (`String -> String -> String`, transferring ALL-UPPER, all-lower, Title-Case, or mixed per-grapheme casing onto `target`).
 - **`std.pred`** (pure zero-`mut` multi-parameter `Accepts` smartmatch protocol & predicate combinators):
   - Trait & range type: `trait Accepts pat val can e = do accepts :: pat -> val -> Bool can e end` (built-in impls for `(Regex, String)`, `(Set a, a)`, `(Map k v, k)`, `(a -> Bool can e, a)`, and `(Int-Range, Int)` — also dispatched directly by `val ~~ pat`), plus `record Int-Range = { lo :: Int, hi :: Int }` and `in-range lo hi`.
   - Combinators: `accepts`, `matches pat val`, `eq-to expected`, `not-eq unexpected`, `one-of allowed`, `pred-and p q`, `pred-or p q`, `pred-not p`, `pred-all preds`, `pred-any preds`, `by proj pred`.
@@ -304,7 +304,7 @@ Individually compiled and cached automatically on first reference with zero star
   - Functor (`Ord-Spec { compare }` or any `{ compare :: a -> a -> Int can e | r }` `mod`): `make-ops spec` returning `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`, plus pre-built `int-ops`, `str-ops`, and `keyword-ops`.
 
 ```kk
-use std.fmt.{ to-string, fmt-kv, fmt-bracket, fmt-join }
+use std.fmt.{ to-string, fmt-kv, fmt-bracket, fmt-join, transfer-case }
 use std.pred.{ matches, in-range, pred-and, by }
 use std.spec.{ pred, matching, spec-all, spec-by, is-valid, explain-data, assert-spec }
 use std.json.{ parse, get-field, get-in, get-index, as-string }
@@ -315,6 +315,8 @@ use std.path.{ join, with-ext }
 use std.os.{ format-utc-iso8601 }
 
 assert-eq (fmt-kv 'port' 443, fmt-bracket '[' ']' (to-string [1, 2]), fmt-join ',' [1, 2, 3]) ('port = 443', '[[1, 2]]', '1,2,3')
+assert-eq ('Cat CAT cat' |> regex-replace-with /:i cat/ (m -> transfer-case m.text 'dog')) 'Dog DOG dog'
+assert-eq (regex-match /(<alpha>+) '-' $0/ 'foo-foo' |> map-option .text) (Some 'foo-foo')
 assert-eq (42 ~~ in-range 1 100, matches (pred-and (matches (in-range 10 50)) is-even) 42) (true, true)
 
 doc = unwrap (parse '{"nodes":{"nixpkgs":{"locked":{"rev":"abc123"}}},"tags":["edge","prod"]}')

@@ -36,11 +36,10 @@ impl<'a> Matcher<'a> {
             }
             RxNode::ParamEq {
                 index,
-                value,
+                rhs,
                 positive,
             } => {
-                let eq = self.current_param(*index) == Some(value.as_str());
-                if eq == *positive {
+                if self.eval_param_eq(*index, rhs, *positive) {
                     Ok(Some((pos, score)))
                 } else {
                     Ok(None)
@@ -96,7 +95,8 @@ impl<'a> Matcher<'a> {
                         let prev_flags = self.flags;
                         let prev_rid = self.current_rule_id.replace(cid);
                         self.flags = crule.program.flags;
-                        self.param_stack.push(Vec::new());
+                        let fwd = self.param_stack.last().cloned().unwrap_or_default();
+                        self.param_stack.push(fwd);
                         let cand = self.probe_declarative_prefix(
                             &crule.program.root,
                             pos,
@@ -132,7 +132,8 @@ impl<'a> Matcher<'a> {
                     let prev_rule =
                         core::mem::replace(&mut self.current_rule, cname.clone());
                     self.flags = prog.flags;
-                    self.param_stack.push(Vec::new());
+                    let fwd = self.param_stack.last().cloned().unwrap_or_default();
+                    self.param_stack.push(fwd);
                     let cand = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
                     self.param_stack.pop();
                     self.flags = prev_flags;
@@ -183,6 +184,38 @@ impl<'a> Matcher<'a> {
                     }
                     None => {
                         self.note_failure_desc(pos, format!("'{}'", lit));
+                        Ok(None)
+                    }
+                }
+            }
+            RxNode::Backref(idx) => {
+                let Some(lit) = self.current_backref(*idx) else {
+                    return Ok(Some((
+                        pos,
+                        LtmScore {
+                            terminated: true,
+                            ..score
+                        },
+                    )));
+                };
+                match self.match_literal(lit, pos)? {
+                    Some(end) => {
+                        let consumed = end - pos;
+                        Ok(Some((
+                            end,
+                            LtmScore {
+                                decl_len: score.decl_len + consumed,
+                                lit_prefix: score.lit_prefix,
+                                still_lit: false,
+                                terminated: score.terminated,
+                            },
+                        )))
+                    }
+                    None => {
+                        self.note_failure_desc(
+                            pos,
+                            format!("'{}'", crate::regex::ast::sanitize_display_snippet(lit)),
+                        );
                         Ok(None)
                     }
                 }

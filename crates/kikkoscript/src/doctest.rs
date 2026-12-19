@@ -335,6 +335,19 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
         while i < line_end {
             let ch = source[i..line_end].chars().next().unwrap();
             let cl = ch.len_utf8();
+            if grammar_depth > 0 && line_has_grammar_rule && source[i..line_end].starts_with(":sym<")
+            {
+                let mut sym_end = i + 5;
+                while sym_end < line_end && bytes[sym_end] != b'>' {
+                    sym_end += 1;
+                }
+                i = if sym_end < line_end {
+                    sym_end + 1
+                } else {
+                    sym_end
+                };
+                continue;
+            }
             if ch == '"' {
                 match scan_double_quoted_string_end(source, i, bytes.len()) {
                     Some(end_off) if end_off > line_end => {
@@ -396,6 +409,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                     }
                     Some(end_off) => {
                         i = end_off;
+                        line_has_grammar_rule = false;
                         continue;
                     }
                     None => {
@@ -422,7 +436,7 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                         pending_grammar_do = false;
                         grammar_depth += 1;
                     }
-                    "end" if grammar_depth > 0 => {
+                    "end" if grammar_depth > 0 && !line_has_grammar_rule => {
                         grammar_depth -= 1;
                     }
                     "token" | "rule" | "regex" if grammar_depth > 0 => {

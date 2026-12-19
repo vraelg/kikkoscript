@@ -419,6 +419,16 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             && tok.text.contains('\n')
         {
             emit_multiquote(&mut out, tok.text, current_line_indent);
+        } else if matches!(
+            &tok.token,
+            Token::Iden(s) if matches!(s.as_str(), "token" | "rule" | "regex")
+        ) && (tok.text.starts_with("proto") || tok.text.starts_with("multi"))
+            && tok.text.len() > 5
+            && matches!(tok.text.as_bytes()[5], b' ' | b'\t')
+        {
+            out.push_str(&tok.text[..5]);
+            out.push(' ');
+            out.push_str(tok.text[5..].trim_start_matches([' ', '\t']));
         } else {
             out.push_str(tok.text);
         }

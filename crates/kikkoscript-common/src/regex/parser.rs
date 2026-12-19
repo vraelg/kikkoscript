@@ -24,6 +24,7 @@ pub(super) struct RxParser<'a> {
     pub(super) sym_literal: Option<&'a str>,
     pub(super) params: &'a [String],
     pub(super) in_capture_markers: usize,
+    pub(super) pos_captures_seen: usize,
 }
 
 impl<'a> RxParser<'a> {
@@ -432,10 +433,20 @@ impl<'a> RxParser<'a> {
                 {
                     self.bump(); // '$'
                     let idx = self.parse_usize()?;
-                    Err(format!(
-                        "Positional capture backreference `${}` is not yet supported inside patterns; declare named rule parameters instead (e.g. `token name($delim) {{ ... $delim ... }}`)",
-                        idx
-                    ))
+                    if idx >= self.pos_captures_seen {
+                        return Err(if self.pos_captures_seen == 0 {
+                            format!(
+                                "Capture backreference `${}` refers to positional capture group ${}, but no `(...)` capture group precedes it (for rule parameters, declare named parameters like `token name($delim) {{ ... $delim ... }}`)",
+                                idx, idx
+                            )
+                        } else {
+                            format!(
+                                "Capture backreference `${}` refers to positional capture group ${}, but only {} `(...)` capture group(s) precede it",
+                                idx, idx, self.pos_captures_seen
+                            )
+                        });
+                    }
+                    Ok(RxNode::Backref(idx))
                 } else if self
                     .rest()
                     .chars()
@@ -526,6 +537,7 @@ impl<'a> RxParser<'a> {
                 if self.bump() != Some(')') {
                     return Err("Unclosed `(` capture group in regex".to_string());
                 }
+                self.pos_captures_seen = self.pos_captures_seen.saturating_add(1);
                 Ok(RxNode::PosCapture(Box::new(inner)))
             }
             ')' if self.in_capture_markers > 0 && self.rest().starts_with(")>") => {
@@ -763,9 +775,11 @@ impl<'a> RxParser<'a> {
             if kw == "before" {
                 self.skip_ws_and_comments();
                 let prev_sigspace = self.flags.sigspace;
-                // Lookahead inherits current flags cleanly.
+                let saved_pos_caps = self.pos_captures_seen;
+                // Lookahead inherits current flags cleanly; captures created inside are rewound on exit.
                 let body = self.parse_alt(Some('>'))?;
                 self.flags.sigspace = prev_sigspace;
+                self.pos_captures_seen = saved_pos_caps;
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?before ...>` / `<!before ...>`".to_string());
                 }
@@ -777,8 +791,10 @@ impl<'a> RxParser<'a> {
             if kw == "after" {
                 self.skip_ws_and_comments();
                 let prev_sigspace = self.flags.sigspace;
+                let saved_pos_caps = self.pos_captures_seen;
                 let body = self.parse_alt(Some('>'))?;
                 self.flags.sigspace = prev_sigspace;
+                self.pos_captures_seen = saved_pos_caps;
                 if self.bump() != Some('>') {
                     return Err("Expected closing `>` in `<?after ...>` / `<!after ...>`".to_string());
                 }
@@ -790,7 +806,7 @@ impl<'a> RxParser<'a> {
             if kw == "eq" {
                 self.skip_ws_and_comments();
                 if self.bump() != Some('(') {
-                    return Err("Expected `($param, 'value')` after `<?eq` / `<!eq`".to_string());
+                    return Err("Expected `($param, 'value')` or `($a, $b)` after `<?eq` / `<!eq`".to_string());
                 }
                 self.skip_ws_and_comments();
                 if self.bump() != Some('$') {
@@ -799,16 +815,22 @@ impl<'a> RxParser<'a> {
                 let index = self.parse_param_name_after_dollar()?;
                 self.skip_ws_and_comments();
                 if self.bump() != Some(',') {
-                    return Err("Expected `,` in `<?eq($param, 'value')>`".to_string());
+                    return Err("Expected `,` in `<?eq($param, ...)>`".to_string());
                 }
                 self.skip_ws_and_comments();
-                let quote = match self.peek() {
-                    Some(q @ ('\'' | '"')) => q,
+                let rhs = match self.peek() {
+                    Some(q @ ('\'' | '"')) => RuleArg::Lit(self.parse_quoted_string_raw(q)?),
+                    Some('$') => {
+                        self.bump();
+                        RuleArg::Param(self.parse_param_name_after_dollar()?)
+                    }
                     _ => {
-                        return Err("Expected quoted string literal as second argument of `<?eq($param, 'value')>`".to_string())
+                        return Err(
+                            "Expected quoted string literal or `$param` as second argument of `<?eq(...)>`"
+                                .to_string(),
+                        );
                     }
                 };
-                let value = self.parse_quoted_string_raw(quote)?;
                 self.skip_ws_and_comments();
                 if self.bump() != Some(')') {
                     return Err("Expected closing `)` in `<?eq(...)>`".to_string());
@@ -819,7 +841,7 @@ impl<'a> RxParser<'a> {
                 }
                 return Ok(RxNode::ParamEq {
                     index,
-                    value,
+                    rhs,
                     positive,
                 });
             }
@@ -827,6 +849,14 @@ impl<'a> RxParser<'a> {
             self.skip_ws_and_comments();
             if self.bump() != Some('>') {
                 return Err(format!("Expected closing `>` after `<{}{}`", if positive { "?" } else { "!" }, kw));
+            }
+            if args.is_empty() && kw == "sym" {
+                if let Some(sym_lit) = self.sym_literal {
+                    return Ok(RxNode::Lookahead {
+                        positive,
+                        body: Box::new(RxNode::Literal(sym_lit.to_string())),
+                    });
+                }
             }
             if args.is_empty() {
                 if let Some(cls) = BuiltinClass::from_name(&kw) {
@@ -846,7 +876,7 @@ impl<'a> RxParser<'a> {
             });
         }
 
-        // Silent (non-capturing) consuming subrule `<.rule>` / `<.ws>` (Raku S05).
+        // Silent (non-capturing) consuming subrule `<.rule>` / `<.ws>` / `<.sym>` (Raku S05).
         if self.peek() == Some('.') {
             self.bump();
             self.skip_ws_and_comments();
@@ -866,6 +896,11 @@ impl<'a> RxParser<'a> {
             self.skip_ws_and_comments();
             if self.bump() != Some('>') {
                 return Err(format!("Expected closing `>` after `<.{}`", name));
+            }
+            if name == "sym" && args.is_empty() {
+                if let Some(sym_lit) = self.sym_literal {
+                    return Ok(RxNode::Literal(sym_lit.to_string()));
+                }
             }
             if name == "ws" && args.is_empty() {
                 return Ok(RxNode::SigSpace);

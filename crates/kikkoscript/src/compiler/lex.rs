@@ -848,6 +848,12 @@ impl Lexer {
                 &Span::new(&self.source, start, close_end - start),
             )
         })?;
+        if compiled.contains_proto_dispatch() {
+            return Err(Syntax::error(
+                "`<*>` proto dispatch is only valid inside a `proto` grammar rule",
+                &Span::new(&self.source, start, close_end - start),
+            ));
+        }
         Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - start))
     }
 
@@ -859,10 +865,12 @@ impl Lexer {
         let mut pos = start;
 
         // Optional Raku `proto` or `multi` dispatch modifier.
+        let mut is_proto = false;
         let mut is_multi = false;
         let rest_initial = &self.source.contents[pos..self.end];
         if let Some(after) = rest_initial.strip_prefix("proto") {
             if after.starts_with(' ') || after.starts_with('\t') {
+                is_proto = true;
                 pos += 5;
                 while pos < self.end && matches!(bytes[pos], b' ' | b'\t') {
                     pos += 1;
@@ -1098,19 +1106,31 @@ impl Lexer {
                 &Span::new(&self.source, name_start, pos - name_start),
             ));
         }
-        // Optional named rule parameter list: `token hclose($delim) { ... }` or
-        // `rule pair($open, $close) { $open ~ $close <ident> }`.
-        let mut rule_params: Vec<String> = Vec::new();
-        if pos < self.end && bytes[pos] == b'(' {
-            if sym_lit.is_some() {
+        if sym_lit.is_some() {
+            if is_proto {
                 return Err(Syntax::error(
                     &format!(
-                        "Cannot declare parameters on `:sym` variant `{} {}`",
+                        "`proto {} {}` cannot declare a `:sym` variant suffix (use `multi` for `:sym` variants)",
                         kind, rule_name
                     ),
-                    &Span::new(&self.source, pos, 1),
+                    &Span::new(&self.source, name_start, pos - name_start),
                 ));
             }
+            if !is_multi {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym` variant `{} {}` requires the `multi` modifier (write `multi {} {} {{ ... }}`)",
+                        kind, rule_name, kind, rule_name
+                    ),
+                    &Span::new(&self.source, name_start, pos - name_start),
+                ));
+            }
+        }
+        // Optional named rule parameter list: `token hclose($delim) { ... }`,
+        // `rule pair($open, $close) { $open ~ $close <ident> }`, or
+        // `proto token op($mode) { <*> }` with `multi token op:sym<x>($mode) { ... }`.
+        let mut rule_params: Vec<String> = Vec::new();
+        if pos < self.end && bytes[pos] == b'(' {
             let params_open = pos;
             pos += 1; // skip '('
             loop {
@@ -1271,6 +1291,24 @@ impl Lexer {
                     )
                 },
             )?;
+        if is_proto && !compiled.contains_proto_dispatch() {
+            return Err(Syntax::error(
+                &format!(
+                    "`proto {} {}` body must contain `<*>` to dispatch to `multi` `:sym` variants",
+                    kind, rule_name
+                ),
+                &Span::new(&self.source, body_open, close_end - body_open),
+            ));
+        }
+        if !is_proto && compiled.contains_proto_dispatch() {
+            return Err(Syntax::error(
+                &format!(
+                    "`<*>` proto dispatch in `{} {}` requires the `proto` modifier (write `proto {} {} {{ ... }}`)",
+                    kind, rule_name, kind, rule_name
+                ),
+                &Span::new(&self.source, body_open, close_end - body_open),
+            ));
+        }
 
         self.tokens
             .push(Spanned::new(Token::Iden(kind.to_string()), kw_span));

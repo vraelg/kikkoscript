@@ -122,6 +122,18 @@ pub fn is_balanced_input(input: &str) -> bool {
                 None => return false,
             }
         }
+        if expect_grammar_body && input[i..].starts_with(":sym<") {
+            let mut sym_end = i + 5;
+            while sym_end < bytes.len() && bytes[sym_end] != b'>' && bytes[sym_end] != b'\n' {
+                sym_end += 1;
+            }
+            if sym_end < bytes.len() && bytes[sym_end] == b'>' {
+                i = sym_end + 1;
+                prev_non_ws = Some('>');
+                prev_word = None;
+                continue;
+            }
+        }
         if ch == '"' {
             match scan_double_quoted_string_end(input, i, bytes.len()) {
                 Some(end_off) => {
@@ -171,11 +183,27 @@ pub fn is_balanced_input(input: &str) -> bool {
             let after_dot = prev_non_ws == Some('.');
             if !after_dot && matches!(word, "token" | "rule" | "regex") {
                 expect_grammar_body = true;
+                while input[i..].starts_with(':') && !input[i..].starts_with(":sym") {
+                    let mut j = i + 1;
+                    while let Some(c) = input[j..].chars().next() {
+                        if c.is_ascii_alphabetic() {
+                            j += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if j == i + 1 {
+                        break;
+                    }
+                    i = j;
+                }
             }
             if word == "do" || word == "end" {
                 let rest = input[i..].trim_start_matches([' ', '\t']);
                 let after_rule_kw = matches!(prev_word, Some("token" | "rule" | "regex"))
-                    && rest.starts_with('{');
+                    && (rest.starts_with('{')
+                        || rest.starts_with('(')
+                        || rest.starts_with(":sym"));
                 let is_field_in_curly = delim_stack.last() == Some(&'{')
                     && (rest.starts_with("::")
                         || (rest.starts_with('=') && !rest.starts_with("==")));

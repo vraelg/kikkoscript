@@ -372,10 +372,13 @@ pub enum RxNode {
     ProtoDispatch,
     /// Matches the literal string passed as named rule parameter `$name` (lowered to slot index).
     ParamRef(usize),
-    /// Pure zero-width equality guard `<?eq($mode, 'val')>` / `<!eq($mode, 'val')>`.
+    /// Within-rule positional capture backreference (`$0`, `$1`, ...), matching
+    /// the slice previously captured by positional capture group `N` in the active rule.
+    Backref(usize),
+    /// Pure zero-width equality guard `<?eq($mode, 'val')>`, `<?eq($a, $b)>`, or `<!eq(...)>`.
     ParamEq {
         index: usize,
-        value: String,
+        rhs: RuleArg,
         positive: bool,
     },
     Seq(Vec<RxNode>),
@@ -440,7 +443,68 @@ pub struct RegexProgram {
     pub sym_literal: Option<String>,
     /// Declared named rule parameter list (without leading `$`, e.g., `["delim"]` for `token hclose($delim)`).
     pub params: Vec<String>,
+    /// Precomputed flag: `true` if `root` contains any `$0`, `$1`, ... capture backreference
+    /// (enables positional capture recording even during `flat_spans` highlight scanning).
+    pub has_backrefs: bool,
     pub root: RxNode,
+}
+
+impl RegexProgram {
+    /// Returns `true` if this pattern contains a `<*>` proto dispatch placeholder.
+    pub fn contains_proto_dispatch(&self) -> bool {
+        node_contains_proto_dispatch(&self.root)
+    }
+}
+
+pub(super) fn node_has_backref(node: &RxNode) -> bool {
+    match node {
+        RxNode::Backref(_) => true,
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered(xs)
+        | RxNode::ConjLongest(xs) => xs.iter().any(node_has_backref),
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => node_has_backref(open) || node_has_backref(goal) || node_has_backref(inner),
+        RxNode::Quant { body, sep, .. } => {
+            node_has_backref(body) || sep.as_deref().is_some_and(node_has_backref)
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_has_backref(inner),
+        _ => false,
+    }
+}
+
+pub(super) fn node_contains_proto_dispatch(node: &RxNode) -> bool {
+    match node {
+        RxNode::ProtoDispatch => true,
+        RxNode::Seq(xs)
+        | RxNode::AltOrdered(xs)
+        | RxNode::AltLongest(xs)
+        | RxNode::ConjOrdered(xs)
+        | RxNode::ConjLongest(xs) => xs.iter().any(node_contains_proto_dispatch),
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            node_contains_proto_dispatch(open)
+                || node_contains_proto_dispatch(goal)
+                || node_contains_proto_dispatch(inner)
+        }
+        RxNode::Quant { body, sep, .. } => {
+            node_contains_proto_dispatch(body)
+                || sep.as_deref().is_some_and(node_contains_proto_dispatch)
+        }
+        RxNode::PosCapture(inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. }
+        | RxNode::Lookahead { body: inner, .. }
+        | RxNode::Lookbehind { body: inner, .. } => node_contains_proto_dispatch(inner),
+        _ => false,
+    }
 }
 
 impl fmt::Display for RegexProgram {
@@ -591,6 +655,7 @@ pub(super) fn describe_expected_atom(node: &RxNode) -> Option<String> {
             negated: false,
             ..
         } => Some(format!("<{}>", name)),
+        RxNode::Backref(idx) => Some(format!("${}", idx)),
         RxNode::Goal { open, .. } => describe_expected_atom(open),
         _ => None,
     }

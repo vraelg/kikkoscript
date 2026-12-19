@@ -570,6 +570,9 @@ impl IncrementalHighlighter {
             let active_rule = self.grammar.rule(state.rule);
             matcher.flags = active_rule.program.flags;
             matcher.current_rule_id = Some(state.rule);
+            matcher.pos_trail.clear();
+            matcher.pos_base = 0;
+            matcher.record_pos_in_flat = active_rule.program.has_backrefs;
             matcher.cap_start_override = None;
             matcher.cap_end_override = None;
             matcher.param_stack.clear();

@@ -6,7 +6,7 @@ use alloc::{
 };
 use crate::error::RegexCompileError;
 use super::{
-    ast::{RegexFlags, RegexProgram},
+    ast::{node_has_backref, RegexFlags, RegexProgram},
     matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     parser::RxParser,
     types::{RegexMatch, RegexRuntimeError},
@@ -127,6 +127,7 @@ impl RegexProgram {
             sym_literal,
             params,
             in_capture_markers: 0,
+            pos_captures_seen: 0,
         };
         let root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
         parser.skip_ws_and_comments();
@@ -137,11 +138,13 @@ impl RegexProgram {
                 parser.pos
             )));
         }
+        let has_backrefs = node_has_backref(&root);
         Ok(RegexProgram {
             source: pattern.to_string(),
             flags,
             sym_literal: sym_literal.map(str::to_string),
             params: params.to_vec(),
+            has_backrefs,
             root,
         })
     }

@@ -6,8 +6,8 @@ use alloc::{
     vec::Vec,
 };
 use super::{
-    ast::{builtin_class_name, BuiltinClass, RegexProgram, RuleArg, RxNode},
-    matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
+    ast::{builtin_class_name, BuiltinClass, RegexFlags, RegexProgram, RuleArg, RxNode},
+    matcher::{eq_param_strings, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     types::{
         runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
         ParseErrorKind, ParseNode, PartialScanResult, RegexRuntimeError, RuleId, SliceContext,
@@ -104,6 +104,7 @@ pub fn check_grammar_left_recursion_budgeted(
         collect_left_calls(
             name,
             &prog.root,
+            prog.flags,
             &nullable,
             &defined,
             has_empty_arg,
@@ -233,6 +234,7 @@ fn node_nullable(
         | RxNode::Lookbehind { .. }
         | RxNode::ParamEq { .. } => true,
         RxNode::ParamRef(_) => has_empty_arg,
+        RxNode::Backref(_) => true,
         RxNode::Literal(s) => s.is_empty(),
         RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
             if defined_rules.contains("ws") {
@@ -392,10 +394,11 @@ fn node_nullable(
 fn collect_left_calls(
     current_rule: &str,
     node: &RxNode,
+    flags: RegexFlags,
     nullable_rules: &BTreeSet<String>,
     defined_rules: &BTreeSet<&str>,
     has_empty_arg: bool,
-    param_guard: Option<(usize, &str)>,
+    param_guard: Option<(usize, &str, RegexFlags)>,
     out: &mut BTreeSet<String>,
     step_budget: &mut usize,
 ) -> Result<(), RegexRuntimeError> {
@@ -403,11 +406,11 @@ fn collect_left_calls(
     match node {
         RxNode::Subrule { name, args, .. } => {
             // Skip terminating parameterized mode transitions such as
-            // `<?eq($0, 'a')> <val('b')>` where the called arg differs from the guard.
+            // `<?eq($mode, 'a')> <val('b')>` where the called arg differs from the guard.
             if name == current_rule {
-                if let Some((idx, expected)) = param_guard {
+                if let Some((idx, expected, guard_flags)) = param_guard {
                     if let Some(RuleArg::Lit(arg_lit)) = args.get(idx) {
-                        if arg_lit.as_str() != expected {
+                        if !eq_param_strings(arg_lit.as_str(), expected, guard_flags) {
                             return Ok(());
                         }
                     }
@@ -432,6 +435,7 @@ fn collect_left_calls(
             collect_left_calls(
                 current_rule,
                 body,
+                flags,
                 nullable_rules,
                 defined_rules,
                 has_empty_arg,
@@ -445,15 +449,16 @@ fn collect_left_calls(
             for x in xs {
                 if let RxNode::ParamEq {
                     index,
-                    value,
+                    rhs: RuleArg::Lit(value),
                     positive: true,
                 } = x
                 {
-                    active_guard = Some((*index, value.as_str()));
+                    active_guard = Some((*index, value.as_str(), flags));
                 }
                 collect_left_calls(
                     current_rule,
                     x,
+                    flags,
                     nullable_rules,
                     defined_rules,
                     has_empty_arg,
@@ -481,6 +486,7 @@ fn collect_left_calls(
                 collect_left_calls(
                     current_rule,
                     x,
+                    flags,
                     nullable_rules,
                     defined_rules,
                     has_empty_arg,
@@ -500,6 +506,7 @@ fn collect_left_calls(
             collect_left_calls(
                 current_rule,
                 open,
+                flags,
                 nullable_rules,
                 defined_rules,
                 has_empty_arg,
@@ -529,6 +536,7 @@ fn collect_left_calls(
                     collect_left_calls(
                         current_rule,
                         inner,
+                        flags,
                         nullable_rules,
                         defined_rules,
                         has_empty_arg,
@@ -547,6 +555,7 @@ fn collect_left_calls(
                         collect_left_calls(
                             current_rule,
                             goal,
+                            flags,
                             nullable_rules,
                             defined_rules,
                             has_empty_arg,
@@ -565,6 +574,7 @@ fn collect_left_calls(
             collect_left_calls(
                 current_rule,
                 body,
+                flags,
                 nullable_rules,
                 defined_rules,
                 has_empty_arg,
@@ -584,6 +594,7 @@ fn collect_left_calls(
                     collect_left_calls(
                         current_rule,
                         s,
+                        flags,
                         nullable_rules,
                         defined_rules,
                         has_empty_arg,
@@ -594,12 +605,27 @@ fn collect_left_calls(
                 }
             }
         }
-        RxNode::PosCapture(inner)
-        | RxNode::NamedCapture(_, inner)
-        | RxNode::WithFlags { body: inner, .. } => {
+        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
             collect_left_calls(
                 current_rule,
                 inner,
+                flags,
+                nullable_rules,
+                defined_rules,
+                has_empty_arg,
+                param_guard,
+                out,
+                step_budget,
+            )?;
+        }
+        RxNode::WithFlags {
+            flags: inner_flags,
+            body: inner,
+        } => {
+            collect_left_calls(
+                current_rule,
+                inner,
+                *inner_flags,
                 nullable_rules,
                 defined_rules,
                 has_empty_arg,
@@ -1185,10 +1211,14 @@ pub fn scan_grammar_highlights_prechecked(
     matcher.slice_ctx = slice_ctx;
     matcher.track_diagnostics = false;
     matcher.flat_spans = true;
+    matcher.record_pos_in_flat = root_prog.has_backrefs;
     matcher.rule_id_lookup = Some(rule_ids);
 
     while pos < limit {
         let mark_len = matcher.span_trail.len();
+        matcher.pos_trail.clear();
+        matcher.pos_base = 0;
+        matcher.record_pos_in_flat = root_prog.has_backrefs;
         matcher.cap_start_override = None;
         matcher.cap_end_override = None;
         match matcher.match_top(&root_prog.root, pos) {

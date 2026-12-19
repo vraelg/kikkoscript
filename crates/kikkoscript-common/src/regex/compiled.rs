@@ -457,6 +457,7 @@ impl CompiledGrammar {
         matcher.slice_ctx = slice_ctx;
         matcher.track_diagnostics = false;
         matcher.flat_spans = true;
+        matcher.record_pos_in_flat = root_rule.program.has_backrefs;
         matcher.compiled = Some(self);
         matcher.current_rule_id = Some(rule_id);
         if !params.is_empty() {
@@ -564,6 +565,7 @@ impl CompiledGrammar {
         matcher.slice_ctx = slice_ctx;
         matcher.track_diagnostics = false;
         matcher.flat_spans = true;
+        matcher.record_pos_in_flat = root_rule.program.has_backrefs;
         matcher.compiled = Some(self);
         matcher.current_rule_id = Some(token_rule);
         if !params.is_empty() {
@@ -572,6 +574,9 @@ impl CompiledGrammar {
 
         while pos < limit {
             let mark_len = matcher.span_trail.len();
+            matcher.pos_trail.clear();
+            matcher.pos_base = 0;
+            matcher.record_pos_in_flat = root_rule.program.has_backrefs;
             matcher.cap_start_override = None;
             matcher.cap_end_override = None;
             match matcher.match_top(&root_rule.program.root, pos) {
@@ -799,7 +804,7 @@ fn compute_node_first_set(
         | RxNode::Lookahead { .. }
         | RxNode::Lookbehind { .. }
         | RxNode::ParamEq { .. } => FirstSet::empty_nullable(),
-        RxNode::ParamRef(_) => FirstSet::any_nullable(),
+        RxNode::ParamRef(_) | RxNode::Backref(_) => FirstSet::any_nullable(),
         RxNode::Literal(s) => literal_first_set(s, flags),
         RxNode::AnyChar => FirstSet::any_char(),
         RxNode::LogicalNewline => {

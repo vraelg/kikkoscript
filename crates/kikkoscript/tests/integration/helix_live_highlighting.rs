@@ -561,12 +561,14 @@ Param-Demo
         .expect("named-param grammar must match");
     assert_eq!(parsed.end, "<<alpha>> [beta]".len());
 
-    // 3. `$0` / `$1` are strictly reserved for capture backreferences across patterns, `<?eq>`, and subrule args.
+    // 3. `$0` / `$1` require preceding `(...)` captures in patterns and are rejected in `<?eq>` / subrule args.
     for (bad, needle) in [
-        ("x = /(<alpha>+) $0/", "reserved"),
+        ("x = /$0/", "no `(...)` capture group precedes it"),
+        ("x = /(<alpha>+) $1/", "only 1 `(...)` capture group(s) precede it"),
+        ("x = /<?before (<alpha>+)> $0/", "no `(...)` capture group precedes it"),
         (
             "grammar G do\n    token:a t { $0 }\nend\n",
-            "Positional capture backreference `$0`",
+            "no `(...)` capture group precedes it",
         ),
         (
             "grammar G do\n    token:a t { <?eq($0, 'a')> 'x' }\nend\n",
@@ -593,8 +595,24 @@ Param-Demo
             "Duplicate grammar rule parameter `$a`",
         ),
         (
-            "grammar G do\n    multi token:a op:sym<x>($a) { <sym> }\nend\n",
-            "Cannot declare parameters on `:sym` variant",
+            "grammar G do\n    token:a op:sym<x> { <sym> }\nend\n",
+            "requires the `multi` modifier",
+        ),
+        (
+            "grammar G do\n    proto token:a op:sym<x> { <*> }\nend\n",
+            "cannot declare a `:sym` variant suffix",
+        ),
+        (
+            "grammar G do\n    proto token:a op { 'abc' }\nend\n",
+            "body must contain `<*>`",
+        ),
+        (
+            "grammar G do\n    token:a op { <*> }\nend\n",
+            "requires the `proto` modifier",
+        ),
+        (
+            "x = /<*>/\n",
+            "only valid inside a `proto` grammar rule",
         ),
     ] {
         let err = compiler_host
@@ -680,4 +698,275 @@ Deep-Proto
     assert!(cg_shared
         .parse_spans("beta", "b", GrammarOptions::default(), &mut b_s)
         .is_ok());
+}
+
+#[test]
+fn grammar_polish_proto_sym_parameq_repl_fmt_doctest() {
+    let mut host = Host::sandbox(500_000);
+
+    // 1. `<.sym>`, `<?sym>`, `<!sym>` inside `:sym` variants.
+    let sym_src = r#"grammar Sym-Forms do
+    proto token:a op { <*> }
+    multi token:a op:sym<+>  { <.sym> <digit>+ }
+    multi token:a op:sym<->  { <?sym> '-' <digit>+ }
+    multi token:a op:sym<=>  { <!sym> '!' <digit>+ }
+    token:a top { <op> }
+end
+Sym-Forms
+"#;
+    let cg_sym = host.eval_grammar_str(sym_src).expect("compile Sym-Forms");
+    let mut b = 100_000;
+    let s1 = cg_sym
+        .parse_spans("top", "+42", GrammarOptions::default(), &mut b)
+        .expect("<.sym> must consume silently");
+    assert_eq!(s1.end, 3);
+    assert!(
+        !s1.children[0].children[0].captures.contains_key("sym"),
+        "<.sym> must not emit a `sym` capture"
+    );
+    let s2 = cg_sym
+        .parse_spans("top", "-7", GrammarOptions::default(), &mut b)
+        .expect("<?sym> positive lookahead must match");
+    assert_eq!(s2.end, 2);
+    let s3 = cg_sym
+        .parse_spans("top", "!9", GrammarOptions::default(), &mut b)
+        .expect("<!sym> negative lookahead must match");
+    assert_eq!(s3.end, 2);
+
+    // 2. Parameter forwarding through `<*>` `ProtoDispatch` (both compiled single/multi-survivor LTM & uncompiled paths).
+    let fwd_src = r#"grammar Proto-Fwd do
+    proto token:a item($mode, $other) { <*> }
+    multi token:a item:sym<strict>($mode, $other) { <?eq($mode, $other)> 'same' }
+    multi token:a item:sym<diff>($mode, $other)   { <!eq($mode, $other)> 'same' }
+    multi token:a item:sym<other>($mode, $other)  { <!eq($mode, $other)> 'diff' }
+    token:a top { <item('x', 'x')> ':' <item('x', 'y')> ':' <item('x', 'z')> }
+end
+Proto-Fwd
+"#;
+    let cg_fwd = host.eval_grammar_str(fwd_src).expect("compile Proto-Fwd");
+    let parsed_fwd = cg_fwd
+        .parse_spans("top", "same:same:diff", GrammarOptions::default(), &mut b)
+        .expect("ProtoDispatch must forward outer params and <?eq($a, $b)> must compare them");
+    assert_eq!(parsed_fwd.end, "same:same:diff".len());
+    assert_eq!(parsed_fwd.children[0].children[0].rule, "item:sym<strict>");
+    assert_eq!(parsed_fwd.children[1].children[0].rule, "item:sym<diff>");
+    assert_eq!(parsed_fwd.children[2].children[0].rule, "item:sym<other>");
+    // Also exercise uncompiled `parse_grammar_spans` path directly.
+    let (uncompiled_res, _) = kikkoscript_common::regex::parse_grammar_spans(
+        cg_fwd.rules_map(),
+        "top",
+        "same:same:diff",
+        GrammarOptions::default(),
+        &mut b,
+        false,
+    );
+    assert!(uncompiled_res.is_ok(), "uncompiled ProtoDispatch must forward params too");
+
+    // 3. `<?eq($mode, 'lit')>` and `<?eq($a, $b)>` honor `:i` (both ASCII `:i:a` and Unicode `:i`).
+    let ci_src = r#"grammar Case-Eq do
+    token:i:a check-ascii($m) { <?eq($m, 'raw')> 'ok' }
+    token:i check-uni($a, $b) { <?eq($a, $b)> 'uni' }
+    token:a top { <check-ascii('RAW')> ',' <check-uni('Straße', 'STRASSE')> }
+end
+Case-Eq
+"#;
+    let cg_ci = host.eval_grammar_str(ci_src).expect("compile Case-Eq");
+    let parsed_ci = cg_ci
+        .parse_spans("top", "OK,UNI", GrammarOptions::default(), &mut b)
+        .expect("<?eq> under :i must honor ASCII and Unicode case folding");
+    assert_eq!(parsed_ci.end, "OK,UNI".len());
+
+    // 4. `session::is_balanced_input` handles `:sym<'>`, `:sym<">`, `token:a end { ... }`, `token:a end($p) { ... }`.
+    let balanced_cases = [
+        "grammar G do\n    proto token:a op { <*> }\n    multi token:a op:sym<'> { <sym> }\n    multi token:a op:sym<\"> { <sym> }\n    token:a end { 'end' }\n    token:a end-p($x) { $x }\nend\n",
+        "grammar G do\n    token:a end($x) { $x }\n    multi token:a end:sym<k> { <sym> }\nend\n",
+    ];
+    for case in balanced_cases {
+        assert!(
+            kikkoscript::session::is_balanced_input(case),
+            "expected balanced input for:\n{}",
+            case
+        );
+    }
+    assert!(
+        !kikkoscript::session::is_balanced_input(
+            "grammar G do\n    token:a end { 'end' }\n"
+        ),
+        "missing closing `end` after `token:a end {{ ... }}` must stay unbalanced"
+    );
+
+    // 5. `doctest::extract_kk_doc_blocks` does not swallow `;;;` docs after `:sym<'>` or `token:a end { ... }`.
+    let doc_src = r#"grammar G do
+    proto token:a op { <*> }
+    multi token:a op:sym<'> { <sym> }
+    token:a end { 'end' }
+end
+
+;;; Follow-up doc comment that must still be extracted cleanly.
+x = 1
+"#;
+    let blocks = kikkoscript::doctest::extract_kk_doc_blocks(doc_src);
+    assert_eq!(blocks.len(), 1, "expected 1 doc block, found {:?}", blocks);
+    assert!(blocks[0].lines[0].contains("Follow-up doc comment"));
+
+    // 6. `format::format_source` normalizes extra horizontal spaces in `proto   token:a` / `multi\t\ttoken:a`.
+    let messy = "grammar G do\n    proto   token:a op { <*> }\n    multi\t\ttoken:a op:sym<+> { <sym> }\nend\n";
+    let formatted = kikkoscript::format::format_source(messy).expect("format_source");
+    assert!(formatted.contains("    proto token:a op { <*> }"), "got:\n{}", formatted);
+    assert!(
+        formatted.contains("    multi token:a op:sym<+> { <sym> }"),
+        "got:\n{}",
+        formatted
+    );
+    // Formatting must remain strictly idempotent.
+    assert_eq!(
+        kikkoscript::format::format_source(&formatted).expect("reformat"),
+        formatted
+    );
+}
+
+#[test]
+fn positional_capture_backreferences_and_helix_raw_strings() {
+    let mut host = Host::sandbox(1_000_000);
+
+    // 1. Ad-hoc `/regex/` backreferences: basic, multi-capture, backtracking, `:i` ASCII/Unicode, lookaround, LTM.
+    let rx_src = r####"
+assert-eq (regex-match /(<alpha>+) '-' $0/ "foo-foo" |> map-option .text) (Some "foo-foo")
+assert-eq (regex-match /(<alpha>+) '-' $0/ "foo-bar") None
+assert-eq (regex-match /(<alpha>+) ':' (<digit>+) '=' $1 ':' $0/ "ab:42=42:ab" |> map-option .text) (Some "ab:42=42:ab")
+assert-eq (regex-match /^(.*?) '-' $0$/ "ab-cd-ab-cd" |> map-option .pos) (Some ["ab-cd"])
+assert-eq (regex-match /:i:a (<alpha>+) '-' $0/ "Ab-aB" |> map-option .text) (Some "Ab-aB")
+assert-eq (regex-match /:i (<alpha>+) '-' $0/ "ß-SS" |> map-option .text) (Some "ß-SS")
+assert-eq (regex-match /(<alpha>+) <?before '-' $0>/ "hi-hi" |> map-option .text) (Some "hi")
+assert-eq (regex-match /(<alpha>+) ':' <?after $0 ':'>/ "ok:" |> map-option .text) (Some "ok:")
+assert-eq (regex-match /:r ('ab') [ $0 | 'a' ]/ "abab" |> map-option .text) (Some "abab")
+assert-eq (regex-match /'r' ('#'*) '"' .*? '"' $0/ 'r###"a"##b"###' |> map-option .text) (Some 'r###"a"##b"###')
+assert-eq (regex-match /'r' ('#'*) '"' .*? '"' $0/ 'r"plain"' |> map-option .text) (Some 'r"plain"')
+assert-eq (regex-match /'[' ('='*) '[' .*? ']' $0 ']'/ '[==[hello ]=] world]==]' |> map-option .text) (Some '[==[hello ]=] world]==]')
+true
+"####;
+    assert_eq!(
+        host.eval_str(rx_src).expect("backref ad-hoc regexes must pass"),
+        kikkoscript::Data::Boolean(true)
+    );
+
+    // 2. Grammar backreferences: Rust raw strings + Lua long strings + subrule `pos_base` isolation + `.kkb` round-trip.
+    let grammar_src = r#"grammar Raw-Strings do
+    token:a raw-rust { 'r' ('#'*) '"' .*? '"' $0 }
+    token:a raw-lua  { '[' ('='*) '[' .*? ']' $0 ']' }
+    token:a inner    { ('x' | 'y') $0 }
+    token:a nested   { (<alpha>+) '(' <inner> ')' $0 }
+    token:a goal-raw { [ 'r' ('#'*) '"' ] ~ [ '"' $0 ] <-['"']>* }
+    token:a ws       { <[\ \t\n]>+ }
+    token:a tok      { <raw-rust> | <raw-lua> | <nested> | <ws> }
+end
+Raw-Strings
+"#;
+    let kkb = host
+        .compile_bytecode(Source::source(grammar_src))
+        .expect("compile Raw-Strings")
+        .to_bytes()
+        .expect("serialize Raw-Strings .kkb");
+    let reloaded = HostBytecode::from_bytes_untrusted(&kkb).expect("decode untrusted .kkb");
+    let cg = Arc::new(
+        host.eval_grammar_bytecode(reloaded)
+            .expect("eval Raw-Strings"),
+    );
+
+    let line = r####"r"ok" r#"a"b"# r###"x"##y"### [==[lua ]=] end]==] tag(xx)tag"####;
+    let tok_id = cg.rule_id("tok").unwrap();
+    let rust_id = cg.rule_id("raw-rust").unwrap();
+    let lua_id = cg.rule_id("raw-lua").unwrap();
+    let nested_id = cg.rule_id("nested").unwrap();
+    let inner_id = cg.rule_id("inner").unwrap();
+
+    // 2a. `CompiledGrammar::scan_highlights` (`flat_spans = true`) must record captures for backref rules and isolate across tokens & subrules.
+    let mut budget = 500_000;
+    let flat = cg
+        .scan_highlights(
+            tok_id,
+            line,
+            0,
+            line.len(),
+            SliceContext::full_document(),
+            GrammarOptions::default(),
+            &mut budget,
+        )
+        .expect("scan_highlights with backrefs");
+    assert!(flat.skipped.is_empty(), "unexpected skipped bytes: {:?}", flat.skipped);
+    let rust_texts: Vec<&str> = flat
+        .spans
+        .iter()
+        .filter(|s| s.rule_id == rust_id)
+        .map(|s| &line[s.start..s.end])
+        .collect();
+    assert_eq!(rust_texts, vec![r#"r"ok""#, r##"r#"a"b"#"##, r####"r###"x"##y"###"####]);
+    let lua_texts: Vec<&str> = flat
+        .spans
+        .iter()
+        .filter(|s| s.rule_id == lua_id)
+        .map(|s| &line[s.start..s.end])
+        .collect();
+    assert_eq!(lua_texts, vec!["[==[lua ]=] end]==]"]);
+    let nested_texts: Vec<&str> = flat
+        .spans
+        .iter()
+        .filter(|s| s.rule_id == nested_id)
+        .map(|s| &line[s.start..s.end])
+        .collect();
+    assert_eq!(nested_texts, vec!["tag(xx)tag"]);
+    let inner_texts: Vec<&str> = flat
+        .spans
+        .iter()
+        .filter(|s| s.rule_id == inner_id)
+        .map(|s| &line[s.start..s.end])
+        .collect();
+    assert_eq!(inner_texts, vec!["xx"]);
+
+    // 2b. `IncrementalHighlighter` (`flat_spans = true`) produces identical highlights.
+    let mut hl = IncrementalHighlighter::new(Arc::clone(&cg), tok_id, GrammarOptions::default());
+    let lines = [line];
+    let vp = hl
+        .highlight_viewport(1, 0, 1, |i| lines[i], &mut budget)
+        .expect("IncrementalHighlighter with backrefs");
+    assert!(vp.lines[0].skipped.is_empty());
+    assert_eq!(vp.lines[0].spans, flat.spans);
+
+    // 2c. Uncompiled `scan_grammar_highlights_prechecked` (`flat_spans = true`) agrees too.
+    let mut rule_ids = std::collections::BTreeMap::new();
+    for i in 0..cg.rule_count() {
+        let rid = kikkoscript_common::regex::RuleId(i as u32);
+        rule_ids.insert(cg.rule_name(rid).unwrap().to_string(), rid);
+    }
+    let flat_uncompiled = kikkoscript_common::regex::scan_grammar_highlights_prechecked(
+        cg.rules_map(),
+        &rule_ids,
+        "tok",
+        line,
+        0,
+        line.len(),
+        SliceContext::full_document(),
+        GrammarOptions::default(),
+        &mut budget,
+    )
+    .expect("scan_grammar_highlights_prechecked");
+    assert_eq!(flat_uncompiled.spans, flat.spans);
+
+    // 2d. `parse_spans` (`flat_spans = false`) verifies subrule `pos_base` isolation and `FAILGOAL` `$0` display.
+    let nested_span = cg
+        .parse_spans("nested", "abc(yy)abc", GrammarOptions::default(), &mut budget)
+        .expect("nested backref parse_spans");
+    assert_eq!(nested_span.end, "abc(yy)abc".len());
+    assert!(cg
+        .parse_spans("nested", "abc(yy)yy", GrammarOptions::default(), &mut budget)
+        .is_err());
+
+    let goal_err = cg
+        .parse_spans("goal-raw", r###"r##"unterminated"###, GrammarOptions::default(), &mut budget)
+        .expect_err("unterminated goal-raw must emit FAILGOAL");
+    assert!(
+        goal_err.message.contains("'\"##'"),
+        "FAILGOAL must display resolved $0 closer '\"##', got: {}",
+        goal_err.message
+    );
 }
