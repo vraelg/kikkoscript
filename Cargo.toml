@@ -39,6 +39,6 @@ needless_return = "warn"
 mutable_key_type = "allow"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true

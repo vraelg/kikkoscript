@@ -264,6 +264,49 @@ enum Tick {
     Done(Data),
 }
 
+/// Cold out-of-line exit payload for [`Fiber::step`]. Boxing the rare
+/// yield/done/error path keeps `Result<(), Box<StepStop>>` at 8 bytes
+/// (returned in a single register with null-pointer niche for `Ok(())`),
+/// eliminating ~100-byte `Result<Tick, Trace>` copies on every VM instruction.
+enum StepStop {
+    Yield(Effect),
+    Done(Data),
+    Error(Trace),
+}
+
+#[cold]
+#[inline(never)]
+fn step_stop_err(trace: Trace) -> Box<StepStop> {
+    Box::new(StepStop::Error(trace))
+}
+
+#[inline(always)]
+fn step_from_unit(res: Result<(), Trace>) -> Result<(), Box<StepStop>> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(trace) => Err(step_stop_err(trace)),
+    }
+}
+
+#[inline(always)]
+fn step_from_tick(res: Result<Tick, Trace>) -> Result<(), Box<StepStop>> {
+    match res {
+        Ok(Tick::Continue) => Ok(()),
+        other => step_from_tick_cold(other),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn step_from_tick_cold(res: Result<Tick, Trace>) -> Result<(), Box<StepStop>> {
+    match res {
+        Ok(Tick::Continue) => Ok(()),
+        Ok(Tick::Yield(effect)) => Err(Box::new(StepStop::Yield(effect))),
+        Ok(Tick::Done(val)) => Err(Box::new(StepStop::Done(val))),
+        Err(trace) => Err(Box::new(StepStop::Error(trace))),
+    }
+}
+
 /// Per-fiber sandbox resource limits (frame depth, instruction steps, and heap
 /// growth bytes).
 #[derive(Debug)]
@@ -919,45 +962,83 @@ impl Fiber {
         Trace::error("Bytecode", msg, vec![self.current_span()])
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn arith_err(&self, msg: &str) -> Trace {
+        Trace::error("Arithmetic", msg, vec![self.current_span()])
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ref_err(&self, msg: &str) -> Trace {
+        Trace::error("Reference", msg, vec![self.current_span()])
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn stack_overflow_err(&self) -> Trace {
+        Trace::error(
+            "StackOverflow",
+            &format!(
+                "Maximum call stack depth ({}) exceeded",
+                self.budgets.max_frames
+            ),
+            vec![self.current_span()],
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn budget_err(&self, msg: &str) -> Trace {
+        Trace::error("Budget", msg, vec![self.current_span()])
+    }
+
+    /// Restores a popped [`Suspend`] frame, skipping `Closure` assignment/drop
+    /// when `suspend.closure` is `None` (same-closure self-recursive return).
+    #[inline(always)]
+    pub(super) fn restore_suspend(&mut self, suspend: crate::vm::slot::Suspend) {
+        self.ip = suspend.ip;
+        if let Some(cl) = suspend.closure {
+            self.closure = cl;
+        }
+    }
+
+    /// Ensures the topmost suspended frame (if any) stores an explicit
+    /// `Some(Closure)` before a non-self tail call replaces `self.closure`.
+    #[inline(always)]
+    pub(super) fn materialize_top_suspend(&mut self) {
+        if let Some(top) = self.stack.suspended.last_mut() {
+            if top.closure.is_none() {
+                top.closure = Some(self.closure.clone());
+            }
+        }
+    }
+
     /// Checked `u8` operand read (zero panics even on unverified bytecode).
     #[inline(always)]
     pub(super) fn read_u8(&self, offset: usize) -> Result<u8, Trace> {
-        self.closure
-            .lambda
-            .code
-            .get(offset)
-            .copied()
-            .ok_or_else(|| self.bytecode_err("Unexpected end of bytecode stream"))
+        match self.closure.lambda.code.get(offset) {
+            Some(&b) => Ok(b),
+            None => Err(self.bytecode_err("Unexpected end of bytecode stream")),
+        }
     }
 
-    /// Checked little-endian `u16` operand read.
+    /// Checked little-endian `u16` operand read using a single slice-pattern check.
     #[inline(always)]
     pub(super) fn read_u16(&self, offset: usize) -> Result<u16, Trace> {
-        let end = offset
-            .checked_add(2)
-            .ok_or_else(|| self.bytecode_err("Bytecode offset overflow"))?;
-        let b = self
-            .closure
-            .lambda
-            .code
-            .get(offset..end)
-            .ok_or_else(|| self.bytecode_err("Unexpected end of bytecode stream"))?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        match self.closure.lambda.code.get(offset..) {
+            Some(&[b0, b1, ..]) => Ok(u16::from_le_bytes([b0, b1])),
+            _ => Err(self.bytecode_err("Unexpected end of bytecode stream")),
+        }
     }
 
-    /// Checked little-endian `u32` operand read.
+    /// Checked little-endian `u32` operand read using a single slice-pattern check.
     #[inline(always)]
     pub(super) fn read_u32(&self, offset: usize) -> Result<u32, Trace> {
-        let end = offset
-            .checked_add(4)
-            .ok_or_else(|| self.bytecode_err("Bytecode offset overflow"))?;
-        let b = self
-            .closure
-            .lambda
-            .code
-            .get(offset..end)
-            .ok_or_else(|| self.bytecode_err("Unexpected end of bytecode stream"))?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        match self.closure.lambda.code.get(offset..) {
+            Some(&[b0, b1, b2, b3, ..]) => Ok(u32::from_le_bytes([b0, b1, b2, b3])),
+            _ => Err(self.bytecode_err("Unexpected end of bytecode stream")),
+        }
     }
 
     /// Checked constant pool access.
@@ -984,11 +1065,7 @@ impl Fiber {
     pub(super) fn load_local_val(&self, index: usize) -> Result<Data, Trace> {
         match self.stack.local_data(index) {
             Ok(Some(data)) => Ok(data),
-            Ok(None) => Err(Trace::error(
-                "Reference",
-                "Variable accessed before initialization",
-                vec![self.current_span()],
-            )),
+            Ok(None) => Err(self.ref_err("Variable accessed before initialization")),
             Err(()) => Err(self.bytecode_err("Local index out of bounds")),
         }
     }
@@ -998,11 +1075,7 @@ impl Fiber {
     pub(super) fn move_local_val(&mut self, index: usize) -> Result<Data, Trace> {
         match self.stack.move_local_data(index) {
             Ok(Some(data)) => Ok(data),
-            Ok(None) => Err(Trace::error(
-                "Reference",
-                "Variable accessed before initialization",
-                vec![self.current_span()],
-            )),
+            Ok(None) => Err(self.ref_err("Variable accessed before initialization")),
             Err(()) => Err(self.bytecode_err("Local index out of bounds")),
         }
     }
@@ -1021,6 +1094,7 @@ impl Fiber {
     }
 
     /// Returns whether the program has terminated.
+    #[cfg(feature = "std")]
     #[inline]
     fn is_terminated(&mut self) -> bool {
         self.ip >= self.closure.lambda.code.len()
@@ -1033,118 +1107,110 @@ impl Fiber {
 
     // core interpreter loop
 
-    /// Disassembles and interprets a single (potentially fallible) bytecode op.
-    /// To see what each op does, check `common::opcode::Opcode`.
-    fn step(&mut self) -> Result<Tick, Trace> {
-        let raw = self.read_u8(self.ip)?;
-        let opcode = Opcode::from_byte_safe(raw)
-            .ok_or_else(|| self.bytecode_err("Invalid opcode byte in bytecode stream"))?;
+    /// Disassembles and interprets a single pre-fetched bytecode op.
+    /// Returns an 8-byte `Result<(), Box<StepStop>>` (`Ok(())` = continue).
+    #[inline(always)]
+    fn step_byte(&mut self, raw: u8) -> Result<(), Box<StepStop>> {
+        let Some(opcode) = Opcode::from_byte_safe(raw) else {
+            return Err(step_stop_err(self.bytecode_err("Invalid opcode byte in bytecode stream")));
+        };
 
         match opcode {
-            Opcode::Con => self.con().map(|()| Tick::Continue),
-            Opcode::NotInit => self.not_init().map(|()| Tick::Continue),
-            Opcode::Del => self.del().map(|()| Tick::Continue),
-            Opcode::Copy => self.copy_val().map(|()| Tick::Continue),
-            Opcode::Capture => self.capture().map(|()| Tick::Continue),
-            Opcode::Save => self.save().map(|()| Tick::Continue),
-            Opcode::SaveCap => self.save_cap().map(|()| Tick::Continue),
-            Opcode::Load => self.load().map(|()| Tick::Continue),
-            Opcode::Move => self.move_local().map(|()| Tick::Continue),
-            Opcode::LoadCap => self.load_cap().map(|()| Tick::Continue),
-            Opcode::Call => self.call(),
-            Opcode::TailCall => self.tail_call(),
-            Opcode::CallSelf => self.call_self(),
-            Opcode::TailCallSelf => self.tail_call_self(),
-            Opcode::CallN => self.call_n(),
-            Opcode::TailCallN => self.tail_call_n(),
-            Opcode::CallSelfN => self.call_self_n(),
-            Opcode::TailCallSelfN => self.tail_call_self_n(),
+            Opcode::Con => step_from_unit(self.con()),
+            Opcode::NotInit => step_from_unit(self.not_init()),
+            Opcode::Del => step_from_unit(self.del()),
+            Opcode::Copy => step_from_unit(self.copy_val()),
+            Opcode::Capture => step_from_unit(self.capture()),
+            Opcode::Save => step_from_unit(self.save()),
+            Opcode::SaveCap => step_from_unit(self.save_cap()),
+            Opcode::Load => step_from_unit(self.load()),
+            Opcode::Move => step_from_unit(self.move_local()),
+            Opcode::LoadCap => step_from_unit(self.load_cap()),
+            Opcode::Call => step_from_tick(self.call()),
+            Opcode::TailCall => step_from_tick(self.tail_call()),
+            Opcode::CallSelf => step_from_unit(self.call_self()),
+            Opcode::TailCallSelf => step_from_unit(self.tail_call_self()),
+            Opcode::CallN => step_from_tick(self.call_n()),
+            Opcode::TailCallN => step_from_tick(self.tail_call_n()),
+            Opcode::CallSelfN => step_from_unit(self.call_self_n()),
+            Opcode::TailCallSelfN => step_from_unit(self.tail_call_self_n()),
             Opcode::Return => self.return_val(),
-            Opcode::Closure => self.closure().map(|()| Tick::Continue),
-            Opcode::Tuple => self.tuple().map(|()| Tick::Continue),
-            Opcode::Effect => self.effect().map(|()| Tick::Continue),
-            Opcode::Handler => self.handler(),
-            Opcode::List => self.list().map(|()| Tick::Continue),
-            Opcode::Record => self.record().map(|()| Tick::Continue),
-            Opcode::RecordUpdate => self.record_update().map(|()| Tick::Continue),
-            Opcode::Field => self.field(),
-            Opcode::FieldAt => self.field_at(),
-            Opcode::UnData => self.un_data().map(|()| Tick::Continue),
-            Opcode::UnLabel => self.un_label().map(|()| Tick::Continue),
-            Opcode::UnTuple => self.un_tuple().map(|()| Tick::Continue),
-            Opcode::UnList => self.un_list().map(|()| Tick::Continue),
-            Opcode::UnListSlice => self.un_list_slice().map(|()| Tick::Continue),
-            Opcode::UnRecord => self.un_record().map(|()| Tick::Continue),
-            Opcode::Add => self.add().map(|()| Tick::Continue),
-            Opcode::Sub => self.sub().map(|()| Tick::Continue),
-            Opcode::Concat => self.concat().map(|()| Tick::Continue),
-            Opcode::SeqConcat => self.seq_concat().map(|()| Tick::Continue),
-            Opcode::Neg => self.neg().map(|()| Tick::Continue),
-            Opcode::Mul => self.mul().map(|()| Tick::Continue),
-            Opcode::Div => self.div(),
-            Opcode::Rem => self.rem(),
-            Opcode::Pow => self.pow(),
-            Opcode::Equal => self.equal().map(|()| Tick::Continue),
-            Opcode::NotEqual => self.not_equal().map(|()| Tick::Continue),
-            Opcode::Less => self.less().map(|()| Tick::Continue),
-            Opcode::Greater => self.greater().map(|()| Tick::Continue),
-            Opcode::LessEqual => self.less_equal().map(|()| Tick::Continue),
-            Opcode::GreaterEqual => self.greater_equal().map(|()| Tick::Continue),
-            Opcode::Jump => self.jump().map(|()| Tick::Continue),
-            Opcode::JumpIfFalse => self.jump_if_false().map(|()| Tick::Continue),
-            Opcode::TryUnData => self.try_un_data().map(|()| Tick::Continue),
-            Opcode::TryUnLabel => self.try_un_label().map(|()| Tick::Continue),
-            Opcode::TryTupleLen => self.try_tuple_len().map(|()| Tick::Continue),
-            Opcode::TryListLen => self.try_list_len().map(|()| Tick::Continue),
-            Opcode::TryRecordField => self.try_record_field().map(|()| Tick::Continue),
-            Opcode::MatchFail => self.match_fail(),
-            Opcode::LoadSelf => self.load_self().map(|()| Tick::Continue),
-            Opcode::InitRecGroup => self.init_rec_group().map(|()| Tick::Continue),
-            Opcode::Raise => self.raise_condition(false),
-            Opcode::Warn => self.raise_condition(true),
-            Opcode::Restart => self.restart(),
-            Opcode::IsCondition => self.is_condition().map(|()| Tick::Continue),
-            Opcode::Defer => self.register_defer().map(|()| Tick::Continue),
-            Opcode::LoadAdd => self.load_add().map(|()| Tick::Continue),
-            Opcode::LoadSub => self.load_sub().map(|()| Tick::Continue),
-            Opcode::LoadAddCon => self.load_add_con().map(|()| Tick::Continue),
-            Opcode::LoadSubCon => self.load_sub_con().map(|()| Tick::Continue),
-            Opcode::MoveAddCon => self.move_add_con().map(|()| Tick::Continue),
-            Opcode::MoveSubCon => self.move_sub_con().map(|()| Tick::Continue),
-            Opcode::LoadJumpIfFalse => self.load_jump_if_false().map(|()| Tick::Continue),
-            Opcode::LoadConEqJump => self.load_con_eq_jump().map(|()| Tick::Continue),
-            Opcode::LoadConLtJump => {
-                self.load_con_cmp_jump(|l, r| l < r, |l, r| l < r, |l, r| l < r)
-                    .map(|()| Tick::Continue)
-            }
-            Opcode::LoadConLeJump => {
-                self.load_con_cmp_jump(|l, r| l <= r, |l, r| l <= r, |l, r| l <= r)
-                    .map(|()| Tick::Continue)
-            }
-            Opcode::LoadConGtJump => {
-                self.load_con_cmp_jump(|l, r| l > r, |l, r| l > r, |l, r| l > r)
-                    .map(|()| Tick::Continue)
-            }
-            Opcode::LoadConGeJump => {
-                self.load_con_cmp_jump(|l, r| l >= r, |l, r| l >= r, |l, r| l >= r)
-                    .map(|()| Tick::Continue)
-            }
-            Opcode::LoadField => self.load_field(),
-            Opcode::LoadFieldAt => self.load_field_at(),
-            Opcode::Noop => self.done().map(|()| Tick::Continue),
-            other => Err(Trace::error(
+            Opcode::Closure => step_from_unit(self.closure()),
+            Opcode::Tuple => step_from_unit(self.tuple()),
+            Opcode::Effect => step_from_unit(self.effect()),
+            Opcode::Handler => step_from_tick(self.handler()),
+            Opcode::List => step_from_unit(self.list()),
+            Opcode::Record => step_from_unit(self.record()),
+            Opcode::RecordUpdate => step_from_unit(self.record_update()),
+            Opcode::Field => step_from_tick(self.field()),
+            Opcode::FieldAt => step_from_tick(self.field_at()),
+            Opcode::UnData => step_from_unit(self.un_data()),
+            Opcode::UnLabel => step_from_unit(self.un_label()),
+            Opcode::UnTuple => step_from_unit(self.un_tuple()),
+            Opcode::UnList => step_from_unit(self.un_list()),
+            Opcode::UnListSlice => step_from_unit(self.un_list_slice()),
+            Opcode::UnRecord => step_from_unit(self.un_record()),
+            Opcode::Add => step_from_unit(self.add()),
+            Opcode::Sub => step_from_unit(self.sub()),
+            Opcode::Concat => step_from_unit(self.concat()),
+            Opcode::SeqConcat => step_from_unit(self.seq_concat()),
+            Opcode::Neg => step_from_unit(self.neg()),
+            Opcode::Mul => step_from_unit(self.mul()),
+            Opcode::Div => step_from_tick(self.div()),
+            Opcode::Rem => step_from_tick(self.rem()),
+            Opcode::Pow => step_from_tick(self.pow()),
+            Opcode::Equal => step_from_unit(self.equal()),
+            Opcode::NotEqual => step_from_unit(self.not_equal()),
+            Opcode::Less => step_from_unit(self.less()),
+            Opcode::Greater => step_from_unit(self.greater()),
+            Opcode::LessEqual => step_from_unit(self.less_equal()),
+            Opcode::GreaterEqual => step_from_unit(self.greater_equal()),
+            Opcode::Jump => step_from_unit(self.jump()),
+            Opcode::JumpIfFalse => step_from_unit(self.jump_if_false()),
+            Opcode::TryUnData => step_from_unit(self.try_un_data()),
+            Opcode::TryUnLabel => step_from_unit(self.try_un_label()),
+            Opcode::TryTupleLen => step_from_unit(self.try_tuple_len()),
+            Opcode::TryListLen => step_from_unit(self.try_list_len()),
+            Opcode::TryRecordField => step_from_unit(self.try_record_field()),
+            Opcode::MatchFail => step_from_tick(self.match_fail()),
+            Opcode::LoadSelf => step_from_unit(self.load_self()),
+            Opcode::InitRecGroup => step_from_unit(self.init_rec_group()),
+            Opcode::Raise => step_from_tick(self.raise_condition(false)),
+            Opcode::Warn => step_from_tick(self.raise_condition(true)),
+            Opcode::Restart => step_from_tick(self.restart()),
+            Opcode::IsCondition => step_from_unit(self.is_condition()),
+            Opcode::Defer => step_from_unit(self.register_defer()),
+            Opcode::LoadAdd => step_from_unit(self.load_add()),
+            Opcode::LoadSub => step_from_unit(self.load_sub()),
+            Opcode::MoveAdd => step_from_unit(self.move_add()),
+            Opcode::MoveSub => step_from_unit(self.move_sub()),
+            Opcode::LoadAddCon => step_from_unit(self.load_add_con()),
+            Opcode::LoadSubCon => step_from_unit(self.load_sub_con()),
+            Opcode::MoveAddCon => step_from_unit(self.move_add_con()),
+            Opcode::MoveSubCon => step_from_unit(self.move_sub_con()),
+            Opcode::LoadJumpIfFalse => step_from_unit(self.load_jump_if_false()),
+            Opcode::LoadConEqJump => step_from_unit(self.load_con_eq_jump()),
+            Opcode::LoadConLtJump => step_from_unit(self.load_con_cmp_jump(ops::CmpOp::Lt)),
+            Opcode::LoadConLeJump => step_from_unit(self.load_con_cmp_jump(ops::CmpOp::Le)),
+            Opcode::LoadConGtJump => step_from_unit(self.load_con_cmp_jump(ops::CmpOp::Gt)),
+            Opcode::LoadConGeJump => step_from_unit(self.load_con_cmp_jump(ops::CmpOp::Ge)),
+            Opcode::LoadField => step_from_tick(self.load_field()),
+            Opcode::LoadFieldAt => step_from_tick(self.load_field_at()),
+            Opcode::TakeField => step_from_tick(self.take_field()),
+            Opcode::TakeFieldAt => step_from_tick(self.take_field_at()),
+            Opcode::Noop => step_from_unit(self.done()),
+            other => Err(step_stop_err(Trace::error(
                 "Bytecode",
                 &format!("Unsupported bytecode opcode `{:?}`", other),
                 vec![self.closure.lambda.index_span(self.ip)],
-            )),
+            ))),
         }
     }
 
     fn unwind(&mut self) {
         // restore suspended callee
         let suspend = self.stack.pop_frame(); // remove the frame
-        self.ip = suspend.ip;
-        self.closure = suspend.closure;
+        self.restore_suspend(suspend);
 
         // indicate failure
         self.stack.push_not_init();
@@ -1302,6 +1368,31 @@ impl Fiber {
             .unwrap_or(false)
     }
 
+    /// Cold out-of-line handler for non-continuing [`StepStop`] outcomes inside
+    /// [`Self::drive_loop`]: returns `Ok(None)` to keep stepping, `Ok(Some(step))`
+    /// to return immediately from `drive_loop`, or `Err(trace)` to unwind.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::boxed_local)]
+    fn handle_drive_step_stop(&mut self, stop: Box<StepStop>) -> Result<Option<Step>, Trace> {
+        match *stop {
+            StepStop::Yield(effect) => {
+                let start = self.prompts.len();
+                match self.dispatch_yield(effect, start) {
+                    Ok(Tick::Continue) => Ok(None),
+                    Ok(Tick::Yield(escaped)) => {
+                        self.awaiting_effect = true;
+                        Ok(Some(Step::Effect(escaped)))
+                    }
+                    Ok(Tick::Done(val)) => Ok(Some(Step::Done(val))),
+                    Err(trace) => Err(trace),
+                }
+            }
+            StepStop::Done(val) => Ok(Some(Step::Done(val))),
+            StepStop::Error(trace) => Err(trace),
+        }
+    }
+
     /// Flat, 100% iterative single-stack interpreter loop executing bytecode,
     /// segmented continuation prompts, and LIFO `defer` cleanups without any
     /// recursive Rust calls between error unwinding and execution.
@@ -1316,39 +1407,24 @@ impl Fiber {
             }
 
             let mut step_error: Option<Trace> = None;
-            while !self.is_terminated() {
+            while let Some(&raw) = self.closure.lambda.code.get(self.ip) {
                 if let Some(ref mut remaining) = self.budgets.step_budget {
                     if *remaining == 0 {
-                        step_error = Some(Trace::error(
-                            "Budget",
+                        step_error = Some(self.budget_err(
                             "Fiber exceeded its configured instruction step budget",
-                            vec![self.current_span()],
                         ));
                         break;
                     }
                     *remaining -= 1;
                 }
-                match self.step() {
-                    Ok(Tick::Continue) => {}
-                    Ok(Tick::Yield(effect)) => {
-                        let start = self.prompts.len();
-                        match self.dispatch_yield(effect, start) {
-                            Ok(Tick::Continue) => {}
-                            Ok(Tick::Yield(escaped)) => {
-                                self.awaiting_effect = true;
-                                return Ok(Step::Effect(escaped));
-                            }
-                            Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
-                            Err(trace) => {
-                                step_error = Some(trace);
-                                break;
-                            }
+                if let Err(stop) = self.step_byte(raw) {
+                    match self.handle_drive_step_stop(stop) {
+                        Ok(None) => {}
+                        Ok(Some(step)) => return Ok(step),
+                        Err(trace) => {
+                            step_error = Some(trace);
+                            break;
                         }
-                    }
-                    Ok(Tick::Done(val)) => return Ok(Step::Done(val)),
-                    Err(trace) => {
-                        step_error = Some(trace);
-                        break;
                     }
                 }
             }
@@ -1616,8 +1692,7 @@ impl Fiber {
             CleanupFinish::FinishReturn { val, locals } => {
                 self.stack.discard(locals);
                 let suspend = self.stack.pop_frame();
-                self.ip = suspend.ip;
-                self.closure = suspend.closure;
+                self.restore_suspend(suspend);
                 self.finish_return_to_frame(val)
             }
             CleanupFinish::CompleteRoot(val) => Ok(Tick::Done(val)),
@@ -1753,7 +1828,10 @@ impl Fiber {
 
             let mut step_error: Option<Trace> = None;
             let mut quantum_ran = 0usize;
-            while !self.is_terminated() && quantum_ran < STEP_QUANTUM {
+            while quantum_ran < STEP_QUANTUM {
+                let Some(&raw) = self.closure.lambda.code.get(self.ip) else {
+                    break;
+                };
                 if let Some(ref mut remaining) = self.budgets.step_budget {
                     if *remaining == 0 {
                         break;
@@ -1761,60 +1839,61 @@ impl Fiber {
                     *remaining -= 1;
                 }
                 quantum_ran += 1;
-                match self.step() {
-                    Ok(Tick::Continue) => {}
-                    Ok(Tick::Yield(effect)) => {
-                        let mut pending = effect;
-                        loop {
-                            let start = self.prompts.len();
-                            match self.dispatch_yield(pending, start) {
-                                Ok(Tick::Continue) => break,
-                                Ok(Tick::Yield(escaped)) => {
-                                    if escaped.is_warning() {
-                                        // Warnings auto-resume with `()` in pure workers;
-                                        // re-arm declined prompts and honor `OverApply` prompts.
-                                        self.rearm_declined_prompts();
-                                        match self.deliver_resume_value(Data::Unit) {
-                                            Ok(Tick::Continue) => break,
-                                            Ok(Tick::Done(val)) => {
-                                                refund_steps(&mut self);
-                                                return Ok(val);
+                if let Err(stop) = self.step_byte(raw) {
+                    match *stop {
+                        StepStop::Yield(effect) => {
+                            let mut pending = effect;
+                            loop {
+                                let start = self.prompts.len();
+                                match self.dispatch_yield(pending, start) {
+                                    Ok(Tick::Continue) => break,
+                                    Ok(Tick::Yield(escaped)) => {
+                                        if escaped.is_warning() {
+                                            // Warnings auto-resume with `()` in pure workers;
+                                            // re-arm declined prompts and honor `OverApply` prompts.
+                                            self.rearm_declined_prompts();
+                                            match self.deliver_resume_value(Data::Unit) {
+                                                Ok(Tick::Continue) => break,
+                                                Ok(Tick::Done(val)) => {
+                                                    refund_steps(&mut self);
+                                                    return Ok(val);
+                                                }
+                                                Ok(Tick::Yield(next_eff)) => {
+                                                    pending = next_eff;
+                                                }
+                                                Err(trace) => {
+                                                    step_error = Some(trace);
+                                                    break;
+                                                }
                                             }
-                                            Ok(Tick::Yield(next_eff)) => {
-                                                pending = next_eff;
-                                            }
-                                            Err(trace) => {
-                                                step_error = Some(trace);
-                                                break;
-                                            }
+                                        } else {
+                                            step_error =
+                                                Some(self.build_unhandled_effect_trace(&escaped));
+                                            break;
                                         }
-                                    } else {
-                                        step_error =
-                                            Some(self.build_unhandled_effect_trace(&escaped));
+                                    }
+                                    Ok(Tick::Done(val)) => {
+                                        refund_steps(&mut self);
+                                        return Ok(val);
+                                    }
+                                    Err(trace) => {
+                                        step_error = Some(trace);
                                         break;
                                     }
                                 }
-                                Ok(Tick::Done(val)) => {
-                                    refund_steps(&mut self);
-                                    return Ok(val);
-                                }
-                                Err(trace) => {
-                                    step_error = Some(trace);
-                                    break;
-                                }
+                            }
+                            if step_error.is_some() {
+                                break;
                             }
                         }
-                        if step_error.is_some() {
+                        StepStop::Done(val) => {
+                            refund_steps(&mut self);
+                            return Ok(val);
+                        }
+                        StepStop::Error(trace) => {
+                            step_error = Some(trace);
                             break;
                         }
-                    }
-                    Ok(Tick::Done(val)) => {
-                        refund_steps(&mut self);
-                        return Ok(val);
-                    }
-                    Err(trace) => {
-                        step_error = Some(trace);
-                        break;
                     }
                 }
             }

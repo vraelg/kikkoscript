@@ -45,13 +45,13 @@ impl Stack {
     }
 
     /// Return the index of the topmost `Slot::Frame`.
-    #[inline]
+    #[inline(always)]
     fn frame_index(&self) -> usize {
         *self.frames.last().unwrap()
     }
 
     /// Pop and return the topmost `Slot`.
-    #[inline]
+    #[inline(always)]
     fn pop(&mut self) -> Slot {
         self.stack
             .pop()
@@ -59,19 +59,19 @@ impl Stack {
     }
 
     /// Swaps out a `Slot` with another `Slot` at `index`.
-    #[inline]
+    #[inline(always)]
     fn swap(&mut self, index: usize, slot: Slot) -> Slot {
         mem::replace(&mut self.stack[index], slot)
     }
 
     /// Pushes `Data` onto the `Stack`.
-    #[inline]
+    #[inline(always)]
     pub fn push_data(&mut self, data: Data) {
         self.stack.push(Slot::Data(data))
     }
 
     /// Pops `Data` off the `Stack`.
-    #[inline]
+    #[inline(always)]
     pub fn pop_data(&mut self) -> Data {
         self.pop().data()
     }
@@ -122,8 +122,40 @@ impl Stack {
             .expect("Expected suspended frame on stack")
     }
 
+    /// Fast path for `Opcode::Return` with no pending `defer` or prompt on the
+    /// exiting/caller boundary: pops `val`, discards `locals`, overwrites
+    /// `Slot::Frame` in place with `val`, and returns the popped [`Suspend`].
+    #[inline(always)]
+    pub fn return_frame_fast(&mut self, locals: usize) -> Option<Suspend> {
+        if self.suspended.is_empty() {
+            return None;
+        }
+        let frame_idx = *self.frames.last()?;
+        let expected_len = frame_idx.checked_add(locals)?.checked_add(2)?;
+        if self.stack.len() != expected_len {
+            return None;
+        }
+        let val = self.stack.pop()?;
+        if !matches!(val, Slot::Data(_)) || !matches!(self.stack[frame_idx], Slot::Frame) {
+            self.stack.push(val);
+            return None;
+        }
+        match locals {
+            0 => {}
+            1 => {
+                self.stack.pop();
+            }
+            _ => {
+                self.stack.truncate(frame_idx + 1);
+            }
+        }
+        self.stack[frame_idx] = val;
+        self.frames.pop();
+        self.suspended.pop()
+    }
+
     /// Pushes a new stack frame onto the `Stack` with zero heap allocation.
-    #[inline]
+    #[inline(always)]
     pub fn push_frame(&mut self, suspend: Suspend) {
         self.suspended.push(suspend);
         self.frames.push(self.stack.len());
@@ -132,6 +164,9 @@ impl Stack {
 
     /// Detaches all frames strictly above `base_frame_idx` into a 0-based,
     /// relocatable continuation segment `(caller_suspend, seg_frames, seg_suspended, seg_slots)`.
+    ///
+    /// Resolves `caller_suspend.closure` against `seg_suspended` when the
+    /// prompt boundary was suspended via a same-closure self-call (`None`).
     pub fn split_segment(
         &mut self,
         base_frame_idx: usize,
@@ -144,10 +179,15 @@ impl Stack {
             *f -= cut_slot;
         }
         let seg_suspended = self.suspended.split_off(base_frame_idx + 1);
-        let caller_suspend = self
+        let mut caller_suspend = self
             .suspended
             .pop()
             .expect("Expected suspended caller frame at prompt boundary");
+        if caller_suspend.closure.is_none() {
+            // Walk upward through detached frames to find the nearest explicit
+            // closure; if all are `None`, caller matches the active `Fiber::closure`.
+            caller_suspend.closure = seg_suspended.iter().find_map(|s| s.closure.clone());
+        }
         (caller_suspend, seg_frames, seg_suspended, seg_slots)
     }
 
@@ -168,16 +208,22 @@ impl Stack {
     }
 
     /// Truncates and discards all frames strictly above `base_frame_idx`,
-    /// returning the `Suspend` of `base_frame_idx`.
+    /// returning the resolved `Suspend` of `base_frame_idx` (`closure: None`
+    /// means `base_frame_idx` shares the active `Fiber::closure`).
     pub fn truncate_to_frame(&mut self, base_frame_idx: usize) -> Suspend {
         debug_assert!(base_frame_idx + 1 < self.frames.len());
         let cut_slot = self.frames[base_frame_idx + 1];
         self.stack.truncate(cut_slot);
         self.frames.truncate(base_frame_idx + 1);
-        self.suspended.truncate(base_frame_idx + 1);
-        self.suspended
-            .pop()
-            .expect("Expected suspended frame at truncate boundary")
+        let ip = self.suspended[base_frame_idx].ip;
+        let resolved_closure = self.suspended[base_frame_idx..]
+            .iter_mut()
+            .find_map(|s| s.closure.take());
+        self.suspended.truncate(base_frame_idx);
+        Suspend {
+            ip,
+            closure: resolved_closure,
+        }
     }
 
     /// Shortcut for pushing `Slot::NotInit` on top of the stack.
@@ -186,11 +232,42 @@ impl Stack {
         self.stack.push(Slot::NotInit);
     }
 
-    /// Shortcut for calling `push_not_init` `decls` times.
-    #[inline]
+    /// Shortcut for pushing `decls` `Slot::NotInit` local slots.
+    #[inline(always)]
     pub fn declare(&mut self, decls: usize) {
-        for _ in 0..decls {
-            self.push_not_init();
+        match decls {
+            0 => {}
+            1 => self.stack.push(Slot::NotInit),
+            2 => {
+                self.stack.reserve(2);
+                self.stack.push(Slot::NotInit);
+                self.stack.push(Slot::NotInit);
+            }
+            _ => self.stack.resize(self.stack.len() + decls, Slot::NotInit),
+        }
+    }
+
+    /// Resets the current frame's `decls` local slots in place to `Slot::NotInit`
+    /// while leaving the `argc` tail-call arguments sitting directly above them
+    /// untouched in place (zero arg pop/push/drop).
+    #[inline(always)]
+    pub fn reset_locals_preserving_tail_args(&mut self, decls: usize, argc: usize) -> bool {
+        let base = self.frame_index() + 1;
+        let Some(locals_end) = base.checked_add(decls) else {
+            return false;
+        };
+        let Some(expected_len) = locals_end.checked_add(argc) else {
+            return false;
+        };
+        if self.stack.len() == expected_len {
+            for slot in &mut self.stack[base..locals_end] {
+                if !matches!(slot, Slot::NotInit) {
+                    *slot = Slot::NotInit;
+                }
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -205,8 +282,19 @@ impl Stack {
     /// Pops and discards `count` raw stack slots (including `NotInit` or `Ref`).
     #[inline]
     pub fn discard(&mut self, count: usize) {
-        for _ in 0..count {
-            self.pop();
+        match count {
+            0 => {}
+            1 => {
+                self.pop();
+            }
+            _ => {
+                let new_len = self
+                    .stack
+                    .len()
+                    .checked_sub(count)
+                    .expect("VM tried to discard past bottom of stack");
+                self.stack.truncate(new_len);
+            }
         }
     }
 
@@ -241,16 +329,19 @@ impl Stack {
     /// Checked Perceus borrowed read of a local slot (`None` if out of bounds).
     #[inline]
     pub fn get_local_slot(&self, index: usize) -> Option<&Slot> {
-        let local_index = self.frame_index().checked_add(index)?.checked_add(1)?;
+        let local_index = (self.frame_index() + 1).checked_add(index)?;
         self.stack.get(local_index)
     }
 
+    /// Checked mutable borrow of a local slot (`None` if out of bounds).
+    #[inline]
+    pub fn get_local_slot_mut(&mut self, index: usize) -> Option<&mut Slot> {
+        let local_index = (self.frame_index() + 1).checked_add(index)?;
+        self.stack.get_mut(local_index)
+    }
+
     pub fn local_upvalue(&mut self, index: usize) -> Result<(Upvalue, bool), ()> {
-        let local_index = self
-            .frame_index()
-            .checked_add(index)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(())?;
+        let local_index = (self.frame_index() + 1).checked_add(index).ok_or(())?;
         if local_index >= self.stack.len() || matches!(self.stack[local_index], Slot::Frame) {
             return Err(());
         }
@@ -265,11 +356,7 @@ impl Stack {
     /// Returns `Err(())` if `index` is out of bounds or points at a `Frame`.
     #[inline]
     pub fn local_data(&self, index: usize) -> Result<Option<Data>, ()> {
-        let local_index = self
-            .frame_index()
-            .checked_add(index)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(())?;
+        let local_index = (self.frame_index() + 1).checked_add(index).ok_or(())?;
         match self.stack.get(local_index).ok_or(())? {
             Slot::Data(d) => Ok(Some(d.clone())),
             Slot::Ref(r) => Ok(lock_unpoisoned(&r.slot).clone()),
@@ -285,13 +372,9 @@ impl Stack {
     /// (Vaporization / FbiP). Safely falls back to cloning for shared cells.
     #[inline]
     pub fn move_local_data(&mut self, index: usize) -> Result<Option<Data>, ()> {
-        let local_index = self
-            .frame_index()
-            .checked_add(index)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(())?;
-        match self.stack.get(local_index).ok_or(())? {
-            Slot::Data(_) => match mem::replace(&mut self.stack[local_index], Slot::NotInit) {
+        let local_index = (self.frame_index() + 1).checked_add(index).ok_or(())?;
+        match self.stack.get_mut(local_index).ok_or(())? {
+            slot @ Slot::Data(_) => match mem::replace(slot, Slot::NotInit) {
                 Slot::Data(d) => Ok(Some(d)),
                 _ => unreachable!(),
             },
@@ -305,11 +388,7 @@ impl Stack {
     /// Sets a local variable from the topmost value on the stack.
     #[inline]
     pub fn set_local(&mut self, index: usize) -> Result<(), ()> {
-        let local_index = self
-            .frame_index()
-            .checked_add(index)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(())?;
+        let local_index = (self.frame_index() + 1).checked_add(index).ok_or(())?;
 
         let last = self.stack.len().checked_sub(1).ok_or(())?;
         if last == local_index {
@@ -319,10 +398,16 @@ impl Stack {
             return Err(());
         }
 
+        // Fast path: 99%+ of locals are uncaptured inline slots (`NotInit` or `Data`).
+        if matches!(self.stack[local_index], Slot::NotInit | Slot::Data(_)) {
+            let val = self.pop();
+            self.stack[local_index] = val;
+            return Ok(());
+        }
+
         let slot = self.swap(local_index, Slot::NotInit);
 
         let replacement = match slot {
-            Slot::NotInit | Slot::Data(_) => self.pop(),
             Slot::Ref(ref cell) => {
                 *lock_unpoisoned(&cell.slot) = Some(self.pop_data());
                 slot
@@ -338,6 +423,7 @@ impl Stack {
                 self.stack[local_index] = Slot::Frame;
                 return Err(());
             }
+            Slot::NotInit | Slot::Data(_) => unreachable!(),
         };
 
         self.stack[local_index] = replacement;

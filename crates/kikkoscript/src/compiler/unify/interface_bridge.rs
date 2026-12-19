@@ -50,6 +50,11 @@ pub(crate) struct ExternalDep<'a> {
     pub open_top_level: bool,
     /// If `true`, this dependency is the authenticated built-in `std` root.
     pub is_std_root: bool,
+    /// Optional allowlist of value scheme names actually referenced by this
+    /// unit (plus any `effect_exports`). When `Some`, avoids importing
+    /// unreferenced top-level schemes (e.g. ~180 unused `prelude.kk` schemes)
+    /// and skips building an unused closed record type for the synthetic param.
+    pub needed_value_names: Option<HashSet<String>>,
 }
 
 /// Metadata required to extract a [`ModuleInterface`] when type-checking a
@@ -408,6 +413,7 @@ impl Unifier {
                                     dep.interface,
                                     sym,
                                     dep.is_std_root,
+                                    dep.needed_value_names.as_ref(),
                                     &fallback_span,
                                 );
                                 if dep.open_top_level {
@@ -421,8 +427,12 @@ impl Unifier {
                                 self.scopes.modules.insert(sym, exports);
                                 // Also bind `sym` in `self.scopes.env` to a closed record type of its
                                 // exported fields so direct value passes (e.g. `m = foo#mod`) work.
-                                let mod_ty = self.module_record_ty_for_sym(sym, &fallback_span)?;
-                                self.scopes.env.insert(sym, Scheme::mono(mod_ty));
+                                // Skip eager instantiation for synthetic `OpenTopLevel` params whose
+                                // raw parameter name is never referenced directly by user code.
+                                if dep.needed_value_names.is_none() {
+                                    let mod_ty = self.module_record_ty_for_sym(sym, &fallback_span)?;
+                                    self.scopes.env.insert(sym, Scheme::mono(mod_ty));
+                                }
                                 continue;
                             }
                             let lookup_name = name
@@ -465,14 +475,17 @@ impl Unifier {
         // Open compile-time-only metadata (types, ADT ctors, effects, aliases,
         // traits) for any `open_top_level` dependency whose runtime parameter
         // was elided because zero runtime bindings were referenced.
+        let empty_filter: HashSet<String> = HashSet::new();
         for dep in opts.external_deps {
             if dep.open_top_level && !bound_dep_params.contains(&dep.param_name) {
                 let mut ctx = Self::new_import_ctx(dep.interface);
+                let filter = dep.needed_value_names.as_ref().or(Some(&empty_filter));
                 let exports = self.import_module_interface_exports(
                     dep.interface,
                     None,
                     &[],
                     &mut ctx,
+                    filter,
                 );
                 self.open_interface_top_level(dep.interface, None, &exports, &fallback_span)?;
             }
@@ -487,7 +500,7 @@ impl Unifier {
                 match &target.item {
                     SST::ScopedModule(sm) => {
                         let non_exp = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols);
-                        let (mty, exports) = self.infer_module_detailed(sm, &root_eff)?;
+                        let (mty, exports) = self.infer_module_detailed(sm, &root_eff, false)?;
                         (mty, Some(exports), non_exp)
                     }
                     SST::Base(Base::Block(stmts)) if !stmts.is_empty() => {
@@ -498,7 +511,7 @@ impl Unifier {
                             }
                             let non_exp =
                                 super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols);
-                            let (mty, exports) = self.infer_module_detailed(sm, &root_eff)?;
+                            let (mty, exports) = self.infer_module_detailed(sm, &root_eff, false)?;
                             (mty, Some(exports), non_exp)
                         } else {
                             let ty = self.infer(target, &root_eff)?;
@@ -597,13 +610,20 @@ impl Unifier {
         iface: &ModuleInterface,
         sym: UniqueSymbol,
         is_std_root: bool,
+        needed_value_names: Option<&HashSet<String>>,
         fallback_span: &Span,
     ) -> ModuleExports {
         if is_std_root {
             self.scopes.std_root_sym = Some(sym);
         }
         let mut ctx = Self::new_import_ctx(iface);
-        let exports = self.import_module_interface_exports(iface, Some(sym), &[], &mut ctx);
+        let exports = self.import_module_interface_exports(
+            iface,
+            Some(sym),
+            &[],
+            &mut ctx,
+            needed_value_names,
+        );
         self.register_interface_effects_recursive(iface, &exports, fallback_span);
         exports
     }
@@ -642,13 +662,18 @@ impl Unifier {
         sym: UniqueSymbol,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        let Some(exports) = self.scopes.modules.get(&sym).cloned() else {
+        let Some(entries) = self.scopes.modules.get(&sym).map(|e| {
+            e.schemes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>()
+        }) else {
             return Ok(Ty::Record(FieldRow::Empty));
         };
         let mut fields = BTreeMap::new();
-        for (name, scheme) in &exports.schemes {
-            let fty = self.instantiate(scheme, span)?;
-            fields.insert(name.clone(), fty);
+        for (name, scheme) in entries {
+            let fty = self.instantiate(&scheme, span)?;
+            fields.insert(name, fty);
         }
         Ok(Ty::Record(FieldRow::from_fields(fields, None)))
     }
@@ -659,11 +684,29 @@ impl Unifier {
         root_sym: Option<UniqueSymbol>,
         path: &[String],
         ctx: &mut ModuleImportCtx,
+        needed_value_names: Option<&HashSet<String>>,
     ) -> ModuleExports {
         let mut schemes = HashMap::new();
-        for (name, ext_sch) in &iface.value_schemes {
-            let imported = self.import_scheme_with_ctx(ext_sch, ctx);
-            schemes.insert(name.clone(), imported);
+        if let Some(needed) = needed_value_names {
+            for name in needed {
+                if let Some(ext_sch) = iface.value_schemes.get(name) {
+                    let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+                    schemes.insert(name.clone(), imported);
+                }
+            }
+            for eff_name in iface.effect_exports.keys() {
+                if !schemes.contains_key(eff_name) {
+                    if let Some(ext_sch) = iface.value_schemes.get(eff_name) {
+                        let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+                        schemes.insert(eff_name.clone(), imported);
+                    }
+                }
+            }
+        } else {
+            for (name, ext_sch) in &iface.value_schemes {
+                let imported = self.import_scheme_with_ctx(ext_sch, ctx);
+                schemes.insert(name.clone(), imported);
+            }
         }
 
         let mut traits = ModuleTraitExports::default();
@@ -710,10 +753,16 @@ impl Unifier {
             let mut sub_path = path.to_vec();
             sub_path.push(sub_name.clone());
             let sub_exports = if sub_iface.id == iface.id {
-                self.import_module_interface_exports(sub_iface, root_sym, &sub_path, ctx)
+                self.import_module_interface_exports(sub_iface, root_sym, &sub_path, ctx, None)
             } else {
                 let mut sub_ctx = Self::new_import_ctx(sub_iface);
-                self.import_module_interface_exports(sub_iface, root_sym, &sub_path, &mut sub_ctx)
+                self.import_module_interface_exports(
+                    sub_iface,
+                    root_sym,
+                    &sub_path,
+                    &mut sub_ctx,
+                    None,
+                )
             };
             nested.insert(sub_name.clone(), sub_exports);
         }
@@ -775,39 +824,48 @@ impl Unifier {
                 span,
             ));
         }
-        for imp in &exports.traits.impls {
-            let same_origin = self.traits.impl_defs.iter().any(|e| {
-                e.trait_name == imp.trait_name
-                    && if imp.origin.0 != ModuleId::LOCAL {
-                        e.origin == imp.origin
-                    } else {
-                        e.origin.0 == ModuleId::LOCAL
-                            && e.dict_field_name == imp.dict_field_name
-                            && e.target_template == imp.target_template
-                    }
-            });
-            if same_origin {
-                continue;
-            }
-            for existing in &self.traits.impl_defs {
-                if existing.trait_name == imp.trait_name
-                    && impl_targets_overlap(
-                        &existing.target_template,
-                        existing.param_count,
-                        &imp.target_template,
-                        imp.param_count,
-                    )
-                {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Conflicting `impl` of trait `{}` for `{}`",
-                            imp.trait_name, imp.target_template
-                        ),
-                        span,
-                    ));
+        // A single compiled `ModuleInterface` has already passed pairwise
+        // coherence checking. When `self.traits.impl_defs` is empty, bulk-extend
+        // in O(N) instead of re-checking all prelude impls pairwise in O(N^2).
+        if self.traits.impl_defs.is_empty() {
+            self.traits
+                .impl_defs
+                .extend(exports.traits.impls.iter().cloned());
+        } else {
+            for imp in &exports.traits.impls {
+                let same_origin = self.traits.impl_defs.iter().any(|e| {
+                    e.trait_name == imp.trait_name
+                        && if imp.origin.0 != ModuleId::LOCAL {
+                            e.origin == imp.origin
+                        } else {
+                            e.origin.0 == ModuleId::LOCAL
+                                && e.dict_field_name == imp.dict_field_name
+                                && e.target_template == imp.target_template
+                        }
+                });
+                if same_origin {
+                    continue;
                 }
+                for existing in &self.traits.impl_defs {
+                    if existing.trait_name == imp.trait_name
+                        && impl_targets_overlap(
+                            &existing.target_template,
+                            existing.param_count,
+                            &imp.target_template,
+                            imp.param_count,
+                        )
+                    {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Conflicting `impl` of trait `{}` for `{}`",
+                                imp.trait_name, imp.target_template
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                self.traits.impl_defs.push(imp.clone());
             }
-            self.traits.impl_defs.push(imp.clone());
         }
         Ok(())
     }

@@ -8,10 +8,17 @@ use crate::common::{
 };
 
 /// Represents a suspended caller frame stored inline in [`Stack::suspended`](crate::vm::stack::Stack).
+///
+/// `closure == None` encodes a same-closure self-recursive call (`CallSelf` /
+/// `CallSelfN`), meaning this frame's closure is identical to the next frame
+/// above it (inductively resolving to `Fiber::closure`). `Option<Closure>`
+/// exploits `Arc<Lambda>`'s non-null niche so `size_of::<Suspend>()` stays
+/// unchanged while eliminating all `Closure::clone` / `Closure::drop` traffic
+/// on direct self-recursion.
 #[derive(Debug, Clone)]
 pub struct Suspend {
     pub ip: usize,
-    pub closure: Closure,
+    pub closure: Option<Closure>,
 }
 
 /// Represents the value a slot on the VM stack can take.
@@ -43,9 +50,18 @@ pub enum Slot {
 const _: () = assert!(core::mem::size_of::<Slot>() <= 32);
 
 impl Slot {
+    #[inline(always)]
     pub fn data(self) -> Data {
         match self {
             Slot::Data(d) => d,
+            other => other.data_slow(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn data_slow(self) -> Data {
+        match self {
             Slot::Ref(r) => lock_unpoisoned(&r.slot)
                 .clone()
                 .expect("expected initialized data in capture cell"),
@@ -54,6 +70,7 @@ impl Slot {
             Slot::Frame | Slot::NotInit => {
                 unreachable!("expected data on top of stack, found {:?}", self)
             }
+            Slot::Data(d) => d,
         }
     }
 

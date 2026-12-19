@@ -87,13 +87,30 @@ impl HostError {
 /// Pre-compiled immutable bytecode paired with the exact sorted host global
 /// binding fingerprint it was compiled against, preventing accidental global
 /// index mismatches across hosts.
+///
+/// Every `HostBytecode` instance is constructed only after passing full
+/// bytecode/CFG verification (`Lambda::verify_detailed`) and scanning for
+/// reserved built-in `std.*` effect IDs. Because the inner [`Arc<Lambda>`] is
+/// strictly immutable and private to this crate, repeated execution via
+/// [`Host::run_bytecode`] safely reuses that verification proof.
 #[derive(Debug, Clone)]
 pub struct HostBytecode {
     pub(super) lambda: Arc<Lambda>,
     pub(super) expected_globals: Vec<String>,
+    pub(super) has_builtin_std_effect: bool,
 }
 
 impl HostBytecode {
+    /// Constructs a [`HostBytecode`] from an already-verified root [`Lambda`].
+    pub(super) fn from_verified(lambda: Arc<Lambda>, expected_globals: Vec<String>) -> Self {
+        let has_builtin_std_effect = lambda.contains_builtin_std_effect();
+        HostBytecode {
+            lambda,
+            expected_globals,
+            has_builtin_std_effect,
+        }
+    }
+
     /// Returns the underlying immutable bytecode [`Lambda`].
     pub fn lambda(&self) -> &Arc<Lambda> {
         &self.lambda
@@ -116,10 +133,7 @@ impl HostBytecode {
     /// bytes into a [`HostBytecode`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BytecodeError> {
         let (lambda, expected_globals) = crate::common::bytecode::decode_host_bytecode(bytes)?;
-        Ok(HostBytecode {
-            lambda,
-            expected_globals,
-        })
+        Ok(Self::from_verified(lambda, expected_globals))
     }
 
     /// Like [`HostBytecode::from_bytes`], additionally rejecting any reserved
@@ -132,6 +146,7 @@ impl HostBytecode {
         Ok(HostBytecode {
             lambda,
             expected_globals,
+            has_builtin_std_effect: false,
         })
     }
 }

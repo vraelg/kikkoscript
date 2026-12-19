@@ -533,7 +533,11 @@ pub struct CompiledModule {
 /// keyed by [`ModuleId`].
 #[derive(Debug, Clone, Default)]
 pub struct ModuleCache {
-    entries: HashMap<ModuleId, Arc<CompiledModule>>,
+    /// Cached `(module, compiler_verified)` entries. Only artifacts produced
+    /// internally by the compiler (`insert_verified`) carry `verified = true`;
+    /// externally inserted artifacts via [`ModuleCache::insert`] are treated
+    /// as unverified so `link_module_graph` always re-verifies them.
+    entries: HashMap<ModuleId, (Arc<CompiledModule>, bool)>,
     hits: usize,
     misses: usize,
 }
@@ -544,20 +548,34 @@ impl ModuleCache {
         Self::default()
     }
 
-    /// Looks up a previously compiled module by content-addressed [`ModuleId`].
-    pub fn get(&mut self, id: &ModuleId) -> Option<Arc<CompiledModule>> {
-        if let Some(hit) = self.entries.get(id) {
+    /// Looks up a previously compiled module by content-addressed [`ModuleId`],
+    /// returning `(module, compiler_verified)`.
+    pub(crate) fn get_with_verified(&mut self, id: &ModuleId) -> Option<(Arc<CompiledModule>, bool)> {
+        if let Some((hit, verified)) = self.entries.get(id) {
             self.hits += 1;
-            Some(Arc::clone(hit))
+            Some((Arc::clone(hit), *verified))
         } else {
             self.misses += 1;
             None
         }
     }
 
-    /// Inserts a freshly compiled [`CompiledModule`] into the cache.
+    /// Looks up a previously compiled module by content-addressed [`ModuleId`].
+    pub fn get(&mut self, id: &ModuleId) -> Option<Arc<CompiledModule>> {
+        self.get_with_verified(id).map(|(hit, _)| hit)
+    }
+
+    /// Inserts a [`CompiledModule`] into the cache. External insertions are
+    /// marked unverified so the linker always validates their bytecode before
+    /// execution.
     pub fn insert(&mut self, module: Arc<CompiledModule>) {
-        self.entries.insert(module.interface.id, module);
+        self.entries.insert(module.interface.id, (module, false));
+    }
+
+    /// Inserts a compiler-produced [`CompiledModule`] whose `init_lambda` has
+    /// already passed `Lambda::verify_callable_detailed(0)`.
+    pub(crate) fn insert_verified(&mut self, module: Arc<CompiledModule>) {
+        self.entries.insert(module.interface.id, (module, true));
     }
 
     /// Number of cached [`CompiledModule`] entries.
@@ -589,7 +607,7 @@ impl ModuleCache {
 
     /// Iterates over all cached [`CompiledModule`] artifacts.
     pub fn values(&self) -> impl Iterator<Item = &Arc<CompiledModule>> {
-        self.entries.values()
+        self.entries.values().map(|(m, _)| m)
     }
 }
 

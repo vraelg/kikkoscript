@@ -42,8 +42,8 @@ Source (.kk)
                    (Hybrid B: Hindley-Milner + Leijen rows + opt-in unions/intersections + Koka effects + Maranget exhaustiveness)
 8. Elaborate       (compiler/elaborate.rs)    -> Spanned<SST> (dictionary passing, boundary contracts, SmartMatch)
 9. Uncurry         (compiler/uncurry.rs)      -> Multi-argument closures (CallN / TailCallSelfN)
-10. Vaporize       (compiler/vaporize.rs)     -> MovePlan (cursor-indexed backward last-use analysis; zero raw pointers)
-11. Compiler       (compiler/compile.rs)      -> Peephole-fused verified Arc<Lambda> (.kkb v2)
+10. Vaporize       (compiler/vaporize.rs)     -> MovePlan (cursor-indexed backward last-use analysis: `Move`, `TakeField`/`TakeFieldAt`, one-shot `handle`/`restart` by-move captures; zero raw pointers)
+11. Compiler       (compiler/compile.rs)      -> Tier-1 tuple worker-wrapper + peephole-fused verified Arc<Lambda> (.kkb v2)
    |
    v
 Fiber VM           (vm/fiber/*.rs)            -> Step::Done(Data) | Step::Effect(Effect)
@@ -52,7 +52,7 @@ Fiber VM           (vm/fiber/*.rs)            -> Step::Done(Data) | Step::Effect
 Host / Session     (host/*.rs, session.rs)    -> Capability-gated effect dispatch, sandbox budgets, deterministic replay
 ```
 
-Separate compilation (`compiler/interface.rs` and `compiler/separate.rs`) caches compiled prelude and `std.*` `CompiledModule` artifacts once via `OnceLock` and supports content-addressed `ModuleInterface` + `ModuleCache` reuse across multi-file packages.
+Separate compilation (`compiler/interface.rs` and `compiler/separate.rs`) caches `prelude.kk` in a two-stage lazy `PreludeSnapshot` (Stage 1 `ModuleInterface` for typechecking/LSP/docgen, Stage 2 `init_lambda` codegen on first runtime link), individually caches `std.*` `CompiledModule` artifacts via `OnceLock`, prunes unused pure dependencies for compact `.kkb` v2 bundles, and tracks internal verification provenance across `ModuleCache`.
 
 ## Code Map
 

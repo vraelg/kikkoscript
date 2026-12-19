@@ -6,6 +6,48 @@ use crate::{
 
 use super::{Fiber, Tick};
 
+/// Static numeric comparison kind eliminating indirect function-pointer calls
+/// in `compare_numbers` and `load_con_cmp_jump`.
+#[derive(Clone, Copy)]
+pub(super) enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    #[inline(always)]
+    fn cmp_int(self, l: i64, r: i64) -> bool {
+        match self {
+            CmpOp::Lt => l < r,
+            CmpOp::Le => l <= r,
+            CmpOp::Gt => l > r,
+            CmpOp::Ge => l >= r,
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_float(self, l: f64, r: f64) -> bool {
+        match self {
+            CmpOp::Lt => l < r,
+            CmpOp::Le => l <= r,
+            CmpOp::Gt => l > r,
+            CmpOp::Ge => l >= r,
+        }
+    }
+
+    #[inline(always)]
+    fn cmp_rat(self, l: Rat, r: Rat) -> bool {
+        match self {
+            CmpOp::Lt => l < r,
+            CmpOp::Le => l <= r,
+            CmpOp::Gt => l > r,
+            CmpOp::Ge => l >= r,
+        }
+    }
+}
+
 impl Fiber {
     /// Bounded iterative equality check (`Arc::ptr_eq` O(1) short-circuit,
     /// stack-safe, DAG-bomb resistant, and step-budget metered).
@@ -169,7 +211,24 @@ impl Fiber {
         }
     }
 
+    #[inline]
     pub(super) fn add(&mut self) -> Result<(), Trace> {
+        let len = self.stack.stack.len();
+        if len >= 2 {
+            if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
+                (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
+            {
+                let res = l
+                    .checked_add(*r)
+                    .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
+                self.stack.stack.pop();
+                if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
+                    *dst = res;
+                }
+                self.ip += 1;
+                return Ok(());
+            }
+        }
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = self.add_values(left, right)?;
@@ -298,7 +357,24 @@ impl Fiber {
         }
     }
 
+    #[inline]
     pub(super) fn sub(&mut self) -> Result<(), Trace> {
+        let len = self.stack.stack.len();
+        if len >= 2 {
+            if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
+                (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
+            {
+                let res = l
+                    .checked_sub(*r)
+                    .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
+                self.stack.stack.pop();
+                if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
+                    *dst = res;
+                }
+                self.ip += 1;
+                return Ok(());
+            }
+        }
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = self.sub_values(left, right)?;
@@ -336,7 +412,24 @@ impl Fiber {
         self.done()
     }
 
+    #[inline]
     pub(super) fn mul(&mut self) -> Result<(), Trace> {
+        let len = self.stack.stack.len();
+        if len >= 2 {
+            if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
+                (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
+            {
+                let res = l
+                    .checked_mul(*r)
+                    .ok_or_else(|| self.arith_err("Integer overflow in multiplication"))?;
+                self.stack.stack.pop();
+                if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
+                    *dst = res;
+                }
+                self.ip += 1;
+                return Ok(());
+            }
+        }
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
@@ -602,20 +695,20 @@ impl Fiber {
         self.done()
     }
 
-    pub(super) fn compare_numbers(
-        &mut self,
-        cmp_float: fn(f64, f64) -> bool,
-        cmp_int: fn(i64, i64) -> bool,
-        cmp_rat: fn(Rat, Rat) -> bool,
-    ) -> Result<(), Trace> {
+    #[inline(always)]
+    pub(super) fn compare_numbers(&mut self, op: CmpOp) -> Result<(), Trace> {
         let result = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
-            (Data::Float(l), Data::Float(r)) => cmp_float(*l, *r),
-            (Data::Integer(l), Data::Integer(r)) => cmp_int(*l, *r),
-            (Data::Rat(l), Data::Rat(r)) => cmp_rat(**l, **r),
+            (Data::Integer(l), Data::Integer(r)) => op.cmp_int(*l, *r),
+            (Data::Float(l), Data::Float(r)) => op.cmp_float(*l, *r),
+            (Data::Rat(l), Data::Rat(r)) => op.cmp_rat(**l, **r),
             (l, r) => {
                 return Err(Trace::error(
                     "Type",
-                    &format!("Cannot compare '{}' and '{}'", l.format_preview(256), r.format_preview(256)),
+                    &format!(
+                        "Cannot compare '{}' and '{}'",
+                        l.format_preview(256),
+                        r.format_preview(256)
+                    ),
                     vec![self.current_span()],
                 ))
             }
@@ -625,20 +718,24 @@ impl Fiber {
         self.done()
     }
 
+    #[inline]
     pub(super) fn less(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l < r, |l, r| l < r, |l, r| l < r)
+        self.compare_numbers(CmpOp::Lt)
     }
 
+    #[inline]
     pub(super) fn greater(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l > r, |l, r| l > r, |l, r| l > r)
+        self.compare_numbers(CmpOp::Gt)
     }
 
+    #[inline]
     pub(super) fn less_equal(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l <= r, |l, r| l <= r, |l, r| l <= r)
+        self.compare_numbers(CmpOp::Le)
     }
 
+    #[inline]
     pub(super) fn greater_equal(&mut self) -> Result<(), Trace> {
-        self.compare_numbers(|l, r| l >= r, |l, r| l >= r, |l, r| l >= r)
+        self.compare_numbers(CmpOp::Ge)
     }
 
     #[inline]
@@ -889,11 +986,37 @@ impl Fiber {
                 ))
             }
         };
+        if count == 1 {
+            let val = self.stack.pop_data();
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => {
+                    return Err(Trace::error(
+                        "Bytecode",
+                        &format!(
+                            "Expected String record key, found '{}'",
+                            other.format_preview(128)
+                        ),
+                        vec![self.current_span()],
+                    ))
+                }
+            };
+            let needed = if Arc::strong_count(&map) == 1 {
+                1
+            } else {
+                map.len().saturating_add(1)
+            };
+            self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
+            Arc::make_mut(&mut map).insert_str(key.as_str(), val);
+            self.stack.push_data(Data::Record(map));
+            self.ip += 3;
+            return Ok(());
+        }
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
             let val = self.stack.pop_data();
             let key = match self.stack.pop_data() {
-                Data::String(s) => s.into_string(),
+                Data::String(s) => s,
                 other => {
                     return Err(Trace::error(
                         "Bytecode",
@@ -913,7 +1036,7 @@ impl Fiber {
         self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
         let target = Arc::make_mut(&mut map);
         for (k, v) in pairs {
-            target.insert(k, v);
+            target.insert_str(k.as_str(), v);
         }
         self.stack.push_data(Data::Record(map));
         self.ip += 3;
@@ -1115,6 +1238,126 @@ impl Fiber {
         }
     }
 
+    /// Vaporized field move for dead-local record updates
+    /// (`TakeField <local: u16> <key_con: u16>`): moves the field out in place
+    /// (replacing it with `Data::Unit`) when the record is uniquely owned,
+    /// falling back to cloning when aliased.
+    #[inline]
+    pub(super) fn take_field(&mut self) -> Result<Tick, Trace> {
+        let local = self.read_u16(self.ip + 1)? as usize;
+        let key_con = self.read_u16(self.ip + 3)? as usize;
+        let key = match self.closure.lambda.constants.get(key_con) {
+            Some(Data::String(s)) => s,
+            Some(other) => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!(
+                        "Expected String field name constant for TakeField, found '{}'",
+                        other.format_preview(128)
+                    ),
+                    vec![self.current_span()],
+                ))
+            }
+            None => return Err(self.bytecode_err("Constant index out of bounds")),
+        };
+        if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot_mut(local) {
+            if let Some(rec) = Arc::get_mut(map) {
+                if let Some(entry) = rec.get_mut(key.as_str()) {
+                    let val = core::mem::replace(entry, Data::Unit);
+                    self.stack.push_data(val);
+                    self.ip += 5;
+                    return Ok(Tick::Continue);
+                }
+            } else if let Some(val) = map.get(key.as_str()).cloned() {
+                self.stack.push_data(val);
+                self.ip += 5;
+                return Ok(Tick::Continue);
+            }
+        }
+        let key_owned = key.clone();
+        let rec_val = self.load_local_val(local)?;
+        match rec_val {
+            Data::Record(ref map) => {
+                if let Some(val) = map.get(key_owned.as_str()).cloned() {
+                    self.stack.push_data(val);
+                    self.ip += 5;
+                    Ok(Tick::Continue)
+                } else {
+                    self.ip += 5;
+                    Ok(Tick::Yield(Self::missing_field_condition(key_owned, rec_val)))
+                }
+            }
+            other => Err(Trace::error(
+                "Field",
+                &format!(
+                    "Cannot access field `{}` on non-record '{}'",
+                    key_owned,
+                    other.format_preview(256)
+                ),
+                vec![self.current_span()],
+            )),
+        }
+    }
+
+    /// Guarded O(1) vaporized field move (`TakeFieldAt <local: u16> <slot: u16> <key_con: u16>`).
+    #[inline]
+    pub(super) fn take_field_at(&mut self) -> Result<Tick, Trace> {
+        let local = self.read_u16(self.ip + 1)? as usize;
+        let slot = self.read_u16(self.ip + 3)? as usize;
+        let key_con = self.read_u16(self.ip + 5)? as usize;
+        let key = match self.closure.lambda.constants.get(key_con) {
+            Some(Data::String(s)) => s,
+            Some(other) => {
+                return Err(Trace::error(
+                    "Bytecode",
+                    &format!(
+                        "Expected String field name constant for TakeFieldAt, found '{}'",
+                        other.format_preview(128)
+                    ),
+                    vec![self.current_span()],
+                ))
+            }
+            None => return Err(self.bytecode_err("Constant index out of bounds")),
+        };
+        if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot_mut(local) {
+            if let Some(rec) = Arc::get_mut(map) {
+                if let Some(entry) = rec.get_mut_at_guarded(slot, key.as_str()) {
+                    let val = core::mem::replace(entry, Data::Unit);
+                    self.stack.push_data(val);
+                    self.ip += 7;
+                    return Ok(Tick::Continue);
+                }
+            } else if let Some(val) = map.get_at_guarded(slot, key.as_str()).cloned() {
+                self.stack.push_data(val);
+                self.ip += 7;
+                return Ok(Tick::Continue);
+            }
+        }
+        let key_owned = key.clone();
+        let rec_val = self.load_local_val(local)?;
+        match rec_val {
+            Data::Record(ref map) => {
+                if let Some(val) = map.get_at_guarded(slot, key_owned.as_str()).cloned() {
+                    self.stack.push_data(val);
+                    self.ip += 7;
+                    Ok(Tick::Continue)
+                } else {
+                    self.ip += 7;
+                    Ok(Tick::Yield(Self::missing_field_condition(key_owned, rec_val)))
+                }
+            }
+            other => Err(Trace::error(
+                "Field",
+                &format!(
+                    "Cannot access field `{}` on non-record '{}'",
+                    key_owned,
+                    other.format_preview(256)
+                ),
+                vec![self.current_span()],
+            )),
+        }
+    }
+
     /// Superinstruction: `Load a; Load b; Add` (`<a: u16> <b: u16>`).
     #[inline]
     pub(super) fn load_add(&mut self) -> Result<(), Trace> {
@@ -1125,13 +1368,9 @@ impl Fiber {
             Some(Slot::Data(Data::Integer(r))),
         ) = (self.stack.get_local_slot(a), self.stack.get_local_slot(b))
         {
-            let res = l.checked_add(*r).ok_or_else(|| {
-                Trace::error(
-                    "Arithmetic",
-                    "Integer overflow in addition",
-                    vec![self.current_span()],
-                )
-            })?;
+            let res = l
+                .checked_add(*r)
+                .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
             self.stack.push_data(Data::Integer(res));
             self.ip += 5;
             return Ok(());
@@ -1154,19 +1393,83 @@ impl Fiber {
             Some(Slot::Data(Data::Integer(r))),
         ) = (self.stack.get_local_slot(a), self.stack.get_local_slot(b))
         {
-            let res = l.checked_sub(*r).ok_or_else(|| {
-                Trace::error(
-                    "Arithmetic",
-                    "Integer overflow in subtraction",
-                    vec![self.current_span()],
-                )
-            })?;
+            let res = l
+                .checked_sub(*r)
+                .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
             self.stack.push_data(Data::Integer(res));
             self.ip += 5;
             return Ok(());
         }
         let left = self.load_local_val(a)?;
         let right = self.load_local_val(b)?;
+        let res = self.sub_values(left, right)?;
+        self.stack.push_data(res);
+        self.ip += 5;
+        Ok(())
+    }
+
+    /// Superinstruction: `Move a; Move b; Add` (`<a: u16> <b: u16>`).
+    #[inline]
+    pub(super) fn move_add(&mut self) -> Result<(), Trace> {
+        let a = self.read_u16(self.ip + 1)? as usize;
+        let b = self.read_u16(self.ip + 3)? as usize;
+        if a != b {
+            if let (
+                Some(Slot::Data(Data::Integer(l))),
+                Some(Slot::Data(Data::Integer(r))),
+            ) = (self.stack.get_local_slot(a), self.stack.get_local_slot(b))
+            {
+                let (lv, rv) = (*l, *r);
+                if let Some(sa) = self.stack.get_local_slot_mut(a) {
+                    *sa = Slot::NotInit;
+                }
+                if let Some(sb) = self.stack.get_local_slot_mut(b) {
+                    *sb = Slot::NotInit;
+                }
+                let res = lv
+                    .checked_add(rv)
+                    .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
+                self.stack.push_data(Data::Integer(res));
+                self.ip += 5;
+                return Ok(());
+            }
+        }
+        let left = self.move_local_val(a)?;
+        let right = self.move_local_val(b)?;
+        let res = self.add_values(left, right)?;
+        self.stack.push_data(res);
+        self.ip += 5;
+        Ok(())
+    }
+
+    /// Superinstruction: `Move a; Move b; Sub` (`<a: u16> <b: u16>`).
+    #[inline]
+    pub(super) fn move_sub(&mut self) -> Result<(), Trace> {
+        let a = self.read_u16(self.ip + 1)? as usize;
+        let b = self.read_u16(self.ip + 3)? as usize;
+        if a != b {
+            if let (
+                Some(Slot::Data(Data::Integer(l))),
+                Some(Slot::Data(Data::Integer(r))),
+            ) = (self.stack.get_local_slot(a), self.stack.get_local_slot(b))
+            {
+                let (lv, rv) = (*l, *r);
+                if let Some(sa) = self.stack.get_local_slot_mut(a) {
+                    *sa = Slot::NotInit;
+                }
+                if let Some(sb) = self.stack.get_local_slot_mut(b) {
+                    *sb = Slot::NotInit;
+                }
+                let res = lv
+                    .checked_sub(rv)
+                    .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
+                self.stack.push_data(Data::Integer(res));
+                self.ip += 5;
+                return Ok(());
+            }
+        }
+        let left = self.move_local_val(a)?;
+        let right = self.move_local_val(b)?;
         let res = self.sub_values(left, right)?;
         self.stack.push_data(res);
         self.ip += 5;
@@ -1181,13 +1484,9 @@ impl Fiber {
         if let (Some(Slot::Data(Data::Integer(l))), Data::Integer(r)) =
             (self.stack.get_local_slot(local), self.const_at(con)?)
         {
-            let res = l.checked_add(*r).ok_or_else(|| {
-                Trace::error(
-                    "Arithmetic",
-                    "Integer overflow in addition",
-                    vec![self.current_span()],
-                )
-            })?;
+            let res = l
+                .checked_add(*r)
+                .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
             self.stack.push_data(Data::Integer(res));
             self.ip += 5;
             return Ok(());
@@ -1208,13 +1507,9 @@ impl Fiber {
         if let (Some(Slot::Data(Data::Integer(l))), Data::Integer(r)) =
             (self.stack.get_local_slot(local), self.const_at(con)?)
         {
-            let res = l.checked_sub(*r).ok_or_else(|| {
-                Trace::error(
-                    "Arithmetic",
-                    "Integer overflow in subtraction",
-                    vec![self.current_span()],
-                )
-            })?;
+            let res = l
+                .checked_sub(*r)
+                .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
             self.stack.push_data(Data::Integer(res));
             self.ip += 5;
             return Ok(());
@@ -1233,6 +1528,22 @@ impl Fiber {
     pub(super) fn move_add_con(&mut self) -> Result<(), Trace> {
         let local = self.read_u16(self.ip + 1)? as usize;
         let con = self.read_u16(self.ip + 3)? as usize;
+        if let Data::Integer(r) = *self.const_at(con)? {
+            if let Some(slot @ Slot::Data(Data::Integer(_))) = self.stack.get_local_slot_mut(local)
+            {
+                let l = match slot {
+                    Slot::Data(Data::Integer(v)) => *v,
+                    _ => unreachable!(),
+                };
+                *slot = Slot::NotInit;
+                let res = l
+                    .checked_add(r)
+                    .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
+                self.stack.push_data(Data::Integer(res));
+                self.ip += 5;
+                return Ok(());
+            }
+        }
         let left = self.move_local_val(local)?;
         let right = self.const_at(con)?.clone();
         let res = self.add_values(left, right)?;
@@ -1246,6 +1557,22 @@ impl Fiber {
     pub(super) fn move_sub_con(&mut self) -> Result<(), Trace> {
         let local = self.read_u16(self.ip + 1)? as usize;
         let con = self.read_u16(self.ip + 3)? as usize;
+        if let Data::Integer(r) = *self.const_at(con)? {
+            if let Some(slot @ Slot::Data(Data::Integer(_))) = self.stack.get_local_slot_mut(local)
+            {
+                let l = match slot {
+                    Slot::Data(Data::Integer(v)) => *v,
+                    _ => unreachable!(),
+                };
+                *slot = Slot::NotInit;
+                let res = l
+                    .checked_sub(r)
+                    .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
+                self.stack.push_data(Data::Integer(res));
+                self.ip += 5;
+                return Ok(());
+            }
+        }
         let left = self.move_local_val(local)?;
         let right = self.const_at(con)?.clone();
         let res = self.sub_values(left, right)?;
@@ -1343,22 +1670,17 @@ impl Fiber {
 
     /// Superinstruction helper for `LoadCon{Lt,Le,Gt,Ge}Jump`
     /// (`<local: u16> <con: u16> <target: u32>`).
-    #[inline]
-    pub(super) fn load_con_cmp_jump(
-        &mut self,
-        cmp_float: fn(f64, f64) -> bool,
-        cmp_int: fn(i64, i64) -> bool,
-        cmp_rat: fn(Rat, Rat) -> bool,
-    ) -> Result<(), Trace> {
+    #[inline(always)]
+    pub(super) fn load_con_cmp_jump(&mut self, op: CmpOp) -> Result<(), Trace> {
         let local = self.read_u16(self.ip + 1)? as usize;
         let con = self.read_u16(self.ip + 3)? as usize;
         let target = self.read_u32(self.ip + 5)? as usize;
         if let Some(Slot::Data(d)) = self.stack.get_local_slot(local) {
             let con_val = self.const_at(con)?;
             let matched = match (d, con_val) {
-                (Data::Integer(l), Data::Integer(r)) => cmp_int(*l, *r),
-                (Data::Float(l), Data::Float(r)) => cmp_float(*l, *r),
-                (Data::Rat(l), Data::Rat(r)) => cmp_rat(**l, **r),
+                (Data::Integer(l), Data::Integer(r)) => op.cmp_int(*l, *r),
+                (Data::Float(l), Data::Float(r)) => op.cmp_float(*l, *r),
+                (Data::Rat(l), Data::Rat(r)) => op.cmp_rat(**l, **r),
                 (l, r) => {
                     return Err(Trace::error(
                         "Type",
@@ -1381,9 +1703,9 @@ impl Fiber {
         let lhs = self.load_local_val(local)?;
         let rhs = self.const_at(con)?.clone();
         let matched = match (&lhs, &rhs) {
-            (Data::Integer(l), Data::Integer(r)) => cmp_int(*l, *r),
-            (Data::Float(l), Data::Float(r)) => cmp_float(*l, *r),
-            (Data::Rat(l), Data::Rat(r)) => cmp_rat(**l, **r),
+            (Data::Integer(l), Data::Integer(r)) => op.cmp_int(*l, *r),
+            (Data::Float(l), Data::Float(r)) => op.cmp_float(*l, *r),
+            (Data::Rat(l), Data::Rat(r)) => op.cmp_rat(**l, **r),
             (l, r) => {
                 return Err(Trace::error(
                     "Type",

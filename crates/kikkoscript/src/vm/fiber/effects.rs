@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::{
-    CleanupFinish, Continuation, Fiber, FrameExit, Prompt, PromptKind, StackSegment, Tick,
+    CleanupFinish, Continuation, Fiber, FrameExit, Prompt, PromptKind, StackSegment, StepStop, Tick,
+    step_from_tick, step_stop_err,
 };
 
 impl Fiber {
@@ -139,7 +140,7 @@ impl Fiber {
         let old_ip = mem::replace(&mut self.ip, seg.ip);
         let caller_suspend = Suspend {
             ip: old_ip,
-            closure: old_closure,
+            closure: Some(old_closure),
         };
         let base_frame_offset = self.stack.frame_depth();
         self.stack
@@ -238,7 +239,10 @@ impl Fiber {
                     for p in &mut inner_prompts {
                         p.base_frame -= base_frame + 1;
                     }
-                    let seg_closure = mem::replace(&mut self.closure, caller_suspend.closure);
+                    let resolved_caller = caller_suspend
+                        .closure
+                        .unwrap_or_else(|| self.closure.clone());
+                    let seg_closure = mem::replace(&mut self.closure, resolved_caller);
                     let seg_ip = mem::replace(&mut self.ip, caller_suspend.ip);
 
                     let seg_bytes = seg_frames
@@ -345,8 +349,7 @@ impl Fiber {
         // `frame_exits` so dead handler locals drop their `ContinuationHandle`
         // clones and inner suspended-continuation `defer`s run reliably.
         let caller_suspend = self.stack.truncate_to_frame(base_frame);
-        self.closure = caller_suspend.closure;
-        self.ip = caller_suspend.ip;
+        self.restore_suspend(caller_suspend);
 
         // Drain all `defer` cleanups strictly above `base_frame` in exact
         // innermost-first order (keeping `AbortedCont` handles inline in exact
@@ -594,24 +597,18 @@ impl Fiber {
         let partial = mem::take(&mut fun.partial_args);
         if let Some(locals) = tail_locals {
             self.stack.discard(locals);
+            self.materialize_top_suspend();
             self.closure = fun;
             self.ip = 0;
         } else {
             if self.stack.frame_depth() >= self.budgets.max_frames {
-                return Err(Trace::error(
-                    "StackOverflow",
-                    &format!(
-                        "Maximum call stack depth ({}) exceeded",
-                        self.budgets.max_frames
-                    ),
-                    vec![self.current_span()],
-                ));
+                return Err(self.stack_overflow_err());
             }
             let old_closure = mem::replace(&mut self.closure, fun);
             let old_ip = mem::replace(&mut self.ip, 0);
             self.stack.push_frame(Suspend {
                 ip: old_ip,
-                closure: old_closure,
+                closure: Some(old_closure),
             });
         }
 
@@ -639,24 +636,18 @@ impl Fiber {
         let partial = mem::take(&mut fun.partial_args);
         if let Some(locals) = tail_locals {
             self.stack.discard(locals);
+            self.materialize_top_suspend();
             self.closure = fun;
             self.ip = 0;
         } else {
             if self.stack.frame_depth() >= self.budgets.max_frames {
-                return Err(Trace::error(
-                    "StackOverflow",
-                    &format!(
-                        "Maximum call stack depth ({}) exceeded",
-                        self.budgets.max_frames
-                    ),
-                    vec![self.current_span()],
-                ));
+                return Err(self.stack_overflow_err());
             }
             let old_closure = mem::replace(&mut self.closure, fun);
             let old_ip = mem::replace(&mut self.ip, 0);
             self.stack.push_frame(Suspend {
                 ip: old_ip,
-                closure: old_closure,
+                closure: Some(old_closure),
             });
         }
 
@@ -718,56 +709,56 @@ impl Fiber {
     }
 
     /// Direct non-tail unary self-recursive call (`Opcode::CallSelf`): avoids
-    /// `LoadSelf` + `Box<Closure>` allocation completely.
+    /// `LoadSelf` + `Box<Closure>` allocation and skips `Closure::clone` by
+    /// pushing `Suspend { closure: None }` for same-closure returns.
     #[inline]
-    pub(super) fn call_self(&mut self) -> Result<Tick, Trace> {
+    pub(super) fn call_self(&mut self) -> Result<(), Trace> {
         let arg = self.stack.pop_data();
         self.ip += 1;
         if self.stack.frame_depth() >= self.budgets.max_frames {
-            return Err(Trace::error(
-                "StackOverflow",
-                &format!(
-                    "Maximum call stack depth ({}) exceeded",
-                    self.budgets.max_frames
-                ),
-                vec![self.current_span()],
-            ));
+            return Err(self.stack_overflow_err());
         }
-        let suspend = Suspend {
+        let decls = self.closure.lambda.decls;
+        self.stack.stack.reserve(decls + 2);
+        self.stack.push_frame(Suspend {
             ip: self.ip,
-            closure: self.closure.clone(),
-        };
-        self.stack.push_frame(suspend);
+            closure: None,
+        });
         self.ip = 0;
-        self.stack.declare(self.closure.lambda.decls);
+        self.stack.declare(decls);
         self.stack.push_data(arg);
-        Ok(Tick::Continue)
+        Ok(())
     }
 
     /// Direct tail-position unary self-recursive call (`Opcode::TailCallSelf <locals: u16>`):
     /// reuses both the active frame and `self.closure` in place with zero
     /// cloning or allocation when no `defer` or prompt is anchored on the frame.
     #[inline]
-    pub(super) fn tail_call_self(&mut self) -> Result<Tick, Trace> {
+    pub(super) fn tail_call_self(&mut self) -> Result<(), Trace> {
         let locals = self.read_u16(self.ip + 1)? as usize;
-        let arg = self.stack.pop_data();
         if self.can_tail_reuse_current_frame() {
+            let decls = self.closure.lambda.decls;
+            if locals == decls && self.stack.reset_locals_preserving_tail_args(decls, 1) {
+                self.ip = 0;
+                return Ok(());
+            }
+            let arg = self.stack.pop_data();
             self.stack.discard(locals);
+            self.stack.declare(decls);
             self.ip = 0;
-            self.stack.declare(self.closure.lambda.decls);
             self.stack.push_data(arg);
-            return Ok(Tick::Continue);
+            return Ok(());
         }
+        let arg = self.stack.pop_data();
         self.ip += 3;
         let fun = self.closure.clone();
-        self.enter_closure(fun, arg, None)?;
-        Ok(Tick::Continue)
+        self.enter_closure(fun, arg, None)
     }
 
     /// Direct non-tail multi-argument self-recursive call
     /// (`Opcode::CallSelfN <argc: u8>`).
     #[inline]
-    pub(super) fn call_self_n(&mut self) -> Result<Tick, Trace> {
+    pub(super) fn call_self_n(&mut self) -> Result<(), Trace> {
         let argc = self.read_u8(self.ip + 1)? as usize;
         if argc == 0 || argc != self.closure.lambda.arity as usize {
             return Err(self.bytecode_err("CallSelfN argc does not match active lambda arity"));
@@ -775,48 +766,47 @@ impl Fiber {
         let (mut inline, overflow) = self.pop_small_args(argc);
         self.ip += 2;
         if self.stack.frame_depth() >= self.budgets.max_frames {
-            return Err(Trace::error(
-                "StackOverflow",
-                &format!(
-                    "Maximum call stack depth ({}) exceeded",
-                    self.budgets.max_frames
-                ),
-                vec![self.current_span()],
-            ));
+            return Err(self.stack_overflow_err());
         }
-        let suspend = Suspend {
+        let decls = self.closure.lambda.decls;
+        self.stack.stack.reserve(decls + argc + 1);
+        self.stack.push_frame(Suspend {
             ip: self.ip,
-            closure: self.closure.clone(),
-        };
-        self.stack.push_frame(suspend);
+            closure: None,
+        });
         self.ip = 0;
-        self.stack.declare(self.closure.lambda.decls);
+        self.stack.declare(decls);
         self.push_small_args_rev(&mut inline, overflow, argc);
-        Ok(Tick::Continue)
+        Ok(())
     }
 
     /// Direct tail-position multi-argument self-recursive call
     /// (`Opcode::TailCallSelfN <argc: u8> <locals: u16>`): reuses active frame
-    /// and `self.closure` in place with zero cloning or heap allocation.
+    /// and `self.closure` in place with zero cloning, arg copying, or heap allocation.
     #[inline]
-    pub(super) fn tail_call_self_n(&mut self) -> Result<Tick, Trace> {
+    pub(super) fn tail_call_self_n(&mut self) -> Result<(), Trace> {
         let argc = self.read_u8(self.ip + 1)? as usize;
         if argc == 0 || argc != self.closure.lambda.arity as usize {
             return Err(self.bytecode_err("TailCallSelfN argc does not match active lambda arity"));
         }
         let locals = self.read_u16(self.ip + 2)? as usize;
-        let (mut inline, overflow) = self.pop_small_args(argc);
         if self.can_tail_reuse_current_frame() {
+            let decls = self.closure.lambda.decls;
+            if locals == decls && self.stack.reset_locals_preserving_tail_args(decls, argc) {
+                self.ip = 0;
+                return Ok(());
+            }
+            let (mut inline, overflow) = self.pop_small_args(argc);
             self.stack.discard(locals);
+            self.stack.declare(decls);
             self.ip = 0;
-            self.stack.declare(self.closure.lambda.decls);
             self.push_small_args_rev(&mut inline, overflow, argc);
-            return Ok(Tick::Continue);
+            return Ok(());
         }
+        let (mut inline, overflow) = self.pop_small_args(argc);
         self.ip += 4;
         let fun = self.closure.clone();
-        self.enter_closure_n(fun, &mut inline, overflow, argc, None)?;
-        Ok(Tick::Continue)
+        self.enter_closure_n(fun, &mut inline, overflow, argc, None)
     }
 
     #[inline]
@@ -1388,8 +1378,7 @@ impl Fiber {
                     if let Some(locals) = self.tail_resumptive_locals() {
                         self.stack.discard(locals);
                         let suspend = self.stack.pop_frame();
-                        self.ip = suspend.ip;
-                        self.closure = suspend.closure;
+                        self.restore_suspend(suspend);
                     }
                     let base_frame = self.stack.frame_depth() - 1;
                     self.prompts.push(Prompt {
@@ -1500,8 +1489,7 @@ impl Fiber {
                     if let Some(locals) = self.tail_resumptive_locals() {
                         self.stack.discard(locals);
                         let suspend = self.stack.pop_frame();
-                        self.ip = suspend.ip;
-                        self.closure = suspend.closure;
+                        self.restore_suspend(suspend);
                     }
                     let base_frame = self.stack.frame_depth() - 1;
                     let declined_prompt_idx = self.prompts.len();
@@ -1664,20 +1652,40 @@ impl Fiber {
     /// End the execution of the current lambda.
     /// Replaces the last frame with the value on the top of the stack.
     /// Expects the stack to be a `[..., Frame, Local 1, ..., Local N, Data]`
-    pub(super) fn return_val(&mut self) -> Result<Tick, Trace> {
-        let locals = self.read_u16(self.ip + 1)? as usize;
-        // the value to be returned
-        let val = self.stack.pop_data();
-
-        // Discard this frame's local slots immediately so uncaptured handler
-        // capabilities (`resume`/`invoke-restart`/`decline`) drop their strong
-        // `Arc` refs before we check whether `owned_cont` was aborted.
-        self.stack.discard(locals);
+    #[inline]
+    pub(super) fn return_val(&mut self) -> Result<(), Box<StepStop>> {
+        let locals = match self.read_u16(self.ip + 1) {
+            Ok(v) => v as usize,
+            Err(e) => return Err(step_stop_err(e)),
+        };
 
         // Sparse fast path: 99%+ of calls register neither `defer` nor a
-        // handler continuation, so this is a single predicted-not-taken check
-        // with zero allocation or `FrameExit` pop.
+        // handler continuation or prompt anchored on the caller frame.
         let cur_frame = self.stack.frame_depth() - 1;
+        if !self
+            .frame_exits
+            .last()
+            .is_some_and(|e| e.frame_depth == cur_frame)
+            && !self
+                .prompts
+                .last()
+                .is_some_and(|p| p.base_frame + 1 >= cur_frame)
+        {
+            if let Some(suspend) = self.stack.return_frame_fast(locals) {
+                self.restore_suspend(suspend);
+                return Ok(());
+            }
+        }
+
+        // Slow path (cleanups, prompts, or unusual stack layout).
+        let val = self.stack.pop_data();
+        self.stack.discard(locals);
+        self.return_val_slow(val, cur_frame)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn return_val_slow(&mut self, val: Data, cur_frame: usize) -> Result<(), Box<StepStop>> {
         if self
             .frame_exits
             .last()
@@ -1691,19 +1699,16 @@ impl Fiber {
             Self::drain_frame_exit_defers(exit, &mut exec_order);
             if !exec_order.is_empty() {
                 exec_order.reverse();
-                return self.start_cleanup_queue(
+                return step_from_tick(self.start_cleanup_queue(
                     exec_order,
                     CleanupFinish::FinishReturn { val, locals: 0 },
-                );
+                ));
             }
         }
 
-        // Fast path: no cleanups, tear down the frame immediately.
         let suspend = self.stack.pop_frame();
-        self.ip = suspend.ip;
-        self.closure = suspend.closure;
-
-        self.finish_return_to_frame(val)
+        self.restore_suspend(suspend);
+        step_from_tick(self.finish_return_to_frame(val))
     }
 
     /// Completes returning `val` into the now-restored caller frame, popping
@@ -1807,8 +1812,7 @@ impl Fiber {
         if let Some(locals) = self.tail_resumptive_locals() {
             self.stack.discard(locals);
             let suspend = self.stack.pop_frame();
-            self.ip = suspend.ip;
-            self.closure = suspend.closure;
+            self.restore_suspend(suspend);
         }
         let base_frame = self.stack.frame_depth() - 1;
         self.prompts.push(Prompt {

@@ -159,7 +159,19 @@ impl Lambda {
     /// Returns `Ok(max_stack_height)` when valid, or `Err(reason)` describing
     /// the exact bytecode or stack-height invariant violation.
     pub fn verify_detailed(&self) -> Result<usize, VerifyError> {
-        self.verify_graph(true).map_err(VerifyError::new)
+        self.verify_graph(true, None).map_err(VerifyError::new)
+    }
+
+    /// Like [`Lambda::verify_detailed`], skipping descent into any zero-capture
+    /// callable child [`Arc<Lambda>`] whose raw pointer is already present in
+    /// `known_verified` (used by the module linker to avoid re-verifying
+    /// pre-verified cached stdlib/prelude module graphs on every link).
+    pub fn verify_detailed_skipping(
+        &self,
+        known_verified: &alloc::collections::BTreeSet<usize>,
+    ) -> Result<usize, VerifyError> {
+        self.verify_graph(true, Some(known_verified))
+            .map_err(VerifyError::new)
     }
 
     /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
@@ -173,7 +185,25 @@ impl Lambda {
                 captures_len
             )));
         }
-        self.verify_graph(false).map_err(VerifyError::new)
+        self.verify_graph(false, None).map_err(VerifyError::new)
+    }
+
+    /// Like [`Lambda::verify_callable_detailed`], skipping descent into any
+    /// zero-capture callable child [`Arc<Lambda>`] present in `known_verified`.
+    pub fn verify_callable_detailed_skipping(
+        &self,
+        captures_len: usize,
+        known_verified: &alloc::collections::BTreeSet<usize>,
+    ) -> Result<usize, VerifyError> {
+        if self.captures.len() != captures_len {
+            return Err(VerifyError::new(alloc::format!(
+                "closure expects {} capture(s), but runtime closure holds {}",
+                self.captures.len(),
+                captures_len
+            )));
+        }
+        self.verify_graph(false, Some(known_verified))
+            .map_err(VerifyError::new)
     }
 
     /// Verifies a standalone callable [`Closure`](crate::closure::Closure)'s
@@ -192,7 +222,11 @@ impl Lambda {
         self.verify_callable_detailed(captures_len)
     }
 
-    fn verify_graph(&self, root_is_script: bool) -> Result<usize, String> {
+    fn verify_graph(
+        &self,
+        root_is_script: bool,
+        known_verified: Option<&alloc::collections::BTreeSet<usize>>,
+    ) -> Result<usize, String> {
         use alloc::collections::BTreeSet;
         type ParentShape = Option<(usize, usize)>;
         type WorkItem = (Arc<Lambda>, bool, ParentShape);
@@ -212,7 +246,13 @@ impl Lambda {
         }
 
         while let Some((frame, is_root, parent)) = worklist.pop() {
-            let key = (Arc::as_ptr(&frame) as usize, is_root, parent);
+            let ptr = Arc::as_ptr(&frame) as usize;
+            if let Some(known) = known_verified {
+                if !is_root && frame.captures.is_empty() && known.contains(&ptr) {
+                    continue;
+                }
+            }
+            let key = (ptr, is_root, parent);
             if !seen.insert(key) {
                 continue;
             }
@@ -238,8 +278,14 @@ impl Lambda {
         is_root: bool,
         parent: Option<(usize, usize)>,
     ) -> Result<FrameVerifyResult, String> {
-        use alloc::collections::{BTreeMap, BTreeSet};
+        use alloc::collections::BTreeSet;
 
+        if self.code.len() >= u32::MAX as usize {
+            return Err(alloc::format!(
+                "lambda bytecode length {} exceeds maximum verifier limit",
+                self.code.len()
+            ));
+        }
         if self.decls > MAX_LAMBDA_DECLS {
             return Err(alloc::format!(
                 "lambda declares {} local slots, exceeding maximum {}",
@@ -304,10 +350,11 @@ impl Lambda {
         }
 
         // Pass 1: Decode every instruction via the single-source decoder,
-        // verify operand bounds, record valid instruction boundaries, and
-        // collect CFG edges.
+        // verify operand bounds, record valid instruction boundaries in a flat
+        // pc-indexed table, and collect CFG edges.
         #[derive(Clone, Copy)]
         struct DecodedOp {
+            pc: usize,
             opcode: Opcode,
             next_pc: usize,
             op1: usize,
@@ -315,8 +362,10 @@ impl Lambda {
             jump_target: Option<usize>,
         }
 
-        let mut decoded: BTreeMap<usize, DecodedOp> = BTreeMap::new();
-        let mut valid_offsets: BTreeSet<usize> = BTreeSet::new();
+        const INVALID_INSTR: u32 = u32::MAX;
+        let code_len = self.code.len();
+        let mut pc_to_instr: Vec<u32> = alloc::vec![INVALID_INSTR; code_len + 1];
+        let mut instrs: Vec<DecodedOp> = Vec::with_capacity((code_len / 2).max(4));
         let mut jump_targets: Vec<(usize, usize)> = Vec::new();
         let mut closure_children: Vec<usize> = Vec::new();
 
@@ -383,9 +432,10 @@ impl Lambda {
         };
 
         let mut index = 0usize;
-        while index < self.code.len() {
+        while index < code_len {
             let op_pc = index;
-            valid_offsets.insert(op_pc);
+            let instr_idx = instrs.len() as u32;
+            pc_to_instr[op_pc] = instr_idx;
             let Some((opcode, next_pc)) = self.decode_instr_at(op_pc) else {
                 return Err(alloc::format!(
                     "invalid or truncated instruction (byte {}) at pc {}",
@@ -540,7 +590,7 @@ impl Lambda {
                     op1 = slot;
                     op2 = key_con;
                 }
-                Opcode::LoadAdd | Opcode::LoadSub => {
+                Opcode::LoadAdd | Opcode::LoadSub | Opcode::MoveAdd | Opcode::MoveSub => {
                     let a = read_u16(op_pc + 1, opcode, op_pc)?;
                     let b = read_u16(op_pc + 3, opcode, op_pc)?;
                     check_local(a, opcode, op_pc)?;
@@ -559,7 +609,7 @@ impl Lambda {
                     op1 = local;
                     op2 = con;
                 }
-                Opcode::LoadField => {
+                Opcode::LoadField | Opcode::TakeField => {
                     let local = read_u16(op_pc + 1, opcode, op_pc)?;
                     let key_con = read_u16(op_pc + 3, opcode, op_pc)?;
                     check_local(local, opcode, op_pc)?;
@@ -584,7 +634,7 @@ impl Lambda {
                     op1 = local;
                     jump_target = Some(target);
                 }
-                Opcode::LoadFieldAt => {
+                Opcode::LoadFieldAt | Opcode::TakeFieldAt => {
                     let local = read_u16(op_pc + 1, opcode, op_pc)?;
                     let slot = read_u16(op_pc + 3, opcode, op_pc)?;
                     let key_con = read_u16(op_pc + 5, opcode, op_pc)?;
@@ -643,23 +693,20 @@ impl Lambda {
                 }
             }
 
-            decoded.insert(
-                op_pc,
-                DecodedOp {
-                    opcode,
-                    next_pc,
-                    op1,
-                    op2,
-                    jump_target,
-                },
-            );
+            instrs.push(DecodedOp {
+                pc: op_pc,
+                opcode,
+                next_pc,
+                op1,
+                op2,
+                jump_target,
+            });
             index = next_pc;
         }
 
         // Every jump target must land on a real instruction boundary (or EOF for root).
-        valid_offsets.insert(self.code.len());
         for (src_pc, target) in jump_targets {
-            if !valid_offsets.contains(&target) {
+            if target != code_len && pc_to_instr[target] == INVALID_INSTR {
                 return Err(alloc::format!(
                     "jump at pc {} targets mid-instruction offset {}",
                     src_pc, target
@@ -667,31 +714,33 @@ impl Lambda {
             }
         }
 
-        // Pass 2: Abstract-interpreting CFG stack-height verification.
-        let mut heights: BTreeMap<usize, usize> = BTreeMap::new();
+        // Pass 2: Abstract-interpreting CFG stack-height verification using
+        // flat instruction-indexed arrays (O(1) lookup, zero tree allocations).
+        const UNVISITED: usize = usize::MAX;
+        let mut heights: Vec<usize> = alloc::vec![UNVISITED; instrs.len()];
         let mut worklist: Vec<usize> = Vec::new();
         let entry_height = if is_root { 0 } else { self.arity as usize };
         let mut max_height = entry_height;
 
-        if self.code.is_empty() {
+        if instrs.is_empty() {
             if !is_root {
                 return Err(String::from("callable lambda cannot have empty bytecode"));
             }
         } else {
-            heights.insert(0, entry_height);
+            heights[0] = entry_height;
             worklist.push(0);
         }
 
         let push_edge = |target: usize,
                              next_h: usize,
-                             heights: &mut BTreeMap<usize, usize>,
+                             heights: &mut [usize],
                              worklist: &mut Vec<usize>,
                              max_h: &mut usize|
          -> Result<(), String> {
             if next_h > *max_h {
                 *max_h = next_h;
             }
-            if target == self.code.len() {
+            if target == code_len {
                 if !is_root {
                     return Err(alloc::format!(
                         "callable lambda falls off EOF without Opcode::Return (stack height {})",
@@ -706,25 +755,33 @@ impl Lambda {
                 }
                 return Ok(());
             }
-            match heights.get(&target) {
-                Some(&prev) if prev != next_h => Err(alloc::format!(
+            let target_idx = pc_to_instr[target];
+            if target_idx == INVALID_INSTR {
+                return Err(alloc::format!(
+                    "missing decoded instruction at pc {}",
+                    target
+                ));
+            }
+            let idx = target_idx as usize;
+            let prev = heights[idx];
+            if prev == UNVISITED {
+                heights[idx] = next_h;
+                worklist.push(idx);
+                Ok(())
+            } else if prev != next_h {
+                Err(alloc::format!(
                     "stack height mismatch at pc {}: incoming {} vs recorded {}",
                     target, next_h, prev
-                )),
-                Some(_) => Ok(()),
-                None => {
-                    heights.insert(target, next_h);
-                    worklist.push(target);
-                    Ok(())
-                }
+                ))
+            } else {
+                Ok(())
             }
         };
 
-        while let Some(pc) = worklist.pop() {
-            let h = heights[&pc];
-            let Some(&op) = decoded.get(&pc) else {
-                return Err(alloc::format!("missing decoded instruction at pc {}", pc));
-            };
+        while let Some(idx) = worklist.pop() {
+            let h = heights[idx];
+            let op = instrs[idx];
+            let pc = op.pc;
 
             let underflow = |need: usize| {
                 Err(alloc::format!(
@@ -757,12 +814,16 @@ impl Lambda {
                 | Opcode::Closure
                 | Opcode::LoadAdd
                 | Opcode::LoadSub
+                | Opcode::MoveAdd
+                | Opcode::MoveSub
                 | Opcode::LoadAddCon
                 | Opcode::LoadSubCon
                 | Opcode::MoveAddCon
                 | Opcode::MoveSubCon
                 | Opcode::LoadField
-                | Opcode::LoadFieldAt => {
+                | Opcode::TakeField
+                | Opcode::LoadFieldAt
+                | Opcode::TakeFieldAt => {
                     push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // +1 (requires 1 peek)
@@ -1132,11 +1193,12 @@ impl Lambda {
         // Pass 3: Collect every child Lambda (direct `Closure` children AND
         // recursively any `Data::Lambda` / `Data::Closure` embedded inside
         // compound constants or captured cells) for iterative verification.
-        let mut verified_consts: BTreeSet<usize> = BTreeSet::new();
+        let mut verified_consts: Vec<bool> = alloc::vec![false; self.constants.len()];
         let mut closure_lambdas: Vec<Arc<Lambda>> = Vec::new();
         let mut standalone_lambdas: Vec<Arc<Lambda>> = Vec::new();
         for c_idx in closure_children {
-            if verified_consts.insert(c_idx) {
+            if !verified_consts[c_idx] {
+                verified_consts[c_idx] = true;
                 if let Some(Data::Lambda(inner)) = self.constants.get(c_idx) {
                     closure_lambdas.push(Arc::clone(inner));
                 }
@@ -1144,8 +1206,42 @@ impl Lambda {
         }
         let mut scan_stack: Vec<Data> = Vec::new();
         for (c_idx, constant) in self.constants.iter().enumerate() {
-            if !verified_consts.contains(&c_idx) {
-                scan_stack.push(constant.clone());
+            if verified_consts[c_idx] {
+                continue;
+            }
+            match constant {
+                // Fast-path inline check for reserved EffectIds without pushing to `scan_stack`.
+                Data::Effect(eff) => {
+                    let id = eff.0;
+                    let name = eff.1.as_str();
+                    if id.raw() < 100 {
+                        let valid_reserved = (id == crate::effect::CONDITION_EFFECT_ID
+                            && name == "Condition")
+                            || (id == crate::effect::WARNING_EFFECT_ID && name == "Warning")
+                            || crate::effect::builtin_std_effect_id(name) == Some(id);
+                        if !valid_reserved {
+                            return Err(alloc::format!(
+                                "invalid reserved EffectId {} for effect `{}` in constant pool",
+                                id.raw(),
+                                name
+                            ));
+                        }
+                    }
+                }
+                // Compound / callable constants require deep recursive scanning.
+                Data::Lambda(_)
+                | Data::Closure(_)
+                | Data::List(_)
+                | Data::Tuple(_)
+                | Data::Record(_)
+                | Data::Map(_)
+                | Data::Set(_)
+                | Data::Label(_)
+                | Data::PartialBuiltin(_) => {
+                    scan_stack.push(constant.clone());
+                }
+                // Pure primitive/leaf constants cannot contain nested lambdas or closures.
+                _ => {}
             }
         }
         let mut seen_nodes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
@@ -1273,14 +1369,27 @@ impl Lambda {
         Ok((max_height, closure_lambdas, standalone_lambdas))
     }
 
-    /// Returns `true` if this `Lambda` or any nested constant contains a
-    /// reserved built-in `std.*` `Data::Effect` (`EffectId < 100`, excluding
-    /// core `Condition` / `Warning`).
+    /// Returns `true` if this `Lambda` or any nested constant (including
+    /// closure captures and recursive closure groups) contains a reserved
+    /// built-in `std.*` `Data::Effect` (`EffectId < 100`, excluding core
+    /// `Condition` / `Warning`).
     pub fn contains_builtin_std_effect(&self) -> bool {
-        let mut stack: Vec<&Data> = self.constants.iter().collect();
+        enum Work<'a> {
+            Borrowed(&'a Data),
+            Owned(Data),
+        }
+        let mut stack: Vec<Work<'_>> = self.constants.iter().map(Work::Borrowed).collect();
         let mut seen_lambdas: alloc::collections::BTreeSet<usize> =
             alloc::collections::BTreeSet::new();
-        while let Some(d) = stack.pop() {
+        let mut seen_cells: alloc::collections::BTreeSet<u64> =
+            alloc::collections::BTreeSet::new();
+        let mut seen_groups: alloc::collections::BTreeSet<u64> =
+            alloc::collections::BTreeSet::new();
+        while let Some(item) = stack.pop() {
+            let d: &Data = match &item {
+                Work::Borrowed(d) => d,
+                Work::Owned(d) => d,
+            };
             match d {
                 Data::Effect(eff) => {
                     let id = eff.0;
@@ -1293,27 +1402,90 @@ impl Lambda {
                 }
                 Data::Lambda(inner) => {
                     if seen_lambdas.insert(Arc::as_ptr(inner) as usize) {
-                        stack.extend(inner.constants.iter());
+                        for c in &inner.constants {
+                            stack.push(Work::Owned(c.clone()));
+                        }
                     }
                 }
                 Data::Closure(c) => {
                     if seen_lambdas.insert(Arc::as_ptr(&c.lambda) as usize) {
-                        stack.extend(c.lambda.constants.iter());
+                        for con in &c.lambda.constants {
+                            stack.push(Work::Owned(con.clone()));
+                        }
                     }
-                    stack.extend(c.partial_args.iter());
+                    for arg in &c.partial_args {
+                        stack.push(Work::Owned(arg.clone()));
+                    }
+                    for up in &c.captures {
+                        match up {
+                            crate::Upvalue::Strong(cell) => {
+                                if seen_cells.insert(cell.id()) {
+                                    if let Some(v) = crate::sync::lock_unpoisoned(&cell.slot).clone()
+                                    {
+                                        stack.push(Work::Owned(v));
+                                    }
+                                }
+                            }
+                            crate::Upvalue::WeakGroup { group, .. } => {
+                                if let Some(strong) = group.upgrade() {
+                                    if seen_groups.insert(strong.id()) {
+                                        let vals: Vec<Data> =
+                                            crate::sync::lock_unpoisoned(&strong.slots)
+                                                .iter()
+                                                .filter_map(|o| o.clone())
+                                                .collect();
+                                        for v in vals {
+                                            stack.push(Work::Owned(v));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for grp in &c.rec_groups {
+                        if seen_groups.insert(grp.id()) {
+                            let vals: Vec<Data> = crate::sync::lock_unpoisoned(&grp.slots)
+                                .iter()
+                                .filter_map(|o| o.clone())
+                                .collect();
+                            for v in vals {
+                                stack.push(Work::Owned(v));
+                            }
+                        }
+                    }
                 }
-                Data::Tuple(xs) => stack.extend(xs.iter()),
-                Data::List(xs) => stack.extend(xs.iter()),
-                Data::Record(rec) => stack.extend(rec.iter().map(|(_, v)| v)),
+                Data::Tuple(xs) => {
+                    for x in xs.iter() {
+                        stack.push(Work::Owned(x.clone()));
+                    }
+                }
+                Data::List(xs) => {
+                    for x in xs.iter() {
+                        stack.push(Work::Owned(x.clone()));
+                    }
+                }
+                Data::Record(rec) => {
+                    for (_, v) in rec.iter() {
+                        stack.push(Work::Owned(v.clone()));
+                    }
+                }
                 Data::Map(m) => {
                     for (k, v) in m.iter() {
-                        stack.push(k);
-                        stack.push(v);
+                        stack.push(Work::Owned(k.clone()));
+                        stack.push(Work::Owned(v.clone()));
                     }
                 }
-                Data::Set(s) => stack.extend(s.iter()),
-                Data::Label(lbl) => stack.push(&lbl.1),
-                Data::PartialBuiltin(pb) => stack.extend(pb.0.args.iter()),
+                Data::Set(s) => {
+                    for x in s.iter() {
+                        stack.push(Work::Owned(x.clone()));
+                    }
+                }
+                Data::Label(lbl) => stack.push(Work::Owned(lbl.1.clone())),
+                Data::PartialBuiltin(pb) => {
+                    for arg in &pb.0.args {
+                        stack.push(Work::Owned(arg.clone()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1684,11 +1856,14 @@ impl fmt::Display for Lambda {
                 Opcode::FieldAt
                 | Opcode::LoadAdd
                 | Opcode::LoadSub
+                | Opcode::MoveAdd
+                | Opcode::MoveSub
                 | Opcode::LoadAddCon
                 | Opcode::LoadSubCon
                 | Opcode::MoveAddCon
                 | Opcode::MoveSubCon
-                | Opcode::LoadField => {
+                | Opcode::LoadField
+                | Opcode::TakeField => {
                     let (Some(a), Some(b)) =
                         (self.read_u16_at(index + 1), self.read_u16_at(index + 3))
                     else {
@@ -1708,7 +1883,7 @@ impl fmt::Display for Lambda {
                     writeln!(f, "{}\t{}", a, target)?;
                 }
 
-                Opcode::LoadFieldAt => {
+                Opcode::LoadFieldAt | Opcode::TakeFieldAt => {
                     let (Some(local), Some(slot), Some(key_con)) = (
                         self.read_u16_at(index + 1),
                         self.read_u16_at(index + 3),

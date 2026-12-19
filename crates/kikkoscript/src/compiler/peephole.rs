@@ -105,6 +105,8 @@ pub(super) enum IrOp {
     // Vaporization-safe superinstructions
     LoadAdd(u16, u16),
     LoadSub(u16, u16),
+    MoveAdd(u16, u16),
+    MoveSub(u16, u16),
     LoadAddCon(u16, u16),
     LoadSubCon(u16, u16),
     MoveAddCon(u16, u16),
@@ -117,6 +119,8 @@ pub(super) enum IrOp {
     LoadConGeJump(u16, u16, LabelId),
     LoadField(u16, u16),
     LoadFieldAt(u16, u16, u16),
+    TakeField(u16, u16),
+    TakeFieldAt(u16, u16, u16),
 }
 
 impl IrOp {
@@ -185,14 +189,18 @@ impl IrOp {
             | IrOp::FieldAt(_, _)
             | IrOp::LoadAdd(_, _)
             | IrOp::LoadSub(_, _)
+            | IrOp::MoveAdd(_, _)
+            | IrOp::MoveSub(_, _)
             | IrOp::LoadAddCon(_, _)
             | IrOp::LoadSubCon(_, _)
             | IrOp::MoveAddCon(_, _)
             | IrOp::MoveSubCon(_, _)
-            | IrOp::LoadField(_, _) => 5,
+            | IrOp::LoadField(_, _)
+            | IrOp::TakeField(_, _) => 5,
             IrOp::TryTupleLen(_, _)
             | IrOp::LoadJumpIfFalse(_, _)
-            | IrOp::LoadFieldAt(_, _, _) => 7,
+            | IrOp::LoadFieldAt(_, _, _)
+            | IrOp::TakeFieldAt(_, _, _) => 7,
             IrOp::TryListLen(_, _, _) => 8,
             IrOp::LoadConEqJump(_, _, _)
             | IrOp::LoadConLtJump(_, _, _)
@@ -294,6 +302,8 @@ impl CodeBuf {
                 let fused = match (&src[i].op, &src[i + 1].op, &src[i + 2].op) {
                     (IrOp::Load(a), IrOp::Load(b), IrOp::Add) => Some(IrOp::LoadAdd(*a, *b)),
                     (IrOp::Load(a), IrOp::Load(b), IrOp::Sub) => Some(IrOp::LoadSub(*a, *b)),
+                    (IrOp::Move(a), IrOp::Move(b), IrOp::Add) => Some(IrOp::MoveAdd(*a, *b)),
+                    (IrOp::Move(a), IrOp::Move(b), IrOp::Sub) => Some(IrOp::MoveSub(*a, *b)),
                     (IrOp::Load(l), IrOp::Con(c), IrOp::Add) => Some(IrOp::LoadAddCon(*l, *c)),
                     (IrOp::Load(l), IrOp::Con(c), IrOp::Sub) => Some(IrOp::LoadSubCon(*l, *c)),
                     (IrOp::Move(l), IrOp::Con(c), IrOp::Add) => Some(IrOp::MoveAddCon(*l, *c)),
@@ -558,6 +568,16 @@ impl CodeBuf {
                     lambda.emit_u16(a);
                     lambda.emit_u16(b);
                 }
+                IrOp::MoveAdd(a, b) => {
+                    lambda.emit(Opcode::MoveAdd);
+                    lambda.emit_u16(a);
+                    lambda.emit_u16(b);
+                }
+                IrOp::MoveSub(a, b) => {
+                    lambda.emit(Opcode::MoveSub);
+                    lambda.emit_u16(a);
+                    lambda.emit_u16(b);
+                }
                 IrOp::LoadAddCon(l, c) => {
                     lambda.emit(Opcode::LoadAddCon);
                     lambda.emit_u16(l);
@@ -620,6 +640,17 @@ impl CodeBuf {
                 }
                 IrOp::LoadFieldAt(l, s, k) => {
                     lambda.emit(Opcode::LoadFieldAt);
+                    lambda.emit_u16(l);
+                    lambda.emit_u16(s);
+                    lambda.emit_u16(k);
+                }
+                IrOp::TakeField(l, k) => {
+                    lambda.emit(Opcode::TakeField);
+                    lambda.emit_u16(l);
+                    lambda.emit_u16(k);
+                }
+                IrOp::TakeFieldAt(l, s, k) => {
+                    lambda.emit(Opcode::TakeFieldAt);
                     lambda.emit_u16(l);
                     lambda.emit_u16(s);
                     lambda.emit_u16(k);

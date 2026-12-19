@@ -2282,12 +2282,13 @@ is-err (tcp-open "127.0.0.1" {})
 fn wave_4_vm_perf_json_concurrency_par_and_supervisor_regressions() {
     use kikkoscript::{compile_with_prelude, Session};
 
-    // 1. Static TailCall / CallSelf / TailCallSelf emission & CFG verifier hardening.
+    // 1. Static TailCall / CallSelf / TailCallSelf / TailCallSelfN emission & CFG verifier hardening.
     let compiled = compile_with_prelude(Source::source(
         r#"
 fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+count-down = n -> if n <= 0 then 0 else count-down (n - 1)
 sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
-(fib 10, sum-down (5000, 0))
+(fib 10, count-down 100, sum-down (5000, 0))
 "#,
     ))
     .expect("compile self-recursive functions");
@@ -2297,7 +2298,11 @@ sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
     );
     assert!(
         compiled.lambda.count_opcode(Opcode::TailCallSelf) >= 1,
-        "tail self-recursion must emit Opcode::TailCallSelf"
+        "unary tail self-recursion must emit Opcode::TailCallSelf"
+    );
+    assert!(
+        compiled.lambda.count_opcode(Opcode::TailCallSelfN) >= 1,
+        "tuple-parameter tail self-recursion must emit flattened Opcode::TailCallSelfN"
     );
     let val: (i64, i64) = Host::new()
         .eval_str_as(

@@ -165,25 +165,38 @@ impl<'a> Host<'a> {
     }
 
     pub(super) fn build_fiber(&self, closure: Closure, pass_globals: bool) -> Result<Fiber, HostError> {
-        if let Err(err) = closure.lambda.verify_detailed() {
-            return Err(HostError::Runtime(Trace::error(
-                "Bytecode",
-                err.message(),
-                vec![],
-            )));
-        }
-        if !self.compile.use_prelude
-            && (closure.lambda.contains_builtin_std_effect()
-                || ((!closure.captures.is_empty()
-                    || !closure.partial_args.is_empty()
-                    || !closure.rec_groups.is_empty())
-                    && data_contains_builtin_std_effect(&Data::Closure(Box::new(closure.clone())))))
-        {
-            return Err(HostError::Runtime(Trace::error(
-                "Security",
-                "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
-                vec![],
-            )));
+        self.build_fiber_inner(closure, pass_globals, false)
+    }
+
+    pub(super) fn build_fiber_inner(
+        &self,
+        closure: Closure,
+        pass_globals: bool,
+        preverified_root: bool,
+    ) -> Result<Fiber, HostError> {
+        if !preverified_root {
+            if let Err(err) = closure.lambda.verify_detailed() {
+                return Err(HostError::Runtime(Trace::error(
+                    "Bytecode",
+                    err.message(),
+                    vec![],
+                )));
+            }
+            if !self.compile.use_prelude
+                && (closure.lambda.contains_builtin_std_effect()
+                    || ((!closure.captures.is_empty()
+                        || !closure.partial_args.is_empty()
+                        || !closure.rec_groups.is_empty())
+                        && data_contains_builtin_std_effect(&Data::Closure(Box::new(
+                            closure.clone(),
+                        )))))
+            {
+                return Err(HostError::Runtime(Trace::error(
+                    "Security",
+                    "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
+                    vec![],
+                )));
+            }
         }
         let mut remaining_steps = self.sandbox.step_budget;
         let mut remaining_mem = self.sandbox.memory_budget;
@@ -266,10 +279,7 @@ impl<'a> Host<'a> {
         if let Some(inferred) = inferred {
             self.verify_strict_effects(&inferred, &source)?;
         }
-        Ok(HostBytecode {
-            lambda,
-            expected_globals: names,
-        })
+        Ok(HostBytecode::from_verified(lambda, names))
     }
 
     /// Statically type-checks a [`Source`] against this host's prelude,
@@ -342,10 +352,7 @@ impl<'a> Host<'a> {
         if let Some(inferred) = inferred {
             self.verify_strict_effects(&inferred, module.source())?;
         }
-        Ok(HostBytecode {
-            lambda,
-            expected_globals: names,
-        })
+        Ok(HostBytecode::from_verified(lambda, names))
     }
 
     /// Compiles a multi-file [`Module`] tree according to this host's prelude,
@@ -362,7 +369,7 @@ impl<'a> Host<'a> {
                 actual,
             ));
         }
-        if !self.compile.use_prelude && bytecode.lambda.contains_builtin_std_effect() {
+        if !self.compile.use_prelude && bytecode.has_builtin_std_effect {
             return Err(HostError::Runtime(Trace::error(
                 "Security",
                 "Bytecode containing reserved built-in std.* EffectIds cannot run when prelude is disabled",
@@ -377,7 +384,8 @@ impl<'a> Host<'a> {
     /// match the globals the bytecode was compiled against.
     pub fn run_bytecode(&mut self, bytecode: HostBytecode) -> Result<Data, HostError> {
         let closure = self.validate_bytecode(bytecode)?;
-        self.run_closure(closure)
+        let fiber = self.build_fiber_inner(closure, true, true)?;
+        self.run_fiber_inner(fiber, None)
     }
 
     /// Executes pre-compiled immutable [`HostBytecode`] while recording every
@@ -389,7 +397,10 @@ impl<'a> Host<'a> {
         bytecode: HostBytecode,
     ) -> Result<(Data, EffectTrace), HostError> {
         let closure = self.validate_bytecode(bytecode)?;
-        self.run_closure_recorded(closure)
+        let mut trace = EffectTrace::default();
+        let fiber = self.build_fiber_inner(closure, true, true)?;
+        let val = self.run_fiber_inner(fiber, Some(&mut trace))?;
+        Ok((val, trace))
     }
 
     /// Typed convenience wrapper over [`Host::run_bytecode_recorded`] that

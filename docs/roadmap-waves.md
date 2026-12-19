@@ -4,11 +4,11 @@
 > standing invariants, and `/compact`-driven development loop protocol for
 > KikkoScript (`kk`, `kikkoscript`, `kikkoscript-common`, `kikkoscript-derive`).
 >
-> **Status Snapshot (refreshed after Wave 9)**:
+> **Status Snapshot (refreshed after Wave 10)**:
 > - **Group A (Waves 1–6)**: **Complete** (`234c6a0`, `476ccf1`, `a26f63b`, `5fc908c`, `a6fafec`, `136306d`, plus follow-ups `4e4f897` and `4934868`).
-> - **Group B Progress**: **Waves 7–9 Complete** (Wave 7 `059297e`: Real-World Downstream Dogfooding & FFI Friction; Wave 8 `058d61f`: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp`, `kk doc`, editor grammar lockstep; Wave 9: 10 fuzz targets with 92 refreshed Wave 1–8 seeds, 4 differential fuzzing oracles + offline CI mirrors, 302.4M+ cumulative clean post-fix release soak executions catching & fixing 9 real bugs including separate-compilation `resolve_scheme_for_export`, and dual independent Security & Infrastructure + Rust FOSS Critic re-audit panels both closing at `VERDICT: PASS (0C/0H/0M/0L)`).
-> - **Active Frontier**: **Group B — Wave 10** (Profile-Guided VM, Compiler & Startup Optimization), followed by Group C (optional Wave 11 + Wave 12 Release Engineering).
-> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 312 core integration + 65 core unit (57 `no_std`) + 24 CLI integration + 59 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
+> - **Group B (Waves 7–10)**: **Complete** (Wave 7 `059297e`: Real-World Downstream Dogfooding & FFI Friction; Wave 8 `058d61f`: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp`, `kk doc`, editor grammar lockstep; Wave 9 `b44b882`: 10 fuzz targets with 92 refreshed seeds, 4 differential fuzzing oracles, 302.4M+ soak executions, and dual adversarial `PASS`; Wave 10: flamegraph- and `vm_bench.rs`-driven optimization delivering 1.13x–18.7x speedups across every benchmark, 5.00x faster `vm_tco_sum_50k`, 2.06x faster `vm_fib_24`, 18.7x faster `prelude_warm_compile`, 6.53x faster `prelude_warm_typecheck`, 1.45x–2.66x faster cold prelude startup, O(N^2) -> O(N) cross-construct & inter-procedural Vaporization across `match`/`RecordUpdate`/`on-raise`/`on-effect`/`on-restart`, 402x smaller self-contained `.kkb` + 7.3% smaller stripped `kk` binary via `lto = "fat"`, documented type-specialized opcode and HAMT/RRB evaluations, and Round 2 adversarial audit `VERDICT: PASS (0C/0H/0M/0L)`).
+> - **Active Frontier**: **Group C** — opt-in gate on optional Wave 11 items, then **Wave 12 Release Engineering**.
+> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 315 core integration + 65 core unit (57 `no_std`) + 24 CLI integration + 59 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
 
 ---
 
@@ -161,12 +161,13 @@ Execute Waves 7–10 one wave per `/compact` batch; re-run targeted passes until
   - Executed dual independent Security & Infrastructure (3 rounds: `1C/2H/5M/2L` -> `0C/0H/1M/1L` -> `PASS`) and Rust FOSS Critic (3 rounds: `6C/5H/6M/2L` -> `5C/1H/3M/0L` -> `PASS`) re-audit panels covering Waves 1–8 + Wave 9; both independently returned `VERDICT: PASS (0C/0H/0M/0L)` with all remediations and regressions logged in [`docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md`](./logs/2026-12-18-wave9-fuzzing-and-reaudit.md).
 
 ### Wave 10 (Circular Loop) — Profile-Guided VM, Compiler & Startup Optimization
-- [ ] **Strictly flamegraph- and `crates/kikkoscript/benches/vm_bench.rs`-driven** (capture before/after benchmarks; keep only verified wins):
-  - Faster cold `PreludeSnapshot` startup
-  - Optional type-specialized numeric opcodes (`AddInt`, `LessInt`)
-  - Inter-procedural `Opcode::Move` (`sink`) Vaporization
-  - `kk build` release binary footprint audit
-  - Evaluate HAMT / RRB-vectors only if multi-version shared-collection benchmarks prove `Arc::make_mut` insufficient
+- [x] **Strictly flamegraph- and `crates/kikkoscript/benches/vm_bench.rs`-driven** (full before/after tables, profiles, and audit record in [`docs/logs/2026-12-19-wave10-profile-guided-optimization.md`](./logs/2026-12-19-wave10-profile-guided-optimization.md)):
+  - **Faster cold `PreludeSnapshot` startup & warm compilation**: Eliminated recursive `TokenTree::clone()` in `Expander`, flattened `Lambda::verify_single_frame` to dense `Vec` tables, cached immutable `HostBytecode` verification (`std_json_roundtrip_50x` 6.20x faster), added selective `ExternalDep.needed_value_names` + `build_record_ty = false` (`prelude_warm_typecheck` 6.53x faster, `prelude_warm_compile` 18.7x faster), pruned unused pure prelude deps (`hello.kkb` 115,576 B -> 287 B, 402x smaller), and split `PreludeSnapshot` into two-stage lazy interface vs. codegen (`prelude_cold_typecheck` 21.7 ms -> 8.17–15.0 ms).
+  - **VM hot loop & optional type-specialized numeric opcodes**: Shipped `Suspend::closure: Option<Closure>`, 8-byte `StepStop`, static `CmpOp`, single-fetch `step_byte`, `return_frame_fast`, zero-pop in-place `TailCallSelf`/`TailCallSelfN`, flat-drop `ListSlice`/`SharedTuple`, Tier-1 self-recursive tuple-parameter worker-wrapper flattening, and `MoveAdd`/`MoveSub` superinstructions (`vm_tco_sum_50k` 5.00x faster, `vm_fib_24` 2.06x faster, `fbip_cow_list_push_5k_unique` 3.56x faster). Flamegraph-evaluated separate `AddInt`/`LessInt` opcodes and deliberately declined them because numeric ops are < 3% of `vm_fib_24` and untrusted `.kkb` v2 runtime tag checks already match the integer fast path.
+  - **Cross-construct & inter-procedural `Opcode::Move` (`sink`) Vaporization**: Closed all three `O(N^2)` seams across failed `match`/`handle`/`restart` arm bindings (zero-opcode clearing of non-captured arm locals), dead-base `RecordUpdate` field reads (`TakeField`/`TakeFieldAt` + `RecordData::insert_str`), and strictly one-shot `ScopedHandle`/`ScopedRestart` body captures (zero-opcode by-move `partial_args` promotion), verified strictly O(N) across N = 5,000..20,000 and in `fbip_cross_construct_2k` (`1,714.6 us`).
+  - **`kk build` release binary footprint audit**: Reduced `target/release/kk` from 7.15 MiB -> 6.63 MiB (-544 KB / -7.3% with `lto = "fat"`), `hello.kkb` 402x, `hello.rs` 231x (730,925 B -> 3,161 B), and `hello_emit` from 2.00 MiB -> 1.82 MiB (-9.4%, zero compiler code linked).
+  - **HAMT / RRB-vector evaluation**: Measured `shared_map_10_branches_2k` (`1,578.6 us`) alongside unique-owner FBIP benchmarks and retained `Arc::make_mut` + `ListSlice` + `BTreeMap`/`BTreeSet` for deterministic ordering, O(1) slicing, and zero hash-DoS surface.
+  - **Independent adversarial audit**: Remediated 1C/1H/1L from Round 1 (`ModuleCache` verification provenance + `Data::Closure` `contains_builtin_std_effect` traversal, `setup_scope_recursion` `pre_assigned` seeding for moved `mut` captures, and broken doc link) with dedicated regression tests, closing Round 2 at `VERDICT: PASS (0C/0H/0M/0L)`.
 
 ---
 
@@ -196,10 +197,10 @@ Execute remaining waves in bounded single-wave batches separated by `/compact` s
    - [x] Batch 2: Wave 2 (`476ccf1`) + Wave 3 (`a26f63b`)
    - [x] Batch 3: Gate 4a + Wave 4 (`5fc908c`) + Wave 5 (`a6fafec`)
    - [x] Batch 4: Gate 6a + Wave 6 Gate 6b (`136306d`, `4e4f897`, `4934868`)
-2. **Completed — Batch 5 (Wave 7), Batch 6 (Wave 8) & Batch 7 (Wave 9)**:
+2. **Completed — Group B (Batches 5–8: Waves 7–10)**:
    - [x] Batch 5: Wave 7 (`059297e` — Real-World Downstream Dogfooding & FFI Friction — 4 consumer workloads, standalone `examples/rust-adapter/`, 9 root-cause seams fixed, Gate 6a watchlist decided, 4-round adversarial audit `PASS`).
    - [x] Batch 6: Wave 8 (`058d61f` — 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib rendering, editor grammar lockstep, 4-round adversarial audit `PASS`).
-   - [x] Batch 7: Wave 9 (10 fuzz targets with 92 refreshed seeds, 4 differential oracles + CI mirrors, 302.4M+ clean post-fix release soak executions catching 9 real bugs, dual independent Security & Infrastructure + Rust FOSS Critic re-audit panels both closing at `VERDICT: PASS (0C/0H/0M/0L)`).
-3. **Next — Batch 8 (Wave 10)**: `/compact` -> `/goal Wave 10` (Flamegraph & `vm_bench.rs`-driven optimization). Tick checkboxes, commit locally.
-5. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.
-6. **Batch 9 (Wave 11 decision + Wave 12 Release)**: `/compact` -> quick opt-in/defer decision on Wave 11 items -> `/goal Wave 12` (Release Engineering).
+   - [x] Batch 7: Wave 9 (`b44b882` — 10 fuzz targets with 92 refreshed seeds, 4 differential oracles + CI mirrors, 302.4M+ clean post-fix release soak executions catching 9 real bugs, dual independent Security & Infrastructure + Rust FOSS Critic re-audit panels both closing at `VERDICT: PASS (0C/0H/0M/0L)`).
+   - [x] Batch 8: Wave 10 (Flamegraph- & `vm_bench.rs`-driven optimization: 1.13x–18.7x speedups across all benchmarks, 5.00x `vm_tco_sum_50k`, 2.06x `vm_fib_24`, two-stage lazy `PreludeSnapshot`, cross-construct/inter-procedural Vaporization O(N^2)->O(N), 402x smaller self-contained `.kkb` + 7.3% smaller `kk`, documented numeric opcode & HAMT/RRB evaluations, Round 2 adversarial audit `VERDICT: PASS (0C/0H/0M/0L)`).
+3. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.
+4. **Next — Batch 9 (Wave 11 decision + Wave 12 Release)**: `/compact` -> quick opt-in/defer decision on Wave 11 items -> `/goal Wave 12` (Release Engineering).

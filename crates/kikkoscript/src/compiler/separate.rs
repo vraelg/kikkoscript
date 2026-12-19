@@ -85,6 +85,10 @@ pub(crate) enum LinkNode {
     InitModule {
         lambda: Arc<Lambda>,
         arg_locals: Vec<u16>,
+        /// `true` strictly when `lambda` was produced internally by the
+        /// compiler (or retrieved from a compiler-verified `ModuleCache` entry)
+        /// and already passed `verify_callable_detailed(0)`.
+        preverified: bool,
     },
     /// Assembles a `Data::Record` from projections out of previously computed
     /// local slots (used to construct the `std` root record from the exact set
@@ -213,11 +217,19 @@ fn build_wrapped_ast<'a>(
 
                 // Always register compile-time open metadata (types, ADT ctors,
                 // effects, aliases, traits) even when zero runtime values are needed.
+                let user_mentioned_param = symbols.contains_key(&dep.param_name);
+                let needed_value_names = if !user_mentioned_param && dep.interface.nested.is_empty()
+                {
+                    Some(needed_fields.iter().cloned().collect())
+                } else {
+                    None
+                };
                 external_deps.push(ExternalDep {
                     param_name: dep.param_name.clone(),
                     interface: dep.interface,
                     open_top_level: true,
                     is_std_root: false,
+                    needed_value_names,
                 });
 
                 // Also require runtime param if this dep (or any nested
@@ -261,6 +273,7 @@ fn build_wrapped_ast<'a>(
                     interface: dep.interface,
                     open_top_level: true,
                     is_std_root: false,
+                    needed_value_names: None,
                 });
                 let param_sym = intern_sym(symbols, &dep.param_name);
                 active_dep_indices.push(idx);
@@ -289,6 +302,7 @@ fn build_wrapped_ast<'a>(
                     interface: dep.interface,
                     open_top_level: true,
                     is_std_root: true,
+                    needed_value_names: None,
                 });
                 let needs_runtime = !host_set.contains("std") && symbols.contains_key("std");
                 if needs_runtime {
@@ -317,6 +331,7 @@ fn build_wrapped_ast<'a>(
                     interface: dep.interface,
                     open_top_level: false,
                     is_std_root: false,
+                    needed_value_names: None,
                 });
             }
         }
@@ -441,12 +456,31 @@ fn unwrap_compiled_closure_lambda(root: &Arc<Lambda>, span: &Span) -> Result<Arc
     ))
 }
 
-/// Compiles a standalone KikkoScript module (such as `prelude.kk`, an individual
-/// `std_*.kk`, or a sibling `.kk` file in a multi-file package) against its
-/// dependencies' [`ModuleInterface`]s into a self-contained [`CompiledModule`].
+/// Front-end output of [`compile_module_unit_front`] holding the extracted
+/// [`ModuleInterface`] plus everything needed by [`finish_compiled_module_codegen`]
+/// to lazily elaborate and compile `init_lambda` only when linked at runtime.
+pub(crate) struct CompiledModuleFront {
+    pub interface: ModuleInterface,
+    pub codegen: CompiledModuleCodegen,
+}
+
+/// Deferred trait-elaboration and bytecode-generation state for a standalone
+/// compiled module unit.
+pub(crate) struct CompiledModuleCodegen {
+    sst: Spanned<SST>,
+    scope: crate::construct::scope::Scope,
+    trait_plan: crate::compiler::unify::TraitPlan,
+    float_spans: HashSet<crate::common::SpanKey>,
+    next_sym: usize,
+    parsed_span: Span,
+}
+
+/// Runs the front-end pipeline (lex, read, expand, parse, desugar, hoist, and
+/// typecheck + interface extraction) for a standalone KikkoScript module
+/// without running trait elaboration, bytecode generation, or CFG verification.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_module_unit(
+pub(crate) fn compile_module_unit_front(
     source: Arc<Source>,
     canonical_name: &str,
     as_file_module: bool,
@@ -455,7 +489,7 @@ pub(crate) fn compile_module_unit(
     inherited_macros: &MacroModule,
     deps: &[DepInput<'_>],
     pre_read_tree: Option<Spanned<TokenTree>>,
-) -> Result<CompiledModule, Syntax> {
+) -> Result<CompiledModuleFront, Syntax> {
     let dep_ids: Vec<(&str, ModuleId)> = deps
         .iter()
         .map(|d| (d.param_name.as_str(), d.interface.id))
@@ -532,10 +566,43 @@ pub(crate) fn compile_module_unit(
         },
     )?;
 
-    let field_slots = Arc::new(check_out.trait_plan.field_slots.clone());
-    let mut next_sym = check_out.next_synthetic_sym;
-    let (sst, scope) = if !check_out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-        elaborate::elaborate_traits(sst, scope, &check_out.trait_plan, &mut next_sym)
+    let interface = check_out.module_interface.ok_or_else(|| {
+        Syntax::error(
+            "Internal compiler error: module unit did not produce a ModuleInterface",
+            &parsed_span,
+        )
+    })?;
+
+    Ok(CompiledModuleFront {
+        interface,
+        codegen: CompiledModuleCodegen {
+            sst,
+            scope,
+            trait_plan: check_out.trait_plan,
+            float_spans: check_out.float_spans,
+            next_sym: check_out.next_synthetic_sym,
+            parsed_span,
+        },
+    })
+}
+
+/// Finishes trait elaboration, bytecode compilation, and CFG verification for a
+/// [`CompiledModuleCodegen`] produced by [`compile_module_unit_front`].
+#[inline(never)]
+pub(crate) fn finish_compiled_module_codegen(
+    codegen: CompiledModuleCodegen,
+) -> Result<Arc<Lambda>, Syntax> {
+    let CompiledModuleCodegen {
+        sst,
+        scope,
+        trait_plan,
+        float_spans,
+        mut next_sym,
+        parsed_span,
+    } = codegen;
+    let field_slots = Arc::new(trait_plan.field_slots.clone());
+    let (sst, scope) = if !trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
+        elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym)
     } else {
         (sst, scope)
     };
@@ -543,7 +610,7 @@ pub(crate) fn compile_module_unit(
     let compiled_root = Compiler::compile_with_hints(
         sst,
         scope,
-        Arc::new(check_out.float_spans),
+        Arc::new(float_spans),
         field_slots,
     )?;
     let init_lambda = unwrap_compiled_closure_lambda(&compiled_root, &parsed_span)?;
@@ -553,16 +620,37 @@ pub(crate) fn compile_module_unit(
             &parsed_span,
         ));
     }
+    Ok(init_lambda)
+}
 
-    let interface = check_out.module_interface.ok_or_else(|| {
-        Syntax::error(
-            "Internal compiler error: module unit did not produce a ModuleInterface",
-            &parsed_span,
-        )
-    })?;
-
+/// Compiles a standalone KikkoScript module (such as `prelude.kk`, an individual
+/// `std_*.kk`, or a sibling `.kk` file in a multi-file package) against its
+/// dependencies' [`ModuleInterface`]s into a self-contained [`CompiledModule`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_unit(
+    source: Arc<Source>,
+    canonical_name: &str,
+    as_file_module: bool,
+    allow_user_macros: bool,
+    is_builtin_std: bool,
+    inherited_macros: &MacroModule,
+    deps: &[DepInput<'_>],
+    pre_read_tree: Option<Spanned<TokenTree>>,
+) -> Result<CompiledModule, Syntax> {
+    let front = compile_module_unit_front(
+        source,
+        canonical_name,
+        as_file_module,
+        allow_user_macros,
+        is_builtin_std,
+        inherited_macros,
+        deps,
+        pre_read_tree,
+    )?;
+    let init_lambda = finish_compiled_module_codegen(front.codegen)?;
     Ok(CompiledModule {
-        interface,
+        interface: front.interface,
         init_lambda,
     })
 }
@@ -580,7 +668,29 @@ pub(crate) fn link_module_graph(
     span: &Span,
 ) -> Result<Arc<Lambda>, Syntax> {
     if nodes.is_empty() && entry_dep_locals.is_empty() {
+        if let Err(msg) = entry_lambda.verify_detailed() {
+            return Err(Syntax::error(
+                &format!("Internal verifier failure: {}", msg),
+                span,
+            ));
+        }
         return Ok(entry_lambda);
+    }
+
+    // Only skip re-verification for `LinkNode::InitModule` lambdas carrying
+    // internal compiler verification provenance (`preverified == true`).
+    // Externally injected `ModuleCache::insert` entries always have
+    // `preverified == false` and are verified in full here.
+    let mut known_verified: BTreeSet<usize> = BTreeSet::new();
+    for node in nodes {
+        if let LinkNode::InitModule {
+            lambda,
+            preverified: true,
+            ..
+        } = node
+        {
+            known_verified.insert(Arc::as_ptr(lambda) as usize);
+        }
     }
 
     let entry_inner = unwrap_compiled_closure_lambda(&entry_lambda, span)?;
@@ -605,7 +715,11 @@ pub(crate) fn link_module_graph(
     for (idx, node) in nodes.iter().enumerate() {
         let dest_slot = local_base + idx as u16;
         match node {
-            LinkNode::InitModule { lambda, arg_locals } => {
+            LinkNode::InitModule {
+                lambda,
+                arg_locals,
+                ..
+            } => {
                 emit_arg_from_locals(&mut lam, arg_locals, local_base, span)?;
                 let fn_idx = intern_const_u16(&mut lam, Data::Lambda(Arc::clone(lambda)), span)?;
                 lam.emit(Opcode::Con);
@@ -659,12 +773,13 @@ pub(crate) fn link_module_graph(
         lam.emit(Opcode::Return);
         lam.emit_u16(total_locals);
         let linked_fn = Arc::new(lam);
-        if let Err(msg) = linked_fn.verify_callable_detailed(0) {
+        if let Err(msg) = linked_fn.verify_callable_detailed_skipping(0, &known_verified) {
             return Err(Syntax::error(
                 &format!("Internal linker verifier failure: {}", msg),
                 span,
             ));
         }
+        known_verified.insert(Arc::as_ptr(&linked_fn) as usize);
         // Root boot lambda returning `Data::Lambda(linked_fn)` for `Host::build_fiber`.
         let mut root = Lambda::empty();
         root.arity = 0;
@@ -674,7 +789,7 @@ pub(crate) fn link_module_graph(
         root.emit(Opcode::Con);
         root.emit_u16(idx);
         let root_arc = Arc::new(root);
-        if let Err(msg) = root_arc.verify_detailed() {
+        if let Err(msg) = root_arc.verify_detailed_skipping(&known_verified) {
             return Err(Syntax::error(
                 &format!("Internal root linker verifier failure: {}", msg),
                 span,
@@ -685,7 +800,7 @@ pub(crate) fn link_module_graph(
         // Root lambda (no `Return` / `TailCall` permitted): `Call` + fall off EOF.
         lam.emit(Opcode::Call);
         let root_arc = Arc::new(lam);
-        if let Err(msg) = root_arc.verify_detailed() {
+        if let Err(msg) = root_arc.verify_detailed_skipping(&known_verified) {
             return Err(Syntax::error(
                 &format!("Internal root linker verifier failure: {}", msg),
                 span,
@@ -1336,6 +1451,227 @@ fn intern_const_u16(lam: &mut Lambda, data: Data, span: &Span) -> Result<u16, Sy
 
 type DepLinkBuilder<'a> = &'a dyn Fn(&[usize]) -> Result<(Vec<LinkNode>, Vec<u16>), Syntax>;
 
+fn collect_pat_unique_syms(pat: &Pattern<UniqueSymbol>, out: &mut HashSet<UniqueSymbol>) {
+    match pat {
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+        Pattern::Symbol(s) => {
+            out.insert(*s);
+        }
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+            collect_pat_unique_syms(&inner.item, out);
+        }
+        Pattern::As(alias, inner) => {
+            out.insert(alias.item);
+            collect_pat_unique_syms(&inner.item, out);
+        }
+        Pattern::Tuple(elems) => {
+            for e in elems {
+                collect_pat_unique_syms(&e.item, out);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for h in head {
+                collect_pat_unique_syms(&h.item, out);
+            }
+            if let Some(r) = rest {
+                collect_pat_unique_syms(&r.item, out);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                collect_pat_unique_syms(&p.item, out);
+            }
+        }
+    }
+}
+
+fn sst_references_any_symbol(sst: &SST, targets: &HashSet<UniqueSymbol>) -> bool {
+    match sst {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => sl
+            .scope
+            .nonlocals
+            .as_slice()
+            .iter()
+            .any(|s| targets.contains(s)),
+        SST::ScopedModule(sm) => sm
+            .scope
+            .nonlocals
+            .as_slice()
+            .iter()
+            .any(|s| targets.contains(s)),
+        SST::ScopedHandle(sh) => {
+            sh.body_scope
+                .nonlocals
+                .as_slice()
+                .iter()
+                .any(|s| targets.contains(s))
+                || sh
+                    .dispatch_scope
+                    .nonlocals
+                    .as_slice()
+                    .iter()
+                    .any(|s| targets.contains(s))
+        }
+        SST::ScopedRestart(sr) => {
+            sr.body_scope
+                .nonlocals
+                .as_slice()
+                .iter()
+                .any(|s| targets.contains(s))
+                || sr
+                    .dispatch_scope
+                    .nonlocals
+                    .as_slice()
+                    .iter()
+                    .any(|s| targets.contains(s))
+        }
+        SST::Base(base) => match base {
+            Base::Symbol(s) => targets.contains(s),
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Trait(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => false,
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                    sst_references_any_symbol(&predicate.item, targets)
+                }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => sst_references_any_symbol(&c.predicate.item, targets),
+                _ => false,
+            },
+            Base::Impl(decl) => decl
+                .methods
+                .iter()
+                .any(|(_, _, e)| sst_references_any_symbol(&e.item, targets)),
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                xs.iter().any(|x| sst_references_any_symbol(&x.item, targets))
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => fs
+                .iter()
+                .any(|(_, v)| sst_references_any_symbol(&v.item, targets)),
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                sst_references_any_symbol(&b.item, targets)
+                    || fs
+                        .iter()
+                        .any(|(_, v)| sst_references_any_symbol(&v.item, targets))
+            }
+            Base::Field(r, _)
+            | Base::Module(r, _)
+            | Base::UnaryOp(_, r)
+            | Base::TypeAscribe(r, _)
+            | Base::Raise(r)
+            | Base::Warn(r)
+            | Base::Defer(r)
+            | Base::Assign(_, r)
+            | Base::DeclareMut(_, r)
+            | Base::MutAssign(_, r) => sst_references_any_symbol(&r.item, targets),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                sst_references_any_symbol(&a.item, targets)
+                    || sst_references_any_symbol(&b.item, targets)
+            }
+            Base::If(c, t, e) => {
+                sst_references_any_symbol(&c.item, targets)
+                    || sst_references_any_symbol(&t.item, targets)
+                    || sst_references_any_symbol(&e.item, targets)
+            }
+            Base::Match(s, arms) => {
+                sst_references_any_symbol(&s.item, targets)
+                    || arms.iter().any(|a| {
+                        a.guard
+                            .as_ref()
+                            .is_some_and(|g| sst_references_any_symbol(&g.item, targets))
+                            || sst_references_any_symbol(&a.body.item, targets)
+                    })
+            }
+            Base::Handle { body, arms, .. } => {
+                sst_references_any_symbol(&body.item, targets)
+                    || arms.iter().any(|a| {
+                        matches!(&a.kind, crate::construct::tree::HandleArmKind::Effect(e)
+                            if sst_references_any_symbol(&e.item, targets))
+                            || a.guard
+                                .as_ref()
+                                .is_some_and(|g| sst_references_any_symbol(&g.item, targets))
+                            || sst_references_any_symbol(&a.body.item, targets)
+                    })
+            }
+            Base::Restart { body, arms } => {
+                sst_references_any_symbol(&body.item, targets)
+                    || arms
+                        .iter()
+                        .any(|a| sst_references_any_symbol(&a.body.item, targets))
+            }
+        },
+    }
+}
+
+/// Drops pure-initialization dependency parameters (such as `prelude.kk`) after
+/// trait/contract elaboration when zero runtime bindings, trait dictionaries,
+/// or contract checks from those dependencies are referenced in the final SST.
+///
+/// This keeps self-contained scripts and `.kkb` artifacts free of unused
+/// ~115 KiB prelude payloads and eliminates unnecessary prelude startup cost.
+fn prune_unused_pure_deps(
+    mut sst: Spanned<SST>,
+    mut scope: crate::construct::scope::Scope,
+    active_dep_indices: &mut Vec<usize>,
+    deps: &[DepInput<'_>],
+    has_outer: bool,
+    has_globals: bool,
+) -> (Spanned<SST>, crate::construct::scope::Scope) {
+    if !has_outer || active_dep_indices.is_empty() {
+        return (sst, scope);
+    }
+    if !active_dep_indices
+        .iter()
+        .all(|&i| deps[i].interface.is_pure_init || deps[i].interface.is_builtin_std)
+    {
+        return (sst, scope);
+    }
+    let SST::ScopedLambda(ref mut outer) = sst.item else {
+        return (sst, scope);
+    };
+    let mut dep_syms = HashSet::new();
+    if has_globals {
+        let Pattern::Tuple(ref elems) = outer.arg.item else {
+            return (sst, scope);
+        };
+        if elems.len() != 2 {
+            return (sst, scope);
+        }
+        collect_pat_unique_syms(&elems[0].item, &mut dep_syms);
+    } else {
+        collect_pat_unique_syms(&outer.arg.item, &mut dep_syms);
+    }
+    if dep_syms.is_empty() || sst_references_any_symbol(&outer.body.item, &dep_syms) {
+        return (sst, scope);
+    }
+    active_dep_indices.clear();
+    if has_globals {
+        if let SST::ScopedLambda(ref mut outer) = sst.item {
+            if let Pattern::Tuple(mut elems) =
+                core::mem::replace(&mut outer.arg.item, Pattern::Wildcard)
+            {
+                let globals_pat = elems.pop().expect("checked len == 2");
+                outer.arg = globals_pat;
+            }
+        }
+        (sst, scope)
+    } else {
+        let SST::ScopedLambda(outer) = sst.item else {
+            unreachable!()
+        };
+        scope = outer.scope;
+        (*outer.body, scope)
+    }
+}
+
 /// Compiles or type-checks a user `AST` against pre-compiled [`CompiledModule`]
 /// dependencies (`prelude`, requested `std.*`, optional sibling modules) and
 /// optional host globals.
@@ -1352,8 +1688,15 @@ pub(crate) fn compile_unit_with_deps<'a>(
     run_typecheck: bool,
 ) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
     let user_span = user_ast.span.clone();
-    let (wrapped_ast, active_dep_indices, external_shapes, external_deps, has_outer, rebind_count) =
-        build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
+    let (
+        wrapped_ast,
+        mut active_dep_indices,
+        external_shapes,
+        external_deps,
+        has_outer,
+        rebind_count,
+    ) = build_wrapped_ast(user_ast, &mut symbols, deps, host_global_names, false);
+    let has_globals = !host_global_names.is_empty();
 
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, scope, meta, _) =
@@ -1383,6 +1726,14 @@ pub(crate) fn compile_unit_with_deps<'a>(
         } else {
             (sst, scope)
         };
+        let (sst, scope) = prune_unused_pure_deps(
+            sst,
+            scope,
+            &mut active_dep_indices,
+            deps,
+            has_outer,
+            has_globals,
+        );
         let lam =
             Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
         (lam, Some(out.inferred))
@@ -1407,6 +1758,14 @@ pub(crate) fn compile_unit_with_deps<'a>(
         } else {
             (sst, scope)
         };
+        let (sst, scope) = prune_unused_pure_deps(
+            sst,
+            scope,
+            &mut active_dep_indices,
+            deps,
+            has_outer,
+            has_globals,
+        );
         let lam =
             Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
         (lam, None)
@@ -1426,9 +1785,25 @@ pub(crate) fn compile_unit_with_deps<'a>(
         )
         .map(|o| o.float_spans)
         .unwrap_or_default();
+        let (sst, scope) = prune_unused_pure_deps(
+            sst,
+            scope,
+            &mut active_dep_indices,
+            deps,
+            has_outer,
+            has_globals,
+        );
         let lam = Compiler::compile_with_float_spans(sst, scope, Arc::new(float_spans))?;
         (lam, None)
     } else {
+        let (sst, scope) = prune_unused_pure_deps(
+            sst,
+            scope,
+            &mut active_dep_indices,
+            deps,
+            has_outer,
+            has_globals,
+        );
         (compile_sst(sst, scope)?, None)
     };
 
@@ -1683,9 +2058,20 @@ pub(crate) struct LinkGraphBuilder {
     nodes: Vec<LinkNode>,
     module_slots: HashMap<ModuleId, u16>,
     std_bundle_slot: Option<u16>,
+    /// `Arc::as_ptr(&init_lambda) as usize` set for compiler-verified modules.
+    verified_ptrs: HashSet<usize>,
 }
 
 impl LinkGraphBuilder {
+    pub(crate) fn with_verified_ptrs(verified_ptrs: HashSet<usize>) -> Self {
+        Self {
+            nodes: Vec::new(),
+            module_slots: HashMap::new(),
+            std_bundle_slot: None,
+            verified_ptrs,
+        }
+    }
+
     pub(crate) fn ensure_module(
         &mut self,
         compiled: &CompiledModule,
@@ -1718,9 +2104,13 @@ impl LinkGraphBuilder {
         let slot = u16::try_from(self.nodes.len()).map_err(|_| {
             Syntax::error_no_note("Linked module graph exceeds maximum 65,535 module slots")
         })?;
+        let preverified = self
+            .verified_ptrs
+            .contains(&(Arc::as_ptr(&compiled.init_lambda) as usize));
         self.nodes.push(LinkNode::InitModule {
             lambda: Arc::clone(&compiled.init_lambda),
             arg_locals,
+            preverified,
         });
         self.module_slots.insert(compiled.interface.id, slot);
         Ok(slot)
@@ -1781,8 +2171,10 @@ pub(crate) fn compile_module_tree_separate(
     let _ = extra_fp;
 
     let mut all_by_id: HashMap<ModuleId, Arc<CompiledModule>> = HashMap::new();
+    let mut verified_ptrs: HashSet<usize> = HashSet::new();
     let prelude_mod = if use_prelude {
         let p = crate::prelude::cached_prelude_module();
+        verified_ptrs.insert(Arc::as_ptr(&p.init_lambda) as usize);
         all_by_id.insert(p.interface.id, Arc::clone(&p));
         Some(p)
     } else {
@@ -1792,6 +2184,7 @@ pub(crate) fn compile_module_tree_separate(
     let std_mods = if use_prelude && total_std.any() {
         let list = crate::prelude::cached_std_modules(total_std);
         for (_, m) in &list {
+            verified_ptrs.insert(Arc::as_ptr(&m.init_lambda) as usize);
             all_by_id.insert(m.interface.id, Arc::clone(m));
         }
         list
@@ -1824,6 +2217,7 @@ pub(crate) fn compile_module_tree_separate(
         &mut sibling_macros,
         &mut compiled_siblings,
         &mut all_by_id,
+        &mut verified_ptrs,
         cache,
     )?;
 
@@ -1843,7 +2237,7 @@ pub(crate) fn compile_module_tree_separate(
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
     let dep_link_builder =
         |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
-            let mut builder = LinkGraphBuilder::default();
+            let mut builder = LinkGraphBuilder::with_verified_ptrs(verified_ptrs.clone());
             let mut entry_locals = Vec::with_capacity(active_indices.len());
             for &idx in active_indices {
                 let dep_id = deps[idx].interface.id;
@@ -1887,6 +2281,7 @@ fn compile_children_separate(
     inherited_macros: &mut MacroModule,
     visible_siblings: &mut Vec<(String, Arc<CompiledModule>)>,
     all_by_id: &mut HashMap<ModuleId, Arc<CompiledModule>>,
+    verified_ptrs: &mut HashSet<usize>,
     cache: &mut ModuleCache,
 ) -> Result<(), Syntax> {
     if children.is_empty() {
@@ -1949,6 +2344,7 @@ fn compile_children_separate(
                 &mut inner_macros,
                 &mut inner_siblings,
                 all_by_id,
+                verified_ptrs,
                 cache,
             )?;
         }
@@ -1995,6 +2391,7 @@ fn compile_children_separate(
             if use_prelude && node_std_needs.any() {
                 let wanted = crate::prelude::cached_std_modules(node_std_needs);
                 for (_, m) in &wanted {
+                    verified_ptrs.insert(Arc::as_ptr(&m.init_lambda) as usize);
                     all_by_id
                         .entry(m.interface.id)
                         .or_insert_with(|| Arc::clone(m));
@@ -2031,8 +2428,9 @@ fn compile_children_separate(
             &[],
         );
 
-        let compiled = if let Some(hit) = cache.get(&mod_id) {
-            hit
+        let (compiled, is_verified) = if let Some((hit, verified)) = cache.get_with_verified(&mod_id)
+        {
+            (hit, verified)
         } else {
             let built = Arc::new(compile_module_unit(
                 Arc::clone(node.module.source()),
@@ -2044,9 +2442,12 @@ fn compile_children_separate(
                 &deps,
                 Some(node.tree.clone()),
             )?);
-            cache.insert(Arc::clone(&built));
-            built
+            cache.insert_verified(Arc::clone(&built));
+            (built, true)
         };
+        if is_verified {
+            verified_ptrs.insert(Arc::as_ptr(&compiled.init_lambda) as usize);
+        }
 
         all_by_id.insert(compiled.interface.id, Arc::clone(&compiled));
         if node.module.is_root_only() {
@@ -2071,19 +2472,19 @@ fn compile_children_separate(
 }
 
 /// Builds the ordered [`DepInput`] slice for a consumer unit given optional
-/// prelude, individually loaded `std.*` modules, synthetic `std` bundle, and
-/// visible sibling modules.
-pub(crate) fn build_dep_inputs<'a>(
-    prelude_mod: Option<&'a CompiledModule>,
+/// prelude interface, individually loaded `std.*` modules, synthetic `std`
+/// bundle, and visible sibling modules.
+pub(crate) fn build_dep_inputs_with_prelude_iface<'a>(
+    prelude_iface: Option<&'a ModuleInterface>,
     std_mods: &'a [(crate::prelude::StdMod, Arc<CompiledModule>)],
     std_bundle_iface: Option<&'a ModuleInterface>,
     siblings: &'a [(String, Arc<CompiledModule>)],
 ) -> Vec<DepInput<'a>> {
     let mut deps = Vec::new();
-    if let Some(p) = prelude_mod {
+    if let Some(p_iface) = prelude_iface {
         deps.push(DepInput {
             param_name: format!("{}prelude", DEP_PARAM_PREFIX),
-            interface: &p.interface,
+            interface: p_iface,
             kind: DepBindingKind::OpenTopLevel {
                 span_source: prelude_source(),
                 only_fields: None,
@@ -2129,4 +2530,21 @@ pub(crate) fn build_dep_inputs<'a>(
         });
     }
     deps
+}
+
+/// Builds the ordered [`DepInput`] slice for a consumer unit given optional
+/// prelude, individually loaded `std.*` modules, synthetic `std` bundle, and
+/// visible sibling modules.
+pub(crate) fn build_dep_inputs<'a>(
+    prelude_mod: Option<&'a CompiledModule>,
+    std_mods: &'a [(crate::prelude::StdMod, Arc<CompiledModule>)],
+    std_bundle_iface: Option<&'a ModuleInterface>,
+    siblings: &'a [(String, Arc<CompiledModule>)],
+) -> Vec<DepInput<'a>> {
+    build_dep_inputs_with_prelude_iface(
+        prelude_mod.map(|p| &p.interface),
+        std_mods,
+        std_bundle_iface,
+        siblings,
+    )
 }

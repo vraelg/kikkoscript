@@ -1513,7 +1513,7 @@ impl Unifier {
                 } else {
                     match &expr.item {
                         SST::ScopedModule(sm) => self
-                            .infer_module_detailed(sm, eff)
+                            .infer_module_detailed(sm, eff, true)
                             .map(|(ty, exports)| (ty, Some(exports))),
                         SST::Base(Base::Symbol(_)) | SST::Base(Base::Field(_, _)) => {
                             let existing_mod = self.lookup_module_exports(expr).cloned();
@@ -2000,7 +2000,7 @@ impl Unifier {
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let (ty, _) = self.infer_module_detailed(sm, eff)?;
+        let (ty, _) = self.infer_module_detailed(sm, eff, true)?;
         Ok(ty)
     }
 
@@ -2009,6 +2009,7 @@ impl Unifier {
         &mut self,
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
+        build_record_ty: bool,
     ) -> Result<(Ty, super::ModuleExports), Syntax> {
         let is_builtin_std = sm.body.span.source().is_builtin_std();
         let prev_traits = self.traits.trait_defs.clone();
@@ -2217,8 +2218,10 @@ impl Unifier {
                 .get(unique)
                 .cloned()
                 .unwrap_or_else(|| Scheme::mono(self.fresh_ty_var(VarKind::Any)));
-            let field_ty = self.instantiate(&scheme, &sm.body.span)?;
-            record_fields.insert(name.clone(), field_ty);
+            if build_record_ty {
+                let field_ty = self.instantiate(&scheme, &sm.body.span)?;
+                record_fields.insert(name.clone(), field_ty);
+            }
             export_schemes.insert(name.clone(), scheme);
             if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
                 mod_traits
@@ -2366,8 +2369,13 @@ impl Unifier {
         let is_pure_init = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols)
             && nested_modules.values().all(|sub| sub.is_pure_init);
 
+        let mod_ty = if build_record_ty {
+            Ty::Record(FieldRow::from_fields(record_fields, None))
+        } else {
+            Ty::Unit
+        };
         Ok((
-            Ty::Record(FieldRow::from_fields(record_fields, None)),
+            mod_ty,
             super::ModuleExports {
                 schemes: export_schemes,
                 traits: mod_traits,

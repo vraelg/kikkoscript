@@ -124,6 +124,11 @@ pub struct Compiler {
     /// If compiling a directly self-recursive lambda (`f = pat -> ... f ...`),
     /// references to this symbol emit `LoadSelf`/`CallSelf*`/`TailCallSelf*`.
     self_symbol: Option<UniqueSymbol>,
+    /// When compiling a flattened worker for a tuple-parameter self-recursive
+    /// function (`f = (a, b) -> ... f (a', b')`), holds the tuple arity `k`
+    /// so `f (e0, ..., e_{k-1})` emits `CallSelfN(k)` / `TailCallSelfN(k)`
+    /// without allocating an intermediate `SharedTuple`.
+    self_tuple_arity: Option<usize>,
     /// Single-definition self-recursive local bindings in the current scope
     /// eligible for Tier-1 self-recursion.
     load_self_candidates: HashSet<UniqueSymbol>,
@@ -131,6 +136,8 @@ pub struct Compiler {
     move_plan: MovePlan,
     /// Preorder count of `Base::Symbol` nodes visited in the current scope.
     sym_visit_count: usize,
+    /// Preorder count of `ScopedHandle` / `ScopedRestart` nodes visited in the current scope.
+    scoped_body_visit_count: usize,
     /// Span keys `(source_ptr, offset, len)` of `Lit::Decimal` literals that
     /// type-inference constrained to `Ty::Float` (all others lower to exact `Rat`).
     decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
@@ -165,10 +172,14 @@ impl Compiler {
     ) -> Result<Arc<Lambda>, Syntax> {
         uncurry_sst(&mut tree);
         let mut compiler = Compiler::base_with_hints(scope, decimal_float_spans, field_slots)?;
-        compiler.setup_scope_recursion(&tree)?;
-        compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[]);
+        compiler.setup_scope_recursion(&tree, &[])?;
+        compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[], &[]);
         compiler.walk(&tree)?;
         debug_assert_eq!(compiler.sym_visit_count, compiler.move_plan.total_sites);
+        debug_assert_eq!(
+            compiler.scoped_body_visit_count,
+            compiler.move_plan.total_scoped_bodies
+        );
         compiler.finish_lambda()?;
         debug_assert_eq!(
             compiler.lambda.verify_detailed().err(),
@@ -196,9 +207,11 @@ impl Compiler {
             const_index: HashMap::new(),
             scope,
             self_symbol: None,
+            self_tuple_arity: None,
             load_self_candidates: HashSet::new(),
             move_plan: MovePlan::default(),
             sym_visit_count: 0,
+            scoped_body_visit_count: 0,
             decimal_float_spans,
             field_slots,
         })
@@ -241,8 +254,15 @@ impl Compiler {
     }
 
     /// Analyzes the current scope's `SST` for recursive closure cycles (ADR-0003).
-    fn setup_scope_recursion(&mut self, body: &Spanned<SST>) -> Result<(), Syntax> {
-        let analysis = analyze_scope_cycles(body, &self.scope);
+    /// `pre_assigned` lists local symbols already initialized in the frame prologue
+    /// (parameters or moved outer captures) so any subsequent reassignment inside
+    /// `body` has `write_count >= 2` and is never wiped by `InitRecGroup`.
+    fn setup_scope_recursion(
+        &mut self,
+        body: &Spanned<SST>,
+        pre_assigned: &[UniqueSymbol],
+    ) -> Result<(), Syntax> {
+        let analysis = analyze_scope_cycles(body, &self.scope, pre_assigned);
         self.load_self_candidates = analysis.load_self;
         if !analysis.rec_group_locals.is_empty() {
             let mut locals_u16 = Vec::with_capacity(analysis.rec_group_locals.len());
@@ -548,6 +568,26 @@ impl Compiler {
     }
 
     fn field(&mut self, record: &Spanned<SST>, name: &str, span: &Span) -> Result<(), Syntax> {
+        // Seam 2 (Wave 10): move overwritten field out of uniquely-owned dead
+        // record-update base in-place (`TakeField` / `TakeFieldAt`).
+        if let SST::Base(Base::Symbol(sym)) = &record.item {
+            let site = self.sym_visit_count;
+            if self.move_plan.should_take_field(site) {
+                if let Some(i) = self.scope.local_index(*sym) {
+                    self.sym_visit_count += 1;
+                    let local_idx = checked_u16(i, "Local variable index", None)?;
+                    let key_index = self.intern_const(Data::string(name))?;
+                    self.code_buf.mark_span(span);
+                    if let Some(&slot) = self.field_slots.get(&span.key()) {
+                        self.code_buf
+                            .push(IrOp::TakeFieldAt(local_idx, slot, key_index));
+                    } else {
+                        self.code_buf.push(IrOp::TakeField(local_idx, key_index));
+                    }
+                    return Ok(());
+                }
+            }
+        }
         self.walk(record)?;
         let key_index = self.intern_const(Data::string(name))?;
         if let Some(&slot) = self.field_slots.get(&span.key()) {
@@ -578,11 +618,15 @@ impl Compiler {
             self.lambda.captures = captures;
             // Discard unit arg passed to module thunk.
             self.code_buf.push(IrOp::Del);
-            self.setup_scope_recursion(body)?;
+            self.setup_scope_recursion(body, &[])?;
             let export_syms: Vec<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
-            self.move_plan = analyze_scope_moves(body, &self.scope, &export_syms);
+            self.move_plan = analyze_scope_moves(body, &self.scope, &export_syms, &[]);
             self.walk(body)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            debug_assert_eq!(
+                self.scoped_body_visit_count,
+                self.move_plan.total_scoped_bodies
+            );
             // Discard body's final value; module evaluates to its export record.
             self.code_buf.push(IrOp::Del);
 
@@ -631,25 +675,123 @@ impl Compiler {
         Ok(captures)
     }
 
-    /// Compiles an in-language `handle <body> { | Eff pat -> arm_body }` block.
-    fn handle(&mut self, handle: &ScopedHandle<Spanned<SST>>, span: &Span) -> Result<(), Syntax> {
-        // 1. Compile body thunk: `() -> <body>`
-        let body_captures = self.capture_nonlocals(&handle.body_scope)?;
-        self.enter_scope(handle.body_scope.clone(), 1)?;
+    /// Compiles a strictly one-shot `ScopedHandle` or `ScopedRestart` body
+    /// thunk, promoting any dead, definitely-initialized local captures from
+    /// `orig_scope.nonlocals` into pre-applied by-move parameters (`Call` /
+    /// `CallN`) so Vaporization `Opcode::Move` stays live inside the body.
+    fn compile_scoped_body_thunk(
+        &mut self,
+        orig_scope: &Scope,
+        body: &Spanned<SST>,
+    ) -> Result<(), Syntax> {
+        let body_idx = self.scoped_body_visit_count;
+        self.scoped_body_visit_count += 1;
+        let moved: Vec<UniqueSymbol> = self.move_plan.moved_body_captures(body_idx).to_vec();
+
+        let mut body_scope = orig_scope.clone();
+        for &sym in &moved {
+            body_scope.nonlocals.remove(&sym);
+            body_scope.locals.push(sym);
+        }
+
+        let body_captures = self.capture_nonlocals(&body_scope)?;
+        let arity = (1 + moved.len()) as u16;
+        self.enter_scope(body_scope, arity)?;
         {
             self.lambda.captures = body_captures;
+            // `enter_closure(body_thunk, Data::Unit, None)` pushes `Unit`,
+            // then `partial_args` in reverse so `moved[0]` sits on top.
+            for &sym in &moved {
+                self.resolve_assign(sym)?;
+            }
             self.code_buf.push(IrOp::Del); // discard unit arg
-            self.setup_scope_recursion(&handle.body)?;
-            self.move_plan = analyze_scope_moves(&handle.body, &self.scope, &[]);
-            self.walk_expr(&handle.body, true)?;
+            self.setup_scope_recursion(body, &moved)?;
+            self.move_plan = analyze_scope_moves(body, &self.scope, &[], &moved);
+            self.walk_expr(body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            debug_assert_eq!(
+                self.scoped_body_visit_count,
+                self.move_plan.total_scoped_bodies
+            );
             let locals = self.locals_u16()?;
             self.code_buf.push(IrOp::Return(locals));
             self.finish_lambda()?;
         }
         let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)))?;
-        self.code_buf.push(IrOp::Closure(body_idx));
+        let is_zero_cap = body_lambda.captures.is_empty();
+        let body_const_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)))?;
+
+        if moved.is_empty() {
+            if is_zero_cap {
+                self.code_buf.push(IrOp::Con(body_const_idx));
+            } else {
+                self.code_buf.push(IrOp::Closure(body_const_idx));
+            }
+        } else {
+            // `Call` / `CallN(M)` pops top-of-stack into `partial_args[0]`, so
+            // push `moved` in reverse order (`moved[0]` directly below callee).
+            for &sym in moved.iter().rev() {
+                let i = self
+                    .scope
+                    .local_index(sym)
+                    .expect("moved body capture must be a local of enclosing scope");
+                let local_idx = checked_u16(i, "Local variable index", None)?;
+                self.code_buf.push(IrOp::Move(local_idx));
+            }
+            if is_zero_cap {
+                self.code_buf.push(IrOp::Con(body_const_idx));
+            } else {
+                self.code_buf.push(IrOp::Closure(body_const_idx));
+            }
+            if moved.len() == 1 {
+                self.code_buf.push(IrOp::Call);
+            } else {
+                self.code_buf.push(IrOp::CallN(moved.len() as u8));
+            }
+        }
+        Ok(())
+    }
+
+    /// Collects uncaptured local slots bound by `pat` that must be cleared to
+    /// `Data::Unit` on fallible arm failure so subsequent arms keep
+    /// `Arc::strong_count == 1` for FBIP copy-on-write mutation.
+    fn arm_clear_locals(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        has_guard: bool,
+    ) -> Result<Vec<u16>, Syntax> {
+        if !has_guard && !pattern_can_fail_after_binding(pat) {
+            return Ok(Vec::new());
+        }
+        let mut syms = Vec::new();
+        collect_pattern_symbols(pat, &mut syms);
+        let mut out = Vec::new();
+        for sym in syms {
+            if !self.move_plan.is_captured(sym) {
+                if let Some(idx) = self.scope.local_index(sym) {
+                    out.push(checked_u16(idx, "Local variable index", None)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn emit_clear_locals(&mut self, locals: &[u16]) -> Result<(), Syntax> {
+        if locals.is_empty() {
+            return Ok(());
+        }
+        let unit_idx = self.intern_const(Data::Unit)?;
+        for &local_idx in locals {
+            self.code_buf.push(IrOp::Con(unit_idx));
+            self.code_buf.push(IrOp::Save(local_idx));
+        }
+        Ok(())
+    }
+
+    /// Compiles an in-language `handle <body> { | Eff pat -> arm_body }` block.
+    fn handle(&mut self, handle: &ScopedHandle<Spanned<SST>>, span: &Span) -> Result<(), Syntax> {
+        // 1. Compile one-shot body thunk: `([moved...], ()) -> <body>`
+        self.compile_scoped_body_thunk(&handle.body_scope, &handle.body)?;
 
         // 2. Compile dispatch closure:
         //    `(raised_eff, payload, cap_record, internal_decline) -> ...`
@@ -664,11 +806,20 @@ impl Compiler {
                 }
                 arm_exprs.push(a.body.clone());
             }
-            self.setup_scope_recursion(&Spanned::new(
-                SST::Base(Base::Block(arm_exprs)),
-                span.clone(),
-            ))?;
-            self.move_plan = analyze_handle_dispatch_moves(&handle.arms, &self.scope);
+            let mut dispatch_params = vec![
+                handle.raised_eff_sym,
+                handle.payload_sym,
+                handle.decline_sym,
+            ];
+            if let Some(cap_sym) = handle.cap_sym {
+                dispatch_params.push(cap_sym);
+            }
+            self.setup_scope_recursion(
+                &Spanned::new(SST::Base(Base::Block(arm_exprs)), span.clone()),
+                &dispatch_params,
+            )?;
+            self.move_plan =
+                analyze_handle_dispatch_moves(&handle.arms, &self.scope, &dispatch_params);
             let locals_count = self.locals_u16()?;
 
             // Unpack the 4-tuple passed by `Fiber::dispatch_yield`
@@ -690,6 +841,12 @@ impl Compiler {
 
             for arm in &handle.arms {
                 let arm_next = self.code_buf.new_label();
+                let clear_locals = self.arm_clear_locals(&arm.pattern.item, arm.guard.is_some())?;
+                let pat_fail = if clear_locals.is_empty() {
+                    arm_next
+                } else {
+                    self.code_buf.new_label()
+                };
                 match &arm.matcher {
                     HandleArmMatch::Effect(eff_expr) => {
                         self.symbol(handle.raised_eff_sym)?;
@@ -713,17 +870,21 @@ impl Compiler {
                 };
 
                 self.symbol(handle.payload_sym)?;
-                self.destructure_fallible(&arm.pattern, arm_next)?;
+                self.destructure_fallible(&arm.pattern, pat_fail)?;
 
                 if let Some(guard_expr) = &arm.guard {
                     self.walk(guard_expr)?;
-                    self.code_buf.push(IrOp::JumpIfFalse(arm_next));
+                    self.code_buf.push(IrOp::JumpIfFalse(pat_fail));
                 }
 
                 // Matched. Evaluate arm body and tail-return directly.
                 self.walk_expr(&arm.body, true)?;
                 self.code_buf.push(IrOp::Return(locals_count));
 
+                if !clear_locals.is_empty() {
+                    self.code_buf.bind_label(pat_fail);
+                    self.emit_clear_locals(&clear_locals)?;
+                }
                 self.code_buf.bind_label(arm_next);
             }
 
@@ -734,11 +895,20 @@ impl Compiler {
             self.code_buf.push(IrOp::Call);
             self.code_buf.push(IrOp::Return(locals_count));
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            debug_assert_eq!(
+                self.scoped_body_visit_count,
+                self.move_plan.total_scoped_bodies
+            );
             self.finish_lambda()?;
         }
         let dispatch_lambda = self.exit_scope().lambda;
+        let dispatch_zero_cap = dispatch_lambda.captures.is_empty();
         let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)))?;
-        self.code_buf.push(IrOp::Closure(dispatch_idx));
+        if dispatch_zero_cap {
+            self.code_buf.push(IrOp::Con(dispatch_idx));
+        } else {
+            self.code_buf.push(IrOp::Closure(dispatch_idx));
+        }
 
         self.code_buf.mark_span(span);
         self.code_buf.push(IrOp::Handler);
@@ -751,23 +921,8 @@ impl Compiler {
         restart: &ScopedRestart<Spanned<SST>>,
         span: &Span,
     ) -> Result<(), Syntax> {
-        // 1. Body thunk: `() -> <body>`
-        let body_captures = self.capture_nonlocals(&restart.body_scope)?;
-        self.enter_scope(restart.body_scope.clone(), 1)?;
-        {
-            self.lambda.captures = body_captures;
-            self.code_buf.push(IrOp::Del);
-            self.setup_scope_recursion(&restart.body)?;
-            self.move_plan = analyze_scope_moves(&restart.body, &self.scope, &[]);
-            self.walk_expr(&restart.body, true)?;
-            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
-            let locals = self.locals_u16()?;
-            self.code_buf.push(IrOp::Return(locals));
-            self.finish_lambda()?;
-        }
-        let body_lambda = self.exit_scope().lambda;
-        let body_idx = self.intern_const(Data::Lambda(Arc::new(body_lambda)))?;
-        self.code_buf.push(IrOp::Closure(body_idx));
+        // 1. One-shot body thunk: `([moved...], ()) -> <body>`
+        self.compile_scoped_body_thunk(&restart.body_scope, &restart.body)?;
 
         // 2. Ordered, deduplicated restart names offered by this scope
         let mut names = Vec::new();
@@ -787,11 +942,13 @@ impl Compiler {
             self.lambda.captures = dispatch_captures;
             let arm_bodies: Vec<Spanned<SST>> =
                 restart.arms.iter().map(|a| a.body.clone()).collect();
-            self.setup_scope_recursion(&Spanned::new(
-                SST::Base(Base::Block(arm_bodies)),
-                span.clone(),
-            ))?;
-            self.move_plan = analyze_restart_dispatch_moves(&restart.arms, &self.scope);
+            let dispatch_params = [restart.name_sym, restart.arg_sym];
+            self.setup_scope_recursion(
+                &Spanned::new(SST::Base(Base::Block(arm_bodies)), span.clone()),
+                &dispatch_params,
+            )?;
+            self.move_plan =
+                analyze_restart_dispatch_moves(&restart.arms, &self.scope, &dispatch_params);
             let locals_count = self.locals_u16()?;
 
             self.code_buf.push(IrOp::UnTuple(0));
@@ -802,6 +959,12 @@ impl Compiler {
 
             for arm in &restart.arms {
                 let arm_next = self.code_buf.new_label();
+                let clear_locals = self.arm_clear_locals(&arm.pattern.item, false)?;
+                let pat_fail = if clear_locals.is_empty() {
+                    arm_next
+                } else {
+                    self.code_buf.new_label()
+                };
                 self.symbol(restart.name_sym)?;
                 let name_idx = self.intern_const(Data::string(arm.name.clone()))?;
                 self.code_buf.push(IrOp::Con(name_idx));
@@ -809,11 +972,15 @@ impl Compiler {
                 self.code_buf.push(IrOp::JumpIfFalse(arm_next));
 
                 self.symbol(restart.arg_sym)?;
-                self.destructure_fallible(&arm.pattern, arm_next)?;
+                self.destructure_fallible(&arm.pattern, pat_fail)?;
 
                 self.walk_expr(&arm.body, true)?;
                 self.code_buf.push(IrOp::Return(locals_count));
 
+                if !clear_locals.is_empty() {
+                    self.code_buf.bind_label(pat_fail);
+                    self.emit_clear_locals(&clear_locals)?;
+                }
                 self.code_buf.bind_label(arm_next);
             }
 
@@ -822,11 +989,20 @@ impl Compiler {
             self.code_buf.push(IrOp::MatchFail);
             self.code_buf.push(IrOp::Return(locals_count));
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            debug_assert_eq!(
+                self.scoped_body_visit_count,
+                self.move_plan.total_scoped_bodies
+            );
             self.finish_lambda()?;
         }
         let dispatch_lambda = self.exit_scope().lambda;
+        let dispatch_zero_cap = dispatch_lambda.captures.is_empty();
         let dispatch_idx = self.intern_const(Data::Lambda(Arc::new(dispatch_lambda)))?;
-        self.code_buf.push(IrOp::Closure(dispatch_idx));
+        if dispatch_zero_cap {
+            self.code_buf.push(IrOp::Con(dispatch_idx));
+        } else {
+            self.code_buf.push(IrOp::Closure(dispatch_idx));
+        }
 
         self.code_buf.mark_span(span);
         self.code_buf.push(IrOp::Restart);
@@ -1072,6 +1248,7 @@ impl Compiler {
 
         for arm in arms {
             let next_arm = self.code_buf.new_label();
+            let clear_locals = self.arm_clear_locals(&arm.pattern.item, arm.guard.is_some())?;
             self.code_buf.push(IrOp::Copy);
             self.destructure_fallible(&arm.pattern, next_arm)?;
 
@@ -1086,6 +1263,7 @@ impl Compiler {
             self.code_buf.push(IrOp::Jump(match_end));
 
             self.code_buf.bind_label(next_arm);
+            self.emit_clear_locals(&clear_locals)?;
         }
 
         self.code_buf.mark_span(match_span);
@@ -1117,6 +1295,29 @@ impl Compiler {
                     // emit `LoadSelf`/`CallSelf*`/`TailCallSelf*` inside the lambda body.
                     let mut trimmed_scope = scope.clone();
                     trimmed_scope.nonlocals.remove(&target_sym);
+                    if extra_args.is_empty() {
+                        if let Some(tuple_elems) = unwrap_flat_tuple_pattern(&arg.item) {
+                            let mut found_self_call = false;
+                            if all_self_refs_are_tuple_calls(
+                                body,
+                                target_sym,
+                                tuple_elems.len(),
+                                false,
+                                &mut found_self_call,
+                            ) && found_self_call
+                            {
+                                self.lambda_with_self_tuple_worker(
+                                    arg,
+                                    tuple_elems,
+                                    body,
+                                    trimmed_scope,
+                                    target_sym,
+                                )?;
+                                self.destructure(pattern, false)?;
+                                return self.lit(Lit::Unit);
+                            }
+                        }
+                    }
                     self.lambda_with_self(arg, extra_args, body, trimmed_scope, Some(target_sym))?;
                     self.destructure(pattern, false)?;
                     return self.lit(Lit::Unit);
@@ -1158,12 +1359,21 @@ impl Compiler {
             }
 
             // Analyze nested recursive closures and last-use move sites
-            self.setup_scope_recursion(expression)?;
-            self.move_plan = analyze_scope_moves(expression, &self.scope, &[]);
+            let mut param_syms = Vec::new();
+            collect_pattern_symbols(&pattern.item, &mut param_syms);
+            for extra in extra_args {
+                collect_pattern_symbols(&extra.item, &mut param_syms);
+            }
+            self.setup_scope_recursion(expression, &param_syms)?;
+            self.move_plan = analyze_scope_moves(expression, &self.scope, &[], &param_syms);
 
             // Walk the function body in tail position
             self.walk_expr(expression, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            debug_assert_eq!(
+                self.scoped_body_visit_count,
+                self.move_plan.total_scoped_bodies
+            );
 
             let locals = self.locals_u16()?;
             self.code_buf.push(IrOp::Return(locals));
@@ -1179,6 +1389,113 @@ impl Compiler {
             self.code_buf.push(IrOp::Closure(lambda_index));
         }
 
+        Ok(())
+    }
+
+    /// Compiles a Tier-1 self-recursive tuple-parameter lambda
+    /// (`f = (p0, ..., p_{k-1}) -> ... f (e0, ..., e_{k-1})`) as a thin unary
+    /// wrapper that unpacks the external tuple once and tail-calls an internal
+    /// `k`-arity worker lambda whose recursive calls emit `CallSelfN(k)` /
+    /// `TailCallSelfN(k)` directly with zero intermediate `SharedTuple`
+    /// allocation.
+    ///
+    /// Arguments are evaluated left-to-right (`e0`, ..., `e_{k-1}`, leaving
+    /// `e_{k-1}` on top of the stack), and the worker destructures its
+    /// guaranteed-infallible `Symbol`/`Wildcard` parameters in reverse
+    /// (`p_{k-1}` down to `p0`), preserving exact evaluation order and
+    /// `vaporize.rs` site parity.
+    fn lambda_with_self_tuple_worker(
+        &mut self,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
+        tuple_elems: &[Spanned<Pattern<UniqueSymbol>>],
+        expression: &Spanned<SST>,
+        scope: Scope,
+        self_symbol: UniqueSymbol,
+    ) -> Result<(), Syntax> {
+        let k = tuple_elems.len();
+        let wrapper_captures = self.capture_nonlocals(&scope)?;
+        let worker_captures: Vec<Captured> = (0..scope.nonlocals.len())
+            .map(Captured::Nonlocal)
+            .collect();
+
+        self.enter_scope(scope, k as u16)?;
+        {
+            self.self_symbol = Some(self_symbol);
+            self.self_tuple_arity = Some(k);
+            self.lambda.captures = worker_captures;
+
+            // Worker receives `[e0, ..., e_{k-1}]` with `e_{k-1}` on top.
+            for elem in tuple_elems.iter().rev() {
+                self.destructure(elem, true)?;
+            }
+
+            let mut param_syms = Vec::with_capacity(k);
+            for elem in tuple_elems {
+                collect_pattern_symbols(&elem.item, &mut param_syms);
+            }
+            self.setup_scope_recursion(expression, &param_syms)?;
+            self.move_plan = analyze_scope_moves(expression, &self.scope, &[], &param_syms);
+            self.walk_expr(expression, true)?;
+            debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
+            debug_assert_eq!(
+                self.scoped_body_visit_count,
+                self.move_plan.total_scoped_bodies
+            );
+
+            let locals = self.locals_u16()?;
+            self.code_buf.push(IrOp::Return(locals));
+            self.finish_lambda()?;
+        }
+        let worker_lambda = self.exit_scope().lambda;
+        let worker_is_zero_cap = worker_lambda.captures.is_empty();
+
+        // Build the unary ABI wrapper: unpacks the `k`-tuple once, moves all
+        // `k` elements out of its locals to preserve FBIP CoW unique ownership,
+        // and tail-calls `worker_lambda`.
+        let mut wrapper_lambda = Lambda::empty();
+        wrapper_lambda.arity = 1;
+        wrapper_lambda.decls = k;
+        wrapper_lambda.captures = wrapper_captures;
+        let worker_idx = wrapper_lambda.index_data(Data::Lambda(Arc::new(worker_lambda))) as u16;
+
+        let mut buf = CodeBuf::new();
+        let fail_lbl = buf.new_label();
+        let ok_lbl = buf.new_label();
+        buf.mark_span(&pattern.span);
+        buf.push(IrOp::Copy);
+        buf.push(IrOp::TryTupleLen(k as u16, fail_lbl));
+        buf.push(IrOp::Del);
+        buf.push(IrOp::Jump(ok_lbl));
+        buf.bind_label(fail_lbl);
+        buf.mark_span(&pattern.span);
+        buf.push(IrOp::MatchFail);
+        buf.bind_label(ok_lbl);
+        for i in 0..k {
+            buf.push(IrOp::UnTuple(i as u16));
+            buf.push(IrOp::Save(i as u16));
+        }
+        buf.push(IrOp::Del);
+        for i in 0..k {
+            buf.push(IrOp::Move(i as u16));
+        }
+        if worker_is_zero_cap {
+            buf.push(IrOp::Con(worker_idx));
+        } else {
+            buf.push(IrOp::Closure(worker_idx));
+        }
+        buf.mark_span(&pattern.span);
+        buf.push(IrOp::TailCallN(k as u8, k as u16));
+        buf.push(IrOp::Return(k as u16));
+        buf.optimize(&wrapper_lambda.constants);
+        buf.lower_into(&mut wrapper_lambda)?;
+
+        let wrapper_is_zero_cap = wrapper_lambda.captures.is_empty();
+        let wrapper_idx = self.intern_const(Data::Lambda(Arc::new(wrapper_lambda)))?;
+        if wrapper_is_zero_cap {
+            self.code_buf.push(IrOp::Con(wrapper_idx));
+        } else {
+            self.code_buf.push(IrOp::Closure(wrapper_idx));
+        }
         Ok(())
     }
 
@@ -1205,28 +1522,49 @@ impl Compiler {
         let argc = args_rev.len();
         let full_span = Span::combine(&head.span, &arg.span);
 
-        // Tier-1 direct self-recursive call (only when `argc == self.lambda.arity`).
+        // Tier-1 direct self-recursive call (flattened tuple worker OR exact arity).
         if let SST::Base(Base::Symbol(sym)) = &head.item {
-            if self.self_symbol == Some(*sym) && argc == self.lambda.arity as usize {
-                for a in &args_rev {
-                    self.walk(a)?;
-                }
-                // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
-                self.sym_visit_count += 1;
-                self.code_buf.mark_span(&full_span);
-                if in_tail {
-                    let locals = self.locals_u16()?;
-                    if argc == 1 {
-                        self.code_buf.push(IrOp::TailCallSelf(locals));
-                    } else {
-                        self.code_buf.push(IrOp::TailCallSelfN(argc as u8, locals));
+            if self.self_symbol == Some(*sym) {
+                if let (1, Some(k)) = (argc, self.self_tuple_arity) {
+                    if let SST::Base(Base::Tuple(tuple_args)) = &args_rev[0].item {
+                        if tuple_args.len() == k {
+                            for elem in tuple_args {
+                                self.walk(elem)?;
+                            }
+                            // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
+                            self.sym_visit_count += 1;
+                            self.code_buf.mark_span(&full_span);
+                            if in_tail {
+                                let locals = self.locals_u16()?;
+                                self.code_buf.push(IrOp::TailCallSelfN(k as u8, locals));
+                            } else {
+                                self.code_buf.push(IrOp::CallSelfN(k as u8));
+                            }
+                            return Ok(());
+                        }
                     }
-                } else if argc == 1 {
-                    self.code_buf.push(IrOp::CallSelf);
-                } else {
-                    self.code_buf.push(IrOp::CallSelfN(argc as u8));
                 }
-                return Ok(());
+                if self.self_tuple_arity.is_none() && argc == self.lambda.arity as usize {
+                    for a in &args_rev {
+                        self.walk(a)?;
+                    }
+                    // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
+                    self.sym_visit_count += 1;
+                    self.code_buf.mark_span(&full_span);
+                    if in_tail {
+                        let locals = self.locals_u16()?;
+                        if argc == 1 {
+                            self.code_buf.push(IrOp::TailCallSelf(locals));
+                        } else {
+                            self.code_buf.push(IrOp::TailCallSelfN(argc as u8, locals));
+                        }
+                    } else if argc == 1 {
+                        self.code_buf.push(IrOp::CallSelf);
+                    } else {
+                        self.code_buf.push(IrOp::CallSelfN(argc as u8));
+                    }
+                    return Ok(());
+                }
             }
         }
 
@@ -1346,8 +1684,15 @@ struct ScopeRecursion {
 ///   participating in a mutual recursion cycle (`even`/`odd`) or captured by a
 ///   nested closure inside themselves, which are backed by a cycle-free
 ///   `RecGroup` with `Weak` intra-group back-edges.
-fn analyze_scope_cycles(body: &Spanned<SST>, scope: &Scope) -> ScopeRecursion {
+fn analyze_scope_cycles(
+    body: &Spanned<SST>,
+    scope: &Scope,
+    pre_assigned: &[UniqueSymbol],
+) -> ScopeRecursion {
     let mut write_counts: HashMap<UniqueSymbol, usize> = HashMap::new();
+    for &sym in pre_assigned {
+        *write_counts.entry(sym).or_insert(0) += 1;
+    }
     let mut lambda_defs: Vec<(UniqueSymbol, &ScopedLambda<Spanned<SST>>)> = Vec::new();
 
     collect_writes_and_defs(body, scope, true, &mut write_counts, &mut lambda_defs);
@@ -1713,6 +2058,175 @@ fn unwrap_typed_symbol(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
     }
 }
 
+fn is_simple_irrefutable_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Symbol(_) | Pattern::Wildcard => true,
+        Pattern::Typed(inner, _) => is_simple_irrefutable_pattern(&inner.item),
+        _ => false,
+    }
+}
+
+fn unwrap_flat_tuple_pattern(
+    pat: &Pattern<UniqueSymbol>,
+) -> Option<&[Spanned<Pattern<UniqueSymbol>>]> {
+    match pat {
+        Pattern::Tuple(elems)
+            if (2..=8).contains(&elems.len())
+                && elems.iter().all(|e| is_simple_irrefutable_pattern(&e.item)) =>
+        {
+            Some(elems.as_slice())
+        }
+        Pattern::Typed(inner, _) => unwrap_flat_tuple_pattern(&inner.item),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff every occurrence of `target` inside `sst` is a direct
+/// non-over-applied call `target (e0, ..., e_{k-1})` in the current scope
+/// (never escaped as a first-class value, captured by a nested scope, or
+/// called with a non-literal tuple).
+fn all_self_refs_are_tuple_calls(
+    sst: &Spanned<SST>,
+    target: UniqueSymbol,
+    k: usize,
+    is_call_head: bool,
+    found_self_call: &mut bool,
+) -> bool {
+    match &sst.item {
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => !sl.scope.nonlocals.contains(&target),
+        SST::ScopedModule(sm) => !sm.scope.nonlocals.contains(&target),
+        SST::ScopedHandle(sh) => {
+            !sh.body_scope.nonlocals.contains(&target)
+                && !sh.dispatch_scope.nonlocals.contains(&target)
+        }
+        SST::ScopedRestart(sr) => {
+            !sr.body_scope.nonlocals.contains(&target)
+                && !sr.dispatch_scope.nonlocals.contains(&target)
+        }
+        SST::Base(base) => match base {
+            Base::Symbol(sym) => *sym != target,
+            Base::Wildcard
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Trait(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => true,
+            Base::TypeDecl(td) => match &td.body {
+                crate::construct::tree::TypeDeclBody::Contract { predicate, .. } => {
+                    all_self_refs_are_tuple_calls(predicate, target, k, false, found_self_call)
+                }
+                crate::construct::tree::TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => all_self_refs_are_tuple_calls(&c.predicate, target, k, false, found_self_call),
+                _ => true,
+            },
+            Base::Impl(decl) => decl.methods.iter().all(|(_, _, expr)| {
+                all_self_refs_are_tuple_calls(expr, target, k, false, found_self_call)
+            }),
+            Base::Tuple(items) | Base::List(items) | Base::Block(items) => items
+                .iter()
+                .all(|i| all_self_refs_are_tuple_calls(i, target, k, false, found_self_call)),
+            Base::Record(fields) | Base::NominalRecord(_, fields) => fields
+                .iter()
+                .all(|(_, v)| all_self_refs_are_tuple_calls(v, target, k, false, found_self_call)),
+            Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields) => {
+                all_self_refs_are_tuple_calls(base, target, k, false, found_self_call)
+                    && fields.iter().all(|(_, v)| {
+                        all_self_refs_are_tuple_calls(v, target, k, false, found_self_call)
+                    })
+            }
+            Base::Field(rec, _)
+            | Base::Module(rec, _)
+            | Base::UnaryOp(_, rec)
+            | Base::TypeAscribe(rec, _)
+            | Base::Raise(rec)
+            | Base::Warn(rec)
+            | Base::Defer(rec)
+            | Base::Assign(_, rec)
+            | Base::DeclareMut(_, rec)
+            | Base::MutAssign(_, rec) => {
+                all_self_refs_are_tuple_calls(rec, target, k, false, found_self_call)
+            }
+            Base::Call(fun, arg) => {
+                if !is_call_head {
+                    if let (
+                        SST::Base(Base::Symbol(sym)),
+                        SST::Base(Base::Tuple(elems)),
+                    ) = (&fun.item, &arg.item)
+                    {
+                        if *sym == target && elems.len() == k {
+                            *found_self_call = true;
+                            return elems.iter().all(|e| {
+                                all_self_refs_are_tuple_calls(e, target, k, false, found_self_call)
+                            });
+                        }
+                    }
+                }
+                all_self_refs_are_tuple_calls(fun, target, k, true, found_self_call)
+                    && all_self_refs_are_tuple_calls(arg, target, k, false, found_self_call)
+            }
+            Base::BinOp(_, a, b) => {
+                all_self_refs_are_tuple_calls(a, target, k, false, found_self_call)
+                    && all_self_refs_are_tuple_calls(b, target, k, false, found_self_call)
+            }
+            Base::If(c, t, e) => {
+                all_self_refs_are_tuple_calls(c, target, k, false, found_self_call)
+                    && all_self_refs_are_tuple_calls(t, target, k, false, found_self_call)
+                    && all_self_refs_are_tuple_calls(e, target, k, false, found_self_call)
+            }
+            Base::Match(scrutinee, arms) => {
+                all_self_refs_are_tuple_calls(scrutinee, target, k, false, found_self_call)
+                    && arms.iter().all(|a| {
+                        a.guard.as_ref().is_none_or(|g| {
+                            all_self_refs_are_tuple_calls(g, target, k, false, found_self_call)
+                        }) && all_self_refs_are_tuple_calls(
+                            &a.body,
+                            target,
+                            k,
+                            false,
+                            found_self_call,
+                        )
+                    })
+            }
+            Base::Restart { body, arms } => {
+                all_self_refs_are_tuple_calls(body, target, k, false, found_self_call)
+                    && arms.iter().all(|a| {
+                        all_self_refs_are_tuple_calls(&a.body, target, k, false, found_self_call)
+                    })
+            }
+            Base::Handle { body, arms, .. } => {
+                all_self_refs_are_tuple_calls(body, target, k, false, found_self_call)
+                    && arms.iter().all(|a| {
+                        (match &a.kind {
+                            crate::construct::tree::HandleArmKind::Effect(eff) => {
+                                all_self_refs_are_tuple_calls(
+                                    eff,
+                                    target,
+                                    k,
+                                    false,
+                                    found_self_call,
+                                )
+                            }
+                            _ => true,
+                        }) && a.guard.as_ref().is_none_or(|g| {
+                            all_self_refs_are_tuple_calls(g, target, k, false, found_self_call)
+                        }) && all_self_refs_are_tuple_calls(
+                            &a.body,
+                            target,
+                            k,
+                            false,
+                            found_self_call,
+                        )
+                    })
+            }
+        },
+    }
+}
+
 fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
     match &sst.item {
         SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => sl.scope.nonlocals.contains(&target),
@@ -1804,5 +2318,120 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
                     })
             }
         },
+    }
+}
+
+fn collect_pattern_symbols(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
+    match pat {
+        Pattern::Symbol(sym) => out.push(*sym),
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
+            collect_pattern_symbols(&inner.item, out);
+        }
+        Pattern::As(alias, inner) => {
+            out.push(alias.item);
+            collect_pattern_symbols(&inner.item, out);
+        }
+        Pattern::Tuple(xs) => {
+            for x in xs {
+                collect_pattern_symbols(&x.item, out);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for x in head {
+                collect_pattern_symbols(&x.item, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_symbols(&r.item, out);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                collect_pattern_symbols(&p.item, out);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn pattern_binds_any(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Symbol(_) | Pattern::As(_, _) => true,
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => pattern_binds_any(&inner.item),
+        Pattern::Tuple(xs) => xs.iter().any(|x| pattern_binds_any(&x.item)),
+        Pattern::List { head, rest } => {
+            head.iter().any(|x| pattern_binds_any(&x.item))
+                || rest.as_ref().is_some_and(|r| pattern_binds_any(&r.item))
+        }
+        Pattern::Record { fields, .. } => fields.iter().any(|(_, p)| pattern_binds_any(&p.item)),
+        Pattern::Wildcard | Pattern::Lit(_) => false,
+    }
+}
+
+fn pattern_is_refutable(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) => false,
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => pattern_is_refutable(&inner.item),
+        Pattern::Lit(_)
+        | Pattern::Label(_, _)
+        | Pattern::Tuple(_)
+        | Pattern::List { .. }
+        | Pattern::Record { .. } => true,
+    }
+}
+
+fn pattern_can_fail_after_binding(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
+        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+            pattern_can_fail_after_binding(&inner.item)
+        }
+        Pattern::As(_, inner) => pattern_is_refutable(&inner.item),
+        Pattern::Tuple(elems) => {
+            let mut seen_binding = false;
+            for elem in elems {
+                if (seen_binding && pattern_is_refutable(&elem.item))
+                    || pattern_can_fail_after_binding(&elem.item)
+                {
+                    return true;
+                }
+                if pattern_binds_any(&elem.item) {
+                    seen_binding = true;
+                }
+            }
+            false
+        }
+        Pattern::List { head, rest } => {
+            let mut seen_binding = false;
+            for elem in head {
+                if (seen_binding && pattern_is_refutable(&elem.item))
+                    || pattern_can_fail_after_binding(&elem.item)
+                {
+                    return true;
+                }
+                if pattern_binds_any(&elem.item) {
+                    seen_binding = true;
+                }
+            }
+            if let Some(r) = rest {
+                if (seen_binding && pattern_is_refutable(&r.item))
+                    || pattern_can_fail_after_binding(&r.item)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Pattern::Record { fields, .. } => {
+            let mut seen_binding = false;
+            for (_, p) in fields {
+                if seen_binding || pattern_can_fail_after_binding(&p.item) {
+                    return true;
+                }
+                if pattern_binds_any(&p.item) {
+                    seen_binding = true;
+                }
+            }
+            false
+        }
     }
 }

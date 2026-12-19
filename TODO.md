@@ -99,9 +99,9 @@
 - [ ] **Arbitrary-precision `BigInt` numeric tower extension** *(deferred until workloads beyond signed `i64` / wrapping `u64` / `i128/u128` `Rat` require it)*.
 - [ ] **Polymorphic aborting custom effects** (`effect Parse-Error (String) -> Never`).
 - [ ] **Evaluate typed-AST macro introspection** (for ORM/serialization/DSL macros).
-- [ ] **Type-specialized arithmetic opcodes (`AddInt`, `LessInt`)** *(optional future interpreter optimization)*.
-- [ ] **Inter-procedural `Opcode::Move` (`sink`) Vaporization** (extending intra-scope last-use moves across function call boundaries).
-- [ ] **Evaluate persistent HAMT / RRB-vector structural sharing** only if benchmarks on large *multi-version shared* maps/lists justify ~2k LOC complexity over `Arc::make_mut` Vaporization.
+- [x] **Type-specialized arithmetic opcodes (`AddInt`, `LessInt`)** *(evaluated via CPU flamegraphs in Wave 10 `docs/logs/2026-12-19-wave10-profile-guided-optimization.md`: deliberately declined because polymorphic integer fast-paths + `MoveAdd`/`MoveSub` + tuple worker-wrapper flattening + zero-pop `TailCallSelfN` achieved 5.00x on `vm_tco_sum_50k` and 2.06x on `vm_fib_24` while untrusted `.kkb` v2 safety still requires runtime tag checks)*.
+- [x] **Cross-construct & inter-procedural `Opcode::Move` (`sink`) Vaporization** *(Wave 10: closed all three `O(N^2)` seams across failed `match`/`handle`/`restart` arm bindings, dead-base `RecordUpdate` `TakeField`/`TakeFieldAt` field moves, and strictly one-shot `ScopedHandle`/`ScopedRestart` by-move body captures, preserving `Arc::strong_count == 1` across helper calls)*.
+- [x] **Evaluate persistent HAMT / RRB-vector structural sharing** *(evaluated in Wave 10 via `shared_map_10_branches_2k` (`1.58 ms`) and unique-owner FBIP benchmarks: retained `Arc::make_mut` + `ListSlice` + `BTreeMap`/`BTreeSet` for deterministic ordering, O(1) slicing, and zero hash-DoS surface)*.
 - [ ] **External `v0.9` -> `v1.0` Release Bake**: Run the 6 `fuzz/` targets to `>= 10^8` corpus executions on CI hardware, conduct public RC soak period, sign reproducible release binaries, and publish to crates.io.
 
 ---

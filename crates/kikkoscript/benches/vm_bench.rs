@@ -277,6 +277,67 @@ map-count (fill (2000, map-empty ()))
         },
     ));
 
+    // 3b. Cross-construct & inter-procedural Vaporization (on-raise + TakeFieldAt +
+    //     RecordUpdate + multi-clause match + helper call).
+    let cross_fbip_bc = host
+        .compile_bytecode(Source::source(
+            r#"
+record St = { xs :: [Int] }
+append-one = (xs, x) -> xs ++ [x]
+step = (st, n) -> do
+    on-raise do | _ -> St { xs = [] } end
+    St { ..st, xs = append-one (st.xs, n) }
+end
+build = (st, n) -> match (st, n) do
+    | (st, 0) -> st
+    | (st, n) -> build (step (st, n), n - 1)
+end
+count ((build (St { xs = [] }, 2000)).xs)
+"#,
+        ))
+        .unwrap();
+    results.push(bench(
+        "fbip_cross_construct_2k",
+        2,
+        20,
+        "O(N) Vaporization across on-raise, TakeFieldAt, match & helper",
+        || {
+            let v = host.run_bytecode(cross_fbip_bc.clone()).unwrap();
+            assert_eq!(v, Data::Integer(2000));
+            black_box(v);
+        },
+    ));
+
+    // 3c. Multi-version shared-collection benchmark (10 forked branches over a
+    //     2,000-entry shared BTreeMap, monitoring Arc::make_mut vs HAMT trade-off).
+    let shared_map_bc = host
+        .compile_bytecode(Source::source(
+            r#"
+fill = (n, m) -> if n <= 0 then m else fill (n - 1, map-assoc n n m)
+patch = (n, base, m) -> if n <= 0 then m else patch (n - 1, base, map-assoc (base + n) n m)
+run-branches = (b, base-map, acc) ->
+    if b <= 0 then acc
+    else do
+        branch = patch (200, b * 10000, base-map)
+        run-branches (b - 1, base-map, acc + map-count branch)
+    end
+base = fill (2000, map-empty ())
+run-branches (10, base, 0)
+"#,
+        ))
+        .unwrap();
+    results.push(bench(
+        "shared_map_10_branches_2k",
+        2,
+        15,
+        "10 forked 200-update branches over shared 2,000-entry Map",
+        || {
+            let v = host.run_bytecode(shared_map_bc.clone()).unwrap();
+            assert_eq!(v, Data::Integer(22000));
+            black_box(v);
+        },
+    ));
+
     // 4. Pure-KikkoScript std.json parse + stringify throughput.
     let json_bc = host
         .compile_bytecode(Source::source(

@@ -267,10 +267,36 @@ impl Expander {
         None
     }
 
-    fn lookup_module(&self, name: &str) -> Option<MacroModule> {
+    fn has_macro_name(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|scope| scope.contains_key(name))
+    }
+
+    fn has_any_macro_in_scope(&self) -> bool {
+        self.scopes.iter().any(|s| !s.is_empty())
+            || self.module_scopes.iter().any(|s| !s.is_empty())
+            || self.hidden_module_scopes.iter().any(|s| !s.is_empty())
+    }
+
+    fn lookup_module_ref(&self, name: &str) -> Option<&MacroModule> {
         for scope in self.module_scopes.iter().rev() {
             if let Some(m) = scope.get(name) {
-                return Some(m.clone());
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    fn lookup_module(&self, name: &str) -> Option<MacroModule> {
+        self.lookup_module_ref(name).cloned()
+    }
+
+    fn lookup_use_module_ref(&self, name: &str) -> Option<(&MacroModule, bool)> {
+        if let Some(m) = self.lookup_module_ref(name) {
+            return Some((m, false));
+        }
+        for scope in self.hidden_module_scopes.iter().rev() {
+            if let Some(m) = scope.get(name) {
+                return Some((m, true));
             }
         }
         None
@@ -280,15 +306,13 @@ impl Expander {
     /// [`MacroModule`] and the runtime qualification root (`name` for user
     /// bindings, or `<name>#mod` for hidden sibling file modules).
     fn lookup_use_module(&self, name: &str) -> Option<(MacroModule, String)> {
-        if let Some(m) = self.lookup_module(name) {
-            return Some((m, name.to_string()));
-        }
-        for scope in self.hidden_module_scopes.iter().rev() {
-            if let Some(m) = scope.get(name) {
-                return Some((m.clone(), format!("{}#mod", name)));
-            }
-        }
-        None
+        let (m, is_hidden) = self.lookup_use_module_ref(name)?;
+        let qual = if is_hidden {
+            format!("{}#mod", name)
+        } else {
+            name.to_string()
+        };
+        Some((m.clone(), qual))
     }
 
     fn define(&mut self, name: String, entry: MacroEntry) {
@@ -654,14 +678,16 @@ impl Expander {
         &self,
         tokens: &[Spanned<TokenTree>],
     ) -> Option<(String, MacroEntry, usize)> {
-        if tokens.len() < 3 {
+        if tokens.len() < 3
+            || !matches!(&tokens[1].item, TokenTree::Op(op, sp) if op == "." && !sp.is_prefix())
+        {
             return None;
         }
         let root_name = match &tokens[0].item {
-            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+            TokenTree::Iden(s) | TokenTree::Label(s) => s.as_str(),
             _ => return None,
         };
-        let (root_mod, qual_root) = self.lookup_use_module(&root_name)?;
+        let (root_mod, is_hidden) = self.lookup_use_module_ref(root_name)?;
         let mut segs: Vec<String> = Vec::new();
         let mut idx = 1usize;
         while idx + 1 < tokens.len()
@@ -679,6 +705,11 @@ impl Expander {
         let target_mod = root_mod.lookup_path(&segs)?;
         let mut entry = target_mod.macros.get(&macro_name)?.clone();
         if entry.qualify_path.is_empty() {
+            let qual_root = if is_hidden {
+                format!("{}#mod", root_name)
+            } else {
+                root_name.to_string()
+            };
             let mut qpath = Vec::with_capacity(1 + segs.len());
             qpath.push(qual_root);
             qpath.extend(segs.iter().cloned());
@@ -690,6 +721,51 @@ impl Expander {
             format!("{}.{}.{}", root_name, segs.join("."), macro_name)
         };
         Some((display, entry, idx))
+    }
+
+    /// Cheap read-only check whether `tokens` could start a macro call
+    /// (unqualified or qualified), avoiding any cloning when scanning for
+    /// inline macro triggers.
+    fn could_start_call_head(&self, tokens: &[Spanned<TokenTree>]) -> bool {
+        let Some(first) = tokens.first() else {
+            return false;
+        };
+        if tokens.len() >= 3
+            && matches!(&tokens[1].item, TokenTree::Op(op, sp) if op == "." && !sp.is_prefix())
+        {
+            if let TokenTree::Iden(s) | TokenTree::Label(s) = &first.item {
+                if self.lookup_use_module_ref(s).is_some() {
+                    return true;
+                }
+            }
+        }
+        if let TokenTree::Iden(name) = &first.item {
+            if self.has_macro_name(name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_inline_macro_candidate(&self, tokens: &[Spanned<TokenTree>]) -> bool {
+        if tokens.len() < 2 || !self.has_any_macro_in_scope() {
+            return false;
+        }
+        for i in 0..tokens.len() - 1 {
+            let is_trigger = match &tokens[i].item {
+                TokenTree::Iden(s) => {
+                    matches!(s.as_str(), "if" | "match" | "then" | "else" | "defer")
+                }
+                TokenTree::Op(op, _) => {
+                    matches!(op.as_str(), "=" | ":=" | "->" | "::" | ",")
+                }
+                _ => false,
+            };
+            if is_trigger && self.could_start_call_head(&tokens[i + 1..]) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Resolves either a qualified (`std.os.cmd`) or unqualified (`cmd`) macro
@@ -928,6 +1004,15 @@ impl Expander {
         depth: usize,
     ) -> Result<TokenTrees, Syntax> {
         let lowered = self.lower_quotes_in_tokens(tokens)?;
+        // Fast path: when no token in this sequence can trigger an inline
+        // macro call, move every token directly into `walk` without cloning.
+        if !self.has_inline_macro_candidate(&lowered) {
+            let mut out = Vec::with_capacity(lowered.len());
+            for tok in lowered {
+                out.push(self.walk(tok, depth)?);
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(lowered.len());
         let mut i = 0;
 
@@ -1194,28 +1279,36 @@ impl Expander {
     /// constructor expressions supporting `$var`, `$(expr)`, and `..$list`
     /// splicing while preserving caller vs. macro hygiene.
     fn lower_quotes_in_tokens(&self, tokens: TokenTrees) -> Result<TokenTrees, Syntax> {
+        let is_quote_container = |tt: &TokenTree| {
+            matches!(
+                tt,
+                TokenTree::Block(_)
+                    | TokenTree::Brace(_)
+                    | TokenTree::NsBrace(_, _)
+                    | TokenTree::Set(_)
+                    | TokenTree::Form(_)
+                    | TokenTree::List(_)
+            )
+        };
+        let has_quote = tokens.windows(2).any(|w| {
+            matches!(&w[0].item, TokenTree::Iden(s) if s == "quote")
+                && is_quote_container(&w[1].item)
+        });
+        if !has_quote {
+            return Ok(tokens);
+        }
         let mut out = Vec::with_capacity(tokens.len());
-        let mut i = 0;
-        while i < tokens.len() {
-            if matches!(&tokens[i].item, TokenTree::Iden(s) if s == "quote")
-                && i + 1 < tokens.len()
-                && matches!(
-                    &tokens[i + 1].item,
-                    TokenTree::Block(_)
-                        | TokenTree::Brace(_)
-                        | TokenTree::NsBrace(_, _)
-                        | TokenTree::Set(_)
-                        | TokenTree::Form(_)
-                        | TokenTree::List(_)
-                )
+        let mut iter = tokens.into_iter().peekable();
+        while let Some(tok) = iter.next() {
+            if matches!(&tok.item, TokenTree::Iden(s) if s == "quote")
+                && iter.peek().is_some_and(|next| is_quote_container(&next.item))
             {
-                let q_span = Span::combine(&tokens[i].span, &tokens[i + 1].span);
-                let lowered = lower_quote_root(&tokens[i + 1], &q_span)?;
+                let next = iter.next().unwrap();
+                let q_span = Span::combine(&tok.span, &next.span);
+                let lowered = lower_quote_root(&next, &q_span)?;
                 out.push(lowered);
-                i += 2;
             } else {
-                out.push(tokens[i].clone());
-                i += 1;
+                out.push(tok);
             }
         }
         Ok(out)

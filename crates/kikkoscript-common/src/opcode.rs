@@ -187,8 +187,18 @@ pub enum Opcode {
     /// Concatenate two `[a]` lists or two `Bytes` buffers (`++`), using FBIP CoW
     /// in-place append when the left operand is uniquely owned.
     SeqConcat = 77,
+    /// Superinstruction: `Move a; Move b; Add` (`<a: u16> <b: u16>`).
+    MoveAdd = 78,
+    /// Superinstruction: `Move a; Move b; Sub` (`<a: u16> <b: u16>`).
+    MoveSub = 79,
+    /// Vaporized field move for dead-local record updates (`TakeField <local: u16> <key_con: u16>`):
+    /// moves field out in-place (replacing with `Data::Unit`) when the record is
+    /// uniquely owned (`Arc::strong_count == 1`), falling back to cloning when aliased.
+    TakeField = 80,
+    /// Guarded O(1) vaporized field move (`TakeFieldAt <local: u16> <slot: u16> <key_con: u16>`).
+    TakeFieldAt = 81,
     /// Does nothing. Must always be last.
-    Noop = 78,
+    Noop = 82,
 }
 
 impl TryFrom<u8> for Opcode {
@@ -283,7 +293,11 @@ impl Opcode {
             75 => Opcode::LoadFieldAt,
             76 => Opcode::Concat,
             77 => Opcode::SeqConcat,
-            78 => Opcode::Noop,
+            78 => Opcode::MoveAdd,
+            79 => Opcode::MoveSub,
+            80 => Opcode::TakeField,
+            81 => Opcode::TakeFieldAt,
+            82 => Opcode::Noop,
             _ => return None,
         })
     }
@@ -360,13 +374,19 @@ impl Opcode {
             | Opcode::FieldAt
             | Opcode::LoadAdd
             | Opcode::LoadSub
+            | Opcode::MoveAdd
+            | Opcode::MoveSub
             | Opcode::LoadAddCon
             | Opcode::LoadSubCon
             | Opcode::MoveAddCon
             | Opcode::MoveSubCon
-            | Opcode::LoadField => Some(4),
+            | Opcode::LoadField
+            | Opcode::TakeField => Some(4),
 
-            Opcode::TryTupleLen | Opcode::LoadJumpIfFalse | Opcode::LoadFieldAt => Some(6),
+            Opcode::TryTupleLen
+            | Opcode::LoadJumpIfFalse
+            | Opcode::LoadFieldAt
+            | Opcode::TakeFieldAt => Some(6),
 
             Opcode::TryListLen => Some(7),
 

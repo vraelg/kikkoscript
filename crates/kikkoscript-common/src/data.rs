@@ -458,6 +458,66 @@ impl RecordData {
         self.get(expected_key)
     }
 
+    /// Looks up a mutable field reference by key (`O(log n)` binary search on small flat slice).
+    #[inline]
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Data> {
+        match self {
+            RecordData::Small(v) => v
+                .binary_search_by(|(k, _)| k.as_str().cmp(key))
+                .ok()
+                .map(|i| &mut v[i].1),
+            RecordData::Large(m) => m.get_mut(key),
+        }
+    }
+
+    /// Guarded O(1) mutable slot lookup used by `Opcode::TakeFieldAt`.
+    #[inline]
+    pub fn get_mut_at_guarded(&mut self, slot: usize, expected_key: &str) -> Option<&mut Data> {
+        match self {
+            RecordData::Small(v) => {
+                if v.get(slot)
+                    .is_some_and(|(k, _)| k.as_bytes() == expected_key.as_bytes())
+                {
+                    return Some(&mut v[slot].1);
+                }
+                v.binary_search_by(|(k, _)| k.as_str().cmp(expected_key))
+                    .ok()
+                    .map(|i| &mut v[i].1)
+            }
+            RecordData::Large(m) => m.get_mut(expected_key),
+        }
+    }
+
+    /// Updates an existing field in place without allocating a `String` key,
+    /// allocating only if inserting a brand-new key.
+    #[inline]
+    pub fn insert_str(&mut self, key: &str, value: Data) -> Option<Data> {
+        match self {
+            RecordData::Small(v) => match v.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+                Ok(idx) => Some(core::mem::replace(&mut v[idx].1, value)),
+                Err(idx) => {
+                    if v.len() < SMALL_RECORD_LIMIT {
+                        v.insert(idx, (String::from(key), value));
+                        None
+                    } else {
+                        let mut map: BTreeMap<String, Data> =
+                            core::mem::take(v).into_iter().collect();
+                        let prev = map.insert(String::from(key), value);
+                        *self = RecordData::Large(map);
+                        prev
+                    }
+                }
+            },
+            RecordData::Large(m) => {
+                if let Some(existing) = m.get_mut(key) {
+                    Some(core::mem::replace(existing, value))
+                } else {
+                    m.insert(String::from(key), value)
+                }
+            }
+        }
+    }
+
     /// Returns whether `key` is present in this record.
     #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
@@ -1317,7 +1377,10 @@ impl Debug for ListSlice {
 
 impl Drop for ListSlice {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.data) == 1 && !self.data.is_empty() {
+        if Arc::strong_count(&self.data) == 1
+            && !self.data.is_empty()
+            && self.data.iter().any(Data::may_nest_containers)
+        {
             let elems = core::mem::take(Arc::make_mut(&mut self.data));
             self.offset = 0;
             drain_drop_stack(elems);
@@ -1402,7 +1465,10 @@ impl Debug for SharedTuple {
 
 impl Drop for SharedTuple {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.0) == 1 && !self.0.is_empty() {
+        if Arc::strong_count(&self.0) == 1
+            && !self.0.is_empty()
+            && self.0.iter().any(Data::may_nest_containers)
+        {
             let elems = core::mem::take(Arc::make_mut(&mut self.0));
             drain_drop_stack(elems);
         }
@@ -1797,6 +1863,29 @@ pub enum Data {
 const _: () = assert!(core::mem::size_of::<Data>() <= 24);
 
 impl Data {
+    /// Returns `true` when dropping this `Data` could recursively drop nested
+    /// `Data` containers (requiring iterative `drain_drop_stack` to prevent
+    /// native call-stack overflow on deeply nested values). Flat leaf values
+    /// (ints, floats, strings, bytes, etc.) drop inline in O(1).
+    #[inline]
+    pub fn may_nest_containers(&self) -> bool {
+        matches!(
+            self,
+            Data::Tuple(_)
+                | Data::List(_)
+                | Data::Record(_)
+                | Data::Map(_)
+                | Data::Set(_)
+                | Data::Label(_)
+                | Data::Closure(_)
+                | Data::Lambda(_)
+                | Data::PartialBuiltin(_)
+                | Data::Continuation(_)
+                | Data::RestartInvoker(_)
+                | Data::Decliner(_)
+        )
+    }
+
     /// Convenience constructor for an opaque Rust [`UserDataHandle`].
     pub fn user_data<T: Any + Send + Sync + 'static>(value: T) -> Data {
         Data::UserData(UserDataHandle::new(value))

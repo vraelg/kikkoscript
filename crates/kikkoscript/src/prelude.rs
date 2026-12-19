@@ -18,9 +18,10 @@ use crate::{
         build_module_block_with_options,
         interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface, PortableModuleShape, DEP_PARAM_PREFIX},
         separate::{
-            build_dep_inputs, compile_module_tree_separate, compile_module_unit,
-            compile_unit_with_deps, inspect_unit_with_deps, typecheck_unit_with_deps,
-            DepBindingKind, DepInput, LinkGraphBuilder, LinkNode,
+            build_dep_inputs_with_prelude_iface, compile_module_tree_separate, compile_module_unit,
+            compile_module_unit_front, compile_unit_with_deps, finish_compiled_module_codegen,
+            inspect_unit_with_deps, typecheck_unit_with_deps, CompiledModuleFront, DepBindingKind,
+            DepInput, LinkGraphBuilder, LinkNode,
         },
         Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
@@ -1089,21 +1090,28 @@ pub(crate) fn merge_macro_modules(dst: &mut MacroModule, src: &MacroModule) {
     }
 }
 
-/// Builds the combined inherited [`MacroModule`] from an optional pre-compiled
-/// prelude snapshot and any lazily loaded built-in `std.*` modules.
-pub(crate) fn build_inherited_macros(
-    prelude_mod: Option<&CompiledModule>,
+/// Builds the combined inherited [`MacroModule`] from an optional prelude
+/// [`ModuleInterface`] and any lazily loaded built-in `std.*` modules.
+pub(crate) fn build_inherited_macros_from_iface(
+    prelude_iface: Option<&ModuleInterface>,
     std_mods: &[(StdMod, Arc<CompiledModule>)],
 ) -> MacroModule {
-    let mut macros = prelude_mod
-        .map(|p| p.interface.macros.clone())
-        .unwrap_or_default();
+    let mut macros = prelude_iface.map(|p| p.macros.clone()).unwrap_or_default();
     for (_, cm) in std_mods {
         if !cm.interface.macros.macros.is_empty() || !cm.interface.macros.submodules.is_empty() {
             merge_macro_modules(&mut macros, &cm.interface.macros);
         }
     }
     macros
+}
+
+/// Builds the combined inherited [`MacroModule`] from an optional pre-compiled
+/// prelude snapshot and any lazily loaded built-in `std.*` modules.
+pub(crate) fn build_inherited_macros(
+    prelude_mod: Option<&CompiledModule>,
+    std_mods: &[(StdMod, Arc<CompiledModule>)],
+) -> MacroModule {
+    build_inherited_macros_from_iface(prelude_mod.map(|p| &p.interface), std_mods)
 }
 
 /// Expands and parses [`PRELUDE_SOURCE`] into its AST statements and exported
@@ -1270,10 +1278,12 @@ fn wrap_ast_with_globals(
     Spanned::new(AST::Lambda(AstLambda::new(pat, body)), span)
 }
 
-/// Compiles `prelude.kk` into a standalone [`CompiledModule`] (`PreludeSnapshot`).
+/// Runs the front-end pipeline on `prelude.kk`, extracting its
+/// [`ModuleInterface`] and deferring trait elaboration + bytecode codegen
+/// until a script actually links `prelude` at runtime.
 #[inline(never)]
-fn build_prelude_module() -> CompiledModule {
-    compile_module_unit(
+fn build_prelude_front() -> CompiledModuleFront {
+    compile_module_unit_front(
         prelude_source(),
         "<prelude>",
         false,
@@ -1283,23 +1293,80 @@ fn build_prelude_module() -> CompiledModule {
         &[],
         None,
     )
-    .expect("built-in prelude.kk must always compile and type-check cleanly")
+    .expect("built-in prelude.kk must always lex, expand, parse, and type-check cleanly")
+}
+
+#[cfg(feature = "std")]
+struct LazyPreludeState {
+    interface: Arc<ModuleInterface>,
+    pending_codegen: std::sync::Mutex<Option<crate::compiler::separate::CompiledModuleCodegen>>,
+    compiled: std::sync::OnceLock<Arc<CompiledModule>>,
+}
+
+#[cfg(feature = "std")]
+fn prelude_lazy_state() -> &'static LazyPreludeState {
+    use std::sync::{Mutex, OnceLock};
+    static PRELUDE_STATE: OnceLock<LazyPreludeState> = OnceLock::new();
+    PRELUDE_STATE.get_or_init(|| {
+        let front = build_prelude_front();
+        LazyPreludeState {
+            interface: Arc::new(front.interface),
+            pending_codegen: Mutex::new(Some(front.codegen)),
+            compiled: OnceLock::new(),
+        }
+    })
+}
+
+/// Returns the cached [`ModuleInterface`] of `prelude.kk` without running
+/// prelude trait elaboration, bytecode generation, or CFG verification.
+///
+/// Used by `typecheck_with_prelude`, `Host::check_source`, `kk check`,
+/// `kk lsp`, `kk doc`, and self-contained scripts that prune `prelude`.
+pub(crate) fn cached_prelude_interface() -> Arc<ModuleInterface> {
+    #[cfg(feature = "std")]
+    {
+        Arc::clone(&prelude_lazy_state().interface)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        Arc::new(build_prelude_front().interface)
+    }
 }
 
 /// Returns the pre-compiled [`CompiledModule`] snapshot of `prelude.kk`.
 ///
-/// Under `feature = "std"`, compiled once per process inside a
-/// [`std::sync::OnceLock`].
+/// Under `feature = "std"`, Stage 1 (front-end + typecheck) and Stage 2
+/// (trait elaboration + bytecode compilation + verification) each run at most
+/// once per process, and Stage 2 frees the intermediate SST/TraitPlan
+/// immediately upon completion.
 pub(crate) fn cached_prelude_module() -> Arc<CompiledModule> {
     #[cfg(feature = "std")]
     {
-        use std::sync::OnceLock;
-        static PRELUDE_SNAPSHOT: OnceLock<Arc<CompiledModule>> = OnceLock::new();
-        Arc::clone(PRELUDE_SNAPSHOT.get_or_init(|| Arc::new(build_prelude_module())))
+        let state = prelude_lazy_state();
+        Arc::clone(state.compiled.get_or_init(|| {
+            let codegen = state
+                .pending_codegen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("prelude Stage 2 codegen runs exactly once inside OnceLock");
+            let init_lambda = finish_compiled_module_codegen(codegen)
+                .expect("built-in prelude.kk must always elaborate and verify cleanly");
+            Arc::new(CompiledModule {
+                interface: (*state.interface).clone(),
+                init_lambda,
+            })
+        }))
     }
     #[cfg(not(feature = "std"))]
     {
-        Arc::new(build_prelude_module())
+        let front = build_prelude_front();
+        let init_lambda = finish_compiled_module_codegen(front.codegen)
+            .expect("built-in prelude.kk must always elaborate and verify cleanly");
+        Arc::new(CompiledModule {
+            interface: front.interface,
+            init_lambda,
+        })
     }
 }
 
@@ -1308,10 +1375,10 @@ pub(crate) fn cached_prelude_module() -> Arc<CompiledModule> {
 /// `std.concurrency` for `std.supervisor` or `std.os` for `std.cli`).
 #[inline(never)]
 fn build_std_module(which: StdMod) -> CompiledModule {
-    let prelude = cached_prelude_module();
+    let prelude_iface = cached_prelude_interface();
     let mut deps: Vec<DepInput<'_>> = vec![DepInput {
         param_name: format!("{}prelude", DEP_PARAM_PREFIX),
-        interface: &prelude.interface,
+        interface: &prelude_iface,
         kind: DepBindingKind::OpenTopLevel {
             span_source: prelude_source(),
             only_fields: None,
@@ -1377,7 +1444,7 @@ fn build_std_module(which: StdMod) -> CompiledModule {
         false,
         true,
         true,
-        &prelude.interface.macros,
+        &prelude_iface.macros,
         &deps,
         None,
     )
@@ -1495,13 +1562,25 @@ pub(crate) fn compile_source_with_full_options(
     };
 
     let mut all_by_id: HashMap<ModuleId, Arc<CompiledModule>> = HashMap::new();
-    let prelude_mod = if use_prelude {
-        let p = cached_prelude_module();
-        all_by_id.insert(p.interface.id, Arc::clone(&p));
-        Some(p)
-    } else {
-        None
-    };
+    let (prelude_iface, prelude_id): (Option<Arc<ModuleInterface>>, Option<ModuleId>) =
+        if use_prelude {
+            #[cfg(feature = "std")]
+            {
+                let iface = cached_prelude_interface();
+                let id = iface.id;
+                (Some(iface), Some(id))
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                let p = cached_prelude_module();
+                let id = p.interface.id;
+                let iface = Arc::new(p.interface.clone());
+                all_by_id.insert(id, p);
+                (Some(iface), Some(id))
+            }
+        } else {
+            (None, None)
+        };
     let std_mods = if use_prelude && std_needs.any() {
         let list = cached_std_modules(std_needs);
         for (_, m) in &list {
@@ -1517,7 +1596,8 @@ pub(crate) fn compile_source_with_full_options(
         None
     };
 
-    let inherited_macros = build_inherited_macros(prelude_mod.as_deref(), &std_mods);
+    let inherited_macros =
+        build_inherited_macros_from_iface(prelude_iface.as_deref(), &std_mods);
     let user_tree = Reader::read(user_tokens)?;
     let (user_expanded, _) = Expander::expand_with_options(
         user_tree,
@@ -1528,8 +1608,8 @@ pub(crate) fn compile_source_with_full_options(
     let mut symbols = HashMap::new();
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
 
-    let deps = build_dep_inputs(
-        prelude_mod.as_deref(),
+    let deps = build_dep_inputs_with_prelude_iface(
+        prelude_iface.as_deref(),
         &std_mods,
         std_bundle_iface.as_ref(),
         &[],
@@ -1537,14 +1617,27 @@ pub(crate) fn compile_source_with_full_options(
     let std_bundle_id = std_bundle_iface.as_ref().map(|i| i.id);
     let dep_link_builder =
         |active_indices: &[usize]| -> Result<(Vec<LinkNode>, Vec<u16>), Syntax> {
-            let mut builder = LinkGraphBuilder::default();
+            if active_indices.is_empty() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let mut local_by_id = all_by_id.clone();
+            if let Some(pid) = prelude_id {
+                local_by_id
+                    .entry(pid)
+                    .or_insert_with(cached_prelude_module);
+            }
+            let verified_ptrs: HashSet<usize> = local_by_id
+                .values()
+                .map(|m| Arc::as_ptr(&m.init_lambda) as usize)
+                .collect();
+            let mut builder = LinkGraphBuilder::with_verified_ptrs(verified_ptrs);
             let mut entry_locals = Vec::with_capacity(active_indices.len());
             for &idx in active_indices {
                 let dep_id = deps[idx].interface.id;
                 let slot = if std_bundle_id == Some(dep_id) {
-                    builder.ensure_std_bundle(&std_mods, &all_by_id)?
-                } else if let Some(cm) = all_by_id.get(&dep_id) {
-                    builder.ensure_module(cm, &all_by_id, Some(&std_mods), std_bundle_id)?
+                    builder.ensure_std_bundle(&std_mods, &local_by_id)?
+                } else if let Some(cm) = local_by_id.get(&dep_id) {
+                    builder.ensure_module(cm, &local_by_id, Some(&std_mods), std_bundle_id)?
                 } else {
                     return Err(Syntax::error_no_note(&format!(
                         "Linker error: missing compiled module dependency `{}`",
@@ -1586,8 +1679,8 @@ pub(crate) fn check_source_with_full_options(
         StdNeeds::default()
     };
 
-    let prelude_mod = if use_prelude {
-        Some(cached_prelude_module())
+    let prelude_iface = if use_prelude {
+        Some(cached_prelude_interface())
     } else {
         None
     };
@@ -1602,15 +1695,16 @@ pub(crate) fn check_source_with_full_options(
         None
     };
 
-    let inherited_macros = build_inherited_macros(prelude_mod.as_deref(), &std_mods);
+    let inherited_macros =
+        build_inherited_macros_from_iface(prelude_iface.as_deref(), &std_mods);
     let user_tree = Reader::read(user_tokens)?;
     let (user_expanded, _) =
         Expander::expand_with_options(user_tree, &inherited_macros, false, allow_user_macros)?;
     let mut symbols = HashMap::new();
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
 
-    let deps = build_dep_inputs(
-        prelude_mod.as_deref(),
+    let deps = build_dep_inputs_with_prelude_iface(
+        prelude_iface.as_deref(),
         &std_mods,
         std_bundle_iface.as_ref(),
         &[],
@@ -1671,8 +1765,7 @@ pub fn compile_source_with_prelude(source: Arc<Source>) -> Result<Arc<Lambda>, S
 /// top-level binding defined in `prelude.kk` for `Session` wrapper checking
 /// directly from the cached pre-compiled `prelude` snapshot.
 pub(crate) fn prelude_binding_schemes() -> HashMap<String, crate::common::Scheme> {
-    cached_prelude_module()
-        .interface
+    cached_prelude_interface()
         .value_schemes
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -1740,10 +1833,10 @@ pub(crate) fn inspect_builtin_std_tree(
         });
     };
 
-    let prelude = cached_prelude_module();
+    let prelude_iface = cached_prelude_interface();
     let mut deps: Vec<DepInput<'_>> = vec![DepInput {
         param_name: format!("{}prelude", DEP_PARAM_PREFIX),
-        interface: &prelude.interface,
+        interface: &prelude_iface,
         kind: DepBindingKind::OpenTopLevel {
             span_source: prelude_source(),
             only_fields: None,
@@ -1800,7 +1893,7 @@ pub(crate) fn inspect_builtin_std_tree(
         }
     }
 
-    let (expanded, _) = Expander::expand_with_env(user_tree, &prelude.interface.macros)?;
+    let (expanded, _) = Expander::expand_with_env(user_tree, &prelude_iface.macros)?;
     let mut symbols = HashMap::new();
     let ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
     let out = inspect_unit_with_deps(ast, symbols, &deps)?;
@@ -1820,7 +1913,7 @@ pub(crate) fn inspect_user_tree_with_prelude(
     user_tree: Spanned<crate::construct::token::TokenTree>,
     std_needs: StdNeeds,
 ) -> Result<InspectPipelineOutput, Syntax> {
-    let prelude_mod = cached_prelude_module();
+    let prelude_iface = cached_prelude_interface();
     let std_mods = if std_needs.any() {
         cached_std_modules(std_needs)
     } else {
@@ -1832,13 +1925,14 @@ pub(crate) fn inspect_user_tree_with_prelude(
         None
     };
 
-    let inherited_macros = build_inherited_macros(Some(prelude_mod.as_ref()), &std_mods);
+    let inherited_macros =
+        build_inherited_macros_from_iface(Some(prelude_iface.as_ref()), &std_mods);
     let (user_expanded, _) = Expander::expand_with_env(user_tree, &inherited_macros)?;
     let mut symbols = HashMap::new();
     let user_ast = Parser::parse_with_symbols(user_expanded, &mut symbols)?;
 
-    let deps = build_dep_inputs(
-        Some(prelude_mod.as_ref()),
+    let deps = build_dep_inputs_with_prelude_iface(
+        Some(prelude_iface.as_ref()),
         &std_mods,
         std_bundle_iface.as_ref(),
         &[],
