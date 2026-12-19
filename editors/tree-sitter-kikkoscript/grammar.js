@@ -162,7 +162,10 @@ module.exports = grammar({
 
     grammar_adverb: _ => token.immediate(seq(':', /[a-zA-Z]+/)),
 
-    grammar_sym: _ => token.immediate(seq(':sym<', /[^>]+/, '>')),
+    grammar_sym: _ => token.immediate(choice(
+      seq(':sym<', /[^>]+/, '>'),
+      seq(":sym('", /(?:\\['\\]|[^'\r\n])+/, "')"),
+    )),
 
     grammar_rule_body: $ => seq(
       '{',

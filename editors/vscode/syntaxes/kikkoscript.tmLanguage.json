@@ -43,7 +43,7 @@
       "patterns": [
         {
           "name": "meta.grammar.rule.kikkoscript",
-          "begin": "\\b(?:(proto|multi)\\s+)?(token|rule|regex)((?::[a-zA-Z]+)*)\\s+([a-zA-Z_][a-zA-Z0-9_-]*)(?:(:sym<)([^>]+)(>))?\\s*(\\{)",
+          "begin": "\\b(?:(proto|multi)\\s+)?(token|rule|regex)((?::[a-zA-Z]+)*)\\s+([a-zA-Z_][a-zA-Z0-9_-]*)(?:(?:(:sym<)([^>]+)(>))|(?:(:sym\\(')((?:\\\\['\\\\]|[^'\\r\\n])+)('\\))))?\\s*(\\{)",
           "beginCaptures": {
             "1": { "name": "keyword.declaration.kikkoscript" },
             "2": { "name": "keyword.declaration.kikkoscript" },
@@ -52,7 +52,10 @@
             "5": { "name": "constant.other.symbol.kikkoscript" },
             "6": { "name": "string.unquoted.sym.kikkoscript" },
             "7": { "name": "constant.other.symbol.kikkoscript" },
-            "8": { "name": "punctuation.section.braces.begin.kikkoscript" }
+            "8": { "name": "constant.other.symbol.kikkoscript" },
+            "9": { "name": "string.quoted.single.sym.kikkoscript" },
+            "10": { "name": "constant.other.symbol.kikkoscript" },
+            "11": { "name": "punctuation.section.braces.begin.kikkoscript" }
           },
           "end": "\\}",
           "endCaptures": {

@@ -305,3 +305,134 @@ dot-nl and (not not-nl) and block
     assert!(res.skipped.is_empty());
     assert!(res.truncated_by.is_none());
 }
+
+#[test]
+fn single_quoted_sym_variants_handle_operators_kkb_roundtrip_fmt_and_reject_double_quotes() {
+    let op_grammar_src = r#"grammar Op-Tokens do
+    proto token:a op { <*> }
+    multi token:a op:sym('->') { <sym> }
+    multi token:a op:sym('=>') { <sym> }
+    multi token:a op:sym('>=') { <sym> }
+    multi token:a op:sym('>>') { <sym> }
+    multi token:a op:sym('>') { <sym> }
+    multi token:a op:sym('|>') { <sym> }
+    multi token:a op:sym('\'') { <sym> }
+    multi token:a op:sym('\\') { <sym> }
+    multi token:a op:sym<-> { <sym> }
+    token:a ws { <space>* }
+    rule:a top { ^ [ <op> ]+ $ }
+end
+Op-Tokens
+"#;
+
+    // 1. Formatter preserves `:sym('...')` verbatim and is idempotent.
+    let fmt1 = kikkoscript::format::format_source(op_grammar_src)
+        .expect("format_source must accept :sym('...') rules");
+    let fmt2 = kikkoscript::format::format_source(&fmt1)
+        .expect("format_source must be idempotent on :sym('...') rules");
+    assert_eq!(fmt1, fmt2);
+    assert!(fmt1.contains("op:sym('->')"));
+    assert!(fmt1.contains("op:sym('\\'')"));
+    assert!(fmt1.contains("op:sym('\\\\')"));
+
+    // 2. `.kkb` v2 untrusted round-trip preserves every `:sym('...')` variant without aliasing.
+    let compiler_host = Host::sandbox(2_000_000);
+    let bc = compiler_host
+        .compile_bytecode(Source::source(op_grammar_src))
+        .expect("compile :sym('...') operator grammar");
+    let kkb_bytes = bc.to_bytes().expect("serialize .kkb v2");
+    let reloaded = HostBytecode::from_bytes_untrusted(&kkb_bytes)
+        .expect("untrusted .kkb v2 decode must succeed");
+
+    let mut load_host = Host::sandbox(500_000);
+    let cg = load_host
+        .eval_grammar_bytecode(reloaded)
+        .expect("eval_grammar_bytecode must compile operator grammar");
+
+    // 3. Longest-Token Matching picks `->` over `-`, `>>` and `>=` over `>`, and handles `'` and `\`.
+    let input = "-> => >= >> > |> ' \\ -";
+    let mut budget = 200_000;
+    let tree = cg
+        .parse_spans("top", input, GrammarOptions::default(), &mut budget)
+        .expect("operator grammar must parse all variants");
+    let matched: Vec<(&str, &str)> = tree
+        .children
+        .iter()
+        .map(|op_node| {
+            let sym_node = &op_node.children[0];
+            let (s, e) = sym_node.captures["sym"];
+            (sym_node.rule.as_str(), &input[s..e])
+        })
+        .collect();
+    assert_eq!(
+        matched,
+        vec![
+            ("op:sym<->>", "->"),
+            ("op:sym<=>>", "=>"),
+            ("op:sym<>=>", ">="),
+            ("op:sym<>>>", ">>"),
+            ("op:sym<>>", ">"),
+            ("op:sym<|>>", "|>"),
+            ("op:sym<'>", "'"),
+            ("op:sym<\\>", "\\"),
+            ("op:sym<->", "-"),
+        ]
+    );
+
+    // 4. `:sym<fn>` and `:sym('fn')` canonicalize to the same rule name (caught as duplicate).
+    let dup_src = r#"grammar Dup do
+    proto token op { <*> }
+    multi token op:sym<fn> { <sym> }
+    multi token op:sym('fn') { <sym> }
+end
+"#;
+    let dup_err = compiler_host
+        .compile_bytecode(Source::source(dup_src))
+        .expect_err("duplicate :sym<fn> and :sym('fn') must fail");
+    assert!(
+        dup_err.to_string().contains("Duplicate grammar rule `op:sym<fn>`"),
+        "unexpected duplicate error: {}",
+        dup_err
+    );
+
+    // 5. Reject double-quoted `:sym("->")` (interpolated strings disallowed in lex-time `:sym`).
+    let dq_src = "grammar G do\n    multi token op:sym(\"->\") { <sym> }\nend\n";
+    let dq_err = compiler_host
+        .compile_bytecode(Source::source(dq_src))
+        .expect_err("double-quoted :sym must be rejected");
+    assert!(
+        dq_err.to_string().contains("single-quoted raw string literal"),
+        "unexpected double-quote error: {}",
+        dq_err
+    );
+
+    // 6. Reject empty `:sym('')`, unterminated `:sym('->`, newline inside `:sym`, and unescaped `>` in `:sym<->>`.
+    for (bad, needle) in [
+        (
+            "grammar G do\n    multi token op:sym('') { <sym> }\nend\n",
+            "Empty `:sym('')`",
+        ),
+        (
+            "grammar G do\n    multi token op:sym('->) { <sym> }\nend\n",
+            "Unterminated `:sym('...')`",
+        ),
+        (
+            "grammar G do\n    multi token op:sym('a\nb') { <sym> }\nend\n",
+            "newlines are not allowed",
+        ),
+        (
+            "grammar G do\n    multi token op:sym<->> { <sym> }\nend\n",
+            "use single-quoted `:sym('->')`",
+        ),
+    ] {
+        let err = compiler_host
+            .compile_bytecode(Source::source(bad))
+            .expect_err(&format!("invalid `:sym` must fail: {}", bad));
+        assert!(
+            err.to_string().contains(needle),
+            "expected `{}` in error `{}`",
+            needle,
+            err
+        );
+    }
+}

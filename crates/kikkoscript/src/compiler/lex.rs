@@ -851,7 +851,7 @@ impl Lexer {
         Ok((Token::Lit(Lit::Regex(Arc::new(compiled))), close_end - start))
     }
 
-    /// Lexes one `[proto|multi] token|rule|regex[:adverbs] name[:sym<...>] { ... }`
+    /// Lexes one `[proto|multi] token|rule|regex[:adverbs] name[:sym<...>|:sym('...')] { ... }`
     /// declaration inside a `grammar ... do ... end` body.
     fn lex_grammar_rule(&mut self) -> Result<(), Syntax> {
         let start = self.index;
@@ -955,9 +955,13 @@ impl Lexer {
         let mut rule_name = self.source.contents[pos..pos + name_len].to_string();
         pos += name_len;
 
-        // Optional Raku `:sym<variant>` suffix (e.g., `multi token term:sym<num> { ... }`).
+        // Optional Raku `:sym<variant>` or single-quoted raw `:sym('variant')`
+        // suffix (e.g., `multi token term:sym<num> { ... }` or
+        // `multi token op:sym('->') { <sym> }` for operators containing `>`).
         let mut sym_lit: Option<String> = None;
+        let mut sym_used_angle = false;
         if self.source.contents[pos..self.end].starts_with(":sym<") {
+            sym_used_angle = true;
             let sym_open = pos + 5;
             let mut sym_end = sym_open;
             while sym_end < self.end && bytes[sym_end] != b'>' && bytes[sym_end] != b'\n' {
@@ -972,18 +976,124 @@ impl Lexer {
             let sym_val = self.source.contents[sym_open..sym_end].to_string();
             if sym_val.is_empty() {
                 return Err(Syntax::error(
-                    &format!("Empty `:sym<>` variant on `{} {}`", kind, rule_name),
+                    &format!(
+                        "Empty `:sym<>` variant on `{} {}` (for variants containing `>`, use single-quoted `:sym('>')`)",
+                        kind, rule_name
+                    ),
+                    &Span::new(&self.source, pos, sym_end + 1 - pos),
+                ));
+            }
+            if sym_val.len() > 1_024 {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym<...>` variant on `{} {}` exceeds maximum length of 1024 bytes",
+                        kind, rule_name
+                    ),
                     &Span::new(&self.source, pos, sym_end + 1 - pos),
                 ));
             }
             rule_name.push_str(&self.source.contents[pos..=sym_end]);
             sym_lit = Some(sym_val);
             pos = sym_end + 1;
+        } else if self.source.contents[pos..self.end].starts_with(":sym(") {
+            let paren_start = pos + 5;
+            if paren_start >= self.end {
+                return Err(Syntax::error(
+                    &format!("Unterminated `:sym('...')` on `{} {}`", kind, rule_name),
+                    &Span::new(&self.source, pos, self.end - pos),
+                ));
+            }
+            if bytes[paren_start] == b'"' {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym(...)` on `{} {}` requires a single-quoted raw string literal (e.g. `:sym('->')`); double-quoted strings are interpolated in KikkoScript",
+                        kind, rule_name
+                    ),
+                    &Span::new(&self.source, pos, (paren_start + 1) - pos),
+                ));
+            }
+            if bytes[paren_start] != b'\'' {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected single-quoted raw string literal inside `:sym('...')` on `{} {}`",
+                        kind, rule_name
+                    ),
+                    &Span::new(&self.source, pos, (paren_start + 1).min(self.end) - pos),
+                ));
+            }
+            let mut cur = paren_start + 1; // skip opening '\''
+            let mut sym_val = String::new();
+            let mut closed_quote = false;
+            while cur < self.end {
+                match bytes[cur] {
+                    b'\n' | b'\r' => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unterminated `:sym('...')` on `{} {}` (newlines are not allowed inside `:sym`)",
+                                kind, rule_name
+                            ),
+                            &Span::new(&self.source, pos, cur - pos),
+                        ));
+                    }
+                    b'\\' => {
+                        if cur + 1 < self.end && matches!(bytes[cur + 1], b'\'' | b'\\') {
+                            sym_val.push(bytes[cur + 1] as char);
+                            cur += 2;
+                        } else {
+                            sym_val.push('\\');
+                            cur += 1;
+                        }
+                    }
+                    b'\'' => {
+                        cur += 1;
+                        closed_quote = true;
+                        break;
+                    }
+                    _ => {
+                        let ch = self.source.contents[cur..self.end].chars().next().unwrap();
+                        sym_val.push(ch);
+                        cur += ch.len_utf8();
+                    }
+                }
+            }
+            if !closed_quote || cur >= self.end || bytes[cur] != b')' {
+                return Err(Syntax::error(
+                    &format!(
+                        "Unterminated `:sym('...')` on `{} {}` (expected closing `')`)",
+                        kind, rule_name
+                    ),
+                    &Span::new(&self.source, pos, (cur - pos).max(1)),
+                ));
+            }
+            let close_end = cur + 1;
+            if sym_val.is_empty() {
+                return Err(Syntax::error(
+                    &format!("Empty `:sym('')` variant on `{} {}`", kind, rule_name),
+                    &Span::new(&self.source, pos, close_end - pos),
+                ));
+            }
+            if sym_val.len() > 1_024 {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym('...')` variant on `{} {}` exceeds maximum length of 1024 bytes",
+                        kind, rule_name
+                    ),
+                    &Span::new(&self.source, pos, close_end - pos),
+                ));
+            }
+            // Canonicalize to `{rule}:sym<{sym_val}>` so `<*>` proto dispatch,
+            // `CompiledGrammar`, left-recursion checks, and duplicate detection
+            // treat `:sym<fn>` and `:sym('fn')` uniformly.
+            rule_name.push_str(":sym<");
+            rule_name.push_str(&sym_val);
+            rule_name.push('>');
+            sym_lit = Some(sym_val);
+            pos = close_end;
         } else if is_multi {
             return Err(Syntax::error(
                 &format!(
-                    "`multi {} {}` requires a `:sym<...>` variant suffix (e.g. `multi {} {}:sym<name> {{ ... }}`)",
-                    kind, rule_name, kind, rule_name
+                    "`multi {} {}` requires a `:sym<...>` or `:sym('...')` variant suffix (e.g. `multi {} {}:sym<name> {{ ... }}` or `multi {} {}:sym('->') {{ ... }}`)",
+                    kind, rule_name, kind, rule_name, kind, rule_name
                 ),
                 &Span::new(&self.source, name_start, pos - name_start),
             ));
@@ -995,10 +1105,15 @@ impl Lexer {
             pos += 1;
         }
         if pos >= self.end || bytes[pos] != b'{' {
+            let hint = if sym_used_angle && pos < self.end && bytes[pos] == b'>' {
+                " (for `:sym` variants containing `>`, use single-quoted `:sym('->')`)"
+            } else {
+                ""
+            };
             return Err(Syntax::error(
                 &format!(
-                    "Expected `{{ ... }}` pattern body for `{} {}` in `grammar`",
-                    kind, rule_name
+                    "Expected `{{ ... }}` pattern body for `{} {}` in `grammar`{}",
+                    kind, rule_name, hint
                 ),
                 &Span::point(&self.source, pos),
             ));
