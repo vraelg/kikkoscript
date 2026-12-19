@@ -2,8 +2,8 @@
 ;;;;
 ;;;; Re-exports the prelude's `To-String` trait and `to-string` method alongside
 ;;;; composable formatting builders (`fmt-concat`, `fmt-join`, `fmt-lines`,
-;;;; `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`).
-;;;; Lazily loaded when a script references `std.fmt`.
+;;;; `fmt-bracket`, `fmt-kv`, `fmt-indent`, `fmt-pad-left`, `fmt-pad-right`,
+;;;; `transfer-case`). Lazily loaded when a script references `std.fmt`.
 
 std = mod do
     fmt = mod do
@@ -11,7 +11,7 @@ std = mod do
             To-String, fmt-to-string as to-string,
             fmt-concat, fmt-join, fmt-lines,
             fmt-bracket, fmt-kv, fmt-indent,
-            fmt-pad-left, fmt-pad-right,
+            fmt-pad-left, fmt-pad-right, transfer-case,
         }
 
         ;;; Re-exported `To-String` conversion function (`To-String a => a -> String`).
@@ -57,6 +57,58 @@ std = mod do
         fmt-pad-right = width text -> do
             w = str-display-width text
             if w >= width then text else text ~ str-repeat (width - w) " "
+        end
+
+        ;;; Transfers the casing style of `template` onto `target` (approximating
+        ;;; Raku `:samecase` / `:ii` cleanly with `regex-replace-with`):
+        ;;; ALL-UPPER -> uppercase, all-lower -> lowercase, Title-Case -> title case,
+        ;;; and mixed case -> per-grapheme case mirroring (extending the last cased
+        ;;; grapheme's mode across any remaining tail of `target`).
+        transfer-case :: String -> String -> String
+        transfer-case = template target -> if str-is-empty template or str-is-empty target then
+            target
+        else do
+            has-case = s -> str-upper s != str-lower s
+            is-upper = s -> has-case s and str-upper s == s
+            is-lower = s -> has-case s and str-lower s == s
+            if not (has-case template) then
+                target
+            else if is-upper template then
+                str-upper target
+            else if is-lower template then
+                str-lower target
+            else do
+                t-gs = str-graphemes template
+                r-gs = str-graphemes target
+                is-title = match t-gs do
+                    | [th, ..tt] -> is-upper th and is-lower (str-concat tt)
+                    | [] -> false
+                end
+                if is-title then
+                    match r-gs do
+                        | [rh, ..rt] -> str-upper rh ~ str-lower (str-concat rt)
+                        | [] -> target
+                    end
+                else do
+                    apply-mode = (mode, g) -> match mode do
+                        | :upper -> str-upper g
+                        | :lower -> str-lower g
+                        | _ -> g
+                    end
+                    go = (ts, rs, last-mode, acc) -> match (ts, rs) do
+                        | (_, []) -> str-concat acc
+                        | ([], [rg, ..r-more]) -> go ([], r-more, last-mode, [..acc, apply-mode (last-mode, rg)])
+                        | ([tg, ..t-more], [rg, ..r-more]) ->
+                            if is-upper tg then
+                            go (t-more, r-more, :upper, [..acc, str-upper rg])
+                        else if is-lower tg then
+                            go (t-more, r-more, :lower, [..acc, str-lower rg])
+                        else
+                            go (t-more, r-more, last-mode, [..acc, rg])
+                    end
+                    go (t-gs, r-gs, :none, [])
+                end
+            end
         end
     end
 end

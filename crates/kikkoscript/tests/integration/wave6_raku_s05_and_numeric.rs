@@ -394,3 +394,72 @@ self-app = x -> x x
         ])
     );
 }
+
+#[test]
+fn regex_replace_with_and_std_fmt_transfer_case() {
+    let src = r#"
+use std.fmt.{ transfer-case }
+
+; 1. Pure callback replacement + Raku `:ii` / `:samecase` approximation.
+out1 = "The Cat saw a CAT, a cat, and a cAt."
+    |> regex-replace-with /:i cat/ (m -> transfer-case m.text "dog")
+assert-eq out1 "The Dog saw a DOG, a dog, and a dOg."
+
+; 2. Transfer-case edge cases: empty, uncased, longer tail extension, mixed-case, Unicode.
+assert-eq (transfer-case "" "Foo") "Foo"
+assert-eq (transfer-case "CAT" "") ""
+assert-eq (transfer-case "123" "Foo") "Foo"
+assert-eq (transfer-case "CAT" "elephant") "ELEPHANT"
+assert-eq (transfer-case "cat" "ELEPHANT") "elephant"
+assert-eq (transfer-case "Cat" "ELEPHANT") "Elephant"
+assert-eq (transfer-case "Ab-Cd" "xy-zw") "Xy-Zw"
+assert-eq (transfer-case "abC" "wxyz") "wxYZ"
+assert-eq (transfer-case "Éclair" "über") "Über"
+
+; 3. Capture access (`m.captures`, `m.pos`), `<( ... )>` capture-marker spans, and no-match fast path.
+out2 = "x=10, y=20"
+    |> regex-replace-with /$<k>=<ident> '=' $<v>=<digit>+/ (m -> "${map-get-or 'k' '' m.captures}:${to-string (unwrap (parse-int (map-get-or 'v' '0' m.captures)) * 2)}")
+assert-eq out2 "x:20, y:40"
+
+out3 = "foo=1 bar=2"
+    |> regex-replace-with /<ident> '=' <( <digit>+ )>/ (m -> "[${m.text}]")
+assert-eq out3 "foo=[1] bar=[2]"
+
+assert-eq (regex-replace-with /zzz/ (_ -> "X") "unchanged") "unchanged"
+
+; 4. Effect-polymorphic callback using pure algebraic `run-state` (`can State-Get, State-Put`).
+(numbered, final-count) = run-state 0 (
+    -> "a b c" |> regex-replace-with /<alpha>+/ (
+        m -> do
+            n = get-state () + 1
+            put-state n
+            "${m.text}${to-string n}"
+        end
+    )
+)
+assert-eq numbered "a1 b2 c3"
+assert-eq final-count 3
+
+; 5. Zero-width matches (boundary / empty-string insertion) match `regex-replace` semantics.
+assert-eq
+    (regex-replace-with /^/ (_ -> "> ") "hello")
+    (regex-replace /^/ "> " "hello")
+assert-eq
+    (regex-replace-with /<?before <upper>>/ (_ -> "-") "fooBarBaz")
+    "foo-Bar-Baz"
+
+(out1, out2, out3, numbered)
+"#;
+    let val = Host::new()
+        .eval_str(src)
+        .expect("regex-replace-with and std.fmt.transfer-case must evaluate cleanly");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::string("The Dog saw a DOG, a dog, and a dOg."),
+            Data::string("x:20, y:40"),
+            Data::string("foo=[1] bar=[2]"),
+            Data::string("a1 b2 c3"),
+        ])
+    );
+}

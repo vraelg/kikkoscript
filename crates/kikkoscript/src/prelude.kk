@@ -1294,6 +1294,27 @@ str-is-empty = text -> str-len text == 0
 ;;; Splits `text` into lines, normalizing `\r\n` to `\n` and returning `[]` for `""`.
 str-lines = text -> if str-len text == 0 then [] else str-split "\n" (str-replace "\r\n" "\n" text)
 
+;;; Replaces every non-overlapping match of `rx` in `text` by applying
+;;; `transform` to each match record (`{ text, start, end, captures, pos }`).
+;;; Effect-polymorphic: `transform` may perform arbitrary algebraic effects (`can e`).
+regex-replace-with = rx transform text -> match regex-find-all rx text do
+    | [] -> text
+    | matches -> do
+        len = str-byte-len text
+        go = (cursor, acc, rem) -> match rem do
+            | [] -> str-concat [..acc, str-byte-slice cursor len text]
+            | [m, ..more] -> do
+                seg-start = max cursor m.start
+                next-cursor = max seg-start m.end
+                prefix = str-byte-slice cursor seg-start text
+                repl = transform m
+                go (next-cursor, [..acc, prefix, repl], more)
+            end
+        end
+        go (0, [], matches)
+    end
+end
+
 ;;; Static user-facing string conversion trait used by string interpolation
 ;;; (`"${expr}"`), `std.io` (`print`/`println`), and `std.fmt`.
 ;;; Implement `impl To-String for My-Type do to-string = ... end` for custom types;
