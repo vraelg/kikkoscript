@@ -4,8 +4,10 @@
 //! lexical scope so [`Compiler`](crate::compiler::Compiler) can emit:
 //! 1. `Opcode::Move` instead of `Opcode::Load` on dead local reads,
 //! 2. `Opcode::TakeField` / `Opcode::TakeFieldAt` on overwritten fields of dead
-//!    record-update bases (`St { ..st, xs = st.xs ++ [n] }`), and
-//! 3. By-move partial arguments for dead, definitely-initialized captures of
+//!    record-update bases (`St { ..st, xs = st.xs ++ [n], count = st.count + 1 }`),
+//! 3. `Opcode::TakeCap` on pure non-reentrant `:=` updates of captured `mut`
+//!    upvalues (`log := [..log, x]`, `m := map-assoc k v m`, `st := St { ..st, ... }`), and
+//! 4. By-move partial arguments for dead, definitely-initialized captures of
 //!    strictly one-shot `ScopedHandle` and `ScopedRestart` bodies.
 //!
 //! Keeping `Arc::strong_count == 1` on uniquely owned lists, records, maps,
@@ -18,12 +20,12 @@
 //! sound even across algebraic effects, conditions, and restarts.
 
 use crate::{
-    common::Spanned,
+    common::{Builtin, SpanKey, Spanned},
     compat::*,
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
-        tree::{Base, HandleArmMatch, Pattern, RestartArm, ScopedHandleArm, SST},
+        tree::{Base, BinOp, HandleArmMatch, Pattern, RestartArm, ScopedHandleArm, SST},
     },
 };
 
@@ -36,6 +38,9 @@ pub(crate) struct MovePlan {
     /// Preorder `Base::Symbol` visit indices of `Base::Field(Base::Symbol(st), k)`
     /// inside dead-base record updates that should emit `TakeField` / `TakeFieldAt`.
     take_field_sites: HashSet<usize>,
+    /// Preorder `Base::Symbol` visit indices of captured `mut` variables inside
+    /// pure non-reentrant `:=` updates that should emit `Opcode::TakeCap`.
+    take_cap_sites: HashSet<usize>,
     /// All local symbols of this scope that may be heap-captured via `Capture`
     /// by any nested closure, defer, module, handler, or restart.
     captured: HashSet<UniqueSymbol>,
@@ -59,6 +64,11 @@ impl MovePlan {
     #[inline]
     pub(crate) fn should_take_field(&self, site_idx: usize) -> bool {
         self.take_field_sites.contains(&site_idx)
+    }
+
+    #[inline]
+    pub(crate) fn should_take_cap(&self, site_idx: usize) -> bool {
+        self.take_cap_sites.contains(&site_idx)
     }
 
     #[inline]
@@ -88,6 +98,7 @@ pub(crate) fn analyze_scope_moves(
     scope: &Scope,
     live_at_exit: &[UniqueSymbol],
     param_syms: &[UniqueSymbol],
+    field_slots: &HashMap<SpanKey, u16>,
 ) -> MovePlan {
     let mut hard_captured = HashSet::new();
     collect_hard_captured_locals(body, &mut hard_captured, false);
@@ -99,9 +110,10 @@ pub(crate) fn analyze_scope_moves(
     let total_scoped_bodies = def_init_at_body.len();
 
     loop {
-        let mut live: HashSet<UniqueSymbol> = live_at_exit.iter().copied().collect();
+        let mut live = LiveState::from_whole(live_at_exit.iter().copied().collect());
         let mut move_sites = HashSet::new();
         let mut take_field_sites = HashSet::new();
+        let mut take_cap_sites = HashSet::new();
         let mut moved_body_captures = HashMap::new();
         let mut newly_captured = HashSet::new();
         let mut protected_bases = Vec::new();
@@ -109,6 +121,7 @@ pub(crate) fn analyze_scope_moves(
         let mut body_cursor = total_scoped_bodies;
         let mut ctx = BackwardCtx {
             scope,
+            field_slots,
             hard_captured: &hard_captured,
             def_init_at_body: &def_init_at_body,
             cursor: &mut cursor,
@@ -116,6 +129,8 @@ pub(crate) fn analyze_scope_moves(
             protected_bases: &mut protected_bases,
             move_sites: &mut move_sites,
             take_field_sites: &mut take_field_sites,
+            take_cap_sites: &mut take_cap_sites,
+            take_cap_target: None,
             moved_body_captures: &mut moved_body_captures,
             newly_captured: &mut newly_captured,
         };
@@ -132,6 +147,7 @@ pub(crate) fn analyze_scope_moves(
             return MovePlan {
                 move_sites,
                 take_field_sites,
+                take_cap_sites,
                 captured: hard_captured,
                 moved_body_captures,
                 total_sites,
@@ -147,6 +163,7 @@ pub(crate) fn analyze_handle_dispatch_moves(
     arms: &[ScopedHandleArm<Spanned<SST>>],
     scope: &Scope,
     param_syms: &[UniqueSymbol],
+    field_slots: &HashMap<SpanKey, u16>,
 ) -> MovePlan {
     let mut hard_captured = HashSet::new();
     let mut total_sites = 0usize;
@@ -190,17 +207,19 @@ pub(crate) fn analyze_handle_dispatch_moves(
     loop {
         let mut move_sites = HashSet::new();
         let mut take_field_sites = HashSet::new();
+        let mut take_cap_sites = HashSet::new();
         let mut moved_body_captures = HashMap::new();
         let mut newly_captured = HashSet::new();
         for (arm, &(site_start, site_end, body_start, body_end)) in
             arms.iter().zip(body_ranges.iter())
         {
-            let mut live = HashSet::new();
+            let mut live = LiveState::default();
             let mut protected_bases = Vec::new();
             let mut cursor = site_end;
             let mut body_cursor = body_end;
             let mut ctx = BackwardCtx {
                 scope,
+                field_slots,
                 hard_captured: &hard_captured,
                 def_init_at_body: &def_init_at_body,
                 cursor: &mut cursor,
@@ -208,6 +227,8 @@ pub(crate) fn analyze_handle_dispatch_moves(
                 protected_bases: &mut protected_bases,
                 move_sites: &mut move_sites,
                 take_field_sites: &mut take_field_sites,
+                take_cap_sites: &mut take_cap_sites,
+                take_cap_target: None,
                 moved_body_captures: &mut moved_body_captures,
                 newly_captured: &mut newly_captured,
             };
@@ -225,6 +246,7 @@ pub(crate) fn analyze_handle_dispatch_moves(
             return MovePlan {
                 move_sites,
                 take_field_sites,
+                take_cap_sites,
                 captured: hard_captured,
                 moved_body_captures,
                 total_sites,
@@ -240,6 +262,7 @@ pub(crate) fn analyze_restart_dispatch_moves(
     arms: &[RestartArm<Spanned<SST>, UniqueSymbol>],
     scope: &Scope,
     param_syms: &[UniqueSymbol],
+    field_slots: &HashMap<SpanKey, u16>,
 ) -> MovePlan {
     let mut hard_captured = HashSet::new();
     let mut total_sites = 0usize;
@@ -266,17 +289,19 @@ pub(crate) fn analyze_restart_dispatch_moves(
     loop {
         let mut move_sites = HashSet::new();
         let mut take_field_sites = HashSet::new();
+        let mut take_cap_sites = HashSet::new();
         let mut moved_body_captures = HashMap::new();
         let mut newly_captured = HashSet::new();
         for (arm, &(site_start, site_end, body_start, body_end)) in
             arms.iter().zip(body_ranges.iter())
         {
-            let mut live = HashSet::new();
+            let mut live = LiveState::default();
             let mut protected_bases = Vec::new();
             let mut cursor = site_end;
             let mut body_cursor = body_end;
             let mut ctx = BackwardCtx {
                 scope,
+                field_slots,
                 hard_captured: &hard_captured,
                 def_init_at_body: &def_init_at_body,
                 cursor: &mut cursor,
@@ -284,6 +309,8 @@ pub(crate) fn analyze_restart_dispatch_moves(
                 protected_bases: &mut protected_bases,
                 move_sites: &mut move_sites,
                 take_field_sites: &mut take_field_sites,
+                take_cap_sites: &mut take_cap_sites,
+                take_cap_target: None,
                 moved_body_captures: &mut moved_body_captures,
                 newly_captured: &mut newly_captured,
             };
@@ -301,6 +328,7 @@ pub(crate) fn analyze_restart_dispatch_moves(
             return MovePlan {
                 move_sites,
                 take_field_sites,
+                take_cap_sites,
                 captured: hard_captured,
                 moved_body_captures,
                 total_sites,
@@ -636,8 +664,78 @@ fn mark_symbols_live(sst: &Spanned<SST>, live: &mut HashSet<UniqueSymbol>) {
     }
 }
 
+#[derive(Clone, Default)]
+struct LiveState {
+    /// Whole symbols read at or after the current program point.
+    whole: HashSet<UniqueSymbol>,
+    /// Individual fields `(sym, field_name)` read at or after this point inside
+    /// a dead-base `RecordUpdate`, allowing independent overwritten fields to
+    /// each be moved via `TakeField` / `TakeFieldAt` regardless of field order.
+    fields: HashSet<(UniqueSymbol, String)>,
+}
+
+impl LiveState {
+    fn from_whole(whole: HashSet<UniqueSymbol>) -> Self {
+        LiveState {
+            whole,
+            fields: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    fn contains_whole(&self, sym: UniqueSymbol) -> bool {
+        self.whole.contains(&sym)
+    }
+
+    #[inline]
+    fn contains_any(&self, sym: UniqueSymbol) -> bool {
+        self.whole.contains(&sym) || self.fields.iter().any(|(s, _)| *s == sym)
+    }
+
+    #[inline]
+    fn contains_field(&self, sym: UniqueSymbol, field: &str) -> bool {
+        self.whole.contains(&sym)
+            || self
+                .fields
+                .iter()
+                .any(|(s, f)| *s == sym && f.as_str() == field)
+    }
+
+    #[inline]
+    fn insert_whole(&mut self, sym: UniqueSymbol) {
+        self.whole.insert(sym);
+    }
+
+    #[inline]
+    fn insert_field(&mut self, sym: UniqueSymbol, field: &str) {
+        self.fields.insert((sym, field.to_string()));
+    }
+
+    #[inline]
+    fn remove_all(&mut self, sym: UniqueSymbol) {
+        self.whole.remove(&sym);
+        self.fields.retain(|(s, _)| *s != sym);
+    }
+
+    fn clear(&mut self) {
+        self.whole.clear();
+        self.fields.clear();
+    }
+
+    fn extend_from(&mut self, other: LiveState) {
+        self.whole.extend(other.whole);
+        self.fields.extend(other.fields);
+    }
+
+    fn extend_borrowed(&mut self, other: &LiveState) {
+        self.whole.extend(other.whole.iter().copied());
+        self.fields.extend(other.fields.iter().cloned());
+    }
+}
+
 struct BackwardCtx<'a> {
     scope: &'a Scope,
+    field_slots: &'a HashMap<SpanKey, u16>,
     hard_captured: &'a HashSet<UniqueSymbol>,
     def_init_at_body: &'a [HashSet<UniqueSymbol>],
     cursor: &'a mut usize,
@@ -645,8 +743,122 @@ struct BackwardCtx<'a> {
     protected_bases: &'a mut Vec<UniqueSymbol>,
     move_sites: &'a mut HashSet<usize>,
     take_field_sites: &'a mut HashSet<usize>,
+    take_cap_sites: &'a mut HashSet<usize>,
+    take_cap_target: Option<*const Spanned<SST>>,
     moved_body_captures: &'a mut HashMap<usize, Vec<UniqueSymbol>>,
     newly_captured: &'a mut HashSet<UniqueSymbol>,
+}
+
+fn unwrap_simple_assign_target(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) => unwrap_simple_assign_target(&inner.item),
+        _ => None,
+    }
+}
+
+fn strip_type_ascribe(mut sst: &Spanned<SST>) -> &Spanned<SST> {
+    while let SST::Base(Base::TypeAscribe(inner, _)) = &sst.item {
+        sst = inner;
+    }
+    sst
+}
+
+/// Returns `true` when `sst` cannot execute user calls, algebraic effects,
+/// conditions, assignments, or reads of `target_sym` — guaranteeing a pure
+/// non-reentrant window between `TakeCap target_sym` and `SaveCap target_sym`.
+fn is_pure_non_reentrant_expr(sst: &Spanned<SST>, target_sym: UniqueSymbol) -> bool {
+    match &sst.item {
+        SST::Base(base) => match base {
+            Base::Lit(_) | Base::Label(_, _) | Base::Wildcard | Base::Builtin(_) => true,
+            Base::Symbol(sym) => *sym != target_sym,
+            Base::List(xs) | Base::Tuple(xs) => xs
+                .iter()
+                .all(|x| is_pure_non_reentrant_expr(x, target_sym)),
+            Base::Record(fs) | Base::NominalRecord(_, fs) => fs
+                .iter()
+                .all(|(_, v)| is_pure_non_reentrant_expr(v, target_sym)),
+            Base::UnaryOp(_, inner) | Base::TypeAscribe(inner, _) | Base::Field(inner, _) => {
+                is_pure_non_reentrant_expr(inner, target_sym)
+            }
+            Base::BinOp(op, a, b) => {
+                !matches!(op, BinOp::Div | BinOp::Rem)
+                    && is_pure_non_reentrant_expr(a, target_sym)
+                    && is_pure_non_reentrant_expr(b, target_sym)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Identifies the single `Base::Symbol(target_sym)` AST node inside `expr` that
+/// is guaranteed to execute inside a pure, non-reentrant, condition-free window
+/// right before `SaveCap target_sym`, allowing `Opcode::TakeCap` in-place CoW.
+fn find_take_cap_node(
+    pat: &Pattern<UniqueSymbol>,
+    expr: &Spanned<SST>,
+    scope: &Scope,
+) -> Option<*const Spanned<SST>> {
+    let target_sym = unwrap_simple_assign_target(pat)?;
+    scope.nonlocal_index(target_sym)?;
+    let rhs = strip_type_ascribe(expr);
+    match &rhs.item {
+        // 1. `target := target ++ rhs` (`[..target, x]`) or `target := target ~ rhs`
+        //    with a pure, non-reentrant `rhs` that cannot read `target`.
+        SST::Base(Base::BinOp(BinOp::SeqConcat | BinOp::Concat, left, right)) => {
+            let left_inner = strip_type_ascribe(left);
+            if matches!(left_inner.item, SST::Base(Base::Symbol(s)) if s == target_sym)
+                && is_pure_non_reentrant_expr(right, target_sym)
+            {
+                return Some(left_inner as *const Spanned<SST>);
+            }
+            None
+        }
+        // 2. `target := Name { ..target, k = v, ... }`: all field values `v`
+        //    finish evaluating BEFORE `base` (`target`) runs immediately prior
+        //    to `Opcode::RecordUpdate` and `SaveCap`.
+        SST::Base(Base::RecordUpdate(base, _) | Base::NominalRecordUpdate(_, base, _)) => {
+            let base_inner = strip_type_ascribe(base);
+            if matches!(base_inner.item, SST::Base(Base::Symbol(s)) if s == target_sym) {
+                return Some(base_inner as *const Spanned<SST>);
+            }
+            None
+        }
+        // 3. Pure total data-last CoW builtins (`map-assoc`, `map-dissoc`,
+        //    `map-merge`, `set-conj`, `set-disj`, `list-reverse`): all earlier
+        //    arguments finish evaluating BEFORE the final data-last `target`
+        //    argument runs immediately prior to the builtin and `SaveCap`.
+        SST::Base(Base::Call(_, _)) => {
+            let mut cur = rhs;
+            let mut args_rev: Vec<&Spanned<SST>> = Vec::new();
+            while let SST::Base(Base::Call(fun, arg)) = &cur.item {
+                args_rev.push(arg);
+                cur = strip_type_ascribe(fun);
+            }
+            let expected_arity = match &cur.item {
+                SST::Base(Base::Builtin(Builtin::MapAssoc)) => 3,
+                SST::Base(Base::Builtin(
+                    Builtin::MapDissoc
+                    | Builtin::MapMerge
+                    | Builtin::SetConj
+                    | Builtin::SetDisj,
+                )) => 2,
+                SST::Base(Base::Builtin(Builtin::ListReverse)) => 1,
+                _ => return None,
+            };
+            if args_rev.len() != expected_arity {
+                return None;
+            }
+            let last_arg = strip_type_ascribe(args_rev[0]);
+            if matches!(last_arg.item, SST::Base(Base::Symbol(s)) if s == target_sym) {
+                Some(last_arg as *const Spanned<SST>)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Exact backward liveness analysis (strict reverse of `Compiler::walk`
@@ -654,7 +866,7 @@ struct BackwardCtx<'a> {
 /// `body_cursor` at each `ScopedHandle`/`ScopedRestart`.
 fn analyze_backward(
     sst: &Spanned<SST>,
-    live: &mut HashSet<UniqueSymbol>,
+    live: &mut LiveState,
     take_ctx: Option<(UniqueSymbol, &HashSet<&str>)>,
     ctx: &mut BackwardCtx<'_>,
 ) {
@@ -684,10 +896,17 @@ fn analyze_backward(
                 let is_local = ctx.scope.is_local(*sym);
                 let is_captured = ctx.hard_captured.contains(sym);
                 let is_protected = ctx.protected_bases.contains(sym);
-                if is_local && !is_captured && !is_protected && !live.contains(sym) {
+                if is_local && !is_captured && !is_protected && !live.contains_any(*sym) {
                     ctx.move_sites.insert(site);
+                } else if !is_local
+                    && ctx.scope.nonlocal_index(*sym).is_some()
+                    && ctx
+                        .take_cap_target
+                        .is_some_and(|target| core::ptr::eq(sst, target))
+                {
+                    ctx.take_cap_sites.insert(site);
                 }
-                live.insert(*sym);
+                live.insert_whole(*sym);
             }
             Base::Wildcard
             | Base::Lit(_)
@@ -702,29 +921,29 @@ fn analyze_backward(
                     check_sym,
                     ..
                 } => {
-                    live.remove(check_sym);
-                    mark_symbols_live(predicate, live);
+                    live.remove_all(*check_sym);
+                    mark_symbols_live(predicate, &mut live.whole);
                 }
                 crate::construct::tree::TypeDeclBody::Record {
                     contract: Some(c), ..
                 } => {
-                    live.remove(&c.check_sym);
-                    mark_symbols_live(&c.predicate, live);
+                    live.remove_all(c.check_sym);
+                    mark_symbols_live(&c.predicate, &mut live.whole);
                 }
                 _ => {}
             },
             Base::Effect(sym, _) => {
-                live.remove(sym);
+                live.remove_all(*sym);
             }
             Base::EffectAlias(_, _) => {}
             Base::Trait(decl) => {
-                live.remove(&decl.sym.item);
+                live.remove_all(decl.sym.item);
                 for m in &decl.methods {
-                    live.remove(&m.sym.item);
+                    live.remove_all(m.sym.item);
                 }
             }
             Base::Impl(decl) => {
-                live.remove(&decl.dict_sym);
+                live.remove_all(decl.dict_sym);
                 for (_, _, expr) in decl.methods.iter().rev() {
                     analyze_backward(expr, live, take_ctx, ctx);
                 }
@@ -746,7 +965,7 @@ fn analyze_backward(
                     SST::Base(Base::Symbol(sym))
                         if ctx.scope.is_local(*sym)
                             && !ctx.hard_captured.contains(sym)
-                            && !live.contains(sym)
+                            && !live.contains_any(*sym)
                             && !ctx.protected_bases.contains(sym) =>
                     {
                         Some(*sym)
@@ -757,15 +976,17 @@ fn analyze_backward(
                     analyze_backward(base, live, None, ctx);
                     let overwritten: HashSet<&str> =
                         fs.iter().map(|(k, _)| k.as_str()).collect();
-                    // `base_sym` was dead before `base`; track whether `fields`
-                    // reads `base_sym` while protecting it from `Opcode::Move`.
-                    live.remove(&base_sym);
+                    // `base_sym` was dead before `base`; track per-field reads
+                    // across `fields` while protecting `base_sym` from `Opcode::Move`
+                    // so multi-field updates take every independent overwritten
+                    // field regardless of field order.
+                    live.remove_all(base_sym);
                     ctx.protected_bases.push(base_sym);
                     for (_, v) in fs.iter().rev() {
                         analyze_backward(v, live, Some((base_sym, &overwritten)), ctx);
                     }
                     ctx.protected_bases.pop();
-                    live.insert(base_sym);
+                    live.insert_whole(base_sym);
                 } else {
                     analyze_backward(base, live, take_ctx, ctx);
                     for (_, v) in fs.iter().rev() {
@@ -776,15 +997,27 @@ fn analyze_backward(
             Base::Field(rec, field_name) => {
                 if let Some((base_sym, overwritten)) = take_ctx {
                     if let SST::Base(Base::Symbol(sym)) = &rec.item {
-                        if *sym == base_sym
-                            && overwritten.contains(field_name.as_str())
-                            && !live.contains(sym)
-                        {
+                        if *sym == base_sym && !live.contains_whole(*sym) {
                             debug_assert!(*ctx.cursor > 0, "vaporize cursor underflow");
                             *ctx.cursor -= 1;
                             let site = *ctx.cursor;
-                            ctx.take_field_sites.insert(site);
-                            live.insert(*sym);
+                            if overwritten.contains(field_name.as_str())
+                                && !live.contains_field(*sym, field_name)
+                            {
+                                ctx.take_field_sites.insert(site);
+                            }
+                            if ctx.field_slots.contains_key(&sst.span.key()) {
+                                // Statically verified closed-record field access is
+                                // infallible (`:std/missing-field` cannot occur), so
+                                // only mark this individual field live and allow
+                                // earlier independent overwritten fields to take in-place.
+                                live.insert_field(*sym, field_name);
+                            } else {
+                                // Untyped or open-record field access may raise
+                                // `:std/missing-field` exposing the whole record,
+                                // so block earlier fields from taking before this read.
+                                live.insert_whole(*sym);
+                            }
                             return;
                         }
                     }
@@ -804,12 +1037,15 @@ fn analyze_backward(
                 let kills_take_base = take_ctx
                     .is_some_and(|(base_sym, _)| pattern_binds_symbol(&pat.item, base_sym));
                 kill_pattern_symbols(&pat.item, live);
+                let prev_take_cap = ctx.take_cap_target;
+                ctx.take_cap_target = find_take_cap_node(&pat.item, expr, ctx.scope);
                 analyze_backward(
                     expr,
                     live,
                     if kills_take_base { None } else { take_ctx },
                     ctx,
                 );
+                ctx.take_cap_target = prev_take_cap;
             }
             // Reverse of `Compiler::call` (`fun` then `arg`): walk `arg`, then `fun`.
             Base::Call(fun, arg) => {
@@ -829,23 +1065,23 @@ fn analyze_backward(
                 analyze_backward(else_b, &mut live_else, take_ctx, ctx);
                 analyze_backward(then_b, &mut live_then, take_ctx, ctx);
                 live.clear();
-                live.extend(live_then);
-                live.extend(live_else);
+                live.extend_from(live_then);
+                live.extend_from(live_else);
                 analyze_backward(cond, live, take_ctx, ctx);
             }
             Base::Match(scrutinee, arms) => {
-                let mut merged = HashSet::new();
+                let mut merged = LiveState::default();
                 // Walk arms in reverse so a failed `if` guard preserves liveness
                 // of any outer locals read by subsequent arms.
                 for arm in arms.iter().rev() {
                     let mut live_arm = live.clone();
                     analyze_backward(&arm.body, &mut live_arm, take_ctx, ctx);
                     if let Some(g) = &arm.guard {
-                        live_arm.extend(merged.iter().copied());
+                        live_arm.extend_borrowed(&merged);
                         analyze_backward(g, &mut live_arm, take_ctx, ctx);
                     }
                     kill_pattern_symbols(&arm.pattern.item, &mut live_arm);
-                    merged.extend(live_arm);
+                    merged.extend_from(live_arm);
                 }
                 *live = merged;
                 analyze_backward(scrutinee, live, take_ctx, ctx);
@@ -862,7 +1098,7 @@ fn analyze_backward(
 fn analyze_scoped_body_backward(
     body_nonlocals: &[UniqueSymbol],
     dispatch_nonlocals: &[UniqueSymbol],
-    live: &mut HashSet<UniqueSymbol>,
+    live: &mut LiveState,
     ctx: &mut BackwardCtx<'_>,
 ) {
     debug_assert!(*ctx.body_cursor > 0, "vaporize scoped-body cursor underflow");
@@ -874,7 +1110,7 @@ fn analyze_scoped_body_backward(
     for &sym in body_nonlocals {
         if ctx.scope.is_local(sym) {
             if !ctx.hard_captured.contains(&sym)
-                && !live.contains(&sym)
+                && !live.contains_any(sym)
                 && !ctx.protected_bases.contains(&sym)
                 && def_init.contains(&sym)
                 && moved.len() < MAX_MOVED_BODY_CAPTURES
@@ -889,10 +1125,10 @@ fn analyze_scoped_body_backward(
         ctx.moved_body_captures.insert(body_idx, moved);
     }
     for &sym in body_nonlocals {
-        live.insert(sym);
+        live.insert_whole(sym);
     }
     for &sym in dispatch_nonlocals {
-        live.insert(sym);
+        live.insert_whole(sym);
     }
 }
 
@@ -953,16 +1189,16 @@ fn pattern_binds_symbol(pat: &Pattern<UniqueSymbol>, target: UniqueSymbol) -> bo
     }
 }
 
-fn kill_pattern_symbols(pat: &Pattern<UniqueSymbol>, live: &mut HashSet<UniqueSymbol>) {
+fn kill_pattern_symbols(pat: &Pattern<UniqueSymbol>, live: &mut LiveState) {
     match pat {
         Pattern::Symbol(sym) => {
-            live.remove(sym);
+            live.remove_all(*sym);
         }
         Pattern::Label(_, inner) | Pattern::Typed(inner, _) => {
             kill_pattern_symbols(&inner.item, live);
         }
         Pattern::As(alias, inner) => {
-            live.remove(&alias.item);
+            live.remove_all(alias.item);
             kill_pattern_symbols(&inner.item, live);
         }
         Pattern::Tuple(xs) => {

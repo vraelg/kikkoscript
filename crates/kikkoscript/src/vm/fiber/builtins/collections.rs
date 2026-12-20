@@ -7,7 +7,7 @@ use crate::{
     vm::trace::Trace,
 };
 
-use super::helpers::{expect_map, expect_set, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
+use super::helpers::{expect_int, expect_map, expect_set, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
 use crate::vm::fiber::Fiber;
 
 impl Fiber {
@@ -613,6 +613,25 @@ impl Fiber {
                         "`record-merge` expects two Records, found '{}' and '{}'",
                         ovr.format_preview(128),
                         base.format_preview(128)
+                    ))),
+                }
+            }
+            Builtin::ListGet => {
+                let (idx_data, list_data) = expect_tuple2(span, arg, "list-get")?;
+                let idx = expect_int(span, idx_data, "list-get")?;
+                match list_data {
+                    Data::List(items) => {
+                        match usize::try_from(idx)
+                            .ok()
+                            .and_then(|i| items.as_slice().get(i))
+                        {
+                            Some(val) => Ok(Data::label("Some", val.clone())),
+                            None => Ok(Data::label("None", Data::Unit)),
+                        }
+                    }
+                    other => Err(type_err(span, &format!(
+                        "`list-get` expects a List, found '{}'",
+                        other.format_preview(256)
                     ))),
                 }
             }

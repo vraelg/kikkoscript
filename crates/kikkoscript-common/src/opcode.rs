@@ -205,8 +205,12 @@ pub enum Opcode {
     ExitDeferScope = 83,
     /// Pops top-of-stack and pushes `true` if it is a `Data::Record`, else `false`.
     IsRecord = 84,
+    /// Vaporized capture move for pure in-place `mut` upvalue updates (`TakeCap <cap: u16>`):
+    /// moves the captured value out of a `Strong` upvalue cell (replacing with `Data::Unit`)
+    /// so uniquely owned collections stay `Arc::strong_count == 1` across `:=` mutations.
+    TakeCap = 85,
     /// Does nothing. Must always be last.
-    Noop = 85,
+    Noop = 86,
 }
 
 impl TryFrom<u8> for Opcode {
@@ -338,7 +342,8 @@ impl Opcode {
             82 => Opcode::EnterDeferScope,
             83 => Opcode::ExitDeferScope,
             84 => Opcode::IsRecord,
-            85 => Opcode::Noop,
+            85 => Opcode::TakeCap,
+            86 => Opcode::Noop,
             _ => return None,
         })
     }
@@ -397,6 +402,7 @@ impl Opcode {
             | Opcode::Load
             | Opcode::Move
             | Opcode::LoadCap
+            | Opcode::TakeCap
             | Opcode::Tuple
             | Opcode::List
             | Opcode::Record

@@ -342,6 +342,7 @@ fn wave_e_zero_panic_fiber_decoding_on_raw_malformed_bytecode() {
         ),
         ("oob Load", vec![Opcode::Load as u8, 50, 0]),
         ("oob LoadCap", vec![Opcode::LoadCap as u8, 50, 0]),
+        ("oob TakeCap", vec![Opcode::TakeCap as u8, 50, 0]),
         ("truncated MoveAdd", vec![Opcode::MoveAdd as u8, 0, 0]),
         ("truncated TakeField", vec![Opcode::TakeField as u8, 0, 0]),
         ("truncated TakeFieldAt", vec![Opcode::TakeFieldAt as u8, 0, 0, 0, 0]),

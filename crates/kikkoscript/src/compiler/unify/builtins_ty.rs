@@ -491,6 +491,11 @@ impl Unifier {
             Builtin::F64Scale => {
                 curried_fn(self, vec![Ty::Float, Ty::FloatArray], Ty::FloatArray, None)
             }
+            Builtin::ListGet => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                let opt = self.option_ty(a.clone());
+                curried_fn(self, vec![Ty::Int, Ty::List(Box::new(a))], opt, None)
+            }
             Builtin::ListReverse => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 let list = Ty::List(Box::new(a));

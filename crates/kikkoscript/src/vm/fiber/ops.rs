@@ -277,15 +277,14 @@ impl Fiber {
     pub(super) fn seq_concat_values(&mut self, left: Data, right: Data) -> Result<Data, Trace> {
         match (left, right) {
             (Data::Bytes(mut l), Data::Bytes(r)) => {
-                let needed = if Arc::strong_count(&l) == 1 {
+                let needed = if l.is_unique_owned() {
                     r.len()
                 } else {
                     l.len().saturating_add(r.len())
                 };
                 self.charge_work_steps(needed)?;
                 self.charge_bytes(needed)?;
-                let target = Arc::make_mut(&mut l);
-                target.extend_from_slice(&r);
+                l.make_mut().extend_from_slice(&r);
                 Ok(Data::Bytes(l))
             }
             (Data::List(mut l), Data::List(r)) => {

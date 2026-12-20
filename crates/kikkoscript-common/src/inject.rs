@@ -376,10 +376,7 @@ impl Inject for Bytes {
 
     fn deserialize(data: Data) -> Option<Self> {
         match data {
-            Data::Bytes(buf) => Some(Bytes(match Arc::try_unwrap(buf) {
-                Ok(v) => v,
-                Err(shared) => (*shared).clone(),
-            })),
+            Data::Bytes(buf) => Some(Bytes(buf.into_vec())),
             _ => None,
         }
     }

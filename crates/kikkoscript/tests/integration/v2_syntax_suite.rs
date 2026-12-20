@@ -2852,3 +2852,315 @@ count sums == 500 and nth 0 sums == 0 and nth 499 sums == 1497
     assert_eq!(flat_out[0], 1);
     assert_eq!(flat_out[259_999], 260_000);
 }
+
+#[test]
+fn batch5_performance_cliffs_and_fbip_completeness() {
+    use kikkoscript::{
+        common::{
+            bytecode::{decode_host_bytecode, encode_host_bytecode},
+            opcode::Opcode,
+        },
+        compile_source_checked,
+    };
+
+    // 1. O(1) `list-get` and O(1) `nth` (including negative/OOB conditions & `:use-value` restart).
+    let list_get_ok: bool = Host::sandbox(600_000)
+        .eval_str_as(
+            r#"
+xs = range 0 20000
+basic = (
+    list-get 0 xs == Some 0,
+    list-get 19999 xs == Some 19999,
+    list-get 20000 xs == None,
+    list-get (-1) xs == None,
+    (xs |> list-get 42) == Some 42,
+    nth 19999 xs == 19999,
+)
+neg-msg = do
+    on-raise err do
+        | :std/index-out-of-bounds info -> info.message
+    end
+    _ = nth (-3) xs
+    ""
+end
+oob-restarted = do
+    on-raise err do
+        | :std/index-out-of-bounds _ -> err.restart :use-value 777
+    end
+    nth 99999 xs
+end
+; 500 lookups at index 19,999 would exceed 10M steps if `nth` were O(N).
+loop-nth = (i, acc) -> if i == 0 then acc else loop-nth (i - 1, acc + nth 19999 xs)
+sum-nth = loop-nth (500, 0)
+basic == (true, true, true, true, true, true)
+    and neg-msg == "List index cannot be negative"
+    and oob-restarted == 777
+    and sum-nth == 500 * 19999
+"#,
+        )
+        .expect("O(1) list-get and nth must succeed within tight step budget");
+    assert!(list_get_ok);
+
+    // 2. O(1) `KkStr` `is_flat_ascii` fast paths (`str-len`, `str-at`, `str-slice`,
+    //    `str-scalar-len`, `str-scalar-slice`, `str-index-of`, `str-is-nfc`) while
+    //    preserving exact UAX #29 grapheme semantics for `\r\n` and Unicode clusters.
+    let ascii_fast_ok: bool = Host::sandbox(500_000)
+        .eval_str_as(
+            r#"
+big = str-repeat 10000 "0123456789"
+loop-str = (i, acc) -> if i == 0 then
+    acc
+else do
+    n = str-len big
+    sn = str-scalar-len big
+    ch = str-at 99999 big |> option-or ""
+    sl = str-slice 50000 50005 big
+    ssl = str-scalar-slice 50000 50005 big
+    ok = n == 100000 and sn == 100000 and ch == "9" and sl == "01234" and ssl == "01234" and str-is-nfc big
+    loop-str (i - 1, acc and ok)
+end
+; 400 iterations over a 100 KB ASCII string would require 40M+ steps without O(1) flat-ASCII cache.
+fast-ok = loop-str (400, true)
+crlf = "a\r\nb"
+emoji = "a👨‍👩‍👧‍👦b"
+non-ascii-ok = (
+    str-len crlf == 3,
+    str-scalar-len crlf == 4,
+    str-at 1 crlf == Some "\r\n",
+    str-slice 1 2 crlf == "\r\n",
+    str-len emoji == 3,
+    str-at 1 emoji == Some "👨‍👩‍👧‍👦",
+    str-index-of "bc" "abcdef" == Some 1,
+    str-index-of "b" crlf == Some 2,
+    str-nfc big == big,
+)
+fast-ok and non-ascii-ok == (true, true, true, true, true, true, true, true, true)
+"#,
+        )
+        .expect("O(1) flat-ASCII string fast paths and UAX #29 fallback must succeed");
+    assert!(ascii_fast_ok);
+
+    // 3. Zero-copy `Data::Bytes` (`KkBytes`) slicing + retention compaction + CoW isolation.
+    let bytes_ok: bool = Host::sandbox(2_000_000)
+        .with_memory_budget(512 * 1024)
+        .eval_str_as(
+            r#"
+big-str = str-repeat 1024 "0123456789abcdef"
+big = bytes-from-str big-str
+; 400 half-buffer slices (400 * 8 KiB = 3.2 MiB if copied) stay well under 512 KiB via zero-copy sharing.
+slice-loop = (i, acc) -> if i == 0 then
+    acc
+else do
+    s = bytes-slice 100 8292 big
+    slice-loop (i - 1, acc + bytes-len s)
+end
+total-sliced = slice-loop (400, 0)
+a = bytes-slice 0 4 big
+b = bytes-slice 4 8 big
+a-mod = bytes-set 0 65 a
+conc = a ++ b
+hex-ok = bytes-to-hex (bytes-slice 0 4 (bytes-from-list [1, 2, 3, 4, 5])) == "01020304"
+sha-ok = sha256-hex (bytes-slice 0 3 (bytes-from-str "abcdef")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+u32-ok = bytes-read-u32-be 0 (bytes-slice 1 5 (bytes-from-list [0, 0, 0, 1, 2, 9])) == Some 258
+; Distinct slices of the same buffer compare unequal; CoW mutation leaves original untouched.
+total-sliced == 400 * 8192
+    and a != b
+    and bytes-to-str a == Ok "0123"
+    and bytes-to-str b == Ok "4567"
+    and bytes-to-str a-mod == Ok "A123"
+    and bytes-to-str conc == Ok "01234567"
+    and hex-ok and sha-ok and u32-ok
+"#,
+        )
+        .expect("zero-copy KkBytes slicing and CoW mutation must succeed within 512 KiB budget");
+    assert!(bytes_ok);
+
+    // 4. Multi-field `RecordUpdate` `TakeField` FBIP regardless of field order + soundness guards.
+    let multi_field_src = r#"
+record St = { xs :: [Int], count :: Int, tag :: Int }
+step = (n, st) -> if n == 0 then
+    st
+else
+    step (n - 1, St { ..st, xs = st.xs ++ [n], count = st.count + 1 })
+res = step (4000, St { xs = [], count = 0, tag = 7 })
+(list-len res.xs, res.count, res.tag)
+"#;
+    let (mf_lam, _) = compile_source_checked(Source::source(multi_field_src)).expect("compile");
+    assert!(
+        mf_lam.count_opcode(Opcode::TakeFieldAt) + mf_lam.count_opcode(Opcode::TakeField) >= 2,
+        "multi-field dead-base record update must emit TakeField/TakeFieldAt for BOTH xs and count"
+    );
+    let mf_res: (i64, i64, i64) = Host::sandbox(4_000_000)
+        .with_memory_budget(1024 * 1024)
+        .eval_str_as(multi_field_src)
+        .expect("multi-field TakeField FBIP must run O(N) within 1 MiB budget");
+    assert_eq!(mf_res, (4000, 4000, 7));
+
+    // Soundness: whole-record read in a later field (`helper st`), duplicate field read
+    // (`copy = st.xs`), and non-overwritten field read (`st.tag`) all stay 100% pure.
+    let mf_sound_ok: bool = Host::sandbox(500_000)
+        .eval_str_as(
+            r#"
+record St2 = { xs :: [Int], copy :: [Int], count :: Int, tag :: Int }
+helper = r -> count r.xs + r.tag
+s0 = St2 { xs = [1, 2], copy = [], count = 0, tag = 10 }
+s1 = St2 { ..s0, xs = s0.xs ++ [3], count = helper s0 }
+s2 = St2 { ..s1, xs = s1.xs ++ [4], copy = s1.xs }
+s3 = St2 { ..s2, xs = s2.xs ++ [s2.tag] }
+s1.xs == [1, 2, 3] and s1.count == 12
+    and s2.xs == [1, 2, 3, 4] and s2.copy == [1, 2, 3]
+    and s3.xs == [1, 2, 3, 4, 10]
+"#,
+        )
+        .expect("TakeField soundness guards must preserve exact immutable values");
+    assert!(mf_sound_ok);
+
+    // 5. Guarded `Opcode::TakeCap` for captured `mut` collections + aliasing/re-entrancy soundness.
+    let takecap_src = r#"
+record Acc = { n :: Int, tag :: String }
+mut xs = []
+mut buf = ""
+mut m = {}
+mut s = #{}
+mut acc = Acc { n = 0, tag = "ok" }
+
+push-all = k -> if k == 0 then
+    ()
+else do
+    xs := [..xs, k]
+    buf := buf ~ "ab"
+    m := map-assoc k k m
+    s := set-conj k s
+    acc := Acc { ..acc, n = acc.n + 1 }
+    push-all (k - 1)
+end
+
+push-all 2000
+((list-len xs, str-byte-len buf, map-count m), (set-count s, acc.n, acc.tag))
+"#;
+    let (tc_lam, _) = compile_source_checked(Source::source(takecap_src)).expect("compile");
+    assert!(
+        tc_lam.count_opcode(Opcode::TakeCap) >= 5,
+        "pure non-reentrant captured mut updates must emit Opcode::TakeCap (found {})",
+        tc_lam.count_opcode(Opcode::TakeCap)
+    );
+    // Round-trip `.kkb` v2 containing `Opcode::TakeCap` and verify clean execution under 2 MiB.
+    let kkb_bytes = encode_host_bytecode(&tc_lam, &[]).expect("encode kkb with TakeCap");
+    let (decoded_lam, _) = decode_host_bytecode(&kkb_bytes).expect("decode kkb with TakeCap");
+    assert!(decoded_lam.verify_detailed().is_ok());
+    assert!(decoded_lam.count_opcode(Opcode::TakeCap) >= 5);
+
+    let tc_res: ((i64, i64, i64), (i64, i64, String)) = Host::sandbox(5_000_000)
+        .with_memory_budget(2 * 1024 * 1024)
+        .eval_str_as(takecap_src)
+        .expect("TakeCap mut upvalue updates must run O(N) within 2 MiB budget");
+    assert_eq!(tc_res, ((2000, 4000, 2000), (2000, 2000, "ok".to_string())));
+
+    // Soundness: aliased snapshots, re-entrant RHS calls, and self-double-reads stay exact,
+    // and `std.par` still rejects closures containing `TakeCap`.
+    let tc_sound_ok: bool = Host::sandbox(500_000)
+        .eval_str_as(
+            r#"
+mut log = [1, 2]
+snap = log
+add = x -> do
+    log := [..log, x]
+end
+add 3
+
+mut reent = [10]
+peek-and-bump = () -> do
+    cur = count reent
+    reent := [..reent, 99]
+    cur
+end
+trigger = () -> do
+    reent := [..reent, peek-and-bump ()]
+end
+trigger ()
+
+mut dbl = [1, 2]
+dup = () -> do
+    dbl := dbl ++ dbl
+end
+dup ()
+
+snap == [1, 2] and log == [1, 2, 3] and reent == [10, 1] and dbl == [1, 2, 1, 2]
+"#,
+        )
+        .expect("TakeCap aliasing, re-entrancy, and double-read soundness must hold");
+    assert!(tc_sound_ok);
+
+    let par_takecap_err = Host::new()
+        .with_par()
+        .eval_str(
+            r#"
+use std.par.{ par-map }
+mut xs = []
+bad = n -> do
+    xs := [..xs, n]
+    n
+end
+par-map bad [1, 2, 3]
+"#,
+        )
+        .expect_err("std.par must reject closures containing TakeCap / SaveCap");
+    assert!(
+        par_takecap_err.to_string().contains("mut"),
+        "expected mut rejection in par-map, got: {}",
+        par_takecap_err
+    );
+
+    // 6. O(N) `std.path.normalize` (tricky edge cases + 1,500-segment path under tight budget).
+    let path_ok: bool = Host::sandbox(2_000_000)
+        .with_memory_budget(1024 * 1024)
+        .eval_str_as(
+            r#"
+use std.path.{ normalize }
+edge-ok = (
+    normalize "/a/b/../c" == "/a/c",
+    normalize "/a/../../b" == "/b",
+    normalize "/a/../b/../c" == "/c",
+    normalize "a/.." == ".",
+    normalize "a/../.." == "..",
+    normalize "../../a/../b" == "../../b",
+    normalize "a/../b/../.." == "..",
+    normalize "///a/./b//../c" == "/a/c",
+    normalize "" == ".",
+)
+deep-segs = map (i -> if i % 5 == 0 then ".." else "seg") (range 0 1500)
+deep-path = "/" ~ str-join "/" deep-segs
+deep-norm = normalize deep-path
+; 1500 segments: 300 ".." (indices 0,5,10,...,1495). Index 0 clamps at root; 299 cancel 299 "seg"s;
+; remaining "seg" count = 1200 - 299 = 901.
+deep-ok = count (str-split "/" deep-norm) == 902 and str-starts-with "/seg/" deep-norm
+edge-ok == (true, true, true, true, true, true, true, true, true) and deep-ok
+"#,
+        )
+        .expect("O(N) std.path.normalize must pass all edge cases and 1500-segment stress test");
+    assert!(path_ok);
+
+    // 7. Relaxed `uncurry_sst` for irrefutable `Pattern::Tuple` and `Pattern::Record` parameters
+    //    unlocking multi-arg `TailCallSelfN` with zero closure allocation.
+    let uncurry_src = r#"
+record Pt = { x :: Int, y :: Int }
+
+go-pair = (a, b) n -> if n == 0 then a + b else go-pair (a + 1, b + 2) (n - 1)
+go-rec = Pt { x, y } n -> if n == 0 then x + y else go-rec (Pt { x = x + 1, y = y + 2 }) (n - 1)
+
+partial-pair = go-pair (10, 20)
+partial-rec = go-rec (Pt { x = 10, y = 20 })
+
+(go-pair (0, 0) 5000, go-rec (Pt { x = 0, y = 0 }) 5000, partial-pair 5, partial-rec 5)
+"#;
+    let (unc_lam, _) = compile_source_checked(Source::source(uncurry_src)).expect("compile");
+    assert!(
+        unc_lam.count_opcode(Opcode::TailCallSelfN) >= 2,
+        "uncurry_sst must collapse irrefutable Tuple and Record parameters into multi-arg TailCallSelfN (found {})",
+        unc_lam.count_opcode(Opcode::TailCallSelfN)
+    );
+    let unc_res: (i64, i64, i64, i64) = Host::sandbox(2_000_000)
+        .eval_str_as(uncurry_src)
+        .expect("uncurried Tuple and Record recursive functions must succeed");
+    assert_eq!(unc_res, (15000, 15000, 45, 45));
+}

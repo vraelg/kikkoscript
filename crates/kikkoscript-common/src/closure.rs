@@ -426,6 +426,23 @@ impl Upvalue {
         }
     }
 
+    /// Moves the current value out of a `Strong` capture cell (replacing it with
+    /// `Some(Data::Unit)`) so uniquely owned CoW collections stay
+    /// `Arc::strong_count == 1` across `:=` mutations (`Opcode::TakeCap`).
+    /// Falls back to `load()` for `WeakGroup` back-edges and leaves `None`
+    /// untouched for uninitialized slots.
+    pub fn take_for_update(&self) -> Option<Data> {
+        match self {
+            Upvalue::Strong(cell) => {
+                let mut guard = lock_unpoisoned(&cell.slot);
+                let prev = guard.take()?;
+                *guard = Some(Data::Unit);
+                Some(prev)
+            }
+            Upvalue::WeakGroup { .. } => self.load(),
+        }
+    }
+
     /// Writes `data` into this upvalue, dropping any previous value *after*
     /// releasing the lock guard.
     pub fn store(&self, data: Data) {

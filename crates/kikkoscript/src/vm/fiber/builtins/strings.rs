@@ -71,14 +71,22 @@ impl Fiber {
     ) -> Result<Data, Trace> {
         match builtin {
             Builtin::StrLen => {
-                let s = expect_str_ref(span, &arg, "str-len")?;
+                let kk = expect_kk_str_ref(span, &arg, "str-len")?;
+                if kk.is_flat_ascii() {
+                    return Ok(Data::Integer(kk.len() as i64));
+                }
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
                 Ok(Data::Integer(
                     crate::common::unicode::grapheme::grapheme_len(s) as i64,
                 ))
             }
             Builtin::StrScalarLen => {
-                let s = expect_str_ref(span, &arg, "str-scalar-len")?;
+                let kk = expect_kk_str_ref(span, &arg, "str-scalar-len")?;
+                if kk.is_flat_ascii() {
+                    return Ok(Data::Integer(kk.len() as i64));
+                }
+                let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
                 Ok(Data::Integer(s.chars().count() as i64))
             }
@@ -282,12 +290,16 @@ impl Fiber {
                 let start = expect_int(span, start_data, "str-slice")?;
                 let end = expect_int(span, end_data, "str-slice")?;
                 let kk = expect_kk_str_ref(span, &s_data, "str-slice")?;
-                let s = kk.as_str();
-                self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
-                let (blo, bhi) =
-                    crate::common::unicode::grapheme::grapheme_slice_bytes(s, lo, hi);
+                let (blo, bhi) = if kk.is_flat_ascii() {
+                    let n = kk.len();
+                    (lo.min(n), hi.min(n))
+                } else {
+                    let s = kk.as_str();
+                    self.charge_work_steps(s.len())?;
+                    crate::common::unicode::grapheme::grapheme_slice_bytes(s, lo, hi)
+                };
                 if blo >= bhi {
                     Ok(Data::string(""))
                 } else {
@@ -306,13 +318,28 @@ impl Fiber {
                 let start = expect_int(span, start_data, "str-scalar-slice")?;
                 let end = expect_int(span, end_data, "str-scalar-slice")?;
                 let kk = expect_kk_str_ref(span, &s_data, "str-scalar-slice")?;
-                let s = kk.as_str();
-                self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
                 if lo >= hi {
                     Ok(Data::string(""))
+                } else if kk.is_flat_ascii() {
+                    let n = kk.len();
+                    let blo = lo.min(n);
+                    let bhi = hi.min(n);
+                    if blo >= bhi {
+                        Ok(Data::string(""))
+                    } else {
+                        let (sliced, alloc_b) = kk
+                            .slice_bytes_with_alloc(blo, bhi)
+                            .expect("valid flat ASCII slice");
+                        if alloc_b > 0 {
+                            self.charge_bytes(alloc_b)?;
+                        }
+                        Ok(Data::String(sliced))
+                    }
                 } else {
+                    let s = kk.as_str();
+                    self.charge_work_steps(s.len())?;
                     let mut byte_lo = s.len();
                     let mut byte_hi = s.len();
                     let mut found_lo = false;
@@ -374,11 +401,24 @@ impl Fiber {
                 let (idx_data, s_data) = expect_tuple2(span, arg, "str-grapheme-at")?;
                 let idx = expect_int(span, idx_data, "str-grapheme-at")?;
                 let kk = expect_kk_str_ref(span, &s_data, "str-grapheme-at")?;
-                let s = kk.as_str();
-                self.charge_work_steps(s.len())?;
                 if idx < 0 {
                     Ok(Data::label("None", Data::Unit))
+                } else if kk.is_flat_ascii() {
+                    let i = idx as usize;
+                    if i < kk.len() {
+                        let (sliced, alloc_b) = kk
+                            .slice_bytes_with_alloc(i, i + 1)
+                            .expect("valid flat ASCII index");
+                        if alloc_b > 0 {
+                            self.charge_bytes(alloc_b)?;
+                        }
+                        Ok(Data::label("Some", Data::String(sliced)))
+                    } else {
+                        Ok(Data::label("None", Data::Unit))
+                    }
                 } else {
+                    let s = kk.as_str();
+                    self.charge_work_steps(s.len())?;
                     match crate::common::unicode::grapheme::grapheme_at_bytes(s, idx as usize) {
                         Some((lo, hi)) => {
                             let (sliced, alloc_b) = kk
@@ -403,11 +443,19 @@ impl Fiber {
             Builtin::StrIndexOf => {
                 let (needle_data, hay_data) = expect_tuple2(span, arg, "str-index-of")?;
                 let needle = expect_str_ref(span, &needle_data, "str-index-of")?;
-                let hay = expect_str_ref(span, &hay_data, "str-index-of")?;
+                let hay_kk = expect_kk_str_ref(span, &hay_data, "str-index-of")?;
+                let hay = hay_kk.as_str();
                 self.charge_work_steps(hay.len())?;
-                match crate::common::unicode::grapheme::grapheme_index_of(hay, needle) {
-                    Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
-                    None => Ok(Data::label("None", Data::Unit)),
+                if hay_kk.is_flat_ascii() {
+                    match hay.find(needle) {
+                        Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
+                        None => Ok(Data::label("None", Data::Unit)),
+                    }
+                } else {
+                    match crate::common::unicode::grapheme::grapheme_index_of(hay, needle) {
+                        Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        None => Ok(Data::label("None", Data::Unit)),
+                    }
                 }
             }
             Builtin::StrTrimStart => {
@@ -512,7 +560,11 @@ impl Fiber {
             }
             Builtin::StrNfc | Builtin::StrNfd | Builtin::StrNfkc | Builtin::StrNfkd => {
                 let op_name = builtin.name();
-                let s = expect_str_ref(span, &arg, op_name)?;
+                let kk = expect_kk_str_ref(span, &arg, op_name)?;
+                if kk.is_flat_ascii() {
+                    return Ok(Data::String(kk.clone()));
+                }
+                let s = kk.as_str();
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
@@ -548,7 +600,11 @@ impl Fiber {
                 }
             }
             Builtin::StrIsNfc => {
-                let s = expect_str_ref(span, &arg, "str-is-nfc")?;
+                let kk = expect_kk_str_ref(span, &arg, "str-is-nfc")?;
+                if kk.is_flat_ascii() {
+                    return Ok(Data::Boolean(true));
+                }
+                let s = kk.as_str();
                 let (_, init_budget) = self.take_op_step_budget(5_000_000);
                 let mut budget = init_budget;
                 let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);

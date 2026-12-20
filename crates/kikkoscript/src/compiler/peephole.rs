@@ -45,6 +45,7 @@ pub(super) enum IrOp {
     Load(u16),
     Move(u16),
     LoadCap(u16),
+    TakeCap(u16),
     Call,
     TailCall(u16),
     CallSelf,
@@ -175,6 +176,7 @@ impl IrOp {
             | IrOp::Load(_)
             | IrOp::Move(_)
             | IrOp::LoadCap(_)
+            | IrOp::TakeCap(_)
             | IrOp::Tuple(_)
             | IrOp::List(_)
             | IrOp::Record(_)
@@ -426,6 +428,10 @@ impl CodeBuf {
                 }
                 IrOp::LoadCap(c) => {
                     lambda.emit(Opcode::LoadCap);
+                    lambda.emit_u16(c);
+                }
+                IrOp::TakeCap(c) => {
+                    lambda.emit(Opcode::TakeCap);
                     lambda.emit_u16(c);
                 }
                 IrOp::Call => lambda.emit(Opcode::Call),

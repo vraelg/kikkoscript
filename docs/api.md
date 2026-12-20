@@ -101,7 +101,8 @@ when uniquely owned):
 | `reverse` / `list-reverse` | `[a] -> [a]` (O(N)) |
 | `first` | `[a] -> a can raise :std/empty-list` (offers `:use-value`) |
 | `rest` | `[a] -> [a] can raise :std/empty-list` (offers `:use-value`) |
-| `nth` | `Int -> [a] -> a can raise :std/index-out-of-bounds` (offers `:use-value`) |
+| `list-get` | `Int -> [a] -> Option a` (O(1) total indexed lookup) |
+| `nth` | `Int -> [a] -> a can raise :std/index-out-of-bounds` (O(1), offers `:use-value`) |
 | `map` | `(a -> b can e) -> [a] -> [b] can e` |
 | `filter` / `remove` | `(a -> Bool can e) -> [a] -> [a] can e` |
 | `keep` | `(a -> Option b can e) -> [a] -> [b] can e` |

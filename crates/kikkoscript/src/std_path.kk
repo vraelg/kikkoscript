@@ -28,20 +28,21 @@ std = mod do
         path-is-abs :: String -> Bool
         path-is-abs = is-abs
 
-        ; Internal helper collapsing `.` and `..` segments cleanly.
+        ; Internal O(N) helper collapsing `.` and `..` segments cleanly via
+        ; right-to-left parent-skip cancellation and O(1) amortized CoW append.
         collapse-segments = (abs, segs) -> do
-            step = (remaining, stack) -> match remaining do
-                | [] -> list-reverse stack
-                | ["", ..rest] -> step (rest, stack)
-                | [".", ..rest] -> step (rest, stack)
-                | ["..", ..rest] -> match stack do
-                    | [] -> if abs then step (rest, []) else step (rest, [".."])
-                    | ["..", .._] -> step (rest, ["..", ..stack])
-                    | [_, ..tail] -> step (rest, tail)
-                end
-                | [seg, ..rest] -> step (rest, [seg, ..stack])
+            push-ups = (n, acc) -> if n <= 0 then acc else push-ups (n - 1, [..acc, ".."])
+            step = (remaining, skip, acc) -> match remaining do
+                | [] -> list-reverse (if abs then acc else push-ups (skip, acc))
+                | ["", ..rest] -> step (rest, skip, acc)
+                | [".", ..rest] -> step (rest, skip, acc)
+                | ["..", ..rest] -> step (rest, skip + 1, acc)
+                | [seg, ..rest] -> if skip > 0 then
+                    step (rest, skip - 1, acc)
+                else
+                    step (rest, 0, [..acc, seg])
             end
-            step (segs, [])
+            step (list-reverse segs, 0, [])
         end
 
         ;;; Normalizes a POSIX path by collapsing duplicate `/` separators and

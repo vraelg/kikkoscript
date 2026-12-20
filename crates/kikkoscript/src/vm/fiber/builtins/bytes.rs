@@ -134,11 +134,11 @@ impl Fiber {
                         format!("Byte index {} out of bounds for length {}", idx, buf.len()),
                     )));
                 }
-                if Arc::strong_count(&buf) > 1 {
+                if !buf.is_unique_owned() {
                     self.charge_work_steps(buf.len())?;
                     self.charge_bytes(buf.len())?;
                 }
-                Arc::make_mut(&mut buf)[i] = val as u8;
+                buf.make_mut()[i] = val as u8;
                 Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
             }
             Builtin::BytesPush => {
@@ -152,14 +152,14 @@ impl Fiber {
                         format!("Byte value {} is outside 0..=255", val),
                     )));
                 }
-                let charge = if Arc::strong_count(&buf) == 1 {
+                let charge = if buf.is_unique_owned() {
                     1
                 } else {
                     self.charge_work_steps(buf.len())?;
                     buf.len().saturating_add(1)
                 };
                 self.charge_bytes(charge)?;
-                Arc::make_mut(&mut buf).push(val as u8);
+                buf.make_mut().push(val as u8);
                 Ok(BuiltinOutcome::Value(Data::Bytes(buf)))
             }
             Builtin::BytesSlice => {
@@ -169,11 +169,12 @@ impl Fiber {
                 let end = usize::try_from(expect_int(span, end_data, "bytes-slice")?.max(0))
                     .unwrap_or(usize::MAX);
                 let buf = expect_bytes(span, b_data, "bytes-slice")?;
-                let s = start.min(buf.len());
-                let e = end.min(buf.len()).max(s);
-                self.charge_work_steps(e - s)?;
-                self.charge_bytes(e - s)?;
-                Ok(BuiltinOutcome::Value(Data::bytes(buf[s..e].to_vec())))
+                let (sliced, alloc_b) = buf.slice_with_alloc(start, end);
+                if alloc_b > 0 {
+                    self.charge_work_steps(alloc_b)?;
+                    self.charge_bytes(alloc_b)?;
+                }
+                Ok(BuiltinOutcome::Value(Data::Bytes(sliced)))
             }
             Builtin::BytesXor => {
                 let (a_data, b_data) = expect_tuple2(span, arg, "bytes-xor")?;

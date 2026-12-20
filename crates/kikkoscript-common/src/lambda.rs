@@ -554,7 +554,7 @@ impl Lambda {
                     check_local(slot, opcode, op_pc)?;
                     op1 = slot;
                 }
-                Opcode::SaveCap | Opcode::LoadCap => {
+                Opcode::SaveCap | Opcode::LoadCap | Opcode::TakeCap => {
                     let cap = read_u16(op_pc + 1, opcode, op_pc)?;
                     if cap >= self.captures.len() {
                         return Err(alloc::format!(
@@ -848,6 +848,7 @@ impl Lambda {
                 | Opcode::Load
                 | Opcode::Move
                 | Opcode::LoadCap
+                | Opcode::TakeCap
                 | Opcode::Closure
                 | Opcode::LoadAdd
                 | Opcode::LoadSub
@@ -1760,7 +1761,7 @@ impl Lambda {
             let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
                 return vec![true; self.captures.len()];
             };
-            if opcode == Opcode::SaveCap {
+            if opcode == Opcode::SaveCap || opcode == Opcode::TakeCap {
                 if let Some(cap_idx) = self.read_u16_at(index + 1) {
                     if let Some(slot) = mutated.get_mut(cap_idx as usize) {
                         *slot = true;
@@ -2534,6 +2535,7 @@ impl fmt::Display for Lambda {
                 | Opcode::Load
                 | Opcode::Move
                 | Opcode::LoadCap
+                | Opcode::TakeCap
                 | Opcode::Tuple
                 | Opcode::List
                 | Opcode::Record

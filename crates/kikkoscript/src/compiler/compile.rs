@@ -173,7 +173,8 @@ impl Compiler {
         uncurry_sst(&mut tree);
         let mut compiler = Compiler::base_with_hints(scope, decimal_float_spans, field_slots)?;
         compiler.setup_scope_recursion(&tree, &[])?;
-        compiler.move_plan = analyze_scope_moves(&tree, &compiler.scope, &[], &[]);
+        compiler.move_plan =
+            analyze_scope_moves(&tree, &compiler.scope, &[], &[], &compiler.field_slots);
         compiler.walk(&tree)?;
         debug_assert_eq!(compiler.sym_visit_count, compiler.move_plan.total_sites);
         debug_assert_eq!(
@@ -448,7 +449,11 @@ impl Compiler {
             Ok(())
         } else if let Some(i) = self.scope.nonlocal_index(unique_symbol) {
             let idx = checked_u16(i, "Capture index", None)?;
-            self.code_buf.push(IrOp::LoadCap(idx));
+            if self.move_plan.should_take_cap(site) {
+                self.code_buf.push(IrOp::TakeCap(idx));
+            } else {
+                self.code_buf.push(IrOp::LoadCap(idx));
+            }
             Ok(())
         } else {
             unreachable!("Hoister guarantees every referenced symbol is local or captured")
@@ -631,7 +636,8 @@ impl Compiler {
             self.code_buf.push(IrOp::Del);
             self.setup_scope_recursion(body, &[])?;
             let export_syms: Vec<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
-            self.move_plan = analyze_scope_moves(body, &self.scope, &export_syms, &[]);
+            self.move_plan =
+                analyze_scope_moves(body, &self.scope, &export_syms, &[], &self.field_slots);
             self.walk(body)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             debug_assert_eq!(
@@ -717,7 +723,8 @@ impl Compiler {
                 self.resolve_assign(sym)?;
             }
             self.setup_scope_recursion(body, &moved)?;
-            self.move_plan = analyze_scope_moves(body, &self.scope, &[], &moved);
+            self.move_plan =
+                analyze_scope_moves(body, &self.scope, &[], &moved, &self.field_slots);
             self.walk_expr(body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             debug_assert_eq!(
@@ -829,7 +836,12 @@ impl Compiler {
                 &dispatch_params,
             )?;
             self.move_plan =
-                analyze_handle_dispatch_moves(&handle.arms, &self.scope, &dispatch_params);
+                analyze_handle_dispatch_moves(
+                    &handle.arms,
+                    &self.scope,
+                    &dispatch_params,
+                    &self.field_slots,
+                );
             let locals_count = self.locals_u16()?;
 
             // Unpack the 4-tuple passed by `Fiber::dispatch_yield`
@@ -958,7 +970,12 @@ impl Compiler {
                 &dispatch_params,
             )?;
             self.move_plan =
-                analyze_restart_dispatch_moves(&restart.arms, &self.scope, &dispatch_params);
+                analyze_restart_dispatch_moves(
+                    &restart.arms,
+                    &self.scope,
+                    &dispatch_params,
+                    &self.field_slots,
+                );
             let locals_count = self.locals_u16()?;
 
             self.code_buf.push(IrOp::UnTuple(0));
@@ -1391,7 +1408,8 @@ impl Compiler {
                 collect_pattern_symbols(&extra.item, &mut param_syms);
             }
             self.setup_scope_recursion(expression, &param_syms)?;
-            self.move_plan = analyze_scope_moves(expression, &self.scope, &[], &param_syms);
+            self.move_plan =
+                analyze_scope_moves(expression, &self.scope, &[], &param_syms, &self.field_slots);
 
             // Walk the function body in tail position
             self.walk_expr(expression, true)?;
@@ -1460,7 +1478,8 @@ impl Compiler {
                 collect_pattern_symbols(&elem.item, &mut param_syms);
             }
             self.setup_scope_recursion(expression, &param_syms)?;
-            self.move_plan = analyze_scope_moves(expression, &self.scope, &[], &param_syms);
+            self.move_plan =
+                analyze_scope_moves(expression, &self.scope, &[], &param_syms, &self.field_slots);
             self.walk_expr(expression, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             debug_assert_eq!(

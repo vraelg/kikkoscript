@@ -903,28 +903,23 @@ rest = coll -> do
     end
 end
 
-;;; Returns the 0-based `index`-th element of `coll`, raising `:std/index-out-of-bounds` with `:use-value` restart.
+;;; Returns the 0-based `index`-th element of `coll` in O(1), raising `:std/index-out-of-bounds` with `:use-value` restart.
 nth = index coll -> do
     on-restart do
         | :use-value value -> value
-    end
-    go = (remaining-idx, remaining) -> match remaining do
-        | [] -> raise :std/index-out-of-bounds (Index-Cond {
-            index = index,
-            message = "List index out of bounds",
-        })
-        | [item, ..tail-items] -> if remaining-idx == 0 then
-            item
-        else
-            go (remaining-idx - 1, tail-items)
     end
     if index < 0 then
         raise :std/index-out-of-bounds (Index-Cond {
             index = index,
             message = "List index cannot be negative",
         })
-    else
-        go (index, coll)
+    else match list-get index coll do
+        | Some item -> item
+        | None -> raise :std/index-out-of-bounds (Index-Cond {
+            index = index,
+            message = "List index out of bounds",
+        })
+    end
 end
 
 ; --- Option & Result Predicates & Helpers ------------------------------------

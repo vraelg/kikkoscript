@@ -445,7 +445,7 @@ fn charge_shared_data_bytes(
         match d {
             Data::String(s) => bytes = bytes.saturating_add(s.heap_backing_bytes()),
             Data::Keyword(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),
-            Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
+            Data::Bytes(b) => bytes = bytes.saturating_add(b.heap_backing_bytes()),
             Data::FloatArray(f) => bytes = bytes.saturating_add(f.len().saturating_mul(8)),
             Data::Regex(rx) => bytes = bytes.saturating_add(rx.source.len()),
             Data::Kind(k) => bytes = bytes.saturating_add(k.heap_backing_bytes()),

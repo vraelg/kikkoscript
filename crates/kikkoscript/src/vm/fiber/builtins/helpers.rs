@@ -51,7 +51,7 @@ pub(super) fn expect_rat(span: &Span, d: Data, op: &str) -> Result<Rat, Trace> {
     }
 }
 
-pub(super) fn expect_bytes(span: &Span, d: Data, op: &str) -> Result<Arc<Vec<u8>>, Trace> {
+pub(super) fn expect_bytes(span: &Span, d: Data, op: &str) -> Result<crate::common::KkBytes, Trace> {
     match d {
         Data::Bytes(b) => Ok(b),
         other => Err(type_err(

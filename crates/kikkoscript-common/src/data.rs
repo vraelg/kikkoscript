@@ -680,9 +680,9 @@ impl Drop for RecordData {
 /// zero heap allocation.
 pub const KKSTR_INLINE_CAP: usize = 14;
 
-/// Maximum slice length encodable in the 24-bit inline `(len_hi, len_lo)` field
-/// of [`KkStrRepr::SliceSmall`] (16 MiB - 1).
-const KKSTR_SMALL_SLICE_MAX_LEN: usize = 0x00FF_FFFF;
+/// Maximum slice length encodable in the 23-bit inline `(len_hi & 0x7F, len_lo)` field
+/// of [`KkStrRepr::SliceSmall`] (8 MiB - 1; bit 7 of `len_hi` caches `flat_ascii`).
+const KKSTR_SMALL_SLICE_MAX_LEN: usize = 0x007F_FFFF;
 
 /// Retention-bomb threshold: slicing a window representing `<= 1/4` of a
 /// `>= 4 KiB` heap string materializes a fresh owned copy so small slices of
@@ -690,39 +690,68 @@ const KKSTR_SMALL_SLICE_MAX_LEN: usize = 0x00FF_FFFF;
 const KKSTR_RETENTION_BACKING_THRESHOLD: usize = 4 * 1024;
 const KKSTR_RETENTION_RATIO: usize = 4;
 
+/// High-bit flag stored in `Inline::len_and_flag` and `SliceSmall::len_hi_and_flag`
+/// indicating every byte is ASCII (`< 0x80`) with no `\r\n` cluster (so 1 UTF-8 byte
+/// == 1 Unicode scalar == 1 UAX #29 extended grapheme cluster).
+const KKSTR_FLAT_ASCII_FLAG: u8 = 0x80;
+
+/// Returns `true` when every byte in `bytes` is strict ASCII (`< 0x80`) and
+/// contains no `\r\n` sequence, guaranteeing 1 byte == 1 scalar == 1 UAX #29
+/// extended grapheme cluster across the string and all of its substrings.
+#[inline]
+pub(crate) fn is_flat_ascii_bytes(bytes: &[u8]) -> bool {
+    let mut prev_cr = false;
+    for &b in bytes {
+        if b >= 0x80 || (prev_cr && b == b'\n') {
+            return false;
+        }
+        prev_cr = b == b'\r';
+    }
+    true
+}
+
 #[derive(Clone)]
 struct LargeStrSlice {
     backing: Arc<String>,
     start: usize,
     len: usize,
+    flat_ascii: bool,
 }
 
 #[derive(Clone)]
 enum KkStrRepr {
     /// 0..=14 UTF-8 bytes stored inline; unused tail `len..14` always zeroed.
-    /// Layout: tag(1B) + len(1B) + buf(14B) = 16 bytes, align 1.
-    Inline { len: u8, buf: [u8; KKSTR_INLINE_CAP] },
+    /// Low 7 bits of `len_and_flag` hold byte length (`0..=14`); bit 7 caches `flat_ascii`.
+    /// Layout: tag(1B) + len_and_flag(1B) + buf(14B) = 16 bytes, align 1.
+    Inline {
+        len_and_flag: u8,
+        buf: [u8; KKSTR_INLINE_CAP],
+    },
     /// Whole owned shared string (`start == 0, len == backing.len()`).
     /// Supports Vaporized in-place `push_str` via `Arc::make_mut` when unique.
-    /// Layout: tag(1B) + pad(7B) + Arc<String>(8B) = 16 bytes, align 8.
-    Owned(Arc<String>),
+    /// Layout: tag(1B) + flat_ascii(1B) + pad(6B) + Arc<String>(8B) = 16 bytes, align 8.
+    Owned {
+        flat_ascii: bool,
+        backing: Arc<String>,
+    },
     /// Zero-allocation O(1) UTF-8-boundary slice into a shared backing
-    /// (`start <= u32::MAX`, `len <= 0x00FF_FFFF`).
-    /// Layout: tag(1B) + len_hi(1B) + len_lo(2B) + start(4B) + Arc<String>(8B) = 16 bytes.
+    /// (`start <= u32::MAX`, `len <= 0x007F_FFFF`).
+    /// Low 7 bits of `len_hi_and_flag` hold `len >> 16`; bit 7 caches `flat_ascii`.
+    /// Layout: tag(1B) + len_hi_and_flag(1B) + len_lo(2B) + start(4B) + Arc<String>(8B) = 16 bytes.
     SliceSmall {
-        len_hi: u8,
+        len_hi_and_flag: u8,
         len_lo: u16,
         start: u32,
         backing: Arc<String>,
     },
-    /// Fallback for slices with `start > u32::MAX` or `len >= 16 MiB`.
+    /// Fallback for slices with `start > u32::MAX` or `len >= 8 MiB`.
     /// Layout: tag(1B) + pad(7B) + Arc<LargeStrSlice>(8B) = 16 bytes, align 8.
     SliceLarge(Arc<LargeStrSlice>),
 }
 
 /// 16-byte, `#![forbid(unsafe_code)]`, `#![no_std] + alloc` copy-on-write
-/// UTF-8 string with 14-byte inline SSO, Vaporized in-place append, and
-/// zero-allocation O(1) UTF-8 slicing.
+/// UTF-8 string with 14-byte inline SSO, cached flat-ASCII metadata for O(1)
+/// grapheme indexing, Vaporized in-place append, and zero-allocation O(1) UTF-8 slicing.
 #[derive(Clone)]
 pub struct KkStr(KkStrRepr);
 
@@ -739,7 +768,11 @@ impl KkStr {
         if s.len() <= KKSTR_INLINE_CAP {
             Self::from_inline_bytes(s.as_bytes())
         } else {
-            KkStr(KkStrRepr::Owned(Arc::new(s)))
+            let flat_ascii = is_flat_ascii_bytes(s.as_bytes());
+            KkStr(KkStrRepr::Owned {
+                flat_ascii,
+                backing: Arc::new(s),
+            })
         }
     }
 
@@ -750,7 +783,11 @@ impl KkStr {
         if s.len() <= KKSTR_INLINE_CAP {
             Self::from_inline_bytes(s.as_bytes())
         } else {
-            KkStr(KkStrRepr::Owned(Arc::new(s.to_string())))
+            let flat_ascii = is_flat_ascii_bytes(s.as_bytes());
+            KkStr(KkStrRepr::Owned {
+                flat_ascii,
+                backing: Arc::new(s.to_string()),
+            })
         }
     }
 
@@ -759,10 +796,30 @@ impl KkStr {
         debug_assert!(bytes.len() <= KKSTR_INLINE_CAP);
         let mut buf = [0u8; KKSTR_INLINE_CAP];
         buf[..bytes.len()].copy_from_slice(bytes);
+        let flag = if is_flat_ascii_bytes(bytes) {
+            KKSTR_FLAT_ASCII_FLAG
+        } else {
+            0
+        };
         KkStr(KkStrRepr::Inline {
-            len: bytes.len() as u8,
+            len_and_flag: (bytes.len() as u8) | flag,
             buf,
         })
+    }
+
+    /// Returns `true` when this string is statically known to contain only
+    /// ASCII bytes (`< 0x80`) with no `\r\n` cluster (guaranteeing O(1)
+    /// grapheme/scalar length and indexing: 1 byte == 1 scalar == 1 grapheme).
+    #[inline]
+    pub fn is_flat_ascii(&self) -> bool {
+        match &self.0 {
+            KkStrRepr::Inline { len_and_flag, .. } => (*len_and_flag & KKSTR_FLAT_ASCII_FLAG) != 0,
+            KkStrRepr::Owned { flat_ascii, .. } => *flat_ascii,
+            KkStrRepr::SliceSmall {
+                len_hi_and_flag, ..
+            } => (*len_hi_and_flag & KKSTR_FLAT_ASCII_FLAG) != 0,
+            KkStrRepr::SliceLarge(sl) => sl.flat_ascii,
+        }
     }
 
     /// Returns `true` when this string is stored inline (0 heap bytes).
@@ -775,11 +832,13 @@ impl KkStr {
     #[inline]
     pub fn len(&self) -> usize {
         match &self.0 {
-            KkStrRepr::Inline { len, .. } => *len as usize,
-            KkStrRepr::Owned(s) => s.len(),
-            KkStrRepr::SliceSmall { len_hi, len_lo, .. } => {
-                ((*len_hi as usize) << 16) | (*len_lo as usize)
-            }
+            KkStrRepr::Inline { len_and_flag, .. } => (*len_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize,
+            KkStrRepr::Owned { backing, .. } => backing.len(),
+            KkStrRepr::SliceSmall {
+                len_hi_and_flag,
+                len_lo,
+                ..
+            } => (((*len_hi_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize) << 16) | (*len_lo as usize),
             KkStrRepr::SliceLarge(sl) => sl.len,
         }
     }
@@ -794,16 +853,19 @@ impl KkStr {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
-            KkStrRepr::Inline { len, buf } => &buf[..*len as usize],
-            KkStrRepr::Owned(s) => s.as_bytes(),
+            KkStrRepr::Inline { len_and_flag, buf } => {
+                &buf[..(*len_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize]
+            }
+            KkStrRepr::Owned { backing, .. } => backing.as_bytes(),
             KkStrRepr::SliceSmall {
-                len_hi,
+                len_hi_and_flag,
                 len_lo,
                 start,
                 backing,
             } => {
                 let start = *start as usize;
-                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                let len =
+                    (((*len_hi_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize) << 16) | (*len_lo as usize);
                 &backing.as_bytes()[start..start + len]
             }
             KkStrRepr::SliceLarge(sl) => &sl.backing.as_bytes()[sl.start..sl.start + sl.len],
@@ -814,18 +876,20 @@ impl KkStr {
     #[inline]
     pub fn as_str(&self) -> &str {
         match &self.0 {
-            KkStrRepr::Inline { len, buf } => {
-                core::str::from_utf8(&buf[..*len as usize]).expect("KkStr inline UTF-8 invariant")
+            KkStrRepr::Inline { len_and_flag, buf } => {
+                let len = (*len_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize;
+                core::str::from_utf8(&buf[..len]).expect("KkStr inline UTF-8 invariant")
             }
-            KkStrRepr::Owned(s) => s.as_str(),
+            KkStrRepr::Owned { backing, .. } => backing.as_str(),
             KkStrRepr::SliceSmall {
-                len_hi,
+                len_hi_and_flag,
                 len_lo,
                 start,
                 backing,
             } => {
                 let start = *start as usize;
-                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                let len =
+                    (((*len_hi_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize) << 16) | (*len_lo as usize);
                 &backing.as_str()[start..start + len]
             }
             KkStrRepr::SliceLarge(sl) => &sl.backing.as_str()[sl.start..sl.start + sl.len],
@@ -838,7 +902,7 @@ impl KkStr {
     pub fn strong_count(&self) -> usize {
         match &self.0 {
             KkStrRepr::Inline { .. } => 1,
-            KkStrRepr::Owned(s) => Arc::strong_count(s),
+            KkStrRepr::Owned { backing, .. } => Arc::strong_count(backing),
             KkStrRepr::SliceSmall { backing, .. } => Arc::strong_count(backing),
             KkStrRepr::SliceLarge(sl) => Arc::strong_count(&sl.backing),
         }
@@ -851,24 +915,37 @@ impl KkStr {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (
-                KkStrRepr::Inline { len: l1, buf: b1 },
-                KkStrRepr::Inline { len: l2, buf: b2 },
-            ) => l1 == l2 && b1 == b2,
-            (KkStrRepr::Owned(a), KkStrRepr::Owned(b)) => Arc::ptr_eq(a, b),
+                KkStrRepr::Inline {
+                    len_and_flag: l1,
+                    buf: b1,
+                },
+                KkStrRepr::Inline {
+                    len_and_flag: l2,
+                    buf: b2,
+                },
+            ) => (*l1 & !KKSTR_FLAT_ASCII_FLAG) == (*l2 & !KKSTR_FLAT_ASCII_FLAG) && b1 == b2,
+            (KkStrRepr::Owned { backing: a, .. }, KkStrRepr::Owned { backing: b, .. }) => {
+                Arc::ptr_eq(a, b)
+            }
             (
                 KkStrRepr::SliceSmall {
-                    len_hi: h1,
+                    len_hi_and_flag: h1,
                     len_lo: l1,
                     start: s1,
                     backing: b1,
                 },
                 KkStrRepr::SliceSmall {
-                    len_hi: h2,
+                    len_hi_and_flag: h2,
                     len_lo: l2,
                     start: s2,
                     backing: b2,
                 },
-            ) => h1 == h2 && l1 == l2 && s1 == s2 && Arc::ptr_eq(b1, b2),
+            ) => {
+                (*h1 & !KKSTR_FLAT_ASCII_FLAG) == (*h2 & !KKSTR_FLAT_ASCII_FLAG)
+                    && l1 == l2
+                    && s1 == s2
+                    && Arc::ptr_eq(b1, b2)
+            }
             (KkStrRepr::SliceLarge(a), KkStrRepr::SliceLarge(b)) => {
                 Arc::ptr_eq(a, b)
                     || (Arc::ptr_eq(&a.backing, &b.backing) && a.start == b.start && a.len == b.len)
@@ -884,7 +961,7 @@ impl KkStr {
     pub fn heap_identity(&self) -> Option<(usize, usize)> {
         match &self.0 {
             KkStrRepr::Inline { .. } => None,
-            KkStrRepr::Owned(b) | KkStrRepr::SliceSmall { backing: b, .. } => {
+            KkStrRepr::Owned { backing: b, .. } | KkStrRepr::SliceSmall { backing: b, .. } => {
                 Some((Arc::as_ptr(b) as usize, b.len()))
             }
             KkStrRepr::SliceLarge(sl) => Some((Arc::as_ptr(&sl.backing) as usize, sl.backing.len())),
@@ -898,7 +975,7 @@ impl KkStr {
     pub fn slice_identity(&self) -> Option<(usize, usize)> {
         match &self.0 {
             KkStrRepr::Inline { .. } => None,
-            KkStrRepr::Owned(_) | KkStrRepr::SliceSmall { .. } | KkStrRepr::SliceLarge(_) => {
+            KkStrRepr::Owned { .. } | KkStrRepr::SliceSmall { .. } | KkStrRepr::SliceLarge(_) => {
                 let s = self.as_str();
                 Some((s.as_ptr() as usize, s.len()))
             }
@@ -911,7 +988,7 @@ impl KkStr {
     pub fn heap_backing_bytes(&self) -> usize {
         match &self.0 {
             KkStrRepr::Inline { .. } => 0,
-            KkStrRepr::Owned(b) | KkStrRepr::SliceSmall { backing: b, .. } => b.len(),
+            KkStrRepr::Owned { backing: b, .. } | KkStrRepr::SliceSmall { backing: b, .. } => b.len(),
             KkStrRepr::SliceLarge(sl) => sl.backing.len(),
         }
     }
@@ -924,34 +1001,39 @@ impl KkStr {
             return 0;
         }
         match &self.0 {
-            KkStrRepr::Inline { len, .. } => {
-                let total = (*len as usize).saturating_add(extra_len);
+            KkStrRepr::Inline { len_and_flag, .. } => {
+                let cur = (*len_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize;
+                let total = cur.saturating_add(extra_len);
                 if total <= KKSTR_INLINE_CAP {
                     0
                 } else {
                     total
                 }
             }
-            KkStrRepr::Owned(s) if Arc::strong_count(s) == 1 => extra_len,
+            KkStrRepr::Owned { backing, .. } if Arc::strong_count(backing) == 1 => extra_len,
             _ => self.len().saturating_add(extra_len),
         }
     }
 
     /// Appends `rhs` to this string, staying inline when total length `<= 14`,
     /// mutating in-place via `Arc::make_mut` when uniquely owned, and copying
-    /// only when shared or sliced.
+    /// only when shared or sliced. Maintains `flat_ascii` in O(`rhs.len()`).
     #[inline]
     pub fn push_str(&mut self, rhs: &str) {
         if rhs.is_empty() {
             return;
         }
+        let boundary_crlf =
+            self.as_bytes().last() == Some(&b'\r') && rhs.as_bytes().first() == Some(&b'\n');
+        let new_flat = self.is_flat_ascii() && !boundary_crlf && is_flat_ascii_bytes(rhs.as_bytes());
         match &mut self.0 {
-            KkStrRepr::Inline { len, buf } => {
-                let cur = *len as usize;
+            KkStrRepr::Inline { len_and_flag, buf } => {
+                let cur = (*len_and_flag & !KKSTR_FLAT_ASCII_FLAG) as usize;
                 let total = cur.saturating_add(rhs.len());
                 if total <= KKSTR_INLINE_CAP {
                     buf[cur..total].copy_from_slice(rhs.as_bytes());
-                    *len = total as u8;
+                    let flag = if new_flat { KKSTR_FLAT_ASCII_FLAG } else { 0 };
+                    *len_and_flag = (total as u8) | flag;
                     return;
                 }
                 let mut owned = String::with_capacity(total);
@@ -959,16 +1041,26 @@ impl KkStr {
                     .expect("KkStr inline UTF-8 invariant");
                 owned.push_str(cur_str);
                 owned.push_str(rhs);
-                self.0 = KkStrRepr::Owned(Arc::new(owned));
+                self.0 = KkStrRepr::Owned {
+                    flat_ascii: new_flat,
+                    backing: Arc::new(owned),
+                };
             }
-            KkStrRepr::Owned(s) => {
-                Arc::make_mut(s).push_str(rhs);
+            KkStrRepr::Owned {
+                flat_ascii,
+                backing,
+            } => {
+                *flat_ascii = new_flat;
+                Arc::make_mut(backing).push_str(rhs);
             }
             KkStrRepr::SliceSmall { .. } | KkStrRepr::SliceLarge(_) => {
                 let mut owned = String::with_capacity(self.len().saturating_add(rhs.len()));
                 owned.push_str(self.as_str());
                 owned.push_str(rhs);
-                self.0 = KkStrRepr::Owned(Arc::new(owned));
+                self.0 = KkStrRepr::Owned {
+                    flat_ascii: new_flat,
+                    backing: Arc::new(owned),
+                };
             }
         }
     }
@@ -977,8 +1069,8 @@ impl KkStr {
     /// retention-bomb protection:
     /// - Slices of `<= 14` bytes materialize into `Inline` immediately (0 heap
     ///   allocations and drops the parent `Arc`).
-    /// - Tiny windows (`<= 256` bytes and `<= 1/16` of a `>= 64 KiB` backing)
-    ///   materialize into a small owned copy so they never pin large buffers.
+    /// - Small windows (`<= 1/4` of a `>= 4 KiB` backing) materialize into a
+    ///   fresh owned copy so they never pin large buffers.
     /// - All other valid slices share the parent `Arc<String>` in O(1) with
     ///   zero heap allocation (`SliceSmall`) or a tiny fallback descriptor
     ///   (`SliceLarge`).
@@ -994,27 +1086,43 @@ impl KkStr {
         if new_len <= KKSTR_INLINE_CAP {
             return Some((Self::from_inline_bytes(&s.as_bytes()[lo..hi]), 0));
         }
+        let self_flat = self.is_flat_ascii();
         let (backing, base_start) = match &self.0 {
             KkStrRepr::Inline { .. } => {
                 unreachable!("inline KkStr length cannot exceed KKSTR_INLINE_CAP")
             }
-            KkStrRepr::Owned(b) => (b, 0usize),
+            KkStrRepr::Owned { backing, .. } => (backing, 0usize),
             KkStrRepr::SliceSmall { start, backing, .. } => (backing, *start as usize),
             KkStrRepr::SliceLarge(sl) => (&sl.backing, sl.start),
         };
         if backing.len() >= KKSTR_RETENTION_BACKING_THRESHOLD
             && new_len.saturating_mul(KKSTR_RETENTION_RATIO) <= backing.len()
         {
-            return Some((KkStr(KkStrRepr::Owned(Arc::new(s[lo..hi].to_string()))), new_len));
+            let slice_str = &s[lo..hi];
+            let flat_ascii = self_flat || is_flat_ascii_bytes(slice_str.as_bytes());
+            return Some((
+                KkStr(KkStrRepr::Owned {
+                    flat_ascii,
+                    backing: Arc::new(slice_str.to_string()),
+                }),
+                new_len,
+            ));
         }
         let abs_start = base_start + lo;
         if abs_start == 0 && new_len == backing.len() {
-            return Some((KkStr(KkStrRepr::Owned(Arc::clone(backing))), 0));
+            return Some((
+                KkStr(KkStrRepr::Owned {
+                    flat_ascii: self_flat,
+                    backing: Arc::clone(backing),
+                }),
+                0,
+            ));
         }
         if abs_start <= u32::MAX as usize && new_len <= KKSTR_SMALL_SLICE_MAX_LEN {
+            let flag = if self_flat { KKSTR_FLAT_ASCII_FLAG } else { 0 };
             Some((
                 KkStr(KkStrRepr::SliceSmall {
-                    len_hi: (new_len >> 16) as u8,
+                    len_hi_and_flag: ((new_len >> 16) as u8) | flag,
                     len_lo: (new_len & 0xFFFF) as u16,
                     start: abs_start as u32,
                     backing: Arc::clone(backing),
@@ -1027,6 +1135,7 @@ impl KkStr {
                     backing: Arc::clone(backing),
                     start: abs_start,
                     len: new_len,
+                    flat_ascii: self_flat,
                 }))),
                 core::mem::size_of::<LargeStrSlice>(),
             ))
@@ -1041,14 +1150,24 @@ impl KkStr {
     }
 
     /// Ensures this string is backed by a uniquely owned [`String`] and returns
-    /// a mutable reference to it.
+    /// a mutable reference to it (conservatively clearing the cached `flat_ascii`
+    /// flag because callers may write arbitrary UTF-8).
     pub fn make_mut(&mut self) -> &mut String {
-        if !matches!(self.0, KkStrRepr::Owned(_)) {
+        if !matches!(self.0, KkStrRepr::Owned { .. }) {
             let owned = self.as_str().to_string();
-            self.0 = KkStrRepr::Owned(Arc::new(owned));
+            self.0 = KkStrRepr::Owned {
+                flat_ascii: false,
+                backing: Arc::new(owned),
+            };
         }
         match &mut self.0 {
-            KkStrRepr::Owned(s) => Arc::make_mut(s),
+            KkStrRepr::Owned {
+                flat_ascii,
+                backing,
+            } => {
+                *flat_ascii = false;
+                Arc::make_mut(backing)
+            }
             _ => unreachable!(),
         }
     }
@@ -1058,7 +1177,7 @@ impl KkStr {
     #[inline]
     pub fn into_string(self) -> String {
         match self.0 {
-            KkStrRepr::Owned(arc) => match Arc::try_unwrap(arc) {
+            KkStrRepr::Owned { backing: arc, .. } => match Arc::try_unwrap(arc) {
                 Ok(s) => s,
                 Err(shared) => (*shared).clone(),
             },
@@ -1192,6 +1311,287 @@ impl Display for KkStr {
 impl Debug for KkStr {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// Maximum slice length encodable in the 24-bit inline `(len_hi, len_lo)` field
+/// of [`KkBytesRepr::SliceSmall`] (16 MiB - 1).
+const KKBYTES_SMALL_SLICE_MAX_LEN: usize = 0x00FF_FFFF;
+
+/// Retention-bomb threshold for [`KkBytes`]: slicing a window representing
+/// `<= 1/4` of a `>= 4 KiB` backing buffer materializes a fresh owned copy so
+/// tiny slices never pin large parent buffers indefinitely.
+const KKBYTES_RETENTION_BACKING_THRESHOLD: usize = 4 * 1024;
+const KKBYTES_RETENTION_RATIO: usize = 4;
+
+#[derive(Clone)]
+struct LargeBytesSlice {
+    backing: Arc<Vec<u8>>,
+    start: usize,
+    len: usize,
+}
+
+#[derive(Clone)]
+enum KkBytesRepr {
+    /// Whole owned shared buffer (`start == 0, len == backing.len()`).
+    /// Supports Vaporized in-place mutation (`push`, `set`, `++`) via
+    /// `Arc::make_mut` when uniquely owned.
+    /// Layout: tag(1B) + pad(7B) + Arc<Vec<u8>>(8B) = 16 bytes, align 8.
+    Owned(Arc<Vec<u8>>),
+    /// Zero-allocation O(1) byte slice into a shared backing
+    /// (`start <= u32::MAX`, `len <= 0x00FF_FFFF`).
+    /// Layout: tag(1B) + len_hi(1B) + len_lo(2B) + start(4B) + Arc<Vec<u8>>(8B) = 16 bytes.
+    SliceSmall {
+        len_hi: u8,
+        len_lo: u16,
+        start: u32,
+        backing: Arc<Vec<u8>>,
+    },
+    /// Fallback for slices with `start > u32::MAX` or `len >= 16 MiB`.
+    /// Layout: tag(1B) + pad(7B) + Arc<LargeBytesSlice>(8B) = 16 bytes, align 8.
+    SliceLarge(Arc<LargeBytesSlice>),
+}
+
+/// 16-byte, `#![forbid(unsafe_code)]`, `#![no_std] + alloc` copy-on-write
+/// immutable byte buffer supporting Vaporized in-place updates and O(1)
+/// zero-copy slicing with retention-bomb compaction.
+#[derive(Clone)]
+pub struct KkBytes(KkBytesRepr);
+
+const _: () = assert!(core::mem::size_of::<KkBytes>() == 16);
+
+impl KkBytes {
+    /// Constructs a [`KkBytes`] from an owned [`Vec<u8>`].
+    #[inline]
+    pub fn new(buf: Vec<u8>) -> Self {
+        KkBytes(KkBytesRepr::Owned(Arc::new(buf)))
+    }
+
+    /// Returns the length of this byte slice in O(1) time.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            KkBytesRepr::Owned(v) => v.len(),
+            KkBytesRepr::SliceSmall { len_hi, len_lo, .. } => {
+                ((*len_hi as usize) << 16) | (*len_lo as usize)
+            }
+            KkBytesRepr::SliceLarge(sl) => sl.len,
+        }
+    }
+
+    /// Returns `true` if this byte buffer is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the borrowed `&[u8]` slice in O(1) time.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            KkBytesRepr::Owned(v) => v.as_slice(),
+            KkBytesRepr::SliceSmall {
+                len_hi,
+                len_lo,
+                start,
+                backing,
+            } => {
+                let start = *start as usize;
+                let len = ((*len_hi as usize) << 16) | (*len_lo as usize);
+                &backing.as_slice()[start..start + len]
+            }
+            KkBytesRepr::SliceLarge(sl) => &sl.backing.as_slice()[sl.start..sl.start + sl.len],
+        }
+    }
+
+    /// Returns the strong reference count of the underlying `Arc<Vec<u8>>`.
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        match &self.0 {
+            KkBytesRepr::Owned(b) | KkBytesRepr::SliceSmall { backing: b, .. } => {
+                Arc::strong_count(b)
+            }
+            KkBytesRepr::SliceLarge(sl) => Arc::strong_count(&sl.backing),
+        }
+    }
+
+    /// Returns `true` when this buffer is a uniquely owned, non-sliced `Vec<u8>`
+    /// eligible for O(1) in-place CoW mutation.
+    #[inline]
+    pub fn is_unique_owned(&self) -> bool {
+        matches!(&self.0, KkBytesRepr::Owned(b) if Arc::strong_count(b) == 1)
+    }
+
+    /// Fast O(1) identity equality check: returns `true` only when both values
+    /// refer to the exact same `(backing, start, len)` window.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (KkBytesRepr::Owned(a), KkBytesRepr::Owned(b)) => Arc::ptr_eq(a, b),
+            (
+                KkBytesRepr::SliceSmall {
+                    len_hi: h1,
+                    len_lo: l1,
+                    start: s1,
+                    backing: b1,
+                },
+                KkBytesRepr::SliceSmall {
+                    len_hi: h2,
+                    len_lo: l2,
+                    start: s2,
+                    backing: b2,
+                },
+            ) => h1 == h2 && l1 == l2 && s1 == s2 && Arc::ptr_eq(b1, b2),
+            (KkBytesRepr::SliceLarge(a), KkBytesRepr::SliceLarge(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (Arc::ptr_eq(&a.backing, &b.backing) && a.start == b.start && a.len == b.len)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `(backing_arc_ptr, backing_len)` for memory-budget deduplication.
+    #[inline]
+    pub fn heap_identity(&self) -> Option<(usize, usize)> {
+        match &self.0 {
+            KkBytesRepr::Owned(b) | KkBytesRepr::SliceSmall { backing: b, .. } => {
+                Some((Arc::as_ptr(b) as usize, b.len()))
+            }
+            KkBytesRepr::SliceLarge(sl) => Some((Arc::as_ptr(&sl.backing) as usize, sl.backing.len())),
+        }
+    }
+
+    /// Returns `(slice_data_ptr, slice_len)` identifying the exact byte window
+    /// (never colliding across distinct slices of the same backing buffer).
+    #[inline]
+    pub fn slice_identity(&self) -> Option<(usize, usize)> {
+        let s = self.as_slice();
+        Some((s.as_ptr() as usize, s.len()))
+    }
+
+    /// Returns the heap backing byte footprint retained by this buffer.
+    #[inline]
+    pub fn heap_backing_bytes(&self) -> usize {
+        match &self.0 {
+            KkBytesRepr::Owned(b) | KkBytesRepr::SliceSmall { backing: b, .. } => b.len(),
+            KkBytesRepr::SliceLarge(sl) => sl.backing.len(),
+        }
+    }
+
+    /// Zero-copy O(1) clamped slice `[lo..hi)` with retention-bomb compaction.
+    /// Returns `(sliced, newly_allocated_heap_bytes)`.
+    pub fn slice_with_alloc(&self, lo: usize, hi: usize) -> (Self, usize) {
+        let cur_len = self.len();
+        let s = lo.min(cur_len);
+        let e = hi.min(cur_len).max(s);
+        let new_len = e - s;
+        if new_len == 0 {
+            return (KkBytes::new(Vec::new()), 0);
+        }
+        let (backing, base_start) = match &self.0 {
+            KkBytesRepr::Owned(b) => (b, 0usize),
+            KkBytesRepr::SliceSmall { start, backing, .. } => (backing, *start as usize),
+            KkBytesRepr::SliceLarge(sl) => (&sl.backing, sl.start),
+        };
+        if backing.len() >= KKBYTES_RETENTION_BACKING_THRESHOLD
+            && new_len.saturating_mul(KKBYTES_RETENTION_RATIO) <= backing.len()
+        {
+            let copied = self.as_slice()[s..e].to_vec();
+            return (KkBytes::new(copied), new_len);
+        }
+        let abs_start = base_start + s;
+        if abs_start == 0 && new_len == backing.len() {
+            return (KkBytes(KkBytesRepr::Owned(Arc::clone(backing))), 0);
+        }
+        if abs_start <= u32::MAX as usize && new_len <= KKBYTES_SMALL_SLICE_MAX_LEN {
+            (
+                KkBytes(KkBytesRepr::SliceSmall {
+                    len_hi: (new_len >> 16) as u8,
+                    len_lo: (new_len & 0xFFFF) as u16,
+                    start: abs_start as u32,
+                    backing: Arc::clone(backing),
+                }),
+                0,
+            )
+        } else {
+            (
+                KkBytes(KkBytesRepr::SliceLarge(Arc::new(LargeBytesSlice {
+                    backing: Arc::clone(backing),
+                    start: abs_start,
+                    len: new_len,
+                }))),
+                core::mem::size_of::<LargeBytesSlice>(),
+            )
+        }
+    }
+
+    /// Ensures this buffer is backed by a uniquely owned [`Vec<u8>`] and returns
+    /// a mutable reference to it (cloning only when shared or sliced).
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        if !matches!(self.0, KkBytesRepr::Owned(_)) {
+            let owned = self.as_slice().to_vec();
+            self.0 = KkBytesRepr::Owned(Arc::new(owned));
+        }
+        match &mut self.0 {
+            KkBytesRepr::Owned(v) => Arc::make_mut(v),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Consumes this [`KkBytes`] into an owned [`Vec<u8>`], avoiding allocation
+    /// when uniquely owned and non-sliced.
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self.0 {
+            KkBytesRepr::Owned(arc) => match Arc::try_unwrap(arc) {
+                Ok(v) => v,
+                Err(shared) => (*shared).clone(),
+            },
+            _ => self.as_slice().to_vec(),
+        }
+    }
+}
+
+impl core::ops::Deref for KkBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for KkBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for KkBytes {}
+
+impl Ord for KkBytes {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.ptr_eq(other) {
+            Ordering::Equal
+        } else {
+            self.as_slice().cmp(other.as_slice())
+        }
+    }
+}
+
+impl PartialOrd for KkBytes {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Debug for KkBytes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Debug::fmt(self.as_slice(), f)
     }
 }
 
@@ -1795,8 +2195,8 @@ pub enum Data {
     String(SharedString),
     /// First-class immutable interned keyword atom (`:host`, `:prod`).
     Keyword(SharedString),
-    /// Copy-on-write immutable byte buffer `Bytes`.
-    Bytes(Arc<Vec<u8>>),
+    /// Copy-on-write O(1)-sliceable immutable byte buffer `Bytes`.
+    Bytes(KkBytes),
     /// Copy-on-write dense contiguous `f64` array `F64Array`.
     FloatArray(Arc<Vec<f64>>),
     /// Pre-compiled Raku-style regular expression (`rx{...}`).
@@ -2021,7 +2421,7 @@ impl Data {
 
     /// Convenience constructor for a copy-on-write `Data::Bytes`.
     pub fn bytes(buf: Vec<u8>) -> Data {
-        Data::Bytes(Arc::new(buf))
+        Data::Bytes(KkBytes::new(buf))
     }
 
     /// Convenience constructor for a copy-on-write dense `Data::FloatArray`.
@@ -2549,7 +2949,7 @@ impl Data {
                             }
                         }
                         (Data::Bytes(a), Data::Bytes(b)) => {
-                            if Arc::ptr_eq(a, b) {
+                            if a.ptr_eq(b) {
                                 Ordering::Equal
                             } else {
                                 work = work.saturating_add(a.len().min(b.len()) / 32);
@@ -3052,19 +3452,20 @@ impl Data {
             Data::String(s) => s.heap_identity().map(|(ptr, len)| (8, ptr, len)),
             Data::Keyword(k) => k.heap_identity().map(|(ptr, len)| (11, ptr, len)),
             Data::Kind(k) => k.heap_identity().map(|(ptr, len)| (12, ptr, len)),
-            Data::Bytes(b) => Some((9, Arc::as_ptr(b) as usize, b.len())),
+            Data::Bytes(b) => b.heap_identity().map(|(ptr, len)| (9, ptr, len)),
             Data::FloatArray(v) => Some((10, Arc::as_ptr(v) as usize, v.len())),
             _ => None,
         }
     }
 
-    /// Like [`Data::heap_identity`], but identifies `KkStr` values by their
-    /// exact byte slice `(as_ptr, slice_len)` rather than the parent backing
-    /// `Arc<String>` so distinct substrings of the same buffer never collide
-    /// in structural-equality short-circuits (such as replay divergence checks).
+    /// Like [`Data::heap_identity`], but identifies `KkStr` and `KkBytes` values
+    /// by their exact slice `(as_ptr, slice_len)` rather than the parent backing
+    /// `Arc` so distinct sub-slices of the same buffer never collide in
+    /// structural-equality short-circuits (such as replay divergence checks).
     pub fn value_identity(&self) -> Option<(u8, usize, usize)> {
         match self {
             Data::String(s) => s.slice_identity().map(|(ptr, len)| (8, ptr, len)),
+            Data::Bytes(b) => b.slice_identity().map(|(ptr, len)| (9, ptr, len)),
             Data::Keyword(k) => k.slice_identity().map(|(ptr, len)| (11, ptr, len)),
             Data::Kind(k) => k.slice_identity().map(|(ptr, len)| (12, ptr, len)),
             other => other.heap_identity(),
@@ -3395,6 +3796,64 @@ mod tests {
         let utf8 = KkStr::from("🦀hello_world_0123456789");
         assert!(utf8.slice_bytes(1, 10).is_none());
         assert_eq!(utf8.slice_bytes(0, 4).unwrap().as_str(), "🦀");
+        assert!(!utf8.is_flat_ascii());
+
+        // Cached `is_flat_ascii` metadata across Inline, Owned, SliceSmall, `\r\n`, and `push_str`.
+        assert!(KkStr::from("hello").is_flat_ascii());
+        assert!(KkStr::from("hello_world_0123456789").is_flat_ascii());
+        assert!(KkStr::from("line1\nline2\nline3\n").is_flat_ascii());
+        assert!(!KkStr::from("a\r\nb").is_flat_ascii());
+        assert!(!KkStr::from("0123456789012345\r\n").is_flat_ascii());
+        let mut cr = KkStr::from("0123456789012345\r");
+        assert!(cr.is_flat_ascii());
+        cr.push_str("\n");
+        assert!(!cr.is_flat_ascii());
+        let mut ascii_grow = KkStr::from("hello");
+        ascii_grow.push_str("_world_0123456789");
+        assert!(ascii_grow.is_flat_ascii());
+        assert!(ascii_grow.slice_bytes(2, 20).unwrap().is_flat_ascii());
+        ascii_grow.push_str("🦀");
+        assert!(!ascii_grow.is_flat_ascii());
+    }
+
+    #[test]
+    fn kkbytes_zero_copy_slicing_cow_and_retention_guard() {
+        assert_eq!(core::mem::size_of::<KkBytes>(), 16);
+
+        let buf = KkBytes::new((0u8..=63).collect());
+        let (sl1, alloc1) = buf.slice_with_alloc(4, 40);
+        assert_eq!(alloc1, 0);
+        assert_eq!(sl1.as_slice(), &(4u8..40).collect::<Vec<u8>>()[..]);
+        assert_eq!(sl1.heap_identity(), buf.heap_identity());
+        assert_eq!(buf.strong_count(), 2);
+
+        // Chained slice stays zero-copy and distinguishes value_identity.
+        let (sl2, alloc2) = sl1.slice_with_alloc(2, 20);
+        assert_eq!(alloc2, 0);
+        assert_eq!(sl2.as_slice(), &(6u8..24).collect::<Vec<u8>>()[..]);
+        assert_ne!(sl1.slice_identity(), sl2.slice_identity());
+        assert!(!sl1.ptr_eq(&sl2));
+
+        // CoW mutation on a slice detaches without mutating parent.
+        let mut mutated = sl2.clone();
+        mutated.make_mut()[0] = 255;
+        assert_eq!(mutated.as_slice()[0], 255);
+        assert_eq!(sl2.as_slice()[0], 6);
+        assert_eq!(buf.as_slice()[6], 6);
+
+        // Retention guard: <= 1/4 of a >= 4 KiB backing compacts into a fresh owned copy.
+        let huge = KkBytes::new(vec![42u8; 16 * 1024]);
+        let (tiny, tiny_alloc) = huge.slice_with_alloc(100, 200);
+        assert_eq!(tiny_alloc, 100);
+        assert_eq!(tiny.len(), 100);
+        assert_ne!(tiny.heap_identity(), huge.heap_identity());
+        assert_eq!(huge.strong_count(), 1);
+
+        // Large slice (> 1/4 of backing) remains zero-copy.
+        let (half, half_alloc) = huge.slice_with_alloc(0, 8 * 1024);
+        assert_eq!(half_alloc, 0);
+        assert_eq!(half.heap_identity(), huge.heap_identity());
+        assert_eq!(huge.strong_count(), 2);
     }
 
     #[test]

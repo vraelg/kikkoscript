@@ -336,6 +336,8 @@ define_builtins! {
     IsInf => ("is-inf", 1, Public),
     /// Returns `true` if a `Float` is finite (neither `NaN` nor infinite).
     IsFinite => ("is-finite", 1, Public),
+    /// O(1) indexed list lookup (`list-get index list -> Option a`, returning `None` out of bounds).
+    ListGet => ("list-get", 2, Public),
     /// Returns the local name of a `:keyword` atom as a `String`
     /// (`keyword-name :host` -> `"host"`, `keyword-name :db/host` -> `"host"`).
     KeywordName => ("keyword-name", 1, Public),

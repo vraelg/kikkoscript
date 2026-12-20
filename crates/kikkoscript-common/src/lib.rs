@@ -48,8 +48,8 @@ pub use builtins::{Builtin, BuiltinSpec, BuiltinVisibility};
 pub use closure::{Closure, RecGroup, Upvalue, UpvalueCell};
 pub use data::{
     cmp_f64_canonical, drain_drop_stack, Bytes, ContinuationHandle, Data, FloatArray, HostFnHandle,
-    KkStr, LabelBox, ListSlice, PartialBuiltin, RecordData, RecordIter, SharedMap, SharedSet,
-    SharedString, SharedTuple, UserDataHandle, KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
+    KkBytes, KkStr, LabelBox, ListSlice, PartialBuiltin, RecordData, RecordIter, SharedMap,
+    SharedSet, SharedString, SharedTuple, UserDataHandle, KKSTR_INLINE_CAP, SMALL_RECORD_LIMIT,
 };
 pub use effect::{Effect, EffectId, EffectType, CONDITION_EFFECT_ID, WARNING_EFFECT_ID};
 pub use error::{

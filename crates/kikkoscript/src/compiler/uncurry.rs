@@ -10,9 +10,11 @@
 //! 1. Only merges when the outer lambda's body is *directly* another
 //!    `SST::ScopedLambda` (never across `Block`, effects, bindings, or
 //!    elaborated boundary-contract pre-checks/wrappers).
-//! 2. Only merges when the outer parameter pattern is strictly zero-check
-//!    irrefutable (`Wildcard`, `Symbol`, `Typed`, `As`) so partial calls with
-//!    refutable patterns (e.g. `f None`) preserve identical failure timing.
+//! 2. Only merges when the outer parameter pattern is statically irrefutable
+//!    (`Wildcard`, `Symbol`, `Typed`, `As`, and irrefutable `Tuple` / `Record`
+//!    destructurings) so partial calls with refutable patterns (e.g. `f None`)
+//!    preserve identical failure timing while destructured tuple/record
+//!    parameters still unlock multi-arg `TailCallSelfN`.
 //! 3. Respects the `u8` calling arity cap (`<= 255`) and `u16` local slot cap
 //!    (`<= u16::MAX`).
 
@@ -26,18 +28,22 @@ use crate::{
 
 const MAX_UNCURRIED_ARITY: usize = 255;
 
-/// Returns `true` when destructuring `pat` performs zero runtime fallible
-/// checks (so deferring destructuring until all merged arguments arrive is
-/// 100% observationally equivalent even under untyped execution).
-fn is_zero_check_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
+/// Returns `true` when destructuring `pat` is statically irrefutable under
+/// Hindley-Milner / Hybrid B type checking (never failing on well-typed calls,
+/// including nested `Tuple` and `Record` destructurings with irrefutable leaves).
+fn is_irrefutable_uncurry_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => true,
-        Pattern::Typed(inner, _) | Pattern::As(_, inner) => is_zero_check_pattern(&inner.item),
-        Pattern::Lit(_)
-        | Pattern::Label(_, _)
-        | Pattern::Tuple(_)
-        | Pattern::List { .. }
-        | Pattern::Record { .. } => false,
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+            is_irrefutable_uncurry_pattern(&inner.item)
+        }
+        Pattern::Tuple(elems) => elems
+            .iter()
+            .all(|elem| is_irrefutable_uncurry_pattern(&elem.item)),
+        Pattern::Record { fields, .. } => fields
+            .iter()
+            .all(|(_, field_pat)| is_irrefutable_uncurry_pattern(&field_pat.item)),
+        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } => false,
     }
 }
 
@@ -46,7 +52,7 @@ pub(crate) fn uncurry_sst(sst: &mut Spanned<SST>) {
     match &mut sst.item {
         SST::ScopedLambda(sl) => {
             uncurry_sst(&mut sl.body);
-            if !is_zero_check_pattern(&sl.arg.item) {
+            if !is_irrefutable_uncurry_pattern(&sl.arg.item) {
                 return;
             }
             if !matches!(&sl.body.item, SST::ScopedLambda(_)) {

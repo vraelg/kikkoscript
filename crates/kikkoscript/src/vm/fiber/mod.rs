@@ -784,7 +784,7 @@ impl Fiber {
                 Data::String(s) | Data::Keyword(s) | Data::Kind(s) => {
                     bytes = bytes.saturating_add(s.heap_backing_bytes())
                 }
-                Data::Bytes(b) => bytes = bytes.saturating_add(b.len()),
+                Data::Bytes(b) => bytes = bytes.saturating_add(b.heap_backing_bytes()),
                 Data::FloatArray(v) => {
                     bytes =
                         bytes.saturating_add(v.len().saturating_mul(core::mem::size_of::<f64>()))
@@ -1132,6 +1132,7 @@ impl Fiber {
             Opcode::Load => step_from_unit(self.load()),
             Opcode::Move => step_from_unit(self.move_local()),
             Opcode::LoadCap => step_from_unit(self.load_cap()),
+            Opcode::TakeCap => step_from_unit(self.take_cap()),
             Opcode::Call => step_from_tick(self.call()),
             Opcode::TailCall => step_from_tick(self.tail_call()),
             Opcode::CallSelf => step_from_unit(self.call_self()),
@@ -2124,6 +2125,26 @@ impl Fiber {
     fn load_cap(&mut self) -> Result<(), Trace> {
         let index = self.read_u16(self.ip + 1)? as usize;
         let data = match self.capture_at(index)?.load() {
+            Some(data) => data,
+            None => {
+                return Err(Trace::error(
+                    "Reference",
+                    "Captured variable accessed before initialization",
+                    vec![self.current_span()],
+                ))
+            }
+        };
+        self.stack.push_data(data);
+        self.ip += 3;
+        Ok(())
+    }
+
+    /// Move a captured variable out of a `Strong` upvalue cell for an in-place
+    /// pure `:=` update (`TakeCap <cap: u16>`), preserving `Arc::strong_count == 1`.
+    #[inline]
+    fn take_cap(&mut self) -> Result<(), Trace> {
+        let index = self.read_u16(self.ip + 1)? as usize;
+        let data = match self.capture_at(index)?.take_for_update() {
             Some(data) => data,
             None => {
                 return Err(Trace::error(
