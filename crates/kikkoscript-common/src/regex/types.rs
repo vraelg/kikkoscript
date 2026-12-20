@@ -16,7 +16,10 @@ pub struct RegexMatch {
     pub start: usize,
     pub end: usize,
     pub captures: BTreeMap<String, String>,
-    pub pos: Vec<String>,
+    /// Raku S05 static positional captures: trailing unset optional slots are
+    /// trimmed while interior unset optional slots remain `None` (distinct from
+    /// a matched empty string `Some("")`).
+    pub pos: Vec<Option<String>>,
 }
 
 /// Zero-copy span-only parse tree node produced internally and returned by

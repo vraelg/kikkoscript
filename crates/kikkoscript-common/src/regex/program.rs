@@ -215,7 +215,7 @@ impl RegexProgram {
                 .collect();
             let pos_caps = pos_slots
                 .into_iter()
-                .map(|opt| opt.map_or_else(String::new, |(s, e)| input[s..e].to_string()))
+                .map(|opt| opt.map(|(s, e)| input[s..e].to_string()))
                 .collect();
             return Ok(Some(RegexMatch {
                 text: input[m_start..m_end].to_string(),
@@ -309,7 +309,7 @@ impl RegexProgram {
                     .collect();
                 let pos_caps = pos_slots
                     .into_iter()
-                    .map(|opt| opt.map_or_else(String::new, |(s, e)| input[s..e].to_string()))
+                    .map(|opt| opt.map(|(s, e)| input[s..e].to_string()))
                     .collect();
                 out.push(RegexMatch {
                     text: input[m_start..m_end].to_string(),

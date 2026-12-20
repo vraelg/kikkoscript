@@ -539,7 +539,8 @@ impl Unifier {
                     "captures".to_string(),
                     Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
                 );
-                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let opt_str = self.option_ty(Ty::String);
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(opt_str)));
                 let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
                 let opt = self.option_ty(match_rec);
                 curried_fn(self, vec![Ty::Regex, Ty::String], opt, None)
@@ -553,7 +554,8 @@ impl Unifier {
                     "captures".to_string(),
                     Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
                 );
-                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let opt_str = self.option_ty(Ty::String);
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(opt_str)));
                 let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
                 let opt = self.option_ty(match_rec);
                 curried_fn(self, vec![Ty::Regex, Ty::Int, Ty::String], opt, None)
@@ -567,7 +569,8 @@ impl Unifier {
                     "captures".to_string(),
                     Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
                 );
-                m_fields.insert("pos".to_string(), Ty::List(Box::new(Ty::String)));
+                let opt_str = self.option_ty(Ty::String);
+                m_fields.insert("pos".to_string(), Ty::List(Box::new(opt_str)));
                 let match_rec = Ty::Record(FieldRow::from_fields(m_fields, None));
                 curried_fn(
                     self,

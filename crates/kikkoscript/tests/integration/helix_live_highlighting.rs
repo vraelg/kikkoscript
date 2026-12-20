@@ -834,7 +834,10 @@ fn positional_capture_backreferences_and_helix_raw_strings() {
 assert-eq (regex-match /(<alpha>+) '-' $0/ "foo-foo" |> map-option .text) (Some "foo-foo")
 assert-eq (regex-match /(<alpha>+) '-' $0/ "foo-bar") None
 assert-eq (regex-match /(<alpha>+) ':' (<digit>+) '=' $1 ':' $0/ "ab:42=42:ab" |> map-option .text) (Some "ab:42=42:ab")
-assert-eq (regex-match /^(.*?) '-' $0$/ "ab-cd-ab-cd" |> map-option .pos) (Some ["ab-cd"])
+assert-eq (regex-match /^(.*?) '-' $0$/ "ab-cd-ab-cd" |> map-option .pos) (Some [Some "ab-cd"])
+assert-eq (regex-match /('a')? ('b')/ "b" |> map-option .pos) (Some [None, Some "b"])
+assert-eq (regex-match /('a'*) ('b')/ "b" |> map-option .pos) (Some [Some "", Some "b"])
+assert-eq (regex-match /(<digit>) ('y')?/ "1" |> map-option .pos) (Some [Some "1"])
 assert-eq (regex-match /:i:a (<alpha>+) '-' $0/ "Ab-aB" |> map-option .text) (Some "Ab-aB")
 assert-eq (regex-match /:i (<alpha>+) '-' $0/ "ß-SS" |> map-option .text) (Some "ß-SS")
 assert-eq (regex-match /(<alpha>+) <?before '-' $0>/ "hi-hi" |> map-option .text) (Some "hi")

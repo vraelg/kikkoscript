@@ -26,7 +26,14 @@ fn regex_match_to_data(m: RegexMatch) -> Data {
     for (k, v) in m.captures {
         caps.insert(Data::string(k), Data::string(v));
     }
-    let pos_list: Vec<Data> = m.pos.into_iter().map(Data::string).collect();
+    let pos_list: Vec<Data> = m
+        .pos
+        .into_iter()
+        .map(|opt| match opt {
+            Some(s) => Data::label("Some", Data::string(s)),
+            None => Data::label("None", Data::Unit),
+        })
+        .collect();
     let mut fields = BTreeMap::new();
     fields.insert("text".into(), Data::string(m.text));
     fields.insert("start".into(), Data::Integer(m.start as i64));
