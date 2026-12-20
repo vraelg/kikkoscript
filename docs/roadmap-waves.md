@@ -4,11 +4,17 @@
 > standing invariants, and `/compact`-driven development loop protocol for
 > KikkoScript (`kk`, `kikkoscript`, `kikkoscript-common`, `kikkoscript-derive`).
 >
-> **Status Snapshot (refreshed after Wave 10)**:
+> **Status Snapshot (refreshed at `8703483`, after Post-Wave-10 Milestones 10a–10c)**:
 > - **Group A (Waves 1–6)**: **Complete** (`234c6a0`, `476ccf1`, `a26f63b`, `5fc908c`, `a6fafec`, `136306d`, plus follow-ups `4e4f897` and `4934868`).
-> - **Group B (Waves 7–10)**: **Complete** (Wave 7 `059297e`: Real-World Downstream Dogfooding & FFI Friction; Wave 8 `058d61f`: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp`, `kk doc`, editor grammar lockstep; Wave 9 `b44b882`: 10 fuzz targets with 92 refreshed seeds, 4 differential fuzzing oracles, 302.4M+ soak executions, and dual adversarial `PASS`; Wave 10: flamegraph- and `vm_bench.rs`-driven optimization delivering 1.13x–18.7x speedups across every benchmark, 5.00x faster `vm_tco_sum_50k`, 2.06x faster `vm_fib_24`, 18.7x faster `prelude_warm_compile`, 6.53x faster `prelude_warm_typecheck`, 1.45x–2.66x faster cold prelude startup, O(N^2) -> O(N) cross-construct & inter-procedural Vaporization across `match`/`RecordUpdate`/`on-raise`/`on-effect`/`on-restart`, 402x smaller self-contained `.kkb` + 7.3% smaller stripped `kk` binary via `lto = "fat"`, documented type-specialized opcode and HAMT/RRB evaluations, and Round 2 adversarial audit `VERDICT: PASS (0C/0H/0M/0L)`).
-> - **Active Frontier**: **Group C** — opt-in gate on optional Wave 11 items, then **Wave 12 Release Engineering**.
-> - **Workspace Baseline**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), 315 core integration + 65 core unit (57 `no_std`) + 24 CLI integration + 59 CLI unit + 27 common unit (25 `no_std`) + 7 derive tests passing, and `kk fmt --check` clean across all 19 stdlib files and 7 examples.
+> - **Group B — Cycle 1 (Waves 7–10)**: **Complete** (Wave 7 `059297e`: downstream dogfooding & FFI friction; Wave 8 `058d61f`: 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp`, `kk doc`, editor grammar lockstep; Wave 9 `b44b882`: 10 fuzz targets with 92 curated seeds, 4 differential oracles, 302.4M+ soak executions, dual adversarial `PASS`; Wave 10 `85c14dd`: flamegraph- and `vm_bench.rs`-driven optimization delivering 1.13x–18.7x speedups, cross-construct Vaporization O(N^2) -> O(N), 402x smaller self-contained `.kkb`, and Round 2 adversarial `PASS`).
+> - **Post-Wave-10 Hardening & Ergonomics Milestones (10a–10c, 36 commits `6172387`..`8703483`)**: **Complete**
+>   - **10a (`6172387`..`612fd98`)**: Helix grammar readiness (`CompiledGrammar`, `#![no_std]` `IncrementalHighlighter`, zero-alloc `HighlightSpan`, `SliceContext`, ratchet-aware O(1)-stack backtracking) and Raku S05 parity (named `($param)` rule headers, static positional capture slots / NQP backrefs, `regex-compile`/`regex-match-at`/`regex-match-from`, Unicode 17.0 `CaseFolding.txt` C+F, `regex-replace-with`, `std.fmt.transfer-case`).
+>   - **10b (`c204abd`..`67b6d99`)**: Normative portable Core `.kkb` ISA separated from load-time VM superinstructions, typed heterogeneous `actions Name for Grammar` blocks + `..Base` grammar spread, Elixir-style grapheme-first strings + zero-dep Unicode 17.0 UAX #15 normalization & NFC-canonical regex defaults, struct-variant ADT braces + O(1) `FieldAt` patterns, and 4-tier `;` comment convention.
+>   - **10c (`fdfeabb`, `bf7266e`..`8703483`)**: 5-batch Rustacean DWIM & Principle-of-Least-Surprise remediation sweep covering core evaluation/visibility (`bf7266e`), nominal `record` + unified `HasFields` (`dc54d7c`), syntax/macros/diagnostics (`14f89fc`), numerics/strings/stdlib/`std.par` (`6737302`), and O(1) `list-get`/`nth`, cached `is_flat_ascii` on 16B `KkStr`, zero-copy 16B `KkBytes`, multi-field `TakeField`, guarded `Opcode::TakeCap`, O(N) `std.path.normalize`, and irrefutable `Tuple`/`Record` `uncurry_sst` (`8703483`).
+> - **Active Frontier**:
+>   1. **Group B — Cycle 2 (Waves 8b & 9b)**: Post-DWIM lockstep across `editors/`, `kk lsp`, `kk doc`, `kk fmt --check`, and `docs/stability.md` / `ARCHITECTURE.md` / `docs/benchmarks.md` (Wave 8b), followed by a targeted fuzz corpus refresh, differential soak, and independent Security & Rust Critic re-audit of `6172387..8703483` (Wave 9b).
+>   2. **Group C (Waves 11 & 12)**: Opt-in gate on pre-`v1.0` Wave 11 items (`|` or-patterns, typed sequence/token/byte parser combinators, polymorphic `Never` aborting effects), then **Wave 12** (pre-`v1.0` Formal Core Specification, `docs/coming-from-rust.md`, `Edition 2026` freeze, and Release Engineering).
+> - **Workspace Baseline (verified at `8703483`)**: 4 zero-dep crates (`#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` on `kikkoscript-common` and `kikkoscript`) plus standalone `examples/rust-adapter/` public-facade fixture, 0 Clippy warnings (`-D warnings`), `cargo check --benches -p kikkoscript` clean, 331 core integration + 64 core unit (56 `no_std`) + 24 CLI integration + 59 CLI unit + 48 common unit (46 `no_std`) + 7 derive + doc tests passing; 19 stdlib `.kk` files (18/19 `kk fmt --check` clean; `std_grammar.kk` pending formatting sync in Wave 8b) and 7/7 examples `kk fmt --check` clean.
 
 ---
 
@@ -16,14 +22,15 @@
 
 Every wave and every audit loop must preserve all of the following:
 
-1. **Zero external runtime dependencies** across all four workspace crates (`kikkoscript-common`, `kikkoscript-derive`, `kikkoscript`, `kikkoscript-cli`).
+1. **Zero external runtime, build, or proc-macro dependencies** across all four workspace crates (`kikkoscript-common`, `kikkoscript-derive`, `kikkoscript`, `kikkoscript-cli`; `proptest` is dev-only).
 2. **`#![forbid(unsafe_code)]`** across all four crates.
 3. **`#![no_std]` + `alloc` compatibility** for `kikkoscript-common` and `kikkoscript` (`--no-default-features`).
 4. **Zero natural-language exclamation marks** in docs, source comments, and commit messages (enforced by `doctests::invariant_no_exclamation_marks_in_docs_or_code_comments`; only syntax tokens inside code/backticks such as `!=`, `#!`, `#![no_std]` are permitted).
 5. **Local commits only**: commit each completed wave with `--no-gpg-sign --author="Gavriel Aela <aela@tuta.com>"` and **never** run `git push`.
 6. **Preserved language strengths (no gratuitous "Clayton purifications")**:
    - Keep Raku-tier multi-quote dedenting strings (`"""..."""`, `""""...""""`, `'''...'''`, `''''...''''`, arbitrary `N >= 3`) and `${= ... =}` custom interpolation delimiters untouched.
-   - Keep `if`/`then`/`else`, block phasers (`on-effect`, `on-raise`, `on-warn`, `on-restart`), multi-clause function equations, `/regex/` literals, `grammar Name do ... end`, `~~` (`Accepts`), and Clojure `#{a, b, c}` callable sets.
+   - Keep `if`/`then`/`else`, block phasers (`on-effect`, `on-raise`, `on-warn`, `on-restart`), multi-clause function equations, `/regex/` literals (Raku S05 semantics), `grammar Name do ... end`, `actions Name for Grammar do ... end`, `~~` (`Accepts`), and Clojure `#{a, b, c}` callable sets.
+   - Keep `-2 ** 2 == 4` tight prefix unary precedence and 4-tier `;` comment conventions in `.kk` files.
    - Only remove surface features when there is a concrete maintenance, coupling, or reliability payoff (such as deleting backticks `` `...` `` from `lex.rs`).
 7. **Support & positioning honesty**: KikkoScript is a Passerine-derived functional scripting language blending Raku regexes/grammars, Clojure's value/data model, Common Lisp conditions/restarts, Koka algebraic effects, and strict Hybrid B static typing ("Works On My Machine" support expectations).
 
@@ -31,14 +38,14 @@ Every wave and every audit loop must preserve all of the following:
 
 ## 2. Per-Wave Loop Termination Contract
 
-Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 gates** pass simultaneously:
+Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 gates** pass simultaneously (all Rust commands run via `nix develop --command ...`):
 
-1. `RUSTFLAGS='-D warnings' cargo clippy --workspace --all-targets -- -D warnings`
+1. `RUSTFLAGS='-D warnings' cargo clippy --workspace --all-targets -- -D warnings` and `cargo check --benches -p kikkoscript`
 2. `cargo test --workspace` (unit tests, integration tests, live doc examples, and `invariant_no_exclamation_marks_in_docs_or_code_comments`)
 3. Pure `#![no_std]` unit tests:
-   - `cargo test -p kikkoscript-common --no-default-features --lib`
-   - `cargo test -p kikkoscript --no-default-features --lib`
-4. `kk fmt --check` idempotency across `prelude.kk`, all `std_*.kk`, and fixture corpora
+   - `RUSTFLAGS='-D warnings' cargo test -p kikkoscript-common --no-default-features --lib`
+   - `RUSTFLAGS='-D warnings' cargo test -p kikkoscript --no-default-features --lib`
+4. `kk fmt --check` idempotency across `prelude.kk`, all `std_*.kk`, and `examples/*.kk`
 5. `docs/`, `editors/vscode/`, and `editors/tree-sitter-kikkoscript/` updated in lockstep
 6. Adversarial review (self-audit or subagent panel) with **zero unresolved Critical or High findings**, followed by ticking checkboxes in this file and creating a clean local git commit
 
@@ -47,160 +54,172 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 ## 3. Group A — Core Feature, Syntax & Tooling Waves (Complete)
 
 ### Wave 1 — Surface Syntax, Operators, `true`/`false`, `To-String` & `inspect` Cohesion (`234c6a0`)
-- [x] **Lowercase booleans (`True`/`False` -> `true`/`false`)**:
-  - Move boolean literal matching from uppercase `Label` to lowercase `Iden` in `crates/kikkoscript/src/compiler/lex.rs`.
-  - Keep `Bool` capitalized as the type name; lowercase `true`/`false` in `Data::Boolean` / `Lit::Boolean` display (`crates/kikkoscript-common/src/{data,lit}.rs`), singleton `LitBool` type formatting, `kk fmt`, `prelude.kk`, all `std_*.kk`, docs, editor grammars, and tests.
-  - Emit a helpful compile-time migration hint if an unbound `True` or `False` label is referenced (*"Did you mean `true` / `false`?"*).
-- [x] **Unify regex & grammar comments (`#` -> `;`)**:
-  - Switch regex/grammar line comments from `#` to `;` in `crates/kikkoscript-common/src/regex/parser.rs` and `crates/kikkoscript/src/compiler/lex.rs`.
-  - Preserve all Raku S05 operators (`|`, `||`, `::`, `:::`, `%`, `%%`, `<<`, `>>`, `<(...)>`, `<?before>`, `<!before>`, `$<name>=...`); literal `;` stays quoted (`';'`, `\;`, `<[;]>`).
-- [x] **Delete backticks `` `...` ``**:
-  - Remove ~360 LOC of backtick lexing and hardcoded `Exec-Proc`/`Proc-Req`/`bytes-empty` AST synthesis from `crates/kikkoscript/src/compiler/lex.rs`.
-  - Ship ergonomic hygienic `cmd` and `cmd-in` macros in `crates/kikkoscript/src/std_os.kk` alongside `std.os.exec`.
-- [x] **Clojure `#` data-family upgrades**:
-  - Add compile-time duplicate-literal detection on `#{...}` sets (e.g., `#{:prod, :prod}`).
-  - Add Clojure `#_` structural expression discard in `crates/kikkoscript/src/compiler/read.rs` (works in expressions, lists, maps, sets, and blocks).
-  - Add `#:ns{ :k v, :_/opt-out v }` auto-namespaced map literals.
-- [x] **Prelude `trait To-String` (`to-string`) + universal `inspect`**:
-  - Hoist `trait To-String a = do to-string :: a -> String end` + core built-in impls (`()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `Bytes`, `[a]`, `Option a`, `Result a e`, `Set a`, `Map k v`, tuples) into `crates/kikkoscript/src/prelude.kk`, replacing Haskell-named `Show` in `crates/kikkoscript/src/std_fmt.kk` (re-exporting `To-String` and `to-string` from `std.fmt`).
-  - Lower `"prefix ${expr} suffix"` string interpolation via `str-concat` + `to-string` (single pre-allocated pass, respects custom `impl To-String`, refuses `opaque` types without `impl To-String`).
-  - Update `std.io` (`print`, `println`, `eprint`, `eprintln`) to `To-String a => a -> () can Write`.
-  - Remove the leaky unconstrained dynamic `to-string :: a -> String` builtin from the public prelude and expose **`inspect :: a -> String`** as the bounded, DAG-safe universal diagnostic/debug formatter (quotes strings as `"hi"`, shows record fields, `<fn>` for closures; used by REPLs and `std.supervisor`).
-- [x] **Strict, non-automagic operator roles**:
-  - **`+` and `-`**: strictly numeric (`Numeric a => a -> a -> a`), deleting `VarKind::Addable` from `crates/kikkoscript/src/compiler/unify/` completely; add explicit diagnostic when `+` is used on `String` (*"use `~`"*) or `[a]`/`Bytes` (*"use `++`"*).
-  - **Unary `+x` and `-x`**: pure static `Numeric a => a -> a` (`UnaryOp::Pos` identity and `UnaryOp::Neg` negation).
-  - **`~`**: strictly binary `String -> String -> String` (no unary `~`, no automagic coercion), moving FBIP CoW in-place `push_str` into `Opcode::Concat`.
-  - **`++`**: binary sequence concatenation (`[a] ++ [a] -> [a]` and `Bytes ++ Bytes -> Bytes`), preserving FBIP CoW in-place append optimization.
-- [x] **Language-wide whitespace-sensitive operator lexing & tight unary precedence**:
-  - Record operator spacing cleanly on lexed `Token::Op` so macro `quote do ... end` templates preserve exact spacing as well.
-  - Dual-use unary/binary operators (`-`, `+`, `.`):
-    - `a op b` (spaced both sides) or `a`+`op`+`b` (tight both sides; `foo-bar` remains a kebab-case identifier) -> binary infix (for `.`, `a . b` is a syntax error).
-    - `f op`+`b` / `(op`+`b)` (whitespace or open delimiter before, tight after) -> unary prefix at **`Prec::Field`** (tighter than `Prec::Call`, so `add -5 +3` -> `(add (-5)) (+3)`, `map .name users` -> `(map (r -> r.name)) users`, `-2 ** 2` -> `(-2) ** 2 == 4`, `-(2 ** 2)` -> `-4`).
-    - `a`+`op b` (tight before, space after) -> compile-time syntax error with fix-it hint.
-  - Purely binary operators (`~`, `++`, `*`, `/`, `%`, `**`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `~~`, `|>`):
-    - Accept `a op b` (including multiline `a ~\n    b`) or `a`+`op`+`b` (`foo~bar`, `1+2`, `xs++ys`).
-    - Reject asymmetric spacing typos (`a ~b`, `a~ b`, `a ==b`, `a* b`) with explicit hints.
-  - Structural tokens (`,`, `=`, `:=`, `::`, `->`) keep their natural rules (`a, b` and zero-arg thunk `-> expr`).
-- [x] **Preserved untouched**: Raku-tier multi-quote dedenting strings (`"""..."""`, `'''...'''`, `N >= 3`) and `${= ... =}` custom delimiters.
+- [x] **Lowercase booleans (`True`/`False` -> `true`/`false`)**: Lowercased boolean literals across lexer, display, types, formatter, stdlib, docs, editors, and tests, with migration hint on unbound `True`/`False`.
+- [x] **Unify regex & grammar comments (`#` -> `;`)**: Switched regex/grammar line comments from `#` to `;` while preserving all Raku S05 operators.
+- [x] **Delete backticks `` `...` ``**: Removed ~360 LOC of backtick lexing in favor of `std.os.exec` and hygienic `cmd` / `cmd-in` macros in `std_os.kk`.
+- [x] **Clojure `#` data-family upgrades**: Compile-time duplicate-literal detection on `#{...}`, `#_` structural expression discard, and `#:ns{ :k v, :_/opt-out v }` auto-namespaced maps.
+- [x] **Prelude `trait To-String` (`to-string`) + universal `inspect`**: Hoisted `To-String` into `prelude.kk`, lowered `"${expr}"` interpolation via `str-concat` + `to-string`, updated `std.io` to `To-String`, and exposed bounded DAG-safe `inspect :: a -> String`.
+- [x] **Strict, non-automagic operator roles & whitespace-sensitive operator lexing**: `+`/`-` strictly `Numeric` (plus unary `+x`/`-x`), `~` strictly binary `String`, `++` for `[a]` and `Bytes`, tight prefix unary `-`/`+`/`.` at `Prec::Field`, and symmetric spacing validation on binary operators.
 
 ### Wave 2 — `RaiseCondition`, `EffectTrace` & Rust FFI Adversarial Hardening (`476ccf1`)
-- [x] Freeze `EffectEvent.response` via `freeze_replay_data` in `crates/kikkoscript/src/host/runtime.rs` (preventing `mut`-upvalue replay corruption).
-- [x] Register `E::ty()` argument type validation in `Host::on_effect_signal` (`crates/kikkoscript/src/host/mod.rs`) and audit/document static `Condition` effect-row semantics for `ResumeSignal::RaiseCondition`.
-- [x] Guard `rearm_declined_prompts()` ping-pong under unbudgeted `Host::new()`.
-- [x] Add pathological regression tests for:
-  - `PromptKind::OverApply` + `RaiseCondition` (resume, abort, and restart paths)
-  - `RaiseCondition` inside `defer` cleanups (`FinishReturn`, `exit_with_defers`, `abort_with_defers`)
-  - `Host::eval_str_async` + `RaiseCondition`
-  - Generic `#[inject(nominal = "...")]` structs and enums across modules
-- [x] Add crate-author convenience helpers on `RaisedEffect` (`crates/kikkoscript-common/src/effect.rs`), such as `condition_tag_and_payload()` for `(:ns/tag, payload)` matching.
+- [x] Froze `EffectEvent.response` via `freeze_replay_data`, registered `E::ty()` validation in `Host::on_effect_signal`, guarded `rearm_declined_prompts()` ping-pong, added `RaisedEffect::condition_tag_and_payload()`, and added regression suites for `OverApply` + `RaiseCondition`, `defer`, async, and generic `#[inject(nominal)]`.
 
 ### Wave 3 — Clojure Value/Data Standard Library, Prelude Macros & Data-Driven `std.spec` (`a26f63b`)
-- [x] Zero-parser-cost `prelude.kk` macros: `if-let` / `when-match` (with `else` support), `comment`, `when-pipe` (`cond->>`), `|?>` / `some-pipe` (`some->>`), and `tap` (built on `warn :tap/value`).
-- [x] Persistent data, sequence, map, and set helpers: `into`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `merge-with`, `update-keys`, `update-vals`, `partition` (`partition-all`), `dedupe`, `distinct`, `keep`, `some`, `select-keys`, `dissoc` (`dissoc-keys`), `rename-keys`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-union`, `set-inter` (`set-intersect`), `set-diff`, `set-is-subset` (canonical name per `docs/style-guide.md`, since `?` is an operator character).
-- [x] Data-driven `std.spec` validation module reusing `~~` / `Accepts` predicates, qualified keywords, and structured explain-data error reports.
+- [x] Added prelude macros (`if-let`, `when-match`, `comment`, `when-pipe`, `|?>` / `some-pipe`, `tap`), Clojure persistent data helpers (`into`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `merge-with`, `update-keys`, `update-vals`, `partition`, `partition-all`, `dedupe`, `distinct`, `keep`, `some`, `select-keys`, `dissoc`, `dissoc-keys`, `rename-keys`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-union`, `set-inter`, `set-diff`, `set-is-subset`), and lazy `std.spec`.
 
 ### Wave 4 — Bespoke Inert KK Data Format (`ii` / `.ii`) (`5fc908c`)
-- [x] **Design Gate 4a (User Review)**: Finalized original, non-EDN-derivative format name **`ii`** and extension **`.ii`** (with the convention never to mix case: lowercase `ii` in prose/modules and uppercase `II` in type/variant prefixes).
-- [x] **Implementation 4b**: Shipped `#![no_std]` inert, non-Turing-complete parser, canonical pretty-printer, and comment-preserving formatter (`std.ii` + Rust `kikkoscript::ii` + `Host::with_ii_tag`/`with_ii_tags` + `kk fmt` support):
-  - `;` line comments, `true`/`false`, `()`, exact 64-bit ints (decimal/hex/octal/binary), exact `Rat` decimals (`0.1`, plus lossless `#rat "1/3"`), finite/canonical `Float` (`1.5e-3`, `#float "NaN"`/`"inf"`/`"-inf"`), single-quoted `'raw'` strings, Raku-tier `"""..."""` / `'''...'''` dedenting heredocs (`N >= 3`).
-  - `:ns/kw` keywords, `[...]` lists, `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps, `#_` discard, nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals (`#inst`, `#uuid`, host-registered custom tags via `TagRegistry` / `Host`, and script-level `std.ii.{ parse-with, parse-strict, resolve-tags }`).
+- [x] Finalized name `ii` / `.ii` (Gate 4a) and shipped `#![no_std]` inert parser, canonical pretty-printer, comment-preserving formatter (`std.ii`, `kikkoscript::ii`, `TagRegistry`, `kk fmt`), heredocs, exact `Rat` decimals, `#rat`/`#float`/`#inst`/`#uuid`, and extensible custom tags (Implementation 4b).
 
 ### Wave 5 — Umibudo Package Manager & `kk` CLI Cargo-Parity Wave (`a6fafec`)
-- [x] Multi-binary packages: `src/bin/<name>.kk`, `src/bin/<name>/main.kk`, `[[bin]]` in `Umibudo.toml`, `--bin <name>` on `kk run` / `kk build`, plus `tests/` and `examples/` target discovery.
-- [x] Workspaces (`[workspace]` members, shared `Umibudo.lock`, `-p <pkg>`) and isolated `[dev-dependencies]`.
-- [x] Persistent on-disk incremental compile/typecheck cache (`.umibudo/cache/`) backed by `ModuleInterface` + `ModuleCache`.
-- [x] CLI ergonomics: `--locked`, `--offline`, `kk init`, `kk add`, `kk update` (resolving git refs to pinned 40-hex SHAs), `kk tree`, `kk clean`, `kk test <filter>`.
-- [x] Least-privilege capability-scoped `kk build` profiles (replacing ambient `with_shell()` in `crates/kikkoscript-cli/src/build.rs`) + optional `[host]` / `[effects]` manifest metadata for `.kk` shims paired with Rust crates.
+- [x] Multi-binary packages (`src/bin/`, `[[bin]]`, `--bin`), `tests/` and `examples/` discovery, `[workspace]` & `[dev-dependencies]`, persistent `.umibudo/cache/`, `--locked`/`--offline`, `kk init`/`add`/`update`/`tree`/`clean`, `kk test <filter>`, least-privilege `kk build` profiles, and `[host]`/`[effects]` metadata.
 
 ### Wave 6 — Raku S05 Completeness & Zip-Family Audit Wave (`136306d`, `4e4f897`, `4934868`)
-- [x] **Gate 6a — Audit Panel (Before Writing Any Metaoperator Code)**:
-  - **Signed-off verdict: zero new surface syntax (keep zip strictly library-only).** Bare `Z` collides with `Token::Label` constructors and multi-clause function equations (`as_fn_clause_line`), `[Z]` collides with list literals, `Zop` collides with Wave 1 `OpSpacing`/`Title-Kebab`/tuples/ascriptions, and non-`Z` prefixes still fail structurally against the closed 15-op binary `ResOp` set, fixed-arity tuples, `|>` precedence, and prelude-less `compile_source`. Verified O(N) / O(R * C) Vaporized scaling for `zip`, `zip-with`, `transpose`, and `map-zip`; clarified positional `(left, right)` `|>` order in docs (`xs |> flip zip ys`); introduced prelude `trait Arith` (`zero`, `one`, `add`, `sub`, `mul` for `Int`, `Rat`, `Float`) backing polymorphic `sum`, `product`, `inc`, `dec`, and `std.stream.{ to-sum, to-product }`; and closed compound-pattern and forward-reference trait/HM generalization seams in `compiler/unify/infer.rs`.
-  - **Explicitly shelved (do NOT implement)**: Value-level `[op]` / `[&fn]` single-list reductions (`[+] nums`, `[++] lists`, `[&fn] items`) remain shelved. *(Existing n-ary prefix type-level `[&]` / `[|]` remain untouched.)*
-- [x] **Gate 6b — Raku S05 Implementation**:
-  - Add `&` / `&&` regex conjunction.
-  - Add `~` goal-matching (`'(' ~ ')' <expr>` for automatic expected-closer diagnostics).
-  - Upgrade interactive stepping, conditional breakpoints, and `Goal`/`Conj`/`Cut` tracing in `kk debug-grammar`.
-  - Apply Gate 6a library-only polish (`trait Arith` polymorphic `sum`/`product`/`inc`/`dec` + `std.stream.{ to-sum, to-product }` + `zip`/`zip-with` `|>` order docs + `Unifier::clamp_wanted_from` soundness hardening).
+- [x] **Gate 6a (Audit Panel)**: Kept zip strictly library-only; shelved value-level `[op]` / `[&fn]` reductions; introduced prelude `trait Arith` backing polymorphic `sum`/`product`/`inc`/`dec` and `std.stream.{ to-sum, to-product }`.
+- [x] **Gate 6b (Raku S05)**: Shipped `&`/`&&` regex conjunction, `~` goal-matching, interactive stepping/breakpoints in `kk debug-grammar`, and `Unifier::clamp_wanted_from` hardening.
 
 ---
 
-## 4. Group B — Repeating / Circular Quality Loops (Active Next)
+## 4. Group B — Cycle 1 Quality Loops (Complete)
 
-Execute Waves 7–10 one wave per `/compact` batch; re-run targeted passes until dogfooding friction, diagnostics, fuzz budgets, adversarial audits, and benchmarks stabilize.
+### Wave 7 — Real-World Downstream Dogfooding & FFI Friction (`059297e`)
+- [x] Built 4 real consumer workloads (`examples/kikko-nixos-policy.kk`, `examples/kikko-fleet-tui.kk`, standalone `examples/rust-adapter/`, `examples/streaming-csv-etl.kk`, and `examples/kk-linter.kk`).
+- [x] Logged and fixed all 9 ergonomic/typing/FFI seams in [`docs/logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md`](./logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md), evaluated Gate 6a watchlist (`enumerate`/`enumerate-from` added; `zip3` and `(-)`/`(+)` rejected on zero evidence), and passed 4-round adversarial audit (`PASS`, `0C/0H/0M/0L`).
 
-### Wave 7 (Circular Loop) — Real-World Downstream Dogfooding & FFI Friction
-- [x] **Real consumer workloads**:
-  - Built realistic `kikko` NixOS fleet policy & firewall evaluator ([`examples/kikko-nixos-policy.kk`](../examples/kikko-nixos-policy.kk)) exercising Wave 1–6 features (`std.ii`, `std.spec`, `~`/`&`/`&&` Raku grammars, `trait Arith`, `std.stream`, `std.os.cmd`).
-  - Built a real multi-pane `std.term` fleet monitor TUI ([`examples/kikko-fleet-tui.kk`](../examples/kikko-fleet-tui.kk), Stage-3 Exp #2) verified headlessly via `with-mock-term` and Rust's `MockTermDriver` over `std.stream` + `std.concurrency`.
-  - Built a standalone third-party Rust crate adapter fixture ([`examples/rust-adapter/`](../examples/rust-adapter/), Stage-3 Exp #4) depending strictly on public `kikkoscript-common` + `kikkoscript-derive` + `kikkoscript` facades (`#[derive(Inject)]`, `#[inject(nominal)]`, `HostModule`, `ResumeSignal::RaiseCondition`, `on_effect_signal`, `EffectTrace` replay, `HostBytecode`, `eval_str_async_as`).
-  - Realized both Stage-3 Exp #12 ([`examples/streaming-csv-etl.kk`](../examples/streaming-csv-etl.kk): streaming RFC 4180 CSV ETL + exact `Rat` ledger) and Stage-3 Exp #15 ([`examples/kk-linter.kk`](../examples/kk-linter.kk): pure-`.kk` static style & security linter).
-- [x] **Ergonomics & seam audit (including Gate 6a watchlist)**:
-  - Logged and fixed all 9 root-cause ergonomic, typing, error-message, and FFI seams in [`docs/logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md`](./logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md) (`parse-rat`, `std.grammar` `*-map` reducers, compound-type trait `No impl` diagnostics, `Host` bytecode/call record & replay APIs + `!use_prelude` guards + upvalue freezing, covariant closed-effect preservation & effect-row LUB joins, contract-safe `#[inject(nominal)]` on transparent records, `std.spec` `@pub use pred.{ Accepts }`, `enumerate`/`enumerate-from`, and `kikkoscript-derive` docstring sync), verified by a 4-round independent adversarial audit (`PASS`, `0C/0H/0M/0L`).
-  - Evaluated Gate 6a watchlist strictly from dogfooding evidence: added `enumerate` / `enumerate-from` to `prelude.kk`; rejected `zip3` (0 occurrences) and parenthesized operator sections `(-)` / `(+)` (0 occurrences; `trait Arith` covered every higher-order arithmetic case).
+### Wave 8 — Diagnostics, `kk lsp`, `kk doc`, `kk fmt` & Editor UX (`058d61f`)
+- [x] Executed 35-case broken `.kk`/`.ii` diagnostic pass fixing 11 seams ([`docs/logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md`](./logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md)).
+- [x] Implemented scoped, backtracking-safe deferred `BinOp::SmartMatch` (`~~`) constraint dispatch.
+- [x] Upgraded `kk lsp` (`semanticTokens/full`, token-aware `codeAction`, `prepareRename` + cross-file `rename`, cross-module `definition`, live sibling refresh) and `kk doc` stdlib rendering; synchronized Tree-sitter & VS Code grammars; passed 4-round adversarial audit (`PASS`).
 
-### Wave 8 (Circular Loop) — Diagnostics, `kk lsp`, `kk doc`, `kk fmt` & Editor UX
-- [x] **20+ realistic buggy-script diagnostic pass**:
-  - Executed a 35-case broken `.kk`/`.ii` corpus across `kk check`, `kk lsp`, `kk fmt`, `kk doc`, and `kk debug-grammar`, fixing 11 diagnostic seams logged in [`docs/logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md`](./logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md) (Hybrid B `if`/union hints, missing trait constraint rejection in explicit signatures, actionable `Arith`/`To-String`/`Accepts` notes, all-at-once missing `impl` methods + typo hints, `where`-contract `Condition` guidance, `effect Name :: ...` syntax hint, private `@pub` export hints, clean record member typos hiding `__*`, and prelude typo suggestions under separate compilation).
-- [x] **Deferred `BinOp::SmartMatch` (`~~`) constraint dispatch**:
-  - Implemented scoped, backtracking-safe `smartmatch_stack` deferral across `crates/kikkoscript/src/compiler/unify/` so unannotated higher-order uses like `zip-with (a b -> a ~~ b)` infer polymorphically across `Regex`, `Set`, `Map`, predicates, `Int-Range`, `Spec`, and custom `Accepts` impls (matching `std.pred.matches` with full effect-row propagation, intersection-arm conflict rejection, non-destructive speculative probing, and value-equality `==` fallback).
-- [x] **`kk lsp` & `kk doc` upgrades**:
-  - Shipped `#![no_std]` LSP `semanticTokens/full` (UTF-16 delta encoded with `O(N)` `LineIndex`), safe token-aware `codeAction` quick-fixes, `prepareRename` & cross-file workspace `rename` (aliased `@pub` / `use` preservation, punning expansion, lexical collision detection, symlink/TOCTOU/FIFO-safe bounded package scanning), expanded cross-module `definition`, and live sibling refresh on `didChange`/`didClose`.
-  - Authenticated unmodified compiled-in stdlib sources (`match_builtin_std_source`) and refined `docgen` formatting so `kk doc` cleanly renders `prelude.kk` (`trait Arith`), `std_ii.kk`, `std_spec.kk`, `std_stream.kk` (`to-sum`/`to-product`), and multi-module packages with zero errors or synthetic `__*` leaks.
-- [x] **Editor grammar lockstep**:
-  - Synchronized `editors/tree-sitter-kikkoscript/grammar.js` (verified cleanly via `tree-sitter generate` and `tree-sitter parse`), `editors/vscode/syntaxes/kikkoscript.tmLanguage.json`, `editors/README.md`, and `docs/reference.md`, passing a 4-round independent adversarial audit (`PASS`, `0C/0H/0M/0L`).
+### Wave 9 — Continuous Fuzzing, Differential Oracles & Adversarial Re-Audit (`b44b882`)
+- [x] Refreshed 92 curated seeds across 10 `fuzz/fuzz_targets/` (6 existing + 4 new differential oracles: `fuzz_diff_format_eval`, `fuzz_diff_separate_compile`, `fuzz_diff_ii_roundtrip`, `fuzz_lsp_and_kkb`), completed 302.4M+ clean post-fix release soak executions ([`docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md`](./logs/2026-12-18-wave9-fuzzing-and-reaudit.md)), and passed dual independent Security & Infrastructure and Rust FOSS Critic re-audit panels (`VERDICT: PASS (0C/0H/0M/0L)`).
 
-### Wave 9 (Circular Loop) — Continuous Fuzzing, Differential Oracles & Adversarial Re-Audit
-- [x] **Existing 6 `fuzz/fuzz_targets/` corpus refresh & soak**:
-  - Refreshed seeds across `fuzz_lex_read`, `fuzz_parse_expand`, `fuzz_typecheck`, `fuzz_bytecode_verify_vm`, `fuzz_regex_grammar`, and `fuzz_format_idempotent` (92 total curated seeds across all 10 targets under `fuzz/corpus/<target>/`), verified 302.4M+ cumulative clean post-fix release soak executions (`> 1.64 × 10^8` in the single post-R1 pass) with exact counts and PR/nightly CI split logged in [`docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md`](./logs/2026-12-18-wave9-fuzzing-and-reaudit.md).
-- [x] **Add and run 4 differential fuzzing oracles**:
-  - Formatter semantic equivalence (`fuzz_diff_format_eval` + `oracle_1_*`: `eval(s) == eval(format(s))`)
-  - Separate-compilation vs. whole-program equivalence (`fuzz_diff_separate_compile` + `oracle_2_*`: bidirectional `ModuleCache` vs. `compile_module_tree_checked`, catching & fixing `resolve_scheme_for_export`)
-  - Wave 4 `.ii` inert data format round-trip and canonical-format fuzzing (`fuzz_diff_ii_roundtrip` + `oracle_3_*`: `parse` -> `stringify`/`format` -> `parse` + Rust/`std.ii` parity)
-  - Malformed LSP JSON-RPC and untrusted `.kkb` v2 bytecode fuzzing (`fuzz_lsp_and_kkb` + `wave9_lsp_fuzz.rs` + `oracle_4b_*`), wired into `.github/workflows/ci.yml`
-- [x] **Independent adversarial re-audit panels**:
-  - Executed dual independent Security & Infrastructure (3 rounds: `1C/2H/5M/2L` -> `0C/0H/1M/1L` -> `PASS`) and Rust FOSS Critic (3 rounds: `6C/5H/6M/2L` -> `5C/1H/3M/0L` -> `PASS`) re-audit panels covering Waves 1–8 + Wave 9; both independently returned `VERDICT: PASS (0C/0H/0M/0L)` with all remediations and regressions logged in [`docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md`](./logs/2026-12-18-wave9-fuzzing-and-reaudit.md).
-
-### Wave 10 (Circular Loop) — Profile-Guided VM, Compiler & Startup Optimization
-- [x] **Strictly flamegraph- and `crates/kikkoscript/benches/vm_bench.rs`-driven** (full before/after tables, profiles, and audit record in [`docs/logs/2026-12-19-wave10-profile-guided-optimization.md`](./logs/2026-12-19-wave10-profile-guided-optimization.md)):
-  - **Faster cold `PreludeSnapshot` startup & warm compilation**: Eliminated recursive `TokenTree::clone()` in `Expander`, flattened `Lambda::verify_single_frame` to dense `Vec` tables, cached immutable `HostBytecode` verification (`std_json_roundtrip_50x` 6.20x faster), added selective `ExternalDep.needed_value_names` + `build_record_ty = false` (`prelude_warm_typecheck` 6.53x faster, `prelude_warm_compile` 18.7x faster), pruned unused pure prelude deps (`hello.kkb` 115,576 B -> 287 B, 402x smaller), and split `PreludeSnapshot` into two-stage lazy interface vs. codegen (`prelude_cold_typecheck` 21.7 ms -> 8.17–15.0 ms).
-  - **VM hot loop & optional type-specialized numeric opcodes**: Shipped `Suspend::closure: Option<Closure>`, 8-byte `StepStop`, static `CmpOp`, single-fetch `step_byte`, `return_frame_fast`, zero-pop in-place `TailCallSelf`/`TailCallSelfN`, flat-drop `ListSlice`/`SharedTuple`, Tier-1 self-recursive tuple-parameter worker-wrapper flattening, and `MoveAdd`/`MoveSub` superinstructions (`vm_tco_sum_50k` 5.00x faster, `vm_fib_24` 2.06x faster, `fbip_cow_list_push_5k_unique` 3.56x faster). Flamegraph-evaluated separate `AddInt`/`LessInt` opcodes and deliberately declined them because numeric ops are < 3% of `vm_fib_24` and untrusted `.kkb` v2 runtime tag checks already match the integer fast path.
-  - **Cross-construct & inter-procedural `Opcode::Move` (`sink`) Vaporization**: Closed all three `O(N^2)` seams across failed `match`/`handle`/`restart` arm bindings (zero-opcode clearing of non-captured arm locals), dead-base `RecordUpdate` field reads (`TakeField`/`TakeFieldAt` + `RecordData::insert_str`), and strictly one-shot `ScopedHandle`/`ScopedRestart` body captures (zero-opcode by-move `partial_args` promotion), verified strictly O(N) across N = 5,000..20,000 and in `fbip_cross_construct_2k` (`1,714.6 us`).
-  - **`kk build` release binary footprint audit**: Reduced `target/release/kk` from 7.15 MiB -> 6.63 MiB (-544 KB / -7.3% with `lto = "fat"`), `hello.kkb` 402x, `hello.rs` 231x (730,925 B -> 3,161 B), and `hello_emit` from 2.00 MiB -> 1.82 MiB (-9.4%, zero compiler code linked).
-  - **HAMT / RRB-vector evaluation**: Measured `shared_map_10_branches_2k` (`1,578.6 us`) alongside unique-owner FBIP benchmarks and retained `Arc::make_mut` + `ListSlice` + `BTreeMap`/`BTreeSet` for deterministic ordering, O(1) slicing, and zero hash-DoS surface.
-  - **Independent adversarial audit**: Remediated 1C/1H/1L from Round 1 (`ModuleCache` verification provenance + `Data::Closure` `contains_builtin_std_effect` traversal, `setup_scope_recursion` `pre_assigned` seeding for moved `mut` captures, and broken doc link) with dedicated regression tests, closing Round 2 at `VERDICT: PASS (0C/0H/0M/0L)`.
+### Wave 10 — Profile-Guided VM, Compiler & Startup Optimization (`85c14dd`)
+- [x] Flamegraph- and `vm_bench.rs`-driven optimization ([`docs/logs/2026-12-19-wave10-profile-guided-optimization.md`](./logs/2026-12-19-wave10-profile-guided-optimization.md)): 1.13x–18.7x speedups across all benchmarks (`vm_tco_sum_50k` 5.00x, `vm_fib_24` 2.06x, `prelude_warm_compile` 18.7x, `prelude_warm_typecheck` 6.53x, two-stage lazy `PreludeSnapshot`), cross-construct & inter-procedural Vaporization (`match`/`RecordUpdate`/`TakeField`/`ScopedHandle`/`ScopedRestart`) O(N^2) -> O(N), 402x smaller self-contained `.kkb` + 7.3% smaller `kk` (`lto = "fat"`), documented numeric opcode and HAMT/RRB evaluations, and Round 2 adversarial audit `VERDICT: PASS (0C/0H/0M/0L)`.
 
 ---
 
-## 5. Group C — Frontier & Release Engineering
+## 5. Post-Wave-10 Hardening & Ergonomics Milestones (Complete)
 
-### Wave 11 — Frontier & Optional Experiments (Opt-In Gate Before Coding)
-- [ ] Explicitly review with user before implementing any optional item from `TODO.md`:
-  - Polymorphic aborting custom effects (`effect Parse-Error (String) -> Never`)
-  - Arbitrary-precision `BigInt` numeric tower extension
-  - Typed-AST macro introspection
-  - Separate standalone minimal ~14k LOC Passerine fork (`Sparrow`, if ever pursued) gated by CI LOC/AST/opcode caps
+### Milestone 10a — Helix Grammar Readiness, Incremental Highlighting & Raku S05 Parity (`6172387`..`612fd98`)
+- [x] **Editor/Helix highlighting engine (`6172387`..`c31a247`)**:
+  - Aligned `RxNode::AnyChar` with Raku S05 (`.` matches `\n`) and made `$$` CRLF-aware; persisted `RegexProgram::sym_literal` in `.kkb` v2 `TAG_REGEX` (flag bit 4) and `Data::Ord`/`PartialEq` constant-pool dedup.
+  - Added ratchet-aware O(1)-stack backtracking analysis, `max_lookbehind_bytes` window cap, diagnostic-free matcher mode, `SliceContext` partial-span resynchronization, zero-allocation `Copy` `HighlightSpan` sink + deterministic flattener, `CompiledGrammar` (dense `RuleId`, `proto_map`, 128-bit ASCII `FirstSet`/`CharSet`), `#![no_std]` `IncrementalHighlighter` with per-line `LexerState` checkpoints and early convergence, `Host` grammar loaders, viewport/incremental highlighting benchmarks, and Helix live-editing integration suite.
+- [x] **Raku S05 parity & budget hardening (`d13424e`..`612fd98`)**:
+  - Documented prominent *Differences From Raku* reference section; added single-quoted raw `:sym('...')` variants, named `($param)` rule headers replacing `$0`/`$1`, `regex-compile`/`regex-match-at`/`regex-match-from` builtins + `CompiledGrammar`/`IncrementalHighlighter` differential fuzzing, pure effect-polymorphic `regex-replace-with` & `std.fmt.transfer-case`, static positional capture slots with `Option<String>` `Match.pos` and NQP contiguous-run backrefs, budgeted Unicode fold / lookbehind / `ProtoDispatch` allocations, and complete Unicode 17.0 `CaseFolding.txt` C+F tables with `:i` `FirstSet` ASCII closure.
 
-### Wave 12 — Release Engineering (`v0.1.0-alpha` -> `v0.9.0` -> `v1.0.0-rc1` -> `v1.0.0`)
-- [ ] `Edition 2026` grammar, prelude, and Rust FFI freeze (`docs/stability.md`).
-- [ ] `cargo publish --dry-run` across all four workspace crates (`kikkoscript-common`, `kikkoscript-derive`, `kikkoscript`, `kikkoscript-cli`).
-- [ ] Cross-platform CI matrix + signed reproducible release binaries.
-- [ ] 4-week RC soak and formal core specification after `v1.0` freeze.
+### Milestone 10b — Portable Core `.kkb` ISA, Typed `actions`, Unicode 17.0 & Grapheme-First Strings (`c204abd`..`67b6d99`)
+- [x] **Normative portable Core `.kkb` ISA (`c204abd`)**: Separated portable Core `.kkb` wire opcodes from all 16 interpreter-local peephole superinstructions (de-fused on encode, rejected on decode by `Lambda::verify_portable_core`, re-fused at load time via `Lambda::fuse_superinstructions`).
+- [x] **Typed heterogeneous `actions` blocks & grammar spread (`d13530e`, `b25fbe3`, `e47381b`)**: Added statically typed `actions Name for Grammar do ... end` compiling to `Name.parse.<rule>` / `Name.reduce.<rule>`, replaced grammar `include` with `..Base` spread, supported unquoted `:sym` variants, and hardened `:sym` lookahead + `do`/`end` rule-name tracking.
+- [x] **Unicode 17.0 UAX #15 & grapheme-first string defaults (`2cd1154`, `01abee6`)**: Adopted Elixir-style grapheme-first defaults (`str-len`, `str-slice`, `str-at`, `str-index-of`), relocated `unicode` module to `kikkoscript-common`, pruned 7 redundant builtins to prelude, hardened map/set key cost metering, and added zero-dep Unicode 17.0 NFC/NFD/NFKC/NFKD normalization (`str-nfc`/`nfd`/`nfkc`/`nfkd`/`is-nfc`/`canon-eq`/`canon-cmp`), §3.13 canonical caseless folding (`str-fold-case`), and Raku S05 grapheme-atomic / NFC-canonical default regex mode (with `:a` ASCII opt-in).
+- [x] **Struct-variant ADTs & style codification (`7ec0154`, `67b6d99`)**: Added struct-variant ADT braces (`| Node { ... }`), O(1) `FieldAt` pattern compilation, lazy field projection, and codified the 4-tier `;` comment convention in `docs/style-guide.md`.
+
+### Milestone 10c — Rustacean DWIM & Principle-of-Least-Surprise Remediation Sweep (`fdfeabb`, `bf7266e`..`8703483`)
+- [x] **Batch 1 — Core Semantics & Visibility (`bf7266e`)**: Left-to-right curried call evaluation, lexical block-scoped `defer` (`Opcode::EnterDeferScope`/`ExitDeferScope`), closed-by-default nominal record patterns, compile-time error when `x = ...` shadows `mut x`, and uniform private-by-default inline `mod do ... end`.
+- [x] **Batch 2 — Nominal `record` & Unified `HasFields` (`dc54d7c`)**: Nominal `record Name = { ... }` declarations/updates/patterns, unified `HasFields` structural record constraints (including writable `(t has .field :: T) => ...` syntax), and untagged-record union guard (`Opcode::IsRecord`).
+- [x] **Batch 3 — Syntax, Parser, Macros & Diagnostics (`14f89fc`)**: Parenthesized nullary constructor patterns, `end`/`do` shorthand record punning, `[a, ..]` unnamed rest patterns, `t.0` / `.0` tuple projection, direct `:=` in branches/lambdas, `impl` method equations, `_` numeric digit separators, macro lexical shadowing & pipe-RHS expansion, private `<name>#mh` module macro helpers, and Rust/PCRE diagnostic hints.
+- [x] **Batch 4 — Numerics, Strings, Stdlib & Parallelism (`6737302`)**: Truncating integer `%` satisfying `(a / b) * b + (a % b) == a` + `div-euclid`/`rem-euclid`, total-order `Float` `<`/`<=`/`>`/`>=` aligned with `cmp_f64_canonical` + `is-nan`/`is-inf`/`is-finite`, Raku-congruent decimal `Display` for `Rat`, pure `str-byte-slice-opt` + recoverable prelude `str-byte-slice` (`:std/invalid-utf8-boundary` + `:use-value`), `result-or` / data-last `ok-or` / `map-err`, data-last `record-merge override base`, and 3-way `ParSafetyCheck` with shallow primitive-container fast-skip & accurate `"Resource"` errors.
+- [x] **Batch 5 — Performance Cliffs & FBIP Completeness (`8703483`)**: O(1) `list-get` + O(1) `nth`, cached `is_flat_ascii` metadata on 16-byte `KkStr` with O(1) string fast paths, zero-copy 16-byte `KkBytes` slicing with 4 KiB / 1/4 retention compaction, per-field `field_slots`-guarded multi-field `TakeField`, guarded core `Opcode::TakeCap` + `Upvalue::take_for_update` for pure `:=` updates on captured `mut` collections, O(N) `std.path.normalize`, and relaxed `uncurry_sst` supporting irrefutable `Tuple` and `Record` parameters (`TailCallSelfN`).
 
 ---
 
-## 6. `/compact`-Optimized Development Loop Protocol
+## 6. Group B — Cycle 2: Post-DWIM Lockstep & Verification Pass (Active Next)
+
+Because 36 commits (`6172387..8703483`) landed major syntax, type-system, bytecode, Unicode, and runtime changes after Cycle 1, run a bounded Cycle 2 lockstep and verification pass before freezing `Edition 2026`.
+
+### Wave 8b — Post-DWIM Editor Grammars, `kk lsp`, `kk doc`, `kk fmt` & Docs Lockstep
+- [ ] **Editor grammars (`editors/tree-sitter-kikkoscript/` & `editors/vscode/`)**:
+  - Sync `grammar.js` (re-verified via `tree-sitter generate` + `tree-sitter parse` corpus) and `kikkoscript.tmLanguage.json` for everything landed since `b25fbe3`: `record` / `opaque record` / struct-variant ADT braces, `has .field` constraint syntax, `t.0` / `.0` tuple projections, `1_000_000` numeric underscores, `[a, ..]` unnamed rest, `impl` equation syntax, `end`/`do` punning, and new prelude/builtin vocabulary (`list-get`, `div-euclid`, `rem-euclid`, `is-nan`, `is-inf`, `is-finite`, `str-byte-slice-opt`, `result-or`, `ok-or`, `map-err`, `:std/invalid-utf8-boundary`).
+- [ ] **`kk lsp`, `kk doc` & `kk fmt --check` verification**:
+  - Verify LSP hover/completion/semantic-tokens/rename on `HasFields` (`has .field`), nominal `record`s, struct-variant ADTs, `actions Name for Grammar`, tuple `.0` projections, and private `<name>#mh` macro helpers (ensuring zero `<name>#mh` leaks).
+  - Run `kk fmt` on `crates/kikkoscript/src/std_grammar.kk` and verify `kk fmt --check` is 100% green across all 19 stdlib `.kk` files and all 7 `examples/*.kk`.
+  - Refresh `docs/stability.md`, `docs/reference.md`, `docs/embedding-rust.md`, `ARCHITECTURE.md`, and `docs/benchmarks.md` to reflect `KkBytes` (`16 B`), `KkStr` `is_flat_ascii`, portable Core `.kkb` ISA (including `EnterDeferScope`, `ExitDeferScope`, `IsRecord`, `TakeCap`), `HasFields`, Unicode 17.0 UAX #15, `actions` blocks, and current benchmark baselines.
+
+### Wave 9b — Post-DWIM Fuzz Corpus Refresh, Differential Soak & Adversarial Re-Audit
+- [ ] **Fuzz corpus refresh & differential soak across all 10 `fuzz/fuzz_targets/`**:
+  - Add curated seeds covering Milestones 10a–10c (Unicode 17.0 UAX #15 + `:i`/`CaseFolding`, `actions Name for Grammar`, nominal `record` + `HasFields` + untagged-record union guard, `EnterDeferScope`/`ExitDeferScope`, `IsRecord`, `TakeCap`, `KkBytes` slices, `KkStr` `is_flat_ascii` + `\r\n`, relaxed `uncurry_sst`, and private `<name>#mh` macro helpers).
+  - Run bounded release soak across all 10 targets (including `fuzz_diff_format_eval`, `fuzz_diff_separate_compile`, `fuzz_diff_ii_roundtrip`, `fuzz_lsp_and_kkb`, and `fuzz_bytecode_verify_vm` targeting crafted `TakeCap` / `EnterDeferScope` / `ExitDeferScope` / `IsRecord` / `TAG_REGEX` payloads) and fix any findings.
+- [ ] **Targeted Independent Security & Rust Critic Re-Audit of `6172387..8703483`**:
+  - Run independent Security & Infrastructure and Rust FOSS Critic panels specifically scoped to the 36 post-Wave-10 commits (`CompiledGrammar`/`IncrementalHighlighter`, Unicode 17.0 UAX #15 tables/budgets, portable Core `.kkb` ISA de-fusion/re-fusion, `HasFields` + untagged-record union guard, `TakeCap` / `TakeField` / `uncurry_sst` soundness, `KkBytes` retention/aliasing, and 3-way `ParSafetyCheck`), looping until both return `VERDICT: PASS (0C/0H/0M/0L)` and logging results under `docs/logs/`.
+
+---
+
+## 7. Group C — Frontier Opt-In & Release Engineering
+
+### Wave 11 — Frontier & Pre-`v1.0` Opt-In Gate (User Review Before Coding)
+- [ ] **Pre-`v1.0` candidates (decide opt-in vs. defer via `/grill-me` before implementing)**:
+  - **Pattern `|` or-patterns (`| 1 | 2 -> ...`)**: ~180 LOC across parser, hoister, Maranget exhaustiveness, and compiler (high DWIM value before `Edition 2026` grammar freeze).
+  - **Typed sequence / `[Token-Tree]` / `Bytes` parser combinators**: Pure-`.kk` Shen-`defcc`-style typed CPS combinator module complementing UTF-8-String-only Raku grammars for macro token streams, binary protocols, and structured `.ii`/JSON token streams.
+  - **Polymorphic aborting custom effects**: `effect Parse-Error (String) -> Never`.
+- [ ] **Explicitly post-`v1.0` deferrals (do not pull into `v1.0` unless explicitly unlocked)**:
+  - Arbitrary-precision `BigInt` + `BigRat` numeric tower extension (must upgrade `Rat` from `i128/u128` alongside `BigInt`).
+  - Typed-AST macro introspection.
+  - Mechanized soundness proof of the frozen formal core.
+  - Optional remaining Stage-3 dogfooding experiments: XitDB slice (Exp #1), HTTP recipe scraper (Exp #7).
+  - Optional separate standalone minimal ~14k LOC Passerine fork (`Sparrow`, gated by CI LOC/AST/opcode caps).
+
+### Wave 12 — Pre-`v1.0` Formal Core Spec & Release Engineering (`v0.1.0-alpha` -> `v0.9.0` -> `v1.0.0-rc1` -> `v1.0.0`)
+- [ ] **Wave 12a — Pre-`v1.0` Formal Core Specification & Onboarding Guide**:
+  - Author concise 10–15 page normative **Formal Core Specification** *ahead of* `Edition 2026` freeze (operational evaluation semantics, Gentzen-style Hybrid B + `HasFields` + Castagna + Koka effect-row typing judgments, and the normative portable Core `.kkb` ISA) so formalization catches any corner cases before locking `v1.0`.
+  - Write `docs/coming-from-rust.md` once semantics are frozen (covering `;` comments, exact `Rat` vs `Float`, Raku S05 regexes, `=` vs `:=`, `as` vs `@`, `|>` precedence, pure-by-default arrows, `mut` capture cells, byte vs grapheme indices, macro parenthesization, and v1 pattern omissions).
+- [ ] **Wave 12b — Freeze, Packaging & Release**:
+  - Final `Edition 2026` grammar, prelude, `.kkb` v2, and Rust FFI freeze (`docs/stability.md`).
+  - `cargo publish --dry-run` across all four workspace crates (`kikkoscript-derive`, `kikkoscript-common`, `kikkoscript`, `kikkoscript-cli`).
+  - Cross-platform CI matrix (Linux `x86_64`/`aarch64`, macOS, Windows, Rust `1.82` MSRV, `wasm32-unknown-unknown --no-default-features`, `nix flake check`) + signed reproducible `kk` release binaries.
+  - 4-week `v1.0.0-rc1` soak and `v1.0.0` GA cut.
+
+---
+
+## 8. `/compact`-Optimized Development Loop Protocol & Copy/Paste Prompts
 
 Execute remaining waves in bounded single-wave batches separated by `/compact` so context stays sharp and every wave passes all 6 Section 2 gates independently:
 
-1. **Completed (Group A)**:
+1. **Completed — Group A (Batches 1–4, Waves 1–6)**:
    - [x] Batch 1: Wave 1 (`234c6a0`)
    - [x] Batch 2: Wave 2 (`476ccf1`) + Wave 3 (`a26f63b`)
    - [x] Batch 3: Gate 4a + Wave 4 (`5fc908c`) + Wave 5 (`a6fafec`)
    - [x] Batch 4: Gate 6a + Wave 6 Gate 6b (`136306d`, `4e4f897`, `4934868`)
-2. **Completed — Group B (Batches 5–8: Waves 7–10)**:
-   - [x] Batch 5: Wave 7 (`059297e` — Real-World Downstream Dogfooding & FFI Friction — 4 consumer workloads, standalone `examples/rust-adapter/`, 9 root-cause seams fixed, Gate 6a watchlist decided, 4-round adversarial audit `PASS`).
-   - [x] Batch 6: Wave 8 (`058d61f` — 35-case buggy-script diagnostic pass, deferred `BinOp::SmartMatch` (`~~`), `kk lsp` semantic tokens / quick-fixes / workspace rename / cross-module definitions, `kk doc` stdlib rendering, editor grammar lockstep, 4-round adversarial audit `PASS`).
-   - [x] Batch 7: Wave 9 (`b44b882` — 10 fuzz targets with 92 refreshed seeds, 4 differential oracles + CI mirrors, 302.4M+ clean post-fix release soak executions catching 9 real bugs, dual independent Security & Infrastructure + Rust FOSS Critic re-audit panels both closing at `VERDICT: PASS (0C/0H/0M/0L)`).
-   - [x] Batch 8: Wave 10 (Flamegraph- & `vm_bench.rs`-driven optimization: 1.13x–18.7x speedups across all benchmarks, 5.00x `vm_tco_sum_50k`, 2.06x `vm_fib_24`, two-stage lazy `PreludeSnapshot`, cross-construct/inter-procedural Vaporization O(N^2)->O(N), 402x smaller self-contained `.kkb` + 7.3% smaller `kk`, documented numeric opcode & HAMT/RRB evaluations, Round 2 adversarial audit `VERDICT: PASS (0C/0H/0M/0L)`).
-3. **Optional Repeat Pass**: If Wave 7–10 surfaces new seams or audit findings, `/compact` -> run a targeted second Group B pass until zero Critical/High findings and zero dogfooding friction remain.
-4. **Next — Batch 9 (Wave 11 decision + Wave 12 Release)**: `/compact` -> quick opt-in/defer decision on Wave 11 items -> `/goal Wave 12` (Release Engineering).
+2. **Completed — Group B Cycle 1 (Batches 5–8, Waves 7–10)**:
+   - [x] Batch 5: Wave 7 (`059297e`)
+   - [x] Batch 6: Wave 8 (`058d61f`)
+   - [x] Batch 7: Wave 9 (`b44b882`)
+   - [x] Batch 8: Wave 10 (`85c14dd`)
+3. **Completed — Post-Wave-10 Milestones (Batches P1–P3, 36 commits `6172387`..`8703483`)**:
+   - [x] Batch P1: Milestone 10a (`6172387`..`612fd98` — Helix grammar readiness, `IncrementalHighlighter`, Raku S05 parity)
+   - [x] Batch P2: Milestone 10b (`c204abd`..`67b6d99` — Portable Core `.kkb` ISA, typed `actions`, Unicode 17.0 UAX #15, grapheme-first strings, struct-variant ADTs)
+   - [x] Batch P3: Milestone 10c (`fdfeabb`, `bf7266e`..`8703483` — 5-batch Rustacean DWIM & Principle-of-Least-Surprise remediation sweep)
+4. **Next — Group B Cycle 2 (Batches 9–10, Waves 8b & 9b)**:
+   - [ ] Batch 9: Wave 8b (Post-DWIM editor grammars, `kk lsp`, `kk doc`, `kk fmt --check`, and `docs/stability.md` / `ARCHITECTURE.md` / `docs/benchmarks.md` lockstep)
+   - [ ] Batch 10: Wave 9b (Post-DWIM 10-target fuzz corpus refresh, differential soak, and dual Security & Rust Critic re-audit of `6172387..8703483`)
+5. **Next — Group C (Batches 11–13, Waves 11 & 12)**:
+   - [ ] Batch 11: Wave 11 `/grill-me` opt-in gate (and execution of any opted-in pre-`v1.0` item such as `|` or-patterns)
+   - [ ] Batch 12: Wave 12a (Pre-`v1.0` Formal Core Specification + `docs/coming-from-rust.md`)
+   - [ ] Batch 13: Wave 12b (`Edition 2026` freeze, `cargo publish --dry-run`, CI matrix, signed reproducible binaries, RC soak)
+
+### Copy/Paste Prompts for Upcoming Batches
+
+Run `/compact` between batches, then paste the corresponding prompt directly:
+
+#### Batch 9 — Wave 8b (Post-DWIM Editor, LSP, `kk fmt` & Docs Lockstep)
+```text
+/goal Read docs/roadmap-waves.md (Sections 1, 2, 5, and Wave 8b) and execute Wave 8b end to end: synchronize editors/tree-sitter-kikkoscript/ and editors/vscode/ to all Milestones 10a-10c syntax and stdlib additions (verified with tree-sitter generate/parse if installed), verify kk lsp / kk doc on HasFields, nominal records, struct-variant ADTs, actions blocks, tuple .0 projections, and private <name>#mh macro helpers, fix kk fmt --check on std_grammar.kk so all 19 stdlib and 7 example files pass, refresh docs/stability.md, docs/reference.md, docs/embedding-rust.md, ARCHITECTURE.md, and docs/benchmarks.md, pass all 6 Section 2 quality gates with an adversarial self-audit PASS, tick Wave 8b in docs/roadmap-waves.md, and commit locally (never git push).
+```
+
+#### Batch 10 — Wave 9b (Post-DWIM Fuzz Corpus Refresh, Soak & Dual Adversarial Re-Audit)
+```text
+/goal Read docs/roadmap-waves.md (Sections 1, 2, 5, and Wave 9b) and execute Wave 9b end to end: add curated seeds across all 10 fuzz/fuzz_targets/ covering Milestones 10a-10c (Unicode 17.0 UAX #15, actions blocks, nominal records and HasFields, EnterDeferScope/ExitDeferScope, IsRecord, TakeCap, KkBytes slicing, KkStr is_flat_ascii, relaxed uncurry_sst, private macro helpers), run a bounded release soak across the fuzz targets and differential oracles, spawn fresh independent Security & Infrastructure and Rust FOSS Critic re-audit panels scoped to 6172387..HEAD until both return VERDICT: PASS (0C/0H/0M/0L), log results under docs/logs/, pass all 6 Section 2 quality gates, tick Wave 9b in docs/roadmap-waves.md, and commit locally (never git push).
+```
+
+#### Batch 11 — Wave 11 (Pre-`v1.0` Frontier Opt-In Gate)
+```text
+/grill-me Read docs/roadmap-waves.md (Section 7, Wave 11) and TODO.md (lines 98-110), then interview me concisely to lock in which pre-v1.0 candidates to implement vs. defer past v1.0 (pattern `|` or-patterns, pure-.kk Shen-defcc-style typed sequence/Token-Tree/Bytes parser combinators, and polymorphic aborting `Never` custom effects), including scope, syntax edge cases, and LOC/complexity tradeoffs. Do not edit code until we finalize the opt-in list.
+```
+
+#### Batch 12 — Wave 12a (Pre-`v1.0` Formal Core Specification & `docs/coming-from-rust.md`)
+```text
+/goal Read docs/roadmap-waves.md (Sections 1, 2, and Wave 12a), docs/stability.md, docs/bidirectional-types.md, and TODO.md, then execute Wave 12a end to end: author the concise 10-15 page normative Formal Core Specification (operational evaluation semantics, Gentzen-style Hybrid B + HasFields + Castagna + Koka effect-row typing judgments, and the normative portable Core .kkb ISA) to catch any pre-freeze corner cases, author docs/coming-from-rust.md with live verified doctests covering all items listed in TODO.md, verify every doctest and all 6 Section 2 quality gates pass, tick Wave 12a in docs/roadmap-waves.md, and commit locally (never git push).
+```
+
+#### Batch 13 — Wave 12b (`Edition 2026` Freeze & Release Engineering)
+```text
+/goal Read docs/roadmap-waves.md (Sections 1, 2, and Wave 12b) and docs/stability.md, then execute Wave 12b release engineering: audit and freeze Edition 2026 grammar, prelude, .kkb v2 wire format, and curated Rust crate facades, verify `cargo publish --dry-run` across kikkoscript-derive, kikkoscript-common, kikkoscript, and kikkoscript-cli, audit .github/workflows/ci.yml and flake.nix for the full cross-platform / MSRV 1.82 / wasm32 no_std / reproducible release binary matrix, pass all 6 Section 2 quality gates with an adversarial release-readiness audit PASS, tick Wave 12b in docs/roadmap-waves.md, and commit locally (never git push).
+```
