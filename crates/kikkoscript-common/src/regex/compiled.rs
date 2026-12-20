@@ -580,6 +580,8 @@ impl CompiledGrammar {
             let mark_len = matcher.span_trail.len();
             matcher.pos_trail.clear();
             matcher.pos_base = 0;
+            matcher.active_pos_scope = 0;
+            matcher.next_pos_scope = 1;
             matcher.record_pos_in_flat = root_rule.program.has_backrefs;
             matcher.cap_start_override = None;
             matcher.cap_end_override = None;
@@ -853,7 +855,7 @@ fn compute_node_first_set(
         }
         RxNode::Class(set) => charset_first_set(set, flags),
         RxNode::CompositeClass(cc) => composite_class_first_set(cc, flags),
-        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => compute_node_first_set(
+        RxNode::PosCapture(_, inner) | RxNode::NamedCapture(_, inner) => compute_node_first_set(
             inner,
             flags,
             cur_rule_idx,
@@ -1202,7 +1204,7 @@ fn collect_alt_first_sets(
                 )?;
             }
         }
-        RxNode::PosCapture(inner)
+        RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::Lookahead { body: inner, .. }
         | RxNode::Lookbehind { body: inner, .. } => {

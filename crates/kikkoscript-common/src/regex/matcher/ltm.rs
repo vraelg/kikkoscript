@@ -266,7 +266,7 @@ impl<'a> Matcher<'a> {
                     _ => Ok(None),
                 }
             }
-            RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+            RxNode::PosCapture(_, inner) | RxNode::NamedCapture(_, inner) => {
                 self.probe_declarative_prefix(inner, pos, depth, score)
             }
             RxNode::Seq(items) => self.probe_seq_declarative(items, 0, pos, depth, score),

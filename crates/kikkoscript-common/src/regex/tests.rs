@@ -1882,3 +1882,89 @@ fn pathological_budget_fixes_unicode_fold_lookbehind_and_proto_params() {
         .expect_err("oversized new param frame must fail with OutputLimit");
     assert_eq!(err_alloc.kind, ParseErrorKind::OutputLimit);
 }
+
+#[test]
+fn raku_s05_static_positional_capture_slots_and_nqp_backref_semantics() {
+    let mut b = 100_000usize;
+    let d = RegexFlags::default();
+
+    // 1. Optional skipped capture keeps static slot index (never shifts $1 into $0).
+    let rx_opt_fail = RegexProgram::compile("('a')? ('b') $0", d).unwrap();
+    assert!(rx_opt_fail.find_first("bb", &mut b).unwrap().is_none());
+    let rx_opt_ok = RegexProgram::compile("('a')? ('b') $1", d).unwrap();
+    let m_opt = rx_opt_ok.find_first("bb", &mut b).unwrap().unwrap();
+    assert_eq!(m_opt.text, "bb");
+    assert_eq!(m_opt.pos, alloc::vec!["".to_string(), "b".to_string()]);
+    let rx_opt_repl = RegexProgram::compile("('a')? ('b')", d).unwrap();
+    assert_eq!(
+        rx_opt_repl.replace_all("b", "[$0|$1]", &mut b).unwrap(),
+        "[|b]"
+    );
+    // Trailing unset optional slot is trimmed from `pos` (`visible_len`).
+    let rx_trail = RegexProgram::compile("(<digit>) ('y')?", d).unwrap();
+    let m_trail = rx_trail.find_first("1", &mut b).unwrap().unwrap();
+    assert_eq!(m_trail.pos, alloc::vec!["1".to_string()]);
+
+    // 2. Alternation (`|` and `||`) resets branch numbering and resumes at max branch width.
+    let rx_alt_b2 = RegexProgram::compile("[ ('a') ('b') | ('c') ] ('d') $0 $2", d).unwrap();
+    let m_b2 = rx_alt_b2.find_first("cdcd", &mut b).unwrap().unwrap();
+    assert_eq!(m_b2.text, "cdcd");
+    assert_eq!(
+        m_b2.pos,
+        alloc::vec!["c".to_string(), "".to_string(), "d".to_string()]
+    );
+    let rx_alt_b2_unset = RegexProgram::compile("[ ('a') ('b') | ('c') ] ('d') $1", d).unwrap();
+    assert!(rx_alt_b2_unset.find_first("cdd", &mut b).unwrap().is_none());
+    let rx_alt_b1 = RegexProgram::compile("[ ('a') ('b') | ('c') ] ('d') $0 $1 $2", d).unwrap();
+    let m_b1 = rx_alt_b1.find_first("abdabd", &mut b).unwrap().unwrap();
+    assert_eq!(m_b1.text, "abdabd");
+    assert_eq!(
+        m_b1.pos,
+        alloc::vec!["a".to_string(), "b".to_string(), "d".to_string()]
+    );
+    let rx_ord = RegexProgram::compile("[ ('a') || ('b') ] $0", d).unwrap();
+    assert_eq!(
+        rx_ord.find_first("bb", &mut b).unwrap().map(|m| m.text),
+        Some("bb".to_string())
+    );
+
+    // 3. Conjunctions (`&` / `&&`) number monotonically left-to-right (no branch reset).
+    let rx_conj = RegexProgram::compile("[ (<alpha>+) & (<[a..z]>+) ] '-' $0 '-' $1", d).unwrap();
+    let m_conj = rx_conj.find_first("hi-hi-hi", &mut b).unwrap().unwrap();
+    assert_eq!(m_conj.text, "hi-hi-hi");
+    assert_eq!(m_conj.pos, alloc::vec!["hi".to_string(), "hi".to_string()]);
+
+    // 4. Nested `(...)` opens a fresh hierarchical capture scope (Raku S05).
+    let rx_nested = RegexProgram::compile("( ('a') 'b' ) ('c') $0 $1", d).unwrap();
+    let m_nested = rx_nested.find_first("abcabc", &mut b).unwrap().unwrap();
+    assert_eq!(m_nested.text, "abcabc");
+    assert_eq!(m_nested.pos, alloc::vec!["ab".to_string(), "c".to_string()]);
+    let rx_inner_br = RegexProgram::compile("( ('a') $0 )", d).unwrap();
+    let m_inner = rx_inner_br.find_first("aa", &mut b).unwrap().unwrap();
+    assert_eq!(m_inner.text, "aa");
+    assert_eq!(m_inner.pos, alloc::vec!["aa".to_string()]);
+    // Outer `$0` is not visible inside a nested capture scope (S05-capture/dot.t).
+    assert!(RegexProgram::compile("('a') ( $0 )", d).is_err());
+
+    // 5. Exact NQP `BACKREF` contiguous-run coalescing on quantified captures.
+    // S05-capture/dot.t line 55: `'aaaaa' ~~ /(\w)+ $0/` matches `'aaaa'` with `$0 = 'aa'`.
+    let rx_contig = RegexProgram::compile("(\\w)+ $0", d).unwrap();
+    let m_contig = rx_contig.find_first("aaaaa", &mut b).unwrap().unwrap();
+    assert_eq!(m_contig.text, "aaaa");
+    assert_eq!(m_contig.pos, alloc::vec!["aa".to_string()]);
+
+    let rx_alt_quant = RegexProgram::compile("('a' | 'b')+ $0", d).unwrap();
+    let m_aq = rx_alt_quant.find_first("abab", &mut b).unwrap().unwrap();
+    assert_eq!(m_aq.text, "abab");
+    assert_eq!(m_aq.pos, alloc::vec!["ab".to_string()]);
+
+    // Non-contiguous repeated capture stops at the last contiguous run.
+    let rx_noncontig = RegexProgram::compile("[ (<alpha>) ',' ]+ $0", d).unwrap();
+    let m_nc = rx_noncontig.find_first("a,b,b", &mut b).unwrap().unwrap();
+    assert_eq!(m_nc.text, "a,b,b");
+    assert_eq!(m_nc.pos, alloc::vec!["b".to_string()]);
+
+    // 0-iteration `*` leaves slot unset so `$0` fails cleanly (exact NQP BACKREF).
+    let rx_zero_star = RegexProgram::compile("('a')* $0", d).unwrap();
+    assert!(rx_zero_star.find_first("b", &mut b).unwrap().is_none());
+}

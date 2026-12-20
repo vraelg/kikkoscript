@@ -422,7 +422,10 @@ pub enum RxNode {
         body_backtracks: bool,
         sep_backtracks: bool,
     },
-    PosCapture(Box<RxNode>),
+    /// Positional capture group `(...)` carrying its Raku S05 static slot index
+    /// within the enclosing capture scope (0-based; resets across `|`/`||` branches
+    /// and inside nested `(...)` scopes).
+    PosCapture(u16, Box<RxNode>),
     NamedCapture(String, Box<RxNode>),
     /// Named subrule call (`<rule>`, `<.rule>`, `<?rule>`, `<!rule>`, `<rule('a', $0)>`).
     Subrule {
@@ -482,7 +485,7 @@ pub(super) fn max_backref_index(node: &RxNode) -> Option<usize> {
                 (x, y) => x.or(y),
             }
         }
-        RxNode::PosCapture(inner)
+        RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. }
         | RxNode::Lookahead { body: inner, .. }
@@ -510,7 +513,7 @@ pub(super) fn node_contains_proto_dispatch(node: &RxNode) -> bool {
             node_contains_proto_dispatch(body)
                 || sep.as_deref().is_some_and(node_contains_proto_dispatch)
         }
-        RxNode::PosCapture(inner)
+        RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. }
         | RxNode::Lookahead { body: inner, .. }
@@ -588,7 +591,7 @@ pub(super) fn node_has_internal_backtracking(node: &RxNode, flags: RegexFlags) -
         RxNode::Seq(xs) => xs
             .iter()
             .any(|x| node_has_internal_backtracking(x, flags)),
-        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+        RxNode::PosCapture(_, inner) | RxNode::NamedCapture(_, inner) => {
             node_has_internal_backtracking(inner, flags)
         }
         RxNode::WithFlags {
@@ -616,7 +619,7 @@ pub(super) fn node_is_non_greedy_driver(node: &RxNode) -> bool {
                 || node_is_non_greedy_driver(inner)
                 || node_is_non_greedy_driver(goal)
         }
-        RxNode::PosCapture(inner)
+        RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. } => node_is_non_greedy_driver(inner),
         RxNode::Seq(xs)

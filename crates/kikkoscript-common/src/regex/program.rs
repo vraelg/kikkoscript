@@ -127,7 +127,7 @@ impl RegexProgram {
             sym_literal,
             params,
             in_capture_markers: 0,
-            pos_captures_seen: 0,
+            next_pos_slot: 0,
         };
         let root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
         parser.skip_ws_and_comments();
@@ -196,12 +196,14 @@ impl RegexProgram {
         );
         if let MatchSignal::Matched(end) = engine.match_top(&self.root, offset)? {
             let (m_start, m_end) = engine.effective_match_bounds(offset, end);
+            let pos_slots = engine.materialize_top_pos_slots();
             let mut total_bytes = m_end.saturating_sub(m_start);
             for (k, s, e) in &engine.cap_trail {
                 total_bytes = total_bytes.saturating_add(k.len() + (*e - *s) + 48);
             }
-            for (s, e) in &engine.pos_trail {
-                total_bytes = total_bytes.saturating_add((*e - *s) + 24);
+            for opt in &pos_slots {
+                let len = opt.map_or(0, |(s, e)| e.saturating_sub(s));
+                total_bytes = total_bytes.saturating_add(len + 24);
             }
             if total_bytes > max_alloc_bytes {
                 return Err(RegexRuntimeError::OutputLimitExceeded(max_alloc_bytes));
@@ -211,10 +213,9 @@ impl RegexProgram {
                 .into_iter()
                 .map(|(k, s, e)| (k, input[s..e].to_string()))
                 .collect();
-            let pos_caps = engine
-                .pos_trail
+            let pos_caps = pos_slots
                 .into_iter()
-                .map(|(s, e)| input[s..e].to_string())
+                .map(|opt| opt.map_or_else(String::new, |(s, e)| input[s..e].to_string()))
                 .collect();
             return Ok(Some(RegexMatch {
                 text: input[m_start..m_end].to_string(),
@@ -288,12 +289,14 @@ impl RegexProgram {
             );
             if let MatchSignal::Matched(end) = engine.match_top(&self.root, pos)? {
                 let (m_start, m_end) = engine.effective_match_bounds(pos, end);
+                let pos_slots = engine.materialize_top_pos_slots();
                 let mut item_bytes = m_end.saturating_sub(m_start).saturating_add(128);
                 for (k, s, e) in &engine.cap_trail {
                     item_bytes = item_bytes.saturating_add(k.len() + (*e - *s) + 48);
                 }
-                for (s, e) in &engine.pos_trail {
-                    item_bytes = item_bytes.saturating_add((*e - *s) + 24);
+                for opt in &pos_slots {
+                    let len = opt.map_or(0, |(s, e)| e.saturating_sub(s));
+                    item_bytes = item_bytes.saturating_add(len + 24);
                 }
                 alloc_used = alloc_used.saturating_add(item_bytes);
                 if alloc_used > max_output_bytes {
@@ -304,10 +307,9 @@ impl RegexProgram {
                     .into_iter()
                     .map(|(k, s, e)| (k, input[s..e].to_string()))
                     .collect();
-                let pos_caps = engine
-                    .pos_trail
+                let pos_caps = pos_slots
                     .into_iter()
-                    .map(|(s, e)| input[s..e].to_string())
+                    .map(|opt| opt.map_or_else(String::new, |(s, e)| input[s..e].to_string()))
                     .collect();
                 out.push(RegexMatch {
                     text: input[m_start..m_end].to_string(),
@@ -377,11 +379,12 @@ impl RegexProgram {
                     return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
                 }
                 out.push_str(&input[cursor..replace_start]);
+                let pos_slots = engine.materialize_top_pos_slots();
                 append_expanded_replacement(
                     &mut out,
                     replacement,
                     input,
-                    &engine.pos_trail,
+                    &pos_slots,
                     &engine.cap_trail,
                     max_output_bytes,
                 )?;
@@ -415,7 +418,7 @@ fn append_expanded_replacement(
     out: &mut String,
     template: &str,
     input: &str,
-    pos_trail: &[(usize, usize)],
+    pos_slots: &[Option<(usize, usize)>],
     cap_trail: &[(String, usize, usize)],
     max_output_bytes: usize,
 ) -> Result<(), RegexRuntimeError> {
@@ -446,7 +449,7 @@ fn append_expanded_replacement(
                     j += 1;
                 }
                 if let Ok(idx) = template[i + 1..j].parse::<usize>() {
-                    if let Some(&(s, e)) = pos_trail.get(idx) {
+                    if let Some(&(s, e)) = pos_slots.get(idx).and_then(|opt| opt.as_ref()) {
                         push_checked(out, &input[s..e])?;
                     }
                 }

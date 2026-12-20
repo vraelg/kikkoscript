@@ -205,7 +205,7 @@ fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, Re
                     None => false,
                 }
         }
-        RxNode::PosCapture(inner)
+        RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. }
         | RxNode::Lookahead { body: inner, .. }
@@ -371,7 +371,7 @@ fn node_nullable(
                 true
             }
         }
-        RxNode::PosCapture(inner)
+        RxNode::PosCapture(_, inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. } => node_nullable(
             current_rule,
@@ -610,7 +610,7 @@ fn collect_left_calls(
                 }
             }
         }
-        RxNode::PosCapture(inner) | RxNode::NamedCapture(_, inner) => {
+        RxNode::PosCapture(_, inner) | RxNode::NamedCapture(_, inner) => {
             collect_left_calls(
                 current_rule,
                 inner,
@@ -1223,6 +1223,8 @@ pub fn scan_grammar_highlights_prechecked(
         let mark_len = matcher.span_trail.len();
         matcher.pos_trail.clear();
         matcher.pos_base = 0;
+        matcher.active_pos_scope = 0;
+        matcher.next_pos_scope = 1;
         matcher.record_pos_in_flat = root_prog.has_backrefs;
         matcher.cap_start_override = None;
         matcher.cap_end_override = None;

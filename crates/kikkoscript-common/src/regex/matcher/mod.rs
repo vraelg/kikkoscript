@@ -132,11 +132,23 @@ pub(super) fn eq_param_strings_budgeted(
     }
 }
 
+/// Flat `Copy` positional capture record supporting Raku S05 static slot
+/// numbering, hierarchical nested scopes, contiguous-run `BACKREF` coalescing,
+/// and O(1) backtrack rollback via `Mark::pos_len`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PosEntry {
+    pub(super) scope_id: u32,
+    pub(super) slot: u16,
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
 /// O(1) Copy backtrack checkpoint into `Matcher`'s flat trails (zero heap allocs).
 #[derive(Debug, Clone, Copy)]
 struct Mark {
     cap_len: usize,
     pos_len: usize,
+    next_pos_scope: u32,
     child_len: usize,
     span_len: usize,
     pub(super) cap_start_override: Option<usize>,
@@ -217,10 +229,16 @@ pub(super) struct Matcher<'a> {
     pub(super) trace: Vec<TraceEvent>,
     /// Flat zero-copy span trails (rolled back in O(1) via `Mark`).
     pub(super) cap_trail: Vec<(String, usize, usize)>,
-    pub(super) pos_trail: Vec<(usize, usize)>,
+    pub(super) pos_trail: Vec<PosEntry>,
     /// Start index in `pos_trail` belonging to the currently active rule frame,
     /// isolating within-rule `$0`, `$1`, ... capture backreferences across subrule calls.
     pub(super) pos_base: usize,
+    /// Active Raku S05 positional capture scope identifier (`0` at rule entry,
+    /// fresh child scope per nested `(...)` group so child captures never shift
+    /// or overwrite enclosing `$0`, `$1`, ... slots).
+    pub(super) active_pos_scope: u32,
+    /// Monotonic scope ID allocator (rewound on backtrack via `Mark`).
+    pub(super) next_pos_scope: u32,
     /// When `true`, `RxNode::PosCapture` records `(start, end)` in `pos_trail`
     /// even while `flat_spans` is enabled so rules containing `$0` backreferences
     /// work identically in Helix flat highlight scanning.
@@ -294,6 +312,8 @@ impl<'a> Matcher<'a> {
             cap_trail: Vec::new(),
             pos_trail: Vec::new(),
             pos_base: 0,
+            active_pos_scope: 0,
+            next_pos_scope: 1,
             record_pos_in_flat: false,
             child_trail: Vec::new(),
             span_trail: Vec::new(),
@@ -336,9 +356,20 @@ impl<'a> Matcher<'a> {
     }
 
     #[inline]
-    pub(super) fn push_pos(&mut self, start: usize, end: usize) -> Result<(), RegexRuntimeError> {
-        self.charge_alloc(24)?;
-        self.pos_trail.push((start, end));
+    pub(super) fn push_pos(
+        &mut self,
+        scope_id: u32,
+        slot: u16,
+        start: usize,
+        end: usize,
+    ) -> Result<(), RegexRuntimeError> {
+        self.charge_alloc(core::mem::size_of::<PosEntry>())?;
+        self.pos_trail.push(PosEntry {
+            scope_id,
+            slot,
+            start,
+            end,
+        });
         Ok(())
     }
 
@@ -479,6 +510,7 @@ impl<'a> Matcher<'a> {
         Mark {
             cap_len: self.cap_trail.len(),
             pos_len: self.pos_trail.len(),
+            next_pos_scope: self.next_pos_scope,
             child_len: self.child_trail.len(),
             span_len: self.span_trail.len(),
             cap_start_override: self.cap_start_override,
@@ -490,6 +522,7 @@ impl<'a> Matcher<'a> {
     fn rewind(&mut self, m: Mark) {
         self.cap_trail.truncate(m.cap_len);
         self.pos_trail.truncate(m.pos_len);
+        self.next_pos_scope = m.next_pos_scope;
         self.child_trail.truncate(m.child_len);
         self.span_trail.truncate(m.span_len);
         self.cap_start_override = m.cap_start_override;
@@ -522,12 +555,72 @@ impl<'a> Matcher<'a> {
             .map(String::as_str)
     }
 
-    /// Resolves positional capture backreference `$index` in the active rule frame
+    /// Resolves positional capture backreference `$index` in the active capture
+    /// scope using Raku/NQP `BACKREF` contiguous-run coalescing (returning `None`
+    /// when the slot is unset or matched 0 times).
+    #[inline]
+    pub(super) fn current_backref_span(&self, index: usize) -> Option<(usize, usize)> {
+        let target_slot = u16::try_from(index).ok()?;
+        let target_scope = self.active_pos_scope;
+        let slice = &self.pos_trail[self.pos_base..];
+        let mut found: Option<(usize, usize)> = None;
+        for entry in slice.iter().rev() {
+            if entry.scope_id != target_scope || entry.slot != target_slot {
+                continue;
+            }
+            match found {
+                None => found = Some((entry.start, entry.end)),
+                Some((cur_start, cur_end)) if entry.end == cur_start => {
+                    found = Some((entry.start, cur_end));
+                }
+                Some(_) => break,
+            }
+        }
+        found
+    }
+
+    /// Resolves positional capture backreference `$index` in the active rule scope
     /// directly as a zero-copy `&'a str` slice into `self.input`.
     #[inline]
     pub(super) fn current_backref(&self, index: usize) -> Option<&'a str> {
-        let (s, e) = self.pos_trail.get(self.pos_base + index).copied()?;
+        let (s, e) = self.current_backref_span(index)?;
         self.input.get(s..e)
+    }
+
+    /// Materializes top-level (`scope_id == 0`) positional capture slots up to
+    /// the highest captured slot (trimming trailing unset slots per Raku S05,
+    /// preserving interior unset optional holes as `None`, and coalescing
+    /// contiguous quantified runs identically to `current_backref_span`).
+    pub(super) fn materialize_top_pos_slots(&self) -> Vec<Option<(usize, usize)>> {
+        let mut max_slot: Option<usize> = None;
+        for entry in &self.pos_trail {
+            if entry.scope_id == 0 {
+                let s = entry.slot as usize;
+                max_slot = Some(max_slot.map_or(s, |m| m.max(s)));
+            }
+        }
+        let Some(hi) = max_slot else {
+            return Vec::new();
+        };
+        let mut slots: Vec<Option<(usize, usize)>> = alloc::vec![None; hi + 1];
+        for (slot_idx, out_slot) in slots.iter_mut().enumerate() {
+            let target = slot_idx as u16;
+            let mut found: Option<(usize, usize)> = None;
+            for entry in self.pos_trail.iter().rev() {
+                if entry.scope_id != 0 || entry.slot != target {
+                    continue;
+                }
+                match found {
+                    None => found = Some((entry.start, entry.end)),
+                    Some((cur_start, cur_end)) if entry.end == cur_start => {
+                        found = Some((entry.start, cur_end));
+                    }
+                    Some(_) => break,
+                }
+            }
+            *out_slot = found;
+        }
+        slots
     }
 
     /// Evaluates `<?eq($param, rhs)>` / `<!eq($param, rhs)>`, honoring `:i` and `:a`
@@ -694,7 +787,7 @@ impl<'a> Matcher<'a> {
 
     pub(super) fn describe_goal_node(&self, node: &RxNode) -> String {
         match node {
-            RxNode::PosCapture(inner)
+            RxNode::PosCapture(_, inner)
             | RxNode::NamedCapture(_, inner)
             | RxNode::WithFlags { body: inner, .. } => self.describe_goal_node(inner),
             RxNode::ParamRef(idx) => match self.current_param(*idx) {
@@ -757,7 +850,7 @@ impl<'a> Matcher<'a> {
 
     pub(super) fn describe_open_node(&self, open: &RxNode, start: usize, end: usize) -> String {
         match open {
-            RxNode::PosCapture(inner)
+            RxNode::PosCapture(_, inner)
             | RxNode::NamedCapture(_, inner)
             | RxNode::WithFlags { body: inner, .. } => {
                 return self.describe_open_node(inner, start, end);

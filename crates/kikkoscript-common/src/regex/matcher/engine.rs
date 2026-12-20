@@ -4,7 +4,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use super::{LtmScore, MatchSignal, Matcher, SubruleArgs, MAX_CPS_DEPTH};
+use super::{LtmScore, MatchSignal, Matcher, PosEntry, SubruleArgs, MAX_CPS_DEPTH};
 use crate::regex::{
     ast::{
         builtin_class_name, max_backref_index, node_is_non_greedy_driver,
@@ -45,14 +45,24 @@ impl<'a> Matcher<'a> {
             .map_or(0, |cap| pos.saturating_sub(cap));
         let max_br = max_backref_index(body);
         let body_has_backref = max_br.is_some();
-        let avail_pos = self.pos_trail.len().saturating_sub(self.pos_base);
-        let needed_pos = max_br.map_or(0, |m| m.saturating_add(1).min(avail_pos));
-        let mut lb_pos: Vec<(usize, usize)> = if needed_pos > 0 {
-            self.charge_alloc(needed_pos.saturating_mul(16))?;
-            self.pos_trail[self.pos_base..self.pos_base + needed_pos].to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut lb_pos: Vec<PosEntry> = Vec::new();
+        if let Some(max_idx) = max_br {
+            let cap_slots = max_idx.min(255);
+            for slot in 0..=cap_slots {
+                if let Some((s, e)) = self.current_backref_span(slot) {
+                    lb_pos.push(PosEntry {
+                        scope_id: 0,
+                        slot: slot as u16,
+                        start: s,
+                        end: e,
+                    });
+                }
+            }
+            if !lb_pos.is_empty() {
+                self.charge_alloc(lb_pos.len().saturating_mul(core::mem::size_of::<PosEntry>()))?;
+            }
+        }
+        let needed_pos = lb_pos.len();
         let active_param_frame = self.param_stack.last().cloned().flatten();
         let mut lb_params = if let Some(frame) = active_param_frame {
             alloc::vec![Some(frame)]
@@ -370,14 +380,19 @@ impl<'a> Matcher<'a> {
                 depth,
                 &mut |_, end| Ok(MatchSignal::Matched(end)),
             ),
-            RxNode::PosCapture(inner) => {
+            RxNode::PosCapture(slot, inner) => {
                 if self.flat_spans && !self.record_pos_in_flat {
                     return self.match_node(inner, pos, depth);
                 }
                 let m = self.mark();
-                match self.match_node(inner, pos, depth)? {
+                let child_scope = self.next_pos_scope;
+                self.next_pos_scope = self.next_pos_scope.wrapping_add(1);
+                let parent_scope = core::mem::replace(&mut self.active_pos_scope, child_scope);
+                let inner_res = self.match_node(inner, pos, depth);
+                self.active_pos_scope = parent_scope;
+                match inner_res? {
                     MatchSignal::Matched(end) => {
-                        self.push_pos(pos, end)?;
+                        self.push_pos(parent_scope, *slot, pos, end)?;
                         Ok(MatchSignal::Matched(end))
                     }
                     other => {
@@ -560,6 +575,8 @@ impl<'a> Matcher<'a> {
         }
         self.flags = prog.flags;
         let prev_pos_base = core::mem::replace(&mut self.pos_base, sub_mark.pos_len);
+        let prev_pos_scope = core::mem::replace(&mut self.active_pos_scope, 0);
+        let prev_next_pos_scope = core::mem::replace(&mut self.next_pos_scope, 1);
         let prev_record_pos = core::mem::replace(&mut self.record_pos_in_flat, prog.has_backrefs);
         self.param_stack.push(eval_args);
         if negated {
@@ -575,6 +592,8 @@ impl<'a> Matcher<'a> {
         }
         self.param_stack.pop();
         self.pos_base = prev_pos_base;
+        self.active_pos_scope = prev_pos_scope;
+        self.next_pos_scope = prev_next_pos_scope;
         self.record_pos_in_flat = prev_record_pos;
         self.flags = prev_flags;
         self.cap_start_override = prev_cap_start;
@@ -839,6 +858,8 @@ impl<'a> Matcher<'a> {
         }
         self.flags = prog.flags;
         let prev_pos_base = core::mem::replace(&mut self.pos_base, sub_mark.pos_len);
+        let prev_pos_scope = core::mem::replace(&mut self.active_pos_scope, 0);
+        let prev_next_pos_scope = core::mem::replace(&mut self.next_pos_scope, 1);
         let prev_record_pos = core::mem::replace(&mut self.record_pos_in_flat, prog.has_backrefs);
         // Always push a parameter frame (even empty) so named parameters are strictly lexically scoped.
         self.param_stack.push(eval_args);
@@ -855,6 +876,8 @@ impl<'a> Matcher<'a> {
         }
         self.param_stack.pop();
         self.pos_base = prev_pos_base;
+        self.active_pos_scope = prev_pos_scope;
+        self.next_pos_scope = prev_next_pos_scope;
         self.record_pos_in_flat = prev_record_pos;
         self.flags = prev_flags;
         self.cap_start_override = prev_cap_start;
@@ -1055,21 +1078,29 @@ impl<'a> Matcher<'a> {
     ) -> Result<MatchSignal, RegexRuntimeError> {
         match node {
             RxNode::Seq(items) => self.match_seq_with_k(items, 0, pos, depth, k),
-            RxNode::PosCapture(inner) => {
+            RxNode::PosCapture(slot, inner) => {
                 if self.flat_spans && !self.record_pos_in_flat {
                     return self.match_with_k(inner, pos, depth, k);
                 }
+                let slot = *slot;
                 let start = pos;
                 let m = self.mark();
+                let child_scope = self.next_pos_scope;
+                self.next_pos_scope = self.next_pos_scope.wrapping_add(1);
+                let parent_scope = core::mem::replace(&mut self.active_pos_scope, child_scope);
                 let res = self.match_with_k(inner, pos, depth, &mut |eng, mid| {
                     let cap_mark = eng.mark();
-                    eng.push_pos(start, mid)?;
+                    eng.active_pos_scope = parent_scope;
+                    eng.push_pos(parent_scope, slot, start, mid)?;
                     let r = k(eng, mid)?;
                     if !matches!(r, MatchSignal::Matched(_)) {
                         eng.rewind(cap_mark);
+                        eng.active_pos_scope = child_scope;
                     }
                     Ok(r)
-                })?;
+                });
+                self.active_pos_scope = parent_scope;
+                let res = res?;
                 if !matches!(res, MatchSignal::Matched(_)) {
                     self.rewind(m);
                 }
