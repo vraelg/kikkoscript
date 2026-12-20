@@ -129,10 +129,86 @@ __grammar-group-made-aliased = entries -> do
     go ({}, entries)
 end
 
+; Internal pure polymorphic helpers powering statically typed `actions Name for Grammar do ... end`.
+__grammar-typed-bind = res f -> match res do
+    | Ok v -> f v
+    | Err e -> Err e
+end
+
+__grammar-typed-child-matches = rule-name alias-opt kid -> match kid do
+    | Parse-Node k -> match alias-opt do
+        | Some a -> k.rule == rule-name and k.alias == Some a
+        | None -> k.rule == rule-name
+    end
+end
+
+__grammar-typed-one = red rule-name alias-opt kids -> do
+    go = rem -> match rem do
+        | [] -> Err ("Missing expected child `" ~ rule-name ~ "` in CST")
+        | [k, ..rest] ->
+            if __grammar-typed-child-matches rule-name alias-opt k then red k else go rest
+    end
+    go kids
+end
+
+__grammar-typed-opt = red rule-name alias-opt kids -> do
+    go = rem -> match rem do
+        | [] -> Ok None
+        | [k, ..rest] ->
+            if __grammar-typed-child-matches rule-name alias-opt k then
+                __grammar-typed-bind (red k) (v -> Ok (Some v))
+            else
+                go rest
+    end
+    go kids
+end
+
+__grammar-typed-many = red rule-name alias-opt kids -> do
+    go = (acc, rem) -> match rem do
+        | [] -> Ok acc
+        | [k, ..rest] ->
+            if __grammar-typed-child-matches rule-name alias-opt k then
+                __grammar-typed-bind (red k) (v -> go ([..acc, v], rest))
+            else
+                go (acc, rest)
+    end
+    go ([], kids)
+end
+
+__grammar-typed-cap-one = key caps -> match map-get key caps do
+    | Some v -> Ok v
+    | None -> Err ("Missing expected capture `" ~ key ~ "` in CST")
+end
+
+__grammar-typed-cap-many = key caps-all -> match map-get key caps-all do
+    | Some vs -> vs
+    | None -> []
+end
+
+__grammar-typed-parse = g rule-name red input ->
+    match grammar-parse-result g rule-name input do
+        | Err e -> Err e
+        | Ok root -> match red root do
+            | Ok v -> Ok v
+            | Err msg -> Err (Parse-Error {
+                kind = "cst-mismatch",
+                offset = 0,
+                line = 1,
+                col = 1,
+                rule = rule-name,
+                expected = [],
+                found = "",
+                committed = false,
+                message = msg,
+            })
+        end
+    end
+
 std = mod do
     grammar = mod do
         @pub {
             default-grammar-opts, default-opts, span-text, span-capture,
+            action-one, action-all, action-cap,
             grammar-reduce-tree, reduce-tree,
             grammar-reduce-tree-map, reduce-tree-map,
             grammar-parse-with, parse-with,
@@ -170,6 +246,21 @@ std = mod do
                 | None -> None
             end
         end
+
+        ;;; Safe single-child lookup helper for dynamic `Action-Ctx` reducers.
+        action-one = key ctx -> match map-get key ctx.made do
+            | Some [v, .._] -> Some v
+            | _ -> None
+        end
+
+        ;;; Safe multi-child lookup helper for dynamic `Action-Ctx` reducers.
+        action-all = key ctx -> match map-get key ctx.made do
+            | Some vs -> vs
+            | None -> []
+        end
+
+        ;;; Safe named capture lookup helper for dynamic `Action-Ctx` reducers.
+        action-cap = key ctx -> map-get key ctx.captures
 
         ;;; Pure bottom-up `Actions` reducer over a `Parse-Node` CST taking a
         ;;; `Map String (Action-Ctx a -> a)` (supporting uppercase `TOP` and

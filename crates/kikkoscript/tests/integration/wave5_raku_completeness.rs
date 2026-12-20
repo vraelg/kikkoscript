@@ -555,3 +555,169 @@ assert-eq (pred-all [not-eq 0, matches (in-range 1 10)] 5, pred-any [eq-to 9, eq
     );
     assert_eq!(out, Data::keyword("ok"));
 }
+
+#[test]
+fn typed_heterogeneous_grammar_actions_and_static_checks() {
+    // 1. Heterogeneous return types (`num :: Int`, `op :: String`, `pair :: Int`,
+    //    `opt-pair :: (Int, Option Int)`, `nums :: Int`), exact static
+    //    cardinality (`T` vs `Option T` vs `[T]`), `include Base`, and
+    //    `proto`/`multi` `:sym<...>` auto-dispatch with zero sum-type wrappers.
+    let out = eval(
+        r#"
+grammar Lex-Base do
+    token:a ws  { <[\ \t]>* }
+    token:a num { <digit>+ }
+    token:a op  { '+' | '-' }
+end
+
+grammar Calc do
+    include Lex-Base
+    rule:a pair     { $<lhs>=<num> <op> $<rhs>=<num> }
+    rule:a opt-pair { $<first>=<num> [ ',' $<second>=<num> ]? }
+    rule:a nums     { <num>+ % ',' }
+    proto token:a lit { <*> }
+    multi token:a lit:sym<int> { <digit>+ }
+    multi token:a lit:sym<kw>  { 'true' | 'false' }
+    rule:a top-lit  { <lit> }
+end
+
+type Lit-Val =
+    | L-Int Int
+    | L-Bool Bool
+
+actions Eval for Calc do
+    num = ctx -> unwrap-or 0 (parse-int ctx.text)
+    ; `op` omitted intentionally: defaults cleanly to `String` (`ctx.text`).
+    pair = ctx -> if ctx.op == "+" then ctx.lhs + ctx.rhs else ctx.lhs - ctx.rhs
+    opt-pair = ctx -> (ctx.first, ctx.second)
+    nums = ctx -> sum ctx.num
+    'lit:sym<int>' = ctx -> L-Int (unwrap-or 0 (parse-int ctx.text))
+    'lit:sym<kw>'  = ctx -> L-Bool (ctx.text == "true")
+    top-lit = ctx -> ctx.lit
+end
+
+; Notice `actions` remains a normal variable name outside `actions Name for G do ... end`.
+actions = 99
+assert-eq actions 99
+
+assert-eq (Eval.parse.pair "10 + 32") (Ok 42)
+assert-eq (Eval.parse.pair "50 - 8") (Ok 42)
+assert-eq (Eval.parse.opt-pair "7") (Ok (7, None))
+assert-eq (Eval.parse.opt-pair "7, 9") (Ok (7, Some 9))
+assert-eq (Eval.parse.nums "1, 2, 3, 4") (Ok 10)
+assert-eq (Eval.parse.top-lit "42") (Ok (L-Int 42))
+assert-eq (Eval.parse.top-lit "true") (Ok (L-Bool true))
+
+; Also works via `Eval.reduce.<rule>` on an existing `Parse-Node`.
+node = unwrap (grammar-parse-tree Calc "pair" "20 + 22")
+assert-eq (Eval.reduce.pair node) (Ok 42)
+
+; Multiple independent action sets on the same grammar (`Eval` vs `Fmt`).
+actions Fmt for Calc do
+    pair = ctx -> "(" ~ ctx.captures.lhs ~ " " ~ ctx.op ~ " " ~ ctx.captures.rhs ~ ")"
+end
+assert-eq (Fmt.parse.pair "3 + 4") (Ok "(3 + 4)")
+
+; Mutually recursive heterogeneous grammar (`expr` <-> `factor`).
+grammar Arith do
+    token:a ws     { <[\ \t]>* }
+    token:a num    { <digit>+ }
+    rule:a  factor { <num> | '(' ~ ')' <expr> }
+    rule:a  expr   { <factor>+ % '+' }
+end
+
+actions Arith-Eval for Arith do
+    num    = ctx -> unwrap-or 0 (parse-int ctx.text)
+    factor = ctx -> match ctx.num do
+        | Some n -> n
+        | None   -> unwrap-or 0 ctx.expr
+    end
+    expr   = ctx -> sum ctx.factor
+end
+assert-eq (Arith-Eval.parse.expr "1 + (2 + 3) + 4") (Ok 10)
+
+; Dynamic `std.grammar` convenience accessors (`action-one`, `action-all`, `action-cap`).
+use std.grammar.{ action-one, action-all, action-cap, parse-with-result-map }
+dyn-res = parse-with-result-map Calc "pair" {
+    "num"  (ctx -> ctx.text),
+    "op"   (ctx -> ctx.text),
+    "pair" (ctx ->
+        (unwrap-or "" (action-one "lhs" ctx))
+        ~ "|"
+        ~ (str-join "," (action-all "num" ctx))
+        ~ "|"
+        ~ (unwrap-or "" (action-cap "rhs" ctx))),
+} (ctx -> ctx.text) "5 + 6"
+assert-eq dyn-res (Ok "5|5,6|6")
+:ok
+"#,
+    );
+    assert_eq!(out, Data::keyword("ok"));
+
+    // 2. Compile-time typo check: misspelling a child field on `ctx` fails statically.
+    let typo_field_err = kikkoscript::Host::new()
+        .eval_str(
+            r#"
+grammar G do
+    token:a num { <digit>+ }
+    rule:a pair { $<lhs>=<num> '+' $<rhs>=<num> }
+end
+actions A for G do
+    num  = ctx -> unwrap-or 0 (parse-int ctx.text)
+    pair = ctx -> ctx.lhss + ctx.rhs
+end
+A.parse.pair "1 + 2"
+"#,
+        )
+        .expect_err("misspelled ctx.lhss must fail typechecking");
+    let msg = format!("{:?}", typo_field_err);
+    assert!(
+        msg.contains("lhss"),
+        "expected missing-field error mentioning `lhss`, got: {}",
+        msg
+    );
+
+    // 3. Compile-time rule-name check: declaring an unknown rule action fails at parse time.
+    let typo_rule_err = kikkoscript::Host::new()
+        .eval_str(
+            r#"
+grammar G do
+    token:a num { <digit>+ }
+end
+actions A for G do
+    numm = ctx -> ctx.text
+end
+A
+"#,
+        )
+        .expect_err("unknown rule action `numm` must fail compile time");
+    let msg2 = format!("{:?}", typo_rule_err);
+    assert!(
+        msg2.contains("Unknown grammar rule `numm`"),
+        "expected unknown-rule error, got: {}",
+        msg2
+    );
+
+    // 4. Compile-time heterogeneous type-mismatch check (`num :: Int` used as `String`).
+    let type_err = kikkoscript::Host::new()
+        .eval_str(
+            r#"
+grammar G do
+    token:a num { <digit>+ }
+    rule:a pair { $<lhs>=<num> '+' $<rhs>=<num> }
+end
+actions A for G do
+    num  = ctx -> unwrap-or 0 (parse-int ctx.text)
+    pair = ctx -> str-len ctx.lhs
+end
+A.parse.pair "1 + 2"
+"#,
+        )
+        .expect_err("passing Int `ctx.lhs` to `str-len` must fail statically");
+    let msg3 = format!("{:?}", type_err);
+    assert!(
+        msg3.contains("String") || msg3.contains("Int"),
+        "expected type mismatch error, got: {}",
+        msg3
+    );
+}

@@ -725,3 +725,351 @@ pub(super) fn sanitize_display_snippet(s: &str) -> String {
     }
     out
 }
+
+/// Static occurrence cardinality of a subrule call or named capture within a
+/// single grammar rule, used to synthesize statically typed heterogeneous
+/// `actions Name for Grammar do ... end` contexts (`T` vs `Option T` vs `[T]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleCard {
+    /// Guaranteed to match exactly once in every successful match of the rule.
+    One,
+    /// Matches at most once (optional `?` or absent in some alternation branches).
+    ZeroOrOne,
+    /// May match multiple times (`*`, `+`, `**`, or repeated in sequence).
+    Many,
+}
+
+impl RuleCard {
+    #[inline]
+    fn seq(a: Option<RuleCard>, b: Option<RuleCard>) -> Option<RuleCard> {
+        match (a, b) {
+            (None, x) | (x, None) => x,
+            (Some(_), Some(_)) => Some(RuleCard::Many),
+        }
+    }
+
+    #[inline]
+    fn alt_all(cards: &[Option<RuleCard>]) -> Option<RuleCard> {
+        if cards.is_empty() || cards.iter().all(|c| c.is_none()) {
+            return None;
+        }
+        if cards.iter().any(|c| matches!(c, Some(RuleCard::Many))) {
+            return Some(RuleCard::Many);
+        }
+        if cards.iter().all(|c| matches!(c, Some(RuleCard::One))) {
+            return Some(RuleCard::One);
+        }
+        Some(RuleCard::ZeroOrOne)
+    }
+
+    #[inline]
+    fn scale_quant(self, min: usize, max: Option<usize>) -> Option<RuleCard> {
+        if max == Some(0) {
+            return None;
+        }
+        if min == 1 && max == Some(1) {
+            return Some(self);
+        }
+        if min == 0 && max == Some(1) {
+            return Some(match self {
+                RuleCard::One | RuleCard::ZeroOrOne => RuleCard::ZeroOrOne,
+                RuleCard::Many => RuleCard::Many,
+            });
+        }
+        Some(RuleCard::Many)
+    }
+}
+
+/// Static structural schema of a single grammar rule extracted from its
+/// compiled [`RegexProgram`] AST.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleSchema {
+    /// Typed child fields exposed on `ctx`: maps `field_name` (either an
+    /// unaliased subrule name `<num>` or a `$<lhs>=<num>` alias) to
+    /// `(target_rule_name, cardinality)`.
+    pub subrules: alloc::collections::BTreeMap<String, (String, RuleCard)>,
+    /// Named string captures `$<name>=...` mapped to their static cardinality.
+    pub captures: alloc::collections::BTreeMap<String, RuleCard>,
+    /// `true` if this rule contains `<*>` `ProtoDispatch`.
+    pub has_proto_dispatch: bool,
+}
+
+#[derive(Default, Clone)]
+struct SchemaAcc {
+    /// field_name -> (Option<target_rule> where None means conflicting heterogeneous targets, card)
+    subrules: alloc::collections::BTreeMap<String, (Option<String>, RuleCard)>,
+    captures: alloc::collections::BTreeMap<String, RuleCard>,
+    has_proto_dispatch: bool,
+}
+
+impl SchemaAcc {
+    fn merge_seq(&mut self, other: SchemaAcc) {
+        self.has_proto_dispatch |= other.has_proto_dispatch;
+        for (k, (target, card)) in other.subrules {
+            match self.subrules.get_mut(&k) {
+                Some((existing_target, existing_card)) => {
+                    if *existing_target != target {
+                        *existing_target = None;
+                    }
+                    *existing_card = RuleCard::Many;
+                }
+                None => {
+                    self.subrules.insert(k, (target, card));
+                }
+            }
+        }
+        for (k, card) in other.captures {
+            match self.captures.get_mut(&k) {
+                Some(existing) => *existing = RuleCard::Many,
+                None => {
+                    self.captures.insert(k, card);
+                }
+            }
+        }
+    }
+
+    fn merge_alts(branches: &[SchemaAcc]) -> SchemaAcc {
+        use alloc::collections::BTreeSet;
+        let mut out = SchemaAcc {
+            has_proto_dispatch: branches.iter().any(|b| b.has_proto_dispatch),
+            ..SchemaAcc::default()
+        };
+        if branches.is_empty() {
+            return out;
+        }
+        let mut sub_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut cap_keys: BTreeSet<&str> = BTreeSet::new();
+        for b in branches {
+            for k in b.subrules.keys() {
+                sub_keys.insert(k.as_str());
+            }
+            for k in b.captures.keys() {
+                cap_keys.insert(k.as_str());
+            }
+        }
+        for k in sub_keys {
+            let cards: Vec<Option<RuleCard>> = branches
+                .iter()
+                .map(|b| b.subrules.get(k).map(|(_, c)| *c))
+                .collect();
+            if let Some(merged_card) = RuleCard::alt_all(&cards) {
+                let mut target: Option<Option<String>> = None;
+                let mut consistent = true;
+                for b in branches {
+                    if let Some((t, _)) = b.subrules.get(k) {
+                        match &target {
+                            None => target = Some(t.clone()),
+                            Some(prev) if prev == t => {}
+                            Some(_) => {
+                                consistent = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let final_target = if consistent {
+                    target.flatten()
+                } else {
+                    None
+                };
+                out.subrules.insert(k.to_string(), (final_target, merged_card));
+            }
+        }
+        for k in cap_keys {
+            let cards: Vec<Option<RuleCard>> =
+                branches.iter().map(|b| b.captures.get(k).copied()).collect();
+            if let Some(merged_card) = RuleCard::alt_all(&cards) {
+                out.captures.insert(k.to_string(), merged_card);
+            }
+        }
+        out
+    }
+
+    fn scale_quant(&self, min: usize, max: Option<usize>) -> SchemaAcc {
+        let mut out = SchemaAcc {
+            has_proto_dispatch: self.has_proto_dispatch && max != Some(0),
+            ..SchemaAcc::default()
+        };
+        for (k, (t, c)) in &self.subrules {
+            if let Some(sc) = c.scale_quant(min, max) {
+                out.subrules.insert(k.clone(), (t.clone(), sc));
+            }
+        }
+        for (k, c) in &self.captures {
+            if let Some(sc) = c.scale_quant(min, max) {
+                out.captures.insert(k.clone(), sc);
+            }
+        }
+        out
+    }
+}
+
+fn extract_node_schema(
+    node: &RxNode,
+    grammar_rules: &alloc::collections::BTreeSet<String>,
+) -> SchemaAcc {
+    match node {
+        RxNode::Empty
+        | RxNode::Literal(_)
+        | RxNode::AnyChar
+        | RxNode::LogicalNewline
+        | RxNode::NotNewline
+        | RxNode::Anchor(_)
+        | RxNode::CharBuiltin(_)
+        | RxNode::NegBuiltin(_)
+        | RxNode::Class(_)
+        | RxNode::CompositeClass(_)
+        | RxNode::SigSpace
+        | RxNode::Commit
+        | RxNode::CommitRule
+        | RxNode::CaptureStart
+        | RxNode::CaptureEnd
+        | RxNode::ParamRef(_)
+        | RxNode::Backref(_)
+        | RxNode::ParamEq { .. }
+        | RxNode::Lookahead { .. }
+        | RxNode::Lookbehind { .. } => SchemaAcc::default(),
+        RxNode::ProtoDispatch => SchemaAcc {
+            has_proto_dispatch: true,
+            ..SchemaAcc::default()
+        },
+        RxNode::Builtin(cls) => {
+            let bname = builtin_class_name(*cls);
+            let mut acc = SchemaAcc::default();
+            if *cls != BuiltinClass::Ws && grammar_rules.contains(bname) {
+                acc.subrules
+                    .insert(bname.to_string(), (Some(bname.to_string()), RuleCard::One));
+            }
+            acc
+        }
+        RxNode::Subrule {
+            name,
+            silent,
+            zero_width,
+            negated,
+            ..
+        } => {
+            let mut acc = SchemaAcc::default();
+            if !*silent && !*zero_width && !*negated && grammar_rules.contains(name) {
+                acc.subrules
+                    .insert(name.clone(), (Some(name.clone()), RuleCard::One));
+            }
+            acc
+        }
+        RxNode::PosCapture(_, inner) | RxNode::WithFlags { body: inner, .. } => {
+            extract_node_schema(inner, grammar_rules)
+        }
+        RxNode::NamedCapture(alias, inner) => {
+            let mut inner_acc = extract_node_schema(inner, grammar_rules);
+            // Record the string capture `$<alias>=...`.
+            let cap_card = RuleCard::seq(inner_acc.captures.get(alias).copied(), Some(RuleCard::One))
+                .unwrap_or(RuleCard::One);
+            inner_acc.captures.insert(alias.clone(), cap_card);
+
+            // If all subrules matched inside `$<alias>=...` target the same rule `R`,
+            // expose `ctx.<alias>` as a typed field of `R`'s reducer output.
+            let mut unique_target: Option<&str> = None;
+            let mut homogeneous = true;
+            let mut alias_card: Option<RuleCard> = None;
+            for (k, (t, c)) in &inner_acc.subrules {
+                // Only inspect primary unaliased subrule calls inside `inner`.
+                if let Some(target_rule) = t.as_deref() {
+                    if k == target_rule {
+                        match unique_target {
+                            None => unique_target = Some(target_rule),
+                            Some(prev) if prev == target_rule => {}
+                            Some(_) => {
+                                homogeneous = false;
+                                break;
+                            }
+                        }
+                        alias_card = RuleCard::seq(alias_card, Some(*c));
+                    }
+                }
+            }
+            if homogeneous {
+                if let (Some(target_rule), Some(card)) = (unique_target, alias_card) {
+                    if alias != target_rule {
+                        let target_owned = target_rule.to_string();
+                        match inner_acc.subrules.get_mut(alias) {
+                            Some((existing_target, existing_card)) => {
+                                if existing_target.as_deref() != Some(target_owned.as_str()) {
+                                    *existing_target = None;
+                                }
+                                *existing_card = RuleCard::Many;
+                            }
+                            None => {
+                                inner_acc
+                                    .subrules
+                                    .insert(alias.clone(), (Some(target_owned), card));
+                            }
+                        }
+                    }
+                }
+            }
+            inner_acc
+        }
+        RxNode::Seq(xs) | RxNode::ConjOrdered(xs) | RxNode::ConjLongest(xs) => {
+            let mut acc = SchemaAcc::default();
+            for x in xs {
+                acc.merge_seq(extract_node_schema(x, grammar_rules));
+            }
+            acc
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            let mut acc = extract_node_schema(open, grammar_rules);
+            acc.merge_seq(extract_node_schema(inner, grammar_rules));
+            acc.merge_seq(extract_node_schema(goal, grammar_rules));
+            acc
+        }
+        RxNode::AltOrdered(xs) | RxNode::AltLongest(xs) => {
+            let branches: Vec<SchemaAcc> = xs
+                .iter()
+                .map(|x| extract_node_schema(x, grammar_rules))
+                .collect();
+            SchemaAcc::merge_alts(&branches)
+        }
+        RxNode::Quant {
+            body,
+            min,
+            max,
+            sep,
+            trailing_sep,
+            ..
+        } => {
+            let body_acc = extract_node_schema(body, grammar_rules);
+            let mut acc = body_acc.scale_quant(*min, *max);
+            if let Some(s) = sep {
+                let sep_min = min.saturating_sub(1);
+                let sep_max = max.map(|m| if *trailing_sep { m } else { m.saturating_sub(1) });
+                let sep_acc = extract_node_schema(s, grammar_rules).scale_quant(sep_min, sep_max);
+                acc.merge_seq(sep_acc);
+            }
+            acc
+        }
+    }
+}
+
+impl RegexProgram {
+    /// Extracts the static child-subrule and named-capture schema of this rule
+    /// relative to the set of rule names declared in the enclosing grammar.
+    pub fn extract_rule_schema(
+        &self,
+        grammar_rules: &alloc::collections::BTreeSet<String>,
+    ) -> RuleSchema {
+        let acc = extract_node_schema(&self.root, grammar_rules);
+        let mut subrules = alloc::collections::BTreeMap::new();
+        for (field, (target_opt, card)) in acc.subrules {
+            if let Some(target) = target_opt {
+                subrules.insert(field, (target, card));
+            }
+        }
+        RuleSchema {
+            subrules,
+            captures: acc.captures,
+            has_proto_dispatch: acc.has_proto_dispatch,
+        }
+    }
+}

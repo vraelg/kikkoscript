@@ -155,6 +155,10 @@ pub struct Parser {
     in_type_expr: bool,
     /// Monotonic counter for parser-synthesized hygienic binders (e.g. `|?>`).
     synth_counter: usize,
+    /// Static rule schemas recorded for in-scope `grammar Name do ... end`
+    /// declarations so `actions Eval for Name do ... end` can synthesize
+    /// heterogeneous, statically typed per-rule reducers.
+    grammar_schemas: HashMap<String, BTreeMap<String, crate::common::regex::RuleSchema>>,
 }
 
 impl Parser {
@@ -216,6 +220,7 @@ impl Parser {
             depth: 0,
             in_type_expr: false,
             synth_counter: 0,
+            grammar_schemas: HashMap::new(),
         };
 
         let result = match &token_tree.item {
@@ -1631,6 +1636,22 @@ impl Parser {
                 )))
         {
             self.parse_grammar(cur)
+        } else if iden == "actions"
+            && matches!(
+                cur.trees.get(cur.idx + 1).map(|t| &t.item),
+                Some(TokenTree::Label(_) | TokenTree::Iden(_))
+            )
+            && matches!(
+                cur.trees.get(cur.idx + 2).map(|t| &t.item),
+                Some(TokenTree::Iden(kw)) if kw == "for"
+            )
+            && matches!(
+                cur.trees.get(cur.idx + 3).map(|t| &t.item),
+                Some(TokenTree::Label(_) | TokenTree::Iden(_))
+            )
+            && matches!(cur.trees.get(cur.idx + 4).map(|t| &t.item), Some(TokenTree::Block(_)))
+        {
+            self.parse_actions(cur)
         } else {
             match ResIden::try_new(iden) {
                 Some(ResIden::Type) => self.parse_type_decl(cur, false),

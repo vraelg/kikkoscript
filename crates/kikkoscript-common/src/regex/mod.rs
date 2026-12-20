@@ -39,7 +39,7 @@ mod unicode;
 
 pub use ast::{
     Anchor, BuiltinClass, CharAtom, CharSet, CompositeCharClass, QuantMode, RegexFlags,
-    RegexProgram, RuleArg, RxNode,
+    RegexProgram, RuleArg, RuleCard, RuleSchema, RxNode,
 };
 pub use compiled::{CompiledGrammar, FirstSet};
 pub use highlight::{

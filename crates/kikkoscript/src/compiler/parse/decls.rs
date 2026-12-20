@@ -479,7 +479,10 @@ impl Parser {
         cur.idx += 1;
 
         let mut includes: Vec<Spanned<AST>> = Vec::new();
+        let mut include_names: Vec<String> = Vec::new();
         let mut rules: Vec<(String, Spanned<AST>)> = Vec::new();
+        let mut compiled_rules: BTreeMap<String, Arc<crate::common::regex::RegexProgram>> =
+            BTreeMap::new();
         let mut seen_rules: HashSet<String> = HashSet::new();
 
         for line in lines {
@@ -494,6 +497,11 @@ impl Parser {
                             "Expected a base grammar expression after `include`",
                             &toks[0].span,
                         ));
+                    }
+                    if toks.len() == 2 {
+                        if let TokenTree::Label(n) | TokenTree::Iden(n) = &toks[1].item {
+                            include_names.push(n.clone());
+                        }
                     }
                     let mut cur = Cursor::at(toks, 1);
                     let base_expr = self.expr(&mut cur, Prec::None)?;
@@ -534,7 +542,8 @@ impl Parser {
                         ));
                     }
                     let rx_ast = match &toks[2].item {
-                        TokenTree::Lit(lit @ crate::common::Lit::Regex(_)) => {
+                        TokenTree::Lit(lit @ crate::common::Lit::Regex(rx)) => {
+                            compiled_rules.insert(rule_name.clone(), Arc::clone(rx));
                             Spanned::new(AST::Base(Base::Lit(lit.clone())), toks[2].span.clone())
                         }
                         other => {
@@ -600,6 +609,27 @@ impl Parser {
         };
 
         if let Some((gname, gspan)) = binding_name {
+            // Merge any known base schemas from `include Base` and extract full static
+            // rule schemas over the combined rule-name set for `actions Name for G`.
+            let mut schema_map: BTreeMap<String, crate::common::regex::RuleSchema> =
+                BTreeMap::new();
+            for base_name in &include_names {
+                if let Some(base_schema) = self.grammar_schemas.get(base_name) {
+                    for (rk, rs) in base_schema {
+                        schema_map.insert(rk.clone(), rs.clone());
+                    }
+                }
+            }
+            let mut all_rule_names: alloc::collections::BTreeSet<String> =
+                schema_map.keys().cloned().collect();
+            for rk in compiled_rules.keys() {
+                all_rule_names.insert(rk.clone());
+            }
+            for (rk, rx) in &compiled_rules {
+                schema_map.insert(rk.clone(), rx.extract_rule_schema(&all_rule_names));
+            }
+            self.grammar_schemas.insert(gname.clone(), schema_map);
+
             let sym = self.intern_user_symbol(&gname, &gspan)?;
             let pat = Spanned::new(Pattern::Symbol(sym), gspan);
             Ok(Spanned::new(
@@ -609,6 +639,545 @@ impl Parser {
         } else {
             Ok(grammar_expr)
         }
+    }
+
+    /// Parses a statically typed, heterogeneous grammar `actions` block:
+    /// `actions Name for Grammar do rule = ctx -> body ... end`
+    ///
+    /// Lowers directly into pure, mutually recursive Hindley-Milner functions
+    /// over `Parse-Node` with exact static per-rule return types and static
+    /// cardinality (`T`, `Option T`, `[T]`) for every declared subrule, alias,
+    /// and named capture.
+    pub(super) fn parse_actions(
+        &mut self,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        use crate::common::regex::RuleCard;
+        use crate::common::Lit;
+        use crate::construct::tree::{Lambda, MatchArm};
+
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1; // skip `actions`
+
+        let (actions_name, actions_span) = match &cur.trees[cur.idx].item {
+            TokenTree::Label(n) | TokenTree::Iden(n) => {
+                let sp = cur.trees[cur.idx].span.clone();
+                let n = n.clone();
+                cur.idx += 1;
+                (n, sp)
+            }
+            _ => unreachable!("parse_actions lookahead verified action name"),
+        };
+
+        cur.idx += 1; // skip `for`
+
+        let (grammar_name, grammar_span) = match &cur.trees[cur.idx].item {
+            TokenTree::Label(n) | TokenTree::Iden(n) => {
+                let sp = cur.trees[cur.idx].span.clone();
+                let n = n.clone();
+                cur.idx += 1;
+                (n, sp)
+            }
+            _ => unreachable!("parse_actions lookahead verified grammar name"),
+        };
+
+        let block_tok = &cur.trees[cur.idx];
+        let block_span = block_tok.span.clone();
+        let lines = match &block_tok.item {
+            TokenTree::Block(lines) => lines,
+            _ => unreachable!("parse_actions lookahead verified block"),
+        };
+        cur.idx += 1;
+
+        let Some(schema_map) = self.grammar_schemas.get(&grammar_name).cloned() else {
+            return Err(Syntax::error(
+                &format!(
+                    "Unknown grammar `{}` in `actions {} for {}` (declare `grammar {} do ... end` in scope before `actions`)",
+                    grammar_name, actions_name, grammar_name, grammar_name
+                ),
+                &grammar_span,
+            ));
+        };
+
+        let mut user_actions: BTreeMap<String, (Spanned<AST>, Span)> = BTreeMap::new();
+        for line in lines {
+            let toks = &line.item;
+            if toks.is_empty() {
+                continue;
+            }
+            let (rule_name, rule_span) = match &toks[0].item {
+                TokenTree::Iden(n) | TokenTree::Label(n) => (n.clone(), toks[0].span.clone()),
+                TokenTree::Lit(Lit::String(s)) => (s.clone(), toks[0].span.clone()),
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected rule name (identifier or ':sym' string key) in `actions {} for {}`, found {}",
+                            actions_name, grammar_name, other
+                        ),
+                        &toks[0].span,
+                    ))
+                }
+            };
+            if toks.len() < 3 || !matches!(&toks[1].item, TokenTree::Op(op, _) if op == "=") {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `{} = ctx -> ...` in `actions {} for {}`",
+                        rule_name, actions_name, grammar_name
+                    ),
+                    &line.span,
+                ));
+            }
+            if !schema_map.contains_key(&rule_name) {
+                let avail: Vec<&str> = schema_map.keys().map(String::as_str).collect();
+                return Err(Syntax::error(
+                    &format!(
+                        "Unknown grammar rule `{}` in `actions {} for {}` (declared rules: {})",
+                        rule_name,
+                        actions_name,
+                        grammar_name,
+                        avail.join(", ")
+                    ),
+                    &rule_span,
+                ));
+            }
+            if user_actions.contains_key(&rule_name) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Duplicate action for rule `{}` in `actions {} for {}`",
+                        rule_name, actions_name, grammar_name
+                    ),
+                    &rule_span,
+                ));
+            }
+            let mut rhs_cur = Cursor::at(toks, 2);
+            let rhs_expr = self.expr(&mut rhs_cur, Prec::None)?;
+            if !rhs_cur.is_eof() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Unexpected trailing tokens in action `{}` of `actions {} for {}`",
+                        rule_name, actions_name, grammar_name
+                    ),
+                    &toks[rhs_cur.idx].span,
+                ));
+            }
+            user_actions.insert(rule_name, (rhs_expr, rule_span));
+        }
+
+        let full_span = Span::combine(&kw_span, &block_span);
+        let gen_id = self.synth_counter;
+        self.synth_counter += 1;
+
+        // Assign deterministic hygienic internal symbols per rule.
+        let rule_names: Vec<String> = schema_map.keys().cloned().collect();
+        let mut red_syms: BTreeMap<String, SharedSymbol> = BTreeMap::new();
+        let mut act_syms: BTreeMap<String, SharedSymbol> = BTreeMap::new();
+        for (idx, rname) in rule_names.iter().enumerate() {
+            red_syms.insert(
+                rname.clone(),
+                self.intern_symbol(&format!("__kikko_act_red_{}_{}", gen_id, idx)),
+            );
+            if user_actions.contains_key(rname) {
+                act_syms.insert(
+                    rname.clone(),
+                    self.intern_symbol(&format!("__kikko_act_fn_{}_{}", gen_id, idx)),
+                );
+            }
+        }
+
+        // Pre-intern std.grammar / prelude helpers used by lowered reducers.
+        let sym_bind = self.intern_symbol("__grammar-typed-bind");
+        let sym_one = self.intern_symbol("__grammar-typed-one");
+        let sym_opt = self.intern_symbol("__grammar-typed-opt");
+        let sym_many = self.intern_symbol("__grammar-typed-many");
+        let sym_cap_one = self.intern_symbol("__grammar-typed-cap-one");
+        let sym_cap_many = self.intern_symbol("__grammar-typed-cap-many");
+        let sym_parse = self.intern_symbol("__grammar-typed-parse");
+        let sym_ok = self.intern_symbol("Ok");
+        let sym_err = self.intern_symbol("Err");
+        let sym_some = self.intern_symbol("Some");
+        let sym_none = self.intern_symbol("None");
+        let sym_grammar = self.intern_symbol(&grammar_name);
+
+        let sp = full_span.clone();
+        let ast_sym = |sym: SharedSymbol, s: &Span| Spanned::new(AST::Base(Base::Symbol(sym)), s.clone());
+        let ast_str = |val: &str, s: &Span| {
+            Spanned::new(AST::Base(Base::Lit(Lit::String(val.to_string()))), s.clone())
+        };
+        let ast_call = |f: Spanned<AST>, a: Spanned<AST>, s: &Span| {
+            Spanned::new(AST::Base(Base::call(f, a)), s.clone())
+        };
+        let ast_field = |base: Spanned<AST>, name: &str, s: &Span| {
+            Spanned::new(AST::Base(Base::Field(Box::new(base), name.to_string())), s.clone())
+        };
+        let ast_ok = |val: Spanned<AST>, s: &Span| {
+            ast_call(
+                Spanned::new(AST::Base(Base::Label(sym_ok, "Ok".to_string())), s.clone()),
+                val,
+                s,
+            )
+        };
+        let ast_err = |val: Spanned<AST>, s: &Span| {
+            ast_call(
+                Spanned::new(AST::Base(Base::Label(sym_err, "Err".to_string())), s.clone()),
+                val,
+                s,
+            )
+        };
+        let ast_some = |val: Spanned<AST>, s: &Span| {
+            ast_call(
+                Spanned::new(AST::Base(Base::Label(sym_some, "Some".to_string())), s.clone()),
+                val,
+                s,
+            )
+        };
+        let ast_none = |s: &Span| {
+            Spanned::new(AST::Base(Base::Label(sym_none, "None".to_string())), s.clone())
+        };
+        let ast_lam = |param: SharedSymbol, body: Spanned<AST>, s: &Span| {
+            Spanned::new(
+                AST::Lambda(Lambda::new(
+                    Spanned::new(Pattern::Symbol(param), s.clone()),
+                    body,
+                )),
+                s.clone(),
+            )
+        };
+
+        let mut stmts: Vec<Spanned<AST>> = Vec::new();
+
+        // 1. Bind user action expressions once at the top of the `actions` block.
+        for rname in &rule_names {
+            if let Some((rhs_expr, rspan)) = user_actions.remove(rname) {
+                let asym = act_syms[rname];
+                stmts.push(Spanned::new(
+                    AST::Base(Base::assign(
+                        Spanned::new(Pattern::Symbol(asym), rspan.clone()),
+                        rhs_expr,
+                    )),
+                    rspan,
+                ));
+            }
+        }
+
+        // 2. Emit mutually recursive typed `Parse-Node -> Result t_r String` reducers.
+        const RESERVED_CTX_FIELDS: &[&str] =
+            &["rule", "text", "start", "end", "captures", "children"];
+
+        for (r_idx, rname) in rule_names.iter().enumerate() {
+            let schema = &schema_map[rname];
+            let rsym = red_syms[rname];
+            let node_sym = self.intern_symbol(&format!("__kikko_node_{}_{}", gen_id, r_idx));
+            let info_sym = self.intern_symbol(&format!("__kikko_info_{}_{}", gen_id, r_idx));
+
+            let has_user_act = act_syms.contains_key(rname);
+
+            // Check if this is a `proto` rule (`<*>`) with omitted action and `:sym<...>` variants.
+            let proto_prefix = format!("{}:sym<", rname);
+            let proto_variants: Vec<&String> = if schema.has_proto_dispatch && !has_user_act {
+                rule_names
+                    .iter()
+                    .filter(|cand| cand.starts_with(&proto_prefix))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let inner_body = if !proto_variants.is_empty() {
+                // Auto-dispatch `proto` rule to its matched `multi` `:sym<...>` child reducer.
+                let kid_sym = self.intern_symbol(&format!("__kikko_pkid_{}_{}", gen_id, r_idx));
+                let kinfo_sym = self.intern_symbol(&format!("__kikko_pkinfo_{}_{}", gen_id, r_idx));
+                let mut rule_arms: Vec<MatchArm<Spanned<AST>, SharedSymbol>> = Vec::new();
+                for vname in proto_variants {
+                    let vsym = red_syms[vname];
+                    rule_arms.push(MatchArm {
+                        pattern: Spanned::new(Pattern::Lit(Lit::String(vname.clone())), sp.clone()),
+                        guard: None,
+                        body: ast_call(ast_sym(vsym, &sp), ast_sym(kid_sym, &sp), &sp),
+                    });
+                }
+                rule_arms.push(MatchArm {
+                    pattern: Spanned::new(Pattern::Wildcard, sp.clone()),
+                    guard: None,
+                    body: ast_err(
+                        ast_str(
+                            &format!("No matching `:sym` variant for proto rule `{}`", rname),
+                            &sp,
+                        ),
+                        &sp,
+                    ),
+                });
+                let dispatch_kid = Spanned::new(
+                    AST::Base(Base::match_expr(
+                        ast_sym(kid_sym, &sp),
+                        vec![MatchArm {
+                            pattern: Spanned::new(
+                                Pattern::Label(
+                                    "Parse-Node".to_string(),
+                                    Box::new(Spanned::new(Pattern::Symbol(kinfo_sym), sp.clone())),
+                                ),
+                                sp.clone(),
+                            ),
+                            guard: None,
+                            body: Spanned::new(
+                                AST::Base(Base::match_expr(
+                                    ast_field(ast_sym(kinfo_sym, &sp), "rule", &sp),
+                                    rule_arms,
+                                )),
+                                sp.clone(),
+                            ),
+                        }],
+                    )),
+                    sp.clone(),
+                );
+                let rest_pat = Spanned::new(Pattern::Wildcard, sp.clone());
+                Spanned::new(
+                    AST::Base(Base::match_expr(
+                        ast_field(ast_sym(info_sym, &sp), "children", &sp),
+                        vec![
+                            MatchArm {
+                                pattern: Spanned::new(
+                                    Pattern::List {
+                                        head: vec![Spanned::new(
+                                            Pattern::Symbol(kid_sym),
+                                            sp.clone(),
+                                        )],
+                                        rest: Some(Box::new(rest_pat)),
+                                    },
+                                    sp.clone(),
+                                ),
+                                guard: None,
+                                body: dispatch_kid,
+                            },
+                            MatchArm {
+                                pattern: Spanned::new(Pattern::Wildcard, sp.clone()),
+                                guard: None,
+                                body: ast_err(
+                                    ast_str(
+                                        &format!("Proto rule `{}` matched without variant child", rname),
+                                        &sp,
+                                    ),
+                                    &sp,
+                                ),
+                            },
+                        ],
+                    )),
+                    sp.clone(),
+                )
+            } else if !has_user_act {
+                // Omitted non-proto rule defaults to returning `info.text :: String`.
+                ast_ok(ast_field(ast_sym(info_sym, &sp), "text", &sp), &sp)
+            } else {
+                // User-provided action: build typed `ctx` record using monadic `__grammar-typed-bind`
+                // chain for fallible `Result` extractions (subrules + `RuleCard::One` captures).
+                let mut steps: Vec<(SharedSymbol, Spanned<AST>)> = Vec::new();
+                let mut cap_record_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+                let mut sub_record_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+
+                // Captures: One -> bind(__grammar-typed-cap-one), ZeroOrOne -> map-get, Many -> cap-many.
+                for (c_idx, (cname, card)) in schema.captures.iter().enumerate() {
+                    if !is_valid_record_field_ident(cname) {
+                        continue;
+                    }
+                    match card {
+                        RuleCard::One => {
+                            let csym = self.intern_symbol(&format!(
+                                "__kikko_cap_{}_{}_{}",
+                                gen_id, r_idx, c_idx
+                            ));
+                            let call = ast_call(
+                                ast_call(
+                                    ast_sym(sym_cap_one, &sp),
+                                    ast_str(cname, &sp),
+                                    &sp,
+                                ),
+                                ast_field(ast_sym(info_sym, &sp), "captures", &sp),
+                                &sp,
+                            );
+                            steps.push((csym, call));
+                            cap_record_fields.push((cname.clone(), ast_sym(csym, &sp)));
+                        }
+                        RuleCard::ZeroOrOne => {
+                            let map_get_fn = Spanned::new(
+                                AST::Base(Base::Builtin(crate::common::Builtin::MapGet)),
+                                sp.clone(),
+                            );
+                            let call = ast_call(
+                                ast_call(map_get_fn, ast_str(cname, &sp), &sp),
+                                ast_field(ast_sym(info_sym, &sp), "captures", &sp),
+                                &sp,
+                            );
+                            cap_record_fields.push((cname.clone(), call));
+                        }
+                        RuleCard::Many => {
+                            let call = ast_call(
+                                ast_call(
+                                    ast_sym(sym_cap_many, &sp),
+                                    ast_str(cname, &sp),
+                                    &sp,
+                                ),
+                                ast_field(ast_sym(info_sym, &sp), "captures-all", &sp),
+                                &sp,
+                            );
+                            cap_record_fields.push((cname.clone(), call));
+                        }
+                    }
+                }
+
+                // Subrules & aliases: dispatch directly to target rule's typed reducer!
+                for (s_idx, (fname, (target_rule, card))) in schema.subrules.iter().enumerate() {
+                    if RESERVED_CTX_FIELDS.contains(&fname.as_str())
+                        || !is_valid_record_field_ident(fname)
+                    {
+                        continue;
+                    }
+                    let Some(&target_rsym) = red_syms.get(target_rule) else {
+                        continue;
+                    };
+                    let helper_sym = match card {
+                        RuleCard::One => sym_one,
+                        RuleCard::ZeroOrOne => sym_opt,
+                        RuleCard::Many => sym_many,
+                    };
+                    let alias_ast = if fname == target_rule {
+                        ast_none(&sp)
+                    } else {
+                        ast_some(ast_str(fname, &sp), &sp)
+                    };
+                    let ssym = self.intern_symbol(&format!(
+                        "__kikko_sub_{}_{}_{}",
+                        gen_id, r_idx, s_idx
+                    ));
+                    let call = ast_call(
+                        ast_call(
+                            ast_call(
+                                ast_call(
+                                    ast_sym(helper_sym, &sp),
+                                    ast_sym(target_rsym, &sp),
+                                    &sp,
+                                ),
+                                ast_str(target_rule, &sp),
+                                &sp,
+                            ),
+                            alias_ast,
+                            &sp,
+                        ),
+                        ast_field(ast_sym(info_sym, &sp), "children", &sp),
+                        &sp,
+                    );
+                    steps.push((ssym, call));
+                    sub_record_fields.push((fname.clone(), ast_sym(ssym, &sp)));
+                }
+
+                let mut ctx_fields: Vec<(String, Spanned<AST>)> = vec![
+                    ("rule".to_string(), ast_field(ast_sym(info_sym, &sp), "rule", &sp)),
+                    ("text".to_string(), ast_field(ast_sym(info_sym, &sp), "text", &sp)),
+                    ("start".to_string(), ast_field(ast_sym(info_sym, &sp), "start", &sp)),
+                    ("end".to_string(), ast_field(ast_sym(info_sym, &sp), "end", &sp)),
+                    (
+                        "children".to_string(),
+                        ast_field(ast_sym(info_sym, &sp), "children", &sp),
+                    ),
+                    (
+                        "captures".to_string(),
+                        Spanned::new(AST::Base(Base::Record(cap_record_fields)), sp.clone()),
+                    ),
+                ];
+                ctx_fields.extend(sub_record_fields);
+
+                let ctx_record = Spanned::new(AST::Base(Base::Record(ctx_fields)), sp.clone());
+                let asym = act_syms[rname];
+                let mut body = ast_ok(ast_call(ast_sym(asym, &sp), ctx_record, &sp), &sp);
+                for (bind_sym, step_expr) in steps.into_iter().rev() {
+                    let cont = ast_lam(bind_sym, body, &sp);
+                    body = ast_call(
+                        ast_call(ast_sym(sym_bind, &sp), step_expr, &sp),
+                        cont,
+                        &sp,
+                    );
+                }
+                body
+            };
+
+            let match_node = Spanned::new(
+                AST::Base(Base::match_expr(
+                    ast_sym(node_sym, &sp),
+                    vec![MatchArm {
+                        pattern: Spanned::new(
+                            Pattern::Label(
+                                "Parse-Node".to_string(),
+                                Box::new(Spanned::new(Pattern::Symbol(info_sym), sp.clone())),
+                            ),
+                            sp.clone(),
+                        ),
+                        guard: None,
+                        body: inner_body,
+                    }],
+                )),
+                sp.clone(),
+            );
+            let red_fn = ast_lam(node_sym, match_node, &sp);
+            stmts.push(Spanned::new(
+                AST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(rsym), sp.clone()),
+                    red_fn,
+                )),
+                sp.clone(),
+            ));
+        }
+
+        // 3. Export typed `{ parse = { ... }, reduce = { ... } }` record for all valid-ident rules.
+        let mut reduce_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+        let mut parse_fields: Vec<(String, Spanned<AST>)> = Vec::new();
+        for (r_idx, rname) in rule_names.iter().enumerate() {
+            if !is_valid_record_field_ident(rname) {
+                continue;
+            }
+            let rsym = red_syms[rname];
+            reduce_fields.push((rname.clone(), ast_sym(rsym, &sp)));
+
+            let in_sym = self.intern_symbol(&format!("__kikko_in_{}_{}", gen_id, r_idx));
+            let parse_body = ast_call(
+                ast_call(
+                    ast_call(
+                        ast_call(
+                            ast_sym(sym_parse, &sp),
+                            ast_sym(sym_grammar, &sp),
+                            &sp,
+                        ),
+                        ast_str(rname, &sp),
+                        &sp,
+                    ),
+                    ast_sym(rsym, &sp),
+                    &sp,
+                ),
+                ast_sym(in_sym, &sp),
+                &sp,
+            );
+            parse_fields.push((rname.clone(), ast_lam(in_sym, parse_body, &sp)));
+        }
+
+        let exported_record = Spanned::new(
+            AST::Base(Base::Record(vec![
+                (
+                    "reduce".to_string(),
+                    Spanned::new(AST::Base(Base::Record(reduce_fields)), sp.clone()),
+                ),
+                (
+                    "parse".to_string(),
+                    Spanned::new(AST::Base(Base::Record(parse_fields)), sp.clone()),
+                ),
+            ])),
+            sp.clone(),
+        );
+        stmts.push(exported_record);
+
+        let block_expr = Spanned::new(AST::Base(Base::Block(stmts)), full_span.clone());
+        let name_sym = self.intern_user_symbol(&actions_name, &actions_span)?;
+        let name_pat = Spanned::new(Pattern::Symbol(name_sym), actions_span);
+        Ok(Spanned::new(
+            AST::Base(Base::assign(name_pat, block_expr)),
+            full_span,
+        ))
     }
 
     /// Parses a static single-parameter trait declaration:
@@ -1647,4 +2216,15 @@ impl Parser {
         Ok(UseItems::Named(named))
     }
 
+}
+
+fn is_valid_record_field_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }

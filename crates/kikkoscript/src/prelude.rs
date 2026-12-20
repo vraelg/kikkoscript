@@ -685,9 +685,11 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
             &t.item,
             Token::Iden(id)
                 if id == "grammar"
+                    || id == "actions"
                     || id.starts_with("grammar-parse")
                     || id == "grammar-trace"
                     || id == "__grammar-group-made"
+                    || id.starts_with("__grammar-typed-")
         )
     });
     let uses_map_type = tokens.item.iter().any(|t| {
