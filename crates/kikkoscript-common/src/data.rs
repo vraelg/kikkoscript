@@ -2815,6 +2815,7 @@ impl Data {
             ),
             Str(&'a str, &'a str),
             Usize(usize, usize),
+            UpvalueSlices(&'a [crate::closure::Upvalue], &'a [crate::closure::Upvalue]),
         }
 
         let mut visits = 0usize;
@@ -2904,6 +2905,18 @@ impl Data {
                 }
                 CmpTask::Usize(a, b) => {
                     let ord = a.cmp(&b);
+                    if ord != Ordering::Equal {
+                        return Ok((ord, work));
+                    }
+                }
+                CmpTask::UpvalueSlices(ua, ub) => {
+                    work = work.saturating_add(ua.len().min(ub.len()));
+                    if let Some(limit) = max_work {
+                        if work > limit {
+                            return Err(());
+                        }
+                    }
+                    let ord = ua.cmp(ub);
                     if ord != Ordering::Equal {
                         return Ok((ord, work));
                     }
@@ -3134,16 +3147,40 @@ impl Data {
                             }
                         }
                         (Data::Lambda(a), Data::Lambda(b)) => {
-                            if Arc::ptr_eq(a, b) {
+                            let pa = Arc::as_ptr(a) as usize;
+                            let pb = Arc::as_ptr(b) as usize;
+                            if Arc::ptr_eq(a, b) || check_seen(visits, 9, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
-                                work = work.saturating_add(a.code.len().min(b.code.len()) / 32);
+                                work = work
+                                    .saturating_add(a.code.len().min(b.code.len()) / 32)
+                                    .saturating_add(a.captures.len().min(b.captures.len()));
                                 if let Some(limit) = max_work {
                                     if work > limit {
                                         return Err(());
                                     }
                                 }
-                                a.cmp(b)
+                                let head_ord = a
+                                    .decls
+                                    .cmp(&b.decls)
+                                    .then_with(|| a.arity.cmp(&b.arity))
+                                    .then_with(|| a.code.cmp(&b.code))
+                                    .then_with(|| a.captures.cmp(&b.captures));
+                                if head_ord != Ordering::Equal {
+                                    head_ord
+                                } else {
+                                    stack.push(CmpTask::Usize(
+                                        a.constants.len(),
+                                        b.constants.len(),
+                                    ));
+                                    if !a.constants.is_empty() && !b.constants.is_empty() {
+                                        stack.push(CmpTask::DataSlices(
+                                            &a.constants,
+                                            &b.constants,
+                                        ));
+                                    }
+                                    Ordering::Equal
+                                }
                             }
                         }
                         (Data::Closure(a), Data::Closure(b)) => {
@@ -3152,33 +3189,64 @@ impl Data {
                             if pa == pb || check_seen(visits, 8, pa, pb, 0)? {
                                 Ordering::Equal
                             } else {
-                                let lam_ord = if Arc::ptr_eq(&a.lambda, &b.lambda) {
+                                // LIFO order: push later fields first (`partial_args`, then
+                                // `captures`), then inspect `lambda` head + `lambda.constants`
+                                // iteratively under `max_work` and `seen_pairs`.
+                                stack.push(CmpTask::Usize(
+                                    a.partial_args.len(),
+                                    b.partial_args.len(),
+                                ));
+                                if !a.partial_args.is_empty() && !b.partial_args.is_empty() {
+                                    stack.push(CmpTask::DataSlices(
+                                        &a.partial_args,
+                                        &b.partial_args,
+                                    ));
+                                }
+                                stack.push(CmpTask::UpvalueSlices(&a.captures, &b.captures));
+
+                                let la = Arc::as_ptr(&a.lambda) as usize;
+                                let lb = Arc::as_ptr(&b.lambda) as usize;
+                                if Arc::ptr_eq(&a.lambda, &b.lambda)
+                                    || check_seen(visits, 9, la, lb, 0)?
+                                {
                                     Ordering::Equal
                                 } else {
                                     work = work
-                                        .saturating_add(a.lambda.code.len().min(b.lambda.code.len()) / 32);
+                                        .saturating_add(
+                                            a.lambda.code.len().min(b.lambda.code.len()) / 32,
+                                        )
+                                        .saturating_add(
+                                            a.lambda.captures.len().min(b.lambda.captures.len()),
+                                        );
                                     if let Some(limit) = max_work {
                                         if work > limit {
                                             return Err(());
                                         }
                                     }
-                                    a.lambda.cmp(&b.lambda)
-                                };
-                                let head_ord = lam_ord.then_with(|| a.captures.cmp(&b.captures));
-                                if head_ord != Ordering::Equal {
-                                    head_ord
-                                } else {
-                                    stack.push(CmpTask::Usize(
-                                        a.partial_args.len(),
-                                        b.partial_args.len(),
-                                    ));
-                                    if !a.partial_args.is_empty() && !b.partial_args.is_empty() {
-                                        stack.push(CmpTask::DataSlices(
-                                            &a.partial_args,
-                                            &b.partial_args,
+                                    let head_ord = a
+                                        .lambda
+                                        .decls
+                                        .cmp(&b.lambda.decls)
+                                        .then_with(|| a.lambda.arity.cmp(&b.lambda.arity))
+                                        .then_with(|| a.lambda.code.cmp(&b.lambda.code))
+                                        .then_with(|| a.lambda.captures.cmp(&b.lambda.captures));
+                                    if head_ord != Ordering::Equal {
+                                        head_ord
+                                    } else {
+                                        stack.push(CmpTask::Usize(
+                                            a.lambda.constants.len(),
+                                            b.lambda.constants.len(),
                                         ));
+                                        if !a.lambda.constants.is_empty()
+                                            && !b.lambda.constants.is_empty()
+                                        {
+                                            stack.push(CmpTask::DataSlices(
+                                                &a.lambda.constants,
+                                                &b.lambda.constants,
+                                            ));
+                                        }
+                                        Ordering::Equal
                                     }
-                                    Ordering::Equal
                                 }
                             }
                         }
@@ -3925,5 +3993,59 @@ mod tests {
             clo_data.key_structural_cost_bounded(100).is_err(),
             "tiny budget must reject 64 KiB Closure constant key"
         );
+    }
+
+    #[test]
+    fn h3_cmp_bounded_enforces_max_work_and_iterative_traversal_on_lambda_and_closure_constants() {
+        use crate::{closure::Closure, lambda::Lambda};
+
+        let mut lam_a = Lambda::empty();
+        lam_a.code = alloc::vec![0, 0, 0];
+        lam_a.constants.push(Data::string("a".repeat(64 * 1024)));
+
+        let mut lam_b = Lambda::empty();
+        lam_b.code = alloc::vec![0, 0, 0];
+        lam_b.constants.push(Data::string(alloc::format!("{}b", "a".repeat(64 * 1024 - 1))));
+
+        let da = Data::Lambda(Arc::new(lam_a.clone()));
+        let db = Data::Lambda(Arc::new(lam_b.clone()));
+        assert!(
+            Data::cmp_bounded_with_work(&da, &db, Some(64)).is_err(),
+            "Data::Lambda comparison must respect max_work on large constant pools"
+        );
+        let (ord, work) = Data::cmp_bounded_with_work(&da, &db, Some(10_000))
+            .expect("sufficient budget must complete Lambda comparison");
+        assert_eq!(ord, Ordering::Less);
+        assert!(work >= 2_000, "expected >= 2000 work units, got {}", work);
+
+        let ca = Data::Closure(Box::new(Closure::wrap(Arc::new(lam_a))));
+        let cb = Data::Closure(Box::new(Closure::wrap(Arc::new(lam_b))));
+        assert!(
+            Data::cmp_bounded_with_work(&ca, &cb, Some(64)).is_err(),
+            "Data::Closure comparison must respect max_work on lambda constant pools"
+        );
+        let (c_ord, c_work) = Data::cmp_bounded_with_work(&ca, &cb, Some(10_000))
+            .expect("sufficient budget must complete Closure comparison");
+        assert_eq!(c_ord, Ordering::Less);
+        assert!(c_work >= 2_000, "expected >= 2000 work units, got {}", c_work);
+
+        // Deeply nested Lambda constants (500 levels) must compare iteratively without stack overflow.
+        let mut nest_a = Data::Integer(1);
+        let mut nest_b = Data::Integer(2);
+        for _ in 0..500 {
+            let mut la = Lambda::empty();
+            la.constants.push(nest_a);
+            nest_a = Data::Lambda(Arc::new(la));
+            let mut lb = Lambda::empty();
+            lb.constants.push(nest_b);
+            nest_b = Data::Lambda(Arc::new(lb));
+        }
+        assert!(
+            Data::cmp_bounded_with_work(&nest_a, &nest_b, Some(100)).is_err(),
+            "deeply nested Lambda constants must hit max_work"
+        );
+        let (nest_ord, _) = Data::cmp_bounded_with_work(&nest_a, &nest_b, Some(50_000))
+            .expect("deeply nested Lambda constants must compare iteratively");
+        assert_eq!(nest_ord, Ordering::Less);
     }
 }

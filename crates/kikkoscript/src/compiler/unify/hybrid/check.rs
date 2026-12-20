@@ -1454,7 +1454,7 @@ impl Unifier {
                     let holds = if is_eq { s1 == s2 } else { s1 != s2 };
                     return Ok(Ty::singleton_bool(holds));
                 }
-                if matches!(Ty::intersection(vec![r_lt, r_rt]), Ty::Never) {
+                if !self.types_may_overlap(&r_lt, &r_rt) {
                     return Ok(Ty::singleton_bool(!is_eq));
                 }
                 Ok(Ty::Bool)
@@ -1515,7 +1515,10 @@ impl Unifier {
             let mut containing_indices: Vec<usize> = Vec::new();
             for (idx, (a_arg, _, _)) in arm_specs.iter().enumerate() {
                 let a_arg_res = self.resolve_ty(a_arg);
-                if matches!(Ty::subtract(&resolved_arg, &a_arg_res), Ty::Never) {
+                let fast_contained = !self.ty_contains_named_or_var(&resolved_arg)
+                    && !self.ty_contains_named_or_var(&a_arg_res)
+                    && matches!(Ty::subtract(&resolved_arg, &a_arg_res), Ty::Never);
+                if fast_contained {
                     containing_indices.push(idx);
                 } else {
                     let arm_mark = self.begin_trail();
@@ -1578,8 +1581,14 @@ impl Unifier {
                 .map(|(a, _, _)| self.resolve_ty(a))
                 .collect(),
         );
-        let uncovered = Ty::subtract(&resolved_arg, &total_domain);
-        if !matches!(uncovered, Ty::Never) {
+        let safe_raw_sub = !self.ty_contains_named_or_var(&resolved_arg)
+            && !self.ty_contains_named_or_var(&total_domain);
+        let uncovered = if safe_raw_sub {
+            Ty::subtract(&resolved_arg, &total_domain)
+        } else {
+            resolved_arg.clone()
+        };
+        if !safe_raw_sub || !matches!(uncovered, Ty::Never) {
             let mark = self.begin_trail();
             let covered_by_subtype = self
                 .check_subtype(&resolved_arg, &total_domain, arg_span)
@@ -1607,11 +1616,7 @@ impl Unifier {
         let mut overlap_rets: Vec<Ty> = Vec::new();
         for (a_arg, a_ret, a_eff) in &arm_specs {
             let a_arg_res = self.resolve_ty(a_arg);
-            let disjoint = matches!(
-                Ty::intersection(vec![resolved_arg.clone(), a_arg_res]),
-                Ty::Never
-            );
-            if !disjoint {
+            if self.types_may_overlap(&resolved_arg, &a_arg_res) {
                 self.check_effect_subtype(a_eff, call_eff, call_span)?;
                 overlap_rets.push(self.resolve_ty(a_ret));
             }

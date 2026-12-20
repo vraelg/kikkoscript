@@ -123,7 +123,7 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline (including `Exec-Interactive`) with concurrent deadlock-free 3-pipe streaming |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Default policy (`Clear`) rejects guest env overrides; `with_exec_env_allowlist` grants allowlisted guest env keys while blocking forbidden loader/interpreter vars |
-| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with 3-way `ParSafetyCheck` (shallow primitive-container fast-skip + accurate `"Resource"` error on oversized compound graphs) and shared atomic step/memory budgets |
+| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with 4-way `ParSafetyCheck` (`Clean`, `SharedMutOrCont`, `InputTooDeep`, `BudgetExceeded`) and shared atomic step/memory budgets |
 | `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
 
 ## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v2), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
@@ -153,7 +153,7 @@ let outputs: Vec<i64> = host.par_call(&func, inputs).unwrap();
 let outputs2: Vec<i64> = host.par_call_with_threads(&func, vec![5, 6], 2).unwrap();
 ```
 
-Both `Host::par_call` and `Host::with_par` validate callbacks and payloads with a 3-way `ParSafetyCheck` (`Clean`, `SharedMutOrCont`, `InputTooDeep`): shallow primitive-only lists/tuples/records/maps/sets fast-skip without exhausting the graph-walk node cap, shared `mut` captures (including `Opcode::TakeCap` sites) and continuations are rejected, and oversized compound graphs report a clean `"Resource"` error.
+Both `Host::par_call` and `Host::with_par` validate callbacks and payloads with a 4-way `ParSafetyCheck` (`Clean`, `SharedMutOrCont`, `InputTooDeep`, `BudgetExceeded`): shallow primitive-only lists/tuples/records/maps/sets fast-skip without exhausting the graph-walk node cap while metering scan work against `step_budget`, shared `mut` captures (including `Opcode::TakeCap` sites) and continuations are rejected, oversized compound graphs report a clean `"Resource"` error (`InputTooDeep`), and exhausted safety-scan step budgets report a clean `"Budget"` error (`BudgetExceeded`).
 
 Record every host effect yielded during execution (snapshotting mutable closure upvalues in both `EffectEvent.payload` and `EffectEvent.response`) into an `EffectTrace` and deterministically replay the script offline without touching real IO, network, or clocks. Typed and bytecode/call variants (`eval_source_recorded_as`, `eval_str_recorded_as`, `run_bytecode_recorded[_as]`, `call_fn_recorded[_as]`, `call_method_recorded[_as]` paired with `replay_source_as`, `replay_str_as`, `replay_bytecode[_as]`, `replay_call_fn[_as]`, `replay_call_method[_as]`) enforce the same `expected_globals` and prelude validation as `run_bytecode`:
 

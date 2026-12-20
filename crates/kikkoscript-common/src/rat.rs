@@ -328,6 +328,27 @@ impl Rat {
         Ok(Some(Rat { num, den }))
     }
 
+    /// Exact truncating-toward-zero remainder `self - trunc(self / rhs) * rhs`.
+    /// Nonzero remainders match the sign of `self`, consistent with `Int` and
+    /// `Float` `%`.
+    pub fn checked_rem(self, rhs: Self) -> Result<Option<Self>, &'static str> {
+        if rhs.num == 0 {
+            return Err("Division by zero in Rat remainder");
+        }
+        let Some(quot) = self.checked_div(rhs)? else {
+            return Ok(None);
+        };
+        let q_mag = quot.num.unsigned_abs() / quot.den;
+        let Some(q_int) = signed_from_mag(q_mag, quot.num < 0) else {
+            return Ok(None);
+        };
+        let q_rat = Rat { num: q_int, den: 1 };
+        let Some(prod) = q_rat.checked_mul(rhs) else {
+            return Ok(None);
+        };
+        Ok(self.checked_sub(prod))
+    }
+
     /// Exact Euclidean remainder `self - floor(self / |rhs|) * |rhs|`,
     /// guaranteed to satisfy `0 <= rem < |rhs|`.
     pub fn checked_rem_euclid(self, rhs: Self) -> Result<Option<Self>, &'static str> {

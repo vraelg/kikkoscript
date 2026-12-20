@@ -436,6 +436,9 @@ impl Fiber {
             Builtin::StrDisplayWidth => {
                 let s = expect_str_ref(span, &arg, "str-display-width")?;
                 self.charge_work_steps(s.len())?;
+                if s.as_bytes().contains(&0x1B) {
+                    self.charge_bytes(s.len())?;
+                }
                 Ok(Data::Integer(
                     crate::common::unicode::grapheme::display_width(s) as i64,
                 ))
@@ -450,6 +453,24 @@ impl Fiber {
                     match hay.find(needle) {
                         Some(b_idx) => Ok(Data::label("Some", Data::Integer(b_idx as i64))),
                         None => Ok(Data::label("None", Data::Unit)),
+                    }
+                } else if self.remaining_step_budget().is_some() {
+                    let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                    let mut budget = init_budget;
+                    let res = crate::common::unicode::grapheme::grapheme_index_of_budgeted(
+                        hay,
+                        needle,
+                        &mut budget,
+                    );
+                    self.commit_op_step_budget(init_budget, budget);
+                    match res {
+                        Ok(Some(g_idx)) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
+                        Ok(None) => Ok(Data::label("None", Data::Unit)),
+                        Err(_) => Err(Trace::error(
+                            "Budget",
+                            "`str-index-of` exceeded VM step budget",
+                            vec![span.clone()],
+                        )),
                     }
                 } else {
                     match crate::common::unicode::grapheme::grapheme_index_of(hay, needle) {
@@ -802,7 +823,7 @@ impl Fiber {
     ) -> Trace {
         match err {
             crate::common::unicode::norm::NormError::StepBudgetExceeded => Trace::error(
-                "Resource",
+                "Budget",
                 &format!("`{}` exceeded VM step budget", op_name),
                 vec![span.clone()],
             ),

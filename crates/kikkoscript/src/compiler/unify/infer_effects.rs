@@ -96,9 +96,15 @@ impl Unifier {
 
         let resolved_scrut = self.resolve_ty_for_exhaust(&scrut_ty);
         let sv_ctors = self.struct_variant_ctor_names();
-        exhaust::check_match(arms, &resolved_scrut, span, &sv_ctors, &mut |name, args| {
-            self.resolve_adt_ctors_for_exhaust(name, args)
-        })?;
+        let rec_qnames = self.nominal_record_qnames();
+        exhaust::check_match(
+            arms,
+            &resolved_scrut,
+            span,
+            &sv_ctors,
+            &rec_qnames,
+            &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
+        )?;
 
         Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
     }
@@ -590,6 +596,7 @@ impl Unifier {
                     &pat.item,
                     Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _)
                 ) {
+                    self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
                     if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item) {
                         if matched.is_empty() {
                             return Err(Syntax::error(
@@ -629,7 +636,7 @@ impl Unifier {
                         Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
                     ) {
                         let res_exp = self.resolve_ty(expected);
-                        if !matches!(Ty::intersection(vec![res_exp.clone(), ex.clone()]), Ty::Never) {
+                        if self.ty_exact_lit_outcome(&res_exp, &ex).0 {
                             return Ok(());
                         }
                         return Err(Syntax::error(

@@ -1,0 +1,19 @@
+@pub { sub-a, get-a }
+priv = 10
+sub-a = mod do
+    @pub { val }
+    secret = 3
+    val = secret + priv
+end
+get-a = () -> sub-a.val
+@pub { sub-b, get-b }
+priv = 20
+sub-b = mod do
+    @pub { val }
+    secret = 5
+    val = secret + priv
+end
+get-b = () -> sub-b.val
+use a.{ get-a }
+use b.{ get-b }
+(get-a (), get-b ())

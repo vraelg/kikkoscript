@@ -1,0 +1,6 @@
+@pub { double-it, visible-val }
+secret-double = x -> x * 2
+visible-val = 10
+macro double-it = [x] -> quote (secret-double $x)
+use a.{ double-it, visible-val }
+(double-it 21) + visible-val

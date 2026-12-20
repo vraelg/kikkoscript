@@ -842,6 +842,189 @@ pub fn next_grapheme_end(s: &str, pos: usize) -> Option<usize> {
     Some(pos + cluster.len())
 }
 
+/// Outcome of stepping one UAX #29 Extended Grapheme Cluster with an optional
+/// early-abort upper bound and step budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphemeStep {
+    /// Exact byte offset immediately after the cluster starting at `pos`.
+    End(usize),
+    /// The cluster continues strictly past the requested `stop_after` offset,
+    /// proving `stop_after` is not a UAX #29 grapheme cluster boundary.
+    CrossedLimit,
+    /// `pos` is at or past `s.len()`.
+    Eof,
+}
+
+#[inline]
+fn debit_grapheme_bytes(
+    fwd_bytes: &mut usize,
+    add: usize,
+    step_budget: &mut Option<&mut usize>,
+) -> Result<(), GraphemeBudgetExceeded> {
+    *fwd_bytes = fwd_bytes.saturating_add(add);
+    if *fwd_bytes >= 64 {
+        let steps = *fwd_bytes / 64;
+        *fwd_bytes %= 64;
+        if let Some(budget) = step_budget.as_deref_mut() {
+            if *budget < steps {
+                *budget = 0;
+                return Err(GraphemeBudgetExceeded);
+            }
+            *budget -= steps;
+        }
+    }
+    Ok(())
+}
+
+fn next_grapheme_end_up_to_opt_budgeted(
+    s: &str,
+    pos: usize,
+    stop_after: Option<usize>,
+    fwd_bytes: &mut usize,
+    step_budget: &mut Option<&mut usize>,
+) -> Result<GraphemeStep, GraphemeBudgetExceeded> {
+    let Some(rest) = s.get(pos..) else {
+        return Ok(GraphemeStep::Eof);
+    };
+    let mut iter = rest.char_indices();
+    let Some((_, first_char)) = iter.next() else {
+        return Ok(GraphemeStep::Eof);
+    };
+    debit_grapheme_bytes(fwd_bytes, first_char.len_utf8(), step_budget)?;
+
+    let mut prev_gcb = classify_gcb(first_char);
+    let mut ri_odd = prev_gcb == Gcb::RegionalIndicator;
+    let mut gb11_state: u8 = if is_extended_pictographic(first_char) {
+        1
+    } else {
+        0
+    };
+    let mut gb9c_state: u8 = if classify_incb(first_char, prev_gcb) == Incb::Consonant {
+        1
+    } else {
+        0
+    };
+
+    for (rel_idx, c) in iter {
+        let cur_gcb = classify_gcb(c);
+        let cur_ext_pic = is_extended_pictographic(c);
+        let cur_incb = classify_incb(c, cur_gcb);
+
+        let should_break = match (prev_gcb, cur_gcb) {
+            (Gcb::Cr, Gcb::Lf) => false,
+            (Gcb::Control | Gcb::Cr | Gcb::Lf, _) => true,
+            (_, Gcb::Control | Gcb::Cr | Gcb::Lf) => true,
+            (Gcb::L, Gcb::L | Gcb::V | Gcb::Lv | Gcb::Lvt) => false,
+            (Gcb::Lv | Gcb::V, Gcb::V | Gcb::T) => false,
+            (Gcb::Lvt | Gcb::T, Gcb::T) => false,
+            (_, Gcb::Extend | Gcb::Zwj) => false,
+            (_, Gcb::SpacingMark) => false,
+            (Gcb::Prepend, _) => false,
+            _ if gb9c_state == 2 && cur_incb == Incb::Consonant => false,
+            _ if gb11_state == 2 && cur_ext_pic => false,
+            (Gcb::RegionalIndicator, Gcb::RegionalIndicator) if ri_odd => false,
+            _ => true,
+        };
+
+        if should_break {
+            return Ok(GraphemeStep::End(pos + rel_idx));
+        }
+
+        debit_grapheme_bytes(fwd_bytes, c.len_utf8(), step_budget)?;
+        if let Some(limit) = stop_after {
+            if pos + rel_idx >= limit {
+                return Ok(GraphemeStep::CrossedLimit);
+            }
+        }
+
+        if cur_gcb == Gcb::RegionalIndicator {
+            ri_odd = !ri_odd;
+        } else {
+            ri_odd = false;
+        }
+
+        gb11_state = match gb11_state {
+            1 => match cur_gcb {
+                Gcb::Extend => 1,
+                Gcb::Zwj => 2,
+                _ if cur_ext_pic => 1,
+                _ => 0,
+            },
+            2 => {
+                if cur_ext_pic {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => {
+                if cur_ext_pic {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+
+        gb9c_state = match (gb9c_state, cur_incb) {
+            (_, Incb::Consonant) => 1,
+            (1 | 2, Incb::Linker) => 2,
+            (1, Incb::Extend) => 1,
+            (2, Incb::Extend) => 2,
+            _ => 0,
+        };
+
+        prev_gcb = cur_gcb;
+    }
+
+    Ok(GraphemeStep::End(s.len()))
+}
+
+/// Steps one UAX #29 Extended Grapheme Cluster from `pos`, ticking `step_budget`
+/// once per 64 bytes accumulated in `fwd_bytes` (including inside a single huge
+/// Zalgo cluster), and aborting early with [`GraphemeStep::CrossedLimit`] as
+/// soon as the cluster crosses strictly past `stop_after`.
+pub fn next_grapheme_end_up_to_budgeted(
+    s: &str,
+    pos: usize,
+    stop_after: Option<usize>,
+    fwd_bytes: &mut usize,
+    step_budget: &mut usize,
+) -> Result<GraphemeStep, GraphemeBudgetExceeded> {
+    let mut opt = Some(step_budget);
+    next_grapheme_end_up_to_opt_budgeted(s, pos, stop_after, fwd_bytes, &mut opt)
+}
+
+/// Steps one UAX #29 Extended Grapheme Cluster from `pos`, ticking `step_budget`
+/// once per 64 bytes accumulated in `fwd_bytes`.
+pub fn next_grapheme_end_budgeted(
+    s: &str,
+    pos: usize,
+    fwd_bytes: &mut usize,
+    step_budget: &mut usize,
+) -> Result<Option<usize>, GraphemeBudgetExceeded> {
+    match next_grapheme_end_up_to_budgeted(s, pos, None, fwd_bytes, step_budget)? {
+        GraphemeStep::End(end) => Ok(Some(end)),
+        GraphemeStep::CrossedLimit | GraphemeStep::Eof => Ok(None),
+    }
+}
+
+/// Returns `true` when UAX #29 rules GB3–GB13 unconditionally guarantee a
+/// grapheme cluster break between `prev` and `cur` regardless of any earlier
+/// prefix context.
+#[inline]
+pub fn is_guaranteed_grapheme_break(prev: char, cur: char) -> bool {
+    let cur_gcb = classify_gcb(cur);
+    if cur_gcb == Gcb::Other
+        && !is_extended_pictographic(cur)
+        && classify_incb(cur, cur_gcb) == Incb::None
+    {
+        return classify_gcb(prev) != Gcb::Prepend;
+    }
+    matches!(cur_gcb, Gcb::Cr | Gcb::Control)
+        || (cur_gcb == Gcb::Lf && classify_gcb(prev) != Gcb::Cr)
+}
+
 impl<'a> Iterator for GraphemeIndices<'a> {
     type Item = (usize, &'a str);
 
@@ -1008,43 +1191,291 @@ pub fn grapheme_slice_bytes(s: &str, start: usize, end: usize) -> (usize, usize)
 /// Extended Grapheme Cluster boundaries, returning its 0-based grapheme index.
 ///
 /// On flat ASCII (`< 0x80` and no `\r`), delegates directly to Rust's SIMD
-/// `str::find`. On non-ASCII or CRLF inputs, never splits an extended grapheme
-/// cluster (for example, searching `"e"` inside `"e\u{0301}"` returns `None`).
+/// `str::find`. On non-ASCII or CRLF inputs, uses `str::find` with persistent
+/// monotonic `GraphemeIndices` cursors so start and end cluster boundaries are
+/// verified without quadratic rescanning (for example, searching `"e"` inside
+/// `"e\u{0301}"` returns `None`).
 pub fn grapheme_index_of(hay: &str, needle: &str) -> Option<usize> {
+    grapheme_index_of_inner(hay, needle, None).expect("unbounded search cannot hit step budget")
+}
+
+/// Error returned when a budgeted grapheme search exhausts its step budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphemeBudgetExceeded;
+
+impl core::fmt::Display for GraphemeBudgetExceeded {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("grapheme search step budget exceeded")
+    }
+}
+
+/// Same as [`grapheme_index_of`], charging `step_budget` (1 step per 64 bytes
+/// scanned) on repeated unaligned candidates so adversarial periodic inputs
+/// cannot bypass VM step budgets.
+pub fn grapheme_index_of_budgeted(
+    hay: &str,
+    needle: &str,
+    step_budget: &mut usize,
+) -> Result<Option<usize>, GraphemeBudgetExceeded> {
+    grapheme_index_of_inner(hay, needle, Some(step_budget))
+}
+
+/// Computes `(ms, p)` where `ms` is the start index of the lexicographically
+/// maximal suffix of `needle` (under `>` when `reverse == false`, or `<` when
+/// `reverse == true`) and `p` is the minimal period of `needle[ms..]`.
+fn two_way_maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
+    let mut ms: usize = usize::MAX;
+    let mut j: usize = 0;
+    let mut k: usize = 1;
+    let mut p: usize = 1;
+    while j + k < needle.len() {
+        let a = needle[j + k];
+        let b = needle[ms.wrapping_add(k)];
+        let lt = if reverse { a > b } else { a < b };
+        if lt {
+            j += k;
+            k = 1;
+            p = j.wrapping_sub(ms);
+        } else if a == b {
+            if k != p {
+                k += 1;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j;
+            j = ms.wrapping_add(1);
+            k = 1;
+            p = 1;
+        }
+    }
+    (ms.wrapping_add(1), p)
+}
+
+/// Persistent O(1)-extra-space Crochemore-Perrin Two-Way overlapping substring
+/// matcher preserving `(crit_pos, period, memory)` state across rejected
+/// grapheme-boundary candidates for guaranteed O(hay.len() + needle.len())
+/// byte comparisons on all inputs (including periodic and Zalgo strings).
+struct TwoWaySearcher<'a> {
+    needle: &'a [u8],
+    crit_pos: usize,
+    period: usize,
+    is_periodic: bool,
+    pos: usize,
+    memory: usize,
+}
+
+impl<'a> TwoWaySearcher<'a> {
+    fn new(needle: &'a [u8]) -> Self {
+        debug_assert!(!needle.is_empty());
+        let (ms1, p1) = two_way_maximal_suffix(needle, false);
+        let (ms2, p2) = two_way_maximal_suffix(needle, true);
+        let (crit_pos, p) = if ms1 >= ms2 { (ms1, p1) } else { (ms2, p2) };
+        let m = needle.len();
+        let overlap = crit_pos.min(m.saturating_sub(p));
+        let is_periodic = p <= m && needle[..overlap] == needle[p..p + overlap];
+        let period = if is_periodic {
+            p
+        } else {
+            crit_pos.max(m - crit_pos) + 1
+        };
+        Self {
+            needle,
+            crit_pos,
+            period,
+            is_periodic,
+            pos: 0,
+            memory: 0,
+        }
+    }
+
+    /// Advances the search position toward `min_pos` while preserving the
+    /// amortized O(hay.len() + needle.len()) comparison bound.
+    fn advance_to(&mut self, min_pos: usize) {
+        if min_pos <= self.pos {
+            return;
+        }
+        let delta = min_pos - self.pos;
+        if self.is_periodic && delta % self.period == 0 && delta <= self.memory {
+            self.pos = min_pos;
+            self.memory -= delta;
+        } else if delta >= self.needle.len() {
+            self.pos = min_pos;
+            self.memory = 0;
+        }
+    }
+
+    fn next_match_budgeted(
+        &mut self,
+        hay: &[u8],
+        scanned_bytes: &mut usize,
+        step_budget: &mut Option<&mut usize>,
+    ) -> Result<Option<usize>, GraphemeBudgetExceeded> {
+        let m = self.needle.len();
+        while self.pos + m <= hay.len() {
+            let start_i = if self.is_periodic {
+                self.crit_pos.max(self.memory)
+            } else {
+                self.crit_pos
+            };
+            let mut i = start_i;
+            while i < m && self.needle[i] == hay[self.pos + i] {
+                i += 1;
+            }
+            debit_grapheme_bytes(
+                scanned_bytes,
+                i.saturating_sub(start_i).saturating_add(1),
+                step_budget,
+            )?;
+            if i < m {
+                self.pos += i - self.crit_pos + 1;
+                self.memory = 0;
+                continue;
+            }
+            let stop_j = if self.is_periodic { self.memory } else { 0 };
+            let mut j = self.crit_pos;
+            while j > stop_j && self.needle[j - 1] == hay[self.pos + j - 1] {
+                j -= 1;
+            }
+            debit_grapheme_bytes(
+                scanned_bytes,
+                self.crit_pos.saturating_sub(j).saturating_add(1),
+                step_budget,
+            )?;
+            if j <= stop_j {
+                let matched_at = self.pos;
+                self.pos += self.period;
+                self.memory = if self.is_periodic {
+                    m.saturating_sub(self.period)
+                } else {
+                    0
+                };
+                return Ok(Some(matched_at));
+            }
+            self.pos += self.period;
+            self.memory = 0;
+        }
+        Ok(None)
+    }
+}
+
+fn is_flat_ascii_budgeted(
+    s: &str,
+    scanned_bytes: &mut usize,
+    step_budget: &mut Option<&mut usize>,
+) -> Result<bool, GraphemeBudgetExceeded> {
+    if step_budget.is_none() {
+        return Ok(is_flat_ascii(s));
+    }
+    for chunk in s.as_bytes().chunks(64) {
+        debit_grapheme_bytes(scanned_bytes, chunk.len(), step_budget)?;
+        if !chunk.iter().all(|&b| b < 0x80 && b != b'\r') {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn grapheme_index_of_inner(
+    hay: &str,
+    needle: &str,
+    mut step_budget: Option<&mut usize>,
+) -> Result<Option<usize>, GraphemeBudgetExceeded> {
     if needle.is_empty() {
-        return Some(0);
+        return Ok(Some(0));
     }
     if needle.len() > hay.len() {
-        return None;
+        return Ok(None);
     }
-    if is_flat_ascii(hay) && is_flat_ascii(needle) {
-        return hay.find(needle);
+    let mut scanned_bytes = 0usize;
+    if is_flat_ascii_budgeted(hay, &mut scanned_bytes, &mut step_budget)?
+        && is_flat_ascii_budgeted(needle, &mut scanned_bytes, &mut step_budget)?
+    {
+        return Ok(hay.find(needle));
     }
-    // Check grapheme-aligned start and end boundaries.
-    let mut cur_gi = 0usize;
-    let mut iter = GraphemeIndices::new(hay).peekable();
-    while let Some((off, g)) = iter.next() {
-        let rest = &hay[off..];
-        if rest.starts_with(needle) {
-            let match_end = off + needle.len();
-            // Confirm `match_end` also lands on a UAX #29 grapheme boundary in `hay`.
-            if match_end == hay.len() || match_end == off + g.len() {
-                return Some(cur_gi);
-            }
-            let mut probe = iter.clone();
-            for (next_off, next_g) in probe.by_ref() {
-                let end_off = next_off + next_g.len();
-                if end_off == match_end {
-                    return Some(cur_gi);
+
+    debit_grapheme_bytes(
+        &mut scanned_bytes,
+        needle.len().saturating_mul(2),
+        &mut step_budget,
+    )?;
+    let mut searcher = TwoWaySearcher::new(needle.as_bytes());
+
+    let mut start_pos = 0usize;
+    let mut start_gi = 0usize;
+    let mut end_pos = 0usize;
+    let mut min_start = 0usize;
+
+    while let Some(match_start) =
+        searcher.next_match_budgeted(hay.as_bytes(), &mut scanned_bytes, &mut step_budget)?
+    {
+        if match_start < min_start {
+            continue;
+        }
+        let match_end = match_start + needle.len();
+
+        while start_pos < match_start {
+            match next_grapheme_end_up_to_opt_budgeted(
+                hay,
+                start_pos,
+                None,
+                &mut scanned_bytes,
+                &mut step_budget,
+            )? {
+                GraphemeStep::End(next) => {
+                    start_pos = next;
+                    start_gi += 1;
                 }
-                if end_off > match_end {
-                    break;
-                }
+                GraphemeStep::CrossedLimit | GraphemeStep::Eof => return Ok(None),
             }
         }
-        cur_gi += 1;
+        if start_pos == match_start {
+            let end_aligned = if match_end == hay.len() {
+                true
+            } else {
+                if end_pos < start_pos {
+                    end_pos = start_pos;
+                }
+                while end_pos < match_end {
+                    match next_grapheme_end_up_to_opt_budgeted(
+                        hay,
+                        end_pos,
+                        None,
+                        &mut scanned_bytes,
+                        &mut step_budget,
+                    )? {
+                        GraphemeStep::End(next) => end_pos = next,
+                        GraphemeStep::CrossedLimit | GraphemeStep::Eof => break,
+                    }
+                }
+                end_pos == match_end
+            };
+            if end_aligned {
+                return Ok(Some(start_gi));
+            }
+            match next_grapheme_end_up_to_opt_budgeted(
+                hay,
+                start_pos,
+                None,
+                &mut scanned_bytes,
+                &mut step_budget,
+            )? {
+                GraphemeStep::End(next) => {
+                    start_pos = next;
+                    start_gi += 1;
+                }
+                GraphemeStep::CrossedLimit | GraphemeStep::Eof => return Ok(None),
+            }
+        }
+
+        if start_pos >= hay.len() {
+            return Ok(None);
+        }
+        min_start = start_pos;
+        searcher.advance_to(min_start);
     }
-    None
+    Ok(None)
 }
 
 /// Returns the `idx`-th UAX #29 Extended Grapheme Cluster in `s`.
@@ -1081,9 +1512,15 @@ const WIDE_RANGES: &[(u32, u32)] = &[
 /// grapheme clusters, accounting for ANSI control stripping, zero-width
 /// combining marks, East Asian Wide/Fullwidth characters, and wide Emoji.
 pub fn display_width(s: &str) -> usize {
-    let clean = scrub_ansi(s);
+    let scrubbed;
+    let clean: &str = if s.as_bytes().contains(&0x1B) {
+        scrubbed = scrub_ansi(s);
+        &scrubbed
+    } else {
+        s
+    };
     let mut total = 0usize;
-    for (_, cluster) in GraphemeIndices::new(&clean) {
+    for (_, cluster) in GraphemeIndices::new(clean) {
         let mut chars = cluster.chars();
         let Some(first) = chars.next() else {
             continue;
@@ -1129,10 +1566,14 @@ pub fn fold_case_unicode(s: &str) -> String {
     out
 }
 
-/// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC
-/// terminal escape sequences from `s`.
+/// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and 2-byte ASCII ESC
+/// terminal escape sequences from `s`, preserving UTF-8 char boundaries cleanly
+/// even when ESC is followed by multi-byte non-ASCII characters.
 pub fn scrub_ansi(s: &str) -> String {
     let bytes = s.as_bytes();
+    if !bytes.contains(&0x1B) {
+        return String::from(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     let mut chunk_start = 0usize;
@@ -1169,9 +1610,13 @@ pub fn scrub_ansi(s: &str) -> String {
                             i += 1;
                         }
                     }
-                    _ => {
-                        // 2-byte ESC sequence
+                    0x20..=0x7E => {
+                        // 2-byte printable ASCII ESC sequence (e.g. `ESC c`, `ESC M`).
                         i += 1;
+                    }
+                    _ => {
+                        // Non-ASCII or control byte immediately after ESC: consume only
+                        // the ESC byte itself so `i` stays on a valid UTF-8 boundary.
                     }
                 }
             }
@@ -1188,7 +1633,7 @@ pub fn scrub_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
+    use alloc::{string::String, vec};
 
     use super::{
         display_width, fold_case_unicode, grapheme_at, grapheme_len, grapheme_slice,
@@ -1254,5 +1699,239 @@ mod tests {
         assert_eq!(fold_case_unicode("\u{1E96}\u{1F82}\u{1FB7}"), "h\u{0331}\u{1F02}\u{03B9}\u{03B1}\u{0342}\u{03B9}");
         assert_eq!(fold_case_unicode("\u{13A0}\u{AB70}\u{13FD}"), "\u{13A0}\u{13A0}\u{13F5}");
         assert_eq!(fold_case_unicode("\u{1C80}"), "\u{0432}");
+    }
+
+    #[test]
+    fn h1_scrub_ansi_non_ascii_boundaries_and_m2_linear_grapheme_index_of() {
+        use super::grapheme_index_of;
+
+        // H1: ESC followed by multi-byte UTF-8 or stacked ESC never panics on char boundaries.
+        assert_eq!(scrub_ansi("\x1Bé"), "é");
+        assert_eq!(display_width("\x1Bé"), 1);
+        assert_eq!(scrub_ansi("\x1B🎉\x1B[31mhi"), "🎉hi");
+        assert_eq!(display_width("\x1B🎉\x1B[31mhi"), 4);
+        assert_eq!(scrub_ansi("\x1B\x1B[31mhi"), "hi");
+        assert_eq!(scrub_ansi("\x1B\x00a"), "\x00a");
+        assert_eq!(scrub_ansi("\x1B"), "");
+        assert_eq!(scrub_ansi("plain text"), "plain text");
+
+        // M2: grapheme boundary edge cases + non-quadratic scan on non-ASCII prefix.
+        assert_eq!(grapheme_index_of("e\u{0301}", "e"), None);
+        assert_eq!(grapheme_index_of("e\u{0301}e", "e"), Some(1));
+        assert_eq!(grapheme_index_of("\r\n", "\r"), None);
+        assert_eq!(grapheme_index_of("\r\n", "\n"), None);
+        assert_eq!(grapheme_index_of("\r\n\r", "\r"), Some(1));
+        assert_eq!(grapheme_index_of("a\u{0301}b\u{0301}cd", "cd"), Some(2));
+
+        let mut hay = String::from("é");
+        hay.push_str(&"a".repeat(50_000));
+        let mut needle = "a".repeat(25_000);
+        needle.push('b');
+        assert_eq!(grapheme_index_of(&hay, &needle), None);
+    }
+
+    #[test]
+    fn r2_h3_h4_two_way_grapheme_index_of_and_budgeted_cluster_stepping() {
+        use alloc::vec::Vec;
+        use super::{
+            grapheme_index_of, grapheme_index_of_budgeted, next_grapheme_end_budgeted,
+            next_grapheme_end_up_to_budgeted, GraphemeBudgetExceeded, GraphemeIndices,
+            GraphemeStep, TwoWaySearcher,
+        };
+
+        // R2-H3: `next_grapheme_end_up_to_budgeted` stops in O(1) as soon as a
+        // huge Zalgo cluster crosses past `stop_after`, while unbounded stepping
+        // charges 1 step per 64 bytes inside the single cluster.
+        let mut zalgo = String::from("a");
+        for _ in 0..50_000 {
+            zalgo.push('\u{0301}');
+        }
+        let mut fwd = 0usize;
+        let mut small_budget = 10usize;
+        let step_early =
+            next_grapheme_end_up_to_budgeted(&zalgo, 0, Some(1), &mut fwd, &mut small_budget)
+                .expect("early-stop must not exhaust budget");
+        assert_eq!(step_early, GraphemeStep::CrossedLimit);
+        assert_eq!(small_budget, 10);
+
+        let mut fwd2 = 0usize;
+        let mut tiny_budget = 20usize;
+        let err = next_grapheme_end_budgeted(&zalgo, 0, &mut fwd2, &mut tiny_budget)
+            .expect_err("50k Zalgo cluster must debit 1 step per 64 bytes");
+        assert_eq!(err, GraphemeBudgetExceeded);
+        assert_eq!(tiny_budget, 0);
+
+        // R2-H4: Zalgo (`"a" + "\u{0301}".repeat(50_000)` / `"\u{0301}".repeat(25_000)`)
+        // finishes in linear O(N) steps without quadratic backtracking.
+        let zalgo_needle = "\u{0301}".repeat(25_000);
+        let mut z_budget = 10_000usize;
+        assert_eq!(
+            grapheme_index_of_budgeted(&zalgo, &zalgo_needle, &mut z_budget),
+            Ok(None)
+        );
+        assert!(z_budget > 0);
+
+        // R2-H4: Periodic combining (`"a\u{0301}".repeat(25_000)` / `"a\u{0301}".repeat(12_500) + "a"`)
+        // finishes in strictly linear O(N) steps via persistent Two-Way state.
+        let periodic_hay = "a\u{0301}".repeat(25_000);
+        let mut periodic_needle = "a\u{0301}".repeat(12_500);
+        periodic_needle.push('a');
+        let mut p_budget = 15_000usize;
+        assert_eq!(
+            grapheme_index_of_budgeted(&periodic_hay, &periodic_needle, &mut p_budget),
+            Ok(None)
+        );
+        assert!(p_budget > 0);
+
+        // R2-H4: Regional Indicator pairs: cluster width is 8 bytes while byte period
+        // is 4 bytes; must stay O(N) on both non-matching even hay and matching odd hay.
+        let ri_hay_even = "\u{1F1E6}".repeat(10_000);
+        let ri_needle = "\u{1F1E6}".repeat(5_001);
+        let mut ri_budget = 15_000usize;
+        assert_eq!(
+            grapheme_index_of_budgeted(&ri_hay_even, &ri_needle, &mut ri_budget),
+            Ok(None)
+        );
+        assert!(ri_budget > 0);
+        let ri_hay_odd = "\u{1F1E6}".repeat(10_001);
+        let mut ri_odd_budget = 15_000usize;
+        assert_eq!(
+            grapheme_index_of_budgeted(&ri_hay_odd, &ri_needle, &mut ri_odd_budget),
+            Ok(Some(2_500))
+        );
+        let ri_even = "\u{1F1E6}".repeat(5_000);
+        assert_eq!(grapheme_index_of(&ri_hay_odd, &ri_even), Some(0));
+
+        // Exhaustive Two-Way overlapping match equivalence over all ternary strings
+        // of lengths 1..=6 against overlapping periodic and pseudo-random haystacks.
+        let alphabet = *b"abc";
+        let hays: &[&[u8]] = &[
+            b"ababababaabaaabaaabcbcabacabaabbabaa",
+            b"aaaaaaaaaaaaaaaa",
+            b"abcabcabcabcaabc",
+            b"cbaabccbaabcaabac",
+        ];
+        for len in 1..=6usize {
+            let total = 3usize.pow(len as u32);
+            let mut needle = Vec::with_capacity(len);
+            for mut code in 0..total {
+                needle.clear();
+                for _ in 0..len {
+                    needle.push(alphabet[code % 3]);
+                    code /= 3;
+                }
+                for &hay in hays {
+                    let expected: Vec<usize> = (0..=hay.len().saturating_sub(len))
+                        .filter(|&i| &hay[i..i + len] == needle.as_slice())
+                        .collect();
+                    let mut searcher = TwoWaySearcher::new(&needle);
+                    let mut scanned = 0usize;
+                    let mut no_budget: Option<&mut usize> = None;
+                    let mut actual = Vec::new();
+                    while let Some(pos) = searcher
+                        .next_match_budgeted(hay, &mut scanned, &mut no_budget)
+                        .unwrap()
+                    {
+                        actual.push(pos);
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "TwoWaySearcher diverged for needle {:?} in {:?}",
+                        needle, hay
+                    );
+                }
+            }
+        }
+
+        // Reference grapheme-boundary search equivalence across tricky Unicode edge cases.
+        let naive_grapheme_index_of = |hay: &str, needle: &str| -> Option<usize> {
+            if needle.is_empty() {
+                return Some(0);
+            }
+            let clusters: Vec<(usize, &str)> = GraphemeIndices::new(hay).collect();
+            let ends: Vec<usize> = clusters.iter().map(|(s, g)| s + g.len()).collect();
+            for (gi, &(start, _)) in clusters.iter().enumerate() {
+                if hay[start..].starts_with(needle) {
+                    let end = start + needle.len();
+                    if end == hay.len() || ends.binary_search(&end).is_ok() {
+                        return Some(gi);
+                    }
+                }
+            }
+            None
+        };
+
+        let edge_hays = [
+            "a\u{0301}a\u{0301}a",
+            "\r\n\r\n\r",
+            "\u{1F1FA}\u{1F1F8}\u{1F1FA}\u{1F1F8}\u{1F1FA}",
+            "👨\u{200D}👩\u{200D}👧x👨\u{200D}👩",
+            "가\u{11A8}가a\u{0301}\u{0302}a\u{0301}",
+        ];
+        let edge_needles = [
+            "a",
+            "a\u{0301}",
+            "a\u{0301}a",
+            "\u{0301}",
+            "\r",
+            "\n",
+            "\r\n",
+            "\r\n\r",
+            "\u{1F1FA}",
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{1F1F8}\u{1F1FA}",
+            "👨",
+            "👨\u{200D}👩",
+            "가",
+            "가\u{11A8}",
+            "x",
+        ];
+        for hay in edge_hays {
+            for needle in edge_needles {
+                assert_eq!(
+                    grapheme_index_of(hay, needle),
+                    naive_grapheme_index_of(hay, needle),
+                    "grapheme_index_of mismatch for hay={:?} needle={:?}",
+                    hay,
+                    needle
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r3_m3_grapheme_index_of_budgeted_meters_flat_ascii_inputs() {
+        use super::{grapheme_index_of_budgeted, GraphemeBudgetExceeded};
+
+        let huge_ascii = "a".repeat(10_000_000);
+        let mut tiny_budget = 1usize;
+        assert_eq!(
+            grapheme_index_of_budgeted(&huge_ascii, "b", &mut tiny_budget),
+            Err(GraphemeBudgetExceeded)
+        );
+        assert_eq!(tiny_budget, 0);
+
+        let mut small_budget = 10usize;
+        assert_eq!(
+            grapheme_index_of_budgeted("hello world", "world", &mut small_budget),
+            Ok(Some(6))
+        );
+    }
+
+    #[test]
+    fn r4_l1_grapheme_index_of_budgeted_debits_before_two_way_searcher() {
+        use super::{grapheme_index_of_budgeted, GraphemeBudgetExceeded};
+
+        let mut huge = alloc::string::String::with_capacity(10_000_004);
+        huge.push('\u{00E9}');
+        for _ in 0..10_000_000 {
+            huge.push('a');
+        }
+        let mut tiny_budget = 1usize;
+        assert_eq!(
+            grapheme_index_of_budgeted(&huge, &huge, &mut tiny_budget),
+            Err(GraphemeBudgetExceeded)
+        );
+        assert_eq!(tiny_budget, 0);
     }
 }

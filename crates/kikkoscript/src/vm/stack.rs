@@ -167,6 +167,18 @@ impl Stack {
     ///
     /// Resolves `caller_suspend.closure` against `seg_suspended` when the
     /// prompt boundary was suspended via a same-closure self-call (`None`).
+    /// Returns `(seg_frames_len, seg_suspended_len, seg_slots_len)` that would
+    /// be detached by `split_segment(base_frame_idx)` without mutating or
+    /// allocating, so callers can pre-charge step and memory budgets first.
+    pub fn segment_sizes(&self, base_frame_idx: usize) -> (usize, usize, usize) {
+        debug_assert!(base_frame_idx + 1 < self.frames.len());
+        let cut_slot = self.frames[base_frame_idx + 1];
+        let seg_frames_len = self.frames.len().saturating_sub(base_frame_idx + 1);
+        let seg_suspended_len = self.suspended.len().saturating_sub(base_frame_idx + 1);
+        let seg_slots_len = self.stack.len().saturating_sub(cut_slot);
+        (seg_frames_len, seg_suspended_len, seg_slots_len)
+    }
+
     pub fn split_segment(
         &mut self,
         base_frame_idx: usize,

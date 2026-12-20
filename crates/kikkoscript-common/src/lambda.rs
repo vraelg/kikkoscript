@@ -1744,22 +1744,50 @@ impl Lambda {
 
     /// Returns a boolean mask of length `self.captures.len()` where entry `i`
     /// is `true` iff this lambda or any nested child lambda in `self.constants`
-    /// mutates capture `i` via `Opcode::SaveCap` (transitively through
-    /// `Captured::Nonlocal`). Fails closed (`true`) on invalid bytecode or
-    /// excessive nesting depth.
+    /// mutates capture `i` via `Opcode::SaveCap` or `Opcode::TakeCap`
+    /// (transitively through `Captured::Nonlocal`). Fails closed (`true`) on
+    /// invalid bytecode or excessive nesting depth.
     pub fn mutated_captures(&self) -> Vec<bool> {
-        self.mutated_captures_bounded(0)
+        let mut scan_ops = 0usize;
+        let mut cache = alloc::collections::BTreeMap::new();
+        self.mutated_captures_bounded_budgeted(0, &mut scan_ops, usize::MAX, &mut cache)
+            .unwrap_or_else(|| vec![true; self.captures.len()])
     }
 
-    fn mutated_captures_bounded(&self, depth: usize) -> Vec<bool> {
+    /// Budgeted variant of [`Lambda::mutated_captures`] charging bytecode
+    /// length (`(code.len() / 8).max(1)`) and constant-pool traversal against
+    /// `scan_ops` up to `max_scan_ops`, deduplicating repeated nested
+    /// `Arc<Lambda>` pointers. Returns `None` immediately if the budget
+    /// would be exceeded.
+    pub fn mutated_captures_budgeted(
+        &self,
+        scan_ops: &mut usize,
+        max_scan_ops: usize,
+    ) -> Option<Vec<bool>> {
+        let mut cache = alloc::collections::BTreeMap::new();
+        self.mutated_captures_bounded_budgeted(0, scan_ops, max_scan_ops, &mut cache)
+    }
+
+    fn mutated_captures_bounded_budgeted(
+        &self,
+        depth: usize,
+        scan_ops: &mut usize,
+        max_scan_ops: usize,
+        cache: &mut alloc::collections::BTreeMap<usize, Vec<bool>>,
+    ) -> Option<Vec<bool>> {
         if depth > 64 {
-            return vec![true; self.captures.len()];
+            return Some(vec![true; self.captures.len()]);
+        }
+        let code_cost = (self.code.len() / 8).max(1);
+        *scan_ops = scan_ops.saturating_add(code_cost);
+        if *scan_ops > max_scan_ops {
+            return None;
         }
         let mut mutated = vec![false; self.captures.len()];
         let mut index = 0usize;
         while index < self.code.len() {
             let Some((opcode, next_pc)) = self.decode_instr_at(index) else {
-                return vec![true; self.captures.len()];
+                return Some(vec![true; self.captures.len()]);
             };
             if opcode == Opcode::SaveCap || opcode == Opcode::TakeCap {
                 if let Some(cap_idx) = self.read_u16_at(index + 1) {
@@ -1770,59 +1798,174 @@ impl Lambda {
             }
             index = next_pc;
         }
-        let mut const_stack: Vec<&Data> = self.constants.iter().collect();
+        const MAX_CONST_VISITS: usize = 65_536;
+        const MAX_CONST_STACK: usize = 65_536;
+
+        let mut applied_children: alloc::collections::BTreeSet<usize> =
+            alloc::collections::BTreeSet::new();
+        let mut seen_consts: alloc::collections::BTreeSet<(u8, usize, usize)> =
+            alloc::collections::BTreeSet::new();
+        let mut const_stack: Vec<&Data> = Vec::new();
+        macro_rules! push_const {
+            ($item:expr) => {{
+                *scan_ops = scan_ops.saturating_add(1);
+                if *scan_ops > max_scan_ops {
+                    return None;
+                }
+                if const_stack.len() >= MAX_CONST_STACK {
+                    return Some(vec![true; self.captures.len()]);
+                }
+                const_stack.push($item);
+            }};
+        }
+        for c in &self.constants {
+            push_const!(c);
+        }
         let mut const_visits = 0usize;
         while let Some(constant) = const_stack.pop() {
             const_visits += 1;
-            if const_visits > 65_536 {
-                return vec![true; self.captures.len()];
+            *scan_ops = scan_ops.saturating_add(1);
+            if *scan_ops > max_scan_ops {
+                return None;
+            }
+            if const_visits > MAX_CONST_VISITS {
+                return Some(vec![true; self.captures.len()]);
+            }
+            if let Some(id) = constant.heap_identity() {
+                if !seen_consts.insert(id) {
+                    continue;
+                }
             }
             match constant {
                 Data::Lambda(child) => {
-                    let child_mut = child.mutated_captures_bounded(depth + 1);
-                    for (child_idx, is_mut) in child_mut.into_iter().enumerate() {
-                        if is_mut {
-                            if let Some(Captured::Nonlocal(parent_idx)) =
-                                child.captures.get(child_idx)
-                            {
-                                if let Some(slot) = mutated.get_mut(*parent_idx) {
-                                    *slot = true;
+                    let ptr = Arc::as_ptr(child) as usize;
+                    if applied_children.insert(ptr) {
+                        let cap_cost = (child.captures.len() / 8).max(1);
+                        *scan_ops = scan_ops.saturating_add(cap_cost);
+                        if *scan_ops > max_scan_ops {
+                            return None;
+                        }
+                        if let Some(cached) = cache.get(&ptr) {
+                            for (child_idx, &is_mut) in cached.iter().enumerate() {
+                                if is_mut {
+                                    if let Some(Captured::Nonlocal(parent_idx)) =
+                                        child.captures.get(child_idx)
+                                    {
+                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                            *slot = true;
+                                        }
+                                    }
                                 }
+                            }
+                        } else {
+                            let res = child.mutated_captures_bounded_budgeted(
+                                depth + 1,
+                                scan_ops,
+                                max_scan_ops,
+                                cache,
+                            )?;
+                            for (child_idx, &is_mut) in res.iter().enumerate() {
+                                if is_mut {
+                                    if let Some(Captured::Nonlocal(parent_idx)) =
+                                        child.captures.get(child_idx)
+                                    {
+                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                            *slot = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if cache.len() < 65_536 {
+                                cache.insert(ptr, res);
                             }
                         }
                     }
                 }
                 Data::Closure(c) => {
-                    let child_mut = c.lambda.mutated_captures_bounded(depth + 1);
-                    for (child_idx, is_mut) in child_mut.into_iter().enumerate() {
-                        if is_mut {
-                            if let Some(Captured::Nonlocal(parent_idx)) =
-                                c.lambda.captures.get(child_idx)
-                            {
-                                if let Some(slot) = mutated.get_mut(*parent_idx) {
-                                    *slot = true;
+                    let ptr = Arc::as_ptr(&c.lambda) as usize;
+                    if applied_children.insert(ptr) {
+                        let cap_cost = (c.lambda.captures.len() / 8).max(1);
+                        *scan_ops = scan_ops.saturating_add(cap_cost);
+                        if *scan_ops > max_scan_ops {
+                            return None;
+                        }
+                        if let Some(cached) = cache.get(&ptr) {
+                            for (child_idx, &is_mut) in cached.iter().enumerate() {
+                                if is_mut {
+                                    if let Some(Captured::Nonlocal(parent_idx)) =
+                                        c.lambda.captures.get(child_idx)
+                                    {
+                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                            *slot = true;
+                                        }
+                                    }
                                 }
+                            }
+                        } else {
+                            let res = c.lambda.mutated_captures_bounded_budgeted(
+                                depth + 1,
+                                scan_ops,
+                                max_scan_ops,
+                                cache,
+                            )?;
+                            for (child_idx, &is_mut) in res.iter().enumerate() {
+                                if is_mut {
+                                    if let Some(Captured::Nonlocal(parent_idx)) =
+                                        c.lambda.captures.get(child_idx)
+                                    {
+                                        if let Some(slot) = mutated.get_mut(*parent_idx) {
+                                            *slot = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if cache.len() < 65_536 {
+                                cache.insert(ptr, res);
                             }
                         }
                     }
-                    const_stack.extend(c.partial_args.iter());
-                }
-                Data::List(xs) => const_stack.extend(xs.iter()),
-                Data::Tuple(xs) => const_stack.extend(xs.iter()),
-                Data::Record(rec) => const_stack.extend(rec.iter().map(|(_, v)| v)),
-                Data::Map(m) => {
-                    for (k, v) in m.iter() {
-                        const_stack.push(k);
-                        const_stack.push(v);
+                    for arg in &c.partial_args {
+                        push_const!(arg);
                     }
                 }
-                Data::Set(s) => const_stack.extend(s.iter()),
-                Data::Label(lbl) => const_stack.push(&lbl.1),
-                Data::PartialBuiltin(pb) => const_stack.extend(pb.0.args.iter()),
+                Data::List(xs) => {
+                    for x in xs.iter() {
+                        push_const!(x);
+                    }
+                }
+                Data::Tuple(xs) => {
+                    for x in xs.iter() {
+                        push_const!(x);
+                    }
+                }
+                Data::Record(rec) => {
+                    for (_, v) in rec.iter() {
+                        push_const!(v);
+                    }
+                }
+                Data::Map(m) => {
+                    for (k, v) in m.iter() {
+                        push_const!(k);
+                        push_const!(v);
+                    }
+                }
+                Data::Set(s) => {
+                    for x in s.iter() {
+                        push_const!(x);
+                    }
+                }
+                Data::Label(lbl) => {
+                    push_const!(&lbl.1);
+                }
+                Data::PartialBuiltin(pb) => {
+                    for arg in &pb.0.args {
+                        push_const!(arg);
+                    }
+                }
                 _ => {}
             }
         }
-        mutated
+        Some(mutated)
     }
 
     /// Returns `true` if this frame's bytecode contains any VM-internal peephole
@@ -3215,5 +3358,83 @@ mod tests {
             !root_c4.verify(),
             "LoadCap referencing capture idx >= captures.len() must fail"
         );
+    }
+
+    #[test]
+    fn r4_m1_mutated_captures_budgeted_dedups_children_and_bounds_const_stack() {
+        use alloc::sync::Arc;
+
+        // 1. Child with 4,096 captures repeated 4,096 times in parent.constants:
+        //    per-frame `applied_children` skips repeated child pointers in O(1)
+        //    and avoids O(N * K) cache-hit cloning/iteration.
+        let mut child = Lambda::with_arity(1);
+        child.captures = (0..4_096).map(Captured::Nonlocal).collect();
+        child.emit(Opcode::SaveCap);
+        child.emit_u16(4_095);
+        child.emit(Opcode::Return);
+        child.emit_u16(0);
+        let child_arc = Arc::new(child);
+
+        let mut parent = Lambda::with_arity(1);
+        parent.captures = (0..4_096).map(Captured::Local).collect();
+        parent.constants = alloc::vec![Data::Lambda(child_arc.clone()); 4_096];
+        parent.emit(Opcode::Return);
+        parent.emit_u16(0);
+
+        let mut scan_ops = 0usize;
+        let res = parent
+            .mutated_captures_budgeted(&mut scan_ops, 50_000)
+            .expect("R4-M1: repeated child Arc<Lambda> must finish within linear budget");
+        assert_eq!(res.len(), 4_096);
+        assert!(res[4_095]);
+        assert!(!res[0]);
+        assert!(
+            scan_ops < 20_000,
+            "R4-M1: expected linear scan_ops, got {}",
+            scan_ops
+        );
+
+        // Tight budget must fail with `None` before scanning all 4,096 constants.
+        let mut tight_ops = 0usize;
+        assert!(parent.mutated_captures_budgeted(&mut tight_ops, 100).is_none());
+
+        // 2. Shared compound DAG (depth 20 binary list DAG = 2^20 logical paths)
+        //    must deduplicate via `Data::heap_identity()` in O(depth).
+        let mut dag = Data::list(alloc::vec![Data::Lambda(child_arc.clone())]);
+        for _ in 0..20 {
+            dag = Data::list(alloc::vec![dag.clone(), dag]);
+        }
+        let mut dag_parent = Lambda::with_arity(1);
+        dag_parent.captures = (0..4_096).map(Captured::Local).collect();
+        dag_parent.constants.push(dag);
+        dag_parent.emit(Opcode::Return);
+        dag_parent.emit_u16(0);
+
+        let mut dag_ops = 0usize;
+        let dag_res = dag_parent
+            .mutated_captures_budgeted(&mut dag_ops, 20_000)
+            .expect("R4-M1: shared compound DAG must deduplicate via heap_identity");
+        assert!(dag_res[4_095]);
+        assert!(
+            dag_ops < 2_000,
+            "R4-M1: expected O(depth) scan_ops on shared DAG, got {}",
+            dag_ops
+        );
+
+        // 3. Oversized constant pool (> 65_536) must fail closed under unbounded
+        //    budget and return `None` promptly under tight budget.
+        let mut huge_consts = Lambda::with_arity(1);
+        huge_consts.captures = alloc::vec![Captured::Local(0)];
+        huge_consts.constants = alloc::vec![Data::Integer(1); 70_000];
+        huge_consts.emit(Opcode::Return);
+        huge_consts.emit_u16(0);
+
+        let mut tight_huge = 0usize;
+        assert!(huge_consts.mutated_captures_budgeted(&mut tight_huge, 50).is_none());
+        let mut unbounded_huge = 0usize;
+        let fail_closed = huge_consts
+            .mutated_captures_budgeted(&mut unbounded_huge, usize::MAX)
+            .expect("R4-M1: unbounded scan hitting MAX_CONST_STACK must fail closed");
+        assert_eq!(fail_closed, alloc::vec![true]);
     }
 }

@@ -1,0 +1,13 @@
+@pub { run-all, Pt }
+record Pt = { x :: Int, y :: Int }
+mut log = []
+go-pt = Pt { x, y } n -> if n == 0 then x + y else go-pt (Pt { x = x + 1, y = y + 2 }) (n - 1)
+run-all = k -> do
+    res = do
+        defer (log := [..log, "done"])
+        go-pt (Pt { x = 1, y = 2 }) k
+    end
+    (res, log, div-euclid -7 3, rem-euclid -7 3, str-canon-eq "e\u{0301}" "\u{00E9}")
+end
+use a.{ run-all }
+run-all 10

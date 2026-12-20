@@ -4,7 +4,9 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use super::{next_unit_end, LtmScore, MatchSignal, Matcher, PosEntry, SubruleArgs, MAX_CPS_DEPTH};
+use super::{
+    next_unit_end_budgeted, LtmScore, MatchSignal, Matcher, PosEntry, SubruleArgs, MAX_CPS_DEPTH,
+};
 use crate::regex::{
     ast::{
         builtin_class_name, max_backref_index, node_is_non_greedy_driver,
@@ -14,7 +16,7 @@ use crate::regex::{
     types::{line_col_at, RegexRuntimeError, RuleId, SpanNode, TraceEvent, TraceEventKind},
 };
 use crate::unicode::{
-    grapheme::{is_flat_ascii, next_grapheme_end},
+    grapheme::{is_flat_ascii, is_guaranteed_grapheme_break, next_grapheme_end_budgeted},
     norm::canon_decomp_1,
 };
 
@@ -31,20 +33,80 @@ impl<'a> Matcher<'a> {
         }
         let prefix = &self.input[..pos];
         // Fast path for a literal lookbehind when case-sensitive:
-        // exact suffix check under `:a`, or when both `lit` and `prefix` are flat ASCII
-        // (and `lit` contains no canonical-singleton ASCII targets `;`, `K`, `` ` ``).
+        // exact suffix check under `:a`, or when `lit` is flat ASCII (with no
+        // canonical-singleton ASCII targets `;`, `K`, `` ` ``) and the boundary
+        // immediately preceding `lit` is a guaranteed UAX #29 grapheme break.
         if !self.flags.ignore_case {
             if let RxNode::Literal(lit) = body {
-                if self.flags.ascii
-                    || (is_flat_ascii(lit)
-                        && is_flat_ascii(prefix)
-                        && !lit.bytes().any(|b| matches!(b, b';' | b'K' | b'`')))
-                {
+                if self.flags.ascii {
                     self.tick()?;
-                    if self.max_lookbehind_bytes.is_some_and(|cap| lit.len() > cap) {
+                    if self.max_lookbehind_bytes.is_some_and(|cap| lit.len() > cap)
+                        || lit.len() > pos
+                    {
                         return Ok(false);
                     }
+                    let lit_steps = lit.len() / 64;
+                    if lit_steps > 0 {
+                        if *self.step_budget < lit_steps {
+                            *self.step_budget = 0;
+                            return Err(RegexRuntimeError::StepBudgetExceeded);
+                        }
+                        *self.step_budget -= lit_steps;
+                    }
                     return Ok(prefix.ends_with(lit.as_str()));
+                } else {
+                    self.tick()?;
+                    if lit.is_empty() {
+                        return Ok(true);
+                    }
+                    if self.max_lookbehind_bytes.is_none_or(|cap| lit.len() <= cap)
+                        && lit.len() <= pos
+                    {
+                        let mut flat_safe_ascii = true;
+                        for (chunk_idx, chunk) in lit.as_bytes().chunks(64).enumerate() {
+                            if chunk_idx > 0 {
+                                self.tick()?;
+                            }
+                            if !chunk
+                                .iter()
+                                .all(|&b| b < 0x80 && !matches!(b, b'\r' | b';' | b'K' | b'`'))
+                            {
+                                flat_safe_ascii = false;
+                                break;
+                            }
+                        }
+                        if flat_safe_ascii {
+                            let start = pos - lit.len();
+                            let suffix_bytes = &prefix.as_bytes()[start..];
+                            let lit_bytes = lit.as_bytes();
+                            let mut matches_suffix = true;
+                            for (chunk_idx, (sc, lc)) in
+                                suffix_bytes.chunks(64).zip(lit_bytes.chunks(64)).enumerate()
+                            {
+                                if chunk_idx > 0 {
+                                    self.tick()?;
+                                }
+                                if sc != lc {
+                                    matches_suffix = false;
+                                    break;
+                                }
+                            }
+                            if !matches_suffix {
+                                return Ok(false);
+                            }
+                            if start == 0 {
+                                return Ok(true);
+                            }
+                            if let (Some(prev_ch), Some(first_lit_ch)) = (
+                                prefix[..start].chars().next_back(),
+                                lit.chars().next(),
+                            ) {
+                                if is_guaranteed_grapheme_break(prev_ch, first_lit_ch) {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -123,7 +185,27 @@ impl<'a> Matcher<'a> {
                 Ok(matches!(sig, MatchSignal::Matched(e) if e == pos))
             };
 
-        if self.flags.ascii || is_flat_ascii(prefix) {
+        let ascii_fast = if self.flags.ascii {
+            true
+        } else if pos.saturating_sub(min_start) <= 256 {
+            let mut win_start = min_start.saturating_sub(1);
+            while win_start > 0 && !prefix.is_char_boundary(win_start) {
+                win_start -= 1;
+            }
+            let win_steps = pos.saturating_sub(win_start) / 64;
+            if win_steps > 0 {
+                if *self.step_budget < win_steps {
+                    *self.step_budget = 0;
+                    return Err(RegexRuntimeError::StepBudgetExceeded);
+                }
+                *self.step_budget -= win_steps;
+            }
+            is_flat_ascii(&prefix[win_start..pos])
+        } else {
+            false
+        };
+
+        if ascii_fast {
             let starts = core::iter::once(pos).chain(
                 prefix
                     .char_indices()
@@ -137,35 +219,69 @@ impl<'a> Matcher<'a> {
                 }
             }
         } else {
-            // Collect UAX #29 grapheme boundaries in `min_start..=pos` (backing up to
-            // a safe isolated ASCII boundary before `min_start` if needed).
-            let bytes = prefix.as_bytes();
-            let mut scan = min_start;
-            while scan > 0 {
-                if bytes[scan - 1] < 0x80
-                    && bytes[scan - 1] != b'\r'
-                    && (scan >= pos || (bytes[scan] < 0x80 && bytes[scan] != b'\r'))
-                {
-                    break;
-                }
-                scan -= 1;
+            // Collect UAX #29 grapheme boundaries in `min_start..=pos`, enforcing
+            // `max_lookbehind_bytes` on the backward resync window itself, ticking
+            // `step_budget` every 64 bytes (including inside single huge Zalgo
+            // clusters), and charging `alloc_budget` BEFORE each push.
+            let mut resync_floor = self
+                .max_lookbehind_bytes
+                .map_or(0, |cap| min_start.saturating_sub(cap));
+            while resync_floor > 0 && !prefix.is_char_boundary(resync_floor) {
+                resync_floor -= 1;
             }
+            let mut scan = min_start;
             while scan > 0 && !prefix.is_char_boundary(scan) {
                 scan -= 1;
             }
+            let mut back_bytes = 0usize;
+            if scan > resync_floor {
+                let mut next_ch = prefix[scan..].chars().next();
+                while scan > resync_floor {
+                    let Some(prev_ch) = prefix[..scan].chars().next_back() else {
+                        break;
+                    };
+                    if let Some(cur_ch) = next_ch {
+                        if is_guaranteed_grapheme_break(prev_ch, cur_ch) {
+                            break;
+                        }
+                    }
+                    let next_scan = scan - prev_ch.len_utf8();
+                    if next_scan < resync_floor {
+                        break;
+                    }
+                    back_bytes += prev_ch.len_utf8();
+                    if back_bytes >= 64 {
+                        let steps = back_bytes / 64;
+                        back_bytes %= 64;
+                        if *self.step_budget < steps {
+                            *self.step_budget = 0;
+                            return Err(RegexRuntimeError::StepBudgetExceeded);
+                        }
+                        *self.step_budget -= steps;
+                    }
+                    next_ch = Some(prev_ch);
+                    scan = next_scan;
+                }
+            }
             let mut starts: Vec<usize> = Vec::new();
             let mut cur = scan;
+            let mut fwd_bytes = 0usize;
             while cur < pos {
                 if cur >= min_start {
+                    self.charge_alloc(core::mem::size_of::<usize>())?;
                     starts.push(cur);
                 }
-                match next_grapheme_end(prefix, cur) {
-                    Some(next) => cur = next,
+                match next_grapheme_end_budgeted(prefix, cur, &mut fwd_bytes, self.step_budget)
+                    .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+                {
+                    Some(next) => {
+                        cur = next;
+                    }
                     None => break,
                 }
             }
+            self.charge_alloc(core::mem::size_of::<usize>())?;
             starts.push(pos);
-            self.charge_alloc(starts.len().saturating_mul(core::mem::size_of::<usize>()))?;
             for &start in starts.iter().rev() {
                 if try_start(self, start)? {
                     return Ok(true);
@@ -235,7 +351,14 @@ impl<'a> Matcher<'a> {
                 // Raku S05: `.` matches any single grapheme cluster (including `\n`, `\r\n`,
                 // combining sequences, and emoji ZWJ clusters) in Unicode mode, or one scalar
                 // under `:a`.
-                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
+                let Some(end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    self.flags.ascii,
+                    self.step_budget,
+                )?
+                else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
@@ -258,7 +381,14 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::NotNewline => {
-                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
+                let Some(end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    self.flags.ascii,
+                    self.step_budget,
+                )?
+                else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
@@ -299,7 +429,7 @@ impl<'a> Matcher<'a> {
                 })
             }
             RxNode::Anchor(anchor) => {
-                if self.check_anchor(*anchor, pos) {
+                if self.check_anchor(*anchor, pos)? {
                     Ok(MatchSignal::Matched(pos))
                 } else {
                     self.note_failure(pos, node);
@@ -337,7 +467,14 @@ impl<'a> Matcher<'a> {
                 }
             },
             RxNode::NegBuiltin(cls) => {
-                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
+                let Some(end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    self.flags.ascii,
+                    self.step_budget,
+                )?
+                else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
@@ -355,7 +492,14 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::Class(set) => {
-                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
+                let Some(end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    self.flags.ascii,
+                    self.step_budget,
+                )?
+                else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
@@ -375,7 +519,14 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::CompositeClass(cc) => {
-                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
+                let Some(end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    self.flags.ascii,
+                    self.step_budget,
+                )?
+                else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };

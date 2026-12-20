@@ -144,15 +144,20 @@ pub struct Compiler {
     /// Statically verified closed/nominal record field slots (`span_key -> slot`)
     /// for guarded `FieldAt` / `LoadFieldAt` emission.
     field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
+    /// Enables `Opcode::TakeCap` CoW updates ONLY when the program passed static
+    /// typechecking (guaranteeing type-infallible `SeqConcat`/`Concat`/
+    /// `RecordUpdate`/CoW builtins so `defer` cleanups never observe `Data::Unit`).
+    allow_take_cap: bool,
 }
 
 impl Compiler {
     pub fn compile(tree: Spanned<SST>, scope: Scope) -> Result<Arc<Lambda>, Syntax> {
-        Self::compile_with_hints(
+        Self::compile_with_hints_inner(
             tree,
             scope,
             Arc::new(HashSet::new()),
             Arc::new(HashMap::new()),
+            false,
         )
     }
 
@@ -161,20 +166,43 @@ impl Compiler {
         scope: Scope,
         decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
     ) -> Result<Arc<Lambda>, Syntax> {
-        Self::compile_with_hints(tree, scope, decimal_float_spans, Arc::new(HashMap::new()))
+        Self::compile_with_hints_inner(
+            tree,
+            scope,
+            decimal_float_spans,
+            Arc::new(HashMap::new()),
+            false,
+        )
     }
 
     pub fn compile_with_hints(
-        mut tree: Spanned<SST>,
+        tree: Spanned<SST>,
         scope: Scope,
         decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
         field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
     ) -> Result<Arc<Lambda>, Syntax> {
+        Self::compile_with_hints_inner(tree, scope, decimal_float_spans, field_slots, true)
+    }
+
+    fn compile_with_hints_inner(
+        mut tree: Spanned<SST>,
+        scope: Scope,
+        decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
+        field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
+        allow_take_cap: bool,
+    ) -> Result<Arc<Lambda>, Syntax> {
         uncurry_sst(&mut tree);
-        let mut compiler = Compiler::base_with_hints(scope, decimal_float_spans, field_slots)?;
+        let mut compiler =
+            Compiler::base_with_hints(scope, decimal_float_spans, field_slots, allow_take_cap)?;
         compiler.setup_scope_recursion(&tree, &[])?;
-        compiler.move_plan =
-            analyze_scope_moves(&tree, &compiler.scope, &[], &[], &compiler.field_slots);
+        compiler.move_plan = analyze_scope_moves(
+            &tree,
+            &compiler.scope,
+            &[],
+            &[],
+            &compiler.field_slots,
+            compiler.allow_take_cap,
+        );
         compiler.walk(&tree)?;
         debug_assert_eq!(compiler.sym_visit_count, compiler.move_plan.total_sites);
         debug_assert_eq!(
@@ -196,6 +224,7 @@ impl Compiler {
         scope: Scope,
         decimal_float_spans: Arc<HashSet<crate::common::SpanKey>>,
         field_slots: Arc<HashMap<crate::common::SpanKey, u16>>,
+        allow_take_cap: bool,
     ) -> Result<Compiler, Syntax> {
         let decls = scope.locals.len();
         let _ = checked_u16(decls, "Local variable count", None)?;
@@ -215,6 +244,7 @@ impl Compiler {
             scoped_body_visit_count: 0,
             decimal_float_spans,
             field_slots,
+            allow_take_cap,
         })
     }
 
@@ -283,6 +313,7 @@ impl Compiler {
             scope,
             Arc::clone(&self.decimal_float_spans),
             Arc::clone(&self.field_slots),
+            self.allow_take_cap,
         )?;
         nested.lambda.arity = arity;
         let enclosing = mem::replace(self, nested);
@@ -636,8 +667,14 @@ impl Compiler {
             self.code_buf.push(IrOp::Del);
             self.setup_scope_recursion(body, &[])?;
             let export_syms: Vec<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
-            self.move_plan =
-                analyze_scope_moves(body, &self.scope, &export_syms, &[], &self.field_slots);
+            self.move_plan = analyze_scope_moves(
+                body,
+                &self.scope,
+                &export_syms,
+                &[],
+                &self.field_slots,
+                self.allow_take_cap,
+            );
             self.walk(body)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             debug_assert_eq!(
@@ -723,8 +760,14 @@ impl Compiler {
                 self.resolve_assign(sym)?;
             }
             self.setup_scope_recursion(body, &moved)?;
-            self.move_plan =
-                analyze_scope_moves(body, &self.scope, &[], &moved, &self.field_slots);
+            self.move_plan = analyze_scope_moves(
+                body,
+                &self.scope,
+                &[],
+                &moved,
+                &self.field_slots,
+                self.allow_take_cap,
+            );
             self.walk_expr(body, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             debug_assert_eq!(
@@ -841,6 +884,7 @@ impl Compiler {
                     &self.scope,
                     &dispatch_params,
                     &self.field_slots,
+                    self.allow_take_cap,
                 );
             let locals_count = self.locals_u16()?;
 
@@ -975,6 +1019,7 @@ impl Compiler {
                     &self.scope,
                     &dispatch_params,
                     &self.field_slots,
+                    self.allow_take_cap,
                 );
             let locals_count = self.locals_u16()?;
 
@@ -1408,8 +1453,14 @@ impl Compiler {
                 collect_pattern_symbols(&extra.item, &mut param_syms);
             }
             self.setup_scope_recursion(expression, &param_syms)?;
-            self.move_plan =
-                analyze_scope_moves(expression, &self.scope, &[], &param_syms, &self.field_slots);
+            self.move_plan = analyze_scope_moves(
+                expression,
+                &self.scope,
+                &[],
+                &param_syms,
+                &self.field_slots,
+                self.allow_take_cap,
+            );
 
             // Walk the function body in tail position
             self.walk_expr(expression, true)?;
@@ -1478,8 +1529,14 @@ impl Compiler {
                 collect_pattern_symbols(&elem.item, &mut param_syms);
             }
             self.setup_scope_recursion(expression, &param_syms)?;
-            self.move_plan =
-                analyze_scope_moves(expression, &self.scope, &[], &param_syms, &self.field_slots);
+            self.move_plan = analyze_scope_moves(
+                expression,
+                &self.scope,
+                &[],
+                &param_syms,
+                &self.field_slots,
+                self.allow_take_cap,
+            );
             self.walk_expr(expression, true)?;
             debug_assert_eq!(self.sym_visit_count, self.move_plan.total_sites);
             debug_assert_eq!(

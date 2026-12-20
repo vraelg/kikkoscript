@@ -3,6 +3,7 @@
 // the `kikkoscript` library itself remains strictly `#![forbid(unsafe_code)]`.
 
 use kikkoscript::{compile_source, parse_syntax, typecheck_source, Source};
+use kikkoscript_common::bytecode::{decode_lambda, encode_lambda};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -18,6 +19,14 @@ fuzz_target!(|data: &[u8]| {
                     lambda.verify_detailed().is_ok(),
                     "compiler emitted bytecode that failed verify_detailed"
                 );
+                if let Ok(encoded) = encode_lambda(&lambda) {
+                    let decoded = decode_lambda(&encoded)
+                        .expect("compiled portable Core .kkb must decode cleanly");
+                    assert!(
+                        decoded.verify_detailed().is_ok(),
+                        "decoded compiled lambda failed verify_detailed after load-time fusion"
+                    );
+                }
             }
         }
     }

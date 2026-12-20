@@ -1725,7 +1725,7 @@ mapped = map (x -> x + 1) evens
         ])
     );
 
-    // 2. Exact `Rat` `%` (Euclidean remainder) and `**` (integer exponentiation + :std/zero-div)
+    // 2. Exact `Rat` `%` (truncating remainder, matching `Int`/`Float` `%`) and `**` (integer exponentiation + :std/zero-div)
     let rat_ops = r#"
 a = rat 7 4
 b = 0.5
@@ -1739,7 +1739,7 @@ zdiv = handle do rat 0 1 ** rat (-1) 1 end with do
 end
 (
     r1 == 0.25,
-    r2 == rat 1 4,
+    r2 == rat (-1) 4,
     p1 == rat 8 27,
     p2 == rat 9 4,
     p0 == rat 1 1,

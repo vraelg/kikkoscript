@@ -27,7 +27,7 @@ impl<'a> Matcher<'a> {
                 },
             ))),
             RxNode::Anchor(anchor) => {
-                if self.check_anchor(*anchor, pos) {
+                if self.check_anchor(*anchor, pos)? {
                     Ok(Some((pos, score)))
                 } else {
                     self.note_failure(pos, node);
@@ -421,11 +421,14 @@ impl<'a> Matcher<'a> {
                     best = Some((cur_pos, cur_score));
                     valid_counts += 1;
                 }
+                let mut broke_on_zero_progress = false;
                 while max.is_none_or(|m| count < m) {
                     self.tick()?;
                     let mut trailing_cand: Option<(usize, LtmScore)> = None;
+                    let mut probed_sep = false;
                     let (iter_pos, iter_score) = if count > 0 {
                         if let Some(sep_node) = sep.as_deref() {
+                            probed_sep = true;
                             match self.probe_declarative_prefix(
                                 sep_node, cur_pos, depth, cur_score,
                             )? {
@@ -435,11 +438,40 @@ impl<'a> Matcher<'a> {
                                         sep_score.still_lit = false;
                                     }
                                     if sep_score.terminated {
-                                        hit_barrier = true;
-                                        if best.is_none_or(|(_, cur)| {
-                                            sep_score.key() > cur.key()
-                                        }) {
-                                            best = Some((after_sep, sep_score));
+                                        if *trailing_sep && count >= *min {
+                                            hit_barrier = true;
+                                            if best.is_none_or(|(_, cur)| {
+                                                sep_score.key() > cur.key()
+                                            }) {
+                                                best = Some((after_sep, sep_score));
+                                            }
+                                        } else {
+                                            let probe_score = LtmScore {
+                                                terminated: false,
+                                                ..sep_score
+                                            };
+                                            if let Some((after_body, mut body_score)) = self
+                                                .probe_declarative_prefix(
+                                                    body,
+                                                    after_sep,
+                                                    depth,
+                                                    probe_score,
+                                                )?
+                                            {
+                                                if !is_fixed_lit {
+                                                    body_score.lit_prefix = score.lit_prefix;
+                                                    body_score.still_lit = false;
+                                                }
+                                                body_score.terminated = true;
+                                                if count + 1 >= *min {
+                                                    hit_barrier = true;
+                                                    if best.is_none_or(|(_, cur)| {
+                                                        body_score.key() > cur.key()
+                                                    }) {
+                                                        best = Some((after_body, body_score));
+                                                    }
+                                                }
+                                            }
                                         }
                                         break;
                                     }
@@ -477,18 +509,24 @@ impl<'a> Matcher<'a> {
                                 }
                             }
                             if after_body == cur_pos {
+                                cur_score = body_score;
                                 if count >= *min {
+                                    broke_on_zero_progress = true;
                                     break;
                                 }
-                                count = *min;
-                                valid_counts += 1;
-                                if best.is_none_or(|(_, cur)| body_score.key() > cur.key()) {
-                                    best = Some((after_body, body_score));
+                                if sep.is_none() || probed_sep {
+                                    count = *min;
+                                    valid_counts += 1;
+                                    if best.is_none_or(|(_, cur)| body_score.key() > cur.key()) {
+                                        best = Some((after_body, body_score));
+                                    }
+                                    broke_on_zero_progress = true;
+                                    break;
                                 }
-                                break;
+                            } else {
+                                cur_pos = after_body;
+                                cur_score = body_score;
                             }
-                            cur_pos = after_body;
-                            cur_score = body_score;
                         }
                         None => {
                             if count >= *min {
@@ -503,7 +541,12 @@ impl<'a> Matcher<'a> {
                         }
                     }
                 }
-                if !hit_barrier && *max == Some(count) && count >= *min && *trailing_sep {
+                if !hit_barrier
+                    && count > 0
+                    && count >= *min
+                    && *trailing_sep
+                    && (*max == Some(count) || broke_on_zero_progress)
+                {
                     if let Some(sep_node) = sep.as_deref() {
                         if let Some((after_sep, mut sep_score)) =
                             self.probe_declarative_prefix(sep_node, cur_pos, depth, cur_score)?
@@ -676,11 +719,14 @@ impl<'a> Matcher<'a> {
                         candidates.push((cur_pos, cur_score));
                     }
 
+                    let mut broke_on_zero_progress = false;
                     while max.is_none_or(|m| count < m) {
                         self.tick()?;
                         let mut trailing_cand: Option<(usize, LtmScore)> = None;
+                        let mut probed_sep = false;
                         let (iter_pos, iter_score) = if count > 0 {
                             if let Some(sep_node) = sep.as_deref() {
+                                probed_sep = true;
                                 match self.probe_declarative_prefix(
                                     sep_node, cur_pos, depth, cur_score,
                                 )? {
@@ -690,11 +736,41 @@ impl<'a> Matcher<'a> {
                                             sep_score.still_lit = false;
                                         }
                                         if sep_score.terminated {
-                                            hit_barrier = true;
-                                            if barrier_best.is_none_or(|(_, cur)| {
-                                                sep_score.key() > cur.key()
-                                            }) {
-                                                barrier_best = Some((after_sep, sep_score));
+                                            if *trailing_sep && count >= *min {
+                                                hit_barrier = true;
+                                                if barrier_best.is_none_or(|(_, cur)| {
+                                                    sep_score.key() > cur.key()
+                                                }) {
+                                                    barrier_best = Some((after_sep, sep_score));
+                                                }
+                                            } else {
+                                                let probe_score = LtmScore {
+                                                    terminated: false,
+                                                    ..sep_score
+                                                };
+                                                if let Some((after_body, mut body_score)) = self
+                                                    .probe_declarative_prefix(
+                                                        body,
+                                                        after_sep,
+                                                        depth,
+                                                        probe_score,
+                                                    )?
+                                                {
+                                                    if !is_fixed_lit {
+                                                        body_score.lit_prefix = score.lit_prefix;
+                                                        body_score.still_lit = false;
+                                                    }
+                                                    body_score.terminated = true;
+                                                    if count + 1 >= *min {
+                                                        hit_barrier = true;
+                                                        if barrier_best.is_none_or(|(_, cur)| {
+                                                            body_score.key() > cur.key()
+                                                        }) {
+                                                            barrier_best =
+                                                                Some((after_body, body_score));
+                                                        }
+                                                    }
+                                                }
                                             }
                                             break;
                                         }
@@ -733,18 +809,25 @@ impl<'a> Matcher<'a> {
                                     candidates.push((after_body, body_score));
                                 }
                                 if after_body == cur_pos {
-                                    if count < *min {
+                                    cur_score = body_score;
+                                    if count >= *min {
+                                        broke_on_zero_progress = true;
+                                        break;
+                                    }
+                                    if sep.is_none() || probed_sep {
                                         count = *min;
                                         self.charge_alloc(core::mem::size_of::<(
                                             usize,
                                             LtmScore,
                                         )>())?;
                                         candidates.push((after_body, body_score));
+                                        broke_on_zero_progress = true;
+                                        break;
                                     }
-                                    break;
+                                } else {
+                                    cur_pos = after_body;
+                                    cur_score = body_score;
                                 }
-                                cur_pos = after_body;
-                                cur_score = body_score;
                             }
                             None => {
                                 if count >= *min {
@@ -761,7 +844,12 @@ impl<'a> Matcher<'a> {
                         }
                     }
 
-                    if !hit_barrier && *max == Some(count) && count >= *min && *trailing_sep {
+                    if !hit_barrier
+                        && count > 0
+                        && count >= *min
+                        && *trailing_sep
+                        && (*max == Some(count) || broke_on_zero_progress)
+                    {
                         if let Some(sep_node) = sep.as_deref() {
                             if let Some((after_sep, mut sep_score)) =
                                 self.probe_declarative_prefix(sep_node, cur_pos, depth, cur_score)?

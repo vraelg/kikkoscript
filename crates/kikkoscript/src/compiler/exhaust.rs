@@ -69,7 +69,13 @@ enum Ctor {
     /// Spread-only list pattern `[..r]` (matches any runtime list, never non-lists).
     ListAny,
     /// Product over a fixed sorted set of record field names for this column.
-    Record(Vec<String>),
+    /// `nominal` preserves the canonical qualified name of nominal `record`
+    /// patterns (`A { x }`) so distinct nominal records in a union never erase
+    /// to the same structural constructor; `None` denotes unqualified `{ x }`.
+    Record {
+        nominal: Option<String>,
+        keys: Vec<String>,
+    },
     /// Nominal label or declared ADT constructor (payload arity = 1, or 0 for
     /// unit-payload nullary display formatting).
     Label(String),
@@ -90,7 +96,7 @@ impl Ctor {
             Ctor::Tuple(n) => *n,
             Ctor::ListCons => 2,
             Ctor::ListAny => 1,
-            Ctor::Record(fields) => fields.len(),
+            Ctor::Record { keys, .. } => keys.len(),
             Ctor::Label(_) => 1,
         }
     }
@@ -115,6 +121,7 @@ pub(crate) fn check_match<T, F>(
     scrut_ty: &Ty,
     match_span: &Span,
     struct_variant_ctors: &HashSet<String>,
+    nominal_record_qnames: &HashMap<String, String>,
     resolve_adt_ctors: &mut F,
 ) -> Result<(), Syntax>
 where
@@ -127,6 +134,7 @@ where
         scrut_ty,
         match_span,
         struct_variant_ctors,
+        nominal_record_qnames,
         resolve_adt_ctors,
     )
 }
@@ -140,6 +148,7 @@ pub(crate) fn check_match_with_guards<T, F>(
     scrut_ty: &Ty,
     match_span: &Span,
     struct_variant_ctors: &HashSet<String>,
+    nominal_record_qnames: &HashMap<String, String>,
     resolve_adt_ctors: &mut F,
 ) -> Result<(), Syntax>
 where
@@ -154,7 +163,7 @@ where
             ArmGuardKind::PureTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), true),
             ArmGuardKind::PartialTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), false),
             ArmGuardKind::Normal => (
-                lower_pattern(&arm.pattern.item, struct_variant_ctors),
+                lower_pattern(&arm.pattern.item, struct_variant_ctors, nominal_record_qnames),
                 arm.guard.is_none(),
             ),
         };
@@ -280,6 +289,7 @@ pub(crate) fn uncovered_union_members<F>(
     covered_arms: &[(&Pattern<UniqueSymbol>, &ArmGuardKind)],
     members: &[Ty],
     struct_variant_ctors: &HashSet<String>,
+    nominal_record_qnames: &HashMap<String, String>,
     resolve_adt_ctors: &mut F,
 ) -> Result<Vec<Ty>, ()>
 where
@@ -293,7 +303,11 @@ where
             }
             ArmGuardKind::PartialTypeGuard(_) => {}
             ArmGuardKind::Normal => {
-                matrix.push(vec![lower_pattern(pat, struct_variant_ctors)]);
+                matrix.push(vec![lower_pattern(
+                    pat,
+                    struct_variant_ctors,
+                    nominal_record_qnames,
+                )]);
             }
         }
     }
@@ -317,11 +331,15 @@ where
 }
 
 /// Converts a KikkoScript surface [`Pattern`] into a normalized [`Pat`].
-fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<String>) -> Pat {
+fn lower_pattern(
+    pat: &Pattern<UniqueSymbol>,
+    struct_variant_ctors: &HashSet<String>,
+    nominal_record_qnames: &HashMap<String, String>,
+) -> Pat {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => Pat::Wildcard,
         Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-            lower_pattern(&inner.item, struct_variant_ctors)
+            lower_pattern(&inner.item, struct_variant_ctors, nominal_record_qnames)
         }
         Pattern::Lit(lit) => match lit {
             Lit::Unit => Pat::Ctor {
@@ -363,13 +381,17 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<Str
         },
         Pattern::Label(tag, inner) => Pat::Ctor {
             ctor: Ctor::Label(tag.clone()),
-            args: vec![lower_pattern(&inner.item, struct_variant_ctors)],
+            args: vec![lower_pattern(
+                &inner.item,
+                struct_variant_ctors,
+                nominal_record_qnames,
+            )],
         },
         Pattern::Tuple(elems) => Pat::Ctor {
             ctor: Ctor::Tuple(elems.len()),
             args: elems
                 .iter()
-                .map(|e| lower_pattern(&e.item, struct_variant_ctors))
+                .map(|e| lower_pattern(&e.item, struct_variant_ctors, nominal_record_qnames))
                 .collect(),
         },
         Pattern::List { head, rest } => {
@@ -377,7 +399,11 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<Str
                 return match rest {
                     Some(r) => Pat::Ctor {
                         ctor: Ctor::ListAny,
-                        args: vec![lower_pattern(&r.item, struct_variant_ctors)],
+                        args: vec![lower_pattern(
+                            &r.item,
+                            struct_variant_ctors,
+                            nominal_record_qnames,
+                        )],
                     },
                     None => Pat::Ctor {
                         ctor: Ctor::ListNil,
@@ -386,7 +412,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<Str
                 };
             }
             let mut acc = match rest {
-                Some(r) => lower_pattern(&r.item, struct_variant_ctors),
+                Some(r) => lower_pattern(&r.item, struct_variant_ctors, nominal_record_qnames),
                 None => Pat::Ctor {
                     ctor: Ctor::ListNil,
                     args: Vec::new(),
@@ -395,7 +421,10 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<Str
             for elem in head.iter().rev() {
                 acc = Pat::Ctor {
                     ctor: Ctor::ListCons,
-                    args: vec![lower_pattern(&elem.item, struct_variant_ctors), acc],
+                    args: vec![
+                        lower_pattern(&elem.item, struct_variant_ctors, nominal_record_qnames),
+                        acc,
+                    ],
                 };
             }
             acc
@@ -403,25 +432,45 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<Str
         Pattern::Record { name, fields, .. } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
             for (k, sub) in fields {
-                sorted
-                    .entry(k.clone())
-                    .or_insert_with(|| lower_pattern(&sub.item, struct_variant_ctors));
+                sorted.entry(k.clone()).or_insert_with(|| {
+                    lower_pattern(&sub.item, struct_variant_ctors, nominal_record_qnames)
+                });
             }
             let keys: Vec<String> = sorted.keys().cloned().collect();
             let args: Vec<Pat> = sorted.into_values().collect();
-            let rec_pat = Pat::Ctor {
-                ctor: Ctor::Record(keys),
-                args,
-            };
             if let Some(ctor_name) = name {
                 if struct_variant_ctors.contains(ctor_name) {
+                    let rec_pat = Pat::Ctor {
+                        ctor: Ctor::Record {
+                            nominal: None,
+                            keys,
+                        },
+                        args,
+                    };
                     return Pat::Ctor {
                         ctor: Ctor::Label(ctor_name.clone()),
                         args: vec![rec_pat],
                     };
                 }
+                let qname = nominal_record_qnames
+                    .get(ctor_name)
+                    .cloned()
+                    .unwrap_or_else(|| ctor_name.clone());
+                return Pat::Ctor {
+                    ctor: Ctor::Record {
+                        nominal: Some(qname),
+                        keys,
+                    },
+                    args,
+                };
             }
-            rec_pat
+            Pat::Ctor {
+                ctor: Ctor::Record {
+                    nominal: None,
+                    keys,
+                },
+                args,
+            }
         }
     }
 }
@@ -457,7 +506,7 @@ where
             let mut key_set: BTreeSet<String> = BTreeSet::new();
             for pat in col_pats {
                 if let Pat::Ctor {
-                    ctor: Ctor::Record(keys),
+                    ctor: Ctor::Record { nominal: None, keys },
                     ..
                 } = pat
                 {
@@ -471,7 +520,13 @@ where
                 .iter()
                 .map(|k| row_fields.get(k).cloned().unwrap_or(Ty::Unit))
                 .collect();
-            Some(vec![(Ctor::Record(keys), field_tys)])
+            Some(vec![(
+                Ctor::Record {
+                    nominal: None,
+                    keys,
+                },
+                field_tys,
+            )])
         }
         Ty::Variant(row) => {
             let (fields, tail) = row.flatten();
@@ -499,12 +554,14 @@ where
                 let mut key_set: BTreeSet<String> = BTreeSet::new();
                 for pat in col_pats {
                     if let Pat::Ctor {
-                        ctor: Ctor::Record(keys),
+                        ctor: Ctor::Record { nominal, keys },
                         ..
                     } = pat
                     {
-                        for k in keys {
-                            key_set.insert(k.clone());
+                        if nominal.is_none() || nominal.as_deref() == Some(name.as_str()) {
+                            for k in keys {
+                                key_set.insert(k.clone());
+                            }
                         }
                     }
                 }
@@ -513,7 +570,13 @@ where
                     .iter()
                     .map(|k| row_fields.get(k).cloned().unwrap_or(Ty::Unit))
                     .collect();
-                Some(vec![(Ctor::Record(keys), field_tys)])
+                Some(vec![(
+                    Ctor::Record {
+                        nominal: Some(name.clone()),
+                        keys,
+                    },
+                    field_tys,
+                )])
             }
         },
         Ty::Singleton(s) => Some(vec![(
@@ -555,13 +618,13 @@ where
     match (ctor, ty) {
         (Ctor::Tuple(_), Ty::Tuple(elems)) => elems.clone(),
         (Ctor::ListCons, Ty::List(elem)) => vec![(**elem).clone(), ty.clone()],
-        (Ctor::Record(keys), Ty::Record(row)) => {
+        (Ctor::Record { keys, .. }, Ty::Record(row)) => {
             let (fields, _) = row.flatten();
             keys.iter()
                 .map(|k| fields.get(k).cloned().unwrap_or(Ty::Unit))
                 .collect()
         }
-        (Ctor::Record(keys), Ty::Named(name, args)) => {
+        (Ctor::Record { keys, .. }, Ty::Named(name, args)) => {
             if let Some(ExhaustTypeInfo::Record(fields)) = resolve_adt_ctors(name, args) {
                 return keys
                     .iter()
@@ -586,14 +649,27 @@ where
     }
 }
 
-/// Aligns a record pattern against the canonical `target_keys` of the column.
-fn expand_record_args(pat: &Pat, target_keys: &[String]) -> Option<Vec<Pat>> {
+/// Aligns a record pattern against the canonical `target_nominal` and `target_keys` of the column.
+fn expand_record_args(
+    pat: &Pat,
+    target_nominal: Option<&str>,
+    target_keys: &[String],
+) -> Option<Vec<Pat>> {
     match pat {
         Pat::Wildcard => Some(vec![Pat::Wildcard; target_keys.len()]),
         Pat::Ctor {
-            ctor: Ctor::Record(pat_keys),
+            ctor:
+                Ctor::Record {
+                    nominal: pat_nominal,
+                    keys: pat_keys,
+                },
             args,
         } => {
+            if let Some(pn) = pat_nominal.as_deref() {
+                if target_nominal != Some(pn) {
+                    return None;
+                }
+            }
             let mut out = Vec::with_capacity(target_keys.len());
             for key in target_keys {
                 if let Some(pos) = pat_keys.iter().position(|k| k == key) {
@@ -621,8 +697,12 @@ fn specialize_matrix(matrix: &[Vec<Pat>], ctor: &Ctor) -> Vec<Vec<Pat>> {
 
 fn specialize_row(row: &[Pat], ctor: &Ctor) -> Option<Vec<Pat>> {
     let (head, tail) = row.split_first()?;
-    if let Ctor::Record(target_keys) = ctor {
-        let mut expanded = expand_record_args(head, target_keys)?;
+    if let Ctor::Record {
+        nominal,
+        keys: target_keys,
+    } = ctor
+    {
+        let mut expanded = expand_record_args(head, nominal.as_deref(), target_keys)?;
         expanded.extend_from_slice(tail);
         return Some(expanded);
     }
@@ -705,19 +785,32 @@ where
             || matches!(member, Ty::Singleton(SingletonTy::Keyword(sk)) if sk == k),
         Ctor::Tuple(n) => matches!(member, Ty::Tuple(ts) if ts.len() == *n),
         Ctor::ListNil | Ctor::ListCons | Ctor::ListAny => matches!(member, Ty::List(_)),
-        Ctor::Record(pat_keys) => match member {
+        Ctor::Record {
+            nominal,
+            keys: pat_keys,
+        } => match member {
             Ty::Record(row) => {
+                if nominal.is_some() {
+                    return false;
+                }
                 let (fields, tail) = row.flatten();
                 pat_keys.iter().all(|k| {
                     fields.contains_key(k) || (!for_coverage && tail.is_some())
                 })
             }
-            Ty::Named(name, args) => match resolve_adt_ctors(name, args) {
-                Some(ExhaustTypeInfo::Record(fields)) => {
-                    pat_keys.iter().all(|k| fields.contains_key(k))
+            Ty::Named(name, args) => {
+                if let Some(pat_qname) = nominal {
+                    if pat_qname != name {
+                        return false;
+                    }
                 }
-                _ => false,
-            },
+                match resolve_adt_ctors(name, args) {
+                    Some(ExhaustTypeInfo::Record(fields)) => {
+                        pat_keys.iter().all(|k| fields.contains_key(k))
+                    }
+                    _ => false,
+                }
+            }
             _ => false,
         },
         Ctor::Label(tag) => match member {
@@ -881,9 +974,15 @@ where
         }
     }
 
-    // If the column is a `Record`, normalize every head constructor to the
-    // column's unified field set before specializing.
-    if let Ty::Record(_) = head_ty {
+    // If the column is a structural `Record` or unsealed nominal `Record`,
+    // normalize every head constructor to the column's unified field set before
+    // specializing (preserving nominal identity so `A { .. }` never covers `B`).
+    let is_record_col = matches!(head_ty, Ty::Record(_))
+        || matches!(
+            head_ty,
+            Ty::Named(name, args) if matches!(resolve_adt_ctors(name, args), Some(ExhaustTypeInfo::Record(_)))
+        );
+    if is_record_col {
         let mut col_pats: Vec<&Pat> = matrix.iter().filter_map(|r| r.first()).collect();
         col_pats.push(&vec[0]);
         let Some(complete) = complete_ctors(head_ty, &col_pats, resolve_adt_ctors) else {
@@ -1062,17 +1161,26 @@ where
             Ctor::ListNil => "[]".to_string(),
             Ctor::ListCons => format_list_witness(pat, ty, resolve_adt_ctors),
             Ctor::ListAny => "[.._]".to_string(),
-            Ctor::Record(keys) => {
+            Ctor::Record { nominal, keys } => {
                 let (nominal_prefix, row_fields) = match ty {
-                    Ty::Record(row) => (None, row.flatten().0),
+                    Ty::Record(row) => (
+                        nominal.as_deref().map(crate::common::nominal_display_name),
+                        row.flatten().0,
+                    ),
                     Ty::Named(name, args) => {
                         let fields = match resolve_adt_ctors(name, args) {
                             Some(ExhaustTypeInfo::Record(fs)) => fs,
                             _ => BTreeMap::new(),
                         };
-                        (Some(crate::common::nominal_display_name(name)), fields)
+                        let prefix = nominal
+                            .as_deref()
+                            .unwrap_or(name.as_str());
+                        (Some(crate::common::nominal_display_name(prefix)), fields)
                     }
-                    _ => (None, BTreeMap::new()),
+                    _ => (
+                        nominal.as_deref().map(crate::common::nominal_display_name),
+                        BTreeMap::new(),
+                    ),
                 };
                 let mut parts = Vec::new();
                 for (k, a) in keys.iter().zip(args.iter()) {

@@ -2657,11 +2657,10 @@ impl Unifier {
         loop {
             match cur {
                 FieldRow::Empty => return (fields, None),
-                FieldRow::Var(id) => match &self.arena.row_vars[id.0] {
-                    RowVarState::LinkField(next) => cur = next.clone(),
-                    RowVarState::UnboundField { .. } | RowVarState::SkolemField { .. } => {
-                        return (fields, Some(id))
-                    }
+                FieldRow::Var(id) => match self.arena.row_vars.get(id.0) {
+                    Some(RowVarState::LinkField(next)) => cur = next.clone(),
+                    Some(RowVarState::UnboundField { .. } | RowVarState::SkolemField { .. })
+                    | None => return (fields, Some(id)),
                     _ => unreachable!("FieldRow variable linked to non-field row"),
                 },
                 FieldRow::Extend { label, ty, tail } => {
@@ -2681,9 +2680,9 @@ impl Unifier {
                     EffectTag::normalize_set(&mut tags);
                     return (tags, None);
                 }
-                EffectRow::Var(id) => match &self.arena.row_vars[id.0] {
-                    RowVarState::LinkEffect(next) => cur = next.clone(),
-                    RowVarState::UnboundEffect { .. } => {
+                EffectRow::Var(id) => match self.arena.row_vars.get(id.0) {
+                    Some(RowVarState::LinkEffect(next)) => cur = next.clone(),
+                    Some(RowVarState::UnboundEffect { .. }) | None => {
                         EffectTag::normalize_set(&mut tags);
                         return (tags, Some(id));
                     }
@@ -3102,9 +3101,8 @@ impl Unifier {
                     }
                 }
                 None => {
-                    if out.remove(span_key).is_some() {
-                        conflicts.insert(*span_key);
-                    }
+                    out.remove(span_key);
+                    conflicts.insert(*span_key);
                 }
             }
         }

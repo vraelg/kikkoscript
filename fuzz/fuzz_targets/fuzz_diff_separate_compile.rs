@@ -190,6 +190,12 @@ fuzz_target!(|data: &[u8]| {
     let warm_res = host_a.compile_module_bytecode_with_cache(&module, &mut cache_a);
     match (whole_res, cold_res, warm_res) {
         (Ok((whole_lam, _whole_ty)), Ok(bc_cold), Ok(bc_warm)) => {
+            // Exercise portable Core `.kkb` v2 wire round-trip on separately compiled bytecode.
+            if let Ok(raw_kkb) = bc_cold.to_bytes() {
+                let decoded_bc = kikkoscript::HostBytecode::from_bytes(&raw_kkb)
+                    .expect("separately compiled .kkb v2 bytecode must decode cleanly");
+                let _ = eval_bytecode(decoded_bc);
+            }
             match (
                 eval_closure(Closure::wrap(whole_lam)),
                 eval_bytecode(bc_cold),

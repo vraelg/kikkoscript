@@ -25,7 +25,7 @@ use crate::{
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
-        tree::{Base, BinOp, HandleArmMatch, Pattern, RestartArm, ScopedHandleArm, SST},
+        tree::{Base, BinOp, HandleArmMatch, Pattern, RestartArm, ScopedHandleArm, UnaryOp, SST},
     },
 };
 
@@ -99,14 +99,23 @@ pub(crate) fn analyze_scope_moves(
     live_at_exit: &[UniqueSymbol],
     param_syms: &[UniqueSymbol],
     field_slots: &HashMap<SpanKey, u16>,
+    allow_take_cap: bool,
 ) -> MovePlan {
     let mut hard_captured = HashSet::new();
     collect_hard_captured_locals(body, &mut hard_captured, false);
 
     let mut total_sites = 0usize;
     let mut def_init_at_body = Vec::new();
+    let mut def_init_at_assign = HashMap::new();
     let mut def_init: HashSet<UniqueSymbol> = param_syms.iter().copied().collect();
-    count_sites_and_def_init(body, &mut total_sites, &mut def_init, &mut def_init_at_body);
+    count_sites_and_def_init(
+        body,
+        scope,
+        &mut total_sites,
+        &mut def_init,
+        &mut def_init_at_body,
+        &mut def_init_at_assign,
+    );
     let total_scoped_bodies = def_init_at_body.len();
 
     loop {
@@ -122,8 +131,10 @@ pub(crate) fn analyze_scope_moves(
         let mut ctx = BackwardCtx {
             scope,
             field_slots,
+            allow_take_cap,
             hard_captured: &hard_captured,
             def_init_at_body: &def_init_at_body,
+            def_init_at_assign: &def_init_at_assign,
             cursor: &mut cursor,
             body_cursor: &mut body_cursor,
             protected_bases: &mut protected_bases,
@@ -164,10 +175,12 @@ pub(crate) fn analyze_handle_dispatch_moves(
     scope: &Scope,
     param_syms: &[UniqueSymbol],
     field_slots: &HashMap<SpanKey, u16>,
+    allow_take_cap: bool,
 ) -> MovePlan {
     let mut hard_captured = HashSet::new();
     let mut total_sites = 0usize;
     let mut def_init_at_body = Vec::new();
+    let mut def_init_at_assign = HashMap::new();
     let mut body_ranges = Vec::with_capacity(arms.len());
     let base_init: HashSet<UniqueSymbol> = param_syms.iter().copied().collect();
 
@@ -176,16 +189,25 @@ pub(crate) fn analyze_handle_dispatch_moves(
         if let HandleArmMatch::Effect(eff) = &arm.matcher {
             // Effect matchers may fall through to later arms: keep all captures hard.
             collect_hard_captured_locals(eff, &mut hard_captured, true);
-            count_sites_and_def_init(eff, &mut total_sites, &mut arm_init, &mut def_init_at_body);
+            count_sites_and_def_init(
+                eff,
+                scope,
+                &mut total_sites,
+                &mut arm_init,
+                &mut def_init_at_body,
+                &mut def_init_at_assign,
+            );
         }
         insert_pattern_symbols(&arm.pattern.item, &mut arm_init);
         if let Some(guard) = &arm.guard {
             collect_hard_captured_locals(guard, &mut hard_captured, true);
             count_sites_and_def_init(
                 guard,
+                scope,
                 &mut total_sites,
                 &mut arm_init,
                 &mut def_init_at_body,
+                &mut def_init_at_assign,
             );
         }
         collect_hard_captured_locals(&arm.body, &mut hard_captured, false);
@@ -193,9 +215,11 @@ pub(crate) fn analyze_handle_dispatch_moves(
         let body_start = def_init_at_body.len();
         count_sites_and_def_init(
             &arm.body,
+            scope,
             &mut total_sites,
             &mut arm_init,
             &mut def_init_at_body,
+            &mut def_init_at_assign,
         );
         body_ranges.push((site_start, total_sites, body_start, def_init_at_body.len()));
     }
@@ -220,8 +244,10 @@ pub(crate) fn analyze_handle_dispatch_moves(
             let mut ctx = BackwardCtx {
                 scope,
                 field_slots,
+                allow_take_cap,
                 hard_captured: &hard_captured,
                 def_init_at_body: &def_init_at_body,
+                def_init_at_assign: &def_init_at_assign,
                 cursor: &mut cursor,
                 body_cursor: &mut body_cursor,
                 protected_bases: &mut protected_bases,
@@ -263,10 +289,12 @@ pub(crate) fn analyze_restart_dispatch_moves(
     scope: &Scope,
     param_syms: &[UniqueSymbol],
     field_slots: &HashMap<SpanKey, u16>,
+    allow_take_cap: bool,
 ) -> MovePlan {
     let mut hard_captured = HashSet::new();
     let mut total_sites = 0usize;
     let mut def_init_at_body = Vec::new();
+    let mut def_init_at_assign = HashMap::new();
     let mut body_ranges = Vec::with_capacity(arms.len());
     let base_init: HashSet<UniqueSymbol> = param_syms.iter().copied().collect();
 
@@ -278,9 +306,11 @@ pub(crate) fn analyze_restart_dispatch_moves(
         let body_start = def_init_at_body.len();
         count_sites_and_def_init(
             &arm.body,
+            scope,
             &mut total_sites,
             &mut arm_init,
             &mut def_init_at_body,
+            &mut def_init_at_assign,
         );
         body_ranges.push((site_start, total_sites, body_start, def_init_at_body.len()));
     }
@@ -302,8 +332,10 @@ pub(crate) fn analyze_restart_dispatch_moves(
             let mut ctx = BackwardCtx {
                 scope,
                 field_slots,
+                allow_take_cap,
                 hard_captured: &hard_captured,
                 def_init_at_body: &def_init_at_body,
+                def_init_at_assign: &def_init_at_assign,
                 cursor: &mut cursor,
                 body_cursor: &mut body_cursor,
                 protected_bases: &mut protected_bases,
@@ -476,13 +508,17 @@ fn collect_hard_captured_locals(
 }
 
 /// Forward preorder walk in exact `Compiler::walk` evaluation order: counts
-/// every `Base::Symbol` site and records the set of definitely-initialized
-/// locals at every `ScopedHandle` and `ScopedRestart`.
+/// every `Base::Symbol` site, records the set of definitely-initialized locals
+/// at every `ScopedHandle`/`ScopedRestart`, and snapshots the definitely-initialized
+/// local set prior to every nonlocal-targeting `Base::Assign` so `Opcode::TakeCap`
+/// never executes across a potentially uninitialized local or nonlocal read.
 fn count_sites_and_def_init(
     sst: &Spanned<SST>,
+    scope: &Scope,
     total_sites: &mut usize,
     def_init: &mut HashSet<UniqueSymbol>,
     def_init_at_body: &mut Vec<HashSet<UniqueSymbol>>,
+    def_init_at_assign: &mut HashMap<*const Spanned<SST>, HashSet<UniqueSymbol>>,
 ) {
     match &sst.item {
         SST::ScopedLambda(_) | SST::ScopedModule(_) | SST::ScopedDefer(_) => {}
@@ -516,26 +552,61 @@ fn count_sites_and_def_init(
             Base::TypeDecl(_) => {}
             Base::Impl(decl) => {
                 for (_, _, expr) in &decl.methods {
-                    count_sites_and_def_init(expr, total_sites, def_init, def_init_at_body);
+                    count_sites_and_def_init(
+                        expr,
+                        scope,
+                        total_sites,
+                        def_init,
+                        def_init_at_body,
+                        def_init_at_assign,
+                    );
                 }
                 def_init.insert(decl.dict_sym);
             }
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 for x in xs {
-                    count_sites_and_def_init(x, total_sites, def_init, def_init_at_body);
+                    count_sites_and_def_init(
+                        x,
+                        scope,
+                        total_sites,
+                        def_init,
+                        def_init_at_body,
+                        def_init_at_assign,
+                    );
                 }
             }
             Base::Record(fs) | Base::NominalRecord(_, fs) => {
                 for (_, v) in fs {
-                    count_sites_and_def_init(v, total_sites, def_init, def_init_at_body);
+                    count_sites_and_def_init(
+                        v,
+                        scope,
+                        total_sites,
+                        def_init,
+                        def_init_at_body,
+                        def_init_at_assign,
+                    );
                 }
             }
             // Must match `Compiler::record_update`: fields first, then base.
             Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
                 for (_, v) in fs {
-                    count_sites_and_def_init(v, total_sites, def_init, def_init_at_body);
+                    count_sites_and_def_init(
+                        v,
+                        scope,
+                        total_sites,
+                        def_init,
+                        def_init_at_body,
+                        def_init_at_assign,
+                    );
                 }
-                count_sites_and_def_init(base, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(
+                    base,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
             }
             Base::Field(r, _)
             | Base::UnaryOp(_, r)
@@ -543,44 +614,129 @@ fn count_sites_and_def_init(
             | Base::Raise(r)
             | Base::Warn(r)
             | Base::Defer(r) => {
-                count_sites_and_def_init(r, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(
+                    r,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
             }
             Base::Assign(pat, r) => {
-                count_sites_and_def_init(r, total_sites, def_init, def_init_at_body);
+                if unwrap_simple_assign_target(&pat.item)
+                    .and_then(|sym| scope.nonlocal_index(sym))
+                    .is_some()
+                {
+                    def_init_at_assign.insert(sst as *const Spanned<SST>, def_init.clone());
+                }
+                count_sites_and_def_init(
+                    r,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
                 insert_pattern_symbols(&pat.item, def_init);
             }
             // Must match `Compiler::call`: strictly left-to-right (`fun` first, then `arg`).
             Base::Call(fun, arg) => {
-                count_sites_and_def_init(fun, total_sites, def_init, def_init_at_body);
-                count_sites_and_def_init(arg, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(
+                    fun,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
+                count_sites_and_def_init(
+                    arg,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
             }
             Base::BinOp(_, left, right) => {
-                count_sites_and_def_init(left, total_sites, def_init, def_init_at_body);
-                count_sites_and_def_init(right, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(
+                    left,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
+                count_sites_and_def_init(
+                    right,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
             }
             Base::If(c, t, e) => {
-                count_sites_and_def_init(c, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(
+                    c,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
                 let mut init_t = def_init.clone();
-                count_sites_and_def_init(t, total_sites, &mut init_t, def_init_at_body);
+                count_sites_and_def_init(
+                    t,
+                    scope,
+                    total_sites,
+                    &mut init_t,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
                 let mut init_e = def_init.clone();
-                count_sites_and_def_init(e, total_sites, &mut init_e, def_init_at_body);
+                count_sites_and_def_init(
+                    e,
+                    scope,
+                    total_sites,
+                    &mut init_e,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
                 init_t.retain(|s| init_e.contains(s));
                 *def_init = init_t;
             }
             Base::Match(s, arms) => {
-                count_sites_and_def_init(s, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(
+                    s,
+                    scope,
+                    total_sites,
+                    def_init,
+                    def_init_at_body,
+                    def_init_at_assign,
+                );
                 let mut merged: Option<HashSet<UniqueSymbol>> = None;
                 for arm in arms {
                     let mut init_arm = def_init.clone();
                     insert_pattern_symbols(&arm.pattern.item, &mut init_arm);
                     if let Some(g) = &arm.guard {
-                        count_sites_and_def_init(g, total_sites, &mut init_arm, def_init_at_body);
+                        count_sites_and_def_init(
+                            g,
+                            scope,
+                            total_sites,
+                            &mut init_arm,
+                            def_init_at_body,
+                            def_init_at_assign,
+                        );
                     }
                     count_sites_and_def_init(
                         &arm.body,
+                        scope,
                         total_sites,
                         &mut init_arm,
                         def_init_at_body,
+                        def_init_at_assign,
                     );
                     match &mut merged {
                         Some(acc) => acc.retain(|sym| init_arm.contains(sym)),
@@ -736,8 +892,10 @@ impl LiveState {
 struct BackwardCtx<'a> {
     scope: &'a Scope,
     field_slots: &'a HashMap<SpanKey, u16>,
+    allow_take_cap: bool,
     hard_captured: &'a HashSet<UniqueSymbol>,
     def_init_at_body: &'a [HashSet<UniqueSymbol>],
+    def_init_at_assign: &'a HashMap<*const Spanned<SST>, HashSet<UniqueSymbol>>,
     cursor: &'a mut usize,
     body_cursor: &'a mut usize,
     protected_bases: &'a mut Vec<UniqueSymbol>,
@@ -764,27 +922,59 @@ fn strip_type_ascribe(mut sst: &Spanned<SST>) -> &Spanned<SST> {
     sst
 }
 
-/// Returns `true` when `sst` cannot execute user calls, algebraic effects,
-/// conditions, assignments, or reads of `target_sym` — guaranteeing a pure
-/// non-reentrant window between `TakeCap target_sym` and `SaveCap target_sym`.
-fn is_pure_non_reentrant_expr(sst: &Spanned<SST>, target_sym: UniqueSymbol) -> bool {
+/// Returns `true` when `sst` is statically guaranteed to be total,
+/// non-reentrant, condition-free, and free of catchable/defer-observable
+/// runtime errors (only uncatchable budget/resource exhaustion may abort it,
+/// which skips untrusted `defer` cleanups), and cannot read `target_sym`,
+/// any nonlocal capture (`LoadCap`), or any local not definitely initialized
+/// prior to the assignment.
+fn is_pure_non_reentrant_expr(
+    sst: &Spanned<SST>,
+    target_sym: UniqueSymbol,
+    scope: &Scope,
+    def_init: &HashSet<UniqueSymbol>,
+    field_slots: &HashMap<SpanKey, u16>,
+) -> bool {
     match &sst.item {
         SST::Base(base) => match base {
             Base::Lit(_) | Base::Label(_, _) | Base::Wildcard | Base::Builtin(_) => true,
-            Base::Symbol(sym) => *sym != target_sym,
-            Base::List(xs) | Base::Tuple(xs) => xs
-                .iter()
-                .all(|x| is_pure_non_reentrant_expr(x, target_sym)),
-            Base::Record(fs) | Base::NominalRecord(_, fs) => fs
-                .iter()
-                .all(|(_, v)| is_pure_non_reentrant_expr(v, target_sym)),
-            Base::UnaryOp(_, inner) | Base::TypeAscribe(inner, _) | Base::Field(inner, _) => {
-                is_pure_non_reentrant_expr(inner, target_sym)
+            Base::Symbol(sym) => {
+                *sym != target_sym
+                    && scope.local_index(*sym).is_some()
+                    && def_init.contains(sym)
             }
+            Base::List(xs) | Base::Tuple(xs) => xs.iter().all(|x| {
+                is_pure_non_reentrant_expr(x, target_sym, scope, def_init, field_slots)
+            }),
+            Base::Record(fs) | Base::NominalRecord(_, fs) => fs.iter().all(|(_, v)| {
+                is_pure_non_reentrant_expr(v, target_sym, scope, def_init, field_slots)
+            }),
+            Base::TypeAscribe(inner, _) | Base::UnaryOp(UnaryOp::Pos, inner) => {
+                is_pure_non_reentrant_expr(inner, target_sym, scope, def_init, field_slots)
+            }
+            // Only statically verified closed-record `FieldAt` projections are
+            // infallible; open or untyped `Base::Field` may signal `:std/missing-field`.
+            Base::Field(inner, _) => {
+                field_slots.contains_key(&sst.span.key())
+                    && is_pure_non_reentrant_expr(inner, target_sym, scope, def_init, field_slots)
+            }
+            // Reject re-entrant (`SmartMatch`), condition-raising (`Div`, `Rem`,
+            // `Pow`), and overflow-raising (`Add`, `Sub`, `Mul`) operators so no
+            // handler or `defer` cleanup can ever observe the temporary `Data::Unit`
+            // slot left by `Opcode::TakeCap`.
             Base::BinOp(op, a, b) => {
-                !matches!(op, BinOp::Div | BinOp::Rem)
-                    && is_pure_non_reentrant_expr(a, target_sym)
-                    && is_pure_non_reentrant_expr(b, target_sym)
+                matches!(
+                    op,
+                    BinOp::Concat
+                        | BinOp::SeqConcat
+                        | BinOp::Equal
+                        | BinOp::NotEqual
+                        | BinOp::Less
+                        | BinOp::Greater
+                        | BinOp::LessEqual
+                        | BinOp::GreaterEqual
+                ) && is_pure_non_reentrant_expr(a, target_sym, scope, def_init, field_slots)
+                    && is_pure_non_reentrant_expr(b, target_sym, scope, def_init, field_slots)
             }
             _ => false,
         },
@@ -793,23 +983,27 @@ fn is_pure_non_reentrant_expr(sst: &Spanned<SST>, target_sym: UniqueSymbol) -> b
 }
 
 /// Identifies the single `Base::Symbol(target_sym)` AST node inside `expr` that
-/// is guaranteed to execute inside a pure, non-reentrant, condition-free window
-/// right before `SaveCap target_sym`, allowing `Opcode::TakeCap` in-place CoW.
+/// is guaranteed to execute inside a pure, non-reentrant, condition-free,
+/// error-free window right before `SaveCap target_sym`, allowing `Opcode::TakeCap`
+/// in-place CoW.
 fn find_take_cap_node(
     pat: &Pattern<UniqueSymbol>,
     expr: &Spanned<SST>,
     scope: &Scope,
+    def_init: &HashSet<UniqueSymbol>,
+    field_slots: &HashMap<SpanKey, u16>,
 ) -> Option<*const Spanned<SST>> {
     let target_sym = unwrap_simple_assign_target(pat)?;
     scope.nonlocal_index(target_sym)?;
     let rhs = strip_type_ascribe(expr);
     match &rhs.item {
         // 1. `target := target ++ rhs` (`[..target, x]`) or `target := target ~ rhs`
-        //    with a pure, non-reentrant `rhs` that cannot read `target`.
+        //    with a pure, total, non-reentrant `rhs` that cannot read `target` or
+        //    any uninitialized/nonlocal symbol.
         SST::Base(Base::BinOp(BinOp::SeqConcat | BinOp::Concat, left, right)) => {
             let left_inner = strip_type_ascribe(left);
             if matches!(left_inner.item, SST::Base(Base::Symbol(s)) if s == target_sym)
-                && is_pure_non_reentrant_expr(right, target_sym)
+                && is_pure_non_reentrant_expr(right, target_sym, scope, def_init, field_slots)
             {
                 return Some(left_inner as *const Spanned<SST>);
             }
@@ -1038,7 +1232,21 @@ fn analyze_backward(
                     .is_some_and(|(base_sym, _)| pattern_binds_symbol(&pat.item, base_sym));
                 kill_pattern_symbols(&pat.item, live);
                 let prev_take_cap = ctx.take_cap_target;
-                ctx.take_cap_target = find_take_cap_node(&pat.item, expr, ctx.scope);
+                ctx.take_cap_target = if ctx.allow_take_cap {
+                    ctx.def_init_at_assign
+                        .get(&(sst as *const Spanned<SST>))
+                        .and_then(|def_init| {
+                            find_take_cap_node(
+                                &pat.item,
+                                expr,
+                                ctx.scope,
+                                def_init,
+                                ctx.field_slots,
+                            )
+                        })
+                } else {
+                    None
+                };
                 analyze_backward(
                     expr,
                     live,

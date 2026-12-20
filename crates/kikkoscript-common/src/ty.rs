@@ -791,7 +791,21 @@ pub fn concrete_types_disjoint(a: &Ty, b: &Ty) -> bool {
         | (Ty::Union(_), _)
         | (_, Ty::Union(_))
         | (Ty::Intersection(_), _)
-        | (_, Ty::Intersection(_)) => false,
+        | (_, Ty::Intersection(_))
+        | (Ty::Named(_, _), _)
+        | (_, Ty::Named(_, _)) => false,
+        // Callable subtypes (`Set`, `Keyword`, `:kw`, `Regex`, `EffectHandle`,
+        // bare-label `Variant`) inhabit `Ty::Function` at runtime.
+        (Ty::Function { .. }, other) | (other, Ty::Function { .. }) => !matches!(
+            other,
+            Ty::Function { .. }
+                | Ty::Set(_)
+                | Ty::Keyword
+                | Ty::Singleton(SingletonTy::Keyword(_))
+                | Ty::Regex
+                | Ty::EffectHandle { .. }
+                | Ty::Variant(_)
+        ),
         (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 != s2,
         (Ty::Singleton(s), other) | (other, Ty::Singleton(s)) => &s.base_ty() != other,
         (Ty::Tuple(xs), Ty::Tuple(ys)) => {
@@ -800,19 +814,6 @@ pub fn concrete_types_disjoint(a: &Ty, b: &Ty) -> bool {
                     .iter()
                     .zip(ys.iter())
                     .any(|(x, y)| concrete_types_disjoint(x, y))
-        }
-        (Ty::Named(n1, _), Ty::Named(n2, _)) => {
-            if n1 == n2 {
-                false
-            } else {
-                let q1 = n1.contains(NOMINAL_PROVENANCE_SEP);
-                let q2 = n2.contains(NOMINAL_PROVENANCE_SEP);
-                if q1 == q2 {
-                    true
-                } else {
-                    nominal_display_name(n1) != nominal_display_name(n2)
-                }
-            }
         }
         _ => ty_head_tag(a) != ty_head_tag(b),
     }
@@ -1831,5 +1832,63 @@ fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
                 count_eff_vars_in_ty(m, counts);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r4_c2_c4_concrete_types_disjoint_soundness() {
+        // R4-C2: `Ty::Named` must never be treated as disjoint from other types.
+        let secret = Ty::Named("Secret".to_string(), Vec::new());
+        let s1 = Ty::Named("S1".to_string(), Vec::new());
+        let s2 = Ty::Named("S2".to_string(), Vec::new());
+        assert!(!concrete_types_disjoint(&secret, &Ty::Int));
+        assert!(!concrete_types_disjoint(&Ty::Int, &secret));
+        assert!(!concrete_types_disjoint(&s1, &s2));
+        assert!(!matches!(
+            Ty::intersection(alloc::vec![secret.clone(), Ty::Int]),
+            Ty::Never
+        ));
+        assert!(!matches!(
+            Ty::intersection(alloc::vec![s1, s2]),
+            Ty::Never
+        ));
+        assert_eq!(
+            Ty::intersection(alloc::vec![secret.clone(), Ty::neg(Ty::Int)]),
+            Ty::Intersection(alloc::vec![secret.clone(), Ty::Neg(Box::new(Ty::Int))])
+        );
+        assert_eq!(
+            Ty::intersection(alloc::vec![Ty::Int, Ty::neg(secret.clone())]),
+            Ty::Intersection(alloc::vec![Ty::Int, Ty::Neg(Box::new(secret))])
+        );
+
+        // R4-C4: Callable subtypes inhabit `Ty::Function` at runtime.
+        let fn_ty = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Bool),
+            effect: EffectRow::Empty,
+        };
+        let callables = [
+            Ty::Set(Box::new(Ty::Int)),
+            Ty::Keyword,
+            Ty::singleton_keyword("foo"),
+            Ty::Regex,
+            Ty::EffectHandle {
+                tag: EffectTag::user(100, "Ask"),
+                arg: Box::new(Ty::Unit),
+                ret: Box::new(Ty::Int),
+            },
+            Ty::Variant(FieldRow::Empty),
+        ];
+        for c in &callables {
+            assert!(!concrete_types_disjoint(&fn_ty, c));
+            assert!(!concrete_types_disjoint(c, &fn_ty));
+        }
+        // Non-callable types remain provably disjoint from `Ty::Function`.
+        assert!(concrete_types_disjoint(&fn_ty, &Ty::Int));
+        assert!(concrete_types_disjoint(&fn_ty, &Ty::String));
     }
 }

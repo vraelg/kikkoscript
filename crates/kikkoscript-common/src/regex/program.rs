@@ -7,7 +7,7 @@ use alloc::{
 use crate::error::RegexCompileError;
 use super::{
     ast::{node_has_backref, RegexFlags, RegexProgram},
-    matcher::{next_unit_end, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
+    matcher::{next_unit_end_budgeted, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     parser::RxParser,
     types::{RegexMatch, RegexRuntimeError},
 };
@@ -251,7 +251,13 @@ impl RegexProgram {
             if pos >= input.len() {
                 return Ok(None);
             }
-            pos = match next_unit_end(input, pos, input.len(), self.flags.ascii) {
+            pos = match next_unit_end_budgeted(
+                input,
+                pos,
+                input.len(),
+                self.flags.ascii,
+                step_budget,
+            )? {
                 Some(next) => next,
                 None => return Ok(None),
             };
@@ -325,12 +331,24 @@ impl RegexProgram {
                 let advance = end.max(m_end);
                 if advance > pos {
                     pos = advance;
-                } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                } else if let Some(next) = next_unit_end_budgeted(
+                    input,
+                    pos,
+                    input.len(),
+                    self.flags.ascii,
+                    step_budget,
+                )? {
                     pos = next;
                 } else {
                     break;
                 }
-            } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+            } else if let Some(next) = next_unit_end_budgeted(
+                input,
+                pos,
+                input.len(),
+                self.flags.ascii,
+                step_budget,
+            )? {
                 pos = next;
             } else {
                 break;
@@ -384,24 +402,39 @@ impl RegexProgram {
                 }
                 out.push_str(&input[cursor..replace_start]);
                 let pos_slots = engine.materialize_top_pos_slots();
+                let cap_trail = core::mem::take(&mut engine.cap_trail);
+                drop(engine);
                 append_expanded_replacement(
                     &mut out,
                     replacement,
                     input,
                     &pos_slots,
-                    &engine.cap_trail,
+                    &cap_trail,
+                    step_budget,
                     max_output_bytes,
                 )?;
                 cursor = m_end.max(replace_start);
                 let advance = end.max(m_end);
                 if advance > pos {
                     pos = advance;
-                } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                } else if let Some(next) = next_unit_end_budgeted(
+                    input,
+                    pos,
+                    input.len(),
+                    self.flags.ascii,
+                    step_budget,
+                )? {
                     pos = next;
                 } else {
                     break;
                 }
-            } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+            } else if let Some(next) = next_unit_end_budgeted(
+                input,
+                pos,
+                input.len(),
+                self.flags.ascii,
+                step_budget,
+            )? {
                 pos = next;
             } else {
                 break;
@@ -417,32 +450,55 @@ impl RegexProgram {
 }
 
 /// Expands `$0`, `$1`, ..., `$<name>`, and `$$` in a `regex-replace` template
-/// while strictly bounding `out.len() <= max_output_bytes`.
+/// in strictly linear `O(T)` time while charging `step_budget` every 64 bytes
+/// and bounding `out.len() <= max_output_bytes`.
 fn append_expanded_replacement(
     out: &mut String,
     template: &str,
     input: &str,
     pos_slots: &[Option<(usize, usize)>],
     cap_trail: &[(String, usize, usize)],
+    step_budget: &mut usize,
     max_output_bytes: usize,
 ) -> Result<(), RegexRuntimeError> {
-    let push_checked = |out: &mut String, piece: &str| -> Result<(), RegexRuntimeError> {
+    let tick_bytes =
+        |scanned: &mut usize, add: usize, budget: &mut usize| -> Result<(), RegexRuntimeError> {
+            *scanned = scanned.saturating_add(add);
+            if *scanned >= 64 {
+                let steps = *scanned / 64;
+                *scanned %= 64;
+                if *budget < steps {
+                    *budget = 0;
+                    return Err(RegexRuntimeError::StepBudgetExceeded);
+                }
+                *budget -= steps;
+            }
+            Ok(())
+        };
+    let push_checked = |out: &mut String,
+                        piece: &str,
+                        scanned: &mut usize,
+                        budget: &mut usize|
+     -> Result<(), RegexRuntimeError> {
         if out.len().saturating_add(piece.len()) > max_output_bytes {
             return Err(RegexRuntimeError::OutputLimitExceeded(max_output_bytes));
         }
+        tick_bytes(scanned, piece.len(), budget)?;
         out.push_str(piece);
         Ok(())
     };
     let bytes = template.as_bytes();
     let mut i = 0usize;
     let mut lit_start = 0usize;
+    let mut scanned = 0usize;
     while i < bytes.len() {
+        tick_bytes(&mut scanned, 1, step_budget)?;
         if bytes[i] == b'$' {
             if i > lit_start {
-                push_checked(out, &template[lit_start..i])?;
+                push_checked(out, &template[lit_start..i], &mut scanned, step_budget)?;
             }
             if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
-                push_checked(out, "$")?;
+                push_checked(out, "$", &mut scanned, step_budget)?;
                 i += 2;
                 lit_start = i;
                 continue;
@@ -450,11 +506,12 @@ fn append_expanded_replacement(
             if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    tick_bytes(&mut scanned, 1, step_budget)?;
                     j += 1;
                 }
                 if let Ok(idx) = template[i + 1..j].parse::<usize>() {
                     if let Some(&(s, e)) = pos_slots.get(idx).and_then(|opt| opt.as_ref()) {
-                        push_checked(out, &input[s..e])?;
+                        push_checked(out, &input[s..e], &mut scanned, step_budget)?;
                     }
                 }
                 i = j;
@@ -462,25 +519,45 @@ fn append_expanded_replacement(
                 continue;
             }
             if i + 2 < bytes.len() && bytes[i + 1] == b'<' {
-                if let Some(rel_close) = template[i + 2..].find('>') {
-                    let name = &template[i + 2..i + 2 + rel_close];
-                    if !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                    {
-                        if let Some((_, s, e)) = cap_trail.iter().rev().find(|(k, _, _)| k == name)
-                        {
-                            push_checked(out, &input[*s..*e])?;
-                        }
-                        i = i + 2 + rel_close + 1;
-                        lit_start = i;
-                        continue;
+                // Single-pass forward scan over valid capture-name characters
+                // (`alnum | '_' | '-'`) up to `'>'`, stopping immediately on any
+                // invalid character (preventing quadratic `O(T^2)` scans on
+                // unclosed `"$<".repeat(N)` inputs).
+                let name_start = i + 2;
+                let mut j = name_start;
+                let mut closed = false;
+                for ch in template[name_start..].chars() {
+                    tick_bytes(&mut scanned, ch.len_utf8(), step_budget)?;
+                    if ch == '>' {
+                        closed = j > name_start;
+                        break;
                     }
+                    if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+                        j += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if closed {
+                    let name = &template[name_start..j];
+                    for (k, s, e) in cap_trail.iter().rev() {
+                        tick_bytes(
+                            &mut scanned,
+                            1usize.saturating_add(k.len().min(name.len())),
+                            step_budget,
+                        )?;
+                        if k == name {
+                            push_checked(out, &input[*s..*e], &mut scanned, step_budget)?;
+                            break;
+                        }
+                    }
+                    i = j + 1;
+                    lit_start = i;
+                    continue;
                 }
             }
             // Literal `$` when not followed by `$`, digit, or valid `<name>`
-            push_checked(out, "$")?;
+            push_checked(out, "$", &mut scanned, step_budget)?;
             i += 1;
             lit_start = i;
         } else {
@@ -488,7 +565,7 @@ fn append_expanded_replacement(
         }
     }
     if lit_start < template.len() {
-        push_checked(out, &template[lit_start..])?;
+        push_checked(out, &template[lit_start..], &mut scanned, step_budget)?;
     }
     Ok(())
 }

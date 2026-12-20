@@ -865,16 +865,27 @@ fn needs_space_between(
         return false;
     }
 
-    // Tight field/module access `.`, while preserving leading space before
-    // prefix field-accessor sections (`filter .active`, `= .host`, `map .db.port`).
-    // Only insert a space after `.` before `:keyword` or `/regex/` (the only
-    // non-`Op` tokens starting with an `OP_CHARS` byte where `.` would merge
-    // into `.:` or `./`). Keeping `.#_` tight preserves `OpSpacing::Tight`.
+    // Tight field/module/tuple-index access `.`, while preserving leading space
+    // before prefix field-accessor sections (`filter .active`, `= .host`,
+    // `map .db.port`, `map .0`). Keep a space after `.` before `:keyword` or
+    // `/regex/` (where `.` would merge into `.:` or `./`), and before numeric
+    // literals that are not pure ASCII digit tuple indices (`Float`, `Decimal`,
+    // radix `0xFF`/`0b10`/`0o77`, or `_`-separated `1_000`), because attaching
+    // `.` directly triggers tuple-index lexing (`is_after_field_dot`) and
+    // splits `.10.0e0` / `.1_000` / `.0xFF` across tokens on re-lexing.
     if matches!(&prev.token, Token::Op(op, _) if op == ".") {
-        return matches!(
-            curr.token,
-            Token::Lit(crate::common::Lit::Keyword(_) | crate::common::Lit::Regex(_))
-        );
+        return match &curr.token {
+            Token::Lit(
+                crate::common::Lit::Keyword(_)
+                | crate::common::Lit::Regex(_)
+                | crate::common::Lit::Float(_)
+                | crate::common::Lit::Decimal(_),
+            ) => true,
+            Token::Lit(crate::common::Lit::Integer(_)) => {
+                !curr.text.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        };
     }
     if let Token::Op(op, spacing) = &curr.token {
         if op == "." {

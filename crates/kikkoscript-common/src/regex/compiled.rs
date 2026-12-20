@@ -84,17 +84,30 @@ impl FirstSet {
         }
     }
 
-    /// O(1) check whether the pattern could possibly start matching at `input[pos..]`.
+    /// O(1) check whether the pattern could possibly start matching at `input[pos..]`,
+    /// mirroring [`Matcher::first_set_may_match_at`] (including Unicode NFC combining
+    /// marks following an ASCII base byte and 2-scalar `\r\n` clusters).
     #[inline]
     pub fn may_match_at(self, input: &str, pos: usize) -> bool {
         if self.nullable {
             return true;
         }
-        let Some(&b) = input.as_bytes().get(pos) else {
+        let bytes = input.as_bytes();
+        let Some(&b) = bytes.get(pos) else {
             return false;
         };
         if b < 128 {
-            ((self.ascii_mask >> b) & 1) != 0
+            if ((self.ascii_mask >> b) & 1) != 0 {
+                return true;
+            }
+            if self.matches_non_ascii {
+                if let Some(&nb) = bytes.get(pos + 1) {
+                    if nb >= 128 || (b == b'\r' && nb == b'\n') {
+                        return true;
+                    }
+                }
+            }
+            false
         } else {
             self.matches_non_ascii
         }
@@ -199,13 +212,19 @@ impl CompiledGrammar {
             });
         }
 
-        // Precompute `<rule>:sym<...>` proto candidate lists once in O(R^2) worst case
-        // (typically tiny), avoiding per-dispatch `format!` and full-map scans.
+        // Precompute `<rule>:sym<...>` proto candidate lists via binary search over
+        // `rules` (which is already sorted by `BTreeMap` key order) in O(R log R + C).
         for i in 0..rules.len() {
+            tick_budget(step_budget)?;
             let prefix = format!("{}:sym<", rules[i].name);
+            let start = rules.partition_point(|r| r.name.as_str() < prefix.as_str());
             let mut cands = Vec::new();
-            for r in &rules {
-                if r.name.starts_with(&prefix) && r.name.ends_with('>') {
+            for r in &rules[start..] {
+                if !r.name.starts_with(&prefix) {
+                    break;
+                }
+                tick_budget(step_budget)?;
+                if r.name.ends_with('>') {
                     cands.push(r.id);
                 }
             }
@@ -214,13 +233,56 @@ impl CompiledGrammar {
 
         let ws_rule = name_to_id.get("ws").copied();
 
-        // Bounded fixed-point iteration to compute conservative `FirstSet` per rule.
-        let mut rule_first: Vec<FirstSet> = vec![FirstSet::empty(); rules.len()];
+        // Bounded fixed-point pass computing transitive `MissingRule` and `Commit`/`CommitRule`
+        // presence per rule (used to keep Lookahead/Lookbehind and Conjunction FirstSets exact).
+        let mut rule_has_missing: Vec<bool> = vec![false; rules.len()];
+        let mut rule_has_cut: Vec<bool> = vec![false; rules.len()];
         let max_passes = rules.len().saturating_add(2).min(128);
+        let mut side_effects_converged = false;
         for _ in 0..max_passes {
             let mut changed = false;
             for i in 0..rules.len() {
-                let fs = compute_node_first_set(
+                tick_budget(step_budget)?;
+                let (m, c) = scan_node_side_effects(
+                    &rules[i].program.root,
+                    i,
+                    &rules,
+                    &name_to_id,
+                    ws_rule,
+                    &rule_has_missing,
+                    &rule_has_cut,
+                    0,
+                    step_budget,
+                )?;
+                if m && !rule_has_missing[i] {
+                    rule_has_missing[i] = true;
+                    changed = true;
+                }
+                if c && !rule_has_cut[i] {
+                    rule_has_cut[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                side_effects_converged = true;
+                break;
+            }
+        }
+        if !side_effects_converged {
+            // Fail closed on unconverged chains (> 128 passes) so pruning never
+            // skips a reachable `MissingRule` or `Commit`/`CommitRule` barrier.
+            rule_has_missing.fill(true);
+            rule_has_cut.fill(true);
+        }
+
+        // Bounded fixed-point iteration to compute conservative `FirstSet` (and
+        // zero-offset LTM/cut barrier reachability) per rule.
+        let mut rule_first: Vec<FirstInfo> = vec![FirstInfo::empty(); rules.len()];
+        let mut first_converged = false;
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for i in 0..rules.len() {
+                let info = compute_node_first_set(
                     &rules[i].program.root,
                     rules[i].program.flags,
                     i,
@@ -228,20 +290,30 @@ impl CompiledGrammar {
                     &name_to_id,
                     ws_rule,
                     &rule_first,
+                    &rule_has_missing,
+                    &rule_has_cut,
                     step_budget,
                 )?;
-                let merged = rule_first[i].union(fs);
+                let merged = rule_first[i].union(info);
                 if merged != rule_first[i] {
                     rule_first[i] = merged;
                     changed = true;
                 }
             }
             if !changed {
+                first_converged = true;
                 break;
             }
         }
-        for (i, fs) in rule_first.iter().copied().enumerate() {
-            rules[i].first_set = fs;
+        if !first_converged {
+            // Fail closed: mark unconverged deep chains completely unprunable so
+            // compiled execution preserves 100% parity with uncompiled matching.
+            rule_first.fill(FirstInfo::missing_rule());
+            rule_has_missing.fill(true);
+            rule_has_cut.fill(true);
+        }
+        for (i, info) in rule_first.iter().copied().enumerate() {
+            rules[i].first_set = info.set;
         }
 
         // Precompute per-branch `FirstSet` tables for every `AltLongest` in the grammar.
@@ -255,6 +327,8 @@ impl CompiledGrammar {
                 &name_to_id,
                 ws_rule,
                 &rule_first,
+                &rule_has_missing,
+                &rule_has_cut,
                 &mut alt_first_sets,
                 step_budget,
             )?;
@@ -318,6 +392,11 @@ impl CompiledGrammar {
     #[inline]
     pub(super) fn rule(&self, id: RuleId) -> &CompiledRule {
         &self.rules[id.0 as usize]
+    }
+
+    #[inline]
+    pub(super) fn get_rule(&self, id: RuleId) -> Option<&CompiledRule> {
+        self.rules.get(id.0 as usize)
     }
 
     #[inline]
@@ -697,7 +776,12 @@ fn builtin_first_set(cls: BuiltinClass, flags: RegexFlags) -> FirstSet {
 const ASCII_CANON_SINGLETON_MASK: u128 = (1u128 << b';') | (1u128 << b'K') | (1u128 << b'`');
 
 fn charset_first_set(set: &CharSet, flags: RegexFlags) -> FirstSet {
-    let mask = set.ascii_mask(flags.ignore_case, flags.ascii);
+    let mut mask = set.ascii_mask(flags.ignore_case, flags.ascii);
+    // In Unicode grapheme-atomic mode, `\r\n` is a 2-scalar grapheme cluster
+    // and therefore always matches any negated `<-[...]>` class.
+    if !flags.ascii && set.negated {
+        mask |= 1u128 << b'\r';
+    }
     let matches_non_ascii = if set.negated
         || (!flags.ascii && (flags.ignore_case || (mask & ASCII_CANON_SINGLETON_MASK) != 0))
     {
@@ -727,7 +811,14 @@ fn composite_class_first_set(cc: &CompositeCharClass, flags: RegexFlags) -> Firs
             mask |= 1u128 << b;
         }
     }
-    let matches_non_ascii = if cc.negated || (!flags.ascii && (mask & ASCII_CANON_SINGLETON_MASK) != 0) {
+    if !flags.ascii && cc.matches_grapheme("\r\n", flags.ignore_case) {
+        mask |= 1u128 << b'\r';
+    }
+    let has_subtracted_term = !flags.ascii && cc.terms.iter().any(|(is_add, _)| !*is_add);
+    let matches_non_ascii = if cc.negated
+        || has_subtracted_term
+        || (!flags.ascii && (mask & ASCII_CANON_SINGLETON_MASK) != 0)
+    {
         true
     } else {
         cc.terms.iter().any(|(is_add, atom)| {
@@ -829,6 +920,243 @@ fn literal_first_set(lit: &str, flags: RegexFlags) -> FirstSet {
     }
 }
 
+/// Internal fixed-point carrier pairing a conservative [`FirstSet`] with
+/// whether the node can hit an LTM declarative barrier (`::`, `:::`, frugal
+/// quantifier, unset backref) or a runtime `MissingRule` error before consuming
+/// input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FirstInfo {
+    set: FirstSet,
+    barrier_at_zero: bool,
+    may_error_at_zero: bool,
+}
+
+impl FirstInfo {
+    const fn empty() -> Self {
+        FirstInfo {
+            set: FirstSet::empty(),
+            barrier_at_zero: false,
+            may_error_at_zero: false,
+        }
+    }
+
+    const fn from_set(set: FirstSet) -> Self {
+        FirstInfo {
+            set,
+            barrier_at_zero: false,
+            may_error_at_zero: false,
+        }
+    }
+
+    const fn barrier() -> Self {
+        FirstInfo {
+            set: FirstSet::empty_nullable(),
+            barrier_at_zero: true,
+            may_error_at_zero: false,
+        }
+    }
+
+    const fn missing_rule() -> Self {
+        FirstInfo {
+            set: FirstSet::any_nullable(),
+            barrier_at_zero: true,
+            may_error_at_zero: true,
+        }
+    }
+
+    const fn union(self, other: Self) -> Self {
+        let barrier = self.barrier_at_zero || other.barrier_at_zero;
+        let may_err = self.may_error_at_zero || other.may_error_at_zero;
+        let mut set = self.set.union(other.set);
+        if barrier || may_err {
+            set.nullable = true;
+        }
+        FirstInfo {
+            set,
+            barrier_at_zero: barrier,
+            may_error_at_zero: may_err,
+        }
+    }
+}
+
+/// Returns `(may_raise_missing_rule, may_emit_cut)` anywhere inside `node`,
+/// transitively consulting `rule_has_missing` and `rule_has_cut`, while
+/// charging `step_budget` on every AST node visited.
+#[allow(clippy::too_many_arguments)]
+fn scan_node_side_effects(
+    node: &RxNode,
+    cur_rule_idx: usize,
+    rules: &[CompiledRule],
+    name_to_id: &BTreeMap<String, RuleId>,
+    ws_rule: Option<RuleId>,
+    rule_has_missing: &[bool],
+    rule_has_cut: &[bool],
+    depth: usize,
+    step_budget: &mut usize,
+) -> Result<(bool, bool), RegexRuntimeError> {
+    tick_budget(step_budget)?;
+    if depth > 64 {
+        return Ok((true, true));
+    }
+    Ok(match node {
+        RxNode::Commit | RxNode::CommitRule => (false, true),
+        RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
+            if let Some(ws_id) = ws_rule {
+                (rule_has_missing[ws_id.0 as usize], rule_has_cut[ws_id.0 as usize])
+            } else {
+                (false, false)
+            }
+        }
+        RxNode::Builtin(cls) => {
+            let bname = builtin_class_name(*cls);
+            if let Some(&rid) = name_to_id.get(bname) {
+                (rule_has_missing[rid.0 as usize], rule_has_cut[rid.0 as usize])
+            } else {
+                (false, false)
+            }
+        }
+        RxNode::Subrule { name, args, .. } => {
+            if let Some(&rid) = name_to_id.get(name.as_str()) {
+                (rule_has_missing[rid.0 as usize], rule_has_cut[rid.0 as usize])
+            } else if args.is_empty() && BuiltinClass::from_name(name.as_str()).is_some() {
+                (false, false)
+            } else {
+                (true, false)
+            }
+        }
+        RxNode::ProtoDispatch => {
+            let mut m = false;
+            let mut c = false;
+            for &cand_id in &rules[cur_rule_idx].proto_candidates {
+                tick_budget(step_budget)?;
+                m |= rule_has_missing[cand_id.0 as usize];
+                c |= rule_has_cut[cand_id.0 as usize];
+            }
+            (m, c)
+        }
+        RxNode::PosCapture(_, inner)
+        | RxNode::NamedCapture(_, inner)
+        | RxNode::WithFlags { body: inner, .. } => scan_node_side_effects(
+            inner,
+            cur_rule_idx,
+            rules,
+            name_to_id,
+            ws_rule,
+            rule_has_missing,
+            rule_has_cut,
+            depth + 1,
+            step_budget,
+        )?,
+        RxNode::Lookahead { body: inner, .. } | RxNode::Lookbehind { body: inner, .. } => {
+            // Lookarounds swallow cuts internally, but propagate MissingRule errors.
+            let (m, _) = scan_node_side_effects(
+                inner,
+                cur_rule_idx,
+                rules,
+                name_to_id,
+                ws_rule,
+                rule_has_missing,
+                rule_has_cut,
+                depth + 1,
+                step_budget,
+            )?;
+            (m, false)
+        }
+        RxNode::Seq(items)
+        | RxNode::AltOrdered(items)
+        | RxNode::AltLongest(items)
+        | RxNode::ConjOrdered(items)
+        | RxNode::ConjLongest(items) => {
+            let mut m = false;
+            let mut c = false;
+            for n in items {
+                let (nm, nc) = scan_node_side_effects(
+                    n,
+                    cur_rule_idx,
+                    rules,
+                    name_to_id,
+                    ws_rule,
+                    rule_has_missing,
+                    rule_has_cut,
+                    depth + 1,
+                    step_budget,
+                )?;
+                m |= nm;
+                c |= nc;
+            }
+            (m, c)
+        }
+        RxNode::Quant { body, sep, .. } => {
+            let (mut m, mut c) = scan_node_side_effects(
+                body,
+                cur_rule_idx,
+                rules,
+                name_to_id,
+                ws_rule,
+                rule_has_missing,
+                rule_has_cut,
+                depth + 1,
+                step_budget,
+            )?;
+            if let Some(s) = sep.as_deref() {
+                let (sm, sc) = scan_node_side_effects(
+                    s,
+                    cur_rule_idx,
+                    rules,
+                    name_to_id,
+                    ws_rule,
+                    rule_has_missing,
+                    rule_has_cut,
+                    depth + 1,
+                    step_budget,
+                )?;
+                m |= sm;
+                c |= sc;
+            }
+            (m, c)
+        }
+        RxNode::Goal {
+            open, goal, inner, ..
+        } => {
+            let (m1, c1) = scan_node_side_effects(
+                open,
+                cur_rule_idx,
+                rules,
+                name_to_id,
+                ws_rule,
+                rule_has_missing,
+                rule_has_cut,
+                depth + 1,
+                step_budget,
+            )?;
+            let (m2, c2) = scan_node_side_effects(
+                goal,
+                cur_rule_idx,
+                rules,
+                name_to_id,
+                ws_rule,
+                rule_has_missing,
+                rule_has_cut,
+                depth + 1,
+                step_budget,
+            )?;
+            let (m3, c3) = scan_node_side_effects(
+                inner,
+                cur_rule_idx,
+                rules,
+                name_to_id,
+                ws_rule,
+                rule_has_missing,
+                rule_has_cut,
+                depth + 1,
+                step_budget,
+            )?;
+            (m1 || m2 || m3, c1 || c2 || c3)
+        }
+        _ => (false, false),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_node_first_set(
     node: &RxNode,
@@ -837,44 +1165,66 @@ fn compute_node_first_set(
     rules: &[CompiledRule],
     name_to_id: &BTreeMap<String, RuleId>,
     ws_rule: Option<RuleId>,
-    rule_first: &[FirstSet],
+    rule_first: &[FirstInfo],
+    rule_has_missing: &[bool],
+    rule_has_cut: &[bool],
     step_budget: &mut usize,
-) -> Result<FirstSet, RegexRuntimeError> {
+) -> Result<FirstInfo, RegexRuntimeError> {
     tick_budget(step_budget)?;
     Ok(match node {
         RxNode::Empty
         | RxNode::Anchor(_)
-        | RxNode::Commit
-        | RxNode::CommitRule
         | RxNode::CaptureStart
         | RxNode::CaptureEnd
-        | RxNode::Lookahead { .. }
-        | RxNode::Lookbehind { .. }
-        | RxNode::ParamEq { .. } => FirstSet::empty_nullable(),
-        RxNode::ParamRef(_) | RxNode::Backref(_) => FirstSet::any_nullable(),
-        RxNode::Literal(s) => literal_first_set(s, flags),
-        RxNode::AnyChar => FirstSet::any_char(),
+        | RxNode::ParamEq { .. } => FirstInfo::from_set(FirstSet::empty_nullable()),
+        RxNode::Lookahead { body, .. } | RxNode::Lookbehind { body, .. } => {
+            let (may_missing, _) = scan_node_side_effects(
+                body,
+                cur_rule_idx,
+                rules,
+                name_to_id,
+                ws_rule,
+                rule_has_missing,
+                rule_has_cut,
+                0,
+                step_budget,
+            )?;
+            if may_missing {
+                FirstInfo::missing_rule()
+            } else {
+                FirstInfo::from_set(FirstSet::empty_nullable())
+            }
+        }
+        RxNode::Commit | RxNode::CommitRule => FirstInfo::barrier(),
+        RxNode::ParamRef(_) => FirstInfo::from_set(FirstSet::any_nullable()),
+        RxNode::Backref(_) => FirstInfo {
+            set: FirstSet::any_nullable(),
+            barrier_at_zero: true,
+            may_error_at_zero: false,
+        },
+        RxNode::Literal(s) => FirstInfo::from_set(literal_first_set(s, flags)),
+        RxNode::AnyChar => FirstInfo::from_set(FirstSet::any_char()),
         RxNode::LogicalNewline => {
             let mask = (1u128 << b'\n') | (1u128 << b'\r') | (1u128 << 0x0B) | (1u128 << 0x0C);
-            FirstSet {
+            FirstInfo::from_set(FirstSet {
                 ascii_mask: mask,
                 matches_non_ascii: !flags.ascii,
                 nullable: false,
-            }
+            })
         }
         RxNode::NotNewline => {
             let nl = (1u128 << b'\n') | (1u128 << b'\r') | (1u128 << 0x0B) | (1u128 << 0x0C);
-            FirstSet {
+            FirstInfo::from_set(FirstSet {
                 ascii_mask: !nl,
                 matches_non_ascii: true,
                 nullable: false,
-            }
+            })
         }
         RxNode::SigSpace | RxNode::Builtin(BuiltinClass::Ws) => {
             if let Some(ws_id) = ws_rule {
                 rule_first[ws_id.0 as usize]
             } else {
-                builtin_first_set(BuiltinClass::Ws, flags)
+                FirstInfo::from_set(builtin_first_set(BuiltinClass::Ws, flags))
             }
         }
         RxNode::Builtin(cls) => {
@@ -882,20 +1232,20 @@ fn compute_node_first_set(
             if let Some(&rid) = name_to_id.get(bname) {
                 rule_first[rid.0 as usize]
             } else {
-                builtin_first_set(*cls, flags)
+                FirstInfo::from_set(builtin_first_set(*cls, flags))
             }
         }
-        RxNode::CharBuiltin(cls) => builtin_first_set(*cls, flags),
+        RxNode::CharBuiltin(cls) => FirstInfo::from_set(builtin_first_set(*cls, flags)),
         RxNode::NegBuiltin(cls) => {
             let pos = builtin_first_set(*cls, flags);
-            FirstSet {
+            FirstInfo::from_set(FirstSet {
                 ascii_mask: !pos.ascii_mask,
                 matches_non_ascii: true,
                 nullable: false,
-            }
+            })
         }
-        RxNode::Class(set) => charset_first_set(set, flags),
-        RxNode::CompositeClass(cc) => composite_class_first_set(cc, flags),
+        RxNode::Class(set) => FirstInfo::from_set(charset_first_set(set, flags)),
+        RxNode::CompositeClass(cc) => FirstInfo::from_set(composite_class_first_set(cc, flags)),
         RxNode::PosCapture(_, inner) | RxNode::NamedCapture(_, inner) => compute_node_first_set(
             inner,
             flags,
@@ -904,6 +1254,8 @@ fn compute_node_first_set(
             name_to_id,
             ws_rule,
             rule_first,
+            rule_has_missing,
+            rule_has_cut,
             step_budget,
         )?,
         RxNode::WithFlags { flags: f, body } => compute_node_first_set(
@@ -914,13 +1266,17 @@ fn compute_node_first_set(
             name_to_id,
             ws_rule,
             rule_first,
+            rule_has_missing,
+            rule_has_cut,
             step_budget,
         )?,
         RxNode::Seq(items) => {
             let mut acc = FirstSet::empty();
             let mut all_null = true;
+            let mut barrier = false;
+            let mut may_err = false;
             for item in items {
-                let item_fs = compute_node_first_set(
+                let item_info = compute_node_first_set(
                     item,
                     flags,
                     cur_rule_idx,
@@ -928,22 +1284,34 @@ fn compute_node_first_set(
                     name_to_id,
                     ws_rule,
                     rule_first,
+                    rule_has_missing,
+                    rule_has_cut,
                     step_budget,
                 )?;
-                acc.ascii_mask |= item_fs.ascii_mask;
-                acc.matches_non_ascii |= item_fs.matches_non_ascii;
-                if !item_fs.nullable {
+                acc.ascii_mask |= item_info.set.ascii_mask;
+                acc.matches_non_ascii |= item_info.set.matches_non_ascii;
+                may_err |= item_info.may_error_at_zero;
+                if item_info.barrier_at_zero || item_info.may_error_at_zero {
+                    barrier = true;
+                    all_null = true;
+                    break;
+                }
+                if !item_info.set.nullable {
                     all_null = false;
                     break;
                 }
             }
             acc.nullable = all_null;
-            acc
+            FirstInfo {
+                set: acc,
+                barrier_at_zero: barrier,
+                may_error_at_zero: may_err,
+            }
         }
         RxNode::AltOrdered(branches) | RxNode::AltLongest(branches) => {
-            let mut acc = FirstSet::empty();
+            let mut acc = FirstInfo::empty();
             for b in branches {
-                let b_fs = compute_node_first_set(
+                let b_info = compute_node_first_set(
                     b,
                     flags,
                     cur_rule_idx,
@@ -951,21 +1319,38 @@ fn compute_node_first_set(
                     name_to_id,
                     ws_rule,
                     rule_first,
+                    rule_has_missing,
+                    rule_has_cut,
                     step_budget,
                 )?;
-                acc = acc.union(b_fs);
+                acc = acc.union(b_info);
             }
             acc
         }
         RxNode::ConjOrdered(branches) | RxNode::ConjLongest(branches) => {
             if branches.is_empty() {
-                FirstSet::empty_nullable()
+                FirstInfo::from_set(FirstSet::empty_nullable())
             } else {
-                // Every branch must match at `pos`: intersect non-nullable sets, or
-                // fall back to conservative union if all branches are nullable.
-                let mut sets = Vec::with_capacity(branches.len());
+                // Every branch must match at `pos`: intersect non-nullable sets ONLY
+                // when no branch can raise `MissingRule` or emit a cut after consuming
+                // its own prefix (otherwise evaluating branch 0 on its own FirstSet
+                // triggers a side effect before branch 1 is checked).
+                let mut infos = Vec::with_capacity(branches.len());
+                let mut any_side_effect = false;
                 for b in branches {
-                    sets.push(compute_node_first_set(
+                    let (m, c) = scan_node_side_effects(
+                        b,
+                        cur_rule_idx,
+                        rules,
+                        name_to_id,
+                        ws_rule,
+                        rule_has_missing,
+                        rule_has_cut,
+                        0,
+                        step_budget,
+                    )?;
+                    any_side_effect |= m || c;
+                    infos.push(compute_node_first_set(
                         b,
                         flags,
                         cur_rule_idx,
@@ -973,41 +1358,66 @@ fn compute_node_first_set(
                         name_to_id,
                         ws_rule,
                         rule_first,
+                        rule_has_missing,
+                        rule_has_cut,
                         step_budget,
                     )?);
                 }
-                let all_nullable = sets.iter().all(|s| s.nullable);
-                if all_nullable {
-                    let mut acc = FirstSet::empty_nullable();
-                    for s in sets {
-                        acc = acc.union(s);
+                let any_barrier = infos
+                    .iter()
+                    .any(|info| info.barrier_at_zero || info.may_error_at_zero);
+                let any_err = infos.iter().any(|info| info.may_error_at_zero);
+                let all_nullable = infos.iter().all(|info| info.set.nullable);
+                if any_barrier || all_nullable {
+                    let mut acc = FirstInfo {
+                        set: FirstSet::empty_nullable(),
+                        barrier_at_zero: any_barrier,
+                        may_error_at_zero: any_err,
+                    };
+                    for info in infos {
+                        acc = acc.union(info);
+                    }
+                    acc
+                } else if any_side_effect {
+                    let mut acc = FirstInfo::empty();
+                    for info in infos {
+                        acc = acc.union(info);
                     }
                     acc
                 } else {
-                    let mut mask = u128::MAX;
-                    let mut non_ascii = true;
-                    for s in &sets {
-                        if !s.nullable {
-                            mask &= s.ascii_mask;
-                            non_ascii &= s.matches_non_ascii;
+                    // Sound intersection across mixed `:a` ASCII and Unicode NFC/grapheme
+                    // branches matching `Matcher::first_set_may_match_at`: an ASCII lead byte
+                    // followed by a combining mark or `\r\n` can match a branch whose
+                    // `matches_non_ascii` is true even when its `ascii_mask` bit is 0.
+                    let mut acc_set: Option<(u128, bool)> = None;
+                    for info in &infos {
+                        if !info.set.nullable {
+                            acc_set = Some(match acc_set {
+                                None => (info.set.ascii_mask, info.set.matches_non_ascii),
+                                Some((mask, non_ascii)) => {
+                                    let next_mask = (mask & info.set.ascii_mask)
+                                        | if non_ascii { info.set.ascii_mask } else { 0 }
+                                        | if info.set.matches_non_ascii { mask } else { 0 };
+                                    let next_non_ascii = non_ascii && info.set.matches_non_ascii;
+                                    (next_mask, next_non_ascii)
+                                }
+                            });
                         }
                     }
-                    FirstSet {
+                    let (mask, non_ascii) = acc_set.unwrap_or((u128::MAX, true));
+                    FirstInfo::from_set(FirstSet {
                         ascii_mask: mask,
                         matches_non_ascii: non_ascii,
                         nullable: false,
-                    }
+                    })
                 }
             }
         }
-        RxNode::Goal {
-            open,
-            goal,
-            inner,
-            sigspace,
-            ..
-        } => {
-            let mut acc = compute_node_first_set(
+        RxNode::Goal { open, .. } => {
+            // `open ~ goal inner` is declarative through `open` and procedural at
+            // the `~` boundary: if `open` can match empty or hit a barrier at
+            // offset 0, LTM stops at offset 0 and runtime enters `inner`.
+            let open_info = compute_node_first_set(
                 open,
                 flags,
                 cur_rule_idx,
@@ -1015,57 +1425,33 @@ fn compute_node_first_set(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 step_budget,
             )?;
-            if acc.nullable {
-                acc.nullable = false;
-                let mut still_null = true;
-                if *sigspace {
-                    let ws_fs = if let Some(ws_id) = ws_rule {
-                        rule_first[ws_id.0 as usize]
-                    } else {
-                        builtin_first_set(BuiltinClass::Ws, flags)
-                    };
-                    acc.ascii_mask |= ws_fs.ascii_mask;
-                    acc.matches_non_ascii |= ws_fs.matches_non_ascii;
-                    still_null &= ws_fs.nullable;
+            if open_info.barrier_at_zero || open_info.may_error_at_zero || open_info.set.nullable {
+                FirstInfo {
+                    set: FirstSet {
+                        nullable: true,
+                        ..open_info.set
+                    },
+                    barrier_at_zero: true,
+                    may_error_at_zero: open_info.may_error_at_zero,
                 }
-                if still_null {
-                    let inner_fs = compute_node_first_set(
-                        inner,
-                        flags,
-                        cur_rule_idx,
-                        rules,
-                        name_to_id,
-                        ws_rule,
-                        rule_first,
-                        step_budget,
-                    )?;
-                    acc.ascii_mask |= inner_fs.ascii_mask;
-                    acc.matches_non_ascii |= inner_fs.matches_non_ascii;
-                    still_null &= inner_fs.nullable;
-                }
-                if still_null {
-                    let goal_fs = compute_node_first_set(
-                        goal,
-                        flags,
-                        cur_rule_idx,
-                        rules,
-                        name_to_id,
-                        ws_rule,
-                        rule_first,
-                        step_budget,
-                    )?;
-                    acc.ascii_mask |= goal_fs.ascii_mask;
-                    acc.matches_non_ascii |= goal_fs.matches_non_ascii;
-                    still_null &= goal_fs.nullable;
-                }
-                acc.nullable = still_null;
+            } else {
+                open_info
             }
-            acc
         }
-        RxNode::Quant { body, min, sep, .. } => {
-            let mut fs = compute_node_first_set(
+        RxNode::Quant {
+            body,
+            min,
+            max,
+            sep,
+            trailing_sep,
+            mode,
+            ..
+        } => {
+            let mut info = compute_node_first_set(
                 body,
                 flags,
                 cur_rule_idx,
@@ -1073,48 +1459,109 @@ fn compute_node_first_set(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 step_budget,
             )?;
+            if *mode == super::ast::QuantMode::Lazy {
+                info.set.nullable = true;
+                info.barrier_at_zero = true;
+                return Ok(info);
+            }
+            let body_nullable = info.set.nullable;
             if *min == 0 {
-                fs.nullable = true;
-            } else if fs.nullable && *min >= 2 {
+                info.set.nullable = true;
+            }
+            if !info.barrier_at_zero && !info.may_error_at_zero && body_nullable {
                 if let Some(s) = sep {
-                    let sep_fs = compute_node_first_set(
-                        s,
-                        flags,
-                        cur_rule_idx,
-                        rules,
-                        name_to_id,
-                        ws_rule,
-                        rule_first,
-                        step_budget,
-                    )?;
-                    fs.ascii_mask |= sep_fs.ascii_mask;
-                    fs.matches_non_ascii |= sep_fs.matches_non_ascii;
-                    fs.nullable = sep_fs.nullable;
+                    if *min >= 2 {
+                        let sep_info = compute_node_first_set(
+                            s,
+                            flags,
+                            cur_rule_idx,
+                            rules,
+                            name_to_id,
+                            ws_rule,
+                            rule_first,
+                            rule_has_missing,
+                            rule_has_cut,
+                            step_budget,
+                        )?;
+                        info.set.ascii_mask |= sep_info.set.ascii_mask;
+                        info.set.matches_non_ascii |= sep_info.set.matches_non_ascii;
+                        info.may_error_at_zero |= sep_info.may_error_at_zero;
+                        if sep_info.barrier_at_zero || sep_info.may_error_at_zero {
+                            info.barrier_at_zero = true;
+                            info.set.nullable = true;
+                        } else {
+                            info.set.nullable = sep_info.set.nullable;
+                        }
+                    } else if *trailing_sep && *max != Some(0) {
+                        let sep_info = compute_node_first_set(
+                            s,
+                            flags,
+                            cur_rule_idx,
+                            rules,
+                            name_to_id,
+                            ws_rule,
+                            rule_first,
+                            rule_has_missing,
+                            rule_has_cut,
+                            step_budget,
+                        )?;
+                        info.set.ascii_mask |= sep_info.set.ascii_mask;
+                        info.set.matches_non_ascii |= sep_info.set.matches_non_ascii;
+                        info.may_error_at_zero |= sep_info.may_error_at_zero;
+                        if sep_info.barrier_at_zero || sep_info.may_error_at_zero {
+                            info.barrier_at_zero = true;
+                        }
+                        info.set.nullable = true;
+                    }
                 }
             }
-            fs
+            info
         }
         RxNode::Subrule {
             name,
             zero_width,
             negated,
+            args,
             ..
         } => {
-            if *zero_width || *negated {
-                FirstSet::empty_nullable()
-            } else if let Some(&rid) = name_to_id.get(name.as_str()) {
-                rule_first[rid.0 as usize]
-            } else if let Some(cls) = BuiltinClass::from_name(name.as_str()) {
-                builtin_first_set(cls, flags)
+            if let Some(&rid) = name_to_id.get(name.as_str()) {
+                let target = rule_first[rid.0 as usize];
+                if *zero_width || *negated {
+                    if rule_has_missing[rid.0 as usize] {
+                        FirstInfo::missing_rule()
+                    } else {
+                        FirstInfo::from_set(FirstSet::empty_nullable())
+                    }
+                } else {
+                    target
+                }
+            } else if args.is_empty() {
+                if let Some(cls) = BuiltinClass::from_name(name.as_str()) {
+                    if *zero_width || *negated {
+                        FirstInfo::from_set(FirstSet::empty_nullable())
+                    } else {
+                        FirstInfo::from_set(builtin_first_set(cls, flags))
+                    }
+                } else {
+                    // Unknown subrule name raises `RegexRuntimeError::MissingRule`
+                    // whenever reached (even under zero-width `<?...>` / `<!...>`),
+                    // so FirstSet pruning must never skip it.
+                    FirstInfo::missing_rule()
+                }
             } else {
-                FirstSet::any_char()
+                // Parameterized calls to non-grammar names never fall back to
+                // `BuiltinClass`; runtime raises `MissingRule`.
+                FirstInfo::missing_rule()
             }
         }
         RxNode::ProtoDispatch => {
-            let mut acc = FirstSet::empty();
+            let mut acc = FirstInfo::empty();
             for &cand_id in &rules[cur_rule_idx].proto_candidates {
+                tick_budget(step_budget)?;
                 acc = acc.union(rule_first[cand_id.0 as usize]);
             }
             acc
@@ -1130,7 +1577,9 @@ fn collect_alt_first_sets(
     rules: &[CompiledRule],
     name_to_id: &BTreeMap<String, RuleId>,
     ws_rule: Option<RuleId>,
-    rule_first: &[FirstSet],
+    rule_first: &[FirstInfo],
+    rule_has_missing: &[bool],
+    rule_has_cut: &[bool],
     out: &mut BTreeMap<(RuleId, usize), Vec<FirstSet>>,
     step_budget: &mut usize,
 ) -> Result<(), RegexRuntimeError> {
@@ -1140,16 +1589,21 @@ fn collect_alt_first_sets(
             let key = (rules[cur_rule_idx].id, branches.as_ptr() as usize);
             let mut bsets = Vec::with_capacity(branches.len());
             for b in branches {
-                bsets.push(compute_node_first_set(
-                    b,
-                    flags,
-                    cur_rule_idx,
-                    rules,
-                    name_to_id,
-                    ws_rule,
-                    rule_first,
-                    step_budget,
-                )?);
+                bsets.push(
+                    compute_node_first_set(
+                        b,
+                        flags,
+                        cur_rule_idx,
+                        rules,
+                        name_to_id,
+                        ws_rule,
+                        rule_first,
+                        rule_has_missing,
+                        rule_has_cut,
+                        step_budget,
+                    )?
+                    .set,
+                );
                 collect_alt_first_sets(
                     b,
                     flags,
@@ -1158,6 +1612,8 @@ fn collect_alt_first_sets(
                     name_to_id,
                     ws_rule,
                     rule_first,
+                    rule_has_missing,
+                    rule_has_cut,
                     out,
                     step_budget,
                 )?;
@@ -1177,6 +1633,8 @@ fn collect_alt_first_sets(
                     name_to_id,
                     ws_rule,
                     rule_first,
+                    rule_has_missing,
+                    rule_has_cut,
                     out,
                     step_budget,
                 )?;
@@ -1193,6 +1651,8 @@ fn collect_alt_first_sets(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 out,
                 step_budget,
             )?;
@@ -1204,6 +1664,8 @@ fn collect_alt_first_sets(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 out,
                 step_budget,
             )?;
@@ -1215,6 +1677,8 @@ fn collect_alt_first_sets(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 out,
                 step_budget,
             )?;
@@ -1228,6 +1692,8 @@ fn collect_alt_first_sets(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 out,
                 step_budget,
             )?;
@@ -1240,6 +1706,8 @@ fn collect_alt_first_sets(
                     name_to_id,
                     ws_rule,
                     rule_first,
+                    rule_has_missing,
+                    rule_has_cut,
                     out,
                     step_budget,
                 )?;
@@ -1257,6 +1725,8 @@ fn collect_alt_first_sets(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 out,
                 step_budget,
             )?;
@@ -1270,6 +1740,8 @@ fn collect_alt_first_sets(
                 name_to_id,
                 ws_rule,
                 rule_first,
+                rule_has_missing,
+                rule_has_cut,
                 out,
                 step_budget,
             )?;
@@ -1277,4 +1749,43 @@ fn collect_alt_first_sets(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::BTreeMap, string::ToString, sync::Arc};
+
+    use super::CompiledGrammar;
+    use crate::regex::{RegexFlags, RegexProgram};
+
+    #[test]
+    fn m4_public_first_set_may_match_at_handles_nfc_combining_and_crlf() {
+        let mut g = BTreeMap::new();
+        g.insert(
+            "r".to_string(),
+            Arc::new(RegexProgram::compile("'é'", RegexFlags::default()).unwrap()),
+        );
+        g.insert(
+            "neg".to_string(),
+            Arc::new(RegexProgram::compile("<-[\r]>", RegexFlags::default()).unwrap()),
+        );
+        let cg = CompiledGrammar::compile(g).unwrap();
+        let r_id = cg.rule_id("r").unwrap();
+        let r_fs = cg.first_set(r_id).unwrap();
+        assert!(
+            r_fs.may_match_at("e\u{0301}", 0),
+            "FirstSet::may_match_at must return true for ASCII base + combining mark when matches_non_ascii is set"
+        );
+        assert!(
+            !r_fs.may_match_at("ex", 0),
+            "plain ASCII pair must not falsely match non-ASCII-only FirstSet"
+        );
+
+        let neg_id = cg.rule_id("neg").unwrap();
+        let neg_fs = cg.first_set(neg_id).unwrap();
+        assert!(
+            neg_fs.may_match_at("\r\n", 0),
+            "FirstSet::may_match_at must accept 2-scalar CRLF grapheme cluster"
+        );
+    }
 }

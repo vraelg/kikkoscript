@@ -524,20 +524,47 @@ pub fn is_nfc_quick(s: &str) -> NfcQuickCheck {
     }
 }
 
-/// Budgeted UAX #15 §9 `NFC_Quick_Check` scan (zero allocation).
-pub fn is_nfc_quick_budgeted(
+/// Budgeted 64-byte-chunked ASCII check charging 1 step per full 64-byte chunk
+/// before scanning the chunk.
+fn is_ascii_budgeted(s: &str, step_budget: &mut usize) -> Result<bool, NormError> {
+    for chunk in s.as_bytes().chunks(64) {
+        if chunk.len() == 64 {
+            if *step_budget == 0 {
+                return Err(NormError::StepBudgetExceeded);
+            }
+            *step_budget -= 1;
+        }
+        if !chunk.is_ascii() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Budgeted 64-byte-chunked byte-slice equality check charging 1 step per full
+/// 64-byte chunk before comparing the chunk.
+fn bytes_eq_budgeted(a: &[u8], b: &[u8], step_budget: &mut usize) -> Result<bool, NormError> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (ca, cb) in a.chunks(64).zip(b.chunks(64)) {
+        if ca.len() == 64 {
+            if *step_budget == 0 {
+                return Err(NormError::StepBudgetExceeded);
+            }
+            *step_budget -= 1;
+        }
+        if ca != cb {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn is_nfc_quick_chars_budgeted(
     s: &str,
     step_budget: &mut usize,
 ) -> Result<NfcQuickCheck, NormError> {
-    if s.is_ascii() {
-        let steps = s.len() / 64;
-        if *step_budget < steps {
-            *step_budget = 0;
-            return Err(NormError::StepBudgetExceeded);
-        }
-        *step_budget -= steps;
-        return Ok(NfcQuickCheck::Yes);
-    }
     let mut last_ccc = 0u8;
     let mut saw_maybe = false;
     let mut count = 0usize;
@@ -563,6 +590,17 @@ pub fn is_nfc_quick_budgeted(
     } else {
         NfcQuickCheck::Yes
     })
+}
+
+/// Budgeted UAX #15 §9 `NFC_Quick_Check` scan (zero allocation).
+pub fn is_nfc_quick_budgeted(
+    s: &str,
+    step_budget: &mut usize,
+) -> Result<NfcQuickCheck, NormError> {
+    if is_ascii_budgeted(s, step_budget)? {
+        return Ok(NfcQuickCheck::Yes);
+    }
+    is_nfc_quick_chars_budgeted(s, step_budget)
 }
 
 fn flush_cluster(
@@ -593,19 +631,13 @@ fn normalize_core_budgeted(
     step_budget: &mut usize,
     max_bytes: usize,
 ) -> Result<String, NormError> {
-    if s.is_ascii() {
+    if is_ascii_budgeted(s, step_budget)? {
         if s.len() > max_bytes {
             return Err(NormError::MemoryBudgetExceeded);
         }
-        let steps = s.len() / 64;
-        if *step_budget < steps {
-            *step_budget = 0;
-            return Err(NormError::StepBudgetExceeded);
-        }
-        *step_budget -= steps;
         return Ok(String::from(s));
     }
-    if !compat && compose && is_nfc_quick_budgeted(s, step_budget)? == NfcQuickCheck::Yes {
+    if !compat && compose && is_nfc_quick_chars_budgeted(s, step_budget)? == NfcQuickCheck::Yes {
         if s.len() > max_bytes {
             return Err(NormError::MemoryBudgetExceeded);
         }
@@ -746,13 +778,7 @@ pub fn canon_eq_budgeted(
     step_budget: &mut usize,
     max_bytes: usize,
 ) -> Result<bool, NormError> {
-    if a == b {
-        let steps = a.len() / 64;
-        if *step_budget < steps {
-            *step_budget = 0;
-            return Err(NormError::StepBudgetExceeded);
-        }
-        *step_budget -= steps;
+    if bytes_eq_budgeted(a.as_bytes(), b.as_bytes(), step_budget)? {
         return Ok(true);
     }
     let qa = is_nfc_quick_budgeted(a, step_budget)?;
@@ -773,13 +799,7 @@ pub fn canon_cmp_budgeted(
     step_budget: &mut usize,
     max_bytes: usize,
 ) -> Result<Ordering, NormError> {
-    if a == b {
-        let steps = a.len() / 64;
-        if *step_budget < steps {
-            *step_budget = 0;
-            return Err(NormError::StepBudgetExceeded);
-        }
-        *step_budget -= steps;
+    if bytes_eq_budgeted(a.as_bytes(), b.as_bytes(), step_budget)? {
         return Ok(Ordering::Equal);
     }
     let qa = is_nfc_quick_budgeted(a, step_budget)?;
@@ -803,16 +823,10 @@ pub fn canonical_casefold_budgeted(
     step_budget: &mut usize,
     max_bytes: usize,
 ) -> Result<String, NormError> {
-    if s.is_ascii() {
+    if is_ascii_budgeted(s, step_budget)? {
         if s.len() > max_bytes {
             return Err(NormError::MemoryBudgetExceeded);
         }
-        let steps = s.len() / 64;
-        if *step_budget < steps {
-            *step_budget = 0;
-            return Err(NormError::StepBudgetExceeded);
-        }
-        *step_budget -= steps;
         return Ok(s.to_ascii_lowercase());
     }
     let nfd = normalize_nfd_budgeted(s, step_budget, max_bytes)?;
@@ -965,5 +979,63 @@ mod tests {
             normalize_nfc_budgeted(&big, &mut plenty_steps, 64),
             Err(NormError::MemoryBudgetExceeded)
         );
+    }
+
+    #[test]
+    fn r4_m2_budgeted_norm_meters_10mb_ascii_and_eq_prescans() {
+        let ten_mb = "a".repeat(10_000_000);
+        let mut ten_mb_tail_non_ascii = ten_mb.clone();
+        ten_mb_tail_non_ascii.push('\u{00E9}');
+        let mut ten_mb_diff_end = "a".repeat(9_999_999);
+        ten_mb_diff_end.push('b');
+
+        for input in [ten_mb.as_str(), ten_mb_tail_non_ascii.as_str()] {
+            let mut b = 1usize;
+            assert_eq!(
+                is_nfc_quick_budgeted(input, &mut b),
+                Err(NormError::StepBudgetExceeded)
+            );
+            assert_eq!(b, 0);
+
+            let mut b = 1usize;
+            assert_eq!(
+                normalize_nfc_budgeted(input, &mut b, 20_000_000),
+                Err(NormError::StepBudgetExceeded)
+            );
+            assert_eq!(b, 0);
+
+            let mut b = 1usize;
+            assert_eq!(
+                normalize_nfd_budgeted(input, &mut b, 20_000_000),
+                Err(NormError::StepBudgetExceeded)
+            );
+            assert_eq!(b, 0);
+
+            let mut b = 1usize;
+            assert_eq!(
+                canonical_casefold_budgeted(input, &mut b, 20_000_000),
+                Err(NormError::StepBudgetExceeded)
+            );
+            assert_eq!(b, 0);
+        }
+
+        for (lhs, rhs) in [
+            (ten_mb.as_str(), ten_mb.as_str()),
+            (ten_mb.as_str(), ten_mb_diff_end.as_str()),
+        ] {
+            let mut b = 1usize;
+            assert_eq!(
+                canon_eq_budgeted(lhs, rhs, &mut b, 20_000_000),
+                Err(NormError::StepBudgetExceeded)
+            );
+            assert_eq!(b, 0);
+
+            let mut b = 1usize;
+            assert_eq!(
+                canon_cmp_budgeted(lhs, rhs, &mut b, 20_000_000),
+                Err(NormError::StepBudgetExceeded)
+            );
+            assert_eq!(b, 0);
+        }
     }
 }

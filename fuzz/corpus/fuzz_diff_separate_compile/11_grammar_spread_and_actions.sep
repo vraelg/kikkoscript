@@ -1,0 +1,21 @@
+@pub { Base-G }
+grammar Base-G do
+    token:a ws { <[\ \t]>* }
+    token:a num { <digit>+ }
+end
+@pub { Calc-Eval }
+use a.{ Base-G }
+grammar Calc-G do
+    ..Base-G
+    proto token:a term { <*> }
+    multi token:a term:sym<int> { <digit>+ }
+    multi token:a term:sym('->') { '->' }
+    rule:a TOP { <term> }
+end
+actions Calc-Eval for Calc-G do
+    term:sym<int> = ctx -> result-or 0 (parse-int ctx.text)
+    term:sym('->') = _ -> -1
+    TOP = ctx -> ctx.term
+end
+use b.{ Calc-Eval }
+(Calc-Eval.parse.TOP "123", Calc-Eval.parse.TOP "->")

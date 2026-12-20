@@ -19,9 +19,12 @@ use super::{
     unicode::{eq_char, is_word_char, is_ws_char},
 };
 use crate::unicode::{
-    grapheme::next_grapheme_end,
+    grapheme::{
+        is_guaranteed_grapheme_break, next_grapheme_end_budgeted,
+        next_grapheme_end_up_to_budgeted, GraphemeStep,
+    },
     norm::{
-        canon_decomp_1, canon_eq_budgeted, canonical_casefold_budgeted, is_nfc_quick,
+        canon_decomp_1, canon_eq_budgeted, canonical_casefold_budgeted, is_nfc_quick_budgeted,
         normalize_nfc_budgeted, NfcQuickCheck, NormError,
     },
 };
@@ -42,64 +45,101 @@ pub(super) fn norm_err_to_regex(e: NormError, alloc_budget: usize) -> RegexRunti
 
 /// Advances one atomic matching unit from `pos` within `input[..match_end]`:
 /// one UTF-8 scalar under `:a` (`ascii == true`), or one full UAX #29 extended
-/// grapheme cluster in default Raku S05 Unicode mode (with O(1) isolated-ASCII fast path).
+/// grapheme cluster in default Raku S05 Unicode mode (with O(1) isolated-ASCII
+/// fast path and step-budget charging every 64 bytes inside multi-scalar clusters).
 #[inline]
-pub(super) fn next_unit_end(
+pub(super) fn next_unit_end_budgeted(
     input: &str,
     pos: usize,
     match_end: usize,
     ascii: bool,
-) -> Option<usize> {
+    step_budget: &mut usize,
+) -> Result<Option<usize>, RegexRuntimeError> {
     if pos >= match_end {
-        return None;
+        return Ok(None);
     }
     let bytes = &input.as_bytes()[..match_end];
     let b0 = bytes[pos];
     if ascii {
         if b0 < 0x80 {
-            return Some(pos + 1);
+            return Ok(Some(pos + 1));
         }
-        return input[pos..match_end]
+        return Ok(input[pos..match_end]
             .chars()
             .next()
-            .map(|c| pos + c.len_utf8());
+            .map(|c| pos + c.len_utf8()));
     }
     if b0 < 0x80 && b0 != b'\r' && (pos + 1 >= match_end || bytes[pos + 1] < 0x80) {
-        return Some(pos + 1);
+        return Ok(Some(pos + 1));
     }
-    next_grapheme_end(&input[..match_end], pos)
+    let mut fwd_bytes = 0usize;
+    next_grapheme_end_budgeted(&input[..match_end], pos, &mut fwd_bytes, step_budget)
+        .map_err(|_| RegexRuntimeError::StepBudgetExceeded)
 }
 
 /// Returns `true` if `end` is a UAX #29 extended grapheme cluster boundary
-/// inside `s` (knowing `start` is a grapheme boundary and `start < end <= s.len()`).
+/// inside `s` (knowing `start` is a grapheme boundary and `start < end <= s.len()`),
+/// charging `step_budget` every 64 bytes scanned during backward/forward resync.
 #[inline]
-fn is_grapheme_boundary_after(s: &str, start: usize, end: usize) -> bool {
+fn is_grapheme_boundary_after(
+    s: &str,
+    start: usize,
+    end: usize,
+    step_budget: &mut usize,
+) -> Result<bool, RegexRuntimeError> {
     if end >= s.len() {
-        return true;
+        return Ok(true);
     }
     let bytes = s.as_bytes();
     let prev_b = bytes[end - 1];
     let next_b = bytes[end];
     if prev_b < 0x80 && prev_b != b'\r' && next_b < 0x80 {
-        return true;
+        return Ok(true);
     }
-    // Back up at most to the nearest isolated ASCII byte to avoid rescanning
-    // huge ASCII prefixes before a trailing combining sequence.
-    let mut scan = end - 1;
-    while scan > start {
-        if bytes[scan] < 0x80 && bytes[scan] != b'\r' && bytes[scan - 1] < 0x80 && bytes[scan - 1] != b'\r' {
-            break;
+    if let (Some(prev_ch), Some(next_ch)) = (s[start..end].chars().next_back(), s[end..].chars().next()) {
+        if is_guaranteed_grapheme_break(prev_ch, next_ch) {
+            return Ok(true);
         }
-        scan -= 1;
+    }
+    // Back up to the nearest guaranteed UAX #29 boundary (ticking every 64 bytes).
+    let mut scan = end;
+    let mut back_bytes = 0usize;
+    if let Some(mut cur_ch) = s[start..scan].chars().next_back() {
+        scan -= cur_ch.len_utf8();
+        while scan > start {
+            let Some(prev_ch) = s[start..scan].chars().next_back() else {
+                break;
+            };
+            if is_guaranteed_grapheme_break(prev_ch, cur_ch) {
+                break;
+            }
+            back_bytes += prev_ch.len_utf8();
+            if back_bytes >= 64 {
+                let steps = back_bytes / 64;
+                back_bytes %= 64;
+                if *step_budget < steps {
+                    *step_budget = 0;
+                    return Err(RegexRuntimeError::StepBudgetExceeded);
+                }
+                *step_budget -= steps;
+            }
+            cur_ch = prev_ch;
+            scan -= prev_ch.len_utf8();
+        }
     }
     let mut cur = scan;
+    let mut fwd_bytes = 0usize;
     while cur < end {
-        match next_grapheme_end(s, cur) {
-            Some(next) => cur = next,
-            None => return false,
+        match next_grapheme_end_up_to_budgeted(s, cur, Some(end), &mut fwd_bytes, step_budget)
+            .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+        {
+            GraphemeStep::End(next) => {
+                cur = next;
+            }
+            GraphemeStep::CrossedLimit | GraphemeStep::Eof => return Ok(false),
         }
     }
-    cur == end
+    Ok(cur == end)
 }
 
 /// Parameter-passing descriptor for subrule calls so `<*>` `ProtoDispatch`
@@ -175,18 +215,23 @@ pub(super) fn eq_param_strings_budgeted(
         canon_eq_budgeted(lhs, rhs, step_budget, PARAM_NORM_LIMIT)
             .map_err(|e| norm_err_to_regex(e, PARAM_NORM_LIMIT))
     } else {
-        if lhs.is_ascii() && rhs.is_ascii() {
-            if lhs.len() != rhs.len() {
-                return Ok(false);
-            }
+        if lhs.len() == rhs.len() {
             let mut checked = 0usize;
+            let mut all_ascii = true;
+            let mut ascii_eq = true;
             for (&a, &b) in lhs.as_bytes().iter().zip(rhs.as_bytes().iter()) {
                 tick_every_64(&mut checked)?;
+                if a >= 0x80 || b >= 0x80 {
+                    all_ascii = false;
+                    break;
+                }
                 if !a.eq_ignore_ascii_case(&b) {
-                    return Ok(false);
+                    ascii_eq = false;
                 }
             }
-            return Ok(true);
+            if all_ascii {
+                return Ok(ascii_eq);
+            }
         }
         let lf = canonical_casefold_budgeted(lhs, step_budget, PARAM_NORM_LIMIT)
             .map_err(|e| norm_err_to_regex(e, PARAM_NORM_LIMIT))?;
@@ -1049,11 +1094,15 @@ impl<'a> Matcher<'a> {
                 return true;
             }
             // In Unicode NFC/grapheme mode, an ASCII lead byte followed by a
-            // non-ASCII combining mark (`>= 0x80`) may compose into a non-ASCII
-            // character (e.g. `"e\u{0301}"` -> `'é'`).
-            !self.flags.ascii
-                && fs.matches_non_ascii
-                && bytes.get(pos + 1).is_some_and(|&nb| nb >= 128)
+            // non-ASCII combining mark (`>= 0x80`) or `\r` followed by `\n`
+            // forms a multi-scalar grapheme cluster that can match non-ASCII
+            // or negated grapheme classes (e.g. `"e\u{0301}"` -> `'é'`, `"\r\n"`
+            // matching `<-[\r\n]>`). Checked unconditionally when `matches_non_ascii`
+            // is true so nested `WithFlags` blocks remain sound too.
+            fs.matches_non_ascii
+                && bytes
+                    .get(pos + 1)
+                    .is_some_and(|&nb| nb >= 128 || (b == b'\r' && nb == b'\n'))
         } else {
             fs.matches_non_ascii
         }
@@ -1063,13 +1112,30 @@ impl<'a> Matcher<'a> {
     /// allocation whenever `g` is already ASCII or passes `NFC_QC == Yes`.
     #[inline]
     pub(super) fn grapheme_nfc<'b>(&mut self, g: &'b str) -> Result<Cow<'b, str>, RegexRuntimeError> {
-        if g.len() <= 1 || is_nfc_quick(g) == NfcQuickCheck::Yes {
+        if g.len() <= 1
+            || is_nfc_quick_budgeted(g, self.step_budget)
+                .map_err(|e| norm_err_to_regex(e, self.alloc_budget))?
+                == NfcQuickCheck::Yes
+        {
             return Ok(Cow::Borrowed(g));
         }
         let rem = self.alloc_budget.saturating_sub(self.alloc_used).max(256);
         let norm = normalize_nfc_budgeted(g, self.step_budget, rem)
             .map_err(|e| norm_err_to_regex(e, self.alloc_budget))?;
         Ok(Cow::Owned(norm))
+    }
+
+    #[inline]
+    fn bytes_is_ascii_budgeted(&mut self, bytes: &[u8]) -> Result<bool, RegexRuntimeError> {
+        for (idx, chunk) in bytes.chunks(64).enumerate() {
+            if idx > 0 {
+                self.tick()?;
+            }
+            if !chunk.is_ascii() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     #[inline]
@@ -1126,11 +1192,15 @@ impl<'a> Matcher<'a> {
             let rb = rest.as_bytes();
             if rb.len() >= lb.len() {
                 let mut matched_exact = true;
+                let mut prefix_all_ascii = true;
                 let mut mismatch_byte = 0u8;
                 let mut i = 0usize;
                 while i < lb.len() {
                     if (i & 63) == 0 && i > 0 {
                         self.tick()?;
+                    }
+                    if lb[i] >= 0x80 {
+                        prefix_all_ascii = false;
                     }
                     if rb[i] != lb[i] {
                         matched_exact = false;
@@ -1141,7 +1211,7 @@ impl<'a> Matcher<'a> {
                 }
                 if matched_exact {
                     let end = pos + lit.len();
-                    if is_grapheme_boundary_after(bounded_input, pos, end) {
+                    if is_grapheme_boundary_after(bounded_input, pos, end, self.step_budget)? {
                         return Ok(Some(end));
                     }
                     // Matched raw bytes landed mid-grapheme (e.g. `/e/` on `"e\u{0301}"` or
@@ -1150,19 +1220,22 @@ impl<'a> Matcher<'a> {
                 }
                 // If `lit` is pure ASCII and the mismatching input byte is also ASCII (not
                 // followed by a combining mark), no canonical NFC match is possible.
-                if lit.is_ascii()
+                if prefix_all_ascii
                     && mismatch_byte < 0x80
                     && rb.get(i + 1).is_none_or(|&nb| nb < 0x80)
+                    && self.bytes_is_ascii_budgeted(&lb[i..])?
                 {
                     return Ok(None);
                 }
-            } else if lit.is_ascii() && rest.is_ascii() {
+            } else if self.bytes_is_ascii_budgeted(rb)? && self.bytes_is_ascii_budgeted(lb)? {
                 return Ok(None);
             }
 
             // Grapheme-by-grapheme Unicode 17.0 canonical NFC comparison.
             let mut l_pos = 0usize;
             let mut r_pos = pos;
+            let mut l_fwd_bytes = 0usize;
+            let mut r_fwd_bytes = 0usize;
             let mut checked = 0usize;
             let rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used).max(4096);
             while l_pos < lit.len() {
@@ -1170,10 +1243,24 @@ impl<'a> Matcher<'a> {
                 if (checked & 15) == 0 {
                     self.tick()?;
                 }
-                let Some(l_end) = next_grapheme_end(lit, l_pos) else {
+                let Some(l_end) = next_grapheme_end_budgeted(
+                    lit,
+                    l_pos,
+                    &mut l_fwd_bytes,
+                    self.step_budget,
+                )
+                .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+                else {
                     break;
                 };
-                let Some(r_end) = next_grapheme_end(bounded_input, r_pos) else {
+                let Some(r_end) = next_grapheme_end_budgeted(
+                    bounded_input,
+                    r_pos,
+                    &mut r_fwd_bytes,
+                    self.step_budget,
+                )
+                .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+                else {
                     return Ok(None);
                 };
                 let lg = &lit[l_pos..l_end];
@@ -1189,46 +1276,43 @@ impl<'a> Matcher<'a> {
             return Ok(Some(r_pos));
         }
 
-        // Unicode `:i` (case-insensitive) mode: fast ASCII path first.
-        if lit.is_ascii() && rest.len() >= lit.len() {
-            let lb = lit.as_bytes();
-            let rb = rest.as_bytes();
+        // Unicode `:i` (case-insensitive) mode: single-pass budgeted ASCII fast path.
+        let lb = lit.as_bytes();
+        let rb = rest.as_bytes();
+        if rb.len() >= lb.len() {
             let mut all_ascii_match = true;
             let mut saw_non_ascii = false;
+            let mut mismatch_idx = 0usize;
             for i in 0..lb.len() {
                 if (i & 63) == 0 && i > 0 {
                     self.tick()?;
                 }
+                let l = lb[i];
                 let r = rb[i];
-                if r >= 0x80 {
+                if l >= 0x80 || r >= 0x80 {
                     saw_non_ascii = true;
                     all_ascii_match = false;
                     break;
                 }
-                if !r.eq_ignore_ascii_case(&lb[i]) {
+                if !r.eq_ignore_ascii_case(&l) {
                     all_ascii_match = false;
+                    mismatch_idx = i;
                     break;
                 }
             }
             if all_ascii_match {
                 let end = pos + lit.len();
-                if is_grapheme_boundary_after(bounded_input, pos, end) {
+                if is_grapheme_boundary_after(bounded_input, pos, end, self.step_budget)? {
                     return Ok(Some(end));
                 }
                 return Ok(None);
             }
-            if !saw_non_ascii && rest.as_bytes().get(lit.len()).is_none_or(|&b| b < 0x80) {
-                // Verify no non-ASCII byte occurred anywhere in the mismatched prefix.
-                let mut has_non_ascii = false;
-                for &b in &rb[..lb.len()] {
-                    if b >= 0x80 {
-                        has_non_ascii = true;
-                        break;
-                    }
-                }
-                if !has_non_ascii {
-                    return Ok(None);
-                }
+            if !saw_non_ascii
+                && rb.get(lb.len()).is_none_or(|&b| b < 0x80)
+                && self.bytes_is_ascii_budgeted(&lb[mismatch_idx + 1..])?
+                && self.bytes_is_ascii_budgeted(&rb[mismatch_idx + 1..lb.len()])?
+            {
+                return Ok(None);
             }
         }
 
@@ -1244,7 +1328,9 @@ impl<'a> Matcher<'a> {
             if (checked & 15) == 0 {
                 self.tick()?;
             }
-            let Some(g_end) = next_unit_end(self.input, cur, self.match_end, false) else {
+            let Some(g_end) =
+                next_unit_end_budgeted(self.input, cur, self.match_end, false, self.step_budget)?
+            else {
                 return Ok(None);
             };
             let rg = &bounded_input[cur..g_end];
@@ -1279,48 +1365,72 @@ impl<'a> Matcher<'a> {
     }
 
     /// Base scalar of the unit immediately before `pos` (honoring grapheme
-    /// boundaries in Unicode mode so `"cafe\u{0301}"` ends on a word character).
+    /// boundaries in Unicode mode so `"cafe\u{0301}"` ends on a word character),
+    /// with O(1) guaranteed UAX #29 boundary stop and budgeted stepping every
+    /// 64 bytes on long combining clusters.
     #[inline]
-    fn unit_base_before(&self, pos: usize) -> Option<char> {
+    fn unit_base_before(&mut self, pos: usize) -> Result<Option<char>, RegexRuntimeError> {
         if self.flags.ascii {
-            return self.char_before(pos);
+            return Ok(self.char_before(pos));
         }
         if pos == 0 {
-            return self.slice_ctx.prev_char;
+            return Ok(self.slice_ctx.prev_char);
         }
         let bytes = self.input.as_bytes();
         if bytes[pos - 1] < 0x80 {
-            return Some(bytes[pos - 1] as char);
+            return Ok(Some(bytes[pos - 1] as char));
         }
-        // Scan back to the nearest isolated ASCII byte, then step forward by
-        // graphemes to locate the exact start of the grapheme ending at `pos`.
-        let mut scan = pos - 1;
-        while scan > 0 {
-            if bytes[scan] < 0x80
-                && bytes[scan] != b'\r'
-                && bytes[scan - 1] < 0x80
-                && bytes[scan - 1] != b'\r'
-            {
-                break;
+        // Step backward to the nearest guaranteed UAX #29 grapheme break
+        // (O(1) on ordinary non-ASCII text like `"é".repeat(50_000)`), charging
+        // `self.tick()` every 64 bytes on degenerate multi-scalar clusters.
+        let mut scan = pos;
+        let mut back_bytes = 0usize;
+        if let Some(mut cur_ch) = self.input[..scan].chars().next_back() {
+            scan -= cur_ch.len_utf8();
+            while scan > 0 {
+                let Some(prev_ch) = self.input[..scan].chars().next_back() else {
+                    break;
+                };
+                if is_guaranteed_grapheme_break(prev_ch, cur_ch) {
+                    break;
+                }
+                back_bytes += prev_ch.len_utf8();
+                if back_bytes >= 64 {
+                    let steps = back_bytes / 64;
+                    back_bytes %= 64;
+                    if *self.step_budget < steps {
+                        *self.step_budget = 0;
+                        return Err(RegexRuntimeError::StepBudgetExceeded);
+                    }
+                    *self.step_budget -= steps;
+                }
+                cur_ch = prev_ch;
+                scan -= prev_ch.len_utf8();
             }
-            scan -= 1;
-        }
-        while scan > 0 && !self.input.is_char_boundary(scan) {
-            scan -= 1;
         }
         let mut cur = scan;
         let mut last_start = scan;
+        let mut fwd_bytes = 0usize;
         while cur < pos {
             last_start = cur;
-            match next_grapheme_end(&self.input[..pos], cur) {
-                Some(next) => cur = next,
+            match next_grapheme_end_budgeted(
+                &self.input[..pos],
+                cur,
+                &mut fwd_bytes,
+                self.step_budget,
+            )
+            .map_err(|_| RegexRuntimeError::StepBudgetExceeded)?
+            {
+                Some(next) => {
+                    cur = next;
+                }
                 None => break,
             }
         }
-        self.input[last_start..pos]
+        Ok(self.input[last_start..pos]
             .chars()
             .next()
-            .map(|c| canon_decomp_1(c).unwrap_or(c))
+            .map(|c| canon_decomp_1(c).unwrap_or(c)))
     }
 
     /// Base scalar of the unit immediately starting at `pos`.
@@ -1333,8 +1443,8 @@ impl<'a> Matcher<'a> {
             .map(|c| canon_decomp_1(c).unwrap_or(c))
     }
 
-    pub(super) fn check_anchor(&self, anchor: Anchor, pos: usize) -> bool {
-        match anchor {
+    pub(super) fn check_anchor(&mut self, anchor: Anchor, pos: usize) -> Result<bool, RegexRuntimeError> {
+        Ok(match anchor {
             Anchor::StartOfString => pos == 0 && self.slice_ctx.at_doc_start,
             Anchor::EndOfString => pos == self.input.len() && self.slice_ctx.at_doc_end,
             Anchor::StartOfLine => {
@@ -1359,7 +1469,7 @@ impl<'a> Matcher<'a> {
             }
             Anchor::WordBoundary => {
                 let before = self
-                    .unit_base_before(pos)
+                    .unit_base_before(pos)?
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
                     .unit_base_after(pos)
@@ -1368,7 +1478,7 @@ impl<'a> Matcher<'a> {
             }
             Anchor::NonWordBoundary => {
                 let before = self
-                    .unit_base_before(pos)
+                    .unit_base_before(pos)?
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
                     .unit_base_after(pos)
@@ -1377,7 +1487,7 @@ impl<'a> Matcher<'a> {
             }
             Anchor::LeftWordBoundary => {
                 let before = self
-                    .unit_base_before(pos)
+                    .unit_base_before(pos)?
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
                     .unit_base_after(pos)
@@ -1386,20 +1496,20 @@ impl<'a> Matcher<'a> {
             }
             Anchor::RightWordBoundary => {
                 let before = self
-                    .unit_base_before(pos)
+                    .unit_base_before(pos)?
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
                     .unit_base_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before && !after
             }
-        }
+        })
     }
 
     pub(super) fn match_default_ws(&mut self, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
         let ascii = self.flags.ascii;
         let before_word = self
-            .unit_base_before(pos)
+            .unit_base_before(pos)?
             .is_some_and(|c| is_word_char(c, ascii));
         let after_word = self
             .unit_base_after(pos)
@@ -1411,7 +1521,9 @@ impl<'a> Matcher<'a> {
         }
         let mut cur = pos;
         let mut scanned = 0usize;
-        while let Some(next_end) = next_unit_end(self.input, cur, self.match_end, ascii) {
+        while let Some(next_end) =
+            next_unit_end_budgeted(self.input, cur, self.match_end, ascii, self.step_budget)?
+        {
             let Some(ch) = self.input[cur..next_end].chars().next() else {
                 break;
             };
@@ -1437,7 +1549,14 @@ impl<'a> Matcher<'a> {
         match cls {
             BuiltinClass::Ws => self.match_default_ws(pos),
             BuiltinClass::Ident => {
-                let Some(first_end) = next_unit_end(self.input, pos, self.match_end, ascii) else {
+                let Some(first_end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    ascii,
+                    self.step_budget,
+                )?
+                else {
                     return Ok(None);
                 };
                 let first_raw = self.input[pos..first_end].chars().next().unwrap();
@@ -1456,7 +1575,13 @@ impl<'a> Matcher<'a> {
                 }
                 let mut cur = first_end;
                 let mut scanned = 1usize;
-                while let Some(next_end) = next_unit_end(self.input, cur, self.match_end, ascii) {
+                while let Some(next_end) = next_unit_end_budgeted(
+                    self.input,
+                    cur,
+                    self.match_end,
+                    ascii,
+                    self.step_budget,
+                )? {
                     let raw = self.input[cur..next_end].chars().next().unwrap();
                     let ch = if ascii {
                         raw
@@ -1476,7 +1601,14 @@ impl<'a> Matcher<'a> {
                 Ok(Some(cur))
             }
             other => {
-                let Some(end) = next_unit_end(self.input, pos, self.match_end, ascii) else {
+                let Some(end) = next_unit_end_budgeted(
+                    self.input,
+                    pos,
+                    self.match_end,
+                    ascii,
+                    self.step_budget,
+                )?
+                else {
                     return Ok(None);
                 };
                 let raw = self.input[pos..end].chars().next().unwrap();

@@ -45,10 +45,18 @@ impl Unifier {
             TypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_type_expr(inner)?)),
             TypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             TypeExpr::Var(sym) => {
-                if let Some(scope) = self.scopes.ann_var_scopes.last() {
-                    if let Some(ty) = scope.get(sym) {
-                        return Ok(ty.clone());
-                    }
+                if let Some(ty) = self
+                    .scopes
+                    .ann_var_scopes
+                    .last()
+                    .and_then(|scope| scope.get(sym))
+                {
+                    Self::charge_ty_nodes_budget(
+                        ty,
+                        &mut self.limits.resolve_type_budget,
+                        &te.span,
+                    )?;
+                    return Ok(ty.clone());
                 }
                 let fresh = self.fresh_ty_var(VarKind::Any);
                 if let Some(scope) = self.scopes.ann_var_scopes.last_mut() {
@@ -341,6 +349,83 @@ impl Unifier {
         }
     }
 
+    /// Charges `budget` once per AST node inside `ty` before cloning an
+    /// already-expanded type argument during parametric alias substitution,
+    /// preventing exponential DAG aliases (`A1 -> A2 -> ... -> An`) from
+    /// cloning millions of nodes for a handful of recursive calls.
+    fn charge_ty_nodes_budget(ty: &Ty, budget: &mut usize, span: &Span) -> Result<(), Syntax> {
+        let mut stack: Vec<&Ty> = vec![ty];
+        while let Some(cur) = stack.pop() {
+            if *budget == 0 {
+                return Err(Syntax::error(
+                    "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                    span,
+                ));
+            }
+            *budget -= 1;
+            match cur {
+                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                    stack.push(inner);
+                }
+                Ty::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Ty::Function { arg, ret, effect } => {
+                    stack.push(arg);
+                    stack.push(ret);
+                    let mut er = effect;
+                    while let EffectRow::Extend { tail, .. } = er {
+                        if *budget == 0 {
+                            return Err(Syntax::error(
+                                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                                span,
+                            ));
+                        }
+                        *budget -= 1;
+                        er = tail;
+                    }
+                }
+                Ty::EffectHandle { arg, ret, .. } => {
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                    if xs.len() > *budget {
+                        *budget = 0;
+                        return Err(Syntax::error(
+                            "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                            span,
+                        ));
+                    }
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut r = row;
+                    while let FieldRow::Extend { ty: fty, tail, .. } = r {
+                        if *budget == 0 {
+                            return Err(Syntax::error(
+                                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                                span,
+                            ));
+                        }
+                        *budget -= 1;
+                        stack.push(fty);
+                        r = tail;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn charge_ty_nodes(&mut self, ty: &Ty, span: &Span) -> Result<(), Syntax> {
+        Self::charge_ty_nodes_budget(ty, &mut self.limits.resolve_type_budget, span)
+    }
+
     /// Lowers a [`SharedSymbol`]-free [`PortableTypeExpr`] (stored inside
     /// [`TypeDef`] / [`TraitDef`] / [`ModuleInterface`](crate::compiler::interface::ModuleInterface))
     /// into a unification [`Ty`], substituting `param_tys[i]` for `Var(i)` and
@@ -398,12 +483,14 @@ impl Unifier {
             PortableTypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             PortableTypeExpr::Var(idx) => {
                 if let Some(ty) = param_tys.get(*idx as usize) {
+                    self.charge_ty_nodes(ty, span)?;
                     return Ok(ty.clone());
                 }
-                Ok(extra_vars
+                let ty = extra_vars
                     .entry(*idx)
-                    .or_insert_with(|| self.fresh_ty_var(VarKind::Any))
-                    .clone())
+                    .or_insert_with(|| self.fresh_ty_var(VarKind::Any));
+                Self::charge_ty_nodes_budget(ty, &mut self.limits.resolve_type_budget, span)?;
+                Ok(ty.clone())
             }
             PortableTypeExpr::Tuple(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
@@ -831,45 +918,77 @@ impl Unifier {
 
     /// Returns `true` if `te` transitively references any non-opaque `where`-contracted
     /// type or record (whose contract would be stripped by `resolve_portable_type_expr`).
-    /// Fails closed (`true`) once recursion depth reaches 32.
+    /// Fails closed (`true`) once recursion depth reaches 32 or node budget is exhausted.
     fn portable_ty_contains_non_opaque_contract(&self, te: &PortableTypeExpr, depth: usize) -> bool {
-        if depth >= 32 {
+        let mut clean = HashSet::new();
+        let mut budget = 1024usize;
+        self.portable_ty_contains_non_opaque_contract_inner(te, depth, &mut clean, &mut budget)
+    }
+
+    fn portable_ty_contains_non_opaque_contract_inner(
+        &self,
+        te: &PortableTypeExpr,
+        depth: usize,
+        clean: &mut HashSet<String>,
+        budget: &mut usize,
+    ) -> bool {
+        if depth >= 32 || *budget == 0 {
             return true;
         }
+        *budget -= 1;
         match te {
             PortableTypeExpr::Tuple(xs)
             | PortableTypeExpr::Union(xs)
-            | PortableTypeExpr::Intersection(xs) => xs
-                .iter()
-                .any(|x| self.portable_ty_contains_non_opaque_contract(x, depth + 1)),
+            | PortableTypeExpr::Intersection(xs) => xs.iter().any(|x| {
+                self.portable_ty_contains_non_opaque_contract_inner(x, depth + 1, clean, budget)
+            }),
             PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                self.portable_ty_contains_non_opaque_contract(inner, depth + 1)
+                self.portable_ty_contains_non_opaque_contract_inner(inner, depth + 1, clean, budget)
             }
-            PortableTypeExpr::Record { fields, .. } => fields
-                .iter()
-                .any(|(_, f)| self.portable_ty_contains_non_opaque_contract(f, depth + 1)),
+            PortableTypeExpr::Record { fields, .. } => fields.iter().any(|(_, f)| {
+                self.portable_ty_contains_non_opaque_contract_inner(f, depth + 1, clean, budget)
+            }),
             PortableTypeExpr::Function { arg, ret, .. } => {
-                self.portable_ty_contains_non_opaque_contract(arg, depth + 1)
-                    || self.portable_ty_contains_non_opaque_contract(ret, depth + 1)
+                self.portable_ty_contains_non_opaque_contract_inner(arg, depth + 1, clean, budget)
+                    || self.portable_ty_contains_non_opaque_contract_inner(
+                        ret,
+                        depth + 1,
+                        clean,
+                        budget,
+                    )
             }
             PortableTypeExpr::Constrained { ty, .. } => {
-                self.portable_ty_contains_non_opaque_contract(ty, depth + 1)
+                self.portable_ty_contains_non_opaque_contract_inner(ty, depth + 1, clean, budget)
             }
             PortableTypeExpr::Named(name, args) => {
-                if args
-                    .iter()
-                    .any(|a| self.portable_ty_contains_non_opaque_contract(a, depth + 1))
-                {
+                if args.iter().any(|a| {
+                    self.portable_ty_contains_non_opaque_contract_inner(a, depth + 1, clean, budget)
+                }) {
                     return true;
                 }
                 match self.lookup_canonical_type_def(name) {
                     Some(TypeDef::Contract { is_opaque: false, .. }) => true,
                     Some(TypeDef::Record(rec)) => rec.contract.is_some(),
                     Some(TypeDef::Alias {
+                        qualified_name,
                         is_opaque: false,
                         target,
                         ..
-                    }) => self.portable_ty_contains_non_opaque_contract(target, depth + 1),
+                    }) => {
+                        if clean.contains(qualified_name) {
+                            return false;
+                        }
+                        let has = self.portable_ty_contains_non_opaque_contract_inner(
+                            target,
+                            depth + 1,
+                            clean,
+                            budget,
+                        );
+                        if !has {
+                            clean.insert(qualified_name.clone());
+                        }
+                        has
+                    }
                     _ => false,
                 }
             }
@@ -973,15 +1092,26 @@ impl Unifier {
     /// `unseal_opaque_alias_ty` in lockstep) whose underlying type expression
     /// contains a union, intersection, negation, singleton, or closed effect row.
     pub(super) fn is_unsealed_bidirectional_opaque(&self, name: &str) -> bool {
-        self.is_unsealed_bidirectional_opaque_inner(name, 0)
+        let mut seen = HashSet::new();
+        self.is_unsealed_bidirectional_opaque_inner(name, 0, &mut seen)
     }
 
-    fn is_unsealed_bidirectional_opaque_inner(&self, name: &str, depth: usize) -> bool {
-        if depth >= 32 {
+    fn is_unsealed_bidirectional_opaque_inner(
+        &self,
+        name: &str,
+        depth: usize,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        if depth >= 32 || !seen.insert(name.to_string()) {
             return false;
         }
-        let pte_needs_bidir = |te: &PortableTypeExpr| -> bool {
-            fn walk(u: &Unifier, te: &PortableTypeExpr, depth: usize) -> bool {
+        let pte_needs_bidir = |te: &PortableTypeExpr, seen: &mut HashSet<String>| -> bool {
+            fn walk(
+                u: &Unifier,
+                te: &PortableTypeExpr,
+                depth: usize,
+                seen: &mut HashSet<String>,
+            ) -> bool {
                 if depth >= 32 {
                     return false;
                 }
@@ -998,23 +1128,23 @@ impl Unifier {
                         matches!(
                             effects,
                             Some(spec) if matches!(spec.tail, PortableEffectTail::Closed)
-                        ) || walk(u, arg, depth + 1)
-                            || walk(u, ret, depth + 1)
+                        ) || walk(u, arg, depth + 1, seen)
+                            || walk(u, ret, depth + 1, seen)
                     }
-                    PortableTypeExpr::Tuple(xs) => xs.iter().any(|x| walk(u, x, depth + 1)),
-                    PortableTypeExpr::List(inner) => walk(u, inner, depth + 1),
+                    PortableTypeExpr::Tuple(xs) => xs.iter().any(|x| walk(u, x, depth + 1, seen)),
+                    PortableTypeExpr::List(inner) => walk(u, inner, depth + 1, seen),
                     PortableTypeExpr::Record { fields, .. } => {
-                        fields.iter().any(|(_, f)| walk(u, f, depth + 1))
+                        fields.iter().any(|(_, f)| walk(u, f, depth + 1, seen))
                     }
                     PortableTypeExpr::Named(n, args) => {
-                        args.iter().any(|a| walk(u, a, depth + 1))
-                            || u.is_unsealed_bidirectional_opaque_inner(n, depth + 1)
+                        args.iter().any(|a| walk(u, a, depth + 1, seen))
+                            || u.is_unsealed_bidirectional_opaque_inner(n, depth + 1, seen)
                     }
-                    PortableTypeExpr::Constrained { ty, .. } => walk(u, ty, depth + 1),
+                    PortableTypeExpr::Constrained { ty, .. } => walk(u, ty, depth + 1, seen),
                     _ => false,
                 }
             }
-            walk(self, te, depth)
+            walk(self, te, depth, seen)
         };
         let Some(def) = self.lookup_canonical_type_def(name) else {
             return false;
@@ -1023,8 +1153,8 @@ impl Unifier {
             return false;
         }
         match def {
-            TypeDef::Alias { target, .. } => pte_needs_bidir(target),
-            TypeDef::Contract { base, .. } => pte_needs_bidir(base),
+            TypeDef::Alias { target, .. } => pte_needs_bidir(target, seen),
+            TypeDef::Contract { base, .. } => pte_needs_bidir(base, seen),
             TypeDef::Record(_) | TypeDef::Adt(_) => false,
         }
     }
@@ -1333,10 +1463,87 @@ impl Unifier {
         Ok(())
     }
 
+    fn portable_alias_has_cycle(
+        &self,
+        te: &PortableTypeExpr,
+        visiting: &mut HashSet<String>,
+        acyclic: &mut HashSet<String>,
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match te {
+            PortableTypeExpr::Named(name, args) => {
+                let def = if name.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+                    self.lookup_canonical_type_def(name)
+                } else {
+                    self.scopes
+                        .type_defs
+                        .get(name)
+                        .or_else(|| self.lookup_canonical_type_def(name))
+                };
+                if let Some(
+                    TypeDef::Alias {
+                        qualified_name,
+                        target,
+                        ..
+                    }
+                    | TypeDef::Contract {
+                        qualified_name,
+                        base: target,
+                        ..
+                    },
+                ) = def
+                {
+                    if visiting.contains(qualified_name) {
+                        return true;
+                    }
+                    if !acyclic.contains(qualified_name) {
+                        visiting.insert(qualified_name.clone());
+                        let has_cycle =
+                            self.portable_alias_has_cycle(target, visiting, acyclic, budget);
+                        visiting.remove(qualified_name);
+                        if has_cycle {
+                            return true;
+                        }
+                        acyclic.insert(qualified_name.clone());
+                    }
+                }
+                args.iter()
+                    .any(|arg| self.portable_alias_has_cycle(arg, visiting, acyclic, budget))
+            }
+            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                self.portable_alias_has_cycle(inner, visiting, acyclic, budget)
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => xs
+                .iter()
+                .any(|x| self.portable_alias_has_cycle(x, visiting, acyclic, budget)),
+            PortableTypeExpr::Record { fields, .. } => fields
+                .iter()
+                .any(|(_, v)| self.portable_alias_has_cycle(v, visiting, acyclic, budget)),
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                self.portable_alias_has_cycle(arg, visiting, acyclic, budget)
+                    || self.portable_alias_has_cycle(ret, visiting, acyclic, budget)
+            }
+            PortableTypeExpr::Constrained { ty, has_fields, .. } => {
+                has_fields.iter().any(|hf| {
+                    hf.fields
+                        .iter()
+                        .any(|(_, v)| self.portable_alias_has_cycle(v, visiting, acyclic, budget))
+                }) || self.portable_alias_has_cycle(ty, visiting, acyclic, budget)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn validate_type_decl(
         &mut self,
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
-        _span: &Span,
+        span: &Span,
     ) -> Result<(), Syntax> {
         let mut scope = HashMap::new();
         for &p in &td.params {
@@ -1370,7 +1577,46 @@ impl Unifier {
             }
         };
         self.pop_ann_scope();
-        res
+        res?;
+        if matches!(
+            &td.body,
+            TypeDeclBody::Alias(_) | TypeDeclBody::Contract { .. }
+        ) {
+            if let Some(
+                TypeDef::Alias {
+                    qualified_name,
+                    target,
+                    ..
+                }
+                | TypeDef::Contract {
+                    qualified_name,
+                    base: target,
+                    ..
+                },
+            ) = self.scopes.type_defs.get(&td.name)
+            {
+                let mut visiting = HashSet::new();
+                visiting.insert(qualified_name.clone());
+                let mut acyclic = HashSet::new();
+                let mut budget = 1024usize;
+                if self.portable_alias_has_cycle(target, &mut visiting, &mut acyclic, &mut budget) {
+                    if matches!(&td.body, TypeDeclBody::Contract { .. }) {
+                        return Err(Syntax::error(
+                            &format!("Cyclic contract type `{}` detected", td.name),
+                            span,
+                        ));
+                    }
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                            td.name, td.name
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn resolve_effect_tag_names(
@@ -1826,6 +2072,20 @@ impl Unifier {
             .keys()
             .filter(|name| self.is_struct_variant_ctor(name))
             .cloned()
+            .collect()
+    }
+
+    /// Maps in-scope nominal `record` surface names to their canonical
+    /// qualified names so Maranget exhaustiveness preserves nominal record
+    /// identity (including aliased imports) without erasing `A { .. }` to `{ .. }`.
+    pub(super) fn nominal_record_qnames(&self) -> HashMap<String, String> {
+        self.scopes
+            .type_defs
+            .iter()
+            .filter_map(|(local_name, def)| match def {
+                TypeDef::Record(rdef) => Some((local_name.clone(), rdef.qualified_name.clone())),
+                _ => None,
+            })
             .collect()
     }
 

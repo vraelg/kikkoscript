@@ -136,6 +136,7 @@ impl Fiber {
                 vec![self.current_span()],
             ));
         }
+        self.charge_work_steps(seg.slots.len())?;
         let old_closure = mem::replace(&mut self.closure, seg.closure);
         let old_ip = mem::replace(&mut self.ip, seg.ip);
         let caller_suspend = Suspend {
@@ -215,9 +216,23 @@ impl Fiber {
                 PromptKind::Handler {
                     declined: false, ..
                 } => {
+                    let base_frame = self.prompts[idx].base_frame;
+                    let (seg_frames_len, seg_suspended_len, seg_slots_len) =
+                        self.stack.segment_sizes(base_frame);
+                    let seg_bytes = seg_frames_len
+                        .saturating_mul(core::mem::size_of::<usize>())
+                        .saturating_add(
+                            seg_suspended_len.saturating_mul(core::mem::size_of::<Suspend>()),
+                        )
+                        .saturating_add(
+                            seg_slots_len
+                                .saturating_mul(core::mem::size_of::<crate::vm::slot::Slot>()),
+                        );
+                    self.charge_work_steps(seg_slots_len)?;
+                    self.charge_bytes(seg_bytes)?;
+
                     let mut inner_prompts = self.prompts.split_off(idx + 1);
                     let handler_prompt = self.prompts.pop().unwrap();
-                    let base_frame = handler_prompt.base_frame;
                     let (dispatch, span, raise_rearms) = match handler_prompt.kind {
                         PromptKind::Handler {
                             dispatch,
@@ -245,17 +260,6 @@ impl Fiber {
                         .unwrap_or_else(|| self.closure.clone());
                     let seg_closure = mem::replace(&mut self.closure, resolved_caller);
                     let seg_ip = mem::replace(&mut self.ip, caller_suspend.ip);
-
-                    let seg_bytes = seg_frames
-                        .len()
-                        .saturating_mul(core::mem::size_of::<usize>())
-                        .saturating_add(
-                            seg_suspended
-                                .len()
-                                .saturating_mul(core::mem::size_of::<Suspend>()),
-                        )
-                        .saturating_add(seg_slots.len().saturating_mul(core::mem::size_of::<crate::vm::slot::Slot>()));
-                    self.charge_bytes(seg_bytes)?;
 
                     let segment = StackSegment {
                         closure: seg_closure,
@@ -597,6 +601,15 @@ impl Fiber {
         tail_locals: Option<usize>,
     ) -> Result<(), Trace> {
         self.validate_unary_closure(&fun, "callback")?;
+        if tail_locals.is_none() && self.stack.frame_depth() >= self.budgets.max_frames {
+            return Err(self.stack_overflow_err());
+        }
+        let decls = fun.lambda.decls;
+        let extra = fun
+            .partial_args
+            .len()
+            .saturating_add(if tail_locals.is_some() { 1 } else { 2 });
+        self.charge_frame_decls(decls, tail_locals.unwrap_or(0), extra)?;
         let partial = mem::take(&mut fun.partial_args);
         if let Some(locals) = tail_locals {
             self.stack.discard(locals);
@@ -604,9 +617,6 @@ impl Fiber {
             self.closure = fun;
             self.ip = 0;
         } else {
-            if self.stack.frame_depth() >= self.budgets.max_frames {
-                return Err(self.stack_overflow_err());
-            }
             let old_closure = mem::replace(&mut self.closure, fun);
             let old_ip = mem::replace(&mut self.ip, 0);
             self.stack.push_frame(Suspend {
@@ -617,7 +627,7 @@ impl Fiber {
 
         // Set up frame locals and push arguments in forward order (`[p_0, ..., p_{m-1}, arg]`)
         // so `arg_{arity-1}` sits on top of the stack for the reverse prologue.
-        self.stack.declare(self.closure.lambda.decls);
+        self.stack.declare(decls);
         for p in partial {
             self.stack.push_data(p);
         }
@@ -637,6 +647,16 @@ impl Fiber {
         incoming_len: usize,
         tail_locals: Option<usize>,
     ) -> Result<(), Trace> {
+        if tail_locals.is_none() && self.stack.frame_depth() >= self.budgets.max_frames {
+            return Err(self.stack_overflow_err());
+        }
+        let decls = fun.lambda.decls;
+        let extra = fun
+            .partial_args
+            .len()
+            .saturating_add(incoming_len)
+            .saturating_add(if tail_locals.is_some() { 0 } else { 1 });
+        self.charge_frame_decls(decls, tail_locals.unwrap_or(0), extra)?;
         let partial = mem::take(&mut fun.partial_args);
         if let Some(locals) = tail_locals {
             self.stack.discard(locals);
@@ -644,9 +664,6 @@ impl Fiber {
             self.closure = fun;
             self.ip = 0;
         } else {
-            if self.stack.frame_depth() >= self.budgets.max_frames {
-                return Err(self.stack_overflow_err());
-            }
             let old_closure = mem::replace(&mut self.closure, fun);
             let old_ip = mem::replace(&mut self.ip, 0);
             self.stack.push_frame(Suspend {
@@ -655,7 +672,7 @@ impl Fiber {
             });
         }
 
-        self.stack.declare(self.closure.lambda.decls);
+        self.stack.declare(decls);
         // Push partial args forward, then incoming args forward (`[p_0, ..., arg_{k-1}]`)
         // so the last argument sits on top of the stack, matching `TailCallSelfN`.
         for p in partial {
@@ -737,6 +754,7 @@ impl Fiber {
             return Err(self.stack_overflow_err());
         }
         let decls = self.closure.lambda.decls;
+        self.charge_frame_decls(decls, 0, 2)?;
         self.stack.stack.reserve(decls + 2);
         self.stack.push_frame(Suspend {
             ip: self.ip,
@@ -756,10 +774,14 @@ impl Fiber {
         let locals = self.read_u16(self.ip + 1)? as usize;
         if self.can_tail_reuse_current_frame() {
             let decls = self.closure.lambda.decls;
-            if locals == decls && self.stack.reset_locals_preserving_tail_args(decls, 1) {
-                self.ip = 0;
-                return Ok(());
+            if locals == decls {
+                self.charge_work_steps(decls)?;
+                if self.stack.reset_locals_preserving_tail_args(decls, 1) {
+                    self.ip = 0;
+                    return Ok(());
+                }
             }
+            self.charge_frame_decls(decls, locals, 1)?;
             let arg = self.stack.pop_data();
             self.stack.discard(locals);
             self.stack.declare(decls);
@@ -787,6 +809,7 @@ impl Fiber {
             return Err(self.stack_overflow_err());
         }
         let decls = self.closure.lambda.decls;
+        self.charge_frame_decls(decls, 0, argc + 1)?;
         self.stack.stack.reserve(decls + argc + 1);
         self.stack.push_frame(Suspend {
             ip: self.ip,
@@ -810,10 +833,14 @@ impl Fiber {
         let locals = self.read_u16(self.ip + 2)? as usize;
         if self.can_tail_reuse_current_frame() {
             let decls = self.closure.lambda.decls;
-            if locals == decls && self.stack.reset_locals_preserving_tail_args(decls, argc) {
-                self.ip = 0;
-                return Ok(());
+            if locals == decls {
+                self.charge_work_steps(decls)?;
+                if self.stack.reset_locals_preserving_tail_args(decls, argc) {
+                    self.ip = 0;
+                    return Ok(());
+                }
             }
+            self.charge_frame_decls(decls, locals, argc)?;
             let (mut inline, overflow) = self.pop_small_args(argc);
             self.stack.discard(locals);
             self.stack.declare(decls);

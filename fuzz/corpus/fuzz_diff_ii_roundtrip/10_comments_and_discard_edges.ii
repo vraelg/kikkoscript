@@ -1,0 +1,10 @@
+;;;; Top-level .ii configuration file.
+;;; Section doc comment.
+;; Inline group comment.
+#:svc.net{
+  ; Field comment
+  :host "127.0.0.1",
+  :port 8443,
+  #_ #_ :discarded-a :discarded-b
+  :_/nested #:tls{ :verify true, :_/alpn ["h2", "http/1.1"] }
+}

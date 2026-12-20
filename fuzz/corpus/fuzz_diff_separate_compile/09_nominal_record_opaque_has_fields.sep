@@ -1,0 +1,20 @@
+@pub { Byte-Span, Secret, make-secret, open-secret, touch-span }
+record Byte-Span = { start :: Int, end :: Int }
+opaque record Secret = { raw :: String }
+make-secret = s -> Secret { raw = s }
+open-secret :: Secret -> String
+open-secret = sec -> sec.raw
+touch-span :: r has { start :: Int } => r -> r
+touch-span = r -> do
+    _ = r.start
+    r
+end
+@pub { Other-Span }
+record Other-Span = { start :: Int, label :: String }
+use a.{ Byte-Span, make-secret, open-secret, touch-span }
+use b.{ Other-Span }
+start = 5
+end = 12
+s1 = touch-span (Byte-Span { start, end })
+s2 = touch-span (Other-Span { start = 9, label = "ok" })
+(s1.start, s1.end, s2.start, open-secret (make-secret "hi"))

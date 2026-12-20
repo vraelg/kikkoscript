@@ -30,6 +30,15 @@ fuzz_target!(|data: &[u8]| {
         Ok(val) => {
             let compact = ii::stringify(&val);
             let pretty = ii::stringify_pretty(&val);
+            assert_eq!(
+                ii::try_stringify(&val).expect("parsed IIValue must pass try_stringify"),
+                compact
+            );
+            assert_eq!(
+                ii::try_stringify_pretty(&val)
+                    .expect("parsed IIValue must pass try_stringify_pretty"),
+                pretty
+            );
             let reparsed_compact = ii::parse(&compact)
                 .expect("stringify output of parsed IIValue must always parse");
             let reparsed_pretty = ii::parse(&pretty)

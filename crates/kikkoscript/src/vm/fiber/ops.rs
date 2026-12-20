@@ -557,7 +557,7 @@ impl Fiber {
                     "%",
                 )));
             }
-            (Data::Float(l), Data::Float(r)) => Data::Float(math::rem_euclid(l, r)),
+            (Data::Float(l), Data::Float(r)) => Data::Float(l % r),
             (Data::Integer(l), Data::Integer(0)) => {
                 self.next();
                 return Ok(Tick::Yield(Fiber::zero_div_condition(
@@ -583,7 +583,7 @@ impl Fiber {
                     "%",
                 )));
             }
-            (Data::Rat(l), Data::Rat(r)) => match l.checked_rem_euclid(*r) {
+            (Data::Rat(l), Data::Rat(r)) => match l.checked_rem(*r) {
                 Ok(Some(rem)) => Data::rat(rem),
                 Ok(None) => {
                     return Err(Trace::error(

@@ -755,3 +755,146 @@ end
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave9b_lsp_replays_all_curated_fuzz_lsp_and_kkb_seeds() {
+    use kikkoscript::{
+        common::{
+            bytecode::{
+                decode_host_bytecode, decode_host_bytecode_untrusted, encode_host_bytecode,
+                BYTECODE_MAGIC, BYTECODE_VERSION,
+            },
+            sha256::Sha256,
+        },
+        Closure, Fiber, HostBytecode,
+    };
+    use std::path::PathBuf;
+
+    let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fuzz/corpus/fuzz_lsp_and_kkb");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus_dir)
+        .expect("read fuzz_lsp_and_kkb corpus")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    assert!(
+        files.len() >= 16,
+        "expected >= 16 curated fuzz_lsp_and_kkb seeds, found {}",
+        files.len()
+    );
+
+    for path in &files {
+        let data = std::fs::read(path).expect("read seed");
+        assert!(!data.is_empty());
+        let mode = data[0];
+        let payload = &data[1..];
+        if (mode & 1) == 0 {
+            let input_mentions_mh = payload.windows(3).any(|w| w == b"#mh");
+            if let Ok((_, out)) = run_lsp_stream_in_memory(payload) {
+                if !out.is_empty() {
+                    decode_lsp_messages(&out).expect("LSP emitted invalid framed output");
+                    if !input_mentions_mh {
+                        assert!(
+                            !out.windows(3).any(|w| w == b"#mh"),
+                            "LSP leaked private #mh slot on {:?}",
+                            path
+                        );
+                    }
+                }
+            }
+        } else {
+            let _ = decode_host_bytecode_untrusted(payload);
+            let _ = decode_host_bytecode(payload);
+            let _ = HostBytecode::from_bytes(payload);
+
+            let mut signed = Vec::with_capacity(16 + payload.len() + 32);
+            signed.extend_from_slice(&BYTECODE_MAGIC);
+            signed.extend_from_slice(&BYTECODE_VERSION.to_be_bytes());
+            signed.extend_from_slice(&0u32.to_be_bytes());
+            signed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            signed.extend_from_slice(payload);
+            signed.extend_from_slice(&Sha256::digest_bytes(&signed));
+
+            let fname = path.file_name().unwrap().to_string_lossy();
+            if fname.contains("forged_") {
+                assert!(
+                    decode_host_bytecode_untrusted(&signed).is_err(),
+                    "forged seed {:?} must be rejected by untrusted decoder",
+                    path
+                );
+            }
+            if let Ok((lam, globals)) = decode_host_bytecode_untrusted(&signed) {
+                assert!(!lam.contains_builtin_std_effect());
+                assert!(lam.verify_detailed().is_ok());
+                let reenc = encode_host_bytecode(&lam, &globals).expect("re-encode");
+                let (redec, reglob) = decode_host_bytecode(&reenc).expect("re-decode");
+                assert_eq!(reglob, globals);
+                assert_eq!(redec.code, lam.code);
+                if globals.is_empty() {
+                    let _ = Fiber::init(Closure::wrap(lam))
+                        .with_max_frames(64)
+                        .with_step_budget(10_000)
+                        .with_memory_budget(256 * 1024)
+                        .eval();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wave9b_lsp_post_dwim_mutation_fuzz_and_zero_mh_leaks() {
+    let post_dwim_bodies = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///mem/mh_lib.kk","text":"@pub { double-it, visible }\nsecret-double = x -> x * 2\nvisible = 10\nmacro double-it = [x] -> quote (secret-double $x)\n"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///mem/mh_app.kk","text":"use mh_lib.{ double-it, visible }\nrecord Span-R = { start :: Int, end :: Int }\ntype Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }\ntouch :: r has { start :: Int } => r -> r\ntouch = r -> r\nstart = 1_000\nend = 2_000\nsp = touch (Span-R { start, end })\npair = (double-it 21, sp.start)\n(pair.0, visible, Circle { radius = 1.0 })\n"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///mem/mh_app.kk"},"position":{"line":3,"character":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///mem/mh_app.kk"},"position":{"line":0,"character":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///mem/mh_app.kk"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///mem/mh_app.kk"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///mem/mh_app.kk"},"position":{"line":1,"character":7},"newName":"Text-Span"}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///mem/mh_app.kk"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"shutdown","params":null}"#,
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    ];
+
+    let mut full = Vec::new();
+    for b in post_dwim_bodies {
+        full.extend_from_slice(&frame(b));
+    }
+    let (clean, out) = run_lsp_stream_in_memory(&full).expect("post-DWIM LSP session");
+    assert!(clean);
+    decode_lsp_messages(&out).expect("valid JSON-RPC output");
+    assert!(
+        !out.windows(3).any(|w| w == b"#mh"),
+        "post-DWIM LSP session must never leak #mh macro helpers"
+    );
+
+    let mut rng = XorShift64(0x2026_1220_feed_beef);
+    let mut buf = Vec::with_capacity(1024);
+    for _ in 0..300 {
+        buf.clear();
+        let body = post_dwim_bodies[rng.usize(post_dwim_bodies.len())];
+        buf.extend_from_slice(&frame(body));
+        let flips = 1 + rng.usize(4);
+        for _ in 0..flips {
+            if !buf.is_empty() {
+                let idx = rng.usize(buf.len());
+                buf[idx] ^= 1u8 << (rng.usize(8) as u8);
+            }
+        }
+        let mentions_mh = buf.windows(3).any(|w| w == b"#mh");
+        if let Ok((_, out)) = run_lsp_stream_in_memory(&buf) {
+            if !out.is_empty() {
+                decode_lsp_messages(&out).expect("LSP emitted invalid framed output on mutation");
+                if !mentions_mh {
+                    assert!(
+                        !out.windows(3).any(|w| w == b"#mh"),
+                        "LSP leaked #mh on mutated request"
+                    );
+                }
+            }
+        }
+    }
+}

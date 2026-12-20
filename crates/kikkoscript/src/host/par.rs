@@ -186,57 +186,161 @@ enum ParSafetyCheck {
     Clean,
     SharedMutOrCont,
     InputTooDeep,
+    BudgetExceeded,
 }
 
 /// Returns `true` when `d` is guaranteed to contain only primitive scalars
 /// (never a closure, impure host function, continuation, or mutable upvalue)
-/// within a small bounded depth and width. This lets `check_par_safety` skip
-/// heap-ID tracking and compound-graph node accounting for flat data payloads
-/// such as large lists of tuples, records, or `Option`s of scalars.
-fn is_shallow_primitive_only(d: &Data, depth: u8) -> bool {
+/// within a small bounded depth and width. Deduplicates shared 2-level
+/// compound subgraphs via `verified_clean` and meters every inspected node in
+/// `scan_ops` so shared DAGs cannot amplify CPU work without budget accounting.
+fn is_shallow_primitive_only(
+    d: &Data,
+    depth: u8,
+    verified_clean: &mut HashSet<(u8, usize, usize)>,
+    scan_ops: &mut usize,
+    max_scan_ops: usize,
+    max_verified: usize,
+) -> bool {
+    *scan_ops = scan_ops.saturating_add(1);
+    if *scan_ops > max_scan_ops {
+        return false;
+    }
     if is_primitive_scalar(d) {
         return true;
     }
     if depth == 0 {
         return false;
     }
-    match d {
-        Data::Tuple(xs) if xs.len() <= 16 => {
-            xs.iter().all(|x| is_shallow_primitive_only(x, depth - 1))
+    let heap_id = d.heap_identity();
+    if let Some(id) = heap_id {
+        if verified_clean.contains(&id) {
+            return true;
         }
-        Data::Label(lbl) => is_shallow_primitive_only(&lbl.1, depth - 1),
-        Data::Record(rec) if rec.len() <= 16 => {
-            rec.iter().all(|(_, v)| is_shallow_primitive_only(v, depth - 1))
-        }
-        Data::List(xs) if xs.len() <= 16 => {
-            xs.iter().all(|x| is_shallow_primitive_only(x, depth - 1))
-        }
-        Data::Map(m) if m.len() <= 16 => m.iter().all(|(k, v)| {
-            is_shallow_primitive_only(k, depth - 1) && is_shallow_primitive_only(v, depth - 1)
-        }),
-        Data::Set(s) if s.len() <= 16 => {
-            s.iter().all(|x| is_shallow_primitive_only(x, depth - 1))
-        }
-        _ => false,
     }
+    let mut any_compound_child = false;
+    let ok = match d {
+        Data::Tuple(xs) if xs.len() <= 16 => xs.iter().all(|x| {
+            if !is_primitive_scalar(x) {
+                any_compound_child = true;
+            }
+            is_shallow_primitive_only(
+                x,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            )
+        }),
+        Data::Label(lbl) => {
+            if !is_primitive_scalar(&lbl.1) {
+                any_compound_child = true;
+            }
+            is_shallow_primitive_only(
+                &lbl.1,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            )
+        }
+        Data::Record(rec) if rec.len() <= 16 => rec.iter().all(|(_, v)| {
+            if !is_primitive_scalar(v) {
+                any_compound_child = true;
+            }
+            is_shallow_primitive_only(
+                v,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            )
+        }),
+        Data::List(xs) if xs.len() <= 16 => xs.iter().all(|x| {
+            if !is_primitive_scalar(x) {
+                any_compound_child = true;
+            }
+            is_shallow_primitive_only(
+                x,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            )
+        }),
+        Data::Map(m) if m.len() <= 16 => m.iter().all(|(k, v)| {
+            if !is_primitive_scalar(k) || !is_primitive_scalar(v) {
+                any_compound_child = true;
+            }
+            is_shallow_primitive_only(
+                k,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            ) && is_shallow_primitive_only(
+                v,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            )
+        }),
+        Data::Set(s) if s.len() <= 16 => s.iter().all(|x| {
+            if !is_primitive_scalar(x) {
+                any_compound_child = true;
+            }
+            is_shallow_primitive_only(
+                x,
+                depth - 1,
+                verified_clean,
+                scan_ops,
+                max_scan_ops,
+                max_verified,
+            )
+        }),
+        _ => false,
+    };
+    if ok && any_compound_child {
+        if let Some(id) = heap_id {
+            if verified_clean.len() >= max_verified {
+                return false;
+            }
+            verified_clean.insert(id);
+        }
+    }
+    ok
 }
 
 /// Checks whether `func` or any item in `items` transitively references a
 /// shared mutable cell, impure host function, or live continuation/handler
-/// handle (`Continuation`/`Decliner`/`RestartInvoker`).
-/// Deduplicates compound heap nodes by `heap_identity`, fast-skips primitive
-/// scalars and shallow primitive-only containers inline so large pure inputs
-/// (e.g. 300,000+ tuples/records of scalars) pass cleanly, and returns
-/// [`ParSafetyCheck::InputTooDeep`] when a compound graph exceeds the safety
-/// scan node budget so callers report an accurate `"Resource"` error.
-fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
+/// handle (`Continuation`/`Decliner`/`RestartInvoker`), returning both the
+/// safety classification and the proportional step cost consumed by the scan.
+fn check_par_safety(
+    func: &Data,
+    items: &[Data],
+    step_budget: Option<usize>,
+) -> (ParSafetyCheck, usize) {
     use crate::common::{Upvalue, sync::lock_unpoisoned};
 
     const MAX_VISITS: usize = 250_000;
+    let max_scan_ops = step_budget
+        .map(|b| b.saturating_mul(64).saturating_add(64))
+        .unwrap_or(usize::MAX);
     let mut visited_heaps: HashSet<(u8, usize, usize)> = HashSet::new();
     let mut visited_cells: HashSet<usize> = HashSet::new();
     let mut visited_groups: HashSet<(usize, usize)> = HashSet::new();
+    let mut visited_full_groups: HashSet<usize> = HashSet::new();
+    let mut visited_lambdas: HashMap<usize, bool> = HashMap::new();
+    let mut scanned_lambda_consts: HashSet<usize> = HashSet::new();
     let mut visits = 0usize;
+    let mut scan_ops = 0usize;
 
     enum WorkItem<'a> {
         Borrowed(&'a Data),
@@ -244,12 +348,40 @@ fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
     }
 
     let mut work: Vec<WorkItem<'_>> = Vec::new();
-    if !is_shallow_primitive_only(func, 2) {
-        work.push(WorkItem::Borrowed(func));
+    macro_rules! push_work_checked {
+        ($item:expr) => {{
+            if scan_ops > max_scan_ops {
+                return (
+                    ParSafetyCheck::BudgetExceeded,
+                    step_budget.unwrap_or(1).max(1),
+                );
+            }
+            if work.len() >= MAX_VISITS {
+                return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
+            }
+            work.push($item);
+        }};
+    }
+    if !is_shallow_primitive_only(
+        func,
+        2,
+        &mut visited_heaps,
+        &mut scan_ops,
+        max_scan_ops,
+        MAX_VISITS,
+    ) {
+        push_work_checked!(WorkItem::Borrowed(func));
     }
     for it in items {
-        if !is_shallow_primitive_only(it, 2) {
-            work.push(WorkItem::Borrowed(it));
+        if !is_shallow_primitive_only(
+            it,
+            2,
+            &mut visited_heaps,
+            &mut scan_ops,
+            max_scan_ops,
+            MAX_VISITS,
+        ) {
+            push_work_checked!(WorkItem::Borrowed(it));
         }
     }
 
@@ -258,8 +390,18 @@ fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
             WorkItem::Borrowed(d) => d,
             WorkItem::Owned(d) => d,
         };
-        if is_shallow_primitive_only(item, 2) {
+        if is_shallow_primitive_only(
+            item,
+            2,
+            &mut visited_heaps,
+            &mut scan_ops,
+            max_scan_ops,
+            MAX_VISITS,
+        ) {
             continue;
+        }
+        if scan_ops > max_scan_ops {
+            return (ParSafetyCheck::BudgetExceeded, step_budget.unwrap_or(1).max(1));
         }
         if let Some(id) = item.heap_identity() {
             if !visited_heaps.insert(id) {
@@ -267,47 +409,123 @@ fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
             }
         }
         visits += 1;
+        scan_ops = scan_ops.saturating_add(1);
+        if scan_ops > max_scan_ops {
+            return (ParSafetyCheck::BudgetExceeded, step_budget.unwrap_or(1).max(1));
+        }
         if visits > MAX_VISITS {
-            return ParSafetyCheck::InputTooDeep;
+            return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
         }
         match item {
             Data::Continuation(_) | Data::Decliner(_) | Data::RestartInvoker(_) => {
-                return ParSafetyCheck::SharedMutOrCont;
+                return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
             }
             Data::HostFn(hf) => {
                 if !hf.is_pure() {
-                    return ParSafetyCheck::SharedMutOrCont;
+                    return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
                 }
             }
             Data::Lambda(l) => {
-                for constant in &l.constants {
-                    if !is_shallow_primitive_only(constant, 2) {
-                        work.push(WorkItem::Owned(constant.clone()));
+                let lptr = Arc::as_ptr(l) as usize;
+                if !scanned_lambda_consts.contains(&lptr) {
+                    if scanned_lambda_consts.len() >= MAX_VISITS {
+                        return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
+                    }
+                    scanned_lambda_consts.insert(lptr);
+                    for constant in &l.constants {
+                        if !is_shallow_primitive_only(
+                            constant,
+                            2,
+                            &mut visited_heaps,
+                            &mut scan_ops,
+                            max_scan_ops,
+                            MAX_VISITS,
+                        ) {
+                            push_work_checked!(WorkItem::Owned(constant.clone()));
+                        }
                     }
                 }
             }
             Data::Closure(c) => {
-                if c.lambda.mutated_captures().into_iter().any(|m| m) {
-                    return ParSafetyCheck::SharedMutOrCont;
+                let lptr = Arc::as_ptr(&c.lambda) as usize;
+                let has_mut = match visited_lambdas.get(&lptr) {
+                    Some(&cached) => cached,
+                    None => {
+                        if visited_lambdas.len() >= MAX_VISITS {
+                            return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
+                        }
+                        let mask = match c
+                            .lambda
+                            .mutated_captures_budgeted(&mut scan_ops, max_scan_ops)
+                        {
+                            Some(m) => m,
+                            None => {
+                                return (
+                                    ParSafetyCheck::BudgetExceeded,
+                                    step_budget.unwrap_or(1).max(1),
+                                );
+                            }
+                        };
+                        let m = mask.into_iter().any(|b| b);
+                        visited_lambdas.insert(lptr, m);
+                        m
+                    }
+                };
+                if has_mut {
+                    return (ParSafetyCheck::SharedMutOrCont, (scan_ops / 64).max(1));
                 }
                 for arg in &c.partial_args {
-                    if !is_shallow_primitive_only(arg, 2) {
-                        work.push(WorkItem::Owned(arg.clone()));
+                    if !is_shallow_primitive_only(
+                        arg,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(arg.clone()));
                     }
                 }
-                for constant in &c.lambda.constants {
-                    if !is_shallow_primitive_only(constant, 2) {
-                        work.push(WorkItem::Owned(constant.clone()));
+                if !scanned_lambda_consts.contains(&lptr) {
+                    if scanned_lambda_consts.len() >= MAX_VISITS {
+                        return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
+                    }
+                    scanned_lambda_consts.insert(lptr);
+                    for constant in &c.lambda.constants {
+                        if !is_shallow_primitive_only(
+                            constant,
+                            2,
+                            &mut visited_heaps,
+                            &mut scan_ops,
+                            max_scan_ops,
+                            MAX_VISITS,
+                        ) {
+                            push_work_checked!(WorkItem::Owned(constant.clone()));
+                        }
                     }
                 }
                 for up in &c.captures {
+                    scan_ops = scan_ops.saturating_add(1);
+                    if scan_ops > max_scan_ops {
+                        return (
+                            ParSafetyCheck::BudgetExceeded,
+                            step_budget.unwrap_or(1).max(1),
+                        );
+                    }
                     match up {
                         Upvalue::Strong(cell) => {
                             let ptr = Arc::as_ptr(cell) as usize;
                             if visited_cells.insert(ptr) {
                                 if let Some(val) = lock_unpoisoned(&cell.slot).clone() {
-                                    if !is_shallow_primitive_only(&val, 2) {
-                                        work.push(WorkItem::Owned(val));
+                                    if !is_shallow_primitive_only(
+                                        &val,
+                                        2,
+                                        &mut visited_heaps,
+                                        &mut scan_ops,
+                                        max_scan_ops,
+                                        MAX_VISITS,
+                                    ) {
+                                        push_work_checked!(WorkItem::Owned(val));
                                     }
                                 }
                             }
@@ -320,8 +538,15 @@ fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
                                         .get(*slot)
                                         .and_then(|o| o.clone());
                                     if let Some(val) = val_opt {
-                                        if !is_shallow_primitive_only(&val, 2) {
-                                            work.push(WorkItem::Owned(val));
+                                        if !is_shallow_primitive_only(
+                                            &val,
+                                            2,
+                                            &mut visited_heaps,
+                                            &mut scan_ops,
+                                            max_scan_ops,
+                                            MAX_VISITS,
+                                        ) {
+                                            push_work_checked!(WorkItem::Owned(val));
                                         }
                                     }
                                 }
@@ -330,75 +555,171 @@ fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
                     }
                 }
                 for grp in &c.rec_groups {
+                    scan_ops = scan_ops.saturating_add(1);
+                    if scan_ops > max_scan_ops {
+                        return (
+                            ParSafetyCheck::BudgetExceeded,
+                            step_budget.unwrap_or(1).max(1),
+                        );
+                    }
                     let ptr = Arc::as_ptr(grp) as usize;
-                    let slot_vals: Vec<(usize, Data)> = lock_unpoisoned(&grp.slots)
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, o)| o.clone().map(|v| (i, v)))
-                        .collect();
-                    for (slot_idx, val) in slot_vals {
-                        if visited_groups.insert((ptr, slot_idx))
-                            && !is_shallow_primitive_only(&val, 2)
-                        {
-                            work.push(WorkItem::Owned(val));
+                    if visited_full_groups.contains(&ptr) {
+                        continue;
+                    }
+                    if visited_full_groups.len() >= MAX_VISITS {
+                        return (ParSafetyCheck::InputTooDeep, (scan_ops / 64).max(1));
+                    }
+                    let mut slot_vals: Vec<Data> = Vec::new();
+                    {
+                        let slots = lock_unpoisoned(&grp.slots);
+                        for (slot_idx, opt_val) in slots.iter().enumerate() {
+                            scan_ops = scan_ops.saturating_add(1);
+                            if scan_ops > max_scan_ops {
+                                return (
+                                    ParSafetyCheck::BudgetExceeded,
+                                    step_budget.unwrap_or(1).max(1),
+                                );
+                            }
+                            if let Some(v) = opt_val {
+                                if visited_groups.len() >= MAX_VISITS
+                                    || slot_vals.len() >= MAX_VISITS
+                                {
+                                    return (
+                                        ParSafetyCheck::InputTooDeep,
+                                        (scan_ops / 64).max(1),
+                                    );
+                                }
+                                if visited_groups.insert((ptr, slot_idx)) {
+                                    slot_vals.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                    visited_full_groups.insert(ptr);
+                    for val in slot_vals {
+                        if !is_shallow_primitive_only(
+                            &val,
+                            2,
+                            &mut visited_heaps,
+                            &mut scan_ops,
+                            max_scan_ops,
+                            MAX_VISITS,
+                        ) {
+                            push_work_checked!(WorkItem::Owned(val));
                         }
                     }
                 }
             }
             Data::List(xs) => {
                 for x in xs.iter() {
-                    if !is_shallow_primitive_only(x, 2) {
-                        work.push(WorkItem::Owned(x.clone()));
+                    if !is_shallow_primitive_only(
+                        x,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(x.clone()));
                     }
                 }
             }
             Data::Tuple(xs) => {
                 for x in xs.iter() {
-                    if !is_shallow_primitive_only(x, 2) {
-                        work.push(WorkItem::Owned(x.clone()));
+                    if !is_shallow_primitive_only(
+                        x,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(x.clone()));
                     }
                 }
             }
             Data::Record(rec) => {
                 for (_, v) in rec.iter() {
-                    if !is_shallow_primitive_only(v, 2) {
-                        work.push(WorkItem::Owned(v.clone()));
+                    if !is_shallow_primitive_only(
+                        v,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(v.clone()));
                     }
                 }
             }
             Data::Map(m) => {
                 for (k, v) in m.iter() {
-                    if !is_shallow_primitive_only(k, 2) {
-                        work.push(WorkItem::Owned(k.clone()));
+                    if !is_shallow_primitive_only(
+                        k,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(k.clone()));
                     }
-                    if !is_shallow_primitive_only(v, 2) {
-                        work.push(WorkItem::Owned(v.clone()));
+                    if !is_shallow_primitive_only(
+                        v,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(v.clone()));
                     }
                 }
             }
             Data::Set(s) => {
                 for x in s.iter() {
-                    if !is_shallow_primitive_only(x, 2) {
-                        work.push(WorkItem::Owned(x.clone()));
+                    if !is_shallow_primitive_only(
+                        x,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(x.clone()));
                     }
                 }
             }
             Data::Label(lbl) => {
-                if !is_shallow_primitive_only(&lbl.1, 2) {
-                    work.push(WorkItem::Owned(lbl.1.clone()));
+                if !is_shallow_primitive_only(
+                    &lbl.1,
+                    2,
+                    &mut visited_heaps,
+                    &mut scan_ops,
+                    max_scan_ops,
+                    MAX_VISITS,
+                ) {
+                    push_work_checked!(WorkItem::Owned(lbl.1.clone()));
                 }
             }
             Data::PartialBuiltin(pb) => {
                 for arg in pb.args() {
-                    if !is_shallow_primitive_only(arg, 2) {
-                        work.push(WorkItem::Owned(arg.clone()));
+                    if !is_shallow_primitive_only(
+                        arg,
+                        2,
+                        &mut visited_heaps,
+                        &mut scan_ops,
+                        max_scan_ops,
+                        MAX_VISITS,
+                    ) {
+                        push_work_checked!(WorkItem::Owned(arg.clone()));
                     }
                 }
             }
             _ => {}
         }
     }
-    ParSafetyCheck::Clean
+    (ParSafetyCheck::Clean, scan_ops / 64)
 }
 
 /// Estimates heap footprint of a parallel worker return value against a shared
@@ -705,7 +1026,8 @@ fn run_par_call_data(
         }
     }
 
-    match check_par_safety(func, &serialized) {
+    let (safety_res, safety_steps) = check_par_safety(func, &serialized, step_budget);
+    match safety_res {
         ParSafetyCheck::Clean => {}
         ParSafetyCheck::SharedMutOrCont => {
             return (
@@ -714,7 +1036,7 @@ fn run_par_call_data(
                     "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
                     vec![],
                 ))),
-                0,
+                safety_steps,
                 0,
             );
         }
@@ -725,13 +1047,25 @@ fn run_par_call_data(
                     "Parallel input graph exceeded safety-scan node budget (250000 unique compound nodes); split inputs into smaller batches or flatten nested structures",
                     vec![],
                 ))),
+                safety_steps,
                 0,
+            );
+        }
+        ParSafetyCheck::BudgetExceeded => {
+            return (
+                Err(HostError::Runtime(Trace::error(
+                    "Budget",
+                    "Parallel input safety scan exceeded shared instruction step budget",
+                    vec![],
+                ))),
+                safety_steps,
                 0,
             );
         }
     }
 
-    let shared_steps = step_budget.map(|b| Arc::new(AtomicUsize::new(b)));
+    let remaining_after_safety = step_budget.map(|b| b.saturating_sub(safety_steps));
+    let shared_steps = remaining_after_safety.map(|b| Arc::new(AtomicUsize::new(b)));
     let shared_mem = memory_budget.map(|b| Arc::new(AtomicUsize::new(b)));
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -1047,12 +1381,189 @@ fn run_par_call_data(
     // `Par-Map` invocations inside `defer` chains cannot amplify budgets.
     let consumed_steps = match (step_budget, shared_steps.as_ref()) {
         (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Acquire)),
-        _ => 0,
+        _ => safety_steps,
     };
     let consumed_bytes = match (memory_budget, shared_mem.as_ref()) {
         (Some(init), Some(rem)) => init.saturating_sub(rem.load(Ordering::Acquire)),
         _ => 0,
     };
     (res, consumed_steps, consumed_bytes)
+}
+
+#[cfg(test)]
+mod r2_h5_tests {
+    use super::*;
+
+    #[test]
+    fn r2_h5_check_par_safety_meters_primitive_scalars_and_bounds_work_queue() {
+        let dummy_fn = Data::Unit;
+
+        // 1. Large `List<Int>` under `step_budget = Some(1)` must halt with BudgetExceeded
+        //    instead of scanning all scalars unticked.
+        let big_ints = Data::list((0..200_000i64).map(Data::Integer).collect());
+        let (chk_ints, steps_ints) = check_par_safety(&dummy_fn, &[big_ints], Some(1));
+        assert!(matches!(chk_ints, ParSafetyCheck::BudgetExceeded));
+        assert!(steps_ints >= 1);
+
+        // 2. Large `List<List<()>>` (non-shallow inner lists of 17 units) under
+        //    `step_budget = Some(1)` must halt with BudgetExceeded before queueing.
+        let inner = Data::list(vec![Data::Unit; 17]);
+        let big_nested = Data::list(vec![inner.clone(); 50_000]);
+        let (chk_nested, steps_nested) = check_par_safety(&dummy_fn, &[big_nested], Some(1));
+        assert!(matches!(chk_nested, ParSafetyCheck::BudgetExceeded));
+        assert!(steps_nested >= 1);
+
+        // 3. Unbounded `step_budget = None` with > MAX_VISITS distinct compound items
+        //    must bound `work.len()` and return `InputTooDeep` instead of unbounded OOM.
+        let huge_nested = Data::list(vec![inner; 260_000]);
+        let (chk_oom, _) = check_par_safety(&dummy_fn, &[huge_nested], None);
+        assert!(matches!(chk_oom, ParSafetyCheck::InputTooDeep));
+    }
+
+    #[test]
+    fn r3_h5_check_par_safety_caches_and_meters_lambda_mutated_captures() {
+        use crate::common::{
+            lambda::{Captured, Lambda},
+            opcode::Opcode,
+        };
+
+        let mut big_code = Vec::with_capacity(65_540);
+        for _ in 0..16_384 {
+            big_code.push(Opcode::Con as u8);
+            big_code.extend_from_slice(&0u16.to_le_bytes());
+            big_code.push(Opcode::Del as u8);
+        }
+        big_code.push(Opcode::Con as u8);
+        big_code.extend_from_slice(&0u16.to_le_bytes());
+        big_code.push(Opcode::Return as u8);
+
+        let big_lam = Arc::new(Lambda {
+            decls: 0,
+            arity: 1,
+            code: big_code,
+            spans: Vec::new(),
+            constants: vec![Data::Unit],
+            captures: Vec::new(),
+        });
+
+        // 1. Repeated `Data::Closure(big_lam_closure)` handles under tight budget
+        //    must halt promptly with `BudgetExceeded`.
+        let big_lam_closure = Box::new(Closure::wrap(big_lam.clone()));
+        let repeated_same = vec![Data::Closure(big_lam_closure); 16_384];
+        let (chk_same_tight, steps_same_tight) =
+            check_par_safety(&Data::Unit, &repeated_same, Some(10));
+        assert!(matches!(chk_same_tight, ParSafetyCheck::BudgetExceeded));
+        assert!(steps_same_tight >= 1);
+
+        // 2. Under sufficient budget, 16,384 closures sharing one huge `Arc<Lambda>`
+        //    must finish quickly as `Clean` because `visited_lambdas` caches
+        //    `mutated_captures_budgeted` per `Arc<Lambda>` pointer instead of
+        //    re-decoding 64 KiB bytecode 16,384 times.
+        let (chk_same_ok, _) = check_par_safety(&Data::Unit, &repeated_same, Some(50_000));
+        assert!(matches!(chk_same_ok, ParSafetyCheck::Clean));
+
+        // 3. Closure mutating a capture via `SaveCap` must still be rejected as `SharedMutOrCont`.
+        let mut mut_code = Vec::new();
+        mut_code.push(Opcode::Con as u8);
+        mut_code.extend_from_slice(&0u16.to_le_bytes());
+        mut_code.push(Opcode::SaveCap as u8);
+        mut_code.extend_from_slice(&0u16.to_le_bytes());
+        mut_code.push(Opcode::Return as u8);
+        let mut_lam = Arc::new(Lambda {
+            decls: 0,
+            arity: 1,
+            code: mut_code,
+            spans: Vec::new(),
+            constants: vec![Data::Unit],
+            captures: vec![Captured::Local(0)],
+        });
+        let mut_closure = Data::Closure(Box::new(Closure::wrap(mut_lam)));
+        let (chk_mut, _) = check_par_safety(&mut_closure, &[Data::Integer(1)], Some(10_000));
+        assert!(matches!(chk_mut, ParSafetyCheck::SharedMutOrCont));
+    }
+
+    #[test]
+    fn r4_m3_check_par_safety_meters_and_dedups_rec_group_scans() {
+        use crate::common::{
+            lambda::{Captured, Lambda},
+            opcode::Opcode,
+            sync::lock_unpoisoned,
+            RecGroup,
+        };
+
+        let mut pure_code = Vec::new();
+        pure_code.push(Opcode::Con as u8);
+        pure_code.extend_from_slice(&0u16.to_le_bytes());
+        pure_code.push(Opcode::Return as u8);
+        let pure_lam = Arc::new(Lambda {
+            decls: 0,
+            arity: 1,
+            code: pure_code,
+            spans: Vec::new(),
+            constants: vec![Data::Unit],
+            captures: Vec::new(),
+        });
+
+        // 1. Huge `RecGroup` (50,000 slots) under `step_budget = Some(1)` must
+        //    halt immediately with `BudgetExceeded` before cloning all slots.
+        let huge_grp = RecGroup::new(50_000);
+        {
+            let mut slots = lock_unpoisoned(&huge_grp.slots);
+            for slot in slots.iter_mut() {
+                *slot = Some(Data::Integer(42));
+            }
+        }
+        let mut huge_cl = Closure::wrap(pure_lam.clone());
+        huge_cl.rec_groups.push(huge_grp);
+        let (chk_tight, steps_tight) =
+            check_par_safety(&Data::Closure(Box::new(huge_cl)), &[Data::Unit], Some(1));
+        assert!(matches!(chk_tight, ParSafetyCheck::BudgetExceeded));
+        assert!(steps_tight >= 1);
+
+        // 2. 2,000 closures sharing one 2,000-slot `RecGroup` must scan the
+        //    group once (`visited_full_groups`) in O(M) rather than O(M^2).
+        let shared_grp = RecGroup::new(2_000);
+        {
+            let mut slots = lock_unpoisoned(&shared_grp.slots);
+            for slot in slots.iter_mut() {
+                *slot = Some(Data::Closure(Box::new(Closure::wrap(pure_lam.clone()))));
+            }
+        }
+        let mut cl_template = Closure::wrap(pure_lam.clone());
+        cl_template.rec_groups.push(shared_grp);
+        let many_closures = vec![Data::Closure(Box::new(cl_template)); 2_000];
+        let (chk_linear, steps_linear) =
+            check_par_safety(&Data::Unit, &many_closures, Some(20_000));
+        assert!(matches!(chk_linear, ParSafetyCheck::Clean));
+        assert!(
+            steps_linear < 5_000,
+            "R4-M3: expected linear O(M) rec_group steps, got {}",
+            steps_linear
+        );
+
+        // 3. Shared `RecGroup` containing a capture-mutating closure must still
+        //    be caught as `SharedMutOrCont`.
+        let mut mut_code = Vec::new();
+        mut_code.push(Opcode::Con as u8);
+        mut_code.extend_from_slice(&0u16.to_le_bytes());
+        mut_code.push(Opcode::SaveCap as u8);
+        mut_code.extend_from_slice(&0u16.to_le_bytes());
+        mut_code.push(Opcode::Return as u8);
+        let mut_lam = Arc::new(Lambda {
+            decls: 0,
+            arity: 1,
+            code: mut_code,
+            spans: Vec::new(),
+            constants: vec![Data::Unit],
+            captures: vec![Captured::Local(0)],
+        });
+        let mut_grp = RecGroup::new(4);
+        RecGroup::store_stripped(&mut_grp, 2, Data::Closure(Box::new(Closure::wrap(mut_lam))));
+        let mut holder = Closure::wrap(pure_lam);
+        holder.rec_groups.push(mut_grp);
+        let (chk_mut, _) =
+            check_par_safety(&Data::Closure(Box::new(holder)), &[Data::Unit], Some(10_000));
+        assert!(matches!(chk_mut, ParSafetyCheck::SharedMutOrCont));
+    }
 }
 

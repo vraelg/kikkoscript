@@ -246,9 +246,6 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
         "docs/learn-kikkoscript-rust-ffi-in-y-minutes.md",
         "docs/benchmarks.md",
         "docs/roadmap-waves.md",
-        "docs/logs/2026-12-18-wave7-dogfooding-and-ffi-seams.md",
-        "docs/logs/2026-12-18-wave8-diagnostics-lsp-doc-audit.md",
-        "docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md",
         "docs/stability.md",
         "editors/README.md",
         "fuzz/README.md",
@@ -256,6 +253,27 @@ fn invariant_no_exclamation_marks_in_docs_or_code_comments() {
     ] {
         if let Ok(text) = fs::read_to_string(workspace_root.join(rel)) {
             check_markdown_no_exclamations(rel, &text, &mut violations);
+        }
+    }
+
+    // Dynamically scan every Markdown file in `docs/logs/` so new wave logs
+    // are always covered automatically.
+    let logs_dir = workspace_root.join("docs/logs");
+    if let Ok(entries) = fs::read_dir(&logs_dir) {
+        let mut log_paths: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        log_paths.sort();
+        for path in log_paths {
+            if let Ok(text) = fs::read_to_string(&path) {
+                let rel = path
+                    .strip_prefix(workspace_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy();
+                check_markdown_no_exclamations(&rel, &text, &mut violations);
+            }
         }
     }
 

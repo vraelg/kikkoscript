@@ -43,6 +43,7 @@ mod pure_core {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn rem_euclid(a: f64, b: f64) -> f64 {
         let r = a % b;
@@ -396,11 +397,13 @@ pub fn round(x: f64) -> f64 {
 #[cfg(not(feature = "std"))]
 pub use pure_core::round;
 
+#[allow(dead_code)]
 #[cfg(feature = "std")]
 #[inline]
 pub fn rem_euclid(a: f64, b: f64) -> f64 {
     a.rem_euclid(b)
 }
+#[allow(unused_imports)]
 #[cfg(not(feature = "std"))]
 pub use pure_core::rem_euclid;
 

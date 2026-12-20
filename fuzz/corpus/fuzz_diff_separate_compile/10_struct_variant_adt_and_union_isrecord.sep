@@ -1,0 +1,22 @@
+@pub { Shape, area, Rec-A, classify, check-any-rec }
+type Shape =
+    | Circle { radius :: Float }
+    | Rect { width :: Float, height :: Float }
+area :: Shape -> Float
+area = s -> match s do
+    | Circle { radius } -> 3.0 * radius * radius
+    | Rect { width, height } -> width * height
+end
+record Rec-A = { a :: Int }
+classify :: (Rec-A | Int) -> Int
+classify = x -> match x do
+    | Rec-A { a } -> a + 1
+    | n -> n * 2
+end
+check-any-rec :: (Rec-A | Int) -> Int
+check-any-rec = x -> match x do
+    | Rec-A { .. } -> 1
+    | n -> n + 10
+end
+use a.{ Shape, area, Rec-A, classify, check-any-rec }
+(area (Circle { radius = 2.0 }), area (Rect { width = 3.0, height = 4.0 }), classify (Rec-A { a = 10 }), classify 7, check-any-rec (Rec-A { a = 1 }), check-any-rec 5)

@@ -358,6 +358,14 @@ pub struct Fiber {
     pub(crate) stack: Stack,
     pub(crate) ip: usize,
     awaiting_effect: bool,
+    /// Defers allocating the root frame's `decls` local slots until execution
+    /// begins so configured `step_budget` and `memory_budget` apply before
+    /// allocating crafted `.kkb` root frames with up to 65,535 locals.
+    root_decls_pending: bool,
+    /// High-water mark of allocated `Slot` entries in `self.stack.stack` so
+    /// stack growth is billed against `memory_budget` without overcharging
+    /// normal frame reuse.
+    stack_high_water_slots: usize,
     /// Counts consecutive host `ResumeSignal::RaiseCondition` re-entries without
     /// execution progress to prevent unbounded `rearm_declined_prompts()` /
     /// `on_condition` ping-pong even when `step_budget` is `None`.
@@ -409,11 +417,15 @@ impl Fiber {
     /// Initialize a new Fiber.
     /// To run the Fiber, a lambda must be passed to it through `run`.
     pub fn init(closure: Closure) -> Fiber {
-        let mut fiber = Fiber {
+        let stack = Stack::init();
+        let stack_high_water_slots = stack.stack.len();
+        Fiber {
             closure,
-            stack: Stack::init(),
+            stack,
             ip: 0,
             awaiting_effect: false,
+            root_decls_pending: true,
+            stack_high_water_slots,
             consecutive_host_raises: 0,
             prompts: Vec::new(),
             frame_exits: Vec::new(),
@@ -424,9 +436,7 @@ impl Fiber {
             upvalue_compact_threshold: 256,
             grammar_lr_cache: VecDeque::new(),
             ii_tags: None,
-        };
-        fiber.stack.declare(fiber.closure.lambda.decls);
-        fiber
+        }
     }
 
     #[cfg(feature = "std")]
@@ -473,6 +483,32 @@ impl Fiber {
                     self.allocated_upvalues.len().saturating_mul(2).max(256);
             }
             self.allocated_upvalues.push(Arc::downgrade(cell));
+        }
+        Ok(())
+    }
+
+    /// Charges step budget for initializing/clearing `decls` local slots and
+    /// charges `memory_budget` for any new `Stack` high-water-mark growth
+    /// before allocating frame slots on the heap.
+    #[inline]
+    pub(super) fn charge_frame_decls(
+        &mut self,
+        decls: usize,
+        discard_slots: usize,
+        extra_slots: usize,
+    ) -> Result<(), Trace> {
+        self.charge_work_steps(decls)?;
+        let target_len = self
+            .stack
+            .stack
+            .len()
+            .saturating_sub(discard_slots)
+            .saturating_add(decls)
+            .saturating_add(extra_slots);
+        if target_len > self.stack_high_water_slots {
+            let delta = target_len - self.stack_high_water_slots;
+            self.charge_bytes(delta.saturating_mul(core::mem::size_of::<Slot>()))?;
+            self.stack_high_water_slots = target_len;
         }
         Ok(())
     }
@@ -1407,6 +1443,15 @@ impl Fiber {
     /// segmented continuation prompts, and LIFO `defer` cleanups without any
     /// recursive Rust calls between error unwinding and execution.
     fn drive_loop(&mut self, mut pending_error: Option<Trace>) -> Result<Step, Trace> {
+        if self.root_decls_pending && pending_error.is_none() {
+            let decls = self.closure.lambda.decls;
+            if let Err(err) = self.charge_frame_decls(decls, 0, 0) {
+                pending_error = Some(err);
+            } else {
+                self.stack.declare(decls);
+                self.root_decls_pending = false;
+            }
+        }
         loop {
             if let Some(trace) = pending_error.take() {
                 match self.prepare_error_with_defers(trace) {
@@ -1840,6 +1885,16 @@ impl Fiber {
                 }
             }
 
+            if self.root_decls_pending {
+                let decls = self.closure.lambda.decls;
+                if let Err(err) = self.charge_frame_decls(decls, 0, 0) {
+                    pending_error = Some(err);
+                    continue;
+                }
+                self.stack.declare(decls);
+                self.root_decls_pending = false;
+            }
+
             let mut step_error: Option<Trace> = None;
             let mut quantum_ran = 0usize;
             while quantum_ran < STEP_QUANTUM {
@@ -2057,6 +2112,14 @@ impl Fiber {
         if self.ip.saturating_add(total) > self.closure.lambda.code.len() {
             return Err(self.bytecode_err("Truncated InitRecGroup instruction"));
         }
+        self.charge_work_steps(count)?;
+        let alloc_bytes = count
+            .saturating_mul(
+                core::mem::size_of::<Option<Data>>()
+                    .saturating_add(core::mem::size_of::<usize>()),
+            )
+            .saturating_add(core::mem::size_of::<crate::common::RecGroup>());
+        self.charge_bytes(alloc_bytes)?;
         let mut locals = Vec::with_capacity(count);
         for i in 0..count {
             locals.push(self.read_u16(self.ip + 3 + i * 2)? as usize);
@@ -2694,4 +2757,62 @@ pub(crate) fn reclaim_isolated_upvalue_cycles(weak_cells: Vec<Weak<UpvalueCell>>
         if !garbage.is_empty() {
             drain_drop_stack(garbage);
         }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod r2_h1_tests {
+    use super::*;
+    use crate::common::{lambda::Lambda, opcode::Opcode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+
+    #[test]
+    fn r2_h1_eval_shared_budget_declares_and_meters_root_decls() {
+        // 1. Valid root closure with `decls = 4` writing and reading slot 3 must
+        //    declare its root frame in `eval_shared_budget` instead of panicking.
+        let mut ok_lam = Lambda::empty();
+        ok_lam.decls = 4;
+        let val_idx = ok_lam.index_data(Data::Integer(77)) as u16;
+        ok_lam.emit(Opcode::Con);
+        ok_lam.emit_u16(val_idx);
+        ok_lam.emit(Opcode::Save);
+        ok_lam.emit_u16(3);
+        ok_lam.emit(Opcode::Load);
+        ok_lam.emit_u16(3);
+        let shared_steps = Arc::new(AtomicUsize::new(10_000));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = Fiber::init(Closure::wrap(Arc::new(ok_lam)))
+            .eval_shared_budget(Some(shared_steps), cancel, 1)
+            .expect("eval_shared_budget must declare root frame decls");
+        assert_eq!(res, Data::Integer(77));
+
+        // 2. Crafted `decls = 65_535` root closure must enforce shared memory and
+        //    shared step budgets before declaring the frame.
+        let mut big_lam = Lambda::empty();
+        big_lam.decls = 65_535;
+        let u_idx = big_lam.index_data(Data::Unit) as u16;
+        big_lam.emit(Opcode::Con);
+        big_lam.emit_u16(u_idx);
+        let big_arc = Arc::new(big_lam);
+
+        let shared_mem = Arc::new(AtomicUsize::new(16 * 1024));
+        let mem_err = Fiber::init(Closure::wrap(Arc::clone(&big_arc)))
+            .with_shared_memory_budget(shared_mem)
+            .eval_shared_budget(
+                Some(Arc::new(AtomicUsize::new(100_000))),
+                Arc::new(AtomicBool::new(false)),
+                1,
+            )
+            .expect_err("decls = 65535 root must fail tight shared_mem in eval_shared_budget");
+        assert_eq!(mem_err.kind(), "Resource");
+
+        let step_err = Fiber::init(Closure::wrap(big_arc))
+            .eval_shared_budget(
+                Some(Arc::new(AtomicUsize::new(100))),
+                Arc::new(AtomicBool::new(false)),
+                1,
+            )
+            .expect_err("decls = 65535 root must fail tight shared_steps in eval_shared_budget");
+        assert_eq!(step_err.kind(), "Budget");
+    }
 }

@@ -1,6 +1,6 @@
 use crate::{
     common::{
-        Builtin, Data,
+        cmp_f64_canonical, Builtin, Data,
         Rat,
         Span,
     },
@@ -195,7 +195,14 @@ impl Fiber {
                 let (a, b) = expect_tuple2(span, arg, "min")?;
                 match (a, b) {
                     (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.min(y))),
-                    (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.min(y))),
+                    (Data::Float(x), Data::Float(y)) => {
+                        let chosen = if cmp_f64_canonical(x, y) != core::cmp::Ordering::Greater {
+                            x
+                        } else {
+                            y
+                        };
+                        Ok(Data::Float(chosen))
+                    }
                     (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).min(*y))),
                     (x, y) => Err(type_err(span, &format!(
                         "`min` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
@@ -208,7 +215,14 @@ impl Fiber {
                 let (a, b) = expect_tuple2(span, arg, "max")?;
                 match (a, b) {
                     (Data::Integer(x), Data::Integer(y)) => Ok(Data::Integer(x.max(y))),
-                    (Data::Float(x), Data::Float(y)) => Ok(Data::Float(x.max(y))),
+                    (Data::Float(x), Data::Float(y)) => {
+                        let chosen = if cmp_f64_canonical(x, y) != core::cmp::Ordering::Less {
+                            x
+                        } else {
+                            y
+                        };
+                        Ok(Data::Float(chosen))
+                    }
                     (Data::Rat(x), Data::Rat(y)) => Ok(Data::rat((*x).max(*y))),
                     (x, y) => Err(type_err(span, &format!(
                         "`max` expects matching Int, Float, or Rat pair, found '{}' and '{}'",
@@ -225,12 +239,21 @@ impl Fiber {
                         Ok(Data::Integer(x.clamp(min_b, max_b)))
                     }
                     (Data::Float(x), Data::Float(a), Data::Float(b)) => {
-                        if x.is_nan() || a.is_nan() || b.is_nan() {
-                            Ok(Data::Float(f64::NAN))
-                        } else {
-                            let (min_b, max_b) = if a <= b { (a, b) } else { (b, a) };
-                            Ok(Data::Float(x.clamp(min_b, max_b)))
-                        }
+                        let (min_b, max_b) =
+                            if cmp_f64_canonical(a, b) != core::cmp::Ordering::Greater {
+                                (a, b)
+                            } else {
+                                (b, a)
+                            };
+                        let clamped =
+                            if cmp_f64_canonical(x, min_b) == core::cmp::Ordering::Less {
+                                min_b
+                            } else if cmp_f64_canonical(x, max_b) == core::cmp::Ordering::Greater {
+                                max_b
+                            } else {
+                                x
+                            };
+                        Ok(Data::Float(clamped))
                     }
                     (Data::Rat(x), Data::Rat(a), Data::Rat(b)) => {
                         let (min_b, max_b) = if *a <= *b { (*a, *b) } else { (*b, *a) };
