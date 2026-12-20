@@ -418,7 +418,11 @@ fn collect_pattern_hovers(
                 );
             }
         }
-        Pattern::Record { name: rec_name, fields } => {
+        Pattern::Record {
+            name: rec_name,
+            fields,
+            ..
+        } => {
             if let Some(rn) = rec_name {
                 if is_user_span(&pat.span, user_source) {
                     if let Some((target, target_path, summary, doc, is_record)) =

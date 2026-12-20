@@ -1101,6 +1101,7 @@ impl Unifier {
         if let Pattern::Record {
             name: None,
             fields: ref field_pats,
+            ..
         } = pat.item
         {
             if let Some(mod_exports) = self.lookup_module_exports(expr).cloned() {
@@ -2261,6 +2262,11 @@ impl Unifier {
                     mod_traits.traits.insert(exported_name.clone(), tdef);
                 }
                 if let Some(tags) = mod_effect_aliases.get(local_name).cloned() {
+                    if is_builtin_std {
+                        self.effects
+                            .effect_aliases
+                            .insert(exported_name.clone(), tags.clone());
+                    }
                     mod_traits
                         .effect_aliases
                         .insert(exported_name.clone(), tags);

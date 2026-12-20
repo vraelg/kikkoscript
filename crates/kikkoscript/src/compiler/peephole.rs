@@ -98,7 +98,10 @@ pub(super) enum IrOp {
     Warn,
     Restart,
     IsCondition,
+    IsRecord,
     Defer,
+    EnterDeferScope,
+    ExitDeferScope,
     #[allow(dead_code)]
     Noop,
 
@@ -159,7 +162,10 @@ impl IrOp {
             | IrOp::Warn
             | IrOp::Restart
             | IrOp::IsCondition
+            | IrOp::IsRecord
             | IrOp::Defer
+            | IrOp::EnterDeferScope
+            | IrOp::ExitDeferScope
             | IrOp::Noop => 1,
             IrOp::CallN(_) | IrOp::CallSelfN(_) => 2,
             IrOp::Con(_)
@@ -556,7 +562,10 @@ impl CodeBuf {
                 IrOp::Warn => lambda.emit(Opcode::Warn),
                 IrOp::Restart => lambda.emit(Opcode::Restart),
                 IrOp::IsCondition => lambda.emit(Opcode::IsCondition),
+                IrOp::IsRecord => lambda.emit(Opcode::IsRecord),
                 IrOp::Defer => lambda.emit(Opcode::Defer),
+                IrOp::EnterDeferScope => lambda.emit(Opcode::EnterDeferScope),
+                IrOp::ExitDeferScope => lambda.emit(Opcode::ExitDeferScope),
                 IrOp::Noop => lambda.emit(Opcode::Noop),
                 IrOp::LoadAdd(a, b) => {
                     lambda.emit(Opcode::LoadAdd);

@@ -367,6 +367,7 @@ fn wave6_r1_typecheck_false_plain_record_arith_and_sum_fields() {
 record Tally = { sum :: Int, product :: Int, add :: Int, sub :: Int, mul :: Int, zero :: Int, one :: Int, inc :: Int, dec :: Int }
 r = Tally { sum = 11, product = 22, add = 1, sub = 2, mul = 3, zero = 0, one = 1, inc = 5, dec = 4 }
 m = mod do
+  @pub { sum, product, add }
   sum = 33
   product = 44
   add = 55

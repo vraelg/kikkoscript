@@ -335,6 +335,7 @@ fn record_pattern_candidates(
         Pattern::Record {
             name: rec_name,
             fields,
+            ..
         } => {
             for (fname, fpat) in fields {
                 let pun_field = if rec_name.is_some() {
@@ -935,6 +936,281 @@ fn collect_candidate_bindings(
     }
 }
 
+fn collect_direct_defer_spans<'a>(node: &'a Spanned<SST>, out: &mut Vec<&'a Span>) {
+    match &node.item {
+        SST::ScopedDefer(_) => out.push(&node.span),
+        SST::ScopedLambda(_)
+        | SST::ScopedModule(_)
+        | SST::ScopedHandle(_)
+        | SST::ScopedRestart(_) => {}
+        SST::Base(base) => match base {
+            Base::Defer(_) => out.push(&node.span),
+            Base::Block(_) => {}
+            Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    collect_direct_defer_spans(x, out);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    collect_direct_defer_spans(v, out);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                collect_direct_defer_spans(b, out);
+                for (_, v) in fs {
+                    collect_direct_defer_spans(v, out);
+                }
+            }
+            Base::Assign(_, e)
+            | Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e)
+            | Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::Module(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::TypeAscribe(e, _) => collect_direct_defer_spans(e, out),
+            Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                collect_direct_defer_spans(l, out);
+                collect_direct_defer_spans(r, out);
+            }
+            Base::If(c, t, e) => {
+                collect_direct_defer_spans(c, out);
+                collect_direct_defer_spans(t, out);
+                collect_direct_defer_spans(e, out);
+            }
+            Base::Match(scrut, arms) => {
+                collect_direct_defer_spans(scrut, out);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        collect_direct_defer_spans(g, out);
+                    }
+                    collect_direct_defer_spans(&arm.body, out);
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+fn call_callee_symbol(node: &SST) -> Option<UniqueSymbol> {
+    match node {
+        SST::Base(Base::Symbol(sym)) => Some(*sym),
+        SST::Base(Base::Call(fun, _)) => call_callee_symbol(&fun.item),
+        SST::Base(Base::TypeAscribe(inner, _)) => call_callee_symbol(&inner.item),
+        _ => None,
+    }
+}
+
+fn has_tail_self_call(node: &Spanned<SST>, self_sym: UniqueSymbol) -> bool {
+    match &node.item {
+        SST::Base(Base::Call(_, _)) => call_callee_symbol(&node.item) == Some(self_sym),
+        SST::Base(Base::Block(stmts)) => stmts
+            .last()
+            .is_some_and(|last| has_tail_self_call(last, self_sym)),
+        SST::Base(Base::If(_, t, e)) => {
+            has_tail_self_call(t, self_sym) || has_tail_self_call(e, self_sym)
+        }
+        SST::Base(Base::Match(_, arms)) => {
+            arms.iter().any(|arm| has_tail_self_call(&arm.body, self_sym))
+        }
+        SST::Base(Base::TypeAscribe(inner, _)) => has_tail_self_call(inner, self_sym),
+        _ => false,
+    }
+}
+
+fn check_tail_defer_in_fn<'a>(
+    node: &'a Spanned<SST>,
+    self_sym: UniqueSymbol,
+    fn_name: &str,
+    source_filter: &dyn Fn(&Span) -> bool,
+    warnings: &mut Vec<(String, DiagnosticInfo)>,
+) {
+    match &node.item {
+        SST::Base(Base::Block(stmts)) => {
+            let mut defer_spans = Vec::new();
+            for s in stmts {
+                collect_direct_defer_spans(s, &mut defer_spans);
+            }
+            if !defer_spans.is_empty()
+                && stmts
+                    .last()
+                    .is_some_and(|last| has_tail_self_call(last, self_sym))
+            {
+                for span in defer_spans {
+                    if source_filter(span) {
+                        warnings.push((
+                            span.source().path_display(),
+                            DiagnosticInfo {
+                                message: format!(
+                                    "`defer` in the same block as a tail-recursive call to `{}` disables tail-call optimization",
+                                    fn_name
+                                ),
+                                range: span_to_text_range(span),
+                                hint: Some(
+                                    "Wrap resource work and `defer` in an inner `do ... end` block before the recursive call to preserve tail-call optimization"
+                                        .to_string(),
+                                ),
+                                macro_trace: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+            } else if let Some(last) = stmts.last() {
+                check_tail_defer_in_fn(last, self_sym, fn_name, source_filter, warnings);
+            }
+        }
+        SST::Base(Base::If(_, t, e)) => {
+            check_tail_defer_in_fn(t, self_sym, fn_name, source_filter, warnings);
+            check_tail_defer_in_fn(e, self_sym, fn_name, source_filter, warnings);
+        }
+        SST::Base(Base::Match(_, arms)) => {
+            for arm in arms {
+                check_tail_defer_in_fn(&arm.body, self_sym, fn_name, source_filter, warnings);
+            }
+        }
+        SST::Base(Base::TypeAscribe(inner, _)) => {
+            check_tail_defer_in_fn(inner, self_sym, fn_name, source_filter, warnings);
+        }
+        _ => {}
+    }
+}
+
+fn pattern_single_symbol(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    match pat {
+        Pattern::Symbol(sym) => Some(*sym),
+        Pattern::Typed(inner, _) => pattern_single_symbol(&inner.item),
+        Pattern::As(alias, _) => Some(alias.item),
+        _ => None,
+    }
+}
+
+fn unwrap_curried_lambda_body(mut node: &Spanned<SST>) -> Option<&Spanned<SST>> {
+    let mut found = false;
+    loop {
+        match &node.item {
+            SST::ScopedLambda(sl) => {
+                found = true;
+                node = &sl.body;
+            }
+            SST::Base(Base::TypeAscribe(inner, _)) => node = inner,
+            _ => break,
+        }
+    }
+    if found { Some(node) } else { None }
+}
+
+fn collect_defer_tco_warnings(
+    node: &Spanned<SST>,
+    names: &HashMap<UniqueSymbol, String>,
+    source_filter: &dyn Fn(&Span) -> bool,
+    warnings: &mut Vec<(String, DiagnosticInfo)>,
+) {
+    match &node.item {
+        SST::Base(base) => match base {
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    collect_defer_tco_warnings(x, names, source_filter, warnings);
+                }
+            }
+            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                if let (Some(sym), Some(body)) = (
+                    pattern_single_symbol(&pat.item),
+                    unwrap_curried_lambda_body(rhs),
+                ) {
+                    let fn_name = names.get(&sym).map(|s| s.as_str()).unwrap_or("function");
+                    check_tail_defer_in_fn(body, sym, fn_name, source_filter, warnings);
+                }
+                collect_defer_tco_warnings(rhs, names, source_filter, warnings);
+            }
+            Base::MutAssign(_, rhs)
+            | Base::Field(rhs, _)
+            | Base::UnaryOp(_, rhs)
+            | Base::Module(rhs, _)
+            | Base::Raise(rhs)
+            | Base::Warn(rhs)
+            | Base::Defer(rhs)
+            | Base::TypeAscribe(rhs, _) => {
+                collect_defer_tco_warnings(rhs, names, source_filter, warnings);
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    collect_defer_tco_warnings(v, names, source_filter, warnings);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                collect_defer_tco_warnings(b, names, source_filter, warnings);
+                for (_, v) in fs {
+                    collect_defer_tco_warnings(v, names, source_filter, warnings);
+                }
+            }
+            Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                collect_defer_tco_warnings(l, names, source_filter, warnings);
+                collect_defer_tco_warnings(r, names, source_filter, warnings);
+            }
+            Base::If(c, t, e) => {
+                collect_defer_tco_warnings(c, names, source_filter, warnings);
+                collect_defer_tco_warnings(t, names, source_filter, warnings);
+                collect_defer_tco_warnings(e, names, source_filter, warnings);
+            }
+            Base::Match(scrut, arms) => {
+                collect_defer_tco_warnings(scrut, names, source_filter, warnings);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        collect_defer_tco_warnings(g, names, source_filter, warnings);
+                    }
+                    collect_defer_tco_warnings(&arm.body, names, source_filter, warnings);
+                }
+            }
+            Base::Impl(imp) => {
+                for (_, _, e) in &imp.methods {
+                    collect_defer_tco_warnings(e, names, source_filter, warnings);
+                }
+            }
+            Base::TypeDecl(td) => match &td.body {
+                TypeDeclBody::Contract { predicate, .. } => {
+                    collect_defer_tco_warnings(predicate, names, source_filter, warnings);
+                }
+                TypeDeclBody::Record {
+                    contract: Some(c), ..
+                } => {
+                    collect_defer_tco_warnings(&c.predicate, names, source_filter, warnings);
+                }
+                _ => {}
+            },
+            _ => {}
+        },
+        SST::ScopedLambda(sl) => {
+            collect_defer_tco_warnings(&sl.body, names, source_filter, warnings);
+        }
+        SST::ScopedModule(sm) => {
+            collect_defer_tco_warnings(&sm.body, names, source_filter, warnings);
+        }
+        SST::ScopedHandle(sh) => {
+            collect_defer_tco_warnings(&sh.body, names, source_filter, warnings);
+            for arm in &sh.arms {
+                if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                    collect_defer_tco_warnings(eff, names, source_filter, warnings);
+                }
+                if let Some(g) = &arm.guard {
+                    collect_defer_tco_warnings(g, names, source_filter, warnings);
+                }
+                collect_defer_tco_warnings(&arm.body, names, source_filter, warnings);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            collect_defer_tco_warnings(&sr.body, names, source_filter, warnings);
+            for arm in &sr.arms {
+                collect_defer_tco_warnings(&arm.body, names, source_filter, warnings);
+            }
+        }
+        SST::ScopedDefer(sd) => {
+            collect_defer_tco_warnings(&sd.body, names, source_filter, warnings);
+        }
+    }
+}
+
 #[inline(never)]
 fn collect_unused_binding_warnings_with_filter(
     sst: &Spanned<SST>,
@@ -986,6 +1262,8 @@ fn collect_unused_binding_warnings_with_filter(
             },
         ));
     }
+
+    collect_defer_tco_warnings(sst, &meta.symbol_names, source_filter, &mut warnings);
 
     warnings.sort_by(|(fa, da), (fb, db)| {
         fa.cmp(fb)

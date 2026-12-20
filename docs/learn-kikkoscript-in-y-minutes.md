@@ -412,8 +412,9 @@ injection**: every sibling file or package requires an explicit `use db`,
 files export only what they explicitly list in `@pub { Name, local as exported }`
 or `@pub use ...` (zero bare `pub` keywords scattered across declarations).
 Inline `mod do ... end` expressions remain available for value-level functors
-(`std.ord.make-ops`) and single-file opaque vaults, and support `@pub { ... }`
-locally as well.
+(`std.ord.make-ops`) and single-file opaque vaults; like file modules, inline
+`mod do ... end` blocks are private by default and export only what they list in
+`@pub { ... }` or `@pub use ...`.
 
 Polymorphism uses either explicit records of functions or lexically scoped
 **static single-parameter traits** (`trait` / `impl`, elaborated at compile
@@ -692,6 +693,7 @@ restart and zero new VM opcodes):
 ; validated once at `make`, so external consumers stay strictly pure (`Port -> Int`).
 ; Annotated arrows are pure by default; `can Condition` marks the validation boundary.
 net = mod do
+    @pub { Port, make, raw }
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
     ; Takes an Int, validates the `where` range contract to produce a sealed Port,
@@ -703,7 +705,7 @@ net = mod do
     raw :: Port -> Int
     raw = p -> p + 0
 end
-use net.{ make, raw }
+use net.{ Port, make, raw }
 
 fmt-port :: Port -> String
 fmt-port = p -> ":${raw p}"
@@ -733,9 +735,11 @@ fails at compile time:
 
 ```kk,compile_fail
 ids = mod do
+    @pub { User-Id, make }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
 end
+use ids.{ User-Id }
 User-Id 99
 ```
 
@@ -819,10 +823,12 @@ assert-eq (build-url |> with-prod-cfg) 'https://api.kikko.dev:443'
 
 ; 2. Generative isolation: `m1.Read` and `m2.Read` never collide
 m1 = mod do
+    @pub { Read, get }
     effect Read
     get = -> Read ()
 end
 m2 = mod do
+    @pub { Read, get }
     effect Read
     get = -> Read ()
 end

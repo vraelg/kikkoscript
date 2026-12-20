@@ -135,7 +135,7 @@ __grammar-typed-bind = res f -> match res do
     | Err e -> Err e
 end
 
-__grammar-typed-child-matches = rule-name alias-opt Parse-Node { alias, rule } ->
+__grammar-typed-child-matches = rule-name alias-opt Parse-Node { alias, rule, .. } ->
     rule == rule-name and match alias-opt do
         | Some _ -> alias == alias-opt
         | None -> true
@@ -204,6 +204,7 @@ __grammar-typed-parse = g rule-name red input ->
     end
 
 std = mod do
+    @pub { grammar }
     grammar = mod do
         @pub {
             default-grammar-opts, default-opts, span-text, span-capture,

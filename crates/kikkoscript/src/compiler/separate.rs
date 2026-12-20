@@ -521,7 +521,7 @@ pub(crate) fn compile_module_unit_front(
     let visibility = if as_file_module {
         crate::construct::tree::ModuleVisibility::PrivateByDefault
     } else {
-        crate::construct::tree::ModuleVisibility::PublicByDefault
+        crate::construct::tree::ModuleVisibility::InternalOpen
     };
     let module_ast = Spanned::new(
         AST::Base(Base::Module(Box::new(parsed), visibility)),
@@ -720,10 +720,10 @@ pub(crate) fn link_module_graph(
                 arg_locals,
                 ..
             } => {
-                emit_arg_from_locals(&mut lam, arg_locals, local_base, span)?;
                 let fn_idx = intern_const_u16(&mut lam, Data::Lambda(Arc::clone(lambda)), span)?;
                 lam.emit(Opcode::Con);
                 lam.emit_u16(fn_idx);
+                emit_arg_from_locals(&mut lam, arg_locals, local_base, span)?;
                 lam.emit(Opcode::Call);
             }
             LinkNode::BuildRecord(entries) => {
@@ -751,9 +751,12 @@ pub(crate) fn link_module_graph(
         lam.emit_u16(dest_slot);
     }
 
-    // Build argument for `entry_inner`:
+    // Push callee first (`entry_inner`), then argument:
     // - No globals: `deps_val`
     // - With globals: `(deps_val, globals_arg)` (matching `build_wrapped_ast`)
+    let entry_idx = intern_const_u16(&mut lam, Data::Lambda(entry_inner), span)?;
+    lam.emit(Opcode::Con);
+    lam.emit_u16(entry_idx);
     emit_arg_from_locals(&mut lam, entry_dep_locals, local_base, span)?;
     if has_globals {
         lam.emit(Opcode::Move);
@@ -761,9 +764,6 @@ pub(crate) fn link_module_graph(
         lam.emit(Opcode::Tuple);
         lam.emit_u16(2);
     }
-    let entry_idx = intern_const_u16(&mut lam, Data::Lambda(entry_inner), span)?;
-    lam.emit(Opcode::Con);
-    lam.emit_u16(entry_idx);
 
     if has_globals {
         // Callable lambda taking `globals_arg`, tail-calling `entry_inner`
@@ -948,7 +948,7 @@ fn pat_uses_elab_names(
                 pat_uses_elab_names(&r.item, module_field_names, contract_names, has_contracts)
             })
         }
-        Pattern::Record { name, fields } => {
+        Pattern::Record { name, fields, .. } => {
             (has_contracts && name.is_some())
                 || name.as_ref().is_some_and(|n| contract_names.contains(n))
                 || fields.iter().any(|(k, p)| {

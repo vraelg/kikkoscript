@@ -740,6 +740,7 @@ impl Unifier {
             Pattern::Record {
                 name: pat_rec_name,
                 fields: pat_fields,
+                ..
             } => {
                 let req_fields: Vec<(&str, &Pattern<UniqueSymbol>)> = pat_fields
                     .iter()
@@ -1462,6 +1463,7 @@ impl Unifier {
             Pattern::Record {
                 name: pat_rec_name,
                 fields: pat_fields,
+                ..
             } => match pruned {
                 Ty::Record(row) => {
                     let (rec_fields, _) = self.flatten_field_row(&row);

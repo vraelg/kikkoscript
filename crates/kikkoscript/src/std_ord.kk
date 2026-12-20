@@ -11,8 +11,16 @@ record Ord-Spec c = {
 }
 
 std = mod do
+    @pub { ord }
     ord = mod do
-        ; --- Primitive Comparators -------------------------------------------
+        @pub {
+            compare-num, compare-int, compare-float, compare-rat, compare-bool,
+            compare-str, compare-str-nfc, compare-keyword,
+            compare-by, reverse-ord, then-ord, sort-with, sort-by,
+            make-ops, int-ops, str-ops, nfc-ops, keyword-ops,
+        }
+
+        ;; --- Primitive Comparators -------------------------------------------
 
         ;;; Polymorphic numeric comparator across `Int`, `Float`, and `Rat` with
         ;;; IEEE-safe `NaN` total ordering (`NaN == NaN` and `NaN > +Inf`).
@@ -93,9 +101,14 @@ std = mod do
         ; --- Value-Level Functor (`make-ops`) --------------------------------
 
         ;;; Accepts any `{ compare :: a -> a -> Int can e | r }` (an `Ord-Spec` record
-        ;;; or a user `mod do compare = ... end`) and returns a first-class `mod` of
+        ;;; or a user `mod do @pub { compare }; compare = ... end`) and returns a first-class `mod` of
         ;;; ordering operations, propagating any `can e` effect automatically.
         make-ops = spec -> mod do
+            @pub {
+                compare, lt, le, gt, ge, eq,
+                min, max, clamp, sort, is-sorted, min-in, max-in,
+            }
+
             compare = spec.compare
 
             lt = a b -> spec.compare a b < 0

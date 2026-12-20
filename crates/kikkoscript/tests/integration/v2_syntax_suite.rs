@@ -227,6 +227,7 @@ record Range-Span = {
 }
 
 vault = mod do
+    @pub { Safe-Port, make, bump, value }
     opaque record Safe-Port = {
         port :: Int,
     } where p -> p.port >= 1 and p.port <= 65535
@@ -322,7 +323,7 @@ end
         ),
         // 8. Sealed `opaque record` construction outside module rejected
         (
-            "m = mod do\n    opaque record Tok = { raw :: String }\n    make = s -> Tok { raw = s }\nend\nTok { raw = \"forged\" }",
+            "m = mod do\n    @pub { Tok, make }\n    opaque record Tok = { raw :: String }\n    make = s -> Tok { raw = s }\nend\nuse m.{ Tok }\nTok { raw = \"forged\" }",
             "opaque record `Tok`",
         ),
         // 9. Mismatched `do { end }` delimiter rejected
@@ -348,6 +349,7 @@ fn v2_thunks_do_end_quote_and_use_as() {
 
     let src = r#"
 math = mod do
+    @pub { square }
     square :: Int -> Int
     square = n -> n * n
 end
@@ -1383,9 +1385,10 @@ alias-out = 42
     assert_eq!(pub_analysis.warnings.len(), 1, "{:?}", pub_analysis.warnings);
     assert!(pub_analysis.warnings[0].message.contains("`dead-private`"));
 
-    // 4. Open inline `mod do ... end` exports are not flagged, while dead locals inside its functions are.
+    // 4. Inline `mod do ... end` is private-by-default: `@pub` exports stay clean while dead private/local bindings are flagged.
     let open_mod_src = r#"
 m = mod do
+    @pub { pub-val, fn-with-dead }
     pub-val = 10
     fn-with-dead = x dead-arg -> x + pub-val
 end
@@ -1498,5 +1501,321 @@ end
     assert!(
         kikkoscript::typecheck_with_prelude(Source::source(mut_guard_src)).is_err(),
         "mutable variable must never be narrowed in match arm guards"
+    );
+}
+
+#[test]
+fn batch1_rustacean_dwim_core_semantics() {
+    use kikkoscript::{
+        common::{lambda::Lambda, opcode::Opcode, Data, Source},
+        inspect::analyze_document,
+        typecheck_with_prelude, Host,
+    };
+
+    // 1. Strict left-to-right evaluation across curried calls, multi-arg calls,
+    //    callee expressions, partial application, over-application, and self-recursion.
+    let eval_order_src = r#"
+mut log = []
+step = tag val -> do
+    log := [..log, tag]
+    val
+end
+
+pair = a b -> (a, b)
+triple = a b c -> (a, b, c)
+make-pair = a -> b -> (a, b)
+
+r1 = pair (step :p1 1) (step :p2 2)
+r2 = triple (step :t1 10) (step :t2 20) (step :t3 30)
+r3 = (do
+    _ = step :callee 0
+    pair
+end) (step :c1 3) (step :c2 4)
+r4 = make-pair (step :over1 5) (step :over2 6)
+
+rec-sum = n acc -> if n <= 0 then acc else rec-sum (step :rec-n (n - 1)) (step :rec-acc (acc + n))
+r5 = rec-sum 2 0
+
+(r1, r2, r3, r4, r5, log)
+"#;
+    let mut host = Host::sandbox(1_000_000);
+    let val = host
+        .eval_str(eval_order_src)
+        .expect("left-to-right call evaluation suite must pass");
+    assert_eq!(
+        val,
+        Data::tuple(vec![
+            Data::tuple(vec![Data::Integer(1), Data::Integer(2)]),
+            Data::tuple(vec![Data::Integer(10), Data::Integer(20), Data::Integer(30)]),
+            Data::tuple(vec![Data::Integer(3), Data::Integer(4)]),
+            Data::tuple(vec![Data::Integer(5), Data::Integer(6)]),
+            Data::Integer(3),
+            Data::list(vec![
+                Data::keyword("p1"),
+                Data::keyword("p2"),
+                Data::keyword("t1"),
+                Data::keyword("t2"),
+                Data::keyword("t3"),
+                Data::keyword("callee"),
+                Data::keyword("c1"),
+                Data::keyword("c2"),
+                Data::keyword("over1"),
+                Data::keyword("over2"),
+                Data::keyword("rec-n"),
+                Data::keyword("rec-acc"),
+                Data::keyword("rec-n"),
+                Data::keyword("rec-acc"),
+            ]),
+        ])
+    );
+
+    // 2. Lexical block-scoped `defer` (normal exit, nested LIFO, abnormal unwind,
+    //    O(1) TCO outside inner `do defer ... end`, bytecode verifier, and linter warning).
+    let defer_src = r#"
+mut events = []
+push = tag -> do events := [..events, tag] end
+
+outer-res = do
+    defer push :outer
+    inner-res = do
+        defer push :inner-1
+        defer push :inner-2
+        push :inner-body
+        99
+    end
+    push :after-inner
+    inner-res + 1
+end
+
+; Abnormal unwind drains inner then outer defers in strict LIFO order.
+mut unwind-events = []
+upush = tag -> do unwind-events := [..unwind-events, tag] end
+caught = do
+    on-raise do | :boom msg -> msg end
+    defer upush :u-outer
+    do
+        defer upush :u-inner
+        upush :u-before-raise
+        raise :boom "stopped"
+    end
+end
+
+(outer-res, events, caught, unwind-events)
+"#;
+    let defer_val = host
+        .eval_str(defer_src)
+        .expect("lexical block-scoped defer must run at inner block exit");
+    assert_eq!(
+        defer_val,
+        Data::tuple(vec![
+            Data::Integer(100),
+            Data::list(vec![
+                Data::keyword("inner-body"),
+                Data::keyword("inner-2"),
+                Data::keyword("inner-1"),
+                Data::keyword("after-inner"),
+                Data::keyword("outer"),
+            ]),
+            Data::string("stopped"),
+            Data::list(vec![
+                Data::keyword("u-before-raise"),
+                Data::keyword("u-inner"),
+                Data::keyword("u-outer"),
+            ]),
+        ])
+    );
+
+    // Tail-recursive loop with inner `do defer ... end` executes in O(1) stack frames.
+    let tco_defer_src = r#"
+mut cleanups = 0
+loop-work = n acc -> if n <= 0 then acc else do
+    step-val = do
+        defer do cleanups := cleanups + 1 end
+        1
+    end
+    loop-work (n - 1) (acc + step-val)
+end
+total = loop-work 2000 0
+(total, cleanups)
+"#;
+    let mut small_stack_host = Host::sandbox(5_000_000).with_max_frames(32);
+    assert_eq!(
+        small_stack_host
+            .eval_str(tco_defer_src)
+            .expect("tail recursion outside inner defer block must preserve O(1) TCO"),
+        Data::tuple(vec![Data::Integer(2000), Data::Integer(2000)])
+    );
+
+    // Bytecode verifier rejects unbalanced `EnterDeferScope` / `ExitDeferScope`.
+    let bad_unclosed = Lambda {
+        code: vec![
+            Opcode::EnterDeferScope as u8,
+            Opcode::Con as u8,
+            0,
+            Opcode::Return as u8,
+        ],
+        constants: vec![Data::Unit],
+        ..Lambda::empty()
+    };
+    assert!(
+        !bad_unclosed.verify(),
+        "verifier must reject Return with unclosed EnterDeferScope"
+    );
+    let bad_extra_exit = Lambda {
+        code: vec![
+            Opcode::Con as u8,
+            0,
+            Opcode::ExitDeferScope as u8,
+            Opcode::Return as u8,
+        ],
+        constants: vec![Data::Unit],
+        ..Lambda::empty()
+    };
+    assert!(
+        !bad_extra_exit.verify(),
+        "verifier must reject ExitDeferScope at defer_depth 0"
+    );
+
+    // Static linter warns when `defer` sits directly in a self-tail-recursive block,
+    // and stays silent when wrapped in an inner `do ... end` block.
+    let warn_src = r#"
+loop-bad = n -> do
+    defer ()
+    if n <= 0 then 0 else loop-bad (n - 1)
+end
+loop-bad 5
+"#;
+    let warn_doc = analyze_document(Source::named(warn_src, "warn_defer.kk"));
+    assert!(
+        warn_doc
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("disables tail-call optimization")
+                && w.hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("inner `do ... end`"))),
+        "expected TCO-defer warning, got: {:?}",
+        warn_doc.warnings
+    );
+    let clean_doc = analyze_document(Source::named(tco_defer_src, "clean_defer.kk"));
+    assert!(
+        clean_doc
+            .warnings
+            .iter()
+            .all(|w| !w.message.contains("disables tail-call optimization")),
+        "inner defer block before tail call must not trigger TCO warning, got: {:?}",
+        clean_doc.warnings
+    );
+
+    // 3. Closed-by-default nominal record and struct-variant ADT patterns.
+    let closed_rec_err = typecheck_with_prelude(Source::source(
+        "record Cfg = { host :: String, port :: Int }\nCfg { host } = Cfg { host = \"a\", port = 80 }\nhost",
+    ))
+    .expect_err("omitting nominal record fields without `, ..` must fail");
+    let closed_rec_msg = closed_rec_err.to_string();
+    assert!(
+        closed_rec_msg.contains("missing field(s) `port`")
+            && closed_rec_msg.contains("Cfg { ..., .. }"),
+        "unexpected closed record pattern error:\n{}",
+        closed_rec_msg
+    );
+    let closed_adt_err = typecheck_with_prelude(Source::source(
+        "type Node = | Node { rule :: String, text :: String }\nf = Node { rule } -> rule\nf",
+    ))
+    .expect_err("omitting struct-variant fields without `, ..` must fail");
+    assert!(
+        closed_adt_err.to_string().contains("missing field(s) `text`")
+            && closed_adt_err.to_string().contains("Node { ..., .. }"),
+        "unexpected closed struct-variant error:\n{}",
+        closed_adt_err
+    );
+    assert_eq!(
+        host.eval_str(
+            "record Cfg = { host :: String, port :: Int }\nCfg { host, .. } = Cfg { host = \"ok\", port = 80 }\nCfg { .. } = Cfg { host = \"ok\", port = 80 }\nhost"
+        )
+        .unwrap(),
+        Data::string("ok")
+    );
+
+    // 4. `=` shadowing an active `mut` binding in the same function scope fails with `:=` hint.
+    for bad_mut_shadow in [
+        "mut x = 0\nx = 1\nx",
+        "mut x = 0\nif true then do\n    x = 1\n    x\nend else 0",
+        "mut x = 0\n(x, y) = (1, 2)\nx + y",
+    ] {
+        let err = host
+            .eval_str(bad_mut_shadow)
+            .expect_err("shadowing active mut variable with `=` must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Cannot shadow mutable variable `x` with `=`")
+                && msg.contains("x := ..."),
+            "unexpected mut-shadow error for `{}`:\n{}",
+            bad_mut_shadow,
+            msg
+        );
+    }
+    // Allowed: lambda parameter, match arm local, explicit `mut` re-declaration, disjoint arms.
+    assert_eq!(
+        host.eval_str(
+            r#"
+mut x = 10
+f = x -> x + 1
+m = match Some 5 do | Some x -> x | None -> 0 end
+d = if false then do
+    mut y = 1
+    y := 2
+    y
+end else do
+    y = 3
+    y
+end
+mut x = 20
+x := x + 2
+(f 1, m, d, x)
+"#
+        )
+        .unwrap(),
+        Data::tuple(vec![
+            Data::Integer(2),
+            Data::Integer(5),
+            Data::Integer(3),
+            Data::Integer(22),
+        ])
+    );
+
+    // 5. Uniform private-by-default inline `mod do ... end` (values, types, macros, functors).
+    assert!(
+        typecheck_with_prelude(Source::source("m = mod do\n    x = 1\nend\nm.x")).is_err(),
+        "inline `mod do ... end` without `@pub` must not export private bindings"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "m = mod do\n    macro inc-one = [e] -> quote do ($e) + 1 end\nend\nuse m.{ inc-one }\ninc-one 1"
+        ))
+        .is_err(),
+        "inline `mod do ... end` without `@pub` must not export private macros"
+    );
+    assert_eq!(
+        host.eval_str(
+            r#"
+make-adder = base -> mod do
+    @pub { add }
+    secret = 1
+    add = n -> n + base + secret
+end
+a = make-adder 10
+a.add 31
+"#
+        )
+        .unwrap(),
+        Data::Integer(42)
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            "make-adder = base -> mod do\n    @pub { add }\n    secret = 1\n    add = n -> n + base + secret\nend\n(make-adder 10).secret"
+        ))
+        .is_err(),
+        "inline functor private helper must remain hidden"
     );
 }

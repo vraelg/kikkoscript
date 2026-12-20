@@ -960,57 +960,119 @@ impl Hoister {
         ))))
     }
 
+    /// Rejects an immutable `=` binding that shadows an active `mut` variable
+    /// in the same function scope, guiding the user toward `:=`.
+    fn check_not_shadowing_mut(&self, shared: SharedSymbol, span: &Span) -> Result<(), Syntax> {
+        if let Some(existing) = self.local_symbol(shared) {
+            if self.mutable_symbols.contains(&existing) {
+                let name = self
+                    .shared_names
+                    .get(&shared)
+                    .map(|s| s.as_str())
+                    .unwrap_or("variable");
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot shadow mutable variable `{}` with `=` in the same scope",
+                        name
+                    ),
+                    span,
+                )
+                .with_hint(format!(
+                    "use `{} := ...` to mutate it, or choose a distinct name",
+                    name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Walks a binding pattern, allocating fresh local `UniqueSymbol`s in the
     /// current scope (shadowing any earlier or outer binding without mutating
     /// it). When `is_mut` is `true`, newly bound symbols are registered in
-    /// `self.mutable_symbols` so `:=` may mutate them.
+    /// `self.mutable_symbols` so `:=` may mutate them. When
+    /// `forbid_shadowing_mut` is `true`, shadowing an active `mut` binding in
+    /// the same scope with `=` is rejected with a hint suggesting `:=`.
     fn walk_pattern(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
         is_mut: bool,
         always_fresh: bool,
-    ) -> Spanned<Pattern<UniqueSymbol>> {
+        forbid_shadowing_mut: bool,
+    ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        let span = pattern.span;
         let item = match pattern.item {
             Pattern::Wildcard => Pattern::Wildcard,
             Pattern::Symbol(name) => {
+                if forbid_shadowing_mut {
+                    self.check_not_shadowing_mut(name, &span)?;
+                }
                 Pattern::Symbol(self.resolve_bind(name, is_mut, always_fresh))
             }
             Pattern::Lit(l) => Pattern::Lit(l),
-            Pattern::Label(name, p) => {
-                Pattern::Label(name, Box::new(self.walk_pattern(*p, is_mut, always_fresh)))
-            }
+            Pattern::Label(name, p) => Pattern::Label(
+                name,
+                Box::new(self.walk_pattern(*p, is_mut, always_fresh, forbid_shadowing_mut)?),
+            ),
             Pattern::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
-                    .map(|c| self.walk_pattern(c, is_mut, always_fresh))
-                    .collect::<Vec<_>>(),
+                    .map(|c| self.walk_pattern(c, is_mut, always_fresh, forbid_shadowing_mut))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
             Pattern::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
-                    .map(|c| self.walk_pattern(c, is_mut, always_fresh))
-                    .collect(),
-                rest: rest.map(|r| Box::new(self.walk_pattern(*r, is_mut, always_fresh))),
+                    .map(|c| self.walk_pattern(c, is_mut, always_fresh, forbid_shadowing_mut))
+                    .collect::<Result<Vec<_>, _>>()?,
+                rest: match rest {
+                    Some(r) => Some(Box::new(self.walk_pattern(
+                        *r,
+                        is_mut,
+                        always_fresh,
+                        forbid_shadowing_mut,
+                    )?)),
+                    None => None,
+                },
             },
-            Pattern::Record { name, fields } => Pattern::Record {
+            Pattern::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
-                    .map(|(k, p)| (k, self.walk_pattern(p, is_mut, always_fresh)))
-                    .collect(),
+                    .map(|(k, p)| {
+                        Ok((
+                            k,
+                            self.walk_pattern(p, is_mut, always_fresh, forbid_shadowing_mut)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+                open,
             },
-            Pattern::Typed(inner, ty) => {
-                Pattern::Typed(Box::new(self.walk_pattern(*inner, is_mut, always_fresh)), ty)
-            }
+            Pattern::Typed(inner, ty) => Pattern::Typed(
+                Box::new(self.walk_pattern(
+                    *inner,
+                    is_mut,
+                    always_fresh,
+                    forbid_shadowing_mut,
+                )?),
+                ty,
+            ),
             Pattern::As(alias, inner) => {
+                if forbid_shadowing_mut {
+                    self.check_not_shadowing_mut(alias.item, &alias.span)?;
+                }
                 let bound = self.resolve_bind(alias.item, is_mut, always_fresh);
                 Pattern::As(
                     Spanned::new(bound, alias.span),
-                    Box::new(self.walk_pattern(*inner, is_mut, always_fresh)),
+                    Box::new(self.walk_pattern(
+                        *inner,
+                        is_mut,
+                        always_fresh,
+                        forbid_shadowing_mut,
+                    )?),
                 )
             }
         };
 
-        Spanned::new(item, pattern.span)
+        Ok(Spanned::new(item, span))
     }
 
     /// Walks the LHS pattern of an explicit mutation (`pattern := expr`),
@@ -1072,12 +1134,13 @@ impl Hoister {
                     None => None,
                 },
             },
-            Pattern::Record { name, fields } => Pattern::Record {
+            Pattern::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| Ok((k, self.walk_mut_pattern(p)?)))
                     .collect::<Result<Vec<_>, Syntax>>()?,
+                open,
             },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
@@ -1150,12 +1213,13 @@ impl Hoister {
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
             },
-            Pattern::Record { name, fields } => Pattern::Record {
+            Pattern::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
                     .map(|(k, p)| (k, self.walk_match_pattern(p)))
                     .collect(),
+                open,
             },
             Pattern::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
@@ -1526,6 +1590,7 @@ impl Hoister {
                         Pattern::Record {
                             name: None,
                             fields: record_pats,
+                            open: true,
                         },
                         span.clone(),
                     ),
@@ -1625,6 +1690,7 @@ impl Hoister {
                         Pattern::Record {
                             name: None,
                             fields: record_pats,
+                            open: true,
                         },
                         span.clone(),
                     ),
@@ -1749,18 +1815,19 @@ impl Hoister {
 
     /// Hoists a `mod do ... end` block or file module into an isolated [`ScopedModule`].
     ///
-    /// File modules (`private_by_default = true`) and inline `mod` blocks with
-    /// `@pub` directives export ONLY the bindings, types, effects, traits, and
+    /// Both file modules and inline `mod do ... end` blocks are private by
+    /// default and export ONLY the bindings, types, effects, traits, and
     /// submodules explicitly listed via `@pub { ... }` or `@pub use ...`.
-    /// Inline `mod do ... end` blocks without `@pub` retain all-local export
-    /// (skipping compiler-internal `#mod` slots) for functors and vaults.
+    /// Inline `mod do ... end` blocks retain eager outer-lexical capture for
+    /// value-level functors (`spec -> mod do @pub { ... } ... end`), while file
+    /// modules forbid outer lexical capture.
     #[inline(never)]
     fn module(
         &mut self,
         body: Spanned<CST>,
         visibility: crate::construct::tree::ModuleVisibility,
     ) -> Result<SST, Syntax> {
-        let private_by_default = matches!(
+        let is_file_module = matches!(
             visibility,
             crate::construct::tree::ModuleVisibility::PrivateByDefault
                 | crate::construct::tree::ModuleVisibility::PrivateIsolated
@@ -1776,7 +1843,7 @@ impl Hoister {
             scope_depth: depth,
             ..ModulePubContext::default()
         });
-        let saved_unresolved = if private_by_default {
+        let saved_unresolved = if is_file_module {
             Some(core::mem::take(&mut self.unresolved_hoists))
         } else {
             None
@@ -1786,7 +1853,7 @@ impl Hoister {
         if is_isolated {
             self.isolated_mod_floor.pop();
         }
-        let scope = if private_by_default {
+        let scope = if is_file_module {
             self.exit_scope().unwrap()
         } else {
             self.exit_eager_scope().unwrap()
@@ -1800,7 +1867,8 @@ impl Hoister {
             }
         }
 
-        let explicit_pub = private_by_default || pub_ctx.has_pub;
+        let explicit_pub = visibility != crate::construct::tree::ModuleVisibility::InternalOpen
+            || pub_ctx.has_pub;
         let (exports, type_exports) = if explicit_pub {
             let (exp, texp) = self.validate_module_pub_entries(&scope, &pub_ctx)?;
             (exp, Some(Box::new(texp)))
@@ -2201,7 +2269,7 @@ impl Hoister {
         is_mut: bool,
     ) -> Result<SST, Syntax> {
         let sst_expression = self.walk(expression)?;
-        let sst_pattern = self.walk_pattern(pattern, is_mut, false);
+        let sst_pattern = self.walk_pattern(pattern, is_mut, false, !is_mut)?;
         self.record_shape(&sst_pattern.item, &sst_expression.item);
 
         Ok(SST::Base(Base::assign(sst_pattern, sst_expression)))
@@ -2258,7 +2326,7 @@ impl Hoister {
                 ..ModulePubContext::default()
             });
         }
-        let arg = self.walk_pattern(pattern, false, true);
+        let arg = self.walk_pattern(pattern, false, true, false)?;
         if is_top_wrapper && !self.external_shapes.is_empty() {
             self.bind_external_wrapper_shapes(&arg.item);
         }

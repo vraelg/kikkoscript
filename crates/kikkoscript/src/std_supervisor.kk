@@ -43,6 +43,7 @@ record Supervisor-Report a = {
 }
 
 std = mod do
+    @pub { supervisor }
     supervisor = mod do
         @pub {
             default-supervisor-opts, child-spec, supervise, supervise-strict,

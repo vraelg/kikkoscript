@@ -51,6 +51,7 @@ record Keys-Spec v = {
 }
 
 std = mod do
+    @pub { spec }
     spec = mod do
         @pub use pred.{ Accepts }
         use pred.{ accepts, matches }

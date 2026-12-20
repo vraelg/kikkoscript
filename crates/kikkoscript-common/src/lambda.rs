@@ -504,6 +504,9 @@ impl Lambda {
                 | Opcode::Restart
                 | Opcode::IsCondition
                 | Opcode::Defer
+                | Opcode::EnterDeferScope
+                | Opcode::ExitDeferScope
+                | Opcode::IsRecord
                 | Opcode::Noop => {}
 
                 // 1-byte u8 argc
@@ -736,10 +739,10 @@ impl Lambda {
             }
         }
 
-        // Pass 2: Abstract-interpreting CFG stack-height verification using
-        // flat instruction-indexed arrays (O(1) lookup, zero tree allocations).
+        // Pass 2: Abstract-interpreting CFG stack-height & defer-scope verification
+        // using flat instruction-indexed arrays (O(1) lookup, zero tree allocations).
         const UNVISITED: usize = usize::MAX;
-        let mut heights: Vec<usize> = alloc::vec![UNVISITED; instrs.len()];
+        let mut heights: Vec<(usize, usize)> = alloc::vec![(UNVISITED, 0); instrs.len()];
         let mut worklist: Vec<usize> = Vec::new();
         let entry_height = if is_root { 0 } else { self.arity as usize };
         let mut max_height = entry_height;
@@ -749,13 +752,14 @@ impl Lambda {
                 return Err(String::from("callable lambda cannot have empty bytecode"));
             }
         } else {
-            heights[0] = entry_height;
+            heights[0] = (entry_height, 0);
             worklist.push(0);
         }
 
         let push_edge = |target: usize,
                              next_h: usize,
-                             heights: &mut [usize],
+                             next_d: usize,
+                             heights: &mut [(usize, usize)],
                              worklist: &mut Vec<usize>,
                              max_h: &mut usize|
          -> Result<(), String> {
@@ -775,6 +779,12 @@ impl Lambda {
                         next_h
                     ));
                 }
+                if next_d != 0 {
+                    return Err(alloc::format!(
+                        "root lambda reaches EOF with {} unclosed defer scope(s)",
+                        next_d
+                    ));
+                }
                 return Ok(());
             }
             let target_idx = pc_to_instr[target];
@@ -785,15 +795,20 @@ impl Lambda {
                 ));
             }
             let idx = target_idx as usize;
-            let prev = heights[idx];
-            if prev == UNVISITED {
-                heights[idx] = next_h;
+            let (prev_h, prev_d) = heights[idx];
+            if prev_h == UNVISITED {
+                heights[idx] = (next_h, next_d);
                 worklist.push(idx);
                 Ok(())
-            } else if prev != next_h {
+            } else if prev_h != next_h {
                 Err(alloc::format!(
                     "stack height mismatch at pc {}: incoming {} vs recorded {}",
-                    target, next_h, prev
+                    target, next_h, prev_h
+                ))
+            } else if prev_d != next_d {
+                Err(alloc::format!(
+                    "defer scope depth mismatch at pc {}: incoming {} vs recorded {}",
+                    target, next_d, prev_d
                 ))
             } else {
                 Ok(())
@@ -801,7 +816,7 @@ impl Lambda {
         };
 
         while let Some(idx) = worklist.pop() {
-            let h = heights[idx];
+            let (h, d) = heights[idx];
             let op = instrs[idx];
             let pc = op.pc;
 
@@ -826,7 +841,7 @@ impl Lambda {
                             pc
                         ));
                     }
-                    push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h + 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // +1 (requires 0)
                 Opcode::Con
@@ -846,23 +861,45 @@ impl Lambda {
                 | Opcode::TakeField
                 | Opcode::LoadFieldAt
                 | Opcode::TakeFieldAt => {
-                    push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h + 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // +1 (requires 1 peek)
                 Opcode::Copy | Opcode::UnTuple | Opcode::UnList | Opcode::UnListSlice => {
                     if h < 1 {
                         return underflow(1);
                     }
-                    push_edge(op.next_pc, h + 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h + 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // 0 (requires 0)
                 Opcode::Capture | Opcode::InitRecGroup | Opcode::Noop => {
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::EnterDeferScope => {
+                    if d >= 1024 {
+                        return Err(alloc::format!(
+                            "defer scope nesting exceeds limit (1024) at pc {}",
+                            pc
+                        ));
+                    }
+                    push_edge(op.next_pc, h, d + 1, &mut heights, &mut worklist, &mut max_height)?;
+                }
+                Opcode::ExitDeferScope => {
+                    if h < 1 {
+                        return underflow(1);
+                    }
+                    if d == 0 {
+                        return Err(alloc::format!(
+                            "ExitDeferScope without matching EnterDeferScope at pc {}",
+                            pc
+                        ));
+                    }
+                    push_edge(op.next_pc, h, d - 1, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // 0 (requires 1: pops 1, pushes 1)
                 Opcode::Effect
                 | Opcode::Neg
                 | Opcode::IsCondition
+                | Opcode::IsRecord
                 | Opcode::Raise
                 | Opcode::Warn
                 | Opcode::MatchFail
@@ -870,21 +907,21 @@ impl Lambda {
                     if h < 1 {
                         return underflow(1);
                     }
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // 0 (requires 2: record + key -> record + val)
                 Opcode::UnRecord => {
                     if h < 2 {
                         return underflow(2);
                     }
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // -1 (requires 1: pops 1, pushes 0)
                 Opcode::Del | Opcode::Save | Opcode::SaveCap | Opcode::Defer => {
                     if h < 1 {
                         return underflow(1);
                     }
-                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // -1 (requires 2: pops 2, pushes 1)
                 Opcode::Call
@@ -908,21 +945,21 @@ impl Lambda {
                     if h < 2 {
                         return underflow(2);
                     }
-                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // -2 (requires 2: pops 2, pushes 0)
                 Opcode::UnData => {
                     if h < 2 {
                         return underflow(2);
                     }
-                    push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 2, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // -2 (requires 3: body_thunk, names, dispatch -> result)
                 Opcode::Restart => {
                     if h < 3 {
                         return underflow(3);
                     }
-                    push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 2, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // Variable-arity constructors
                 Opcode::Tuple | Opcode::List => {
@@ -933,6 +970,7 @@ impl Lambda {
                     push_edge(
                         op.next_pc,
                         h - n + 1,
+                        d,
                         &mut heights,
                         &mut worklist,
                         &mut max_height,
@@ -948,6 +986,7 @@ impl Lambda {
                     push_edge(
                         op.next_pc,
                         h - need + 1,
+                        d,
                         &mut heights,
                         &mut worklist,
                         &mut max_height,
@@ -966,6 +1005,7 @@ impl Lambda {
                     push_edge(
                         op.next_pc,
                         h - pairs,
+                        d,
                         &mut heights,
                         &mut worklist,
                         &mut max_height,
@@ -977,14 +1017,14 @@ impl Lambda {
                     if h < n + 1 {
                         return underflow(n + 1);
                     }
-                    push_edge(op.next_pc, h - n, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - n, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 // Control-flow branches
                 Opcode::Jump => {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for Jump at pc {}", pc)
                     })?;
-                    push_edge(target, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::JumpIfFalse => {
                     if h < 1 {
@@ -993,8 +1033,8 @@ impl Lambda {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for JumpIfFalse at pc {}", pc)
                     })?;
-                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
-                    push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::LoadJumpIfFalse
                 | Opcode::LoadConEqJump
@@ -1005,8 +1045,8 @@ impl Lambda {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for {:?} at pc {}", op.opcode, pc)
                     })?;
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
-                    push_edge(target, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TryUnData => {
                     if h < 2 {
@@ -1015,8 +1055,8 @@ impl Lambda {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for TryUnData at pc {}", pc)
                     })?;
-                    push_edge(op.next_pc, h - 2, &mut heights, &mut worklist, &mut max_height)?;
-                    push_edge(target, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 2, d, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 2, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TryUnLabel => {
                     if h < 2 {
@@ -1025,8 +1065,8 @@ impl Lambda {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for TryUnLabel at pc {}", pc)
                     })?;
-                    push_edge(op.next_pc, h - 1, &mut heights, &mut worklist, &mut max_height)?;
-                    push_edge(target, h - 2, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 2, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TryTupleLen | Opcode::TryListLen => {
                     if h < 1 {
@@ -1035,8 +1075,8 @@ impl Lambda {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for {:?} at pc {}", op.opcode, pc)
                     })?;
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
-                    push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TryRecordField => {
                     if h < 2 {
@@ -1045,8 +1085,8 @@ impl Lambda {
                     let target = op.jump_target.ok_or_else(|| {
                         alloc::format!("missing jump target for TryRecordField at pc {}", pc)
                     })?;
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
-                    push_edge(target, h - 1, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(target, h - 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::Return => {
                     if is_root {
@@ -1065,6 +1105,12 @@ impl Lambda {
                         return Err(alloc::format!(
                             "Return at pc {} has stack height {} (expected 1)",
                             pc, h
+                        ));
+                    }
+                    if d != 0 {
+                        return Err(alloc::format!(
+                            "Return at pc {} has {} unclosed defer scope(s)",
+                            pc, d
                         ));
                     }
                 }
@@ -1087,7 +1133,13 @@ impl Lambda {
                             pc, h
                         ));
                     }
-                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                    if d != 0 {
+                        return Err(alloc::format!(
+                            "TailCall at pc {} has {} unclosed defer scope(s)",
+                            pc, d
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TailCallN => {
                     if is_root {
@@ -1109,7 +1161,13 @@ impl Lambda {
                             op.op1, pc, h, need
                         ));
                     }
-                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                    if d != 0 {
+                        return Err(alloc::format!(
+                            "TailCallN at pc {} has {} unclosed defer scope(s)",
+                            pc, d
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::CallSelf => {
                     if is_root {
@@ -1127,7 +1185,7 @@ impl Lambda {
                     if h < 1 {
                         return underflow(1);
                     }
-                    push_edge(op.next_pc, h, &mut heights, &mut worklist, &mut max_height)?;
+                    push_edge(op.next_pc, h, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::TailCallSelf => {
                     if is_root {
@@ -1154,7 +1212,13 @@ impl Lambda {
                             pc, h
                         ));
                     }
-                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                    if d != 0 {
+                        return Err(alloc::format!(
+                            "TailCallSelf at pc {} has {} unclosed defer scope(s)",
+                            pc, d
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
                 Opcode::CallSelfN => {
                     if is_root {
@@ -1176,6 +1240,7 @@ impl Lambda {
                     push_edge(
                         op.next_pc,
                         h - n + 1,
+                        d,
                         &mut heights,
                         &mut worklist,
                         &mut max_height,
@@ -1207,7 +1272,13 @@ impl Lambda {
                             n, pc, h, n
                         ));
                     }
-                    push_edge(op.next_pc, 1, &mut heights, &mut worklist, &mut max_height)?;
+                    if d != 0 {
+                        return Err(alloc::format!(
+                            "TailCallSelfN at pc {} has {} unclosed defer scope(s)",
+                            pc, d
+                        ));
+                    }
+                    push_edge(op.next_pc, 1, d, &mut heights, &mut worklist, &mut max_height)?;
                 }
             }
         }
@@ -2442,6 +2513,9 @@ impl fmt::Display for Lambda {
                 | Opcode::Restart
                 | Opcode::IsCondition
                 | Opcode::Defer
+                | Opcode::EnterDeferScope
+                | Opcode::ExitDeferScope
+                | Opcode::IsRecord
                 | Opcode::Noop => writeln!(f)?,
 
                 Opcode::CallN | Opcode::CallSelfN => {

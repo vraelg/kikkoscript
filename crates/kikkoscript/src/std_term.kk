@@ -45,6 +45,7 @@ effect Term-Write
 effect Term-Read-Event
 
 std = mod do
+    @pub { term }
     term = mod do
         @pub {
             term-size, term-write, term-read-event,

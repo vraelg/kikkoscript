@@ -391,7 +391,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<Str
             }
             acc
         }
-        Pattern::Record { name, fields } => {
+        Pattern::Record { name, fields, .. } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
             for (k, sub) in fields {
                 sorted

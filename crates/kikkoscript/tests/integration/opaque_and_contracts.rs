@@ -22,13 +22,14 @@ fn eval_with_prelude(code: &str) -> Result<Data, String> {
 fn opaque_adt_transparent_inside_mod_and_sealed_outside() {
     let good = r#"
 ids = mod do
+    @pub { User-Id, make, raw }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
     raw = (u :: User-Id) -> match u do
         | User-Id n -> n
     end
 end
-use ids.{ make, raw }
+use ids.{ User-Id, make, raw }
 u :: User-Id = make 42
 raw u
 "#;
@@ -39,15 +40,18 @@ raw u
     // External construction must be rejected statically.
     let bad_ctor = r#"
 ids = mod do
+    @pub { User-Id, make }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
 end
+use ids.{ User-Id }
 User-Id 99
 "#;
     let err = typecheck_with_prelude(src(bad_ctor))
         .expect_err("constructing opaque ADT outside its defining module must fail");
     assert!(
-        err.to_string().contains("opaque type `User-Id`"),
+        err.to_string().contains("opaque type `User-Id`")
+            || err.to_string().contains("Unknown constructor `User-Id`"),
         "expected opaque error, got: {}",
         err
     );
@@ -55,9 +59,11 @@ User-Id 99
     // External pattern matching on internal constructor must also be rejected.
     let bad_match = r#"
 ids = mod do
+    @pub { User-Id, make }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
 end
+use ids.{ User-Id }
 u = ids.make 7
 match u do
     | User-Id n -> n
@@ -66,7 +72,8 @@ end
     let err = typecheck_with_prelude(src(bad_match))
         .expect_err("pattern-matching opaque ADT constructor outside defining module must fail");
     assert!(
-        err.to_string().contains("opaque type `User-Id`"),
+        err.to_string().contains("opaque type `User-Id`")
+            || err.to_string().contains("Unknown constructor `User-Id`"),
         "expected opaque match error, got: {}",
         err
     );
@@ -74,6 +81,7 @@ end
     // External catch-all match works without leaking internal constructors.
     let ok_wildcard = r#"
 ids = mod do
+    @pub { User-Id, make, raw }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
     raw = (u :: User-Id) -> match u do | User-Id n -> n end
@@ -88,16 +96,19 @@ end
     // External construction inside a bidirectional union check must also be blocked.
     let bad_bidir_ctor = r#"
 ids = mod do
+    @pub { User-Id, make }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
 end
+use ids.{ User-Id }
 x :: User-Id | Int = User-Id 5
 x
 "#;
     let err = typecheck_with_prelude(src(bad_bidir_ctor))
         .expect_err("opaque ADT ctor must remain blocked inside bidirectional union checking");
     assert!(
-        err.to_string().contains("opaque type `User-Id`"),
+        err.to_string().contains("opaque type `User-Id`")
+            || err.to_string().contains("Unknown constructor `User-Id`"),
         "expected opaque error, got: {}",
         err
     );
@@ -107,12 +118,13 @@ x
 fn opaque_alias_zero_cost_nominal_sealing_and_traits() {
     let good = r#"
 emails = mod do
+    @pub { Email, make, upper-domain, raw }
     opaque type Email = String
     make :: (String -> Email) = s -> s
     upper-domain = (e :: Email) -> str-upper (e ~ ".ok")
     raw :: (Email -> String) = e -> e
 end
-use emails.{ make, upper-domain, raw }
+use emails.{ Email, make, upper-domain, raw }
 
 trait Describe a = do
     describe :: a -> String
@@ -142,9 +154,11 @@ e = make "a@b.c"
     // Forging an Email from raw String outside `emails` must fail.
     let bad_forge = r#"
 emails = mod do
+    @pub { Email, make }
     opaque type Email = String
     make :: (String -> Email) = s -> s
 end
+use emails.{ Email }
 bad :: Email = "raw@example.com"
 bad
 "#;
@@ -159,6 +173,7 @@ bad
     // Treating sealed opaque Email as raw String outside `emails` must fail.
     let bad_unseal = r#"
 emails = mod do
+    @pub { Email, make }
     opaque type Email = String
     make :: (String -> Email) = s -> s
 end
@@ -176,6 +191,7 @@ str-len e
     // Using `~` on sealed opaque Email outside `emails` must fail.
     let bad_add = r#"
 emails = mod do
+    @pub { Email, make }
     opaque type Email = String
     make :: (String -> Email) = s -> s
 end
@@ -192,9 +208,11 @@ e ~ "x"
 fn opaque_parametric_alias_respects_covariant_and_contravariant_variance() {
     let ok_covariant = r#"
 boxes = mod do
+    @pub { Boxed, wrap }
     opaque type Boxed a = [a]
     wrap :: (a -> Boxed a) = x -> [x]
 end
+use boxes.{ Boxed }
 b :: Boxed (Int | String) = boxes.wrap 42
 b
 "#;
@@ -203,9 +221,11 @@ b
 
     let bad_contravariant = r#"
 sinks = mod do
+    @pub { Sink, make }
     opaque type Sink a = a -> Int
     make :: ((a -> Int) -> Sink a) = f -> f
 end
+use sinks.{ Sink }
 s :: Sink Int = sinks.make (n -> n + 1)
 bad :: Sink (Int | String) = s
 bad
@@ -382,11 +402,12 @@ ep-num = e -> match e do | Endpoint n -> n end
 fn opaque_boundary_contract_enforces_at_mod_boundary_and_keeps_external_consumers_pure() {
     let code = r#"
 net = mod do
+    @pub { Port, make, raw }
     opaque type Port = Int where n -> n >= 1 and n <= 65535
     make :: (Int -> Port can Condition) = n -> n
     raw :: (Port -> Int can ()) = p -> p + 0
 end
-use net.{ make, raw }
+use net.{ Port, make, raw }
 
 ; External consumer of sealed opaque `Port` is strictly pure `can ()` because
 ; every `Port` was already validated inside `net.make`.
@@ -412,9 +433,11 @@ end
     // Forging an opaque contract from a raw Int outside `net` must be rejected statically.
     let bad_forge = r#"
 net = mod do
+    @pub { Port, make }
     opaque type Port = Int where n -> n >= 1 and n <= 65535
     make :: (Int -> Port can Condition) = n -> n
 end
+use net.{ Port }
 bad :: Port = 8080
 bad
 "#;
@@ -426,9 +449,11 @@ bad
     // Transparent (non-opaque) contract exported from `mod` works outside `mod` too.
     let mod_transparent = r#"
 net = mod do
+    @pub { Port, default-port }
     type Port = Int where n -> n >= 1 and n <= 65535
     default-port :: Port = 8080
 end
+use net.{ Port }
 recovered = handle do
     bad :: Port = 0
     bad
@@ -569,6 +594,7 @@ fn adversarial_opaque_union_nested_mod_named_pred_and_shadowing() {
     //    and remains completely sealed outside `mod`.
     let opaque_union = r#"
 cfg = mod do
+    @pub { Config-Val, from-int, from-str, render }
     opaque type Config-Val = Int | String
     from-int :: (Int -> Config-Val) = n -> n
     from-str :: (String -> Config-Val) = s -> s
@@ -587,10 +613,13 @@ end
     // 2. Nested module sealing: `outer` cannot forge `inner`'s opaque `Key`.
     let nested_bad = r#"
 outer = mod do
+    @pub { inner, forged }
     inner = mod do
+        @pub { Key, make }
         opaque type Key = String
         make :: (String -> Key) = s -> s
     end
+    use inner.{ Key }
     forged :: Key = "raw"
     forged
 end

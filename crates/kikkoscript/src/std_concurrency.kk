@@ -32,6 +32,7 @@ record Queue s r c ts tr = {
 }
 
 std = mod do
+    @pub { concurrency }
     concurrency = mod do
         @pub {
             scope, sub-scope, fork, await, await-all, yield, cancel-task,

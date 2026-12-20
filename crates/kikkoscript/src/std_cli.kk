@@ -61,6 +61,7 @@ type Cli-Outcome =
     | Cli-Err String
 
 std = mod do
+    @pub { cli }
     cli = mod do
         @pub {
             flag-spec, opt-spec, arg-spec, default-cmd,

@@ -734,6 +734,7 @@ type Deploy-Action =
     | Configure Configure-Payload
 
 mod do
+    @pub { make-config, plan-action, quick-restart }
     make-config = name -> Service-Config {
         host-name = metrics.prefix ~ "-" ~ slugify name,
         port-num = 8000 + metrics.bump (metrics.registry, 5),

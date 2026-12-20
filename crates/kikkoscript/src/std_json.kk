@@ -17,6 +17,7 @@ type Json =
     | Json-Obj (Map String Json)
 
 std = mod do
+    @pub { json }
     json = mod do
         @pub {
             parse, parse-exact, stringify, stringify-pretty,

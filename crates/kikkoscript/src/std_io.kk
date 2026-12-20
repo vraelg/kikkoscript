@@ -14,6 +14,7 @@ effect Is-Tty
 effect Exit
 
 std = mod do
+    @pub { io }
     io = mod do
         @pub {
             print, println, eprint, eprintln, flush,

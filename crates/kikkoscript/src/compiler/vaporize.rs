@@ -521,10 +521,10 @@ fn count_sites_and_def_init(
                 count_sites_and_def_init(r, total_sites, def_init, def_init_at_body);
                 insert_pattern_symbols(&pat.item, def_init);
             }
-            // Must match `Compiler::call`: `arg` first, then `fun`
+            // Must match `Compiler::call`: strictly left-to-right (`fun` first, then `arg`).
             Base::Call(fun, arg) => {
-                count_sites_and_def_init(arg, total_sites, def_init, def_init_at_body);
                 count_sites_and_def_init(fun, total_sites, def_init, def_init_at_body);
+                count_sites_and_def_init(arg, total_sites, def_init, def_init_at_body);
             }
             Base::BinOp(_, left, right) => {
                 count_sites_and_def_init(left, total_sites, def_init, def_init_at_body);
@@ -811,10 +811,10 @@ fn analyze_backward(
                     ctx,
                 );
             }
-            // Reverse of `Compiler::call` (`arg` then `fun`): walk `fun`, then `arg`
+            // Reverse of `Compiler::call` (`fun` then `arg`): walk `arg`, then `fun`.
             Base::Call(fun, arg) => {
-                analyze_backward(fun, live, take_ctx, ctx);
                 analyze_backward(arg, live, take_ctx, ctx);
+                analyze_backward(fun, live, take_ctx, ctx);
             }
             Base::BinOp(_, left, right) => {
                 analyze_backward(right, live, take_ctx, ctx);

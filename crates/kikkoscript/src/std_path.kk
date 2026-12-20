@@ -4,6 +4,7 @@
 ;;;; Lazily loaded when a script references `std.path`.
 
 std = mod do
+    @pub { path }
     path = mod do
         @pub {
             is-abs, path-is-abs,

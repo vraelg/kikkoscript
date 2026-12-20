@@ -2093,20 +2093,21 @@ mod tests {
             "    show = p -> to-string p\n",                                // line 5
             "end\n",                                                        // line 6
             "net = mod do\n",                                               // line 7
-            "    ;;; Builds a port.\n",                                     // line 8
-            "    make :: (Int -> Port can Condition) = n -> n\n",           // line 9
-            "end\n",                                                        // line 10
-            "use net.{ make }\n",                                           // line 11
-            "pair-add = (a, b) -> a + b\n",                                 // line 12
-            "p1 = net.make 8080\n",                                         // line 13
-            "p2 = make 443\n",                                              // line 14
-            "mut counter = 0\n",                                            // line 15
-            "counter := counter + 1\n",                                     // line 16
-            "record Db = { host :: String, port :: Int }\n",                // line 17
-            "Db { host, .. } as whole = Db { host = 'db', port = 5432 }\n", // line 18
-            "seen = whole.host\n",                                          // line 19
-            "total = reduce (acc x -> acc + x) 0 [1, 2, 3]\n",              // line 20
-            "sum2 = pair-add (10, 20)\n",                                   // line 21
+            "    @pub { make }\n",                                          // line 8
+            "    ;;; Builds a port.\n",                                     // line 9
+            "    make :: (Int -> Port can Condition) = n -> n\n",           // line 10
+            "end\n",                                                        // line 11
+            "use net.{ make }\n",                                           // line 12
+            "pair-add = (a, b) -> a + b\n",                                 // line 13
+            "p1 = net.make 8080\n",                                         // line 14
+            "p2 = make 443\n",                                              // line 15
+            "mut counter = 0\n",                                            // line 16
+            "counter := counter + 1\n",                                     // line 17
+            "record Db = { host :: String, port :: Int }\n",                // line 18
+            "Db { host, .. } as whole = Db { host = 'db', port = 5432 }\n", // line 19
+            "seen = whole.host\n",                                          // line 20
+            "total = reduce (acc x -> acc + x) 0 [1, 2, 3]\n",              // line 21
+            "sum2 = pair-add (10, 20)\n",                                   // line 22
         );
         let escaped_doc = doc
             .replace('\\', "\\\\")
@@ -2121,13 +2122,13 @@ mod tests {
             r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///ergo.kk","languageId":"kikkoscript","version":1,"text":"{}"}}}}}}"#,
             escaped_doc
         )));
-        // id 2: definition on `make` in `p1 = net.make 8080` (line 13, col 11) -> line 9
+        // id 2: definition on `make` in `p1 = net.make 8080` (line 14, col 11) -> line 10
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":11}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":14,"character":11}}}"#,
         ));
-        // id 3: definition on `make` in `p2 = make 443` (line 14, col 7) -> line 9 (via `use`)
+        // id 3: definition on `make` in `p2 = make 443` (line 15, col 7) -> line 10 (via `use`)
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":14,"character":7}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":15,"character":7}}}"#,
         ));
         // id 4: definition on `Show` in `impl Show for Port` (line 4, col 6) -> line 1
         input.push_str(&frame(
@@ -2137,29 +2138,29 @@ mod tests {
         input.push_str(&frame(
             r#"{"jsonrpc":"2.0","id":5,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":4,"character":15}}}"#,
         ));
-        // id 6: definition on LHS `counter` in `counter := counter + 1` (line 16, col 2) -> line 15
+        // id 6: definition on LHS `counter` in `counter := counter + 1` (line 17, col 2) -> line 16
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":16,"character":2}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":17,"character":2}}}"#,
         ));
-        // id 7: definition on `whole` in `seen = whole.host` (line 19, col 9) -> line 18
+        // id 7: definition on `whole` in `seen = whole.host` (line 20, col 9) -> line 19
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":19,"character":9}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":20,"character":9}}}"#,
         ));
-        // id 8: hover on `make` in `p1 = net.make 8080` (line 13, col 11) -> includes `;;` doc
+        // id 8: hover on `make` in `p1 = net.make 8080` (line 14, col 11) -> includes `;;` doc
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":11}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":14,"character":11}}}"#,
         ));
-        // id 9: signatureHelp on `total = reduce (acc x -> acc + x) 0 [1, 2, 3]` at `0` (line 20, col 35) -> activeParameter 1
+        // id 9: signatureHelp on `total = reduce (acc x -> acc + x) 0 [1, 2, 3]` at `0` (line 21, col 35) -> activeParameter 1
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":9,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":20,"character":35}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":21,"character":35}}}"#,
         ));
-        // id 10: signatureHelp on `p1 = net.make 8080` at `8080` (line 13, col 16) -> net.make + doc
+        // id 10: signatureHelp on `p1 = net.make 8080` at `8080` (line 14, col 16) -> net.make + doc
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":13,"character":16}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":14,"character":16}}}"#,
         ));
-        // id 11: signatureHelp on `sum2 = pair-add (10, 20)` at `20` (line 21, col 22) -> tuple activeParameter 1
+        // id 11: signatureHelp on `sum2 = pair-add (10, 20)` at `20` (line 22, col 22) -> tuple activeParameter 1
         input.push_str(&frame(
-            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":21,"character":22}}}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/signatureHelp","params":{"textDocument":{"uri":"file:///ergo.kk"},"position":{"line":22,"character":22}}}"#,
         ));
         // id 12: documentSymbol includes nested `children` under `net`
         input.push_str(&frame(
@@ -2201,12 +2202,12 @@ mod tests {
                 .and_then(Json::as_usize)
                 .unwrap_or_else(|| panic!("expected definition target line, got {:?}", msg))
         };
-        assert_eq!(def_line(&msgs[2]), 9, "net.make should jump to line 9");
-        assert_eq!(def_line(&msgs[3]), 9, "imported `make` should jump to line 9");
+        assert_eq!(def_line(&msgs[2]), 10, "net.make should jump to line 10");
+        assert_eq!(def_line(&msgs[3]), 10, "imported `make` should jump to line 10");
         assert_eq!(def_line(&msgs[4]), 1, "impl trait `Show` should jump to line 1");
         assert_eq!(def_line(&msgs[5]), 3, "impl target `Port` should jump to line 3");
-        assert_eq!(def_line(&msgs[6]), 15, "`:=` LHS `counter` should jump to line 15");
-        assert_eq!(def_line(&msgs[7]), 18, "`@` alias `whole` should jump to line 18");
+        assert_eq!(def_line(&msgs[6]), 16, "`:=` LHS `counter` should jump to line 16");
+        assert_eq!(def_line(&msgs[7]), 19, "`@` alias `whole` should jump to line 19");
 
         // 8: hover on `net.make` includes attached `;;` doc comment
         let hover_val = msgs[8]
@@ -3011,11 +3012,13 @@ mod tests {
             "make-port :: Int -> Port can Condition\n",                          // line 6
             "make-port = n -> n\n",                                              // line 7
             "sub = mod do\n",                                                    // line 8
-            "    deep = mod do\n",                                               // line 9
-            "        ping = -> 42\n",                                            // line 10
-            "    end\n",                                                         // line 11
-            "end\n",                                                             // line 12
-            "macro wrap-inc = [x] -> Form [Lit 1, Op \"+\", x]\n",               // line 13
+            "    @pub { deep }\n",                                               // line 9
+            "    deep = mod do\n",                                               // line 10
+            "        @pub { ping }\n",                                           // line 11
+            "        ping = -> 42\n",                                            // line 12
+            "    end\n",                                                         // line 13
+            "end\n",                                                             // line 14
+            "macro wrap-inc = [x] -> Form [Lit 1, Op \"+\", x]\n",               // line 15
         );
         let uri_app = "file:///vpkg2/src/app.kk";
         let app_src = concat!(
@@ -3127,8 +3130,8 @@ mod tests {
         check_def(2, 1, "opaque type Port");
         check_def(3, 2, "trait Show");
         check_def(4, 3, "impl method render");
-        check_def(5, 10, "multi-hop domain.sub.deep.ping");
-        check_def(6, 13, "cross-module macro wrap-inc");
+        check_def(5, 12, "multi-hop domain.sub.deep.ping");
+        check_def(6, 15, "cross-module macro wrap-inc");
 
         // Verify live sibling diagnostic refresh fired for `app.kk` after `domain.kk` changed.
         let app_publishes: Vec<&Json> = msgs

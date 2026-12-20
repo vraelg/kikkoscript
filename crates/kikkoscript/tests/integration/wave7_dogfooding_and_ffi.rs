@@ -1213,6 +1213,7 @@ read-mode (Mode-Cfg { mode = 42 })
 effect Emit-Count
 mut n = 0
 mod do
+    @pub { tick, peek }
     tick = () -> do
         n := n + 1
         Emit-Count n

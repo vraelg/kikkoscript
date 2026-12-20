@@ -80,10 +80,12 @@ end
 
 ; Scoped nominal `EffectId` isolation across modules AND functor instances
 m1 = mod do
+    @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
 m2 = mod do
+    @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
@@ -96,6 +98,7 @@ end with k do
 end
 
 make_cell = () -> mod do
+    @pub { Get, get }
     effect Get
     get = () -> Get ()
 end
@@ -652,6 +655,7 @@ end
 
 ; 5. Shadowed top-level module bindings export their final value cleanly
 shadow-mod = mod do
+    @pub { val }
     val = 1
     val = val + 41
 end
@@ -1032,6 +1036,7 @@ fn incremental_session_persistence_macros_mut_and_wildcard_use() {
         .eval_str(
             r#"
 m = mod do
+    @pub { plus-one, double }
     macro plus-one = [e] -> Form [e, Op "+", Lit 1]
     double = x -> x * 2
 end
@@ -1044,16 +1049,23 @@ end
         Data::Integer(41)
     );
 
-    // 3. Explicit `mut` persists across prompts, and immutable shadowing locks it again
+    // 3. Explicit `mut` persists across prompts, and plain `=` rejects accidental shadowing
+    //    with a `:=` hint while explicit `mut` re-declaration succeeds.
     session.eval_str("mut counter = 0").unwrap();
     session.eval_str("counter := counter + 5").unwrap();
     assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(5));
-    session.eval_str("counter = 100").unwrap();
+    let shadow_err = session
+        .eval_str("counter = 100")
+        .expect_err("shadowing `mut counter` with plain `=` must fail with `:=` hint");
     assert!(
-        session.eval_str("counter := 101").is_err(),
-        "shadowing `mut counter` with plain `=` must make it immutable"
+        shadow_err.to_string().contains("counter := ..."),
+        "expected `:=` hint when shadowing `mut` binding, got: {}",
+        shadow_err
     );
-    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(100));
+    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(5));
+    session.eval_str("mut counter = 100").unwrap();
+    session.eval_str("counter := 101").unwrap();
+    assert_eq!(session.eval_str("counter").unwrap(), Data::Integer(101));
 
     // 4. Redefining a recursive function recurses into the NEW definition
     session
@@ -3061,11 +3073,12 @@ effect App-IO = (Net-IO, Clock-Now, raise :invalid-port)
 record Port-Raw = { raw :: String }
 
 net = mod do
+    @pub { Port, make, raw }
     opaque type Port = Int where n -> n >= 1 and n <= 65535
     make :: Int -> Port can Condition = n -> n
     raw :: Port -> Int = p -> p + 0
 end
-use net.{ make, raw }
+use net.{ Port, make, raw }
 
 parse-port :: String -> Int can raise :invalid-port = raw-str -> do
     on-restart do

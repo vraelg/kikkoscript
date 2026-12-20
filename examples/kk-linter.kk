@@ -248,6 +248,7 @@ default-config-ii = '''
     '''
 
 mod do
+    @pub { parse-config, lint, default-config }
     parse-config = raw -> parse-lint-config raw
     lint = (cfg, src) -> lint-source cfg src
     default-config = default-config-ii

@@ -501,18 +501,29 @@ impl Compiler {
     }
 
     /// A block is a series of expressions where the last is returned.
+    /// When the block directly registers any `defer` cleanup (outside nested
+    /// blocks or closures), wraps it in `EnterDeferScope` / `ExitDeferScope`
+    /// so `defer` runs on lexical block exit rather than call-frame exit.
     fn block(&mut self, children: &[Spanned<SST>], in_tail: bool) -> Result<(), Syntax> {
         if children.is_empty() {
             return self.lit(Lit::Unit);
         }
 
+        let has_defer = block_has_direct_defer(children);
+        if has_defer {
+            self.code_buf.push(IrOp::EnterDeferScope);
+        }
+        let body_tail = in_tail && !has_defer;
         let last_idx = children.len() - 1;
         for (idx, child) in children.iter().enumerate() {
             let is_last = idx == last_idx;
-            self.walk_expr(child, is_last && in_tail)?;
+            self.walk_expr(child, is_last && body_tail)?;
             if !is_last {
                 self.code_buf.push(IrOp::Del);
             }
+        }
+        if has_defer {
+            self.code_buf.push(IrOp::ExitDeferScope);
         }
         Ok(())
     }
@@ -644,8 +655,7 @@ impl Compiler {
         }
         let lambda = self.exit_scope().lambda;
 
-        // Immediately call the module closure with `()`.
-        self.lit(Lit::Unit)?;
+        // Immediately call the module closure with `()` (`[callee, ()]`).
         let is_zero_cap = lambda.captures.is_empty();
         let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)))?;
         if is_zero_cap {
@@ -653,6 +663,7 @@ impl Compiler {
         } else {
             self.code_buf.push(IrOp::Closure(lambda_index));
         }
+        self.lit(Lit::Unit)?;
         self.code_buf.mark_span(span);
         self.code_buf.push(IrOp::Call);
         Ok(())
@@ -699,12 +710,12 @@ impl Compiler {
         self.enter_scope(body_scope, arity)?;
         {
             self.lambda.captures = body_captures;
-            // `enter_closure(body_thunk, Data::Unit, None)` pushes `Unit`,
-            // then `partial_args` in reverse so `moved[0]` sits on top.
-            for &sym in &moved {
+            // `enter_closure(body_thunk, Data::Unit, None)` pushes `partial_args`
+            // forward (`[moved[0], ..., moved[M-1]]`), then `Unit` on top.
+            self.code_buf.push(IrOp::Del); // discard unit arg
+            for &sym in moved.iter().rev() {
                 self.resolve_assign(sym)?;
             }
-            self.code_buf.push(IrOp::Del); // discard unit arg
             self.setup_scope_recursion(body, &moved)?;
             self.move_plan = analyze_scope_moves(body, &self.scope, &[], &moved);
             self.walk_expr(body, true)?;
@@ -728,20 +739,19 @@ impl Compiler {
                 self.code_buf.push(IrOp::Closure(body_const_idx));
             }
         } else {
-            // `Call` / `CallN(M)` pops top-of-stack into `partial_args[0]`, so
-            // push `moved` in reverse order (`moved[0]` directly below callee).
-            for &sym in moved.iter().rev() {
+            // Left-to-right ABI: push callee first, then `moved` in forward order.
+            if is_zero_cap {
+                self.code_buf.push(IrOp::Con(body_const_idx));
+            } else {
+                self.code_buf.push(IrOp::Closure(body_const_idx));
+            }
+            for &sym in &moved {
                 let i = self
                     .scope
                     .local_index(sym)
                     .expect("moved body capture must be a local of enclosing scope");
                 let local_idx = checked_u16(i, "Local variable index", None)?;
                 self.code_buf.push(IrOp::Move(local_idx));
-            }
-            if is_zero_cap {
-                self.code_buf.push(IrOp::Con(body_const_idx));
-            } else {
-                self.code_buf.push(IrOp::Closure(body_const_idx));
             }
             if moved.len() == 1 {
                 self.code_buf.push(IrOp::Call);
@@ -889,8 +899,8 @@ impl Compiler {
             }
 
             // Fallthrough: no arm matched -> invoke internal `decline ()` in tail position.
-            self.lit(Lit::Unit)?;
             self.symbol(handle.decline_sym)?;
+            self.lit(Lit::Unit)?;
             self.code_buf.mark_span(span);
             self.code_buf.push(IrOp::Call);
             self.code_buf.push(IrOp::Return(locals_count));
@@ -1222,9 +1232,7 @@ impl Compiler {
                 if fields.is_empty() {
                     // Verify top-of-stack is a Record before matching `{}`.
                     self.code_buf.push(IrOp::Copy);
-                    let is_rec_idx = self.intern_const(Data::Builtin(Builtin::IsRecord))?;
-                    self.code_buf.push(IrOp::Con(is_rec_idx));
-                    self.code_buf.push(IrOp::Call);
+                    self.code_buf.push(IrOp::IsRecord);
                     self.code_buf.push(IrOp::JumpIfFalse(inner_fail));
                 }
                 for (name, sub_pattern) in fields {
@@ -1368,12 +1376,13 @@ impl Compiler {
             self.self_symbol = self_symbol;
             self.lambda.captures = captures;
 
-            // Match arguments in order (`arg_0` is on top of stack, followed by
-            // `arg_1`, ..., `arg_{arity-1}`).
-            self.destructure(pattern, true)?;
-            for extra in extra_args {
+            // Match arguments in reverse (`[arg_0, ..., arg_{arity-1}]` sits on
+            // the stack with `arg_{arity-1}` on top, matching left-to-right pushes
+            // and zero-copy `TailCallSelfN` in-place frame reuse).
+            for extra in extra_args.iter().rev() {
                 self.destructure(extra, true)?;
             }
+            self.destructure(pattern, true)?;
 
             // Analyze nested recursive closures and last-use move sites
             let mut param_syms = Vec::new();
@@ -1492,13 +1501,13 @@ impl Compiler {
             buf.push(IrOp::Save(i as u16));
         }
         buf.push(IrOp::Del);
-        for i in 0..k {
-            buf.push(IrOp::Move(i as u16));
-        }
         if worker_is_zero_cap {
             buf.push(IrOp::Con(worker_idx));
         } else {
             buf.push(IrOp::Closure(worker_idx));
+        }
+        for i in 0..k {
+            buf.push(IrOp::Move(i as u16));
         }
         buf.mark_span(&pattern.span);
         buf.push(IrOp::TailCallN(k as u8, k as u16));
@@ -1520,12 +1529,12 @@ impl Compiler {
     /// `Call`/`TailCall`/`CallN`/`TailCallN` or Tier-1 direct self-recursion
     /// `CallSelf`/`TailCallSelf`/`CallSelfN`/`TailCallSelfN`.
     ///
-    /// Arguments are evaluated from outermost to innermost (`arg_{n-1}` down
-    /// to `arg_0`), preserving exact `vaporize.rs` visit order and leaving
-    /// `arg_0` directly below `callee` on the stack.
+    /// Callee and arguments are evaluated strictly left-to-right (`head`, then
+    /// `arg_0`, ..., `arg_{n-1}`), matching `vaporize.rs`, tuples, binary
+    /// operators, and `docs/reference.md`.
     fn call(&mut self, fun: &Spanned<SST>, arg: &Spanned<SST>, in_tail: bool) -> Result<(), Syntax> {
-        // Collect call chain arguments in outer-to-inner evaluation order:
-        // `((f a0) a1)` yields `args_rev = [a1, a0]` and `head = f`.
+        // Collect call chain arguments: `((f a0) a1)` yields `args_rev = [a1, a0]`
+        // and `head = f`; iterating `args_rev.iter().rev()` yields `[a0, a1]`.
         let mut args_rev: Vec<&Spanned<SST>> = vec![arg];
         let mut head = fun;
         while args_rev.len() < 255 {
@@ -1545,11 +1554,11 @@ impl Compiler {
                 if let (1, Some(k)) = (argc, self.self_tuple_arity) {
                     if let SST::Base(Base::Tuple(tuple_args)) = &args_rev[0].item {
                         if tuple_args.len() == k {
+                            // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs` (`head` first).
+                            self.sym_visit_count += 1;
                             for elem in tuple_args {
                                 self.walk(elem)?;
                             }
-                            // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
-                            self.sym_visit_count += 1;
                             self.code_buf.mark_span(&full_span);
                             if in_tail {
                                 let locals = self.locals_u16()?;
@@ -1562,11 +1571,11 @@ impl Compiler {
                     }
                 }
                 if self.self_tuple_arity.is_none() && argc == self.lambda.arity as usize {
-                    for a in &args_rev {
+                    // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs` (`head` first).
+                    self.sym_visit_count += 1;
+                    for a in args_rev.iter().rev() {
                         self.walk(a)?;
                     }
-                    // Preserve exact preorder `Base::Symbol` site index parity with `vaporize.rs`.
-                    self.sym_visit_count += 1;
                     self.code_buf.mark_span(&full_span);
                     if in_tail {
                         let locals = self.locals_u16()?;
@@ -1585,10 +1594,10 @@ impl Compiler {
             }
         }
 
-        for a in &args_rev {
+        self.walk(head)?;
+        for a in args_rev.iter().rev() {
             self.walk(a)?;
         }
-        self.walk(head)?;
 
         self.code_buf.mark_span(&full_span);
         if in_tail {
@@ -1615,12 +1624,12 @@ impl Compiler {
     ) -> Result<(), Syntax> {
         let span = Span::combine(&left.span, &right.span);
         if op == BinOp::SmartMatch {
+            let idx = self.intern_const(Data::Builtin(Builtin::SmartMatch))?;
+            self.code_buf.push(IrOp::Con(idx));
             self.walk(left)?;
             self.walk(right)?;
             self.code_buf.mark_span(&span);
             self.code_buf.push(IrOp::Tuple(2));
-            let idx = self.intern_const(Data::Builtin(Builtin::SmartMatch))?;
-            self.code_buf.push(IrOp::Con(idx));
             if in_tail {
                 let locals = self.locals_u16()?;
                 self.code_buf.push(IrOp::TailCall(locals));
@@ -2450,5 +2459,75 @@ fn pattern_can_fail_after_binding(pat: &Pattern<UniqueSymbol>) -> bool {
             }
             false
         }
+    }
+}
+
+/// Returns `true` when `stmts` directly contains a `defer` registration inside
+/// this lexical block (not nested inside an inner `Base::Block` or nested
+/// closure/module/handler/restart frame).
+fn block_has_direct_defer(stmts: &[Spanned<SST>]) -> bool {
+    stmts.iter().any(|s| sst_has_direct_defer(&s.item))
+}
+
+fn sst_has_direct_defer(sst: &SST) -> bool {
+    match sst {
+        SST::ScopedDefer(_) => true,
+        SST::ScopedLambda(_)
+        | SST::ScopedModule(_)
+        | SST::ScopedHandle(_)
+        | SST::ScopedRestart(_) => false,
+        SST::Base(base) => match base {
+            Base::Defer(_) => true,
+            Base::Block(_) => false,
+            Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_has_direct_defer(&x.item)),
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                fs.iter().any(|(_, v)| sst_has_direct_defer(&v.item))
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                sst_has_direct_defer(&b.item)
+                    || fs.iter().any(|(_, v)| sst_has_direct_defer(&v.item))
+            }
+            Base::Assign(_, e)
+            | Base::DeclareMut(_, e)
+            | Base::MutAssign(_, e)
+            | Base::Field(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e) => sst_has_direct_defer(&e.item),
+            Base::TypeUse(tu) => sst_has_direct_defer(&tu.0.item),
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                sst_has_direct_defer(&a.item) || sst_has_direct_defer(&b.item)
+            }
+            Base::If(c, t, e) => {
+                sst_has_direct_defer(&c.item)
+                    || sst_has_direct_defer(&t.item)
+                    || sst_has_direct_defer(&e.item)
+            }
+            Base::Match(s, arms) => {
+                sst_has_direct_defer(&s.item)
+                    || arms.iter().any(|a| {
+                        a.guard
+                            .as_ref()
+                            .is_some_and(|g| sst_has_direct_defer(&g.item))
+                            || sst_has_direct_defer(&a.body.item)
+                    })
+            }
+            Base::Module(_, _)
+            | Base::Restart { .. }
+            | Base::Handle { .. }
+            | Base::Wildcard
+            | Base::Lit(_)
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Impl(_) => false,
+        },
     }
 }

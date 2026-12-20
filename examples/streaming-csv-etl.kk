@@ -243,6 +243,7 @@ sample-csv = '''
     '''
 
 mod do
+    @pub { run-etl, parse-line, sample }
     run-etl = raw -> run-csv-etl raw
     parse-line = line -> parse-csv-line line
     sample = sample-csv

@@ -14,6 +14,7 @@ record Int-Range = {
 }
 
 std = mod do
+    @pub { pred }
     pred = mod do
         @pub {
             Accepts, accepts, matches,

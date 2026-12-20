@@ -465,6 +465,7 @@ Bridge-Outcome {
                 r#"
 use std.os.{ clock-monotonic }
 mod do
+    @pub { double, greet, stamp, poly-sum }
     double = (n :: Int) -> n * 2
     greet = (name :: String) -> "hi " ~ name
     stamp = (tag :: String) -> "${tag}@${clock-monotonic ()}"

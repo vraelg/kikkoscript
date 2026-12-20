@@ -197,8 +197,16 @@ pub enum Opcode {
     TakeField = 80,
     /// Guarded O(1) vaporized field move (`TakeFieldAt <local: u16> <slot: u16> <key_con: u16>`).
     TakeFieldAt = 81,
+    /// Marks entry into a lexical `do ... end` block that registers `defer` cleanups.
+    EnterDeferScope = 82,
+    /// Exits the innermost lexical `defer` block in the active frame, running
+    /// all `defer` thunks registered since the matching `EnterDeferScope` in LIFO
+    /// order while preserving the block's result value on top of the stack.
+    ExitDeferScope = 83,
+    /// Pops top-of-stack and pushes `true` if it is a `Data::Record`, else `false`.
+    IsRecord = 84,
     /// Does nothing. Must always be last.
-    Noop = 82,
+    Noop = 85,
 }
 
 impl TryFrom<u8> for Opcode {
@@ -327,7 +335,10 @@ impl Opcode {
             79 => Opcode::MoveSub,
             80 => Opcode::TakeField,
             81 => Opcode::TakeFieldAt,
-            82 => Opcode::Noop,
+            82 => Opcode::EnterDeferScope,
+            83 => Opcode::ExitDeferScope,
+            84 => Opcode::IsRecord,
+            85 => Opcode::Noop,
             _ => return None,
         })
     }
@@ -371,6 +382,9 @@ impl Opcode {
             | Opcode::Restart
             | Opcode::IsCondition
             | Opcode::Defer
+            | Opcode::EnterDeferScope
+            | Opcode::ExitDeferScope
+            | Opcode::IsRecord
             | Opcode::Noop => Some(0),
 
             Opcode::CallN | Opcode::CallSelfN => Some(1),

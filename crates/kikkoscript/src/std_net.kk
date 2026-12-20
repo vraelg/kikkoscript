@@ -28,7 +28,13 @@ record Tcp-Read-Req = {
 }
 
 std = mod do
+    @pub { net }
     net = mod do
+        @pub {
+            Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close,
+            tcp-open, tcp-write, tcp-try-read, tcp-close,
+        }
+
         effect Tcp-Open
         effect Tcp-Write
         effect Tcp-Try-Read

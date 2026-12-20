@@ -143,13 +143,14 @@ assert-eq (pair-sum (10, "hi")) 12
 
 ; `opaque type` module sealing and Nickel-style `where` boundary contracts
 net = mod do
+    @pub { Port, make, raw }
     opaque type Port = Int where n -> n >= 1 and n <= 65535
     make :: Int -> Port can Condition
     make = n -> n
     raw :: Port -> Int
     raw = p -> p + 0
 end
-use net.{ make, raw }
+use net.{ Port, make, raw }
 
 show-port :: Port -> String
 show-port = p -> ":" ~ to-string (raw p)

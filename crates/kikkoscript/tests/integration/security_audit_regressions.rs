@@ -20,6 +20,7 @@ use kikkoscript::{
 fn single_item_unbraced_macro_import_auto_qualifies_module_helpers() {
     let src = r#"
 math-mac = mod do
+    @pub { scale, doubled }
     scale = n -> n * 2
     macro doubled = [e] -> quote do
         tmp = scale ($e)

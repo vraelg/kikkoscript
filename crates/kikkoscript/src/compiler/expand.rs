@@ -507,7 +507,7 @@ impl Expander {
                     let exports = Arc::new(collect_module_runtime_exports(&inner_lines));
                     self.module_stack.push((mod_id, exports));
                     let expanded_res =
-                        self.expand_scoped_block(inner_lines, block_tok.span, depth, false);
+                        self.expand_scoped_block(inner_lines, block_tok.span, depth, true);
                     self.module_stack.pop();
                     let (expanded_block, exported) = expanded_res?;
                     if !exported.is_empty() {

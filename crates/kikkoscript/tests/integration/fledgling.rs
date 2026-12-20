@@ -624,6 +624,7 @@ fn modules_isolation_mutual_recursion_and_functors() {
 x = 10
 
 math = mod do
+    @pub { x, y, count, square, cube, even, odd, derived }
     x = 20
     y = x + 1
     count = 1
@@ -638,12 +639,15 @@ math = mod do
 end
 
 make_adder = base -> mod do
+    @pub { add, twice }
     add = n -> n + base
     twice = n -> add (add n)
 end
 
 outer = mod do
+    @pub { inner }
     inner = mod do
+        @pub { value }
         value = x + 5
     end
 end
@@ -702,18 +706,22 @@ m.secret
 fn use_imports_named_aliased_wildcard_and_scoped() {
     let src = r#"
 math = mod do
+    @pub { pi, square }
     pi = 3
     square = n -> n * n
 end
 
 outer = mod do
+    @pub { inner }
     inner = mod do
+        @pub { secret, bump }
         secret = 7
         bump = n -> n + secret
     end
 end
 
 reexport = mod do
+    @pub { quad }
     use math.{..}
     quad = n -> square (square n)
 end
@@ -735,6 +743,7 @@ end
 
 ; Explicit `use` also works on functor-returned runtime records
 make_adder = base -> mod do
+    @pub { add, twice }
     add = n -> n + base
     twice = n -> add (add n)
 end
@@ -771,6 +780,7 @@ use add5.{add, twice as add_twice}
     // Wildcard import of a module that exports an `effect`
     let src_eff = r#"
 io = mod do
+    @pub { Write, say }
     effect Write
     say = msg -> Write msg
 end
@@ -1127,6 +1137,7 @@ countdown 25
         (
             r#"
 make_parity = -> mod do
+    @pub { even, odd }
     even = n -> if n == 0 then true else odd (n - 1)
     odd  = n -> if n == 0 then false else even (n - 1)
 end
@@ -1269,6 +1280,7 @@ fn cross_file_and_module_macro_exports() {
     //    imported selectively, with aliases, and via wildcard `use m.{..}`.
     let src_inline = r#"
 helpers = mod do
+    @pub { when, unless, triple }
     macro when = [cond, body] -> Form [
         Iden "if", cond, Iden "then", body, Iden "else", Lit (),
     ]
@@ -1486,6 +1498,7 @@ fn quote_automatic_module_qualification_and_hygiene() {
     //    same-module self-invocation, and module-scoped `effect` auto-qualification.
     let src = r#"
 math-mac = mod do
+    @pub { scale, offset, Ask-Bias, affine, ask-biased, inside }
     scale = n -> n * 2
     offset = 1
     effect Ask-Bias
@@ -1504,7 +1517,9 @@ math-mac = mod do
 end
 
 outer = mod do
+    @pub { inner }
     inner = mod do
+        @pub { triple, trip-plus }
         triple = x -> x * 3
         macro trip-plus = [x] -> quote do triple ($x) + 1 end
     end

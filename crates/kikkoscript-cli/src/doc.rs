@@ -620,6 +620,7 @@ end
 
 ;;; Validated TCP port module.
 net = mod do
+    @pub { Port, make, raw }
     ;;; Validated TCP port in `1..=65535`.
     opaque type Port = Int where n -> n >= 1 and n <= 65535
 
@@ -753,6 +754,8 @@ effect Ask-Config
 net = mod do
     ;;; TCP port in 1..65535.
     opaque type Port = Int where n -> n >= 1 and n <= 65535
+
+    @pub { Port, make, raw }
 
     ;;; Constructs a validated `Port`.
     make :: Int -> Port can Condition

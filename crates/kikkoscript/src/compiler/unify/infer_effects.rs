@@ -708,7 +708,7 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Pattern::Record { name, fields } => {
+            Pattern::Record { name, fields, open } => {
                 self.traits.trait_plan.has_record_patterns = true;
                 if let Some(rec_name) = name {
                     let (expected_fields, struct_ty, rec_ty, _checks, is_struct_variant) =
@@ -725,8 +725,18 @@ impl Unifier {
                     } else {
                         self.unify(expected, &rec_ty, span)?;
                     }
+                    let mut seen: HashSet<&str> = HashSet::new();
                     let mut pairs = Vec::with_capacity(fields.len());
                     for (fname, sub) in fields {
+                        if !seen.insert(fname.as_str()) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Duplicate field `{}` in record pattern `{}`",
+                                    fname, rec_name
+                                ),
+                                &sub.span,
+                            ));
+                        }
                         let Some(fty) = expected_fields.get(fname) else {
                             let declared: Vec<&str> =
                                 expected_fields.keys().map(|s| s.as_str()).collect();
@@ -746,6 +756,27 @@ impl Unifier {
                             fname.clone(),
                         ));
                         pairs.push((sub, fty.clone()));
+                    }
+                    if !*open {
+                        let missing: Vec<&str> = expected_fields
+                            .keys()
+                            .filter(|k| !seen.contains(k.as_str()))
+                            .map(|s| s.as_str())
+                            .collect();
+                        if !missing.is_empty() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern `{}` is missing field(s) `{}`",
+                                    rec_name,
+                                    missing.join("`, `")
+                                ),
+                                span,
+                            )
+                            .with_hint(format!(
+                                "list all fields or write `{} {{ ..., .. }}` to ignore remaining fields",
+                                rec_name
+                            )));
+                        }
                     }
                     for (sub, ty) in pairs {
                         self.bind_pattern(sub, &ty, out, allow_open_label)?;

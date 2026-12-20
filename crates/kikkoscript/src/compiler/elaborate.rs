@@ -55,7 +55,7 @@ fn rewrite_pattern(
 ) -> Spanned<Pattern<UniqueSymbol>> {
     let span = pat.span;
     match pat.item {
-        Pattern::Record { name, fields } => {
+        Pattern::Record { name, fields, open } => {
             let rewritten_fields: Vec<(String, Spanned<Pattern<UniqueSymbol>>)> = fields
                 .into_iter()
                 .map(|(k, sub)| (k, rewrite_pattern(sub, plan)))
@@ -66,6 +66,7 @@ fn rewrite_pattern(
                         Pattern::Record {
                             name: None,
                             fields: rewritten_fields,
+                            open,
                         },
                         span.clone(),
                     );
@@ -78,6 +79,7 @@ fn rewrite_pattern(
                     Pattern::Record {
                         name: Some(ctor_name),
                         fields: rewritten_fields,
+                        open,
                     },
                     span,
                 );
@@ -86,6 +88,7 @@ fn rewrite_pattern(
                 Pattern::Record {
                     name: None,
                     fields: rewritten_fields,
+                    open,
                 },
                 span,
             )
@@ -2297,6 +2300,7 @@ fn optimize_record_pat_in_place(
                     Pattern::Record {
                         name: None,
                         fields: remaining,
+                        open: true,
                     },
                     pat_span.clone(),
                 );

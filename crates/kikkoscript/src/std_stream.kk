@@ -19,8 +19,20 @@ record Sink i s c = {
 }
 
 std = mod do
+    @pub { stream }
     stream = mod do
-        ; --- Step Helpers & Left-to-Right Pipeline Composition ---------------
+        @pub {
+            reduced, is-reduced, unreduced, then-flow,
+            mapping, filtering, keeping, flat-mapping,
+            taking, dropping, taking-while, dropping-while, dedupe, chunk,
+            to-list, to-set, to-map, to-map-by, to-joined,
+            to-sum, to-product, to-count, to-first, to-last, to-any, to-all,
+            sink-map, sink-both,
+            collect, collect-raw, into-list, into-set, into-map,
+            transduce, run-stream, collect-queue,
+        }
+
+        ;; --- Step Helpers & Left-to-Right Pipeline Composition ---------------
 
         ;;; Wraps an accumulator value to signal early termination.
         reduced = value -> Reduced value

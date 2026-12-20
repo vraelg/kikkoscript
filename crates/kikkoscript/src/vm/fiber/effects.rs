@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    CleanupFinish, Continuation, Fiber, FrameExit, Prompt, PromptKind, StackSegment, StepStop, Tick,
-    step_from_tick, step_stop_err,
+    CleanupFinish, CleanupItem, Continuation, Fiber, FrameExit, Prompt, PromptKind, StackSegment,
+    StepStop, Tick, step_from_tick, step_stop_err,
 };
 
 impl Fiber {
@@ -169,6 +169,7 @@ impl Fiber {
         self.frame_exits.push(FrameExit {
             frame_depth: cur_frame,
             defers: Vec::new(),
+            defer_scopes: Vec::new(),
             owned_cont: None,
         });
         self.frame_exits.last_mut().unwrap()
@@ -180,7 +181,7 @@ impl Fiber {
         if let Some(exit) = self.frame_exits.last_mut() {
             if exit.frame_depth == cur_frame && exit.owned_cont.as_ref() == Some(handle) {
                 exit.owned_cont = None;
-                if exit.defers.is_empty() {
+                if exit.defers.is_empty() && exit.defer_scopes.is_empty() {
                     self.frame_exits.pop();
                 }
             }
@@ -521,7 +522,9 @@ impl Fiber {
         let cur_frame = self.stack.frame_depth() - 1;
         if let Some(exit) = self.frame_exits.last() {
             if exit.frame_depth == cur_frame
-                && (!exit.defers.is_empty() || exit.owned_cont.is_some())
+                && (!exit.defers.is_empty()
+                    || !exit.defer_scopes.is_empty()
+                    || exit.owned_cont.is_some())
             {
                 return false;
             }
@@ -612,12 +615,13 @@ impl Fiber {
             });
         }
 
-        // Set up frame locals and push arguments so `arg_0` is on top of stack.
+        // Set up frame locals and push arguments in forward order (`[p_0, ..., p_{m-1}, arg]`)
+        // so `arg_{arity-1}` sits on top of the stack for the reverse prologue.
         self.stack.declare(self.closure.lambda.decls);
-        self.stack.push_data(arg);
-        for p in partial.into_iter().rev() {
+        for p in partial {
             self.stack.push_data(p);
         }
+        self.stack.push_data(arg);
         Ok(())
     }
 
@@ -652,27 +656,41 @@ impl Fiber {
         }
 
         self.stack.declare(self.closure.lambda.decls);
-        // Push incoming args in reverse, then partial args in reverse so
-        // `arg_0` (first parameter) sits on top of the stack for the prologue.
+        // Push partial args forward, then incoming args forward (`[p_0, ..., arg_{k-1}]`)
+        // so the last argument sits on top of the stack, matching `TailCallSelfN`.
+        for p in partial {
+            self.stack.push_data(p);
+        }
         if incoming_len <= 8 {
-            for slot in incoming_inline.iter_mut().take(incoming_len).rev() {
+            for slot in incoming_inline.iter_mut().take(incoming_len) {
                 self.stack.push_data(mem::replace(slot, Data::Unit));
             }
         } else {
-            for arg in incoming_overflow.into_iter().rev() {
+            for arg in incoming_overflow {
                 self.stack.push_data(arg);
             }
         }
-        for p in partial.into_iter().rev() {
-            self.stack.push_data(p);
-        }
         Ok(())
+    }
+
+    /// Extracts `callee` from a left-to-right call frame `[callee, arg_0, ..., arg_{n-1}]`
+    /// on top of the stack and leaves `[arg_{n-1}, ..., arg_0]` (`arg_0` on top)
+    /// for `call_callee_n`.
+    #[inline(always)]
+    fn pop_callee_ltr(&mut self, argc: usize) -> Data {
+        let len = self.stack.stack.len();
+        if argc == 1 {
+            self.stack.stack.swap(len - 2, len - 1);
+        } else {
+            self.stack.stack[len - 1 - argc..len].reverse();
+        }
+        self.stack.pop_data()
     }
 
     /// Non-tail unary call (`Opcode::Call`).
     #[inline]
     pub(super) fn call(&mut self) -> Result<Tick, Trace> {
-        let callee = self.stack.pop_data();
+        let callee = self.pop_callee_ltr(1);
         self.call_callee_n(callee, 1, None, 1)
     }
 
@@ -680,7 +698,7 @@ impl Fiber {
     #[inline]
     pub(super) fn tail_call(&mut self) -> Result<Tick, Trace> {
         let locals = self.read_u16(self.ip + 1)? as usize;
-        let callee = self.stack.pop_data();
+        let callee = self.pop_callee_ltr(1);
         self.call_callee_n(callee, 1, Some(locals), 3)
     }
 
@@ -691,7 +709,7 @@ impl Fiber {
         if argc == 0 {
             return Err(self.bytecode_err("CallN argc must be >= 1"));
         }
-        let callee = self.stack.pop_data();
+        let callee = self.pop_callee_ltr(argc as usize);
         self.call_callee_n(callee, argc, None, 2)
     }
 
@@ -704,7 +722,7 @@ impl Fiber {
             return Err(self.bytecode_err("TailCallN argc must be >= 1"));
         }
         let locals = self.read_u16(self.ip + 2)? as usize;
-        let callee = self.stack.pop_data();
+        let callee = self.pop_callee_ltr(argc as usize);
         self.call_callee_n(callee, argc, Some(locals), 4)
     }
 
@@ -803,7 +821,12 @@ impl Fiber {
             self.push_small_args_rev(&mut inline, overflow, argc);
             return Ok(());
         }
-        let (mut inline, overflow) = self.pop_small_args(argc);
+        let (mut inline, mut overflow) = self.pop_small_args(argc);
+        if argc <= 8 {
+            inline[..argc].reverse();
+        } else {
+            overflow.reverse();
+        }
         self.ip += 4;
         let fun = self.closure.clone();
         self.enter_closure_n(fun, &mut inline, overflow, argc, None)
@@ -1645,6 +1668,64 @@ impl Fiber {
         self.frame_exit_for_current_mut()
             .defers
             .push((closure, span));
+        self.done()
+    }
+
+    /// Enters a lexical `do ... end` defer scope in the active frame.
+    #[inline]
+    pub(super) fn enter_defer_scope(&mut self) -> Result<(), Trace> {
+        let exit = self.frame_exit_for_current_mut();
+        let mark = exit.defers.len();
+        exit.defer_scopes.push(mark);
+        self.done()
+    }
+
+    /// Exits the innermost lexical `defer` scope in the active frame, executing
+    /// all `defer` thunks registered since the matching `EnterDeferScope` in
+    /// LIFO order while preserving the block's result value on top of the stack.
+    #[inline]
+    pub(super) fn exit_defer_scope(&mut self) -> Result<Tick, Trace> {
+        self.ip += 1;
+        let cur_frame = self.stack.frame_depth() - 1;
+        let mut scoped_defers: Vec<(Closure, crate::common::Span)> = Vec::new();
+        let mut found_scope = false;
+        if let Some(exit) = self.frame_exits.last_mut() {
+            if exit.frame_depth == cur_frame {
+                if let Some(mark) = exit.defer_scopes.pop() {
+                    found_scope = true;
+                    if mark <= exit.defers.len() {
+                        scoped_defers = exit.defers.split_off(mark);
+                    }
+                    if exit.defers.is_empty()
+                        && exit.defer_scopes.is_empty()
+                        && exit.owned_cont.is_none()
+                    {
+                        self.frame_exits.pop();
+                    }
+                }
+            }
+        }
+        if !found_scope {
+            return Err(self.bytecode_err("ExitDeferScope without matching EnterDeferScope"));
+        }
+        if scoped_defers.is_empty() {
+            return Ok(Tick::Continue);
+        }
+        let val = self.stack.pop_data();
+        // `start_cleanup_queue` pops from the back, so keeping `scoped_defers`
+        // in registration order executes the last-registered defer first (LIFO).
+        let queue: Vec<CleanupItem> = scoped_defers
+            .into_iter()
+            .map(|(cl, sp)| CleanupItem::Defer(cl, sp))
+            .collect();
+        self.start_cleanup_queue(queue, CleanupFinish::ResumeBlock(val))
+    }
+
+    /// Pops top-of-stack and pushes `true` if it is a `Data::Record`, else `false`.
+    #[inline]
+    pub(super) fn is_record(&mut self) -> Result<(), Trace> {
+        let val = self.stack.pop_data();
+        self.stack.push_data(Data::Boolean(matches!(val, Data::Record(_))));
         self.done()
     }
 

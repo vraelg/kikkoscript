@@ -183,6 +183,8 @@ pub enum Pattern<S> {
     Record {
         name: Option<String>,
         fields: Vec<(String, Spanned<Self>)>,
+        /// `true` when `, ..` was explicitly written to ignore omitted fields.
+        open: bool,
     },
     /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
     Typed(Box<Spanned<Self>>, Box<Spanned<TypeExpr>>),
@@ -316,8 +318,13 @@ pub enum UnaryOp {
 /// Default export visibility for a `mod` block or file module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModuleVisibility {
-    /// Inline `mod do ... end`: top-level bindings are exported unless `@pub` is used.
-    PublicByDefault,
+    /// Inline `mod do ... end`: private by default (requiring `@pub { ... }` or
+    /// `@pub use ...`), while preserving eager outer-lexical capture for
+    /// value-level functors.
+    InlinePrivate,
+    /// Compiler-internal open unit (`prelude.kk` snapshot compilation): exports
+    /// all top-level bindings unless `@pub` is specified.
+    InternalOpen,
     /// Local file module (`src/` sibling or `lib`): bindings are private unless
     /// explicitly exported via `@pub`, while enclosing sibling `#mod` bindings
     /// remain visible.
@@ -462,7 +469,7 @@ impl<T, S> Base<T, S> {
     }
 
     pub fn module(module: T) -> Self {
-        Base::Module(Box::new(module), ModuleVisibility::PublicByDefault)
+        Base::Module(Box::new(module), ModuleVisibility::InlinePrivate)
     }
 
     pub fn file_module(module: T) -> Self {
@@ -633,6 +640,7 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: None,
                     fields: pats,
+                    open: false,
                 }
             }
             AST::Base(Base::NominalRecord(rec_name, fields)) => {
@@ -643,6 +651,7 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: Some(rec_name),
                     fields: pats,
+                    open: false,
                 }
             }
             AST::Sugar(Sugar::OpenRecord(fields)) => {
@@ -653,6 +662,7 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: None,
                     fields: pats,
+                    open: true,
                 }
             }
             AST::Sugar(Sugar::NominalOpenRecord(rec_name, fields)) => {
@@ -663,6 +673,7 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: Some(rec_name),
                     fields: pats,
+                    open: true,
                 }
             }
             AST::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
@@ -725,6 +736,7 @@ impl Pattern<SharedSymbol> {
                 Pattern::Record {
                     name: None,
                     fields: pats,
+                    open: true,
                 }
             }
             AST::Sugar(Sugar::Form(form)) => {

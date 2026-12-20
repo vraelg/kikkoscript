@@ -20,7 +20,14 @@ record Map-Selected-All k v = {
 }
 
 std = mod do
+    @pub { map }
     map = mod do
+        @pub {
+            select-map, select-all-map,
+            map-get-in, map-assoc-in, map-update-in,
+            get-in, assoc-in, update-in, deep-merge,
+        }
+
         ;;; Data-driven open map selector (Clojure 1.13 `select-keys` / defaults /
         ;;; missing / excess). Retains only keys in `spec.required` or
         ;;; `spec.defaults`, fills absent defaults, and reports missing keys and

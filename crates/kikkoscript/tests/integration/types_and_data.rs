@@ -18,6 +18,7 @@ record Not-Found-Item = {
 }
 
 my-math = mod do
+    @pub { base-10, sub-one, diff-pair }
     base-10 = 10
     sub-one = n->n - 1
     diff-pair = (first-val, second-val) -> first-val - second-val
@@ -186,6 +187,7 @@ record Open-Other = { x :: String, other :: Int }
 get-x = r -> r.x
 
 m = mod do
+    @pub { id, pair }
     id = x -> x
     pair = x -> (x, x)
 end
@@ -305,10 +307,12 @@ fn effect_row_inference_discharge_conditions_and_full_prelude() {
     //    ONLY `m1.Read`, leaving `m2.Read` in the residual effect row.
     let src_partial_discharge = r#"
 m1 = mod do
+    @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
 m2 = mod do
+    @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
@@ -323,10 +327,12 @@ end
     // Handling BOTH discharges everything -> pure `Int`
     let src_full_discharge = r#"
 m1 = mod do
+    @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
 m2 = mod do
+    @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
@@ -1211,6 +1217,7 @@ type Tree a =
     | Branch [Tree a]
 
 fmt-mod = mod do
+    @pub { Describe, describe, shout-mod }
     trait Describe a = do
         describe :: a -> String
     end
@@ -2715,6 +2722,7 @@ lit-pipe :: true = "a" |> (s -> eq-a (s, "a"))
 
 ; Module top-level pipes must not leak synthetic temps as exports
 m = mod do
+    @pub { exported }
     exported = [1, 2, 3] |> map inc
 end
 
@@ -3369,6 +3377,7 @@ standalone-res = standalone (Port-Host { port = 8080, host = 'x' })
 
 ; 3. Clean `trait Name a do ... end` + `impl Trait for Type [where Constraint] do ... end` syntax
 fmt = mod do
+    @pub { Show, show }
     trait Show a do
         show :: a -> String
     end
@@ -3581,6 +3590,7 @@ type Remote-User = | Remote-User String
 type Peer = | Peer String
 
 m = mod do
+    @pub { Render, render }
     trait Render a can e do
         render :: a -> String can e
     end
@@ -3867,7 +3877,7 @@ area = s -> match s do
 end
 
 ;; Single-variant struct ADT supports irrefutable lambda parameter destructuring.
-node-matches = target alias-opt Node { alias, rule } ->
+node-matches = target alias-opt Node { alias, rule, .. } ->
     rule == target and match alias-opt do
         | Some _ -> alias == alias-opt
         | None   -> true
@@ -3883,7 +3893,7 @@ end
 ;; Single-variant struct ADT is irrefutable in Hybrid-B union matching (`Node | Int`).
 describe-node-or-int :: (Node | Int) -> String
 describe-node-or-int = v -> match v do
-    | Node { rule } -> "node:" ~ rule
+    | Node { rule, .. } -> "node:" ~ rule
     | n if is-int n -> "int:" ~ to-string n
 end
 
@@ -4027,7 +4037,7 @@ sq-norm (Point { x = 3, y = 4 })
     let lazy_src = r#"
 type Node =
     | Node { alias :: String, rule :: String, payload :: String }
-check = target want-alias Node { alias, rule } ->
+check = target want-alias Node { alias, rule, .. } ->
     rule == target and alias == want-alias
 (check "num" "lhs" (Node { alias = "lhs", rule = "num", payload = "x" }),
  check "op" "lhs" (Node { alias = "lhs", rule = "num", payload = "x" }))

@@ -6,6 +6,7 @@
 ;;;; `transfer-case`). Lazily loaded when a script references `std.fmt`.
 
 std = mod do
+    @pub { fmt }
     fmt = mod do
         @pub {
             To-String, fmt-to-string as to-string,

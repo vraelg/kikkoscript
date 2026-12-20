@@ -44,7 +44,7 @@ d = if-let (x, y) = Some (10, 20) do
 end else do
     0
 end
-e = if-let Cfg { port = p } = Some (Cfg { port = 443, host = "kikko" }) then p else 0
+e = if-let Cfg { port = p, .. } = Some (Cfg { port = 443, host = "kikko" }) then p else 0
 
 mut hit = 0
 if-let v = Some 5 do

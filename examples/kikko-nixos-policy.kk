@@ -411,6 +411,7 @@ sample-manifest = ''''
     ''''
 
 mod do
+    @pub { evaluate, parse-rule, manifest }
     evaluate = (manifest-ii :: String, flags :: [String]) -> evaluate-fleet-manifest manifest-ii flags
     parse-rule = text -> parse-firewall-rule text
     manifest = sample-manifest

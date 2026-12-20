@@ -882,7 +882,7 @@ fn wave9_reaudit_r1_hoister_unifier_type_soundness_regressions() {
         );
     }
     // Lazy lambda inside `mod` referencing later outer binding still works.
-    let h1_lazy_in_mod = "m = mod do\n    f = () -> x\nend\nx = 42\nm.f ()\n";
+    let h1_lazy_in_mod = "m = mod do\n    @pub { f }\n    f = () -> x\nend\nx = 42\nm.f ()\n";
     assert_eq!(host.eval_str(h1_lazy_in_mod).unwrap(), Data::Integer(42));
 
     // C2: Nested `type` declarations must restore `canonical_type_defs` and use

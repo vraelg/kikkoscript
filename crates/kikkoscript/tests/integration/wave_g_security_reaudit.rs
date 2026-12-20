@@ -461,6 +461,7 @@ fn sec_09_shadowed_opaque_result_sealed_and_outer_prelude_result_preserved() {
     // 1. Shadowing `Result` with `opaque type Result` must still seal its constructors outside the module.
     let leak_src = r#"
 vault = mod do
+    @pub { Result, make, unwrap }
     opaque type Result a =
         | Secret a
     make = x -> Secret x
@@ -475,6 +476,7 @@ vault.Secret 42
     // 2. After defining a local opaque `Result`, outer prelude `Ok` / `Err` must remain intact.
     let safe_src = r#"
 vault = mod do
+    @pub { Result, make, unwrap }
     opaque type Result a =
         | Secret a
     make = x -> Secret x

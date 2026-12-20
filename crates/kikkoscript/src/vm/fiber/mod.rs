@@ -175,6 +175,9 @@ struct FrameExit {
     frame_depth: usize,
     /// LIFO cleanup closures registered by `defer` in this call frame.
     defers: Vec<(Closure, Span)>,
+    /// Stack of `defers.len()` watermarks pushed by `Opcode::EnterDeferScope`
+    /// and popped by `Opcode::ExitDeferScope` for lexical block-scoped `defer`.
+    defer_scopes: Vec<usize>,
     /// If this frame is an active `handle` dispatch closure, tracks its
     /// suspended continuation segment so aborting without calling `resume` /
     /// `invoke-restart` / `decline` still runs the segment's pending `defer`s.
@@ -201,6 +204,10 @@ enum CleanupFinish {
     CompleteRoot(Data),
     /// Finished aborted inner-segment cleanups before entering a `restart` arm.
     EnterRestart { dispatch: Closure, arg: Data },
+    /// Finished block-scoped `defer` cleanups during `Opcode::ExitDeferScope`;
+    /// push the block result `Data` back onto the stack and continue executing
+    /// the enclosing frame.
+    ResumeBlock(Data),
     /// Finished all pending cleanups during error unwinding.
     PropagateError(Trace),
 }
@@ -927,9 +934,9 @@ impl Fiber {
 
         trampoline.emit_span(&call_span);
         trampoline.emit(Opcode::Con);
-        trampoline.emit_u16(arg_idx as u16);
-        trampoline.emit(Opcode::Con);
         trampoline.emit_u16(callee_idx as u16);
+        trampoline.emit(Opcode::Con);
+        trampoline.emit_u16(arg_idx as u16);
         trampoline.emit(Opcode::Call);
 
         Fiber::init(Closure::wrap(Arc::new(trampoline)))
@@ -1178,7 +1185,10 @@ impl Fiber {
             Opcode::Warn => step_from_tick(self.raise_condition(true)),
             Opcode::Restart => step_from_tick(self.restart()),
             Opcode::IsCondition => step_from_unit(self.is_condition()),
+            Opcode::IsRecord => step_from_unit(self.is_record()),
             Opcode::Defer => step_from_unit(self.register_defer()),
+            Opcode::EnterDeferScope => step_from_unit(self.enter_defer_scope()),
+            Opcode::ExitDeferScope => step_from_tick(self.exit_defer_scope()),
             Opcode::LoadAdd => step_from_unit(self.load_add()),
             Opcode::LoadSub => step_from_unit(self.load_sub()),
             Opcode::MoveAdd => step_from_unit(self.move_add()),
@@ -1697,6 +1707,10 @@ impl Fiber {
             CleanupFinish::CompleteRoot(val) => Ok(Tick::Done(val)),
             CleanupFinish::EnterRestart { dispatch, arg } => {
                 self.enter_closure(dispatch, arg, None)?;
+                Ok(Tick::Continue)
+            }
+            CleanupFinish::ResumeBlock(val) => {
+                self.stack.push_data(val);
                 Ok(Tick::Continue)
             }
             CleanupFinish::PropagateError(trace) => Err(trace),

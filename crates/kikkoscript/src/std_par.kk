@@ -7,6 +7,7 @@
 effect Par-Map
 
 std = mod do
+    @pub { par }
     par = mod do
         @pub { par-map, par-filter, par-flat-map }
 

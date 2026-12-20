@@ -140,6 +140,7 @@ effect Dir-Readlink
 effect Dir-Rename
 
 std = mod do
+    @pub { os }
     os = mod do
         @pub {
             cmd, cmd-in,

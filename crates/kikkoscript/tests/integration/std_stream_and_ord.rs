@@ -289,6 +289,7 @@ desc-ports = sort-by .port (reverse-ord compare-int) servers |> map .port
 ;    proves `make-ops` propagates `can e` automatically with zero trait ceremony.
 effect Cmp-Tick
 counted-ord = mod do
+    @pub { compare }
     compare = a b -> do
         Cmp-Tick ()
         compare-int a b

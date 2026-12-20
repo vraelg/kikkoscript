@@ -26,6 +26,7 @@ type II =
     | II-Tag (String, II)
 
 std = mod do
+    @pub { ii }
     ii = mod do
         @pub {
             parse, parse-with, parse-strict, resolve-tags, resolve-tags-strict,
