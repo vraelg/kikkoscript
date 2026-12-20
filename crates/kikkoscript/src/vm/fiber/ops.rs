@@ -29,11 +29,12 @@ impl CmpOp {
 
     #[inline(always)]
     fn cmp_float(self, l: f64, r: f64) -> bool {
+        let ord = crate::common::cmp_f64_canonical(l, r);
         match self {
-            CmpOp::Lt => l < r,
-            CmpOp::Le => l <= r,
-            CmpOp::Gt => l > r,
-            CmpOp::Ge => l >= r,
+            CmpOp::Lt => ord.is_lt(),
+            CmpOp::Le => ord.is_le(),
+            CmpOp::Gt => ord.is_gt(),
+            CmpOp::Ge => ord.is_ge(),
         }
     }
 
@@ -567,7 +568,7 @@ impl Fiber {
                 )));
             }
             (Data::Integer(l), Data::Integer(r)) => {
-                Data::Integer(l.checked_rem_euclid(r).ok_or_else(|| {
+                Data::Integer(l.checked_rem(r).ok_or_else(|| {
                     Trace::error(
                         "Arithmetic",
                         "Integer overflow in remainder",

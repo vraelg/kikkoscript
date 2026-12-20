@@ -186,16 +186,16 @@ run-hygienic = () -> do
     flags = ["-n", "--color=never"]
     evil = "; rm -rf / && $(id) `whoami`"
     r1 = match cmd ["rg", ..flags, 42, true, evil] do
-        | Ok o -> ok-or "" (bytes-to-str o.stdout)
+        | Ok o -> result-or "" (bytes-to-str o.stdout)
         | Err _ -> "err"
     end
     r2 = match cmd-in dir ["ls", -5, :all] do
-        | Ok o -> ok-or "" (bytes-to-str o.stdout)
+        | Ok o -> result-or "" (bytes-to-str o.stdout)
         | Err _ -> "err"
     end
     dyn-args = ["printf", "%s", argv]
     r3 = match std.os.cmd dyn-args do
-        | Ok o -> ok-or "" (bytes-to-str o.stdout)
+        | Ok o -> result-or "" (bytes-to-str o.stdout)
         | Err _ -> "err"
     end
     _ = split-commas + wrap-slice
@@ -437,7 +437,7 @@ eprintln true
             Data::string("()"),
             Data::string("true"),
             Data::string("42"),
-            Data::string("3/2"),
+            Data::string("1.5"),
             Data::string("1.5"),
             Data::string("raw"),
             Data::string(":env/prod"),
@@ -859,7 +859,7 @@ capture = thunk -> handle do thunk () end with k do
 end
 
 extract = r -> match r do
-    | Ok o -> ok-or "" (bytes-to-str o.stdout)
+    | Ok o -> result-or "" (bytes-to-str o.stdout)
     | Err _ -> "err"
 end
 
@@ -908,7 +908,7 @@ capture test-hygiene
         let line_pipe = eval_prelude(
             r#"
 use std.os.{ cmd }
-extract = r -> match r do | Ok o -> ok-or "" (bytes-to-str o.stdout) | Err _ -> "err" end
+extract = r -> match r do | Ok o -> result-or "" (bytes-to-str o.stdout) | Err _ -> "err" end
 handle do
     cmd ["echo", "line"] |> extract
 end with k do

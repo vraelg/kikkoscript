@@ -176,13 +176,13 @@ use std.os.{{ exec-proc, default-proc }}
 
 ;; 1. Default clean env strips poisoned ambient NIX_CONFIG / GIT_CONFIG_PARAMETERS / secrets.
 ambient = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"] }})) do
-    Ok out -> str-trim (ok-or "BAD" (bytes-to-str out.stdout))
+    Ok out -> str-trim (result-or "BAD" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
 
 ;; 2. Explicit env passes strictly the requested map.
 explicit = match (exec-proc (Proc-Req {{ ..default-proc, argv = ["{env}"], env = Some {{ "KIKKO_ONLY" "1" }} }})) do
-    Ok out -> str-trim (ok-or "BAD" (bytes-to-str out.stdout))
+    Ok out -> str-trim (result-or "BAD" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
 

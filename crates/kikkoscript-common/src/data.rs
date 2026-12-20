@@ -3072,8 +3072,10 @@ impl Data {
     }
 }
 
+/// Canonical total ordering over `f64` where `-0.0 == +0.0`, `NaN == NaN`,
+/// and `NaN > +Inf`, matching structural `Data::Ord` / `==` / `std.ord`.
 #[inline]
-fn cmp_f64_canonical(a: f64, b: f64) -> Ordering {
+pub fn cmp_f64_canonical(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,

@@ -90,10 +90,14 @@ impl Fiber {
             | Builtin::RatToFloat
             | Builtin::U64Div
             | Builtin::U64Rem
+            | Builtin::DivEuclid
+            | Builtin::RemEuclid
             | Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round
             | Builtin::FloatToInt => self.call_builtin_numeric_tick(builtin, arg, &span),
+
+            Builtin::StrByteSlice => self.call_builtin_str_byte_slice_tick(arg, &span),
 
             Builtin::MapEmpty
             | Builtin::MapFrom
@@ -144,7 +148,7 @@ impl Fiber {
             | Builtin::StrScalarSlice
             | Builtin::StrGraphemes
             | Builtin::StrSlice
-            | Builtin::StrByteSlice
+            | Builtin::StrByteSliceOpt
             | Builtin::StrByteLen
             | Builtin::StrGraphemeAt
             | Builtin::StrDisplayWidth
@@ -197,7 +201,10 @@ impl Fiber {
             | Builtin::U64Shr
             | Builtin::U64Rotl
             | Builtin::U64Rotr
-            | Builtin::U64ToString => self
+            | Builtin::U64ToString
+            | Builtin::IsNan
+            | Builtin::IsInf
+            | Builtin::IsFinite => self
                 .call_builtin_numeric_pure(builtin, arg, &span)
                 .map(BuiltinOutcome::Value),
 

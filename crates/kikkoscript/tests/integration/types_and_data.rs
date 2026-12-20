@@ -437,7 +437,7 @@ end
         "[Option Int]"
     );
     // Polymorphic `[&]` `unwrap` & `unwrap-or` narrow return type AND exact condition row per arm,
-    // while pure-HM split helpers (`option-unwrap`, `ok-unwrap`, `option-or`, `ok-or`) work in HOFs.
+    // while pure-HM split helpers (`option-unwrap`, `ok-unwrap`, `option-or`, `result-or`) work in HOFs.
     assert_eq!(
         session.type_of("unwrap (Some 42)").unwrap().to_string(),
         "Int can raise :std/unwrap-none"
@@ -467,7 +467,7 @@ end
         "[Int]"
     );
     assert_eq!(
-        session.type_of("map (ok-or 0) [Ok 1, Err 'bad']").unwrap().to_string(),
+        session.type_of("map (result-or 0) [Ok 1, Err 'bad']").unwrap().to_string(),
         "[Int]"
     );
     assert!(
@@ -1470,9 +1470,9 @@ sq = round (sqrt 81.0)
 el = round (ln (exp 4.0))
 tr = round (cos 0.0 + sin 0.0 + tan 0.0)
 conv = float-to-int (int-to-float 19)
-p-ok = ok-or 0 (parse-int " 42 ")
+p-ok = result-or 0 (parse-int " 42 ")
 p-err = is-err (parse-int "nope")
-pf-ok = round (ok-or 0.0 (parse-float "3.5"))
+pf-ok = round (result-or 0.0 (parse-float "3.5"))
 bw = (
     bit-and 12 10,
     bit-or 12 10,

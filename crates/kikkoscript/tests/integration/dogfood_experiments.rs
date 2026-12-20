@@ -266,7 +266,7 @@ evil = "foo'; echo injected #"
 shell-mock = handle do
     r1 = Exec-Shell "git status --short"
     r2 = match cmd ["echo", evil] do
-        | Ok out -> ok-or "" (bytes-to-str out.stdout)
+        | Ok out -> result-or "" (bytes-to-str out.stdout)
         | Err _  -> "ERR"
     end
     (r1, r2)
@@ -357,7 +357,7 @@ end
 use std.os.{ cmd }
 bad = "safe; echo INJECTED"
 match cmd [printf-bin, "%s", bad] do
-    | Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout))
+    | Ok out -> str-trim (result-or "" (bytes-to-str out.stdout))
     | Err _  -> "ERR"
 end
 "#,
@@ -1722,7 +1722,7 @@ brick-src = "# --- config.h ---\n#define KIKKO 1\n# --- kikko-bricks.nix ---\n{ 
 brick-names = match grammar-parse-spans brick-grammar "top" brick-src do
     | Ok root -> grammar-reduce-spans (Brick-Actions {
         header = ctx -> match map-get "name" ctx.captures do
-            | Some (s, e) -> [str-byte-slice s e brick-src]
+            | Some (s, e) -> [option-or "" (str-byte-slice-opt s e brick-src)]
             | None        -> []
         end,
         section = ctx -> ctx.made |> map-get "header" |> unwrap-or [] |> reduce (a b -> a ++ b) [],

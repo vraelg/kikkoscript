@@ -95,6 +95,46 @@ impl Fiber {
                 }
                 Ok(BuiltinOutcome::Value(Data::Integer((a % b) as i64)))
             }
+            Builtin::DivEuclid => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "div-euclid")?;
+                let a = expect_int(span, a_data, "div-euclid")?;
+                let b = expect_int(span, b_data, "div-euclid")?;
+                if b == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(a),
+                        Data::Integer(0),
+                        "div-euclid",
+                    )));
+                }
+                let q = a.checked_div_euclid(b).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in Euclidean division",
+                        vec![span.clone()],
+                    )
+                })?;
+                Ok(BuiltinOutcome::Value(Data::Integer(q)))
+            }
+            Builtin::RemEuclid => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "rem-euclid")?;
+                let a = expect_int(span, a_data, "rem-euclid")?;
+                let b = expect_int(span, b_data, "rem-euclid")?;
+                if b == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(a),
+                        Data::Integer(0),
+                        "rem-euclid",
+                    )));
+                }
+                let r = a.checked_rem_euclid(b).ok_or_else(|| {
+                    Trace::error(
+                        "Arithmetic",
+                        "Integer overflow in Euclidean remainder",
+                        vec![span.clone()],
+                    )
+                })?;
+                Ok(BuiltinOutcome::Value(Data::Integer(r)))
+            }
             Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
                 let op = builtin.name();
                 let f = expect_float(span, arg, op)?;
@@ -363,6 +403,13 @@ impl Fiber {
                 self.charge_bytes(s.len())?;
                 Ok(Data::string(s))
             }
+            Builtin::IsNan => Ok(Data::Boolean(expect_float(span, arg, "is-nan")?.is_nan())),
+            Builtin::IsInf => Ok(Data::Boolean(
+                expect_float(span, arg, "is-inf")?.is_infinite(),
+            )),
+            Builtin::IsFinite => Ok(Data::Boolean(
+                expect_float(span, arg, "is-finite")?.is_finite(),
+            )),
             _ => unreachable!("non-pure numeric builtin routed to numeric_pure"),
         }
     }

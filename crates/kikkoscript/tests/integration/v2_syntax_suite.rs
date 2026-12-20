@@ -491,11 +491,11 @@ captured = do
         end
     end
     a = match cmd ["rg", "--fixed-strings", evil, file] do
-        | Ok out -> ok-or "" (bytes-to-str out.stdout)
+        | Ok out -> result-or "" (bytes-to-str out.stdout)
         | Err _ -> "ERR"
     end
     b = match cmd-in "/srv/work" ["rg", "--fixed-strings", evil, file] do
-        | Ok out -> ok-or "" (bytes-to-str out.stdout)
+        | Ok out -> result-or "" (bytes-to-str out.stdout)
         | Err _ -> "ERR"
     end
     (a, b)
@@ -548,11 +548,11 @@ use std.os.{ cmd, cmd-in }
 
 payload = "$(id); echo pwned | cat"
 ok-out = match cmd [echo-bin, payload] do
-    | Ok p -> str-trim (ok-or "" (bytes-to-str p.stdout))
+    | Ok p -> str-trim (result-or "" (bytes-to-str p.stdout))
     | Err _ -> "ERR"
 end
 ok-in-out = match cmd-in work-dir [echo-bin, payload] do
-    | Ok p -> str-trim (ok-or "" (bytes-to-str p.stdout))
+    | Ok p -> str-trim (result-or "" (bytes-to-str p.stdout))
     | Err _ -> "ERR"
 end
 denied = match cmd ["/bin/sh", "-c", "evil"] do
@@ -1235,7 +1235,7 @@ input = "alpha:beta"
 opts = Grammar-Opts { ..default-grammar-opts, max-depth = 32 }
 g-res = match grammar-parse-spans-opts opts Pair-G "top" input do
     | Ok root -> grammar-reduce-spans (Word-Actions {
-        word = ctx -> [str-byte-slice ctx.start ctx.end input],
+        word = ctx -> [option-or "" (str-byte-slice-opt ctx.start ctx.end input)],
         top  = ctx -> ctx.made |> map-get "word" |> unwrap-or [] |> reduce (a b -> a ++ b) [],
     }) (_ -> []) root
     | Err _ -> []
@@ -2620,4 +2620,235 @@ step (0.5, 40)
         .expect_err("`use std.{ * }` must hint `{ .. }`")
         .to_string();
     assert!(use_brace_star.contains("{ .. }"), "got:\n{}", use_brace_star);
+}
+
+#[test]
+fn batch4_numerics_strings_stdlib_and_par() {
+    let mut host = Host::new().with_par().with_max_parallel_threads(2);
+
+    // 1. Truncating integer `/` and `%` satisfy `(a / b) * b + (a % b) == a`,
+    //    while `div-euclid` and `rem-euclid` provide Euclidean division & remainder.
+    let int_div_ok: bool = host
+        .eval_str_as(
+            r#"
+pairs = [(-7, 3), (7, -3), (-7, -3), (7, 3), (-3, 5), (0, 5)]
+ident-ok = all ((a, b) -> (a / b) * b + (a % b) == a) pairs
+trunc-vals = ((-7) / 3, (-7) % 3, 7 / (-3), 7 % (-3), (-7) / (-3), (-7) % (-3))
+euclid-vals = (
+    div-euclid (-7) 3, rem-euclid (-7) 3,
+    div-euclid (-3) 5, rem-euclid (-3) 5,
+    div-euclid 7 (-3), rem-euclid 7 (-3),
+)
+z1 = try-condition (-> div-euclid 7 0) |> is-err
+z2 = try-condition (-> rem-euclid 7 0) |> is-err
+ident-ok
+    and trunc-vals == (-2, -1, -2, 1, 2, -1)
+    and euclid-vals == (-3, 2, -1, 2, -2, 1)
+    and z1 and z2
+"#,
+        )
+        .expect("integer division and Euclidean builtins must succeed");
+    assert!(int_div_ok);
+
+    // 2. Float predicates (`is-nan`, `is-inf`, `is-finite`) and total-order
+    //    Float comparisons (`NaN == NaN`, `NaN <= NaN`, `NaN > +Inf`, `-0.0 == 0.0`).
+    let float_ok: bool = host
+        .eval_str_as(
+            r#"
+nan = sqrt (-1.0e0)
+pos-inf = exp 1000.0e0
+neg-inf = -(exp 1000.0e0)
+neg-zero = -0.0e0
+preds = (
+    is-nan nan, is-nan 1.0e0, is-nan pos-inf,
+    is-inf pos-inf, is-inf neg-inf, is-inf nan, is-inf 1.0e0,
+    is-finite 1.0e0, is-finite neg-zero, is-finite nan, is-finite pos-inf,
+)
+ord-laws = (
+    nan == nan,
+    nan <= nan,
+    nan >= nan,
+    not (nan < nan),
+    not (nan > nan),
+    pos-inf < nan,
+    nan > pos-inf,
+    neg-inf < 0.0e0,
+    neg-zero == 0.0e0,
+    neg-zero <= 0.0e0,
+    0.0e0 <= neg-zero,
+)
+sorted = list-sort [3.0e0, nan, neg-inf, 1.0e0, pos-inf]
+sort-ok = match sorted do
+    | [a, 1.0e0, 3.0e0, b, c] -> is-inf a and a < 0.0e0 and is-inf b and b > 0.0e0 and is-nan c
+    | _ -> false
+end
+preds == (true, false, false, true, true, false, false, true, true, false, false)
+    and ord-laws == (true, true, true, true, true, true, true, true, true, true, true)
+    and sort-ok
+"#,
+        )
+        .expect("float predicates and total ordering must succeed");
+    assert!(float_ok);
+
+    // 3. Raku-congruent decimal `Display` for `Rat` (exact terminating decimals,
+    //    clean decimal precision for non-terminating, exact numerator/denominator preserved).
+    let rat_ok: bool = host
+        .eval_str_as(
+            r#"
+r-third = rat 1 3
+r-two-thirds = rat 2 3
+to-string 1.5 == "1.5"
+    and to-string (0.1 + 0.2) == "0.3"
+    and to-string (rat 15 4) == "3.75"
+    and to-string (rat 6 2) == "3"
+    and to-string (rat (-1) 8) == "-0.125"
+    and to-string r-third == "0.333333"
+    and to-string r-two-thirds == "0.666667"
+    and rat-num r-third == 1
+    and rat-den r-third == 3
+    and r-third * rat 3 1 == 1.0
+"#,
+        )
+        .expect("Raku-congruent Rat display must succeed");
+    assert!(rat_ok);
+
+    // 4. `str-byte-slice` raises recoverable `:std/invalid-utf8-boundary` with `:use-value`
+    //    restart on mid-codepoint and out-of-range offsets; `str-byte-slice-opt` is pure total.
+    let slice_ok: bool = host
+        .eval_str_as(
+            r#"
+pure-slice :: Int -> Int -> String -> Option String can ()
+pure-slice = a b s -> str-byte-slice-opt a b s
+
+emoji = "a🦀b"
+p1 = pure-slice 0 1 emoji == Some "a"
+p2 = pure-slice 1 5 emoji == Some "🦀"
+p3 = pure-slice 1 3 emoji == None
+p4 = pure-slice (-1) 2 emoji == None
+p5 = pure-slice 2 1 emoji == None
+p6 = pure-slice 0 99 emoji == None
+
+ok-val = str-byte-slice 1 5 emoji == "🦀"
+caught-mid = do
+    on-raise err do
+        | :std/invalid-utf8-boundary info -> (info.start, info.end, info.byte-len)
+    end
+    _ = str-byte-slice 1 3 emoji
+    (0, 0, 0)
+end
+restarted = do
+    on-raise err do
+        | :std/invalid-utf8-boundary _ -> err.restart :use-value "fallback"
+    end
+    "[" ~ str-byte-slice 1 3 emoji ~ "]"
+end
+defaulted = with-default "safe" (-> str-byte-slice 0 99 emoji)
+p1 and p2 and p3 and p4 and p5 and p6
+    and ok-val
+    and caught-mid == (1, 3, 6)
+    and restarted == "[fallback]"
+    and defaulted == "safe"
+"#,
+        )
+        .expect("recoverable str-byte-slice and pure str-byte-slice-opt must succeed");
+    assert!(slice_ok);
+
+    // 5. `result-or`, Rust-faithful data-last `ok-or`, `map-err`, and data-last `record-merge`.
+    let stdlib_ok: bool = host
+        .eval_str_as(
+            r#"
+record Base-Cfg = { host :: String, port :: Int }
+record Override-Cfg = { port :: Int, tls :: Bool }
+
+r1 = Ok 10 |> result-or 0
+r2 = Err "boom" |> result-or 99
+r3 = Some 42 |> ok-or "missing"
+r4 = None |> ok-or "missing"
+r5 = Err 404 |> map-err (code -> "err:" ~ to-string code)
+r6 = Ok 7 |> map-err ((code :: Int) -> "err:" ~ to-string code)
+
+base = Base-Cfg { host = "localhost", port = 8080 }
+over = Override-Cfg { port = 443, tls = true }
+merged = base |> record-merge over
+merged-direct = record-merge over base
+
+r1 == 10
+    and r2 == 99
+    and r3 == Ok 42
+    and r4 == Err "missing"
+    and r5 == Err "err:404"
+    and r6 == Ok 7
+    and merged.host == "localhost"
+    and merged.port == 443
+    and merged.tls
+    and merged-direct.port == 443
+"#,
+        )
+        .expect("result-or, ok-or, map-err, and data-last record-merge must succeed");
+    assert!(stdlib_ok);
+
+    // 6. `std.par` shallow primitive container fast-skip + accurate `"Resource"` error
+    //    when a deep compound input graph exceeds the 250,000-node safety scan cap.
+    let shallow_par_ok: bool = host
+        .eval_str_as(
+            r#"
+use std.par.{ par-map }
+record Pt = { x :: Int, y :: Int }
+pts = map (i -> Pt { x = i, y = i * 2 }) (range 0 500)
+sums = par-map (p -> p.x + p.y) pts
+count sums == 500 and nth 0 sums == 0 and nth 499 sums == 1497
+"#,
+        )
+        .expect("std.par over primitive-field records must pass");
+    assert!(shallow_par_ok);
+
+    // Build > 250,000 unique nested compound nodes (`List` of 17 elements > shallow width cap)
+    // and invoke `Host::par_call` directly to verify the 3-way check returns `Resource`,
+    // NOT the misleading `Concurrency` (`mut`) error.
+    let id_fn = host.eval_str("x -> x").expect("compile identity fn");
+    let big_items: Vec<Data> = (0..14_800i64)
+        .map(|i| {
+            let mut outer = Vec::with_capacity(17);
+            for j in 0..17i64 {
+                // Depth 3 nested tuples defeat shallow fast-skip and create 17 + 1 = 18 unique
+                // compound heap nodes per item (14,800 * 18 = 266,400 > 250,000).
+                outer.push(Data::tuple(vec![Data::tuple(vec![Data::tuple(vec![
+                    Data::Integer(i),
+                    Data::Integer(j),
+                ])])]));
+            }
+            Data::list(outer)
+        })
+        .collect();
+    let par_err = host
+        .par_call::<Data, Data>(&id_fn, big_items)
+        .expect_err("deep graph > 250,000 unique compound nodes must fail safety scan");
+    match par_err {
+        kikkoscript::HostError::Runtime(trace) => {
+            assert_eq!(
+                trace.kind(),
+                "Resource",
+                "expected Resource error, got: {}",
+                trace
+            );
+            assert!(
+                trace.to_string().contains("safety-scan node budget"),
+                "expected accurate safety-scan message, got: {}",
+                trace
+            );
+        }
+        other => panic!("expected HostError::Runtime(Resource), got: {:?}", other),
+    }
+
+    // Conversely, 260,000 flat `(Int, Int)` tuples fast-skip cleanly via `is_shallow_primitive_only`.
+    let flat_items: Vec<Data> = (0..260_000i64)
+        .map(|i| Data::tuple(vec![Data::Integer(i), Data::Integer(1)]))
+        .collect();
+    let sum_pair = host.eval_str("(a, b) -> a + b").expect("compile pair adder");
+    let flat_out: Vec<i64> = host
+        .par_call(&sum_pair, flat_items)
+        .expect("260,000 flat primitive tuples must pass shallow fast-skip without hitting node cap");
+    assert_eq!(flat_out.len(), 260_000);
+    assert_eq!(flat_out[0], 1);
+    assert_eq!(flat_out[259_999], 260_000);
 }

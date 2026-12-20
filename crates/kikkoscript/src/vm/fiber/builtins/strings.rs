@@ -7,10 +7,62 @@ use crate::{
     vm::trace::Trace,
 };
 
-use super::helpers::{expect_int, expect_kk_str_ref, expect_str_ref, expect_tuple2, expect_tuple3, type_err};
+use super::{
+    helpers::{expect_int, expect_kk_str_ref, expect_str_ref, expect_tuple2, expect_tuple3, type_err},
+    BuiltinOutcome,
+};
 use crate::vm::fiber::Fiber;
 
 impl Fiber {
+    /// Legacy bytecode compatibility handler for `Builtin::StrByteSlice` (`.kkb`
+    /// artifacts compiled before `str-byte-slice` moved to a prelude wrapper over
+    /// `str-byte-slice-opt`). Raises `:std/invalid-utf8-boundary` on invalid bounds
+    /// or mid-codepoint offsets instead of silently returning `""`.
+    pub(super) fn call_builtin_str_byte_slice_tick(
+        &mut self,
+        arg: Data,
+        span: &Span,
+    ) -> Result<BuiltinOutcome, Trace> {
+        let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-byte-slice")?;
+        let start = expect_int(span, start_data, "str-byte-slice")?;
+        let end = expect_int(span, end_data, "str-byte-slice")?;
+        let kk = expect_kk_str_ref(span, &s_data, "str-byte-slice")?;
+        let byte_len = kk.len();
+        let valid_slice = if start < 0 || end < start {
+            None
+        } else {
+            usize::try_from(start)
+                .ok()
+                .zip(usize::try_from(end).ok())
+                .filter(|&(_, hi)| hi <= byte_len)
+                .and_then(|(lo, hi)| kk.slice_bytes_with_alloc(lo, hi))
+        };
+        if let Some((sliced, alloc_b)) = valid_slice {
+            if alloc_b > 0 {
+                self.charge_bytes(alloc_b)?;
+            }
+            Ok(BuiltinOutcome::Value(Data::String(sliced)))
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert("start".into(), Data::Integer(start));
+            fields.insert("end".into(), Data::Integer(end));
+            fields.insert("byte-len".into(), Data::Integer(byte_len as i64));
+            fields.insert(
+                "message".into(),
+                Data::string(format!(
+                    "Invalid UTF-8 byte slice bounds [{}..{}] for string of byte length {}",
+                    start, end, byte_len
+                )),
+            );
+            Ok(BuiltinOutcome::Condition(
+                crate::common::effect::Effect::condition(Data::tuple(vec![
+                    Data::keyword("std/invalid-utf8-boundary"),
+                    Data::record(fields),
+                ])),
+            ))
+        }
+    }
+
     pub(super) fn call_builtin_strings(
         &mut self,
         builtin: Builtin,
@@ -287,26 +339,31 @@ impl Fiber {
                     }
                 }
             }
-            Builtin::StrByteSlice => {
-                let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-byte-slice")?;
-                let start = expect_int(span, start_data, "str-byte-slice")?;
-                let end = expect_int(span, end_data, "str-byte-slice")?;
-                let kk = expect_kk_str_ref(span, &s_data, "str-byte-slice")?;
-                let lo = usize::try_from(start.max(0))
-                    .unwrap_or(usize::MAX)
-                    .min(kk.len());
-                let hi = usize::try_from(end.max(0))
-                    .unwrap_or(usize::MAX)
-                    .min(kk.len());
-                if lo >= hi {
-                    Ok(Data::string(""))
-                } else if let Some((sliced, alloc_b)) = kk.slice_bytes_with_alloc(lo, hi) {
+            Builtin::StrByteSliceOpt => {
+                let (start_data, end_data, s_data) =
+                    expect_tuple3(span, arg, "str-byte-slice-opt")?;
+                let start = expect_int(span, start_data, "str-byte-slice-opt")?;
+                let end = expect_int(span, end_data, "str-byte-slice-opt")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-byte-slice-opt")?;
+                if start < 0 || end < start {
+                    return Ok(Data::label("None", Data::Unit));
+                }
+                let Ok(lo) = usize::try_from(start) else {
+                    return Ok(Data::label("None", Data::Unit));
+                };
+                let Ok(hi) = usize::try_from(end) else {
+                    return Ok(Data::label("None", Data::Unit));
+                };
+                if hi > kk.len() {
+                    return Ok(Data::label("None", Data::Unit));
+                }
+                if let Some((sliced, alloc_b)) = kk.slice_bytes_with_alloc(lo, hi) {
                     if alloc_b > 0 {
                         self.charge_bytes(alloc_b)?;
                     }
-                    Ok(Data::String(sliced))
+                    Ok(Data::label("Some", Data::String(sliced)))
                 } else {
-                    Ok(Data::string(""))
+                    Ok(Data::label("None", Data::Unit))
                 }
             }
             Builtin::StrByteLen => {

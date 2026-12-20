@@ -237,7 +237,7 @@ fn arithmetic_negation_concat_and_comparisons() {
         ("rat 1 10 + rat 2 10 == 0.3", Data::Boolean(true)),
         ("1/2 == 0", Data::Boolean(true)),
         ("10/2 == 5", Data::Boolean(true)),
-        ("(-3) % 5", Data::Integer(2)),
+        ("(-3) % 5", Data::Integer(-3)),
         ("x = -4\n(-x)", Data::Integer(4)),
         ("-2 ** 2", Data::Integer(4)),
         ("-(2 ** 2)", Data::Integer(-4)),

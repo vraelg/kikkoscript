@@ -594,25 +594,25 @@ impl Fiber {
                 ))),
             },
             Builtin::RecordMerge => {
-                let (lhs_data, rhs_data) = expect_tuple2(span, arg, "record-merge")?;
-                match (lhs_data, rhs_data) {
-                    (Data::Record(lhs), Data::Record(rhs)) => {
-                        let total = lhs.len().saturating_add(rhs.len());
+                let (override_data, base_data) = expect_tuple2(span, arg, "record-merge")?;
+                match (override_data, base_data) {
+                    (Data::Record(ovr), Data::Record(base)) => {
+                        let total = base.len().saturating_add(ovr.len());
                         self.charge_work_steps(total)?;
                         self.charge_bytes(total.saturating_mul(core::mem::size_of::<Data>() + 24))?;
                         let mut out = BTreeMap::new();
-                        for (k, v) in lhs.iter() {
+                        for (k, v) in base.iter() {
                             out.insert(k.clone(), v.clone());
                         }
-                        for (k, v) in rhs.iter() {
+                        for (k, v) in ovr.iter() {
                             out.insert(k.clone(), v.clone());
                         }
                         Ok(Data::record(out))
                     }
-                    (lhs, rhs) => Err(type_err(span, &format!(
+                    (ovr, base) => Err(type_err(span, &format!(
                         "`record-merge` expects two Records, found '{}' and '{}'",
-                        lhs.format_preview(128),
-                        rhs.format_preview(128)
+                        ovr.format_preview(128),
+                        base.format_preview(128)
                     ))),
                 }
             }

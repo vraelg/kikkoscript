@@ -275,7 +275,7 @@ end)
 use std.io.{ println, eprintln, flush, read-line, read-stdin, is-tty }
 
 l1 = read-line ()
-rem = ok-or "ERR" (read-stdin ())
+rem = result-or "ERR" (read-stdin ())
 println "to-out"
 eprintln "to-err"
 flush ()

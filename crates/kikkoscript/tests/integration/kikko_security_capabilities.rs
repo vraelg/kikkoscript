@@ -111,15 +111,15 @@ ls-err = match (exec-proc (Proc-Req { ..default-proc, argv = [ls-bin, "definitel
     Err _ -> (false, false)
 end
 clean-env = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin] })) do
-    Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
+    Ok out -> str-trim (result-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
 explicit-env = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "KIKKO_TOKEN" "ok-42" } })) do
-    Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
+    Ok out -> str-trim (result-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
 cwd-out = match (exec-proc (Proc-Req { ..default-proc, argv = [pwd-bin], cwd = Some work-dir })) do
-    Ok out -> str-trim (ok-or "BADUTF8" (bytes-to-str out.stdout))
+    Ok out -> str-trim (result-or "BADUTF8" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
 denied-prog = match (exec-proc (Proc-Req { ..default-proc, argv = ["/bin/sh", "-c", "echo pwn"] })) do
@@ -212,7 +212,7 @@ allowed = match (exec-proc (Proc-Req {
     argv = [env-bin],
     env = Some { "LANG" "C" },
 })) do
-    Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout))
+    Ok out -> str-trim (result-or "" (bytes-to-str out.stdout))
     Err _ -> "ERR"
 end
 (blocked, allowed)

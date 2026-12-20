@@ -2142,7 +2142,7 @@ opt-res = Some 20
 res-res = Ok 10
     |> map-ok (n -> n + 5)
     |> result-and-then (n -> Ok (n * 3))
-    |> ok-or (-1)
+    |> result-or (-1)
 
 or-res = (
     None |> unwrap-or 7,

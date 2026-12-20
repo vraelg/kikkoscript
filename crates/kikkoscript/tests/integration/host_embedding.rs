@@ -251,7 +251,7 @@ info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-ta
 env-hit = env "KIKKO_ENV"
 env-miss = env "SECRET_UNLISTED"
 
-good-file = ok-or "missing" (read-file "greeting.txt")
+good-file = result-or "missing" (read-file "greeting.txt")
 escaped-blocked = is-err (read-file "../secret.txt")
 abs-blocked = is-err (read-file "/etc/hostname")
 
@@ -1896,7 +1896,7 @@ record Fix-Key = {{ key :: String }}
 now  = clock-now ()
 t0   = clock-monotonic ()
 env-val = unwrap-or "none" (env "APP_ENV")
-file = ok-or "missing" (read-file "cfg.txt")
+file = result-or "missing" (read-file "cfg.txt")
 warn :audit-note (Audit-Env {{ env = env-val }})
 
 ; Interleaved cooperative tasks yielding host effects deterministically

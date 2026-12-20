@@ -181,13 +181,55 @@ impl<'a> Host<'a> {
 
 }
 
-/// `Closure` executing `Opcode::SaveCap` against a captured outer `mut` cell,
-/// Returns `true` if `func` or any item in `items` transitively references a
-/// shared mutable cell or any live continuation/handler handle (`Continuation`/`Decliner`/`RestartInvoker`).
-/// Deduplicates compound heap nodes by `heap_identity` and skips primitive
-/// scalars inline so large pure inputs (e.g. 100,000+ integers) and shared DAGs
-/// pass cleanly while pathological graphs still fail closed.
-fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParSafetyCheck {
+    Clean,
+    SharedMutOrCont,
+    InputTooDeep,
+}
+
+/// Returns `true` when `d` is guaranteed to contain only primitive scalars
+/// (never a closure, impure host function, continuation, or mutable upvalue)
+/// within a small bounded depth and width. This lets `check_par_safety` skip
+/// heap-ID tracking and compound-graph node accounting for flat data payloads
+/// such as large lists of tuples, records, or `Option`s of scalars.
+fn is_shallow_primitive_only(d: &Data, depth: u8) -> bool {
+    if is_primitive_scalar(d) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    match d {
+        Data::Tuple(xs) if xs.len() <= 16 => {
+            xs.iter().all(|x| is_shallow_primitive_only(x, depth - 1))
+        }
+        Data::Label(lbl) => is_shallow_primitive_only(&lbl.1, depth - 1),
+        Data::Record(rec) if rec.len() <= 16 => {
+            rec.iter().all(|(_, v)| is_shallow_primitive_only(v, depth - 1))
+        }
+        Data::List(xs) if xs.len() <= 16 => {
+            xs.iter().all(|x| is_shallow_primitive_only(x, depth - 1))
+        }
+        Data::Map(m) if m.len() <= 16 => m.iter().all(|(k, v)| {
+            is_shallow_primitive_only(k, depth - 1) && is_shallow_primitive_only(v, depth - 1)
+        }),
+        Data::Set(s) if s.len() <= 16 => {
+            s.iter().all(|x| is_shallow_primitive_only(x, depth - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether `func` or any item in `items` transitively references a
+/// shared mutable cell, impure host function, or live continuation/handler
+/// handle (`Continuation`/`Decliner`/`RestartInvoker`).
+/// Deduplicates compound heap nodes by `heap_identity`, fast-skips primitive
+/// scalars and shallow primitive-only containers inline so large pure inputs
+/// (e.g. 300,000+ tuples/records of scalars) pass cleanly, and returns
+/// [`ParSafetyCheck::InputTooDeep`] when a compound graph exceeds the safety
+/// scan node budget so callers report an accurate `"Resource"` error.
+fn check_par_safety(func: &Data, items: &[Data]) -> ParSafetyCheck {
     use crate::common::{Upvalue, sync::lock_unpoisoned};
 
     const MAX_VISITS: usize = 250_000;
@@ -202,11 +244,11 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
     }
 
     let mut work: Vec<WorkItem<'_>> = Vec::new();
-    if !is_primitive_scalar(func) {
+    if !is_shallow_primitive_only(func, 2) {
         work.push(WorkItem::Borrowed(func));
     }
     for it in items {
-        if !is_primitive_scalar(it) {
+        if !is_shallow_primitive_only(it, 2) {
             work.push(WorkItem::Borrowed(it));
         }
     }
@@ -216,7 +258,7 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
             WorkItem::Borrowed(d) => d,
             WorkItem::Owned(d) => d,
         };
-        if is_primitive_scalar(item) {
+        if is_shallow_primitive_only(item, 2) {
             continue;
         }
         if let Some(id) = item.heap_identity() {
@@ -226,35 +268,35 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
         }
         visits += 1;
         if visits > MAX_VISITS {
-            return true;
+            return ParSafetyCheck::InputTooDeep;
         }
         match item {
             Data::Continuation(_) | Data::Decliner(_) | Data::RestartInvoker(_) => {
-                return true;
+                return ParSafetyCheck::SharedMutOrCont;
             }
             Data::HostFn(hf) => {
                 if !hf.is_pure() {
-                    return true;
+                    return ParSafetyCheck::SharedMutOrCont;
                 }
             }
             Data::Lambda(l) => {
                 for constant in &l.constants {
-                    if !is_primitive_scalar(constant) {
+                    if !is_shallow_primitive_only(constant, 2) {
                         work.push(WorkItem::Owned(constant.clone()));
                     }
                 }
             }
             Data::Closure(c) => {
                 if c.lambda.mutated_captures().into_iter().any(|m| m) {
-                    return true;
+                    return ParSafetyCheck::SharedMutOrCont;
                 }
                 for arg in &c.partial_args {
-                    if !is_primitive_scalar(arg) {
+                    if !is_shallow_primitive_only(arg, 2) {
                         work.push(WorkItem::Owned(arg.clone()));
                     }
                 }
                 for constant in &c.lambda.constants {
-                    if !is_primitive_scalar(constant) {
+                    if !is_shallow_primitive_only(constant, 2) {
                         work.push(WorkItem::Owned(constant.clone()));
                     }
                 }
@@ -264,7 +306,7 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                             let ptr = Arc::as_ptr(cell) as usize;
                             if visited_cells.insert(ptr) {
                                 if let Some(val) = lock_unpoisoned(&cell.slot).clone() {
-                                    if !is_primitive_scalar(&val) {
+                                    if !is_shallow_primitive_only(&val, 2) {
                                         work.push(WorkItem::Owned(val));
                                     }
                                 }
@@ -278,7 +320,7 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                                         .get(*slot)
                                         .and_then(|o| o.clone());
                                     if let Some(val) = val_opt {
-                                        if !is_primitive_scalar(&val) {
+                                        if !is_shallow_primitive_only(&val, 2) {
                                             work.push(WorkItem::Owned(val));
                                         }
                                     }
@@ -295,7 +337,9 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
                         .filter_map(|(i, o)| o.clone().map(|v| (i, v)))
                         .collect();
                     for (slot_idx, val) in slot_vals {
-                        if visited_groups.insert((ptr, slot_idx)) && !is_primitive_scalar(&val) {
+                        if visited_groups.insert((ptr, slot_idx))
+                            && !is_shallow_primitive_only(&val, 2)
+                        {
                             work.push(WorkItem::Owned(val));
                         }
                     }
@@ -303,50 +347,50 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
             }
             Data::List(xs) => {
                 for x in xs.iter() {
-                    if !is_primitive_scalar(x) {
+                    if !is_shallow_primitive_only(x, 2) {
                         work.push(WorkItem::Owned(x.clone()));
                     }
                 }
             }
             Data::Tuple(xs) => {
                 for x in xs.iter() {
-                    if !is_primitive_scalar(x) {
+                    if !is_shallow_primitive_only(x, 2) {
                         work.push(WorkItem::Owned(x.clone()));
                     }
                 }
             }
             Data::Record(rec) => {
                 for (_, v) in rec.iter() {
-                    if !is_primitive_scalar(v) {
+                    if !is_shallow_primitive_only(v, 2) {
                         work.push(WorkItem::Owned(v.clone()));
                     }
                 }
             }
             Data::Map(m) => {
                 for (k, v) in m.iter() {
-                    if !is_primitive_scalar(k) {
+                    if !is_shallow_primitive_only(k, 2) {
                         work.push(WorkItem::Owned(k.clone()));
                     }
-                    if !is_primitive_scalar(v) {
+                    if !is_shallow_primitive_only(v, 2) {
                         work.push(WorkItem::Owned(v.clone()));
                     }
                 }
             }
             Data::Set(s) => {
                 for x in s.iter() {
-                    if !is_primitive_scalar(x) {
+                    if !is_shallow_primitive_only(x, 2) {
                         work.push(WorkItem::Owned(x.clone()));
                     }
                 }
             }
             Data::Label(lbl) => {
-                if !is_primitive_scalar(&lbl.1) {
+                if !is_shallow_primitive_only(&lbl.1, 2) {
                     work.push(WorkItem::Owned(lbl.1.clone()));
                 }
             }
             Data::PartialBuiltin(pb) => {
                 for arg in pb.args() {
-                    if !is_primitive_scalar(arg) {
+                    if !is_shallow_primitive_only(arg, 2) {
                         work.push(WorkItem::Owned(arg.clone()));
                     }
                 }
@@ -354,7 +398,7 @@ fn data_has_shared_mut_or_continuation(func: &Data, items: &[Data]) -> bool {
             _ => {}
         }
     }
-    false
+    ParSafetyCheck::Clean
 }
 
 /// Estimates heap footprint of a parallel worker return value against a shared
@@ -661,16 +705,30 @@ fn run_par_call_data(
         }
     }
 
-    if data_has_shared_mut_or_continuation(func, &serialized) {
-        return (
-            Err(HostError::Runtime(Trace::error(
-                "Concurrency",
-                "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
-                vec![],
-            ))),
-            0,
-            0,
-        );
+    match check_par_safety(func, &serialized) {
+        ParSafetyCheck::Clean => {}
+        ParSafetyCheck::SharedMutOrCont => {
+            return (
+                Err(HostError::Runtime(Trace::error(
+                    "Concurrency",
+                    "Cannot execute a closure or input that mutates a captured outer `mut` variable or captures a live continuation in parallel (use call-local `mut` or pure functions instead)",
+                    vec![],
+                ))),
+                0,
+                0,
+            );
+        }
+        ParSafetyCheck::InputTooDeep => {
+            return (
+                Err(HostError::Runtime(Trace::error(
+                    "Resource",
+                    "Parallel input graph exceeded safety-scan node budget (250000 unique compound nodes); split inputs into smaller batches or flatten nested structures",
+                    vec![],
+                ))),
+                0,
+                0,
+            );
+        }
     }
 
     let shared_steps = step_budget.map(|b| Arc::new(AtomicUsize::new(b)));

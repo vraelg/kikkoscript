@@ -223,8 +223,24 @@ impl Unifier {
                 let res = self.result_ty(Ty::String, Ty::String);
                 pure_fn(self, Ty::List(Box::new(Ty::Int)), res)
             }
-            Builtin::StrSlice | Builtin::StrByteSlice | Builtin::StrScalarSlice => {
+            Builtin::StrSlice | Builtin::StrScalarSlice => {
                 curried_fn(self, vec![Ty::Int, Ty::Int, Ty::String], Ty::String, None)
+            }
+            Builtin::StrByteSlice => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(
+                    self,
+                    vec![Ty::Int, Ty::Int, Ty::String],
+                    Ty::String,
+                    Some(eff),
+                )
+            }
+            Builtin::StrByteSliceOpt => {
+                let opt = self.option_ty(Ty::String);
+                curried_fn(self, vec![Ty::Int, Ty::Int, Ty::String], opt, None)
             }
             Builtin::StrRepeat => curried_fn(self, vec![Ty::Int, Ty::String], Ty::String, None),
             Builtin::ParseIntRadix => {
@@ -272,6 +288,16 @@ impl Unifier {
             | Builtin::Cos
             | Builtin::Tan => pure_fn(self, Ty::Float, Ty::Float),
             Builtin::IntToFloat => pure_fn(self, Ty::Int, Ty::Float),
+            Builtin::DivEuclid | Builtin::RemEuclid => {
+                let eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(self.fresh_effect_row()),
+                };
+                curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, Some(eff))
+            }
+            Builtin::IsNan | Builtin::IsInf | Builtin::IsFinite => {
+                pure_fn(self, Ty::Float, Ty::Bool)
+            }
             Builtin::ParseInt => {
                 let res = self.result_ty(Ty::Int, Ty::String);
                 pure_fn(self, Ty::String, res)

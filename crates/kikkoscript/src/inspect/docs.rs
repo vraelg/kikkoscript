@@ -71,6 +71,12 @@ const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
         "Raised by `floor`, `ceil`, `round`, or `float-to-int` on NaN, Infinity, or out-of-range floats.",
     ),
     (
+        ":std/invalid-utf8-boundary",
+        CompletionKind::Condition,
+        ":std/invalid-utf8-boundary (Byte-Slice-Cond { start :: Int, end :: Int, byte-len :: Int, message :: String })",
+        "Raised by `str-byte-slice` when byte bounds are out of range or split a multi-byte UTF-8 scalar. Offers restart `:use-value`.",
+    ),
+    (
         ":std/invalid-byte",
         CompletionKind::Condition,
         ":std/invalid-byte { op :: String, message :: String }",
@@ -146,7 +152,7 @@ const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
         ":use-value",
         CompletionKind::Restart,
         ":use-value replacement",
-        "Standard keyword restart offered by `where` contracts, `first`, `rest`, `nth`, and `unwrap` to substitute a recovery value without unwinding.",
+        "Standard keyword restart offered by `where` contracts, `first`, `rest`, `nth`, `str-byte-slice`, and `unwrap` to substitute a recovery value without unwinding.",
     ),
     (
         ":skip",

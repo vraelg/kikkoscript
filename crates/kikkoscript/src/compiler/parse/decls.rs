@@ -590,11 +590,11 @@ impl Parser {
                     sp.clone(),
                 );
                 let partial = Spanned::new(
-                    AST::Base(Base::Call(Box::new(merge_fn), Box::new(acc))),
+                    AST::Base(Base::Call(Box::new(merge_fn), Box::new(next_inc))),
                     sp.clone(),
                 );
                 acc = Spanned::new(
-                    AST::Base(Base::Call(Box::new(partial), Box::new(next_inc))),
+                    AST::Base(Base::Call(Box::new(partial), Box::new(acc))),
                     sp,
                 );
             }

@@ -236,13 +236,13 @@ std = mod do
 
         ;;; O(1) UTF-8 byte-slice text extraction for a zero-copy `Span-Node`.
         span-text = input node -> match node do
-            | Span-Node info -> str-byte-slice info.start info.end input
+            | Span-Node info -> option-or "" (str-byte-slice-opt info.start info.end input)
         end
 
         ;;; O(1) UTF-8 byte-slice named capture extraction for a zero-copy `Span-Node`.
         span-capture = input key node -> match node do
             | Span-Node info -> match map-get key info.captures do
-                | Some (s, e) -> Some (str-byte-slice s e input)
+                | Some (s, e) -> str-byte-slice-opt s e input
                 | None -> None
             end
         end

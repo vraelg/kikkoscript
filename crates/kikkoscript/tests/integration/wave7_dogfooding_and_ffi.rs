@@ -124,7 +124,7 @@ fn wave7_consumer1_kikko_nixos_policy_end_to_end_and_replay() {
     assert_eq!(report.total_ports, 5);
     assert_eq!(report.warnings_count, 1);
     assert_eq!(report.verify_exit, 0);
-    assert!(report.quota_summary.contains("15/4"));
+    assert!(report.quota_summary.contains("3.75"));
     assert!(report.nix_expr.contains("\"edge-gw-01\""));
     assert!(report.nix_expr.contains("\"api-node-01\""));
     assert!(!report.nix_expr.contains("\"canary-01\""));
@@ -537,7 +537,7 @@ p2 = check-pure "  -0.25  " == Ok (-0.25)
 p3 = check-pure "-1/3" == Ok (rat (-1) 3)
 p4 = check-pure "6/-8" == Ok (rat (-3) 4)
 p5 = check-pure "+42" == Ok 42.0
-p6 = parse-rat (to-string (rat (-7) 13)) == Ok (rat (-7) 13)
+p6 = parse-rat (to-string (rat (-7) 16)) == Ok (rat (-7) 16) and to-string (rat (-7) 13) == "-0.538462"
 p7 = is-err (check-pure "1/0") and is-err (check-pure "") and is-err (check-pure "1.2.3") and is-err (check-pure ".")
 
 e1 = enumerate ["a", "b", "c"] == [(0, "a"), (1, "b"), (2, "c")]
@@ -569,16 +569,16 @@ grammar Expr-G do
 end
 
 acts = {
-    "term:sym<dec>" (ctx -> ok-or 0 (parse-int ctx.text))
-    "term:sym<hex>" (ctx -> ok-or 0 (parse-int-radix 16 (str-slice 2 (str-len ctx.text) ctx.text)))
+    "term:sym<dec>" (ctx -> result-or 0 (parse-int ctx.text))
+    "term:sym<hex>" (ctx -> result-or 0 (parse-int-radix 16 (str-slice 2 (str-len ctx.text) ctx.text)))
     "term" (ctx -> match ctx.children-made do | [(_, n), .._] -> n | [] -> 0 end)
     "TOP" (ctx -> match map-get "term" ctx.made do | Some [n, .._] -> n | _ -> 0 end)
 }
 
-v-hex = ok-or (-1) (parse-with-result-map Expr-G "TOP" acts (_ -> 0) "0x2a")
-v-dec = ok-or (-1) (parse-with-result-map Expr-G "TOP" acts (_ -> 0) "17")
+v-hex = result-or (-1) (parse-with-result-map Expr-G "TOP" acts (_ -> 0) "0x2a")
+v-dec = result-or (-1) (parse-with-result-map Expr-G "TOP" acts (_ -> 0) "17")
 v-opt = option-or (-1) (parse-with-map Expr-G "TOP" acts (_ -> 0) "0x10")
-v-opts = ok-or (-1) (parse-with-opts-map default-grammar-opts Expr-G "TOP" acts (_ -> 0) "99")
+v-opts = result-or (-1) (parse-with-opts-map default-grammar-opts Expr-G "TOP" acts (_ -> 0) "99")
 
 span-ok = match grammar-parse-spans Expr-G "TOP" "0x10" do
     | Ok root -> reduce-spans-map {
@@ -591,7 +591,7 @@ end
 
 v-walk = match grammar-parse-tree Expr-G "TOP" "7" do
     | Some root -> walk-with-map 100 (e _ -> e) {
-        "term:sym<dec>" (ctx -> ctx.env + ok-or 0 (parse-int ctx.text))
+        "term:sym<dec>" (ctx -> ctx.env + result-or 0 (parse-int ctx.text))
         "term" (ctx -> match ctx.children-made do | [(_, n), .._] -> n | [] -> 0 end)
         "TOP" (ctx -> match map-get "term" ctx.made do | Some [n, .._] -> n | _ -> 0 end)
     } (_ -> 0) root

@@ -224,7 +224,7 @@ impl Unifier {
                 }
 
                 Base::Builtin(Builtin::RecordMerge) => Err(Syntax::error(
-                    "`record-merge` must be applied directly to two records (or use `{ ..base, ..mixin }`)",
+                    "`record-merge` must be applied directly to two records (`record-merge override base`)",
                     span,
                 )),
 
@@ -3249,26 +3249,27 @@ impl Unifier {
             return Ok(Ty::Map(Box::new(Ty::String), Box::new(val_ty)));
         }
 
-        // Static Leijen Scoped Labels multi-mixin record merge (`{ ..a, ..b }` / `record-merge a b`):
-        if let SST::Base(Base::Call(inner_fun, lhs)) = &fun.item {
+        // Static Leijen Scoped Labels record merge (`record-merge override base`,
+        // data-last matching `map-merge` so `base |> record-merge override` works):
+        if let SST::Base(Base::Call(inner_fun, override_arg)) = &fun.item {
             if let SST::Base(Base::Builtin(Builtin::RecordMerge)) = &inner_fun.item {
-                let lhs_ty = self.infer(lhs, eff)?;
-                let (mut merged, lhs_tail) =
-                    self.extract_structural_record_fields(&lhs_ty, &lhs.span)?;
-
-                let rhs_ty = self.infer(arg, eff)?;
-                let (rhs_fields, rhs_tail) =
-                    self.extract_structural_record_fields(&rhs_ty, &arg.span)?;
-                if rhs_tail.is_some() {
+                let override_ty = self.infer(override_arg, eff)?;
+                let (override_fields, override_tail) =
+                    self.extract_structural_record_fields(&override_ty, &override_arg.span)?;
+                if override_tail.is_some() {
                     return Err(Syntax::error(
-                        "Cannot spread an open polymorphic record as a mixin in `{ ..base, ..mixin }` (bind or annotate the mixin record concretely)",
-                        &arg.span,
+                        "Cannot merge an open polymorphic record as the override mixin in `record-merge override base` (bind or annotate the override record concretely)",
+                        &override_arg.span,
                     ));
                 }
-                for (k, v_ty) in rhs_fields {
+
+                let base_ty = self.infer(arg, eff)?;
+                let (mut merged, base_tail) =
+                    self.extract_structural_record_fields(&base_ty, &arg.span)?;
+                for (k, v_ty) in override_fields {
                     merged.insert(k, v_ty);
                 }
-                return Ok(Ty::Record(FieldRow::from_fields(merged, lhs_tail)));
+                return Ok(Ty::Record(FieldRow::from_fields(merged, base_tail)));
             }
         }
 

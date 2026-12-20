@@ -283,7 +283,9 @@ define_builtins! {
     GrammarParseSpansOpts => ("grammar-parse-spans-opts", 4, Public),
     GrammarTrace => ("grammar-trace", 3, Public),
     // O(1) UTF-8-boundary-safe byte-offset string slicing (pairs with `Span-Node`)
-    StrByteSlice => ("str-byte-slice", 3, Public),
+    StrByteSlice => ("str-byte-slice", 3, BytecodeInternal),
+    /// Pure total UTF-8-boundary-safe byte-offset string slice (`Int -> Int -> String -> Option String`).
+    StrByteSliceOpt => ("str-byte-slice-opt", 3, Public),
     // Complete UTF-8 / UAX #29 grapheme / UAX #11 display-width / Unicode helpers
     StrByteLen => ("str-byte-len", 1, Public),
     StrGraphemeAt => ("str-grapheme-at", 2, Public),
@@ -324,6 +326,16 @@ define_builtins! {
     IsFloatArray => ("is-f64-array", 1, Public),
     IsRegex => ("is-regex", 1, Public),
     IsKeyword => ("is-keyword", 1, Public),
+    /// Euclidean integer quotient (`div-euclid a b`, raising `:std/zero-div` on `b == 0`).
+    DivEuclid => ("div-euclid", 2, Public),
+    /// Euclidean integer remainder (`rem-euclid a b`, always in `0..|b|`, raising `:std/zero-div` on `b == 0`).
+    RemEuclid => ("rem-euclid", 2, Public),
+    /// Returns `true` if a `Float` is `NaN`.
+    IsNan => ("is-nan", 1, Public),
+    /// Returns `true` if a `Float` is `+Inf` or `-Inf`.
+    IsInf => ("is-inf", 1, Public),
+    /// Returns `true` if a `Float` is finite (neither `NaN` nor infinite).
+    IsFinite => ("is-finite", 1, Public),
     /// Returns the local name of a `:keyword` atom as a `String`
     /// (`keyword-name :host` -> `"host"`, `keyword-name :db/host` -> `"host"`).
     KeywordName => ("keyword-name", 1, Public),

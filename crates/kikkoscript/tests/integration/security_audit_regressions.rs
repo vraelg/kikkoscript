@@ -717,7 +717,7 @@ regex-find-all /''/ s
 opaque record Boxed = { a :: Int }
 record Extra = { c :: Int }
 make-box :: Int -> Boxed = n -> Boxed { a = n }
-forge = (b :: Boxed) -> record-merge b (Extra { c = 1 })
+forge = (b :: Boxed) -> record-merge (Extra { c = 1 }) b
 s :: String = (forge (make-box 42)).a
 str-len s
 "#;
@@ -1553,7 +1553,7 @@ end
 use std.par.{ par-map }
 record A = { a :: Int }
 leak = r -> do
-    _ = record-merge r (A { a = 1 })
+    _ = record-merge (A { a = 1 }) r
     _ = handle (par-map (x -> x + 1) [1, 2]) with k do
         | Par-Map (f, xs) -> do
             m = record-to-map r
@@ -2412,7 +2412,7 @@ c3 = compare-float nan 999999.0 == 1
 c4 = compare-num nan 0.0 == 1
 sorted = sort-with compare-float [3.0, nan, 1.0, 2.0]
 c5 = match sorted do
-    | [1.0, 2.0, 3.0, last] -> not (last <= last)
+    | [1.0, 2.0, 3.0, last] -> is-nan last
     | _ -> false
 end
 [c1, c2, c3, c4, c5]

@@ -34,6 +34,14 @@ record Index-Cond = {
     message :: String,
 }
 
+;;; Condition payload for invalid UTF-8 byte-slice bounds or mid-codepoint offsets (`str-byte-slice`).
+record Byte-Slice-Cond = {
+    start :: Int,
+    end :: Int,
+    byte-len :: Int,
+    message :: String,
+}
+
 ;;; Condition payload for failed `unwrap` / `ok-unwrap` on `Err`.
 record Unwrap-Err-Cond e = {
     error :: e,
@@ -952,9 +960,15 @@ option-or = fallback opt -> match opt do
 end
 
 ;;; Extracts the payload of `Ok`, or returns `fallback` on `Err`.
-ok-or = fallback res -> match res do
+result-or = fallback res -> match res do
     | Ok inner -> inner
     | Err _ -> fallback
+end
+
+;;; Converts `Option a` into `Result a e`, mapping `None` to `Err err` (data-last: `opt |> ok-or err`).
+ok-or = err opt -> match opt do
+    | Some inner -> Ok inner
+    | None -> Err err
 end
 
 ;;; Unwraps `Some`, raising `:std/unwrap-none` with `:use-value` restart on `None`.
@@ -1028,6 +1042,12 @@ end
 map-ok = transform res -> match res do
     | Ok inner -> Ok (transform inner)
     | Err reason -> Err reason
+end
+
+;;; Maps `transform` over the payload of `Err`, preserving `Ok`.
+map-err = transform res -> match res do
+    | Ok inner -> Ok inner
+    | Err reason -> Err (transform reason)
 end
 
 ;;; Flat-maps `transform :: a -> Result b e` over `res`.
@@ -1291,6 +1311,25 @@ end
 ;;; Returns `true` when `text` has zero UTF-8 bytes (O(1)).
 str-is-empty = text -> str-byte-len text == 0
 
+;;; Zero-copy UTF-8 byte slice `text[start..stop]`.
+;;; Raises `:std/invalid-utf8-boundary` with `:use-value` restart when `start`/`stop`
+;;; are out of bounds or fall inside a multi-byte UTF-8 scalar.
+;;; For total non-raising slicing, use `str-byte-slice-opt`.
+str-byte-slice = start stop text -> do
+    on-restart do
+        | :use-value replacement -> replacement
+    end
+    match str-byte-slice-opt start stop text do
+        | Some sliced -> sliced
+        | None -> raise :std/invalid-utf8-boundary (Byte-Slice-Cond {
+            start = start,
+            end = stop,
+            byte-len = str-byte-len text,
+            message = "Invalid UTF-8 byte slice bounds [" ~ __prim-to-string start ~ ".." ~ __prim-to-string stop ~ "] for string of byte length " ~ __prim-to-string (str-byte-len text),
+        })
+    end
+end
+
 ;;; Returns the `idx`-th UAX #29 Extended Grapheme Cluster of `text` (`Option String`).
 str-at = str-grapheme-at
 
@@ -1317,7 +1356,7 @@ str-scrub-ansi = text -> regex-replace /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <
 
 ;;; Formats a signed 64-bit integer as lowercase hexadecimal (overflow-safe for `i64::MIN`).
 int-to-hex = n -> do
-    hex-digit = d -> str-byte-slice d (d + 1) "0123456789abcdef"
+    hex-digit = d -> option-or "" (str-byte-slice-opt d (d + 1) "0123456789abcdef")
     go = (v, acc) ->
         if v == 0 then str-concat acc else go (v / 16, [hex-digit (v % 16), ..acc])
     if n == 0 then
@@ -1345,11 +1384,11 @@ regex-replace-with = rx transform text -> match regex-find-all rx text do
     | matches -> do
         len = str-byte-len text
         go = (cursor, acc, rem) -> match rem do
-            | [] -> str-concat [..acc, str-byte-slice cursor len text]
+            | [] -> str-concat [..acc, option-or "" (str-byte-slice-opt cursor len text)]
             | [m, ..more] -> do
                 seg-start = max cursor m.start
                 next-cursor = max seg-start m.end
-                prefix = str-byte-slice cursor seg-start text
+                prefix = option-or "" (str-byte-slice-opt cursor seg-start text)
                 repl = transform m
                 go (next-cursor, [..acc, prefix, repl], more)
             end

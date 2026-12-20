@@ -431,13 +431,128 @@ impl PartialOrd for Rat {
     }
 }
 
+/// Computes `(10 * rem) / den` and `(10 * rem) % den` for any `0 <= rem < den`
+/// without overflowing `u128`, even when `den > u128::MAX / 10`.
+#[inline]
+fn mul10_div_rem(rem: u128, den: u128) -> (u8, u128) {
+    if rem <= u128::MAX / 10 {
+        let prod = rem * 10;
+        return ((prod / den) as u8, prod % den);
+    }
+    // Slow path for huge 38-39 digit denominators: `10 * rem = 8 * rem + 2 * rem`
+    // reduced modulo `den` using overflow-free conditional subtraction.
+    #[inline]
+    fn double_mod(x: u128, d: u128) -> (u8, u128) {
+        if x >= d - x {
+            (1, x - (d - x))
+        } else {
+            (0, x + x)
+        }
+    }
+    let (q2, r2) = double_mod(rem, den);
+    let (c4, r4) = double_mod(r2, den);
+    let q4 = q2 * 2 + c4;
+    let (c8, r8) = double_mod(r4, den);
+    let q8 = q4 * 2 + c8;
+    let (c10, r10) = if r8 >= den - r2 {
+        (1, r8 - (den - r2))
+    } else {
+        (0, r8 + r2)
+    };
+    (q8 + q2 + c10, r10)
+}
+
+#[inline]
+fn decimal_digits_u128(mut n: u128) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 impl Display for Rat {
+    /// Raku-congruent decimal formatting for exact rationals:
+    /// - Denominator `1` prints as an integer (`"0"`, `"2"`, `"-5"`).
+    /// - Terminating decimals (`den = 2^a * 5^b`) print exact digits with
+    ///   trailing zeros trimmed (`"1.5"`, `"0.3"`, `"-0.75"`, `"0.0078125"`).
+    /// - Non-terminating decimals format to `max(6, digits(den))` fractional
+    ///   places (capped at 64), rounded half-up with trailing zeros trimmed
+    ///   (`1/3` -> `"0.333333"`, `2/3` -> `"0.666667"`).
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if self.den == 1 {
-            write!(f, "{}", self.num)
-        } else {
-            write!(f, "{}/{}", self.num, self.den)
+            return write!(f, "{}", self.num);
         }
+        let neg = self.num < 0;
+        let abs_num = self.num.unsigned_abs();
+        let mut int_part = abs_num / self.den;
+        let mut rem = abs_num % self.den;
+
+        // Detect exact terminating decimals (`den = 2^a * 5^b`).
+        let mut t = self.den;
+        let mut twos = 0usize;
+        while t % 2 == 0 {
+            t /= 2;
+            twos += 1;
+        }
+        let mut fives = 0usize;
+        while t % 5 == 0 {
+            t /= 5;
+            fives += 1;
+        }
+        let is_terminating = t == 1;
+        let prec = if is_terminating {
+            twos.max(fives)
+        } else {
+            decimal_digits_u128(self.den).clamp(6, 64)
+        };
+
+        let mut frac = alloc::vec::Vec::with_capacity(prec);
+        for _ in 0..prec {
+            if rem == 0 {
+                break;
+            }
+            let (digit, next_rem) = mul10_div_rem(rem, self.den);
+            frac.push(digit);
+            rem = next_rem;
+        }
+
+        // Half-up rounding when a non-terminating fraction was truncated.
+        if !is_terminating && rem != 0 {
+            let round_up = rem >= self.den - rem;
+            if round_up {
+                let mut carry = true;
+                for d in frac.iter_mut().rev() {
+                    if *d < 9 {
+                        *d += 1;
+                        carry = false;
+                        break;
+                    }
+                    *d = 0;
+                }
+                if carry {
+                    int_part += 1;
+                }
+            }
+        }
+
+        while frac.last() == Some(&0) {
+            frac.pop();
+        }
+
+        if neg && (int_part > 0 || !frac.is_empty()) {
+            f.write_str("-")?;
+        }
+        write!(f, "{}", int_part)?;
+        if !frac.is_empty() {
+            f.write_str(".")?;
+            for d in frac {
+                let ch = (b'0' + d) as char;
+                write!(f, "{}", ch)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -469,8 +584,14 @@ mod tests {
         let neg = Rat::new(6, -8).unwrap();
         assert_eq!(neg.num(), -3);
         assert_eq!(neg.den(), 4);
-        assert_eq!(format!("{}", neg), "-3/4");
+        assert_eq!(format!("{}", neg), "-0.75");
         assert_eq!(format!("{}", Rat::new(8, 4).unwrap()), "2");
+        assert_eq!(format!("{}", Rat::new(3, 2).unwrap()), "1.5");
+        assert_eq!(format!("{}", three_tenths), "0.3");
+        assert_eq!(format!("{}", Rat::new(1, 3).unwrap()), "0.333333");
+        assert_eq!(format!("{}", Rat::new(2, 3).unwrap()), "0.666667");
+        assert_eq!(format!("{}", Rat::new(1, 128).unwrap()), "0.0078125");
+        assert_eq!(format!("{}", Rat::new(-1, 3).unwrap()), "-0.333333");
 
         // Cross-cancellation avoids overflow on large denominators.
         let big = Rat::new(1_000_000_000_000_000_000, 3).unwrap();

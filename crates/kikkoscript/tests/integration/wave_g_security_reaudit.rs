@@ -601,7 +601,7 @@ end
                 r#"
 use std.os.{ exec-proc, default-proc }
 s = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "SAFE_KEY" "ok" } })) do
-    | Ok out -> str-trim (ok-or "" (bytes-to-str out.stdout)) == "SAFE_KEY=ok"
+    | Ok out -> str-trim (result-or "" (bytes-to-str out.stdout)) == "SAFE_KEY=ok"
     | Err _ -> false
 end
 p = match (exec-proc (Proc-Req { ..default-proc, argv = [env-bin], env = Some { "PATH" "/tmp" } })) do
