@@ -3831,3 +3831,315 @@ end
         analysis.diagnostics
     );
 }
+
+#[test]
+fn struct_variant_adt_construction_destructuring_and_lazy_field_at_bytecode() {
+    use kikkoscript::common::{opcode::Opcode, Data, Source};
+
+    // 1. End-to-end struct-variant ADT construction, `match` destructuring, nested
+    //    patterns, generic struct variants, single-variant irrefutable lambda
+    //    destructuring, payload `where` contracts, and Castagna record unions
+    //    nested inside struct variants.
+    let prog = r#"
+type Shape =
+    | Circle { radius :: Float }
+    | Rect { width :: Float, height :: Float }
+
+type Node =
+    | Node { rule :: String, alias :: Option String, text :: String }
+
+type Boxed a =
+    | Boxed { item :: a, tag :: String }
+
+type Non-Neg-Rec = { n :: Int } where (r -> r.n >= 0)
+type Checked-Box =
+    | Checked-Box Non-Neg-Rec
+
+record Rec-A = { a :: Int }
+record Rec-B = { b :: String }
+type Holder =
+    | Hold { item :: Rec-A | Rec-B }
+
+area = s -> match s do
+    | Circle { radius = 0.0e0 } -> 0.0e0
+    | Circle { radius }         -> 3.0e0 * radius * radius
+    | Rect { width, height = h } -> width * h
+end
+
+;; Single-variant struct ADT supports irrefutable lambda parameter destructuring.
+node-matches = target alias-opt Node { alias, rule } ->
+    rule == target and match alias-opt do
+        | Some _ -> alias == alias-opt
+        | None   -> true
+    end
+
+unbox-tag = Boxed { item, tag } -> (tag, item)
+
+describe-holder = h -> match h do
+    | Hold { item = Rec-A { a } } -> "A:" ~ to-string a
+    | Hold { item = Rec-B { b } } -> "B:" ~ b
+end
+
+;; Single-variant struct ADT is irrefutable in Hybrid-B union matching (`Node | Int`).
+describe-node-or-int :: (Node | Int) -> String
+describe-node-or-int = v -> match v do
+    | Node { rule } -> "node:" ~ rule
+    | n if is-int n -> "int:" ~ to-string n
+end
+
+c0 = Circle { radius = 0.0e0 }
+c2 = Circle { radius = 2.0e0 }
+r = Rect { width = 3.0e0, height = 4.0e0 }
+n1 = Node { rule = "num", alias = Some "lhs", text = "42" }
+n2 = Node { rule = "op", alias = None, text = "+" }
+bx = Boxed { item = 99, tag = "k" }
+cb-ok = Checked-Box { n = 7 }
+cb-bad = do
+    on-raise do
+        | :std/contract-failed _ -> :caught
+    end
+    _ = Checked-Box { n = -1 }
+    :missed
+end
+
+h-a = Hold { item = Rec-A { a = 5 } }
+h-b = Hold { item = Rec-B { b = "hi" } }
+
+assert-eq (area c0, area c2, area r) (0.0e0, 12.0e0, 12.0e0)
+assert-eq (node-matches "num" (Some "lhs") n1, node-matches "num" (Some "rhs") n1, node-matches "op" None n2, node-matches "num" None n2) (true, false, true, false)
+assert-eq (unbox-tag bx) ("k", 99)
+assert-eq (match cb-ok do | Checked-Box { n } -> n end) 7
+assert-eq cb-bad :caught
+assert-eq (describe-holder h-a, describe-holder h-b) ("A:5", "B:hi")
+assert-eq (describe-node-or-int n1, describe-node-or-int 7) ("node:num", "int:7")
+:ok
+"#;
+    let out = Host::new().eval_str(prog).expect("struct-variant ADT program must succeed");
+    assert_eq!(out, Data::keyword("ok"));
+
+    // Formatter idempotency and LSP diagnostics stay clean.
+    let fmt1 = format_source(prog).expect("formatter must accept struct-variant ADTs");
+    let fmt2 = format_source(&fmt1).expect("second format pass must succeed");
+    assert_eq!(fmt1, fmt2);
+    let analysis = inspect::analyze_document(Source::source(prog));
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "LSP diagnostics must be empty on struct-variant ADTs: {:?}",
+        analysis.diagnostics
+    );
+
+    // 2. Static soundness checks (exhaustiveness, refutability, opaque sealing, field errors).
+    let static_errors = [
+        (
+            "non-exhaustive multi-variant struct ADT match",
+            "type Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }\nf = s -> match s do | Circle { radius } -> radius end\nf",
+            "Non-exhaustive",
+        ),
+        (
+            "unreachable duplicate struct-variant match arm",
+            "type Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }\nf = s -> match s do | Circle { radius } -> radius | Circle { radius } -> radius | Rect { width, height } -> width + height end\nf",
+            "Unreachable",
+        ),
+        (
+            "non-exhaustive multi-variant struct ADT in Hybrid-B union match",
+            "type Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }\nf :: (Shape | Int) -> Float = v -> match v do | Circle { radius } -> radius | n if is-int n -> 0.0e0 end\nf",
+            "Non-exhaustive",
+        ),
+        (
+            "missing required field in struct-variant construction",
+            "type Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }\nRect { width = 1.0e0 }",
+            "Missing required field",
+        ),
+        (
+            "unknown field in struct-variant construction",
+            "type Shape = | Circle { radius :: Float }\nCircle { radius = 1.0e0, extra = 2.0e0 }",
+            "Unknown field",
+        ),
+        (
+            "unknown field in struct-variant pattern",
+            "type Shape = | Circle { radius :: Float }\nf = Circle { nope } -> nope\nf",
+            "Unknown field",
+        ),
+        (
+            "non-record ADT variant rejected with brace syntax",
+            "type Wrap = | Wrap Int\nWrap { x = 1 }",
+            "does not have named record fields",
+        ),
+        (
+            "record update syntax rejected on struct-variant ADT",
+            "type Shape = | Circle { radius :: Float }\nc = Circle { radius = 1.0e0 }\nCircle { ..c, radius = 2.0e0 }",
+            "ADT variant",
+        ),
+        (
+            "opaque struct-variant ADT sealed outside defining module",
+            "m = mod do\n    @pub { Secret, make }\n    opaque type Secret = | Secret { code :: Int }\n    make = n -> Secret { code = n }\nend\nuse m.{ Secret, make }\ns = make 1\nmatch s do | Secret { code } -> code end",
+            "opaque",
+        ),
+    ];
+    for (label, bad_src, expected_sub) in static_errors {
+        let err = typecheck_with_prelude(Source::source(bad_src)).expect_err(label);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_sub),
+            "case `{}`: expected `{}` in error, got:\n{}",
+            label,
+            expected_sub,
+            msg
+        );
+    }
+
+    // Runtime safety: refutable struct-variant lambda rejects wrong variant cleanly via `UnLabel`.
+    let wrong_variant_res = Host::new().eval_str(
+        "type Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }\n(Circle { radius } -> radius) (Rect { width = 3.0e0, height = 4.0e0 })",
+    );
+    assert!(
+        wrong_variant_res.is_err(),
+        "passing Rect to `Circle {{ radius }} -> radius` must fail at runtime via UnLabel"
+    );
+
+    // 3. Part B bytecode inspection:
+    // (a) Irrefutable eager record destructuring (each field used twice) emits O(1)
+    //     `Opcode::FieldAt` and zero string-keyed `Opcode::UnRecord`.
+    let eager_src = r#"
+record Point = { x :: Int, y :: Int }
+sq-norm = Point { x, y } -> x * x + y * y
+sq-norm (Point { x = 3, y = 4 })
+"#;
+    let (eager_lam, _) = compile_source_checked(Source::source(eager_src)).expect("compile eager");
+    assert!(
+        eager_lam.count_opcode(Opcode::FieldAt) >= 2,
+        "expected O(1) FieldAt for multi-use Point {{ x, y }}"
+    );
+    assert_eq!(
+        eager_lam.count_opcode(Opcode::UnRecord),
+        0,
+        "irrefutable statically slotted record pattern must not emit string-keyed UnRecord"
+    );
+    assert_eq!(
+        Host::new().eval_str(eager_src).expect("eval eager"),
+        Data::Integer(25)
+    );
+
+    // (b) Short-circuiting single-use struct-variant destructuring emits lazy
+    //     slotted accesses (`LoadFieldAt` on live read + Vaporized `Move; FieldAt`
+    //     on final read), zero `UnRecord`, zero `Field`, and places the second
+    //     field load strictly AFTER the short-circuit `JumpIfFalse` for `rule == target`.
+    let lazy_src = r#"
+type Node =
+    | Node { alias :: String, rule :: String, payload :: String }
+check = target want-alias Node { alias, rule } ->
+    rule == target and alias == want-alias
+(check "num" "lhs" (Node { alias = "lhs", rule = "num", payload = "x" }),
+ check "op" "lhs" (Node { alias = "lhs", rule = "num", payload = "x" }))
+"#;
+    let (lazy_lam, _) = compile_source_checked(Source::source(lazy_src)).expect("compile lazy");
+    assert_eq!(
+        lazy_lam.count_opcode(Opcode::UnRecord),
+        0,
+        "lazy struct-variant pattern must emit zero UnRecord"
+    );
+    assert_eq!(
+        lazy_lam.count_opcode(Opcode::Field),
+        0,
+        "lazy struct-variant pattern must use slotted FieldAt/LoadFieldAt, not string-keyed Field"
+    );
+    assert!(
+        lazy_lam.count_opcode(Opcode::LoadFieldAt) >= 1
+            && lazy_lam.count_opcode(Opcode::LoadFieldAt) + lazy_lam.count_opcode(Opcode::FieldAt)
+                == 2,
+        "expected exactly 2 slotted field accesses (LoadFieldAt for `rule`, Move+FieldAt for `alias`), got LoadFieldAt={}, FieldAt={}",
+        lazy_lam.count_opcode(Opcode::LoadFieldAt),
+        lazy_lam.count_opcode(Opcode::FieldAt)
+    );
+
+    // Inspect the inner lambda containing the two slotted field accesses to verify
+    // `JumpIfFalse` sits strictly between the first (`rule`) and second (`alias`) load.
+    fn collect_all_lambdas(
+        lam: &kikkoscript::common::lambda::Lambda,
+        out: &mut Vec<std::sync::Arc<kikkoscript::common::lambda::Lambda>>,
+    ) {
+        for c in &lam.constants {
+            if let Data::Lambda(sub) = c {
+                out.push(sub.clone());
+                collect_all_lambdas(sub, out);
+            }
+        }
+    }
+    let mut sub_lams = Vec::new();
+    collect_all_lambdas(&lazy_lam, &mut sub_lams);
+    let mut saw_short_circuit_order = false;
+    for sub in &sub_lams {
+        let mut ops = Vec::new();
+        let mut pc = 0usize;
+        while let Some((op, next_pc)) = sub.decode_instr_at(pc) {
+            ops.push(op);
+            pc = next_pc;
+        }
+        let load_positions: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| {
+                matches!(op, Opcode::LoadFieldAt | Opcode::FieldAt).then_some(i)
+            })
+            .collect();
+        if load_positions.len() == 2 {
+            let has_branch_between = ops[load_positions[0]..load_positions[1]]
+                .iter()
+                .any(|op| matches!(op, Opcode::JumpIfFalse | Opcode::LoadJumpIfFalse));
+            if has_branch_between {
+                saw_short_circuit_order = true;
+            }
+        }
+    }
+    assert!(
+        saw_short_circuit_order,
+        "expected second slotted field access (`alias`) to appear strictly after short-circuit JumpIfFalse"
+    );
+    assert_eq!(
+        Host::new().eval_str(lazy_src).expect("eval lazy"),
+        Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)])
+    );
+
+    // (c) Dead fields in record pattern are eliminated completely (only the 1 used field loads).
+    let dead_src = r#"
+record Big = { a :: Int, b :: Int, c :: Int }
+only-a = Big { a, b, c } -> a
+only-a (Big { a = 42, b = 1, c = 2 })
+"#;
+    let (dead_lam, _) = compile_source_checked(Source::source(dead_src)).expect("compile dead");
+    assert_eq!(dead_lam.count_opcode(Opcode::UnRecord), 0);
+    assert_eq!(dead_lam.count_opcode(Opcode::Field), 0);
+    assert_eq!(
+        dead_lam.count_opcode(Opcode::LoadFieldAt) + dead_lam.count_opcode(Opcode::FieldAt),
+        1,
+        "dead fields `b` and `c` must not emit any field loads"
+    );
+    assert_eq!(
+        Host::new().eval_str(dead_src).expect("eval dead"),
+        Data::Integer(42)
+    );
+
+    // (d) Escaping closure does NOT defer field extraction into the closure (preventing
+    //     retention of sibling fields like `huge`).
+    let esc_src = r#"
+record Big = { id :: Int, huge :: String }
+keep-id = Big { id, huge } -> (-> id)
+(keep-id (Big { id = 7, huge = "big" })) ()
+"#;
+    let (esc_lam, _) = compile_source_checked(Source::source(esc_src)).expect("compile escape");
+    assert_eq!(esc_lam.count_opcode(Opcode::UnRecord), 0);
+    assert_eq!(
+        esc_lam.count_opcode(Opcode::FieldAt),
+        1,
+        "escaping closure field `id` must extract eagerly via FieldAt in outer function"
+    );
+    assert_eq!(
+        esc_lam.count_opcode(Opcode::LoadFieldAt),
+        0,
+        "escaping closure must not lazily capture whole record via LoadFieldAt"
+    );
+    assert_eq!(
+        Host::new().eval_str(esc_src).expect("eval escape"),
+        Data::Integer(7)
+    );
+}

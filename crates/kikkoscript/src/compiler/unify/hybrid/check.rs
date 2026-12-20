@@ -827,8 +827,14 @@ impl Unifier {
                 Ok(())
             }
             (SST::Base(Base::NominalRecord(rec_name, fields)), Ty::Record(_) | Ty::Named(_, _)) => {
-                let (expected_fields, _struct_ty, result_ty, checks) =
-                    self.instantiate_record_def(rec_name, &expr.span)?;
+                let (expected_fields, _struct_ty, result_ty, checks, is_struct_variant) =
+                    self.instantiate_record_or_struct_variant(rec_name, &expr.span)?;
+                if is_struct_variant {
+                    self.traits
+                        .trait_plan
+                        .struct_variant_ctors
+                        .insert(expr.span.key());
+                }
                 let mark = self.begin_trail();
                 if self.unify(&result_ty, &exp, &expr.span).is_ok() {
                     self.commit_trail(mark);

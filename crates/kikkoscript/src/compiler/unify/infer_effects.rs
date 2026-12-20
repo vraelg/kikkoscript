@@ -95,7 +95,8 @@ impl Unifier {
         }
 
         let resolved_scrut = self.resolve_ty(&scrut_ty);
-        exhaust::check_match(arms, &resolved_scrut, span, &mut |name, args| {
+        let sv_ctors = self.struct_variant_ctor_names();
+        exhaust::check_match(arms, &resolved_scrut, span, &sv_ctors, &mut |name, args| {
             self.resolve_adt_ctors_for_exhaust(name, args)
         })?;
 
@@ -708,9 +709,16 @@ impl Unifier {
                 Ok(())
             }
             Pattern::Record { name, fields } => {
+                self.traits.trait_plan.has_record_patterns = true;
                 if let Some(rec_name) = name {
-                    let (expected_fields, _struct_ty, rec_ty, _checks) =
-                        self.instantiate_record_def(rec_name, span)?;
+                    let (expected_fields, struct_ty, rec_ty, _checks, is_struct_variant) =
+                        self.instantiate_record_or_struct_variant(rec_name, span)?;
+                    if is_struct_variant {
+                        self.traits
+                            .trait_plan
+                            .struct_variant_ctors
+                            .insert(span.key());
+                    }
                     if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&rec_ty)
                     {
                         self.check_subtype(expected, &rec_ty, span)?;
@@ -732,6 +740,11 @@ impl Unifier {
                                 &sub.span,
                             ));
                         };
+                        self.trackers.field_access_sites.push((
+                            sub.span.key(),
+                            struct_ty.clone(),
+                            fname.clone(),
+                        ));
                         pairs.push((sub, fty.clone()));
                     }
                     for (sub, ty) in pairs {
@@ -744,6 +757,11 @@ impl Unifier {
                 for (name, sub) in fields {
                     let fty = self.fresh_ty_var(VarKind::Any);
                     field_tys.insert(name.clone(), fty.clone());
+                    self.trackers.field_access_sites.push((
+                        sub.span.key(),
+                        expected.clone(),
+                        name.clone(),
+                    ));
                     pairs.push((sub, fty));
                 }
                 let tail_var = self.fresh_field_row_var();

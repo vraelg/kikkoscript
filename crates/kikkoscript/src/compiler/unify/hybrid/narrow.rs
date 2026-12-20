@@ -671,11 +671,13 @@ impl Unifier {
         // Run unified Maranget redundancy and exhaustiveness verification over
         // the resolved union scrutinee and all recorded arm guard kinds.
         let resolved_scrut = Ty::union(initial_resolved.iter().map(|m| self.resolve_ty(m)).collect());
+        let sv_ctors = self.struct_variant_ctor_names();
         exhaust::check_match_with_guards(
             arms,
             &guard_kinds,
             &resolved_scrut,
             span,
+            &sv_ctors,
             &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
         )?;
 
@@ -695,9 +697,13 @@ impl Unifier {
             .iter()
             .map(|&idx| (&arms[idx].pattern.item, &guard_kinds[idx]))
             .collect();
-        exhaust::uncovered_union_members(&covered_pairs, &resolved_members, &mut |name, args| {
-            self.resolve_adt_ctors_for_exhaust(name, args)
-        })
+        let sv_ctors = self.struct_variant_ctor_names();
+        exhaust::uncovered_union_members(
+            &covered_pairs,
+            &resolved_members,
+            &sv_ctors,
+            &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
+        )
         .map_err(|()| {
             Syntax::error(
                 "Match exhaustiveness/redundancy check exceeded complexity limit",
@@ -712,6 +718,12 @@ impl Unifier {
         };
         if let Some(def) = self.scopes.type_defs.get(pn) {
             self.named_types_match(def.qualified_name(), ty_name)
+        } else if let Some(adt_name) = self.scopes.ctor_to_adt.get(pn) {
+            if let Some(def) = self.scopes.type_defs.get(adt_name) {
+                self.named_types_match(def.qualified_name(), ty_name)
+            } else {
+                self.named_types_match(adt_name, ty_name)
+            }
         } else {
             self.named_types_match(pn, ty_name)
         }
@@ -1358,9 +1370,11 @@ impl Unifier {
                             .iter()
                             .map(|&idx| (&arms[idx].pattern.item, &normal_kind))
                             .collect();
+                    let sv_ctors = self.struct_variant_ctor_names();
                     if let Ok(uncovered) = exhaust::uncovered_union_members(
                         &covered_pairs,
                         &rem_members,
+                        &sv_ctors,
                         &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
                     ) {
                         remaining = if uncovered.is_empty() {
@@ -1460,6 +1474,22 @@ impl Unifier {
                 Ty::Named(ref n, ref args) => {
                     if !self.pat_record_matches_named(pat_rec_name.as_deref(), n) {
                         return false;
+                    }
+                    if let Some(ctor_name) = pat_rec_name.as_deref() {
+                        if self.is_struct_variant_ctor(ctor_name) {
+                            let Some(TypeDef::Adt(adt)) = self.lookup_canonical_type_def(n) else {
+                                return false;
+                            };
+                            if adt.constructors.len() != 1
+                                || !adt.constructors.contains_key(ctor_name)
+                                || (adt.is_opaque && adt.sealed)
+                            {
+                                return false;
+                            }
+                            return pat_fields
+                                .iter()
+                                .all(|(_, p)| matches!(p.item, Pattern::Symbol(_) | Pattern::Wildcard));
+                        }
                     }
                     let Some(unsealed) = self.unseal_opaque_alias_ty(n, args) else {
                         return false;

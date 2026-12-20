@@ -128,9 +128,17 @@ pub struct TraitPlan {
     /// the static `Accepts` trait to its resolved dictionary expression.
     pub smartmatch_sites: HashMap<crate::common::SpanKey, DictExpr>,
     /// Statically verified alphabetical slot indices (`RecordData::Small`
-    /// index) for closed/nominal record field accesses (`Base::Field`), used
-    /// by `Compiler` to emit guarded `Opcode::FieldAt` / `Opcode::LoadFieldAt`.
+    /// index) for closed/nominal record field accesses (`Base::Field`) and
+    /// `Pattern::Record` subpatterns, used by `Compiler` to emit guarded
+    /// `Opcode::FieldAt` / `Opcode::LoadFieldAt`.
     pub field_slots: HashMap<crate::common::SpanKey, u16>,
+    /// Spans of `Base::NominalRecord` constructions and `Pattern::Record`
+    /// patterns targeting an ADT variant declared with an inline record payload
+    /// (e.g. `Parse-Node { alias, rule }`, `Circle { radius = 5.0 }`).
+    pub struct_variant_ctors: HashSet<crate::common::SpanKey>,
+    /// `true` when the module contains at least one `Pattern::Record` so
+    /// `elaborate_traits` runs lazy field-projection lowering.
+    pub has_record_patterns: bool,
 }
 
 impl TraitPlan {
@@ -150,6 +158,8 @@ impl TraitPlan {
             && self.contract_return_sites.is_empty()
             && self.contract_param_checks.is_empty()
             && self.smartmatch_sites.is_empty()
+            && self.struct_variant_ctors.is_empty()
+            && !self.has_record_patterns
     }
 
     /// Recursively chases `DictExpr::Deferred` indirections into a concrete

@@ -595,17 +595,17 @@ pub(crate) fn finish_compiled_module_codegen(
     let CompiledModuleCodegen {
         sst,
         scope,
-        trait_plan,
+        mut trait_plan,
         float_spans,
         mut next_sym,
         parsed_span,
     } = codegen;
-    let field_slots = Arc::new(trait_plan.field_slots.clone());
     let (sst, scope) = if !trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-        elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym)
+        elaborate::elaborate_traits(sst, scope, &mut trait_plan, &mut next_sym)
     } else {
         (sst, scope)
     };
+    let field_slots = Arc::new(trait_plan.field_slots);
 
     let compiled_root = Compiler::compile_with_hints(
         sst,
@@ -1706,7 +1706,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
         && sst_references_external_trait_or_contract(&sst.item, &meta, deps, has_outer, rebind_count);
 
     let (entry_lambda, inferred) = if run_typecheck {
-        let out = Unifier::check_with_external_deps(
+        let mut out = Unifier::check_with_external_deps(
             &sst,
             &meta,
             ExternalCheckOptions {
@@ -1719,13 +1719,13 @@ pub(crate) fn compile_unit_with_deps<'a>(
                 extract_module: None,
             },
         )?;
-        let field_slots = Arc::new(out.trait_plan.field_slots.clone());
         let mut next_sym = out.next_synthetic_sym;
         let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-            elaborate::elaborate_traits(sst, scope, &out.trait_plan, &mut next_sym)
+            elaborate::elaborate_traits(sst, scope, &mut out.trait_plan, &mut next_sym)
         } else {
             (sst, scope)
         };
+        let field_slots = Arc::new(out.trait_plan.field_slots);
         let (sst, scope) = prune_unused_pure_deps(
             sst,
             scope,
@@ -1738,7 +1738,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
             Compiler::compile_with_hints(sst, scope, Arc::new(out.float_spans), field_slots)?;
         (lam, Some(out.inferred))
     } else if sst_contains_trait_or_impl(&sst.item) || ext_needs_traits {
-        let out = Unifier::check_with_external_deps(
+        let mut out = Unifier::check_with_external_deps(
             &sst,
             &meta,
             ExternalCheckOptions {
@@ -1751,13 +1751,13 @@ pub(crate) fn compile_unit_with_deps<'a>(
                 extract_module: None,
             },
         )?;
-        let field_slots = Arc::new(out.trait_plan.field_slots.clone());
         let mut next_sym = out.next_synthetic_sym;
         let (sst, scope) = if !out.trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-            elaborate::elaborate_traits(sst, scope, &out.trait_plan, &mut next_sym)
+            elaborate::elaborate_traits(sst, scope, &mut out.trait_plan, &mut next_sym)
         } else {
             (sst, scope)
         };
+        let field_slots = Arc::new(out.trait_plan.field_slots);
         let (sst, scope) = prune_unused_pure_deps(
             sst,
             scope,

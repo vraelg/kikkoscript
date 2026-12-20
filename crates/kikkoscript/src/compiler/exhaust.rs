@@ -105,13 +105,21 @@ pub(crate) fn check_match<T, F>(
     arms: &[MatchArm<T, UniqueSymbol>],
     scrut_ty: &Ty,
     match_span: &Span,
+    struct_variant_ctors: &HashSet<String>,
     resolve_adt_ctors: &mut F,
 ) -> Result<(), Syntax>
 where
     F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
 {
     let guard_kinds = vec![ArmGuardKind::Normal; arms.len()];
-    check_match_with_guards(arms, &guard_kinds, scrut_ty, match_span, resolve_adt_ctors)
+    check_match_with_guards(
+        arms,
+        &guard_kinds,
+        scrut_ty,
+        match_span,
+        struct_variant_ctors,
+        resolve_adt_ctors,
+    )
 }
 
 /// Unified Maranget pattern-matrix redundancy and exhaustiveness checker for
@@ -122,6 +130,7 @@ pub(crate) fn check_match_with_guards<T, F>(
     guard_kinds: &[ArmGuardKind],
     scrut_ty: &Ty,
     match_span: &Span,
+    struct_variant_ctors: &HashSet<String>,
     resolve_adt_ctors: &mut F,
 ) -> Result<(), Syntax>
 where
@@ -135,7 +144,10 @@ where
         let (pat, contributes_coverage) = match guard_kind {
             ArmGuardKind::PureTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), true),
             ArmGuardKind::PartialTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), false),
-            ArmGuardKind::Normal => (lower_pattern(&arm.pattern.item), arm.guard.is_none()),
+            ArmGuardKind::Normal => (
+                lower_pattern(&arm.pattern.item, struct_variant_ctors),
+                arm.guard.is_none(),
+            ),
         };
         let row = vec![pat];
 
@@ -258,6 +270,7 @@ where
 pub(crate) fn uncovered_union_members<F>(
     covered_arms: &[(&Pattern<UniqueSymbol>, &ArmGuardKind)],
     members: &[Ty],
+    struct_variant_ctors: &HashSet<String>,
     resolve_adt_ctors: &mut F,
 ) -> Result<Vec<Ty>, ()>
 where
@@ -271,7 +284,7 @@ where
             }
             ArmGuardKind::PartialTypeGuard(_) => {}
             ArmGuardKind::Normal => {
-                matrix.push(vec![lower_pattern(pat)]);
+                matrix.push(vec![lower_pattern(pat, struct_variant_ctors)]);
             }
         }
     }
@@ -295,10 +308,12 @@ where
 }
 
 /// Converts a KikkoScript surface [`Pattern`] into a normalized [`Pat`].
-fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
+fn lower_pattern(pat: &Pattern<UniqueSymbol>, struct_variant_ctors: &HashSet<String>) -> Pat {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => Pat::Wildcard,
-        Pattern::Typed(inner, _) | Pattern::As(_, inner) => lower_pattern(&inner.item),
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+            lower_pattern(&inner.item, struct_variant_ctors)
+        }
         Pattern::Lit(lit) => match lit {
             Lit::Unit => Pat::Ctor {
                 ctor: Ctor::Unit,
@@ -339,18 +354,21 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
         },
         Pattern::Label(tag, inner) => Pat::Ctor {
             ctor: Ctor::Label(tag.clone()),
-            args: vec![lower_pattern(&inner.item)],
+            args: vec![lower_pattern(&inner.item, struct_variant_ctors)],
         },
         Pattern::Tuple(elems) => Pat::Ctor {
             ctor: Ctor::Tuple(elems.len()),
-            args: elems.iter().map(|e| lower_pattern(&e.item)).collect(),
+            args: elems
+                .iter()
+                .map(|e| lower_pattern(&e.item, struct_variant_ctors))
+                .collect(),
         },
         Pattern::List { head, rest } => {
             if head.is_empty() {
                 return match rest {
                     Some(r) => Pat::Ctor {
                         ctor: Ctor::ListAny,
-                        args: vec![lower_pattern(&r.item)],
+                        args: vec![lower_pattern(&r.item, struct_variant_ctors)],
                     },
                     None => Pat::Ctor {
                         ctor: Ctor::ListNil,
@@ -359,7 +377,7 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
                 };
             }
             let mut acc = match rest {
-                Some(r) => lower_pattern(&r.item),
+                Some(r) => lower_pattern(&r.item, struct_variant_ctors),
                 None => Pat::Ctor {
                     ctor: Ctor::ListNil,
                     args: Vec::new(),
@@ -368,22 +386,33 @@ fn lower_pattern(pat: &Pattern<UniqueSymbol>) -> Pat {
             for elem in head.iter().rev() {
                 acc = Pat::Ctor {
                     ctor: Ctor::ListCons,
-                    args: vec![lower_pattern(&elem.item), acc],
+                    args: vec![lower_pattern(&elem.item, struct_variant_ctors), acc],
                 };
             }
             acc
         }
-        Pattern::Record { fields, .. } => {
+        Pattern::Record { name, fields } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
             for (k, sub) in fields {
-                sorted.entry(k.clone()).or_insert_with(|| lower_pattern(&sub.item));
+                sorted
+                    .entry(k.clone())
+                    .or_insert_with(|| lower_pattern(&sub.item, struct_variant_ctors));
             }
             let keys: Vec<String> = sorted.keys().cloned().collect();
             let args: Vec<Pat> = sorted.into_values().collect();
-            Pat::Ctor {
+            let rec_pat = Pat::Ctor {
                 ctor: Ctor::Record(keys),
                 args,
+            };
+            if let Some(ctor_name) = name {
+                if struct_variant_ctors.contains(ctor_name) {
+                    return Pat::Ctor {
+                        ctor: Ctor::Label(ctor_name.clone()),
+                        args: vec![rec_pat],
+                    };
+                }
             }
+            rec_pat
         }
     }
 }

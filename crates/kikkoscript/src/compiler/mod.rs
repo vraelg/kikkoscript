@@ -251,10 +251,10 @@ pub fn compile_cst(
 ) -> Result<Arc<Lambda>, Syntax> {
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
     if sst_contains_trait_or_impl(&sst.item) {
-        let (_inferred, float_spans, trait_plan, mut next_sym) =
+        let (_inferred, float_spans, mut trait_plan, mut next_sym) =
             Unifier::check_with_global_tys_and_resolutions(&sst, &meta, &BTreeMap::new())?;
-        let field_slots = Arc::new(trait_plan.field_slots.clone());
-        let (sst, scope) = elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym);
+        let (sst, scope) = elaborate::elaborate_traits(sst, scope, &mut trait_plan, &mut next_sym);
+        let field_slots = Arc::new(trait_plan.field_slots);
         Compiler::compile_with_hints(sst, scope, Arc::new(float_spans), field_slots)
     } else if sst_contains_decimal(&sst.item) {
         let float_spans = Unifier::resolve_decimal_float_spans(&sst, &meta);
@@ -391,7 +391,7 @@ pub(crate) fn compile_session_wrapper(
     );
     let final_cst = Desugarer::desugar(final_lambda)?;
     let (final_sst, final_scope, final_meta) = Hoister::hoist_with_meta(final_cst, symbols)?;
-    let (_inferred, resolved_floats, trait_plan, mut next_sym) =
+    let (_inferred, resolved_floats, mut trait_plan, mut next_sym) =
         Unifier::check_with_globals_and_env_schemes(
             &final_sst,
             &final_meta,
@@ -400,9 +400,9 @@ pub(crate) fn compile_session_wrapper(
         )?;
     let mut combined = float_spans.map(|s| (*s).clone()).unwrap_or_default();
     combined.extend(resolved_floats);
-    let field_slots = Arc::new(trait_plan.field_slots.clone());
     let (final_sst, final_scope) =
-        elaborate::elaborate_traits(final_sst, final_scope, &trait_plan, &mut next_sym);
+        elaborate::elaborate_traits(final_sst, final_scope, &mut trait_plan, &mut next_sym);
+    let field_slots = Arc::new(trait_plan.field_slots);
     let lambda = Compiler::compile_with_hints(
         final_sst,
         final_scope,
@@ -561,7 +561,7 @@ pub fn compile_ast_checked_with_globals_and_effects(
 ) -> Result<(Arc<Lambda>, InferredType), Syntax> {
     let cst = Desugarer::desugar(ast)?;
     let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
-    let (inferred, float_spans, trait_plan, mut next_sym) =
+    let (inferred, float_spans, mut trait_plan, mut next_sym) =
         Unifier::check_with_globals_effects_and_env_schemes(
             &sst,
             &meta,
@@ -569,12 +569,12 @@ pub fn compile_ast_checked_with_globals_and_effects(
             host_effect_sigs,
             None,
         )?;
-    let field_slots = Arc::new(trait_plan.field_slots.clone());
     let (sst, scope) = if !trait_plan.is_empty() || sst_contains_trait_or_impl(&sst.item) {
-        elaborate::elaborate_traits(sst, scope, &trait_plan, &mut next_sym)
+        elaborate::elaborate_traits(sst, scope, &mut trait_plan, &mut next_sym)
     } else {
         (sst, scope)
     };
+    let field_slots = Arc::new(trait_plan.field_slots);
     let lambda = Compiler::compile_with_hints(sst, scope, Arc::new(float_spans), field_slots)?;
     Ok((lambda, inferred))
 }

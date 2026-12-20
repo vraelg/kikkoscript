@@ -129,18 +129,17 @@ __grammar-group-made-aliased = entries -> do
     go ({}, entries)
 end
 
-; Internal pure polymorphic helpers powering statically typed `actions Name for Grammar do ... end`.
+;; Internal pure polymorphic helpers powering statically typed `actions Name for Grammar do ... end`.
 __grammar-typed-bind = res f -> match res do
     | Ok v -> f v
     | Err e -> Err e
 end
 
-__grammar-typed-child-matches = rule-name alias-opt kid -> match kid do
-    | Parse-Node k -> match alias-opt do
-        | Some a -> k.rule == rule-name and k.alias == Some a
-        | None -> k.rule == rule-name
+__grammar-typed-child-matches = rule-name alias-opt Parse-Node { alias, rule } ->
+    rule == rule-name and match alias-opt do
+        | Some _ -> alias == alias-opt
+        | None -> true
     end
-end
 
 __grammar-typed-one = red rule-name alias-opt kids -> do
     go = rem -> match rem do

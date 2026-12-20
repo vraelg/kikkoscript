@@ -342,8 +342,14 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        let (expected_fields, _struct_ty, result_ty, checks) =
-            self.instantiate_record_def(rec_name, span)?;
+        let (expected_fields, _struct_ty, result_ty, checks, is_struct_variant) =
+            self.instantiate_record_or_struct_variant(rec_name, span)?;
+        if is_struct_variant {
+            self.traits
+                .trait_plan
+                .struct_variant_ctors
+                .insert(span.key());
+        }
         let mut seen = HashSet::new();
         for (fname, val) in fields {
             if !seen.insert(fname.as_str()) {

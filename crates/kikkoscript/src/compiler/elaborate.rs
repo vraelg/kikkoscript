@@ -28,18 +28,93 @@ use crate::{
     },
 };
 
-/// Rewrites trait declarations, `impl` declarations, constrained bindings, and
-/// trait call sites in `sst` according to `plan`, then recomputes exact lexical
+/// Rewrites trait declarations, `impl` declarations, constrained bindings,
+/// trait call sites, struct-variant ADT constructions/patterns, and lazy record
+/// field projections in `sst` according to `plan`, then recomputes exact lexical
 /// [`Scope`] local/capture tables across all scopes.
 pub fn elaborate_traits(
     sst: Spanned<SST>,
     mut root_scope: Scope,
-    plan: &TraitPlan,
+    plan: &mut TraitPlan,
     next_sym: &mut usize,
 ) -> (Spanned<SST>, Scope) {
     let mut rewritten = rewrite_sst(sst, plan, next_sym);
+    if plan.has_record_patterns {
+        optimize_lazy_record_patterns(&mut rewritten, plan, next_sym);
+    }
     recompute_root_scope(&mut rewritten, &mut root_scope);
     (rewritten, root_scope)
+}
+
+/// Lowers struct-variant ADT record patterns (`Parse-Node { alias, rule }`,
+/// `Circle { radius }`) into `Pattern::Label(ctor, Pattern::Record { name: None, fields })`
+/// while recursively lowering nested subpatterns.
+fn rewrite_pattern(
+    pat: Spanned<Pattern<UniqueSymbol>>,
+    plan: &TraitPlan,
+) -> Spanned<Pattern<UniqueSymbol>> {
+    let span = pat.span;
+    match pat.item {
+        Pattern::Record { name, fields } => {
+            let rewritten_fields: Vec<(String, Spanned<Pattern<UniqueSymbol>>)> = fields
+                .into_iter()
+                .map(|(k, sub)| (k, rewrite_pattern(sub, plan)))
+                .collect();
+            if let Some(ctor_name) = name {
+                if plan.struct_variant_ctors.contains(&span.key()) {
+                    let inner_rec = Spanned::new(
+                        Pattern::Record {
+                            name: None,
+                            fields: rewritten_fields,
+                        },
+                        span.clone(),
+                    );
+                    return Spanned::new(
+                        Pattern::Label(ctor_name, Box::new(inner_rec)),
+                        span,
+                    );
+                }
+                return Spanned::new(
+                    Pattern::Record {
+                        name: Some(ctor_name),
+                        fields: rewritten_fields,
+                    },
+                    span,
+                );
+            }
+            Spanned::new(
+                Pattern::Record {
+                    name: None,
+                    fields: rewritten_fields,
+                },
+                span,
+            )
+        }
+        Pattern::Label(tag, inner) => Spanned::new(
+            Pattern::Label(tag, Box::new(rewrite_pattern(*inner, plan))),
+            span,
+        ),
+        Pattern::Typed(inner, ty) => Spanned::new(
+            Pattern::Typed(Box::new(rewrite_pattern(*inner, plan)), ty),
+            span,
+        ),
+        Pattern::As(alias, inner) => Spanned::new(
+            Pattern::As(alias, Box::new(rewrite_pattern(*inner, plan))),
+            span,
+        ),
+        Pattern::Tuple(xs) => Spanned::new(
+            Pattern::Tuple(xs.into_iter().map(|p| rewrite_pattern(p, plan)).collect()),
+            span,
+        ),
+        Pattern::List { head, rest } => Spanned::new(
+            Pattern::List {
+                head: head.into_iter().map(|p| rewrite_pattern(p, plan)).collect(),
+                rest: rest.map(|r| Box::new(rewrite_pattern(*r, plan))),
+            },
+            span,
+        ),
+        other => Spanned::new(other, span),
+    }
 }
 
 fn alloc_sym(next_sym: &mut usize) -> UniqueSymbol {
@@ -539,6 +614,7 @@ fn rewrite_assign(
     span: Span,
 ) -> Spanned<SST> {
     let pat_key = pat.span.key();
+    let pat = rewrite_pattern(pat, plan);
     let mut rhs_rewritten = rewrite_sst(rhs, plan, next_sym);
     if let Some(checks) = plan.contract_assign_sites.get(&pat_key) {
         rhs_rewritten = wrap_contract_checks(rhs_rewritten, checks, next_sym, &span);
@@ -649,8 +725,17 @@ fn rewrite_lambda(
     if let Some(checks) = plan.contract_return_sites.get(&span.key()) {
         body_rewritten = wrap_contract_checks(body_rewritten, checks, next_sym, &span);
     }
+    let arg = rewrite_pattern(sl.arg, plan);
+    let extra_args: Vec<Spanned<Pattern<UniqueSymbol>>> = sl
+        .extra_args
+        .into_iter()
+        .map(|p| rewrite_pattern(p, plan))
+        .collect();
     let mut arg_syms = Vec::new();
-    collect_pattern_syms(&sl.arg.item, &mut arg_syms);
+    collect_pattern_syms(&arg.item, &mut arg_syms);
+    for extra in &extra_args {
+        collect_pattern_syms(&extra.item, &mut arg_syms);
+    }
     let mut pre_checks = Vec::new();
     for sym in arg_syms {
         if let Some(checks) = plan.contract_param_checks.get(&sym) {
@@ -676,8 +761,8 @@ fn rewrite_lambda(
     };
     Spanned::new(
         SST::ScopedLambda(Box::new(ScopedLambda {
-            arg: sl.arg,
-            extra_args: sl.extra_args,
+            arg,
+            extra_args,
             body: Box::new(final_body),
             scope: sl.scope,
         })),
@@ -776,6 +861,17 @@ fn rewrite_nominal_record(
     span: Span,
 ) -> Spanned<SST> {
     let fs_rewritten = rewrite_field_pairs(fs, plan, next_sym);
+    if plan.struct_variant_ctors.contains(&span.key()) {
+        let mut payload = Spanned::new(SST::Base(Base::Record(fs_rewritten)), span.clone());
+        if let Some(checks) = plan.contract_ascribe_sites.get(&span.key()) {
+            payload = wrap_contract_checks(payload, checks, next_sym, &span);
+        }
+        let ctor = Spanned::new(
+            SST::Base(Base::Label(UniqueSymbol(0), name)),
+            span.clone(),
+        );
+        return Spanned::new(SST::Base(Base::call(ctor, payload)), span);
+    }
     let node = Spanned::new(SST::Base(Base::NominalRecord(name, fs_rewritten)), span.clone());
     if let Some(checks) = plan.contract_ascribe_sites.get(&span.key()) {
         wrap_contract_checks(node, checks, next_sym, &span)
@@ -876,7 +972,7 @@ fn rewrite_match(
     let mut out = Vec::with_capacity(arms.len());
     for a in arms {
         out.push(MatchArm {
-            pattern: a.pattern,
+            pattern: rewrite_pattern(a.pattern, plan),
             guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
             body: rewrite_sst(a.body, plan, next_sym),
         });
@@ -915,7 +1011,7 @@ fn rewrite_restart(
     for a in arms {
         out.push(RestartArm {
             name: a.name,
-            pattern: a.pattern,
+            pattern: rewrite_pattern(a.pattern, plan),
             body: rewrite_sst(a.body, plan, next_sym),
         });
     }
@@ -947,7 +1043,7 @@ fn rewrite_handle(
                 }
                 other => other,
             },
-            pattern: a.pattern,
+            pattern: rewrite_pattern(a.pattern, plan),
             guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
             body: rewrite_sst(a.body, plan, next_sym),
         });
@@ -979,7 +1075,7 @@ fn rewrite_scoped_handle(
                 }
                 other => other,
             },
-            pattern: a.pattern,
+            pattern: rewrite_pattern(a.pattern, plan),
             guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
             body: rewrite_sst(a.body, plan, next_sym),
         });
@@ -1011,7 +1107,7 @@ fn rewrite_scoped_restart(
     for a in sr.arms {
         out.push(RestartArm {
             name: a.name,
-            pattern: a.pattern,
+            pattern: rewrite_pattern(a.pattern, plan),
             body: rewrite_sst(a.body, plan, next_sym),
         });
     }
@@ -1106,11 +1202,17 @@ fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spa
                 )
             }
             Base::DeclareMut(p, e) => Spanned::new(
-                SST::Base(Base::declare_mut(*p, rewrite_sst(*e, plan, next_sym))),
+                SST::Base(Base::declare_mut(
+                    rewrite_pattern(*p, plan),
+                    rewrite_sst(*e, plan, next_sym),
+                )),
                 span,
             ),
             Base::MutAssign(p, e) => Spanned::new(
-                SST::Base(Base::mut_assign(*p, rewrite_sst(*e, plan, next_sym))),
+                SST::Base(Base::mut_assign(
+                    rewrite_pattern(*p, plan),
+                    rewrite_sst(*e, plan, next_sym),
+                )),
                 span,
             ),
             Base::Restart { body, arms } => rewrite_restart(*body, arms, plan, next_sym, span),
@@ -1886,6 +1988,595 @@ fn recompute_expr_refs(
                     recompute_expr_refs(&mut a.body, enclosing, child_enclosing, refs);
                 }
             }
+        },
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct SymUseStats {
+    reads: usize,
+    in_closure: bool,
+    mutated: bool,
+    slot_collision: bool,
+    use_span_key: Option<crate::common::SpanKey>,
+}
+
+/// Lowers dead or single-use, non-captured immutable record-pattern bindings
+/// (e.g. `Parse-Node { alias, rule }` or `Point { x, y }`) into lazy
+/// `__rec.field` projections with O(1) `FieldAt` slots so short-circuiting
+/// branches (`rule == target and ...`) never touch unused fields.
+fn optimize_lazy_record_patterns(
+    sst: &mut Spanned<SST>,
+    plan: &mut TraitPlan,
+    next_sym: &mut usize,
+) {
+    match &mut sst.item {
+        SST::ScopedLambda(sl) => {
+            optimize_record_pat_in_place(&mut sl.arg, true, true, None, &mut sl.body, plan, next_sym);
+            for extra in &mut sl.extra_args {
+                optimize_record_pat_in_place(extra, true, true, None, &mut sl.body, plan, next_sym);
+            }
+            optimize_lazy_record_patterns(&mut sl.body, plan, next_sym);
+        }
+        SST::ScopedDefer(sd) => {
+            optimize_lazy_record_patterns(&mut sd.body, plan, next_sym);
+        }
+        SST::ScopedModule(sm) => {
+            optimize_lazy_record_patterns(&mut sm.body, plan, next_sym);
+        }
+        SST::ScopedHandle(sh) => {
+            optimize_lazy_record_patterns(&mut sh.body, plan, next_sym);
+            for a in &mut sh.arms {
+                if let HandleArmMatch::Effect(eff) = &mut a.matcher {
+                    optimize_lazy_record_patterns(eff, plan, next_sym);
+                }
+                if let Some(g) = &mut a.guard {
+                    optimize_lazy_record_patterns(g, plan, next_sym);
+                }
+                optimize_lazy_record_patterns(&mut a.body, plan, next_sym);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            optimize_lazy_record_patterns(&mut sr.body, plan, next_sym);
+            for a in &mut sr.arms {
+                optimize_lazy_record_patterns(&mut a.body, plan, next_sym);
+            }
+        }
+        SST::Base(base) => match base {
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    optimize_lazy_record_patterns(x, plan, next_sym);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    optimize_lazy_record_patterns(v, plan, next_sym);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                optimize_lazy_record_patterns(b, plan, next_sym);
+                for (_, v) in fs {
+                    optimize_lazy_record_patterns(v, plan, next_sym);
+                }
+            }
+            Base::Field(r, _)
+            | Base::UnaryOp(_, r)
+            | Base::TypeAscribe(r, _)
+            | Base::Raise(r)
+            | Base::Warn(r)
+            | Base::Defer(r)
+            | Base::Module(r, _)
+            | Base::Assign(_, r)
+            | Base::DeclareMut(_, r)
+            | Base::MutAssign(_, r) => {
+                optimize_lazy_record_patterns(r, plan, next_sym);
+            }
+            Base::TypeUse(tu) => {
+                optimize_lazy_record_patterns(&mut tu.0, plan, next_sym);
+            }
+            Base::Call(f, a) | Base::BinOp(_, f, a) => {
+                optimize_lazy_record_patterns(f, plan, next_sym);
+                optimize_lazy_record_patterns(a, plan, next_sym);
+            }
+            Base::If(c, t, e) => {
+                optimize_lazy_record_patterns(c, plan, next_sym);
+                optimize_lazy_record_patterns(t, plan, next_sym);
+                optimize_lazy_record_patterns(e, plan, next_sym);
+            }
+            Base::Match(scrut, arms) => {
+                optimize_lazy_record_patterns(scrut, plan, next_sym);
+                for arm in arms {
+                    optimize_record_pat_in_place(
+                        &mut arm.pattern,
+                        false,
+                        false,
+                        arm.guard.as_mut(),
+                        &mut arm.body,
+                        plan,
+                        next_sym,
+                    );
+                    if let Some(g) = &mut arm.guard {
+                        optimize_lazy_record_patterns(g, plan, next_sym);
+                    }
+                    optimize_lazy_record_patterns(&mut arm.body, plan, next_sym);
+                }
+            }
+            Base::Restart { body, arms } => {
+                optimize_lazy_record_patterns(body, plan, next_sym);
+                for a in arms {
+                    optimize_lazy_record_patterns(&mut a.body, plan, next_sym);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                optimize_lazy_record_patterns(body, plan, next_sym);
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &mut a.kind {
+                        optimize_lazy_record_patterns(eff, plan, next_sym);
+                    }
+                    if let Some(g) = &mut a.guard {
+                        optimize_lazy_record_patterns(g, plan, next_sym);
+                    }
+                    optimize_lazy_record_patterns(&mut a.body, plan, next_sym);
+                }
+            }
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Impl(_) => {}
+        },
+    }
+}
+
+fn optimize_record_pat_in_place(
+    pat: &mut Spanned<Pattern<UniqueSymbol>>,
+    is_irrefutable_context: bool,
+    allow_this_record: bool,
+    mut guard: Option<&mut Spanned<SST>>,
+    body: &mut Spanned<SST>,
+    plan: &mut TraitPlan,
+    next_sym: &mut usize,
+) {
+    let pat_span = pat.span.clone();
+    match &mut pat.item {
+        Pattern::Label(_, inner) => {
+            // Struct-variant ADT patterns lowered from `Ctor { ... }` are tagged
+            // in `struct_variant_ctors`: once `TryLabel`/`UnLabel` succeeds,
+            // every payload field of THIS variant's immediate record is statically
+            // guaranteed to exist. Deeper nested record subpatterns inherit only
+            // `is_irrefutable_context` so Castagna union discrimination inside a
+            // struct variant (e.g. `Wrap { item = Rec-A { a } }`) stays sound.
+            let inner_allow =
+                is_irrefutable_context || plan.struct_variant_ctors.contains(&pat_span.key());
+            optimize_record_pat_in_place(
+                inner,
+                is_irrefutable_context,
+                inner_allow,
+                guard,
+                body,
+                plan,
+                next_sym,
+            );
+        }
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+            optimize_record_pat_in_place(
+                inner,
+                is_irrefutable_context,
+                allow_this_record,
+                guard,
+                body,
+                plan,
+                next_sym,
+            );
+        }
+        Pattern::Tuple(xs) => {
+            for x in xs {
+                optimize_record_pat_in_place(
+                    x,
+                    is_irrefutable_context,
+                    is_irrefutable_context,
+                    guard.as_deref_mut(),
+                    body,
+                    plan,
+                    next_sym,
+                );
+            }
+        }
+        Pattern::List { head, rest } => {
+            for x in head {
+                optimize_record_pat_in_place(
+                    x,
+                    is_irrefutable_context,
+                    is_irrefutable_context,
+                    guard.as_deref_mut(),
+                    body,
+                    plan,
+                    next_sym,
+                );
+            }
+            if let Some(r) = rest {
+                optimize_record_pat_in_place(
+                    r,
+                    is_irrefutable_context,
+                    is_irrefutable_context,
+                    guard,
+                    body,
+                    plan,
+                    next_sym,
+                );
+            }
+        }
+        Pattern::Record { fields, .. } if allow_this_record && !fields.is_empty() => {
+            // First recurse into nested subpatterns (resetting `allow_this_record`
+            // back to `is_irrefutable_context` so nested record-union patterns stay
+            // fallible inside `match` arms).
+            for (_, sub) in fields.iter_mut() {
+                optimize_record_pat_in_place(
+                    sub,
+                    is_irrefutable_context,
+                    is_irrefutable_context,
+                    guard.as_deref_mut(),
+                    body,
+                    plan,
+                    next_sym,
+                );
+            }
+            // Collect candidate simple `Pattern::Symbol(sym)` fields without entry contracts.
+            let mut stats: HashMap<UniqueSymbol, SymUseStats> = HashMap::new();
+            for (_, sub) in fields.iter() {
+                if let Pattern::Symbol(sym) = sub.item {
+                    if !plan.contract_param_checks.contains_key(&sym) {
+                        stats.insert(sym, SymUseStats::default());
+                    }
+                }
+            }
+            if stats.is_empty() {
+                return;
+            }
+            if let Some(g) = guard.as_deref() {
+                analyze_sym_uses(g, false, &plan.field_slots, &mut stats);
+            }
+            analyze_sym_uses(body, false, &plan.field_slots, &mut stats);
+
+            let mut lazy_map: HashMap<UniqueSymbol, (String, Option<u16>)> = HashMap::new();
+            let mut seen_use_spans: HashSet<crate::common::SpanKey> = HashSet::new();
+            let mut dropped_any = false;
+            let orig_fields = core::mem::take(fields);
+            let mut remaining = Vec::with_capacity(orig_fields.len());
+            for (fname, sub) in orig_fields {
+                if let Pattern::Symbol(sym) = sub.item {
+                    if let Some(&st) = stats.get(&sym) {
+                        if !st.mutated && !st.in_closure {
+                            if st.reads == 0 {
+                                dropped_any = true;
+                                continue;
+                            }
+                            if st.reads == 1
+                                && !st.slot_collision
+                                && st.use_span_key.is_some_and(|k| seen_use_spans.insert(k))
+                            {
+                                let slot = plan.field_slots.get(&sub.span.key()).copied();
+                                lazy_map.insert(sym, (fname, slot));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                remaining.push((fname, sub));
+            }
+            if !dropped_any && lazy_map.is_empty() {
+                *fields = remaining;
+                return;
+            }
+            if lazy_map.is_empty() {
+                if remaining.is_empty() {
+                    pat.item = Pattern::Wildcard;
+                } else {
+                    *fields = remaining;
+                }
+                return;
+            }
+
+            let rec_sym = alloc_sym(next_sym);
+            if let Some(g) = guard {
+                substitute_lazy_fields(g, rec_sym, &lazy_map, &mut plan.field_slots);
+            }
+            substitute_lazy_fields(body, rec_sym, &lazy_map, &mut plan.field_slots);
+
+            if remaining.is_empty() {
+                pat.item = Pattern::Symbol(rec_sym);
+            } else {
+                let inner = Spanned::new(
+                    Pattern::Record {
+                        name: None,
+                        fields: remaining,
+                    },
+                    pat_span.clone(),
+                );
+                pat.item = Pattern::As(Spanned::new(rec_sym, pat_span), Box::new(inner));
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            // Even when this record itself is fallible (e.g. Castagna union),
+            // recurse into subpatterns so nested struct variants still optimize.
+            for (_, sub) in fields.iter_mut() {
+                optimize_record_pat_in_place(
+                    sub,
+                    is_irrefutable_context,
+                    is_irrefutable_context,
+                    guard.as_deref_mut(),
+                    body,
+                    plan,
+                    next_sym,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_pat_mutated(pat: &Pattern<UniqueSymbol>, stats: &mut HashMap<UniqueSymbol, SymUseStats>) {
+    match pat {
+        Pattern::Symbol(sym) => {
+            if let Some(st) = stats.get_mut(sym) {
+                st.mutated = true;
+            }
+        }
+        Pattern::Label(_, inner) | Pattern::Typed(inner, _) => mark_pat_mutated(&inner.item, stats),
+        Pattern::As(alias, inner) => {
+            if let Some(st) = stats.get_mut(&alias.item) {
+                st.mutated = true;
+            }
+            mark_pat_mutated(&inner.item, stats);
+        }
+        Pattern::Tuple(xs) => {
+            for x in xs {
+                mark_pat_mutated(&x.item, stats);
+            }
+        }
+        Pattern::List { head, rest } => {
+            for x in head {
+                mark_pat_mutated(&x.item, stats);
+            }
+            if let Some(r) = rest {
+                mark_pat_mutated(&r.item, stats);
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for (_, p) in fields {
+                mark_pat_mutated(&p.item, stats);
+            }
+        }
+        Pattern::Wildcard | Pattern::Lit(_) => {}
+    }
+}
+
+fn analyze_sym_uses(
+    sst: &Spanned<SST>,
+    in_closure: bool,
+    field_slots: &HashMap<crate::common::SpanKey, u16>,
+    stats: &mut HashMap<UniqueSymbol, SymUseStats>,
+) {
+    match &sst.item {
+        SST::ScopedLambda(sl) => analyze_sym_uses(&sl.body, true, field_slots, stats),
+        SST::ScopedDefer(sd) => analyze_sym_uses(&sd.body, true, field_slots, stats),
+        SST::ScopedModule(sm) => analyze_sym_uses(&sm.body, true, field_slots, stats),
+        SST::ScopedHandle(sh) => {
+            analyze_sym_uses(&sh.body, true, field_slots, stats);
+            for a in &sh.arms {
+                if let HandleArmMatch::Effect(eff) = &a.matcher {
+                    analyze_sym_uses(eff, in_closure, field_slots, stats);
+                }
+                if let Some(g) = &a.guard {
+                    analyze_sym_uses(g, true, field_slots, stats);
+                }
+                analyze_sym_uses(&a.body, true, field_slots, stats);
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            analyze_sym_uses(&sr.body, true, field_slots, stats);
+            for a in &sr.arms {
+                analyze_sym_uses(&a.body, true, field_slots, stats);
+            }
+        }
+        SST::Base(base) => match base {
+            Base::Symbol(sym) => {
+                if let Some(st) = stats.get_mut(sym) {
+                    st.reads += 1;
+                    if in_closure {
+                        st.in_closure = true;
+                    }
+                    let sk = sst.span.key();
+                    if field_slots.contains_key(&sk) {
+                        st.slot_collision = true;
+                    }
+                    st.use_span_key = Some(sk);
+                }
+            }
+            Base::Assign(p, rhs) | Base::MutAssign(p, rhs) | Base::DeclareMut(p, rhs) => {
+                mark_pat_mutated(&p.item, stats);
+                analyze_sym_uses(rhs, in_closure, field_slots, stats);
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    analyze_sym_uses(x, in_closure, field_slots, stats);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    analyze_sym_uses(v, in_closure, field_slots, stats);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                analyze_sym_uses(b, in_closure, field_slots, stats);
+                for (_, v) in fs {
+                    analyze_sym_uses(v, in_closure, field_slots, stats);
+                }
+            }
+            Base::Field(r, _)
+            | Base::UnaryOp(_, r)
+            | Base::TypeAscribe(r, _)
+            | Base::Raise(r)
+            | Base::Warn(r) => analyze_sym_uses(r, in_closure, field_slots, stats),
+            Base::Defer(r) | Base::Module(r, _) => analyze_sym_uses(r, true, field_slots, stats),
+            Base::TypeUse(tu) => analyze_sym_uses(&tu.0, in_closure, field_slots, stats),
+            Base::Call(f, a) | Base::BinOp(_, f, a) => {
+                analyze_sym_uses(f, in_closure, field_slots, stats);
+                analyze_sym_uses(a, in_closure, field_slots, stats);
+            }
+            Base::If(c, t, e) => {
+                analyze_sym_uses(c, in_closure, field_slots, stats);
+                analyze_sym_uses(t, in_closure, field_slots, stats);
+                analyze_sym_uses(e, in_closure, field_slots, stats);
+            }
+            Base::Match(s, arms) => {
+                analyze_sym_uses(s, in_closure, field_slots, stats);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        analyze_sym_uses(g, in_closure, field_slots, stats);
+                    }
+                    analyze_sym_uses(&a.body, in_closure, field_slots, stats);
+                }
+            }
+            Base::Restart { body, arms } => {
+                analyze_sym_uses(body, true, field_slots, stats);
+                for a in arms {
+                    analyze_sym_uses(&a.body, true, field_slots, stats);
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                analyze_sym_uses(body, true, field_slots, stats);
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &a.kind {
+                        analyze_sym_uses(eff, in_closure, field_slots, stats);
+                    }
+                    if let Some(g) = &a.guard {
+                        analyze_sym_uses(g, true, field_slots, stats);
+                    }
+                    analyze_sym_uses(&a.body, true, field_slots, stats);
+                }
+            }
+            Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Impl(_) => {}
+        },
+    }
+}
+
+fn substitute_lazy_fields(
+    sst: &mut Spanned<SST>,
+    rec_sym: UniqueSymbol,
+    lazy_map: &HashMap<UniqueSymbol, (String, Option<u16>)>,
+    field_slots: &mut HashMap<crate::common::SpanKey, u16>,
+) {
+    match &mut sst.item {
+        SST::ScopedLambda(_)
+        | SST::ScopedDefer(_)
+        | SST::ScopedModule(_) => {
+            // Lazy symbols were verified never to appear inside nested closures.
+        }
+        SST::ScopedHandle(sh) => {
+            for a in &mut sh.arms {
+                if let HandleArmMatch::Effect(eff) = &mut a.matcher {
+                    substitute_lazy_fields(eff, rec_sym, lazy_map, field_slots);
+                }
+            }
+        }
+        SST::ScopedRestart(_) => {}
+        SST::Base(base) => match base {
+            Base::Symbol(sym) => {
+                if let Some((fname, slot_opt)) = lazy_map.get(sym) {
+                    let use_span = sst.span.clone();
+                    if let Some(slot) = slot_opt {
+                        field_slots.entry(use_span.key()).or_insert(*slot);
+                    }
+                    let rec_expr = Spanned::new(SST::Base(Base::Symbol(rec_sym)), use_span.clone());
+                    sst.item = SST::Base(Base::field(rec_expr, fname.clone()));
+                }
+            }
+            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    substitute_lazy_fields(x, rec_sym, lazy_map, field_slots);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    substitute_lazy_fields(v, rec_sym, lazy_map, field_slots);
+                }
+            }
+            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                substitute_lazy_fields(b, rec_sym, lazy_map, field_slots);
+                for (_, v) in fs {
+                    substitute_lazy_fields(v, rec_sym, lazy_map, field_slots);
+                }
+            }
+            Base::Field(r, _)
+            | Base::UnaryOp(_, r)
+            | Base::TypeAscribe(r, _)
+            | Base::Raise(r)
+            | Base::Warn(r)
+            | Base::Assign(_, r)
+            | Base::DeclareMut(_, r)
+            | Base::MutAssign(_, r) => {
+                substitute_lazy_fields(r, rec_sym, lazy_map, field_slots);
+            }
+            Base::TypeUse(tu) => {
+                substitute_lazy_fields(&mut tu.0, rec_sym, lazy_map, field_slots);
+            }
+            Base::Call(f, a) | Base::BinOp(_, f, a) => {
+                substitute_lazy_fields(f, rec_sym, lazy_map, field_slots);
+                substitute_lazy_fields(a, rec_sym, lazy_map, field_slots);
+            }
+            Base::If(c, t, e) => {
+                substitute_lazy_fields(c, rec_sym, lazy_map, field_slots);
+                substitute_lazy_fields(t, rec_sym, lazy_map, field_slots);
+                substitute_lazy_fields(e, rec_sym, lazy_map, field_slots);
+            }
+            Base::Match(s, arms) => {
+                substitute_lazy_fields(s, rec_sym, lazy_map, field_slots);
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        substitute_lazy_fields(g, rec_sym, lazy_map, field_slots);
+                    }
+                    substitute_lazy_fields(&mut a.body, rec_sym, lazy_map, field_slots);
+                }
+            }
+            Base::Handle { arms, .. } => {
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &mut a.kind {
+                        substitute_lazy_fields(eff, rec_sym, lazy_map, field_slots);
+                    }
+                }
+            }
+            Base::Defer(_)
+            | Base::Module(_, _)
+            | Base::Restart { .. }
+            | Base::Wildcard
+            | Base::Lit(_)
+            | Base::Label(_, _)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Builtin(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeDecl(_)
+            | Base::Trait(_)
+            | Base::Impl(_) => {}
         },
     }
 }

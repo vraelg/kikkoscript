@@ -1098,13 +1098,30 @@ impl Compiler {
                 self.code_buf.push(IrOp::Del);
             }
             Pattern::Record { fields, .. } => {
-                for (name, sub_pattern) in fields {
-                    let key_index = self.intern_const(Data::string(name.clone()))?;
-                    self.code_buf.push(IrOp::Con(key_index));
-                    self.code_buf.push(IrOp::UnRecord);
-                    self.destructure(sub_pattern, redeclare)?;
+                let all_slotted = !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|(_, sub)| self.field_slots.contains_key(&sub.span.key()));
+                if all_slotted {
+                    let last_idx = fields.len() - 1;
+                    for (i, (name, sub_pattern)) in fields.iter().enumerate() {
+                        let slot = self.field_slots[&sub_pattern.span.key()];
+                        let key_index = self.intern_const(Data::string(name.clone()))?;
+                        if i < last_idx {
+                            self.code_buf.push(IrOp::Copy);
+                        }
+                        self.code_buf.push(IrOp::FieldAt(slot, key_index));
+                        self.destructure(sub_pattern, redeclare)?;
+                    }
+                } else {
+                    for (name, sub_pattern) in fields {
+                        let key_index = self.intern_const(Data::string(name.clone()))?;
+                        self.code_buf.push(IrOp::Con(key_index));
+                        self.code_buf.push(IrOp::UnRecord);
+                        self.destructure(sub_pattern, redeclare)?;
+                    }
+                    self.code_buf.push(IrOp::Del);
                 }
-                self.code_buf.push(IrOp::Del);
             }
             Pattern::Typed(inner, _) => self.destructure(inner, redeclare)?,
             Pattern::As(alias, inner) => {

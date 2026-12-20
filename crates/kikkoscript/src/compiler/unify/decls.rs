@@ -1714,7 +1714,7 @@ impl Unifier {
                 if self.scopes.ctor_to_adt.contains_key(name) {
                     return Err(Syntax::error(
                         &format!(
-                            "`{}` is a variant constructor, not a declared `record`; wrap record payloads in parentheses or match `{} info`",
+                            "Cannot use record update syntax `{{ ..base, ... }}` on ADT variant `{}`; match the variant and construct a new `{} {{ ... }}`",
                             name, name
                         ),
                         span,
@@ -1760,6 +1760,79 @@ impl Unifier {
             None => Vec::new(),
         };
         Ok((field_map, struct_ty, result_ty, checks))
+    }
+
+    /// Instantiates either a declared `record Name = { ... }` OR a struct-variant
+    /// ADT constructor (`type T = | Name { ... }`) for construction and pattern
+    /// destructuring, returning `(expected_fields, payload_struct_ty, result_ty, checks, is_struct_variant)`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn instantiate_record_or_struct_variant(
+        &mut self,
+        name: &str,
+        span: &Span,
+    ) -> Result<(BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>, bool), Syntax> {
+        if matches!(self.scopes.type_defs.get(name), Some(TypeDef::Record(_))) {
+            let (fields, struct_ty, result_ty, checks) = self.instantiate_record_def(name, span)?;
+            return Ok((fields, struct_ty, result_ty, checks, false));
+        }
+        if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(name, span)? {
+            if !is_nullary {
+                if let Ty::Record(row) = self.prune_ty(&payload_ty) {
+                    let (field_map, tail) = self.flatten_field_row(&row);
+                    if tail.is_none() {
+                        let checks = self
+                            .adt_ctor_payload_type_expr(name)
+                            .map(|te| self.contract_chain_for_portable_type_expr(&te, true))
+                            .unwrap_or_default();
+                        return Ok((field_map, payload_ty, adt_ty, checks, true));
+                    }
+                }
+            }
+            return Err(Syntax::error(
+                &format!(
+                    "Variant constructor `{}` does not have named record fields; use `{} x` instead of `{} {{ ... }}`",
+                    name, name, name
+                ),
+                span,
+            ));
+        }
+        if let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(name) {
+            if adt.is_opaque && adt.sealed {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot construct or pattern-match opaque type `{}` outside its defining module",
+                        adt.name
+                    ),
+                    span,
+                ));
+            }
+        }
+        Err(Syntax::error(
+            &format!(
+                "Unknown record type or struct variant `{}`; declare `record {} = {{ ... }}` or `type T = | {} {{ ... }}` first",
+                name, name, name
+            ),
+            span,
+        ))
+    }
+
+    /// Returns the set of ADT variant constructor names in the active lexical
+    /// scope (used by Maranget exhaustiveness to lower struct-variant record
+    /// patterns like `Circle { radius }` to `Label("Circle", Record(...))`).
+    pub(super) fn struct_variant_ctor_names(&self) -> HashSet<String> {
+        self.scopes
+            .ctor_to_adt
+            .keys()
+            .filter(|name| self.is_struct_variant_ctor(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns `true` when `name` refers to an ADT variant constructor (not a
+    /// `record` declaration) in the active lexical scope.
+    pub(super) fn is_struct_variant_ctor(&self, name: &str) -> bool {
+        !matches!(self.scopes.type_defs.get(name), Some(TypeDef::Record(_)))
+            && self.scopes.ctor_to_adt.contains_key(name)
     }
 
     /// Instantiates a declared ADT constructor with fresh type parameters,
