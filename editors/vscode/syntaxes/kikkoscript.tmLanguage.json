@@ -11,11 +11,13 @@
     { "include": "#strings" },
     { "include": "#regex" },
     { "include": "#numbers" },
+    { "include": "#tuple-projections" },
     { "include": "#keyword-atoms" },
     { "include": "#keywords" },
     { "include": "#booleans" },
     { "include": "#labels-and-types" },
     { "include": "#operators" },
+    { "include": "#builtins" },
     { "include": "#identifiers" }
   ],
   "repository": {
@@ -43,7 +45,7 @@
       "patterns": [
         {
           "name": "meta.grammar.rule.kikkoscript",
-          "begin": "\\b(?:(proto|multi)\\s+)?(token|rule|regex)((?::[a-zA-Z]+)*)\\s+([a-zA-Z_][a-zA-Z0-9_-]*)(?:(?:(:sym<)([^>]+)(>))|(?:(:sym\\(')((?:\\\\['\\\\]|[^'\\r\\n])+)('\\))))?(?:(\\()([ \\t]*\\$[a-zA-Z_][a-zA-Z0-9_-]*(?:[ \\t]*,[ \\t]*\\$[a-zA-Z_][a-zA-Z0-9_-]*)*[ \\t]*)(\\)))?\\s*(\\{)",
+          "begin": "\\b(?:(proto|multi)\\s+)?(token|rule|regex)((?::[a-zA-Z]+)*)\\s+([a-zA-Z_][a-zA-Z0-9_-]*)(?:(?:(:sym<)([^>\\r\\n]+)(>))|(?:(:sym\\(')((?:\\\\['\\\\]|[^'\\r\\n])+)('\\))))?(?:(\\()([ \\t]*\\$[a-zA-Z_][a-zA-Z0-9_-]*(?:[ \\t]*,[ \\t]*\\$[a-zA-Z_][a-zA-Z0-9_-]*)*[ \\t]*,?[ \\t]*)(\\)))?\\s*(\\{)",
           "beginCaptures": {
             "1": { "name": "keyword.declaration.kikkoscript" },
             "2": { "name": "keyword.declaration.kikkoscript" },
@@ -67,6 +69,19 @@
           "patterns": [
             { "include": "#grammar-body" }
           ]
+        },
+        {
+          "name": "meta.actions.rule.kikkoscript",
+          "match": "^[ \\t]*([a-zA-Z_][a-zA-Z0-9_-]*)(?:(?:(:sym<)([^>\\r\\n]+)(>))|(?:(:sym\\(')((?:\\\\['\\\\]|[^'\\r\\n])+)('\\))))(?=\\s*=(?![=>]))",
+          "captures": {
+            "1": { "name": "entity.name.function.actions.kikkoscript" },
+            "2": { "name": "constant.other.symbol.kikkoscript" },
+            "3": { "name": "string.unquoted.sym.kikkoscript" },
+            "4": { "name": "constant.other.symbol.kikkoscript" },
+            "5": { "name": "constant.other.symbol.kikkoscript" },
+            "6": { "name": "string.quoted.single.sym.kikkoscript" },
+            "7": { "name": "constant.other.symbol.kikkoscript" }
+          }
         }
       ]
     },
@@ -75,7 +90,7 @@
         { "name": "constant.character.escape.kikkoscript", "match": "\\\\." },
         { "name": "string.quoted.single.regexp.kikkoscript", "match": "'(?:\\\\.|[^'\\\\])*'" },
         { "name": "string.quoted.double.regexp.kikkoscript", "match": "\"(?:\\\\.|[^\"\\\\])*\"" },
-        { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[[^\\]]*\\]>" },
+        { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[(?:\\\\.|[^\\]\\\\])*\\]>" },
         { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";.*$" },
         { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%|<<|>>)" },
         {
@@ -157,9 +172,9 @@
             { "name": "constant.character.escape.kikkoscript", "match": "\\\\." },
             { "name": "string.quoted.single.regexp.kikkoscript", "match": "'(?:\\\\.|[^'\\\\])*'" },
             { "name": "string.quoted.double.regexp.kikkoscript", "match": "\"(?:\\\\.|[^\"\\\\])*\"" },
-            { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[[^\\]]*\\]>" },
+            { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[(?:\\\\.|[^\\]\\\\])*\\]>" },
             { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";[^\\n/]*" },
-            { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%)" }
+            { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%|<<|>>)" }
           ]
         }
       ]
@@ -196,35 +211,55 @@
         }
       ]
     },
-    "keyword-atoms": {
-      "patterns": [
-        {
-          "name": "constant.other.symbol.kikkoscript",
-          "match": "(?<!:):[a-zA-Z_][a-zA-Z0-9_.-]*(?:/[a-zA-Z_][a-zA-Z0-9_-]*)?"
-        }
-      ]
-    },
     "numbers": {
       "patterns": [
         {
           "name": "constant.numeric.hex.kikkoscript",
-          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+          "match": "\\b0x[0-9a-fA-F_]*[0-9a-fA-F][0-9a-fA-F_]*\\b"
         },
         {
           "name": "constant.numeric.binary.kikkoscript",
-          "match": "\\b0[bB][01_]+\\b"
+          "match": "\\b0b[01_]*[01][01_]*\\b"
         },
         {
           "name": "constant.numeric.octal.kikkoscript",
-          "match": "\\b0[oO][0-7_]+\\b"
+          "match": "\\b0o[0-7_]*[0-7][0-7_]*\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.kikkoscript",
+          "match": "\\b0d[0-9_]*[0-9][0-9_]*\\b"
         },
         {
           "name": "constant.numeric.float.kikkoscript",
-          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[eE][+-]?[0-9][0-9_]*)\\b"
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]*[0-9][0-9_]*)?|[eE][+-]?[0-9_]*[0-9][0-9_]*)\\b"
         },
         {
           "name": "constant.numeric.integer.kikkoscript",
           "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "tuple-projections": {
+      "patterns": [
+        {
+          "name": "variable.other.property.tuple-index.kikkoscript",
+          "match": "(?<!\\.)(?:\\.[0-9]+)+\\b"
+        }
+      ]
+    },
+    "keyword-atoms": {
+      "patterns": [
+        {
+          "name": "constant.other.condition.kikkoscript",
+          "match": "(?<!:):std/(?:supervisor-intensity-exceeded|grammar-left-recursion|invalid-utf8-boundary|arithmetic-overflow|index-out-of-bounds|assertion-failed|contract-failed|length-mismatch|invalid-length|scope-deadlock|task-cancelled|grammar-error|invalid-float|invalid-range|missing-field|scope-aborted|invalid-byte|queue-closed|unwrap-none|empty-list|match-fail|race-empty|unwrap-err|zero-div)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "constant.other.restart.kikkoscript",
+          "match": "(?<!:):(?:use-value|continue|skip)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "constant.other.symbol.kikkoscript",
+          "match": "(?<!:):[a-zA-Z_][a-zA-Z0-9_.-]*(?:/[a-zA-Z_][a-zA-Z0-9_-]*)?"
         }
       ]
     },
@@ -243,6 +278,10 @@
           "match": "(?<![A-Za-z0-9_-])(?:mod|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|actions|proto|multi|token|rule|regex|macro|quote|mut)(?![A-Za-z0-9_-])"
         },
         {
+          "name": "keyword.operator.type.kikkoscript",
+          "match": "(?<![A-Za-z0-9_-])has(?=\\s*\\{)"
+        },
+        {
           "name": "keyword.operator.logical.kikkoscript",
           "match": "(?<![A-Za-z0-9_-])(?:and|or|not)(?![A-Za-z0-9_-])"
         }
@@ -258,7 +297,15 @@
     },
     "operators": {
       "name": "keyword.operator.kikkoscript",
-      "match": "(?:\\|\\?>|\\|>|->|=>|:=|==|!=|<=|>=|\\+\\+|\\*\\*|~~|\\.\\.|::|[+\\-*/%&|^~<>:=])"
+      "match": "(?:\\|\\?>|\\|>|->|=>|:=|==|!=|<=|>=|\\+\\+|\\*\\*|~~|\\.\\.\\$|\\$\\$|\\.\\.|::|[+\\-*/%&|^~<>:=$])"
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.kikkoscript",
+          "match": "(?<![A-Za-z0-9_.-])(?:grammar-parse-spans-opts|json-stringify-pretty|grammar-parse-result|grammar-parse-spans|ii-stringify-pretty|str-from-codepoints|bytes-write-u32-be|bytes-write-u64-be|grammar-parse-opts|grammar-parse-tree|regex-replace-with|str-byte-slice-opt|str-grapheme-slice|bytes-read-u32-be|bytes-read-u64-be|str-display-width|collect-warnings|json-parse-exact|regex-match-from|str-grapheme-len|str-scalar-slice|bytes-from-list|ignore-warnings|map-select-keys|option-and-then|parse-int-radix|result-and-then|str-grapheme-at|str-starts-with|strict-warnings|bytes-from-hex|bytes-from-str|enumerate-from|json-stringify|regex-find-all|regex-match-at|str-byte-slice|str-codepoints|str-scalar-len|str-scrub-ansi|str-trim-start|assert-raises|bytes-to-list|f64-from-list|grammar-parse|grammar-trace|option-unwrap|partition-all|record-to-map|regex-compile|regex-replace|set-intersect|set-is-subset|str-canon-cmp|str-ends-with|str-fold-case|str-graphemes|try-condition|u64-to-string|bytes-to-hex|bytes-to-str|float-to-int|ii-stringify|int-to-float|is-f64-array|keyword-name|list-reverse|list-sort-by|modify-state|rat-from-int|rat-to-float|record-merge|reduce-right|sha256-bytes|str-byte-len|str-canon-eq|str-contains|str-index-of|str-is-empty|str-to-bytes|str-trim-end|with-default|bytes-empty|bytes-slice|dissoc-keys|f64-to-list|frequencies|map-entries|parse-float|record-keys|regex-match|rename-keys|select-keys|set-to-list|str-compare|str-replace|str-reverse|str-scalars|then-handle|update-keys|update-vals|bytes-push|complement|constantly|deep-merge|div-euclid|int-to-hex|is-keyword|json-parse|keyword-ns|map-dissoc|map-filter|map-get-or|map-option|map-update|merge-with|record-has|rem-euclid|sha256-hex|str-concat|str-is-nfc|str-repeat|assert-eq|bytes-get|bytes-len|bytes-set|bytes-xor|enumerate|f64-scale|f64-slice|f64-zeros|get-state|ii-format|interpose|is-finite|is-record|is-string|list-sort|map-assoc|map-count|map-empty|map-merge|ok-unwrap|option-or|parse-int|parse-rat|partition|put-state|result-or|run-state|set-count|set-empty|set-inter|set-union|str-bytes|str-lines|str-lower|str-slice|str-split|str-upper|str-words|to-string|transpose|unwrap-or|update-in|assoc-in|distinct|f64-push|flat-map|group-by|identity|ii-parse|index-by|is-bytes|is-empty|is-float|is-regex|list-get|list-len|map-from|map-keys|map-vals|set-conj|set-diff|set-disj|set-from|str-join|str-nfkc|str-nfkd|str-trim|u64-rotl|u64-rotr|zip-with|bit-and|bit-not|bit-shl|bit-shr|bit-xor|compose|f64-add|f64-dot|f64-get|f64-len|f64-set|f64-sum|inspect|is-bool|is-even|is-list|is-none|is-some|is-unit|map-err|map-get|map-has|map-map|map-zip|product|rat-den|rat-num|reverse|set-has|str-len|str-nfc|str-nfd|u64-add|u64-div|u64-mul|u64-rem|u64-shr|u64-sub|assert|bit-or|concat|dedupe|dissoc|filter|get-in|is-err|is-inf|is-int|is-map|is-nan|is-odd|is-rat|is-set|map-ok|reduce|remove|str-at|u64-le|u64-lt|unwrap|clamp|count|first|floor|is-ok|ok-or|range|round|ceil|drop|find|flip|into|keep|rest|some|sqrt|take|zero|abs|add|all|any|cos|dec|exp|inc|map|max|min|mul|nth|one|rat|sin|sub|sum|tan|tap|zip|ln)(?![A-Za-z0-9_-])"
+        }
+      ]
     },
     "identifiers": {
       "name": "variable.other.kikkoscript",

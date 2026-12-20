@@ -35,6 +35,7 @@ struct CandidateBinding {
     file: String,
     range: TextRange,
     is_record_punning: bool,
+    is_module_level: bool,
 }
 
 
@@ -191,8 +192,10 @@ fn collect_used_symbols(node: &Spanned<SST>, used: &mut HashSet<UniqueSymbol>) {
             collect_used_symbols(&sl.body, used);
         }
         SST::ScopedModule(sm) => {
-            for (_, sym) in &sm.exports {
-                used.insert(*sym);
+            for (exp_name, sym) in &sm.exports {
+                if !exp_name.ends_with("#mh") {
+                    used.insert(*sym);
+                }
             }
             collect_used_symbols(&sm.body, used);
         }
@@ -254,6 +257,7 @@ fn record_pattern_candidates(
                 file: pat.span.source().path_display(),
                 range: span_to_text_range(&pat.span),
                 is_record_punning,
+                is_module_level: false,
             });
         }
         Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
@@ -281,6 +285,7 @@ fn record_pattern_candidates(
                             file: alias.span.source().path_display(),
                             range: span_to_text_range(&alias.span),
                             is_record_punning: false,
+                            is_module_level: false,
                         });
                     }
                 }
@@ -430,6 +435,7 @@ fn collect_candidate_bindings(
                 match scope_mode {
                     LintScope::TopScript | LintScope::OpenModBody => {}
                     LintScope::TopPubModule => {
+                        let before = out.len();
                         record_pattern_candidates(
                             pat,
                             None,
@@ -439,8 +445,26 @@ fn collect_candidate_bindings(
                             names,
                             out,
                         );
+                        for cand in &mut out[before..] {
+                            cand.is_module_level = true;
+                        }
                     }
-                    LintScope::PubModBody | LintScope::Local => {
+                    LintScope::PubModBody => {
+                        let before = out.len();
+                        record_pattern_candidates(
+                            pat,
+                            None,
+                            is_use,
+                            None,
+                            source_filter,
+                            names,
+                            out,
+                        );
+                        for cand in &mut out[before..] {
+                            cand.is_module_level = true;
+                        }
+                    }
+                    LintScope::Local => {
                         record_pattern_candidates(
                             pat,
                             None,
@@ -820,6 +844,7 @@ fn collect_candidate_bindings(
                                 file: node.span.source().path_display(),
                                 range: find_cap_ident_subrange(&node.span, cap_name),
                                 is_record_punning: false,
+                                is_module_level: false,
                             });
                         }
                     }
@@ -1215,6 +1240,7 @@ fn collect_defer_tco_warnings(
 fn collect_unused_binding_warnings_with_filter(
     sst: &Spanned<SST>,
     meta: &crate::compiler::HoistMeta,
+    macro_refs_by_file: &HashMap<String, HashSet<String>>,
     source_filter: &dyn Fn(&Span) -> bool,
 ) -> Vec<(String, DiagnosticInfo)> {
     let mut used: HashSet<UniqueSymbol> = HashSet::new();
@@ -1241,7 +1267,11 @@ fn collect_unused_binding_warnings_with_filter(
     let mut seen: HashSet<UniqueSymbol> = HashSet::new();
     let mut warnings = Vec::new();
     for cand in candidates {
-        if used.contains(&cand.sym) || !seen.insert(cand.sym) {
+        let suppressed_by_macro = cand.is_module_level
+            && macro_refs_by_file
+                .get(&cand.file)
+                .is_some_and(|refs| refs.contains(&cand.name));
+        if used.contains(&cand.sym) || suppressed_by_macro || !seen.insert(cand.sym) {
             continue;
         }
         let hint = if cand.is_record_punning {
@@ -1277,12 +1307,33 @@ pub(super) fn collect_unused_binding_warnings_for_source(
     sst: &Spanned<SST>,
     user_source: &Arc<Source>,
     meta: &crate::compiler::HoistMeta,
+    macro_referenced_names: &HashSet<String>,
 ) -> Vec<DiagnosticInfo> {
+    let mut macro_refs_by_file = HashMap::new();
+    if !macro_referenced_names.is_empty() {
+        macro_refs_by_file.insert(user_source.path_display(), macro_referenced_names.clone());
+    }
     let filter = |span: &Span| is_user_span(span, user_source);
-    collect_unused_binding_warnings_with_filter(sst, meta, &filter)
+    collect_unused_binding_warnings_with_filter(sst, meta, &macro_refs_by_file, &filter)
         .into_iter()
         .map(|(_, diag)| diag)
         .collect()
+}
+
+fn collect_module_macro_refs(module: &Module, out: &mut HashMap<String, HashSet<String>>) {
+    let src = module.source();
+    let path = src.path_display();
+    if let Ok(toks) = crate::compiler::Lexer::lex(Arc::clone(src)) {
+        if let Ok(tree) = crate::compiler::Reader::read(toks) {
+            let refs = super::symbols::collect_macro_body_referenced_idents(&tree);
+            if !refs.is_empty() {
+                out.entry(path).or_default().extend(refs);
+            }
+        }
+    }
+    for child in module.children() {
+        collect_module_macro_refs(child, out);
+    }
 }
 
 /// Runs the unused lexical binding linter across an entire multi-file
@@ -1305,5 +1356,7 @@ pub fn lint_module_with_prelude(module: &Module) -> Vec<(String, DiagnosticInfo)
         let path = span.source().path_display();
         path != "<prelude>" && !is_std_source_path(&path)
     };
-    collect_unused_binding_warnings_with_filter(&sst, &meta, &filter)
+    let mut macro_refs_by_file = HashMap::new();
+    collect_module_macro_refs(module, &mut macro_refs_by_file);
+    collect_unused_binding_warnings_with_filter(&sst, &meta, &macro_refs_by_file, &filter)
 }

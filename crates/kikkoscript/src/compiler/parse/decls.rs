@@ -1140,7 +1140,7 @@ impl Parser {
                     ast_call(
                         ast_call(
                             ast_sym(sym_parse, &sp),
-                            ast_sym(sym_grammar, &sp),
+                            ast_sym(sym_grammar, &grammar_span),
                             &sp,
                         ),
                         ast_str(rname, &sp),

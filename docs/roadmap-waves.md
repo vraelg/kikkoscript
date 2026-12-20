@@ -127,12 +127,12 @@ Every wave loops `Implement -> Test -> Adversarial Audit -> Fix` until **all 6 g
 Because 36 commits (`6172387..8703483`) landed major syntax, type-system, bytecode, Unicode, and runtime changes after Cycle 1, run a bounded Cycle 2 lockstep and verification pass before freezing `Edition 2026`.
 
 ### Wave 8b — Post-DWIM Editor Grammars, `kk lsp`, `kk doc`, `kk fmt` & Docs Lockstep
-- [ ] **Editor grammars (`editors/tree-sitter-kikkoscript/` & `editors/vscode/`)**:
-  - Sync `grammar.js` (re-verified via `tree-sitter generate` + `tree-sitter parse` corpus) and `kikkoscript.tmLanguage.json` for everything landed since `b25fbe3`: `record` / `opaque record` / struct-variant ADT braces, `has .field` constraint syntax, `t.0` / `.0` tuple projections, `1_000_000` numeric underscores, `[a, ..]` unnamed rest, `impl` equation syntax, `end`/`do` punning, and new prelude/builtin vocabulary (`list-get`, `div-euclid`, `rem-euclid`, `is-nan`, `is-inf`, `is-finite`, `str-byte-slice-opt`, `result-or`, `ok-or`, `map-err`, `:std/invalid-utf8-boundary`).
-- [ ] **`kk lsp`, `kk doc` & `kk fmt --check` verification**:
-  - Verify LSP hover/completion/semantic-tokens/rename on `HasFields` (`has .field`), nominal `record`s, struct-variant ADTs, `actions Name for Grammar`, tuple `.0` projections, and private `<name>#mh` macro helpers (ensuring zero `<name>#mh` leaks).
-  - Run `kk fmt` on `crates/kikkoscript/src/std_grammar.kk` and verify `kk fmt --check` is 100% green across all 19 stdlib `.kk` files and all 7 `examples/*.kk`.
-  - Refresh `docs/stability.md`, `docs/reference.md`, `docs/embedding-rust.md`, `ARCHITECTURE.md`, and `docs/benchmarks.md` to reflect `KkBytes` (`16 B`), `KkStr` `is_flat_ascii`, portable Core `.kkb` ISA (including `EnterDeferScope`, `ExitDeferScope`, `IsRecord`, `TakeCap`), `HasFields`, Unicode 17.0 UAX #15, `actions` blocks, and current benchmark baselines.
+- [x] **Editor grammars (`editors/tree-sitter-kikkoscript/` & `editors/vscode/`)**:
+  - Sync `grammar.js` (re-verified via `tree-sitter generate` + `tree-sitter parse` corpus) and `kikkoscript.tmLanguage.json` for everything landed since `b25fbe3`: `record` / `opaque record` / struct-variant ADT braces, `r has { field :: T }` constraint syntax, `t.0` / `.0` tuple projections, `1_000_000` numeric underscores, `[a, ..]` unnamed rest, `impl` equation syntax, `end`/`do` punning, and full prelude/builtin/condition vocabulary (`list-get`, `div-euclid`, `rem-euclid`, `is-nan`, `is-inf`, `is-finite`, `str-byte-slice-opt`, `result-or`, `ok-or`, `map-err`, `:std/invalid-utf8-boundary`, `:std/race-empty`, `:std/supervisor-intensity-exceeded`).
+- [x] **`kk lsp`, `kk doc` & `kk fmt --check` verification**:
+  - Verified LSP hover/completion/semantic-tokens/rename and `kk doc` on `HasFields`, nominal `record`s, struct-variant ADTs, `actions Name for Grammar`, tuple `.0` projections, `std.*` top-level effects, and private `<name>#mh` macro helpers (zero `<name>#mh` / sibling-private leaks, covered by 9 permanent tests in `crates/kikkoscript-cli/tests/integration/wave8b_lsp_doc_lockstep.rs`).
+  - Formatted `crates/kikkoscript/src/std_grammar.kk` and verified `kk fmt --check` is 100% green across all 19 stdlib `.kk` files and all 7 `examples/*.kk` (26/26).
+  - Refreshed `docs/stability.md`, `docs/reference.md`, `docs/embedding-rust.md`, `ARCHITECTURE.md`, and `docs/benchmarks.md` (with live measured `vm_bench` baselines) and passed independent adversarial verification (`VERDICT: PASS (0C/0H/0M/0L)`).
 
 ### Wave 9b — Post-DWIM Fuzz Corpus Refresh, Differential Soak & Adversarial Re-Audit
 - [ ] **Fuzz corpus refresh & differential soak across all 10 `fuzz/fuzz_targets/`**:
@@ -187,8 +187,8 @@ Execute remaining waves either interactively in single-wave `/compact`-separated
    - [x] Batch P1: Milestone 10a (`6172387`..`612fd98` — Helix grammar readiness, `IncrementalHighlighter`, Raku S05 parity)
    - [x] Batch P2: Milestone 10b (`c204abd`..`67b6d99` — Portable Core `.kkb` ISA, typed `actions`, Unicode 17.0 UAX #15, grapheme-first strings, struct-variant ADTs)
    - [x] Batch P3: Milestone 10c (`fdfeabb`, `bf7266e`..`8703483` — 5-batch Rustacean DWIM & Principle-of-Least-Surprise remediation sweep)
-4. **Next — Group B Cycle 2 (Batches 9–10, Waves 8b & 9b)**:
-   - [ ] Batch 9: Wave 8b (Post-DWIM editor grammars, `kk lsp`, `kk doc`, `kk fmt --check`, and `docs/stability.md` / `ARCHITECTURE.md` / `docs/benchmarks.md` lockstep)
+4. **Active — Group B Cycle 2 (Batches 9–10, Waves 8b & 9b)**:
+   - [x] Batch 9: Wave 8b (Post-DWIM editor grammars, `kk lsp`, `kk doc`, `kk fmt --check`, and `docs/stability.md` / `ARCHITECTURE.md` / `docs/benchmarks.md` lockstep)
    - [ ] Batch 10: Wave 9b (Post-DWIM 10-target fuzz corpus refresh, differential soak, and dual Security & Rust Critic re-audit of `6172387..HEAD`)
 5. **Next — Group C (Batches 11–13, Waves 11 & 12)**:
    - [ ] Batch 11: Wave 11 `/grill-me` opt-in gate (and execution of any opted-in pre-`v1.0` item such as `|` or-patterns)

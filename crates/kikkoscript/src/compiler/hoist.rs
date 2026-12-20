@@ -89,9 +89,11 @@ pub struct HoistMeta {
     pub pub_use_import_syms: HashSet<UniqueSymbol>,
     /// `true` if the root document declared any `@pub` or `@pub use` directive.
     pub root_has_pub: bool,
-    /// Local binding names exported by root-level `@pub` / `@pub use` directives.
+    /// Local binding names exported by root-level `@pub` / `@pub use` directives
+    /// (excluding internal `<name>#mh` macro helper slots).
     pub root_pub_locals: HashSet<String>,
-    /// Source-spanned `(local, exported)` entries from root-level `@pub { ... }` directives.
+    /// Source-spanned `(local, exported)` entries from root-level `@pub { ... }` directives
+    /// (excluding internal `<name>#mh` macro helper slots).
     pub root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)>,
 }
 
@@ -305,12 +307,14 @@ impl Hoister {
                     symbol_names.insert(unique, name.clone());
                 }
             }
-            let mut root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)> =
-                root_pub.pub_entries;
-            let mut root_pub_locals: HashSet<String> = root_pub_entry_spans
-                .iter()
-                .map(|(local, _)| local.item.clone())
-                .collect();
+            let mut root_pub_entry_spans: Vec<(Spanned<String>, Spanned<String>)> = Vec::new();
+            let mut root_pub_locals: HashSet<String> = HashSet::new();
+            for (local, exported) in root_pub.pub_entries {
+                if !exported.item.ends_with("#mh") {
+                    root_pub_locals.insert(local.item.clone());
+                    root_pub_entry_spans.push((local, exported));
+                }
+            }
             let root_has_pub = root_pub.has_pub || hoister.wrapper_root_has_pub;
             if hoister.wrapper_root_has_pub {
                 root_pub_locals.extend(hoister.wrapper_root_pub_locals);
@@ -2353,8 +2357,10 @@ impl Hoister {
                 self.validate_module_pub_entries(&scope, &ctx)?;
                 self.wrapper_root_has_pub = true;
                 for (local, exported) in ctx.pub_entries {
-                    self.wrapper_root_pub_locals.insert(local.item.clone());
-                    self.wrapper_root_pub_entries.push((local, exported));
+                    if !exported.item.ends_with("#mh") {
+                        self.wrapper_root_pub_locals.insert(local.item.clone());
+                        self.wrapper_root_pub_entries.push((local, exported));
+                    }
                 }
             }
         }

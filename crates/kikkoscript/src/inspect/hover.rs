@@ -46,7 +46,23 @@ fn push_symbol_hover(
     if !is_user_span(span, user_source) {
         return;
     }
-    let name = names.get(&sym).map(String::as_str).unwrap_or("_");
+    let raw_name = names.get(&sym).map(String::as_str).unwrap_or("_");
+    let display_name: &str = if raw_name.starts_with("__kikko_act_fn_") {
+        user_source
+            .contents
+            .get(span.start()..span.end())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !super::docs::is_synthetic_field_name(s))
+            .unwrap_or("")
+    } else if super::docs::is_synthetic_sym_name(raw_name) {
+        return;
+    } else {
+        raw_name
+    };
+    if display_name.is_empty() {
+        return;
+    }
+    let name = display_name;
     let doc = index.sym_docs.get(&sym).map(String::as_str);
     let detail = if let Some(scheme) = schemes.get(&sym) {
         if scheme.ty_vars.is_empty() && scheme.trait_bounds.is_empty() {
@@ -86,7 +102,7 @@ fn push_symbol_ref_occurrence(
     let Some(name) = names.get(&sym) else {
         return;
     };
-    if name.starts_with("__") || name.contains('#') {
+    if super::docs::is_synthetic_sym_name(name) {
         return;
     }
     let kind = sym_kind_for(sym, schemes, index);
@@ -468,6 +484,34 @@ fn collect_pattern_hovers(
                             role: OccurrenceRole::Reference,
                             kind,
                             is_exported: is_exp,
+                            is_builtin: false,
+                            target_path: target_path.clone(),
+                            target_range: Some(*target),
+                        });
+                    } else if let Some((target, target_path, summary, doc)) =
+                        index.ctor_defs.get(rn)
+                    {
+                        let origin = find_ident_subrange(&pat.span, rn);
+                        definitions.push(DefinitionLink {
+                            origin,
+                            target: *target,
+                            target_path: target_path.clone(),
+                        });
+                        hovers.push(HoverEntry {
+                            range: origin,
+                            contents: format_sig_hover(rn, summary, doc.as_deref()),
+                        });
+                        occurrences.push(SymbolOccurrence {
+                            key: index.anchored_key(
+                                target_path.as_deref(),
+                                *target,
+                                SymbolKindTag::Constructor,
+                            ),
+                            name: rn.clone(),
+                            range: origin,
+                            role: OccurrenceRole::Reference,
+                            kind: SymbolKindTag::Constructor,
+                            is_exported: true,
                             is_builtin: false,
                             target_path: target_path.clone(),
                             target_range: Some(*target),
@@ -958,6 +1002,36 @@ pub(super) fn collect_hovers_and_refs(
                             target_path: target_path.clone(),
                             target_range: Some(*target),
                         });
+                    } else if let Some((target, target_path, summary, doc)) =
+                        index.ctor_defs.get(rec_name)
+                    {
+                        let range = find_ident_subrange(&node.span, rec_name);
+                        hovers.push(HoverEntry {
+                            range,
+                            contents: format_sig_hover(rec_name, summary, doc.as_deref()),
+                        });
+                        if target_path.is_some() || range != *target {
+                            definitions.push(DefinitionLink {
+                                origin: range,
+                                target: *target,
+                                target_path: target_path.clone(),
+                            });
+                        }
+                        occurrences.push(SymbolOccurrence {
+                            key: index.anchored_key(
+                                target_path.as_deref(),
+                                *target,
+                                SymbolKindTag::Constructor,
+                            ),
+                            name: rec_name.clone(),
+                            range,
+                            role: OccurrenceRole::Reference,
+                            kind: SymbolKindTag::Constructor,
+                            is_exported: true,
+                            is_builtin: false,
+                            target_path: target_path.clone(),
+                            target_range: Some(*target),
+                        });
                     }
                 }
                 for (fname, v) in fs {
@@ -1074,6 +1148,36 @@ pub(super) fn collect_hovers_and_refs(
                             role: OccurrenceRole::Reference,
                             kind,
                             is_exported: is_exp,
+                            is_builtin: false,
+                            target_path: target_path.clone(),
+                            target_range: Some(*target),
+                        });
+                    } else if let Some((target, target_path, summary, doc)) =
+                        index.ctor_defs.get(rec_name)
+                    {
+                        let range = find_ident_subrange(&node.span, rec_name);
+                        hovers.push(HoverEntry {
+                            range,
+                            contents: format_sig_hover(rec_name, summary, doc.as_deref()),
+                        });
+                        if target_path.is_some() || range != *target {
+                            definitions.push(DefinitionLink {
+                                origin: range,
+                                target: *target,
+                                target_path: target_path.clone(),
+                            });
+                        }
+                        occurrences.push(SymbolOccurrence {
+                            key: index.anchored_key(
+                                target_path.as_deref(),
+                                *target,
+                                SymbolKindTag::Constructor,
+                            ),
+                            name: rec_name.clone(),
+                            range,
+                            role: OccurrenceRole::Reference,
+                            kind: SymbolKindTag::Constructor,
+                            is_exported: true,
                             is_builtin: false,
                             target_path: target_path.clone(),
                             target_range: Some(*target),
@@ -1234,10 +1338,17 @@ pub(super) fn collect_hovers_and_refs(
                                     ty,
                                 } => {
                                     let field_scheme = Scheme::mono(ty.clone());
+                                    let label = if !field.is_empty()
+                                        && field.bytes().all(|b| b.is_ascii_digit())
+                                    {
+                                        format!(".{}", field)
+                                    } else {
+                                        field.clone()
+                                    };
                                     hovers.push(HoverEntry {
                                         range: origin,
                                         contents: format_sig_hover(
-                                            field,
+                                            &label,
                                             &format_user_scheme(&field_scheme),
                                             None,
                                         ),

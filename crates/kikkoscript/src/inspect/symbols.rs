@@ -41,6 +41,14 @@ pub(super) struct DefIndex {
     pub(super) root_pub_aliased_only_locals: HashSet<String>,
     pub(super) sym_defs: HashMap<UniqueSymbol, TextRange>,
     pub(super) sym_def_paths: HashMap<UniqueSymbol, String>,
+    /// Module symbols belonging to sibling `.kk` files and their nested
+    /// submodules (indexed for cross-file resolution, never exposed directly
+    /// as top-level consumer completions or signatures).
+    pub(super) sibling_mod_syms: HashSet<UniqueSymbol>,
+    /// Top-level `std.*` symbols (such as algebraic effects `Write`, `Exit`,
+    /// `Read-File`, `Par-Map`, `Term-Enter-Raw`) injected into root scope from
+    /// `<std>` / `<std.*>` sources.
+    pub(super) std_top_level_syms: HashSet<UniqueSymbol>,
     pub(super) sym_rename_anchors: HashMap<UniqueSymbol, TextRange>,
     pub(super) sym_docs: HashMap<UniqueSymbol, String>,
     pub(super) sym_kinds: HashMap<UniqueSymbol, SymbolKindTag>,
@@ -207,6 +215,7 @@ pub(super) fn index_sibling_module_defs(
                 if let Some(mod_sym) = pattern_primary_sym(&pat.item) {
                     let mod_range = span_to_text_range(&Span::point(sib_src, 0));
                     index.sym_defs.entry(mod_sym).or_insert(mod_range);
+                    index.sibling_mod_syms.insert(mod_sym);
                     index
                         .sym_def_paths
                         .entry(mod_sym)
@@ -223,6 +232,9 @@ pub(super) fn index_sibling_module_defs(
                     }
 
                     for (export_name, sym) in &sm.exports {
+                        if export_name.ends_with("#mh") || export_name.starts_with("__") {
+                            continue;
+                        }
                         let (target, doc, kind) = body_idx
                             .value_spans
                             .get(sym)
@@ -371,6 +383,9 @@ pub(super) fn index_sibling_module_defs(
                     // (since `trait Name` binds a marker symbol `Name`) register as traits,
                     // including when aliased via `@pub { Inner-Tr as Public-Tr }`.
                     for (exp_name, sym) in &sm.exports {
+                        if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
+                            continue;
+                        }
                         let local_tname = names.get(sym).map(String::as_str).unwrap_or(exp_name);
                         if let Some((target, detail, doc)) = body_idx.trait_defs.get(local_tname) {
                             index.module_type_members.entry((mod_sym, exp_name.clone())).or_insert((
@@ -691,6 +706,175 @@ pub(super) fn extract_raw_macro_symbols(
         }
     }
     (symbols, defs)
+}
+
+/// Collects identifier names referenced inside `macro name = <params> -> <body>`
+/// bodies in `tree` before macro expansion strips them, skipping macro parameter
+/// patterns before `->` and unquoted `$param` splices so private module helpers
+/// used by macros are not falsely flagged as unused bindings without suppressing
+/// unrelated bindings that happen to share a macro parameter name.
+pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) -> HashSet<String> {
+    fn collect_param_names(t: &Spanned<TokenTree>, params: &mut HashSet<String>) {
+        match &t.item {
+            TokenTree::Iden(s) => {
+                params.insert(s.clone());
+            }
+            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                for line in lines {
+                    for tok in &line.item {
+                        collect_param_names(tok, params);
+                    }
+                }
+            }
+            TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                for x in xs {
+                    collect_param_names(x, params);
+                }
+            }
+            TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
+        }
+    }
+
+    fn collect_idents_in_slice(
+        slice: &[Spanned<TokenTree>],
+        params: &HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        let mut prev_is_unquote = false;
+        for tok in slice {
+            match &tok.item {
+                TokenTree::Op(op, _) if op == "$" || op == "$$" || op == "..$" => {
+                    prev_is_unquote = true;
+                }
+                TokenTree::Iden(s) => {
+                    if !prev_is_unquote && !params.contains(s) {
+                        out.insert(s.clone());
+                    }
+                    prev_is_unquote = false;
+                }
+                TokenTree::Label(s) => {
+                    if !prev_is_unquote {
+                        out.insert(s.clone());
+                    }
+                    prev_is_unquote = false;
+                }
+                TokenTree::Block(lines)
+                | TokenTree::Brace(lines)
+                | TokenTree::NsBrace(_, lines) => {
+                    prev_is_unquote = false;
+                    for line in lines {
+                        collect_idents_in_slice(&line.item, params, out);
+                    }
+                }
+                TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                    prev_is_unquote = false;
+                    collect_idents_in_slice(xs, params, out);
+                }
+                TokenTree::Lit(_) | TokenTree::Op(_, _) => {
+                    prev_is_unquote = false;
+                }
+            }
+        }
+    }
+
+    fn collect_macro_rhs(rhs: &[Spanned<TokenTree>], out: &mut HashSet<String>) {
+        // Unwrap a parenthesized lambda form `macro m = ([x] -> body)`.
+        let effective = if rhs.len() == 1 {
+            if let TokenTree::Form(inner) = &rhs[0].item {
+                inner.as_slice()
+            } else {
+                rhs
+            }
+        } else {
+            rhs
+        };
+        if let Some(arrow_idx) = effective
+            .iter()
+            .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+        {
+            let mut params = HashSet::new();
+            for p in &effective[..arrow_idx] {
+                collect_param_names(p, &mut params);
+            }
+            collect_idents_in_slice(&effective[arrow_idx + 1..], &params, out);
+        } else {
+            let empty = HashSet::new();
+            collect_idents_in_slice(effective, &empty, out);
+        }
+    }
+
+    fn walk(t: &Spanned<TokenTree>, out: &mut HashSet<String>) {
+        match &t.item {
+            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                for line in lines {
+                    if line.item.len() >= 4
+                        && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
+                        && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
+                    {
+                        collect_macro_rhs(&line.item[3..], out);
+                    } else {
+                        for tok in &line.item {
+                            walk(tok, out);
+                        }
+                    }
+                }
+            }
+            TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                for x in xs {
+                    walk(x, out);
+                }
+            }
+            TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
+        }
+    }
+
+    let mut out = HashSet::new();
+    walk(tree, &mut out);
+    out
+}
+
+/// Extracts local names listed in top-level `@pub { ... }` directives from the
+/// pre-expansion [`TokenTree`] so public macros (which `Expander` strips from
+/// runtime `@pub` lists) preserve `is_public = true` in `kk doc` and `inspect`.
+pub(super) fn extract_raw_root_pub_locals(tree: &Spanned<TokenTree>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let TokenTree::Block(lines) = &tree.item else {
+        return out;
+    };
+    for line in lines {
+        let items = &line.item;
+        let brace_idx = if items.len() >= 3
+            && matches!(&items[0].item, TokenTree::Op(op, _) if op == "@")
+            && matches!(&items[1].item, TokenTree::Iden(kw) if kw == "pub")
+        {
+            Some(2)
+        } else if items.len() >= 2
+            && matches!(&items[0].item, TokenTree::Op(op, _) if op == "@pub")
+        {
+            Some(1)
+        } else {
+            None
+        };
+        let Some(bidx) = brace_idx else {
+            continue;
+        };
+        let TokenTree::Brace(entries) = &items[bidx].item else {
+            continue;
+        };
+        for entry_line in entries {
+            for slice in entry_line
+                .item
+                .split(|t| matches!(&t.item, TokenTree::Op(op, _) if op == ","))
+            {
+                if let Some(first) = slice.first() {
+                    if let TokenTree::Iden(name) | TokenTree::Label(name) = &first.item {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Scans `user_tree` before macro expansion for cross-module `use mod.{ mac }`,
@@ -1872,6 +2056,26 @@ pub(super) fn collect_defs_and_symbols(
                 }
             }
             Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                // Record top-level `std.*` symbols (such as `OpenTopLevel` rebinds for
+                // `Write`, `Exit`, `Read-File`, `Par-Map`, `Term-Enter-Raw`) without
+                // sweeping in `<prelude>` internals or `std = mod do ... end`.
+                if is_top_level
+                    && owner_mod.is_none()
+                    && matches!(base, Base::Assign(_, _))
+                    && !matches!(&rhs.item, SST::ScopedModule(_))
+                    && !is_user_span(&node.span, user_source)
+                    && is_std_source_path(&node.span.source().path_display())
+                {
+                    if let Some(sym) = pattern_primary_sym(&pat.item) {
+                        if names
+                            .get(&sym)
+                            .is_some_and(|n| n != "std" && !super::docs::is_synthetic_sym_name(n))
+                        {
+                            index.std_top_level_syms.insert(sym);
+                        }
+                    }
+                }
+
                 // `use mod.{ a, b }` lowers to `Assign(Record { ... }, Symbol(mod_sym))`.
                 // Link imported names directly to their definitions inside the module,
                 // recording `SymbolOccurrence`s for workspace rename and surfacing
@@ -2172,7 +2376,10 @@ pub(super) fn collect_defs_and_symbols(
                     );
                     if let Some(ref type_exports) = sm.type_exports {
                         let mut pub_locals: HashSet<&str> = HashSet::new();
-                        for (_, sym) in &sm.exports {
+                        for (exp_name, sym) in &sm.exports {
+                            if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
+                                continue;
+                            }
                             if let Some(local_name) = names.get(sym) {
                                 pub_locals.insert(local_name.as_str());
                             }
@@ -2430,6 +2637,13 @@ pub(super) fn collect_defs_and_symbols(
                 );
             }
             Base::Effect(sym, name) => {
+                if is_top_level
+                    && owner_mod.is_none()
+                    && !is_user_span(&node.span, user_source)
+                    && is_std_source_path(&node.span.source().path_display())
+                {
+                    index.std_top_level_syms.insert(*sym);
+                }
                 if is_user_span(&node.span, user_source) {
                     let range = span_to_text_range(&node.span);
                     let sel = find_ident_subrange(&node.span, name);

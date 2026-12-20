@@ -1795,6 +1795,8 @@ pub(crate) struct InspectPipelineOutput {
     pub env_schemes: HashMap<crate::construct::symbol::UniqueSymbol, crate::common::Scheme>,
     pub side_table: crate::compiler::unify::TypedSideTable,
     pub result: Result<InferredType, Syntax>,
+    pub prelude_iface: Option<Arc<ModuleInterface>>,
+    pub std_mods: Vec<(StdMod, Arc<CompiledModule>)>,
 }
 
 /// Inspects a [`Source`] that matches the exact compiled-in `prelude.kk` or
@@ -1836,6 +1838,8 @@ pub(crate) fn inspect_builtin_std_tree(
             env_schemes: out.env_schemes,
             side_table: out.side_table,
             result: out.result,
+            prelude_iface: None,
+            std_mods: Vec::new(),
         });
     };
 
@@ -1903,12 +1907,15 @@ pub(crate) fn inspect_builtin_std_tree(
     let mut symbols = HashMap::new();
     let ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
     let out = inspect_unit_with_deps(ast, symbols, &deps)?;
+    drop(deps);
     Ok(InspectPipelineOutput {
         sst: out.sst,
         meta: out.meta,
         env_schemes: out.env_schemes,
         side_table: out.side_table,
         result: out.result,
+        prelude_iface: Some(prelude_iface),
+        std_mods: Vec::new(),
     })
 }
 
@@ -1944,12 +1951,15 @@ pub(crate) fn inspect_user_tree_with_prelude(
         &[],
     );
     let out = inspect_unit_with_deps(user_ast, symbols, &deps)?;
+    drop(deps);
     Ok(InspectPipelineOutput {
         sst: out.sst,
         meta: out.meta,
         env_schemes: out.env_schemes,
         side_table: out.side_table,
         result: out.result,
+        prelude_iface: Some(prelude_iface),
+        std_mods,
     })
 }
 

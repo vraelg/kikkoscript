@@ -46,8 +46,9 @@ use quickfix::compute_quick_fixes;
 use semantic::build_semantic_tokens;
 use signature::{compute_signature_params, extract_call_context_at};
 use symbols::{
-    collect_cross_module_macro_refs, collect_defs_and_symbols, collect_pub_decl_refs,
-    collect_raw_macro_refs, extract_raw_macro_symbols, index_sibling_module_defs, DefIndex,
+    collect_cross_module_macro_refs, collect_defs_and_symbols, collect_macro_body_referenced_idents,
+    collect_pub_decl_refs, collect_raw_macro_refs, extract_raw_macro_symbols,
+    extract_raw_root_pub_locals, index_sibling_module_defs, DefIndex,
 };
 
 /// 0-based UTF-16 line/column span paired with UTF-8 byte offsets, matching
@@ -428,6 +429,8 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
 
     // Collect `macro name = ...` symbols and call-site links before macro
     // expansion strips macro declarations from the AST.
+    let macro_referenced_names = collect_macro_body_referenced_idents(&user_tree);
+    let raw_root_pub_locals = extract_raw_root_pub_locals(&user_tree);
     let (macro_symbols, macro_defs) =
         extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
@@ -485,9 +488,13 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
 
     match &pipeline.result {
         Ok(inferred) => {
-            analysis.document_type = Some(inferred.to_string());
-            analysis.warnings =
-                collect_unused_binding_warnings_for_source(&pipeline.sst, &source, &pipeline.meta);
+            analysis.document_type = Some(docs::format_user_inferred(inferred));
+            analysis.warnings = collect_unused_binding_warnings_for_source(
+                &pipeline.sst,
+                &source,
+                &pipeline.meta,
+                &macro_referenced_names,
+            );
         }
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(err, &source);
@@ -536,7 +543,9 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
     if pipeline.meta.root_has_pub {
         for sym in &mut analysis.symbols {
-            sym.is_public = pipeline.meta.root_pub_locals.contains(&sym.name);
+            sym.is_public = pipeline.meta.root_pub_locals.contains(&sym.name)
+                || (sym.kind == DocumentSymbolKind::Macro
+                    && raw_root_pub_locals.contains(&sym.name));
         }
     }
 
@@ -556,11 +565,17 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
         &analysis.symbols,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
+        &index,
+        pipeline.prelude_iface.as_deref(),
+        &pipeline.std_mods,
     );
     analysis.signatures = build_signature_entries(
         &analysis.symbols,
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
+        &index,
+        pipeline.prelude_iface.as_deref(),
+        &pipeline.std_mods,
     );
 
     analysis
@@ -602,6 +617,8 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
 
     let self_path = source.path_display();
 
+    let macro_referenced_names = collect_macro_body_referenced_idents(&user_tree);
+    let raw_root_pub_locals = extract_raw_root_pub_locals(&user_tree);
     let (macro_symbols, macro_defs) =
         extract_raw_macro_symbols(&user_tree, &source, &doc_by_target_line);
     analysis.symbols.extend(macro_symbols);
@@ -710,8 +727,13 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
     let (result, env_schemes, side_table) = Unifier::check_for_inspect(&sst, &meta);
     match &result {
         Ok(inferred) => {
-            analysis.document_type = Some(inferred.to_string());
-            analysis.warnings = collect_unused_binding_warnings_for_source(&sst, &source, &meta);
+            analysis.document_type = Some(docs::format_user_inferred(inferred));
+            analysis.warnings = collect_unused_binding_warnings_for_source(
+                &sst,
+                &source,
+                &meta,
+                &macro_referenced_names,
+            );
         }
         Err(err) => {
             analysis.diagnostics = syntax_to_diagnostics(err, &source);
@@ -760,7 +782,9 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
         .sort_by_key(|s| (s.range.start_byte, s.selection_range.start_byte));
     if meta.root_has_pub {
         for sym in &mut analysis.symbols {
-            sym.is_public = meta.root_pub_locals.contains(&sym.name);
+            sym.is_public = meta.root_pub_locals.contains(&sym.name)
+                || (sym.kind == DocumentSymbolKind::Macro
+                    && raw_root_pub_locals.contains(&sym.name));
         }
     }
 
@@ -776,15 +800,22 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
     );
     analysis.semantic_tokens =
         build_semantic_tokens(&source, &raw_tokens, &analysis.occurrences);
+    let prelude_iface = crate::prelude::cached_prelude_interface();
     analysis.completions = build_completion_entries(
         &analysis.symbols,
         &meta.symbol_names,
         &env_schemes,
+        &index,
+        Some(prelude_iface.as_ref()),
+        &[],
     );
     analysis.signatures = build_signature_entries(
         &analysis.symbols,
         &meta.symbol_names,
         &env_schemes,
+        &index,
+        Some(prelude_iface.as_ref()),
+        &[],
     );
 
     analysis

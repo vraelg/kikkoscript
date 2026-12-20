@@ -53,7 +53,7 @@ pub enum Opcode {
     Mul = 22,
     /// Divide two numbers, raising `Zero-Div` condition on zero divisor.
     Div = 23,
-    /// Take the Euclidean remainder of two numbers, raising `Zero-Div` on zero divisor.
+    /// Take the truncating remainder of two numbers, raising `:std/zero-div` on zero divisor.
     Rem = 24,
     /// Raise a number to a power.
     Pow = 25,
@@ -227,9 +227,9 @@ impl Opcode {
     /// superinstruction synthesized at load/compile time rather than part of
     /// the normative portable Core `.kkb` wire ISA.
     ///
-    /// Note that `Opcode::Move`, `Opcode::TakeField`, and `Opcode::TakeFieldAt`
-    /// are semantic Vaporization FBIP ownership opcodes and belong to the
-    /// portable Core ISA.
+    /// Note that `Opcode::Move`, `Opcode::TakeField`, `Opcode::TakeFieldAt`,
+    /// and `Opcode::TakeCap` are semantic Vaporization FBIP ownership opcodes
+    /// and belong to the portable Core ISA.
     #[inline]
     pub const fn is_vm_superinstruction(self) -> bool {
         matches!(

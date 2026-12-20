@@ -729,7 +729,9 @@ impl LspServer {
                 occ.name
             ));
         }
-        validate_rename_identifier(new_name, occ.kind)?;
+        let expects_capitalized = occ.kind.expects_capitalized()
+            || occ.name.chars().next().is_some_and(char::is_uppercase);
+        validate_rename_identifier(new_name, expects_capitalized)?;
 
         let target_key = occ.key.clone();
         let old_name = occ.name.clone();
@@ -876,7 +878,7 @@ fn is_renameable_occurrence(occ: &SymbolOccurrence) -> bool {
     occ.range.start_byte < occ.range.end_byte
 }
 
-fn validate_rename_identifier(new_name: &str, kind: SymbolKindTag) -> Result<(), String> {
+fn validate_rename_identifier(new_name: &str, expects_capitalized: bool) -> Result<(), String> {
     if new_name.is_empty() || new_name.len() > 128 {
         return Err(format!("Invalid identifier `{}`", new_name));
     }
@@ -884,10 +886,10 @@ fn validate_rename_identifier(new_name: &str, kind: SymbolKindTag) -> Result<(),
     let Some(first) = chars.next() else {
         return Err("Identifier cannot be empty".to_string());
     };
-    if kind.expects_capitalized() {
+    if expects_capitalized {
         if !(first.is_alphabetic() && first.is_uppercase()) {
             return Err(format!(
-                "Type/trait/effect/constructor name `{}` must start with an uppercase letter",
+                "Capitalized symbol `{}` must start with an uppercase letter",
                 new_name
             ));
         }
@@ -977,7 +979,7 @@ fn is_reserved_rename_name(name: &str) -> bool {
             | "quote"
             | "syntax"
             | "grammar"
-            | "include"
+            | "actions"
             | "token"
             | "rule"
             | "regex"

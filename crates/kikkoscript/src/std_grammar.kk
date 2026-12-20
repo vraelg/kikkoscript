@@ -155,9 +155,9 @@ __grammar-typed-opt = red rule-name alias-opt kids -> do
         | [] -> Ok None
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k then
-                __grammar-typed-bind (red k) (v -> Ok (Some v))
-            else
-                go rest
+            __grammar-typed-bind (red k) (v -> Ok (Some v))
+        else
+            go rest
     end
     go kids
 end
@@ -167,9 +167,9 @@ __grammar-typed-many = red rule-name alias-opt kids -> do
         | [] -> Ok acc
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k then
-                __grammar-typed-bind (red k) (v -> go ([..acc, v], rest))
-            else
-                go (acc, rest)
+            __grammar-typed-bind (red k) (v -> go ([..acc, v], rest))
+        else
+            go (acc, rest)
     end
     go ([], kids)
 end

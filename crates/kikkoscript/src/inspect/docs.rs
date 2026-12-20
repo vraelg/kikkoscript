@@ -149,6 +149,18 @@ const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
         "Raised when calling `q.send` on a closed `std.concurrency.make-queue`.",
     ),
     (
+        ":std/race-empty",
+        CompletionKind::Condition,
+        ":std/race-empty (Cond-Msg { message :: String })",
+        "Raised by `std.concurrency.race-all` when invoked with an empty branch list.",
+    ),
+    (
+        ":std/supervisor-intensity-exceeded",
+        CompletionKind::Condition,
+        ":std/supervisor-intensity-exceeded (Cond-Msg { message :: String })",
+        "Raised by `std.supervisor.supervise-strict` when child restarts exceed the configured sliding-window intensity limit.",
+    ),
+    (
         ":use-value",
         CompletionKind::Restart,
         ":use-value replacement",
@@ -246,29 +258,99 @@ pub fn static_signature_entries() -> Vec<SignatureEntry> {
     out
 }
 
+pub(super) fn is_synthetic_field_name(name: &str) -> bool {
+    name.starts_with("__") || name.ends_with("#mh") || name.ends_with("#mod")
+}
+
+pub(super) fn is_synthetic_sym_name(name: &str) -> bool {
+    if is_synthetic_field_name(name) {
+        return true;
+    }
+    if let Some((_, suffix)) = name.rsplit_once("#m") {
+        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
 pub(super) fn strip_synthetic_fields(ty: &Ty) -> Ty {
     match ty {
         Ty::Record(row) => {
             let (fields, tail) = row.flatten();
             let cleaned: BTreeMap<String, Ty> = fields
                 .into_iter()
-                .filter(|(k, _)| !k.starts_with("__"))
+                .filter(|(k, _)| !is_synthetic_field_name(k))
                 .map(|(k, v)| (k, strip_synthetic_fields(&v)))
                 .collect();
             Ty::Record(FieldRow::from_fields(cleaned, tail))
         }
+        Ty::Variant(row) => {
+            let (fields, tail) = row.flatten();
+            let cleaned: BTreeMap<String, Ty> = fields
+                .into_iter()
+                .map(|(k, v)| (k, strip_synthetic_fields(&v)))
+                .collect();
+            Ty::Variant(FieldRow::from_fields(cleaned, tail))
+        }
+        Ty::Function { arg, ret, effect } => Ty::Function {
+            arg: Box::new(strip_synthetic_fields(arg)),
+            ret: Box::new(strip_synthetic_fields(ret)),
+            effect: effect.clone(),
+        },
+        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(strip_synthetic_fields).collect()),
+        Ty::List(inner) => Ty::List(Box::new(strip_synthetic_fields(inner))),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(strip_synthetic_fields(k)),
+            Box::new(strip_synthetic_fields(v)),
+        ),
+        Ty::Set(inner) => Ty::Set(Box::new(strip_synthetic_fields(inner))),
+        Ty::Named(name, args) => Ty::Named(
+            name.clone(),
+            args.iter().map(strip_synthetic_fields).collect(),
+        ),
+        Ty::Union(xs) => Ty::Union(xs.iter().map(strip_synthetic_fields).collect()),
+        Ty::Intersection(xs) => Ty::Intersection(xs.iter().map(strip_synthetic_fields).collect()),
+        Ty::Neg(inner) => Ty::Neg(Box::new(strip_synthetic_fields(inner))),
+        Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
+            tag: tag.clone(),
+            arg: Box::new(strip_synthetic_fields(arg)),
+            ret: Box::new(strip_synthetic_fields(ret)),
+        },
         other => other.clone(),
     }
 }
 
-pub(super) fn format_user_scheme(scheme: &Scheme) -> String {
-    if matches!(scheme.ty, Ty::Record(_)) {
-        let mut cleaned = scheme.clone();
-        cleaned.ty = strip_synthetic_fields(&scheme.ty);
-        cleaned.to_string()
-    } else {
-        scheme.to_string()
+fn clean_user_scheme(scheme: &Scheme) -> Scheme {
+    let mut cleaned = scheme.clone();
+    cleaned.ty = strip_synthetic_fields(&scheme.ty);
+    for (_, elem_ty) in &mut cleaned.homogeneous_rows {
+        *elem_ty = strip_synthetic_fields(elem_ty);
     }
+    for (_, rc) in &mut cleaned.record_constraints {
+        let filtered: BTreeMap<String, Ty> = rc
+            .fields
+            .iter()
+            .filter(|(k, _)| !is_synthetic_field_name(k))
+            .map(|(k, v)| (k.clone(), strip_synthetic_fields(v)))
+            .collect();
+        rc.fields = filtered;
+        if let Some(ref mut h) = rc.homogeneous {
+            *h = strip_synthetic_fields(h);
+        }
+    }
+    cleaned
+}
+
+pub(super) fn format_user_scheme(scheme: &Scheme) -> String {
+    clean_user_scheme(scheme).to_string()
+}
+
+pub(super) fn format_user_inferred(inferred: &crate::common::InferredType) -> String {
+    crate::common::InferredType {
+        scheme: clean_user_scheme(&inferred.scheme),
+        effects: inferred.effects.clone(),
+    }
+    .to_string()
 }
 
 pub(super) fn format_sig_hover(name: &str, detail: &str, doc: Option<&str>) -> String {
@@ -297,6 +379,12 @@ pub(super) fn build_completion_entries(
     doc_symbols: &[DocumentSymbolInfo],
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
+    index: &super::symbols::DefIndex,
+    prelude_iface: Option<&crate::compiler::interface::ModuleInterface>,
+    std_mods: &[(
+        crate::prelude::StdMod,
+        Arc<crate::compiler::interface::CompiledModule>,
+    )],
 ) -> Vec<CompletionEntry> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
@@ -322,11 +410,77 @@ pub(super) fn build_completion_entries(
         }
     }
 
-    // Prelude & in-scope inferred bindings.
+    // Active-document declared and `use`-imported types, traits, and constructors.
+    let mut active_types: Vec<(&String, &str, Option<&str>)> = index
+        .type_defs
+        .iter()
+        .filter(|(name, _)| !is_synthetic_sym_name(name))
+        .map(|(name, (_, _, detail, doc, _))| (name, detail.as_str(), doc.as_deref()))
+        .collect();
+    active_types.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, detail, doc) in active_types {
+        if seen.insert(name.clone()) {
+            out.push(CompletionEntry {
+                label: name.clone(),
+                kind: CompletionKind::Type,
+                detail: Some(detail.to_string()),
+                documentation: Some(format_sig_hover(name, detail, doc)),
+            });
+        }
+    }
+
+    let mut active_traits: Vec<(&String, &str, Option<&str>)> = index
+        .trait_defs
+        .iter()
+        .filter(|(name, _)| !is_synthetic_sym_name(name))
+        .map(|(name, (_, _, detail, doc))| (name, detail.as_str(), doc.as_deref()))
+        .collect();
+    active_traits.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, detail, doc) in active_traits {
+        if seen.insert(name.clone()) {
+            out.push(CompletionEntry {
+                label: name.clone(),
+                kind: CompletionKind::Type,
+                detail: Some(detail.to_string()),
+                documentation: Some(format_sig_hover(name, detail, doc)),
+            });
+        }
+    }
+
+    let mut active_ctors: Vec<(&String, &str, Option<&str>)> = index
+        .ctor_defs
+        .iter()
+        .filter(|(name, _)| !is_synthetic_sym_name(name))
+        .map(|(name, (_, _, detail, doc))| (name, detail.as_str(), doc.as_deref()))
+        .collect();
+    active_ctors.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, detail, doc) in active_ctors {
+        if seen.insert(name.clone()) {
+            let kind = if detail.contains("->") {
+                CompletionKind::Function
+            } else {
+                CompletionKind::Variable
+            };
+            out.push(CompletionEntry {
+                label: name.clone(),
+                kind,
+                detail: Some(detail.to_string()),
+                documentation: Some(format_sig_hover(name, detail, doc)),
+            });
+        }
+    }
+
+    // Active-document inferred bindings (defined or `use`-imported in this file,
+    // top-level `std.*` effects, and `std`, excluding sibling module symbols).
     let mut named_schemes: Vec<(&String, &Scheme)> = names
         .iter()
         .filter_map(|(id, name)| {
-            if name.starts_with("__") || name.contains('#') {
+            if is_synthetic_sym_name(name)
+                || index.sibling_mod_syms.contains(id)
+                || (!index.sym_defs.contains_key(id)
+                    && !index.std_top_level_syms.contains(id)
+                    && name != "std")
+            {
                 None
             } else {
                 schemes.get(id).map(|s| (name, s))
@@ -348,6 +502,55 @@ pub(super) fn build_completion_entries(
                 detail: Some(ty_str.clone()),
                 documentation: Some(format!("```kk\n{} :: {}\n```", name, ty_str)),
             });
+        }
+    }
+
+    // Top-level `std.*` effects/exports from already-loaded `std_mods` (ensures
+    // `Write`, `Exit`, `Read-File`, `Par-Map`, `Term-Enter-Raw`, etc. appear in
+    // single-file completions even before the user references them directly).
+    for (_, std_mod) in std_mods {
+        for (name, scheme) in &std_mod.interface.value_schemes {
+            if name == "std" || is_synthetic_sym_name(name) {
+                continue;
+            }
+            if seen.insert(name.clone()) {
+                let ty_str = format_user_scheme(scheme);
+                let kind = if ty_str.contains("->") {
+                    CompletionKind::Function
+                } else {
+                    CompletionKind::Variable
+                };
+                out.push(CompletionEntry {
+                    label: name.clone(),
+                    kind,
+                    detail: Some(ty_str.clone()),
+                    documentation: Some(format!("```kk\n{} :: {}\n```", name, ty_str)),
+                });
+            }
+        }
+    }
+
+    // Standard prelude exports from the already-compiled `PreludeSnapshot`
+    // interface (always available even when not yet referenced in the document).
+    if let Some(prelude_iface) = prelude_iface {
+        for (name, scheme) in &prelude_iface.value_schemes {
+            if is_synthetic_sym_name(name) {
+                continue;
+            }
+            if seen.insert(name.clone()) {
+                let ty_str = format_user_scheme(scheme);
+                let kind = if ty_str.contains("->") {
+                    CompletionKind::Function
+                } else {
+                    CompletionKind::Variable
+                };
+                out.push(CompletionEntry {
+                    label: name.clone(),
+                    kind,
+                    detail: Some(ty_str.clone()),
+                    documentation: Some(format!("```kk\n{} :: {}\n```", name, ty_str)),
+                });
+            }
         }
     }
 
@@ -375,7 +578,7 @@ fn push_symbol_signatures(
             let is_callable = matches!(
                 sym.kind,
                 DocumentSymbolKind::Function | DocumentSymbolKind::Effect
-            ) || detail.contains("->");
+            ) || (sym.kind != DocumentSymbolKind::Module && detail.contains("->"));
             if is_callable && seen.insert(full_name.clone()) {
                 out.push(SignatureEntry {
                     name: full_name.clone(),
@@ -399,20 +602,34 @@ pub(super) fn build_signature_entries(
     doc_symbols: &[DocumentSymbolInfo],
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
+    index: &super::symbols::DefIndex,
+    prelude_iface: Option<&crate::compiler::interface::ModuleInterface>,
+    std_mods: &[(
+        crate::prelude::StdMod,
+        Arc<crate::compiler::interface::CompiledModule>,
+    )],
 ) -> Vec<SignatureEntry> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
     push_symbol_signatures(None, doc_symbols, &mut seen, &mut out);
 
-    // Prelude & in-scope callable schemes.
+    // Active-document callable schemes (defined or `use`-imported in this file,
+    // plus top-level `std.*` effects, excluding sibling modules and record modules).
     let mut named_schemes: Vec<(&String, &Scheme)> = names
         .iter()
         .filter_map(|(id, name)| {
-            if name.starts_with("__") || name.contains('#') {
+            if is_synthetic_sym_name(name)
+                || index.sibling_mod_syms.contains(id)
+                || (!index.sym_defs.contains_key(id) && !index.std_top_level_syms.contains(id))
+                || index.sym_kinds.get(id) == Some(&super::SymbolKindTag::Module)
+            {
                 None
             } else {
-                schemes.get(id).map(|s| (name, s))
+                schemes
+                    .get(id)
+                    .filter(|s| !matches!(s.ty, Ty::Record(_)))
+                    .map(|s| (name, s))
             }
         })
         .collect();
@@ -425,6 +642,43 @@ pub(super) fn build_signature_entries(
                 signature: sig,
                 documentation: None,
             });
+        }
+    }
+
+    // Top-level callable `std.*` effects from already-loaded `std_mods`.
+    for (_, std_mod) in std_mods {
+        for (name, scheme) in &std_mod.interface.value_schemes {
+            if name == "std"
+                || is_synthetic_sym_name(name)
+                || matches!(scheme.ty, Ty::Record(_))
+            {
+                continue;
+            }
+            let sig = format_user_scheme(scheme);
+            if sig.contains("->") && seen.insert(name.clone()) {
+                out.push(SignatureEntry {
+                    name: name.clone(),
+                    signature: sig,
+                    documentation: None,
+                });
+            }
+        }
+    }
+
+    // Standard prelude callable signatures from the already-compiled `PreludeSnapshot`.
+    if let Some(prelude_iface) = prelude_iface {
+        for (name, scheme) in &prelude_iface.value_schemes {
+            if is_synthetic_sym_name(name) || matches!(scheme.ty, Ty::Record(_)) {
+                continue;
+            }
+            let sig = format_user_scheme(scheme);
+            if sig.contains("->") && seen.insert(name.clone()) {
+                out.push(SignatureEntry {
+                    name: name.clone(),
+                    signature: sig,
+                    documentation: None,
+                });
+            }
         }
     }
 

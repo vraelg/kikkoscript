@@ -16,13 +16,13 @@ fn run_untrusted(script: &str) -> Result<i64, HostError> {
 ```
 
 Customize budgets and compiler gates explicitly (or share reusable `Send + Sync` `CompileConfig` and `SandboxConfig` structs across per-request hosts via `Host::with_compile_config` and `Host::with_sandbox_config`):
-- `Host::with_typecheck(true)` (default `true`): run static Hindley-Milner + Castagna + effect-row checking before bytecode execution.
+- `Host::with_typecheck(true)` (default `true`): run static Hindley-Milner + Castagna + `HasFields` + effect-row checking before bytecode execution.
 - `Host::with_macros(false)`: disable user `macro` declarations while keeping prelude macros (`when`, `unless`, `if-not`, `if-let`, `when-match`, `when-pipe`, `some-pipe`, `comment`) active.
 - `Host::with_step_budget(n)`, `Host::with_max_frames(n)`, `Host::with_memory_budget(bytes)`: enforce deterministic resource bounds.
 
 ## 2. Typed Rust/KikkoScript Values (`#[derive(Inject)]`)
 
-`Inject` maps between Rust types and KikkoScript `Data` with automatic static type signatures for the type-checker. The zero-dependency hygienic `kikkoscript-derive` proc-macro crate is enabled by default via the optional `derive` Cargo feature (disable it with `default-features = false, features = ["std"]` if you only need manual `Inject` impls). Rust `struct` fields are automatically kebab-cased to match declared KikkoScript `record`s (e.g., `record Service-Config = { host :: String, port :: Int, tls :: Bool }`), while Rust maps (`BTreeMap`) correspond to persistent KikkoScript `{ ... }` maps:
+`Inject` maps between Rust types and KikkoScript `Data` (24-byte runtime values carrying 16-byte `KkStr` strings with 14-byte inline SSO + cached `is_flat_ascii` metadata and 16-byte zero-copy `KkBytes` byte buffers with 4 KiB / 1/4 retention compaction) with automatic static type signatures for the type-checker. The zero-dependency hygienic `kikkoscript-derive` proc-macro crate is enabled by default via the optional `derive` Cargo feature (disable it with `default-features = false, features = ["std"]` if you only need manual `Inject` impls). Rust `struct` fields are automatically kebab-cased to match declared KikkoScript `record`s (e.g., `record Service-Config = { host :: String, port :: Int, tls :: Bool }`), Rust enums with named fields correspond cleanly to struct-variant ADT braces (`| Deny { code :: Int, reason :: String }`), and Rust maps (`BTreeMap`) correspond to persistent KikkoScript `{ ... }` maps:
 
 ```rust
 use kikkoscript::{Host, Inject};
@@ -88,7 +88,7 @@ let ok: bool = host
     .unwrap();
 ```
 
-Use `on_effect_signal(|req, restarts| ...)` when a Rust host handler needs to inspect active restarts (`&[String]`), invoke a script restart via `ResumeSignal::invoke_restart(name, arg)`, or signal a recoverable KikkoScript condition directly via `ResumeSignal::raise_condition(tag, payload)`. `on_effect_signal` statically validates effect arguments against `E::ty()` while keeping the return type polymorphic; `RaiseCondition` injects a dynamic `Condition` at the suspended effect call site (without modifying `E`'s static `can ...` row, so pure functions cannot trigger `on_effect_signal` or its `RaiseCondition`) and is guarded against unbounded condition/decline ping-pong loops up to `MAX_CONSECUTIVE_HOST_RAISES` even under unbudgeted `Host::new()`. Use `on_condition` and `on_warning` (with `RaisedEffect::condition_tag_and_payload`, `condition_tag`, `condition_payload_as`, `has_restart`, and `is_serious_condition`) for global condition/warning observers, and `#[inject(nominal = "Type-Name")]` when a plain or generic Rust struct or enum must bind to a KikkoScript `record`, `opaque record`, or `type` ADT across modules (contract-free transparent `record`s unify with matching field rows; use `opaque record` or `type` ADT for strict anti-forgery nominal sealing, and note that non-opaque `record ... where ...` / `type ... where ...` contracts never unseal structurally).
+Use `on_effect_signal(|req, restarts| ...)` when a Rust host handler needs to inspect active restarts (`&[String]`), invoke a script restart via `ResumeSignal::invoke_restart(name, arg)`, or signal a recoverable KikkoScript condition directly via `ResumeSignal::raise_condition(tag, payload)`. `on_effect_signal` statically validates effect arguments against `E::ty()` while keeping the return type polymorphic; `RaiseCondition` injects a dynamic `Condition` at the suspended effect call site (without modifying `E`'s static `can ...` row, so pure functions cannot trigger `on_effect_signal` or its `RaiseCondition`) and is guarded against unbounded condition/decline ping-pong loops up to `MAX_CONSECUTIVE_HOST_RAISES` even under unbudgeted `Host::new()`. Use `on_condition` and `on_warning` (with `RaisedEffect::condition_tag_and_payload`, `condition_tag`, `condition_payload_as`, `has_restart`, and `is_serious_condition`) for global condition/warning observers, and `#[inject(nominal = "Type-Name")]` when a plain or generic Rust struct or enum must bind to a KikkoScript `record`, `opaque record`, or `type` ADT across modules (declared `record`s are strictly nominal and never unify with differently named records or raw field rows, while non-opaque records satisfy read-only `HasFields` constraints such as `r has { field :: T } => ...`, `{ field :: T, .. }`, and `.field`; use `opaque record` or `type` ADT for strict anti-forgery sealing across module boundaries, and note that non-opaque `record ... where ...` / `type ... where ...` contracts never unseal structurally).
 
 ## 5. Built-In Capability Builders
 
@@ -123,12 +123,12 @@ Every built-in kernel capability is opt-in and scoped:
 | `with_forbid_shell()` | Denies `Exec-Shell` | Explicit fail-closed override blocking `Exec-Shell` even if `with_shell()` was registered earlier |
 | `with_exec_timeout(Duration)` | Subprocess cap | Kills hung child processes after deadline (including `Exec-Interactive`) with concurrent deadlock-free 3-pipe streaming |
 | `with_exec_env_allowlist(keys)` / `with_exec_env_map(map)` | Subprocess env | Default policy (`Clear`) rejects guest env overrides; `with_exec_env_allowlist` grants allowlisted guest env keys while blocking forbidden loader/interpreter vars |
-| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with shared atomic step/memory budgets |
+| `with_par()` | `Par-Map` | Optional host-backed data parallelism for `std.par.{ par-map, par-filter, par-flat-map }` on pure closures with 3-way `ParSafetyCheck` (shallow primitive-container fast-skip + accurate `"Resource"` error on oversized compound graphs) and shared atomic step/memory budgets |
 | `with_max_parallel_threads(n)` | Worker cap | Caps OS threads spawned by `Host::par_call` and `Host::with_par` (defaults to `available_parallelism()`) |
 
 ## 6. Precompiled Bytecode (`HostBytecode`, `.kkb` v2), Parallel Calls (`par_call` / `std.par`), and Replay (`EffectTrace`)
 
-Compile once (or incrementally across modules via `Host::compile_module_bytecode_with_cache(&module, &mut ModuleCache::new())`), optionally serialize to deterministic `.kkb` v2 bytes (checked via constant-time FIPS 180-4 SHA-256 and `Lambda::verify_detailed()` on load), and execute repeatedly across many inputs or threads with zero recompilation. For untrusted third-party `.kkb` files, use `HostBytecode::from_bytes_untrusted(&kkb_bytes)` to reject reserved `std.*` `EffectId` forgery and remap user effect IDs:
+Compile once (or incrementally across modules via `Host::compile_module_bytecode_with_cache(&module, &mut ModuleCache::new())`), optionally serialize to deterministic portable Core `.kkb` v2 bytes (71 normative Core opcodes de-fused on encode, verified via constant-time FIPS 180-4 SHA-256, `Lambda::verify_portable_core`, and `Lambda::verify_detailed()`, then re-fused into load-time VM superinstructions via `Lambda::fuse_superinstructions`), and execute repeatedly across many inputs or threads with zero recompilation. For untrusted third-party `.kkb` files, use `HostBytecode::from_bytes_untrusted(&kkb_bytes)` to reject reserved `std.*` `EffectId` forgery and remap user effect IDs:
 
 ```rust
 use kikkoscript::{Host, HostBytecode, Source};
@@ -153,6 +153,8 @@ let outputs: Vec<i64> = host.par_call(&func, inputs).unwrap();
 let outputs2: Vec<i64> = host.par_call_with_threads(&func, vec![5, 6], 2).unwrap();
 ```
 
+Both `Host::par_call` and `Host::with_par` validate callbacks and payloads with a 3-way `ParSafetyCheck` (`Clean`, `SharedMutOrCont`, `InputTooDeep`): shallow primitive-only lists/tuples/records/maps/sets fast-skip without exhausting the graph-walk node cap, shared `mut` captures (including `Opcode::TakeCap` sites) and continuations are rejected, and oversized compound graphs report a clean `"Resource"` error.
+
 Record every host effect yielded during execution (snapshotting mutable closure upvalues in both `EffectEvent.payload` and `EffectEvent.response`) into an `EffectTrace` and deterministically replay the script offline without touching real IO, network, or clocks. Typed and bytecode/call variants (`eval_source_recorded_as`, `eval_str_recorded_as`, `run_bytecode_recorded[_as]`, `call_fn_recorded[_as]`, `call_method_recorded[_as]` paired with `replay_source_as`, `replay_str_as`, `replay_bytecode[_as]`, `replay_call_fn[_as]`, `replay_call_method[_as]`) enforce the same `expected_globals` and prelude validation as `run_bytecode`:
 
 ```rust
@@ -170,7 +172,73 @@ assert_eq!(val, replayed);
 > **Cross-Process Replay Disclaimer (`UserData`)**:
 > Effects carrying plain KikkoScript `Data` values (ints, floats including canonical `NaN`, strings, keywords, bytes, lists, maps, sets, records, labels) are self-contained and replay deterministically. Effects that return or consume opaque `UserDataHandle` values (such as `with_tcp_allowlist` socket handles or custom `with_user_data` objects) hold process-local `Arc<dyn Any>` pointers: in-process replay via `Host::replay_source` / `Host::replay_str` works cleanly, but traces containing `UserData` cannot be serialized to disk and replayed in a separate OS process. Model external resources with plain `Data` identifiers if traces must cross process boundaries.
 
-## 7. `#![no_std] + alloc` Embedding
+## 7. Zero-VM Compiled Grammars & `#![no_std]` Incremental Highlighting (`CompiledGrammar`, `IncrementalHighlighter`)
+
+Editors, log viewers, and language tools can evaluate a `.kk` `grammar` (or precompiled `.kkb` grammar bundle) once into a `Send + Sync`, pre-indexed [`CompiledGrammar`](../crates/kikkoscript-common/src/regex/compiled.rs) (dense `RuleId` dispatch, precomputed `proto_map`, and 128-bit ASCII `FirstSet` / `CharSet` pruning) and drive zero-VM parsing or incremental line-by-line syntax highlighting directly in Rust under `#![no_std] + alloc`:
+
+- **Loading grammars**: `Host::eval_grammar_str(&code)`, `Host::eval_grammar_bytecode(bytecode)` (including `HostBytecode::from_bytes_untrusted`), or `Host::extract_grammar(&data)` / `CompiledGrammar::from_data(&data)`.
+- **Zero-`SpanNode` flat highlight scanning**: `CompiledGrammar::scan_highlights` and `scan_highlights_with_params` return a `FlatScanResult` containing flat `Copy` `HighlightSpan { start, end, rule_id, depth }` tokens (flattenable via `flatten_non_overlapping`), honoring `GrammarOptions` (`max_steps`, `max_depth`, `max_bytes`, `max_lookbehind_bytes`) and `SliceContext` for partial-span / viewport resynchronization.
+- **Per-line incremental highlighting**: `IncrementalHighlighter` maintains per-line `LexerState` checkpoints, declarative `TransitionTarget` mode switches (`Fixed`, `Push`, `Pop`, `PushCaptureParam` for multi-line comments, heredocs, or embedded languages), `apply_line_edit`, `highlight_viewport`, and `update_from_edit` with early convergence as soon as `new_exit_state == cached_exit_state`.
+
+```rust
+use std::sync::Arc;
+use kikkoscript::{
+    flatten_non_overlapping, GrammarOptions, Host, IncrementalHighlighter, TransitionTarget,
+};
+
+let mut host = Host::sandbox(200_000);
+let grammar = Arc::new(
+    host.eval_grammar_str(
+        r#"
+grammar Mini-Lang do
+    token:a kw { [ 'let' | 'in' ] <!before <alnum>> }
+    token:a num { <digit>+ }
+    token:a ident { <alpha> <alnum>* }
+    token:a bopen { '/*' }
+    token:a bclose { '*/' }
+    token:a tok { <bopen> | <kw> | <num> | <ident> | \N }
+    token:a in-comment { <bopen> | <bclose> | \N }
+end
+Mini-Lang
+"#,
+    )
+    .unwrap(),
+);
+
+let tok = grammar.rule_id("tok").unwrap();
+let bopen = grammar.rule_id("bopen").unwrap();
+let bclose = grammar.rule_id("bclose").unwrap();
+let in_comment = grammar.rule_id("in-comment").unwrap();
+let mut hl = IncrementalHighlighter::new(Arc::clone(&grammar), tok, GrammarOptions::default())
+    .with_transition(
+        bopen,
+        TransitionTarget::Push {
+            target_rule: in_comment,
+            params: vec![],
+        },
+    )
+    .with_transition(bclose, TransitionTarget::Pop);
+
+let mut lines = vec!["let x = 42", "let y = 99"];
+let mut budget = 100_000;
+
+let initial = hl
+    .highlight_viewport(lines.len(), 0, lines.len(), |i| lines[i], &mut budget)
+    .unwrap();
+assert_eq!(initial.lines.len(), 2);
+
+// Single-line edit re-lexes only the edited line and converges immediately.
+lines[0] = "let x = 100";
+hl.apply_line_edit(0, 1, 1);
+let patch = hl
+    .update_from_edit(lines.len(), 0, lines.len(), |i| lines[i], &mut budget)
+    .unwrap();
+assert_eq!(patch.lines_lexed, 1);
+assert!(patch.converged_early);
+let _flat = flatten_non_overlapping(&patch.lines[0].spans, |r| Some(r.0));
+```
+
+## 8. `#![no_std] + alloc` Embedding
 
 Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unknown-unknown` targets:
 
@@ -179,4 +247,4 @@ Disable default features in `Cargo.toml` for bare-metal, kernel, or `wasm32-unkn
 kikkoscript = { version = "0.1", default-features = false }
 ```
 
-In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `CompileConfig`, `SandboxConfig`, `HostBytecode::to_bytes`/`from_bytes`/`from_bytes_untrusted`, `kikkoscript::ii` (`parse`, `parse_with_registry`, `parse_with_options`, `stringify`, `stringify_pretty`, `try_stringify`, `try_stringify_pretty`, `format`, `IIValue` including `from_ii_data_bounded` and `try_to_string_compact`/`try_to_string_pretty`, `IIError`, `TagRegistry`, `Host::with_ii_tag`/`with_ii_tags`), `kikkoscript::json` (`parse`, `parse_with_limits`, `stringify`, `stringify_pretty`, `escape_string`), `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `with_args`, `with_exit`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`. Optional `#[derive(Inject)]`/`#[derive(Effect)]` macros can be combined additively with `no_std` via `default-features = false, features = ["derive"]`.
+In `#![no_std]` builds, `compile_with_prelude`, `typecheck_with_prelude`, `Fiber`, `Session`, `Host::sandbox`, `CompileConfig`, `SandboxConfig`, `HostBytecode::to_bytes`/`from_bytes`/`from_bytes_untrusted`, `kikkoscript::common::{KkStr, KkBytes}`, `CompiledGrammar`, `IncrementalHighlighter`, `HighlightSpan`, `LexerState`, `SliceContext`, `GrammarOptions`, `flatten_non_overlapping`, `kikkoscript_common::unicode` (Unicode 17.0 UAX #29 graphemes, UAX #15 NFC/NFD/NFKC/NFKD normalization, and `CaseFolding.txt` C+F folding), `kikkoscript::ii` (`parse`, `parse_with_registry`, `parse_with_options`, `stringify`, `stringify_pretty`, `try_stringify`, `try_stringify_pretty`, `format`, `IIValue` including `from_ii_data_bounded` and `try_to_string_compact`/`try_to_string_pretty`, `IIError`, `TagRegistry`, `Host::with_ii_tag`/`with_ii_tags`), `kikkoscript::json` (`parse`, `parse_with_limits`, `stringify`, `stringify_pretty`, `escape_string`), `with_seed`, `with_fixed_clock`, `with_fixed_uid`, `with_env_map`, `with_args`, `with_exit`, `on_effect`, `EffectTrace` replay, `inspect::analyze_document`, and `inspect::lint_module_with_prelude` remain available using only `core` and `alloc`. Optional `#[derive(Inject)]`/`#[derive(Effect)]` macros can be combined additively with `no_std` via `default-features = false, features = ["derive"]`.
