@@ -1699,3 +1699,186 @@ fn incremental_highlighter_multiline_nested_comments_heredocs_and_early_converge
     assert_eq!(patch.lines.len(), 1);
     assert_eq!(patch.lines[0].line_index, 500);
 }
+
+#[test]
+fn pathological_budget_fixes_unicode_fold_lookbehind_and_proto_params() {
+    use alloc::vec;
+
+    // 1. Streaming zero-alloc `<?eq($a, $b)>` under Unicode `:i` charges step_budget and allocates 0 bytes.
+    let ci = RegexFlags {
+        ignore_case: true,
+        ratchet: true,
+        ..Default::default()
+    };
+    let mut g1 = BTreeMap::new();
+    let big_lig = "\u{FB03}".repeat(2_000); // 2000 × 'ﬃ' -> folds to 6000 ASCII chars ("ffi" * 2000)
+    let big_ascii = "FFI".repeat(2_000);
+    g1.insert(
+        "check".to_string(),
+        Arc::new(
+            RegexProgram::compile_with_params("<?eq($a, $b)> 'ok'", ci, &["a", "b"]).unwrap(),
+        ),
+    );
+    g1.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(&format!("<check('{}', '{}')>", big_lig, big_ascii), ci).unwrap(),
+        ),
+    );
+    let cg1 = CompiledGrammar::compile(g1).expect("compile Unicode ParamEq grammar");
+
+    // Tight step budget must trip StepBudgetExceeded (cannot compare 6000 folded chars for 1 tick).
+    let mut tiny_steps = 40usize;
+    let err_steps = cg1
+        .parse_spans(
+            "top",
+            "OK",
+            GrammarOptions {
+                max_steps: 40,
+                ..Default::default()
+            },
+            &mut tiny_steps,
+        )
+        .expect_err("huge Unicode :i <?eq> must respect step budget");
+    assert_eq!(err_steps.kind, ParseErrorKind::StepBudget);
+
+    // Sufficient steps + tight alloc budget succeeds (allocates only the initial param frame, 0 bytes inside <?eq>).
+    let mut ok_steps = 50_000usize;
+    let ok = cg1
+        .parse_spans(
+            "top",
+            "OK",
+            GrammarOptions {
+                max_alloc_bytes: big_lig.len() + big_ascii.len() + 4_096,
+                ..Default::default()
+            },
+            &mut ok_steps,
+        )
+        .expect("Unicode :i <?eq> with streaming fold must succeed");
+    assert_eq!(ok.end, 2);
+
+    // 2. Streaming zero-alloc `match_literal` under Unicode `:i` on huge `$0` backreference + scalar-boundary safety.
+    let rx_ci = RegexProgram::compile(
+        "(<-[:]>+) ':' $0",
+        RegexFlags {
+            ignore_case: true,
+            ratchet: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let big_input = format!("{}:{}", "\u{FB03}".repeat(1_000), "FFI".repeat(1_000));
+    let mut b_lit = 100_000usize;
+    // Output `RegexMatch` needs `text` (6001 B) + `pos[0]` (3000 B) + 24 B = 9025 B;
+    // streaming `match_literal` adds 0 heap bytes, so 10 KB budget easily succeeds.
+    let m = rx_ci
+        .find_first_bounded(&big_input, &mut b_lit, 10_240)
+        .expect("streaming :i backref must succeed within tight alloc budget")
+        .expect("should match ligature-to-ASCII backref");
+    assert_eq!(m.end, big_input.len());
+
+    let mut b_tiny = 20usize;
+    let err_lit = rx_ci.find_first_bounded(&big_input, &mut b_tiny, 1024 * 1024);
+    assert!(matches!(err_lit, Err(RegexRuntimeError::StepBudgetExceeded)));
+
+    // Scalar boundary soundness: `'s'` must NOT match half of `'ß'`, `'ff'` must NOT match prefix of `'ﬃ'`.
+    let rx_half = RegexProgram::compile("'s'", RegexFlags { ignore_case: true, ..Default::default() }).unwrap();
+    let mut b_h = 10_000;
+    assert!(rx_half.find_first("\u{00DF}", &mut b_h).unwrap().is_none());
+    let rx_half2 = RegexProgram::compile("'ff'", RegexFlags { ignore_case: true, ..Default::default() }).unwrap();
+    assert!(rx_half2.find_first("\u{FB03}", &mut b_h).unwrap().is_none());
+    let rx_full = RegexProgram::compile("'ffi'", RegexFlags { ignore_case: true, ..Default::default() }).unwrap();
+    assert_eq!(
+        rx_full.find_first("\u{FB03}", &mut b_h).unwrap().map(|x| x.end),
+        Some("\u{FB03}".len())
+    );
+
+    // 3. Lookbehind with `$0` after many preceding captures copies only `max_backref + 1` once before loop.
+    let rx_lb = RegexProgram::compile("('a')*: <?after $0>", RegexFlags::default()).unwrap();
+    let many_a = "a".repeat(300);
+    let mut b_lb = 50_000;
+    // With 300 captures in pos_trail (~7.2 KB), per-iteration cloning would cost 300 * 4.8 KB = 1.4 MB;
+    // hoisted single copy of `needed_pos = 1` (16 bytes) fits easily inside 16 KB.
+    let m_lb = rx_lb
+        .find_first_bounded(&many_a, &mut b_lb, 16_384)
+        .expect("hoisted lookbehind backref must fit within 16 KB alloc budget")
+        .expect("should match");
+    assert_eq!(m_lb.end, 300);
+
+    // 4. `ProtoDispatch` forwarding 16 large params (16 KB) across 40 `:sym` variants uses O(1) Arc::clone.
+    let tok = RegexFlags {
+        ratchet: true,
+        ascii: true,
+        ..Default::default()
+    };
+    let pnames: alloc::vec::Vec<String> = (0..16).map(|i| format!("p{}", i)).collect();
+    let p_refs: alloc::vec::Vec<&str> = pnames.iter().map(String::as_str).collect();
+    let mut g_proto = BTreeMap::new();
+    g_proto.insert(
+        "p".to_string(),
+        Arc::new(RegexProgram::compile_with_params("<*>", tok, &p_refs).unwrap()),
+    );
+    for i in 0..40 {
+        let vname = format!("p:sym<v{}>", i);
+        let body = if i == 39 {
+            "<?eq($p0, $p15)> 'hit'"
+        } else {
+            "<!eq($p0, $p15)> 'hit'"
+        };
+        g_proto.insert(
+            vname,
+            Arc::new(
+                RegexProgram::compile_full(body, tok, Some(&format!("v{}", i)), &pnames).unwrap(),
+            ),
+        );
+    }
+    let cg_proto = CompiledGrammar::compile(g_proto).expect("compile 40-variant proto grammar");
+    let big_params: alloc::vec::Vec<String> = vec!["X".repeat(1_024); 16]; // 16 KB frame
+    let p_id = cg_proto.rule_id("p").unwrap();
+    let mut spans = alloc::vec::Vec::new();
+    let mut b_p = 200_000;
+    // 40 variants * 16 KB = 640 KB if cloned per variant; with Arc<[String]> forwarding, 8 KB alloc budget suffices.
+    let hit = cg_proto
+        .match_rule_highlights_at(
+            p_id,
+            &big_params,
+            "hit",
+            0,
+            SliceContext::full_document(),
+            GrammarOptions {
+                max_alloc_bytes: 8_192,
+                ..Default::default()
+            },
+            &mut b_p,
+            &mut spans,
+        )
+        .expect("Arc<[String]> ProtoDispatch forwarding must not clone param strings per variant");
+    assert_eq!(hit, Some(3));
+
+    // Constructing a brand-new param frame exceeding `max_alloc_bytes` must fail with OutputLimitExceeded.
+    let mut g_alloc = BTreeMap::new();
+    g_alloc.insert(
+        "callee".to_string(),
+        Arc::new(RegexProgram::compile_with_params("$a", tok, &["a"]).unwrap()),
+    );
+    g_alloc.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(&format!("<callee('{}')>", "Z".repeat(4_096)), tok).unwrap(),
+        ),
+    );
+    let cg_alloc = CompiledGrammar::compile(g_alloc).expect("compile alloc-check grammar");
+    let mut b_a = 100_000;
+    let err_alloc = cg_alloc
+        .parse_spans(
+            "top",
+            &"Z".repeat(4_096),
+            GrammarOptions {
+                max_alloc_bytes: 512,
+                ..Default::default()
+            },
+            &mut b_a,
+        )
+        .expect_err("oversized new param frame must fail with OutputLimit");
+    assert_eq!(err_alloc.kind, ParseErrorKind::OutputLimit);
+}

@@ -7,7 +7,7 @@ use alloc::{
 };
 use super::{
     ast::{builtin_class_name, BuiltinClass, RegexFlags, RegexProgram, RuleArg, RxNode},
-    matcher::{eq_param_strings, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
+    matcher::{eq_param_strings_budgeted, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     types::{
         runtime_err_to_parse_error, FlatScanResult, GrammarOptions, HighlightSpan, ParseError,
         ParseErrorKind, ParseNode, PartialScanResult, RegexRuntimeError, RuleId, SliceContext,
@@ -410,7 +410,12 @@ fn collect_left_calls(
             if name == current_rule {
                 if let Some((idx, expected, guard_flags)) = param_guard {
                     if let Some(RuleArg::Lit(arg_lit)) = args.get(idx) {
-                        if !eq_param_strings(arg_lit.as_str(), expected, guard_flags) {
+                        if !eq_param_strings_budgeted(
+                            arg_lit.as_str(),
+                            expected,
+                            guard_flags,
+                            step_budget,
+                        )? {
                             return Ok(());
                         }
                     }

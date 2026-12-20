@@ -461,7 +461,9 @@ impl CompiledGrammar {
         matcher.compiled = Some(self);
         matcher.current_rule_id = Some(rule_id);
         if !params.is_empty() {
-            matcher.param_stack.push(params.to_vec());
+            matcher
+                .param_stack
+                .push(Some(Arc::from(params.to_vec().into_boxed_slice())));
         }
 
         let res = matcher.match_top(&root_rule.program.root, start_offset);
@@ -569,7 +571,9 @@ impl CompiledGrammar {
         matcher.compiled = Some(self);
         matcher.current_rule_id = Some(token_rule);
         if !params.is_empty() {
-            matcher.param_stack.push(params.to_vec());
+            matcher
+                .param_stack
+                .push(Some(Arc::from(params.to_vec().into_boxed_slice())));
         }
 
         while pos < limit {

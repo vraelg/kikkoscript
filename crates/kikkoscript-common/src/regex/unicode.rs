@@ -1,5 +1,3 @@
-use alloc::string::String;
-
 #[inline]
 pub(super) fn in_cp_ranges(cp: u32, table: &[(u32, u32)]) -> bool {
     table
@@ -169,29 +167,129 @@ pub(super) fn is_unicode_blank(ch: char) -> bool {
     )
 }
 
-/// Pushes Unicode full case-folding (C+F) of `ch` onto `out`.
-#[inline]
-pub(super) fn push_unicode_casefold(ch: char, out: &mut String) {
-    match ch {
-        '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
-        '\u{0130}' => out.push_str("i\u{0307}"),
-        '\u{03C2}' => out.push('\u{03C3}'),
-        '\u{0149}' => out.push_str("\u{02BC}n"),
-        '\u{01F0}' => out.push_str("j\u{030C}"),
-        '\u{0390}' => out.push_str("\u{03B9}\u{0308}\u{0301}"),
-        '\u{03B0}' => out.push_str("\u{03C5}\u{0308}\u{0301}"),
-        '\u{0587}' => out.push_str("\u{0565}\u{0582}"),
-        '\u{FB00}' => out.push_str("ff"),
-        '\u{FB01}' => out.push_str("fi"),
-        '\u{FB02}' => out.push_str("fl"),
-        '\u{FB03}' => out.push_str("ffi"),
-        '\u{FB04}' => out.push_str("ffl"),
-        '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
-        _ => {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
+/// Zero-allocation stack buffer holding the Unicode full case-folding (C+F)
+/// of a single scalar (at most 3 scalars in Unicode; 4th slot reserved for safety).
+#[derive(Clone, Copy)]
+pub(super) struct FoldedChars {
+    buf: [char; 4],
+    len: u8,
+    idx: u8,
+}
+
+impl FoldedChars {
+    #[inline]
+    pub(super) const fn empty() -> Self {
+        FoldedChars {
+            buf: ['\0'; 4],
+            len: 0,
+            idx: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn of(ch: char) -> Self {
+        let mut buf = ['\0'; 4];
+        let mut len = 0u8;
+        match ch {
+            '\u{00DF}' | '\u{1E9E}' => {
+                buf[0] = 's';
+                buf[1] = 's';
+                len = 2;
+            }
+            '\u{0130}' => {
+                buf[0] = 'i';
+                buf[1] = '\u{0307}';
+                len = 2;
+            }
+            '\u{03C2}' => {
+                buf[0] = '\u{03C3}';
+                len = 1;
+            }
+            '\u{0149}' => {
+                buf[0] = '\u{02BC}';
+                buf[1] = 'n';
+                len = 2;
+            }
+            '\u{01F0}' => {
+                buf[0] = 'j';
+                buf[1] = '\u{030C}';
+                len = 2;
+            }
+            '\u{0390}' => {
+                buf[0] = '\u{03B9}';
+                buf[1] = '\u{0308}';
+                buf[2] = '\u{0301}';
+                len = 3;
+            }
+            '\u{03B0}' => {
+                buf[0] = '\u{03C5}';
+                buf[1] = '\u{0308}';
+                buf[2] = '\u{0301}';
+                len = 3;
+            }
+            '\u{0587}' => {
+                buf[0] = '\u{0565}';
+                buf[1] = '\u{0582}';
+                len = 2;
+            }
+            '\u{FB00}' => {
+                buf[0] = 'f';
+                buf[1] = 'f';
+                len = 2;
+            }
+            '\u{FB01}' => {
+                buf[0] = 'f';
+                buf[1] = 'i';
+                len = 2;
+            }
+            '\u{FB02}' => {
+                buf[0] = 'f';
+                buf[1] = 'l';
+                len = 2;
+            }
+            '\u{FB03}' => {
+                buf[0] = 'f';
+                buf[1] = 'f';
+                buf[2] = 'i';
+                len = 3;
+            }
+            '\u{FB04}' => {
+                buf[0] = 'f';
+                buf[1] = 'f';
+                buf[2] = 'l';
+                len = 3;
+            }
+            '\u{FB05}' | '\u{FB06}' => {
+                buf[0] = 's';
+                buf[1] = 't';
+                len = 2;
+            }
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if (len as usize) < buf.len() {
+                        buf[len as usize] = lc;
+                        len += 1;
+                    }
+                }
             }
         }
+        FoldedChars { buf, len, idx: 0 }
+    }
+
+    #[inline]
+    pub(super) fn next_char(&mut self) -> Option<char> {
+        if self.idx < self.len {
+            let c = self.buf[self.idx as usize];
+            self.idx += 1;
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.idx >= self.len
     }
 }
 

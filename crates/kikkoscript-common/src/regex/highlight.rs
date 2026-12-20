@@ -577,7 +577,9 @@ impl IncrementalHighlighter {
             matcher.cap_end_override = None;
             matcher.param_stack.clear();
             if !state.params.is_empty() {
-                matcher.param_stack.push(state.params.clone());
+                matcher
+                    .param_stack
+                    .push(Some(Arc::from(state.params.clone().into_boxed_slice())));
             }
 
             let mark_len = matcher.span_trail.len();

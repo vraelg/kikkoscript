@@ -4,11 +4,11 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use super::{LtmScore, MatchSignal, Matcher, MAX_CPS_DEPTH};
+use super::{LtmScore, MatchSignal, Matcher, SubruleArgs, MAX_CPS_DEPTH};
 use crate::regex::{
     ast::{
-        builtin_class_name, node_has_backref, node_is_non_greedy_driver, sanitize_display_snippet,
-        BuiltinClass, RuleArg, RxNode,
+        builtin_class_name, max_backref_index, node_is_non_greedy_driver,
+        sanitize_display_snippet, BuiltinClass, RxNode,
     },
     compiled::CompiledGrammar,
     types::{line_col_at, RegexRuntimeError, RuleId, SpanNode, TraceEvent, TraceEventKind},
@@ -43,6 +43,22 @@ impl<'a> Matcher<'a> {
         let min_start = self
             .max_lookbehind_bytes
             .map_or(0, |cap| pos.saturating_sub(cap));
+        let max_br = max_backref_index(body);
+        let body_has_backref = max_br.is_some();
+        let avail_pos = self.pos_trail.len().saturating_sub(self.pos_base);
+        let needed_pos = max_br.map_or(0, |m| m.saturating_add(1).min(avail_pos));
+        let mut lb_pos: Vec<(usize, usize)> = if needed_pos > 0 {
+            self.charge_alloc(needed_pos.saturating_mul(16))?;
+            self.pos_trail[self.pos_base..self.pos_base + needed_pos].to_vec()
+        } else {
+            Vec::new()
+        };
+        let active_param_frame = self.param_stack.last().cloned().flatten();
+        let mut lb_params = if let Some(frame) = active_param_frame {
+            alloc::vec![Some(frame)]
+        } else {
+            Vec::new()
+        };
         let starts = core::iter::once(pos).chain(
             prefix
                 .char_indices()
@@ -70,14 +86,9 @@ impl<'a> Matcher<'a> {
             sub.slice_ctx = self.slice_ctx;
             sub.compiled = self.compiled;
             sub.current_rule_id = self.current_rule_id;
-            if !self.param_stack.is_empty() {
-                sub.param_stack = self.param_stack.clone();
-            }
-            let body_has_backref = node_has_backref(body);
+            sub.param_stack = core::mem::take(&mut lb_params);
             sub.record_pos_in_flat = self.record_pos_in_flat || body_has_backref;
-            if body_has_backref && self.pos_trail.len() > self.pos_base {
-                sub.pos_trail = self.pos_trail[self.pos_base..].to_vec();
-            }
+            sub.pos_trail = core::mem::take(&mut lb_pos);
             sub.suppress_failures = 1;
             let res = sub.match_with_k(body, start, 0, &mut |_, end| {
                 if end == pos {
@@ -87,6 +98,9 @@ impl<'a> Matcher<'a> {
                 }
             });
             let sub_alloc = sub.alloc_used;
+            sub.pos_trail.truncate(needed_pos);
+            lb_pos = core::mem::take(&mut sub.pos_trail);
+            lb_params = core::mem::take(&mut sub.param_stack);
             self.charge_alloc(sub_alloc)?;
             let sig = res?;
             if matches!(sig, MatchSignal::Matched(e) if e == pos) {
@@ -146,7 +160,7 @@ impl<'a> Matcher<'a> {
                 rhs,
                 positive,
             } => {
-                if self.eval_param_eq(*index, rhs, *positive) {
+                if self.eval_param_eq(*index, rhs, *positive)? {
                     Ok(MatchSignal::Matched(pos))
                 } else {
                     Ok(MatchSignal::Fail)
@@ -232,7 +246,15 @@ impl<'a> Matcher<'a> {
             RxNode::Builtin(cls) => {
                 let bname = builtin_class_name(*cls);
                 if self.grammar.contains_key(bname) {
-                    return self.match_subrule(bname, false, false, false, &[], pos, depth);
+                    return self.match_subrule(
+                        bname,
+                        false,
+                        false,
+                        false,
+                        SubruleArgs::Eval(&[]),
+                        pos,
+                        depth,
+                    );
                 }
                 match self.match_builtin(*cls, pos)? {
                     Some(end) => Ok(MatchSignal::Matched(end)),
@@ -391,7 +413,15 @@ impl<'a> Matcher<'a> {
                 zero_width,
                 negated,
                 args,
-            } => self.match_subrule(name, *silent, *zero_width, *negated, args, pos, depth),
+            } => self.match_subrule(
+                name,
+                *silent,
+                *zero_width,
+                *negated,
+                SubruleArgs::Eval(args),
+                pos,
+                depth,
+            ),
         }
     }
 
@@ -399,7 +429,16 @@ impl<'a> Matcher<'a> {
         if let Some(cg) = self.compiled {
             if let Some(ws_id) = cg.ws_rule {
                 self.suppress_failures += 1;
-                let res = self.match_subrule_compiled(cg, ws_id, true, false, false, &[], pos, depth);
+                let res = self.match_subrule_compiled(
+                    cg,
+                    ws_id,
+                    true,
+                    false,
+                    false,
+                    SubruleArgs::Eval(&[]),
+                    pos,
+                    depth,
+                );
                 self.suppress_failures -= 1;
                 let sig = res?;
                 if !matches!(sig, MatchSignal::Matched(_)) {
@@ -409,7 +448,8 @@ impl<'a> Matcher<'a> {
             }
         } else if self.grammar.contains_key("ws") {
             self.suppress_failures += 1;
-            let res = self.match_subrule("ws", true, false, false, &[], pos, depth);
+            let res =
+                self.match_subrule("ws", true, false, false, SubruleArgs::Eval(&[]), pos, depth);
             self.suppress_failures -= 1;
             let sig = res?;
             if !matches!(sig, MatchSignal::Matched(_)) {
@@ -434,7 +474,7 @@ impl<'a> Matcher<'a> {
         silent: bool,
         zero_width: bool,
         negated: bool,
-        args: &[RuleArg],
+        args: SubruleArgs<'_>,
         pos: usize,
         depth: usize,
     ) -> Result<MatchSignal, RegexRuntimeError> {
@@ -445,37 +485,27 @@ impl<'a> Matcher<'a> {
         let prog = &rule.program;
         let rule_name = rule.name.as_str();
 
+        let no_args = match args {
+            SubruleArgs::Eval(s) => s.is_empty(),
+            SubruleArgs::ForwardActiveFrame => self.param_stack.last().is_none_or(Option::is_none),
+        };
         // Fast-reject non-zero-width, non-negated rule calls whose FirstSet cannot start at `pos`.
         if !zero_width
             && !negated
             && !self.track_diagnostics
             && !self.record_trace
-            && args.is_empty()
+            && no_args
             && !self.first_set_may_match_at(rule.first_set, pos)
         {
             return Ok(MatchSignal::Fail);
         }
 
-        let eval_args = if args.is_empty() {
-            Vec::new()
-        } else {
-            let mut v = Vec::with_capacity(args.len());
-            for a in args {
-                match a {
-                    RuleArg::Lit(s) => v.push(s.clone()),
-                    RuleArg::Param(i) => {
-                        let Some(val) = self.current_param(*i) else {
-                            return Ok(if negated {
-                                MatchSignal::Matched(pos)
-                            } else {
-                                MatchSignal::Fail
-                            });
-                        };
-                        v.push(val.to_string());
-                    }
-                }
-            }
-            v
+        let Some(eval_args) = self.eval_param_frame(args)? else {
+            return Ok(if negated {
+                MatchSignal::Matched(pos)
+            } else {
+                MatchSignal::Fail
+            });
         };
 
         if self.record_trace && !silent {
@@ -719,7 +749,7 @@ impl<'a> Matcher<'a> {
         silent: bool,
         zero_width: bool,
         negated: bool,
-        args: &[RuleArg],
+        args: SubruleArgs<'_>,
         pos: usize,
         depth: usize,
     ) -> Result<MatchSignal, RegexRuntimeError> {
@@ -735,7 +765,7 @@ impl<'a> Matcher<'a> {
         }
         let Some(prog) = self.grammar.get(rule_name).cloned() else {
             // Allow `<.ident>` / `<.digit>` silent calls to fall back to builtins when not overridden.
-            if args.is_empty() {
+            if matches!(args, SubruleArgs::Eval([])) {
                 if let Some(cls) = BuiltinClass::from_name(rule_name) {
                     let matched = self.match_builtin(cls, pos)?;
                     return Ok(if zero_width {
@@ -755,22 +785,13 @@ impl<'a> Matcher<'a> {
             return Err(RegexRuntimeError::MissingRule(rule_name.to_string()));
         };
 
-        let mut eval_args = Vec::with_capacity(args.len());
-        for a in args {
-            match a {
-                RuleArg::Lit(s) => eval_args.push(s.clone()),
-                RuleArg::Param(i) => {
-                    let Some(val) = self.current_param(*i) else {
-                        return Ok(if negated {
-                            MatchSignal::Matched(pos)
-                        } else {
-                            MatchSignal::Fail
-                        });
-                    };
-                    eval_args.push(val.to_string());
-                }
-            }
-        }
+        let Some(eval_args) = self.eval_param_frame(args)? else {
+            return Ok(if negated {
+                MatchSignal::Matched(pos)
+            } else {
+                MatchSignal::Fail
+            });
+        };
 
         if self.record_trace && !silent {
             self.push_trace(TraceEvent {
@@ -1103,7 +1124,6 @@ impl<'a> Matcher<'a> {
                 res
             }
             RxNode::ProtoDispatch => {
-                let fwd_args = self.current_param_forward_args();
                 if let (Some(cg), Some(cur_rid)) = (self.compiled, self.current_rule_id) {
                     let cands = cg.proto_candidates(cur_rid);
                     if cands.is_empty() {
@@ -1133,7 +1153,14 @@ impl<'a> Matcher<'a> {
                             None
                         };
                         let sig = self.match_subrule_compiled(
-                            cg, single_cid, false, false, false, &fwd_args, pos, depth,
+                            cg,
+                            single_cid,
+                            false,
+                            false,
+                            false,
+                            SubruleArgs::ForwardActiveFrame,
+                            pos,
+                            depth,
                         )?;
                         match sig {
                             MatchSignal::Matched(mid) => {
@@ -1226,7 +1253,7 @@ impl<'a> Matcher<'a> {
                                 String::new()
                             };
                             self.flags = crule.program.flags;
-                            let fwd = self.param_stack.last().cloned().unwrap_or_default();
+                            let fwd = self.param_stack.last().cloned().flatten();
                             self.param_stack.push(fwd);
                             let probed = self.probe_declarative_prefix(
                                 &crule.program.root,
@@ -1274,7 +1301,14 @@ impl<'a> Matcher<'a> {
                     for &(_, _, ci) in &ranked {
                         let cid = cands[ci];
                         let sig = self.match_subrule_compiled(
-                            cg, cid, false, false, false, &fwd_args, pos, depth,
+                            cg,
+                            cid,
+                            false,
+                            false,
+                            false,
+                            SubruleArgs::ForwardActiveFrame,
+                            pos,
+                            depth,
                         )?;
                         match sig {
                             MatchSignal::Matched(mid) => {
@@ -1365,7 +1399,7 @@ impl<'a> Matcher<'a> {
                         let prev_rule =
                             core::mem::replace(&mut self.current_rule, cname.clone());
                         self.flags = prog.flags;
-                        let fwd = self.param_stack.last().cloned().unwrap_or_default();
+                        let fwd = self.param_stack.last().cloned().flatten();
                         self.param_stack.push(fwd);
                         let probed = self.probe_declarative_prefix(
                             &prog.root,
@@ -1406,7 +1440,15 @@ impl<'a> Matcher<'a> {
                 let m = self.mark();
                 for &(_, _, ci) in &ranked {
                     let cname = &cands[ci];
-                    let sig = self.match_subrule(cname, false, false, false, &fwd_args, pos, depth)?;
+                    let sig = self.match_subrule(
+                        cname,
+                        false,
+                        false,
+                        false,
+                        SubruleArgs::ForwardActiveFrame,
+                        pos,
+                        depth,
+                    )?;
                     match sig {
                         MatchSignal::Matched(mid) => {
                             if self

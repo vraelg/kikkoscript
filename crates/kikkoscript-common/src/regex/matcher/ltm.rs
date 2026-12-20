@@ -1,7 +1,7 @@
 use alloc::{format, string::ToString, vec::Vec};
-use super::{LtmScore, MatchSignal, Matcher, MAX_CPS_DEPTH};
+use super::{LtmScore, MatchSignal, Matcher, SubruleArgs, MAX_CPS_DEPTH};
 use crate::regex::{
-    ast::{builtin_class_name, BuiltinClass, QuantMode, RuleArg, RxNode},
+    ast::{builtin_class_name, BuiltinClass, QuantMode, RxNode},
     types::RegexRuntimeError,
 };
 
@@ -39,7 +39,7 @@ impl<'a> Matcher<'a> {
                 rhs,
                 positive,
             } => {
-                if self.eval_param_eq(*index, rhs, *positive) {
+                if self.eval_param_eq(*index, rhs, *positive)? {
                     Ok(Some((pos, score)))
                 } else {
                     Ok(None)
@@ -95,7 +95,7 @@ impl<'a> Matcher<'a> {
                         let prev_flags = self.flags;
                         let prev_rid = self.current_rule_id.replace(cid);
                         self.flags = crule.program.flags;
-                        let fwd = self.param_stack.last().cloned().unwrap_or_default();
+                        let fwd = self.param_stack.last().cloned().flatten();
                         self.param_stack.push(fwd);
                         let cand = self.probe_declarative_prefix(
                             &crule.program.root,
@@ -132,7 +132,7 @@ impl<'a> Matcher<'a> {
                     let prev_rule =
                         core::mem::replace(&mut self.current_rule, cname.clone());
                     self.flags = prog.flags;
-                    let fwd = self.param_stack.last().cloned().unwrap_or_default();
+                    let fwd = self.param_stack.last().cloned().flatten();
                     self.param_stack.push(fwd);
                     let cand = self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
                     self.param_stack.pop();
@@ -238,7 +238,7 @@ impl<'a> Matcher<'a> {
                             }
                             let prev_flags = self.flags;
                             self.flags = prog.flags;
-                            self.param_stack.push(Vec::new());
+                            self.param_stack.push(None);
                             let res =
                                 self.probe_declarative_prefix(&prog.root, pos, depth + 1, score);
                             self.param_stack.pop();
@@ -536,7 +536,15 @@ impl<'a> Matcher<'a> {
             } => {
                 if *zero_width {
                     let m = self.mark();
-                    let sig = self.match_subrule(name, true, true, *negated, args, pos, depth)?;
+                    let sig = self.match_subrule(
+                        name,
+                        true,
+                        true,
+                        *negated,
+                        SubruleArgs::Eval(args),
+                        pos,
+                        depth,
+                    )?;
                     self.rewind(m);
                     return if matches!(sig, MatchSignal::Matched(_)) {
                         Ok(Some((pos, score)))
@@ -553,22 +561,8 @@ impl<'a> Matcher<'a> {
                         if args.is_empty() && !self.first_set_may_match_at(crule.first_set, pos) {
                             return Ok(None);
                         }
-                        let eval_args = if args.is_empty() {
-                            Vec::new()
-                        } else {
-                            let mut v = Vec::with_capacity(args.len());
-                            for a in args {
-                                match a {
-                                    RuleArg::Lit(s) => v.push(s.clone()),
-                                    RuleArg::Param(i) => {
-                                        let Some(val) = self.current_param(*i) else {
-                                            return Ok(None);
-                                        };
-                                        v.push(val.to_string());
-                                    }
-                                }
-                            }
-                            v
+                        let Some(eval_args) = self.eval_param_frame(SubruleArgs::Eval(args))? else {
+                            return Ok(None);
                         };
                         let prev_flags = self.flags;
                         let prev_rid = self.current_rule_id.replace(rid);
@@ -608,18 +602,9 @@ impl<'a> Matcher<'a> {
                     }
                     return Err(RegexRuntimeError::MissingRule(name.clone()));
                 };
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    match a {
-                        RuleArg::Lit(s) => eval_args.push(s.clone()),
-                        RuleArg::Param(i) => {
-                            let Some(val) = self.current_param(*i) else {
-                                return Ok(None);
-                            };
-                            eval_args.push(val.to_string());
-                        }
-                    }
-                }
+                let Some(eval_args) = self.eval_param_frame(SubruleArgs::Eval(args))? else {
+                    return Ok(None);
+                };
                 let prev_flags = self.flags;
                 let prev_rule = core::mem::replace(&mut self.current_rule, name.clone());
                 self.flags = prog.flags;

@@ -457,25 +457,37 @@ impl RegexProgram {
 }
 
 pub(super) fn node_has_backref(node: &RxNode) -> bool {
+    max_backref_index(node).is_some()
+}
+
+pub(super) fn max_backref_index(node: &RxNode) -> Option<usize> {
     match node {
-        RxNode::Backref(_) => true,
+        RxNode::Backref(idx) => Some(*idx),
         RxNode::Seq(xs)
         | RxNode::AltOrdered(xs)
         | RxNode::AltLongest(xs)
         | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => xs.iter().any(node_has_backref),
+        | RxNode::ConjLongest(xs) => xs.iter().filter_map(max_backref_index).max(),
         RxNode::Goal {
             open, goal, inner, ..
-        } => node_has_backref(open) || node_has_backref(goal) || node_has_backref(inner),
+        } => [open, goal, inner]
+            .into_iter()
+            .filter_map(|n| max_backref_index(n))
+            .max(),
         RxNode::Quant { body, sep, .. } => {
-            node_has_backref(body) || sep.as_deref().is_some_and(node_has_backref)
+            let a = max_backref_index(body);
+            let b = sep.as_deref().and_then(max_backref_index);
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            }
         }
         RxNode::PosCapture(inner)
         | RxNode::NamedCapture(_, inner)
         | RxNode::WithFlags { body: inner, .. }
         | RxNode::Lookahead { body: inner, .. }
-        | RxNode::Lookbehind { body: inner, .. } => node_has_backref(inner),
-        _ => false,
+        | RxNode::Lookbehind { body: inner, .. } => max_backref_index(inner),
+        _ => None,
     }
 }
 

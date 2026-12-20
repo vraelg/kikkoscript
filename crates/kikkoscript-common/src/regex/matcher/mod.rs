@@ -15,7 +15,7 @@ use super::{
         format_found_at, line_col_at, HighlightSpan, ParseError, ParseErrorKind, RegexRuntimeError,
         RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
     },
-    unicode::{eq_char, is_word_char, is_ws_char, push_unicode_casefold},
+    unicode::{eq_char, is_word_char, is_ws_char, FoldedChars},
 };
 
 mod engine;
@@ -24,23 +24,111 @@ mod quant;
 
 pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
 
-/// Compares two parameter strings honoring `:i` (`ignore_case`) and `:a` (`ascii`),
-/// matching `Matcher::match_literal` semantics (including full Unicode casefold).
-pub(super) fn eq_param_strings(lhs: &str, rhs: &str, flags: RegexFlags) -> bool {
+/// Parameter-passing descriptor for subrule calls so `<*>` `ProtoDispatch`
+/// forwards the active `Arc<[String]>` frame in O(1) with zero string copies.
+#[derive(Clone, Copy)]
+pub(super) enum SubruleArgs<'b> {
+    Eval(&'b [RuleArg]),
+    ForwardActiveFrame,
+}
+
+/// Zero-allocation, step-budgeted string equality honoring `:i` (`ignore_case`)
+/// and `:a` (`ascii`), matching `Matcher::match_literal` semantics (including
+/// full Unicode multi-scalar case folding).
+pub(super) fn eq_param_strings_budgeted(
+    lhs: &str,
+    rhs: &str,
+    flags: RegexFlags,
+    step_budget: &mut usize,
+) -> Result<bool, RegexRuntimeError> {
+    let mut tick_every_64 = |count: &mut usize| -> Result<(), RegexRuntimeError> {
+        *count += 1;
+        if (*count & 63) == 0 {
+            if *step_budget == 0 {
+                return Err(RegexRuntimeError::StepBudgetExceeded);
+            }
+            *step_budget -= 1;
+        }
+        Ok(())
+    };
     if !flags.ignore_case {
-        lhs == rhs
+        if lhs.len() != rhs.len() {
+            return Ok(false);
+        }
+        let lb = lhs.as_bytes();
+        let rb = rhs.as_bytes();
+        let mut i = 0usize;
+        while i < lb.len() {
+            let end = (i + 64).min(lb.len());
+            if i > 0 {
+                if *step_budget == 0 {
+                    return Err(RegexRuntimeError::StepBudgetExceeded);
+                }
+                *step_budget -= 1;
+            }
+            if lb[i..end] != rb[i..end] {
+                return Ok(false);
+            }
+            i = end;
+        }
+        Ok(true)
     } else if flags.ascii {
-        lhs.eq_ignore_ascii_case(rhs)
+        if lhs.len() != rhs.len() {
+            return Ok(false);
+        }
+        let mut l_chars = lhs.chars();
+        let mut r_chars = rhs.chars();
+        let mut checked = 0usize;
+        loop {
+            match (l_chars.next(), r_chars.next()) {
+                (None, None) => return Ok(true),
+                (Some(a), Some(b)) => {
+                    tick_every_64(&mut checked)?;
+                    if !eq_char(a, b, true, true) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
     } else {
-        let mut fl = String::with_capacity(lhs.len());
-        for c in lhs.chars() {
-            push_unicode_casefold(c, &mut fl);
+        let mut l_chars = lhs.chars();
+        let mut r_chars = rhs.chars();
+        let mut l_fold = FoldedChars::empty();
+        let mut r_fold = FoldedChars::empty();
+        let mut checked = 0usize;
+        loop {
+            let lc = match l_fold.next_char() {
+                Some(c) => Some(c),
+                None => match l_chars.next() {
+                    Some(ch) => {
+                        l_fold = FoldedChars::of(ch);
+                        l_fold.next_char()
+                    }
+                    None => None,
+                },
+            };
+            let rc = match r_fold.next_char() {
+                Some(c) => Some(c),
+                None => match r_chars.next() {
+                    Some(ch) => {
+                        r_fold = FoldedChars::of(ch);
+                        r_fold.next_char()
+                    }
+                    None => None,
+                },
+            };
+            match (lc, rc) {
+                (None, None) => return Ok(true),
+                (Some(a), Some(b)) => {
+                    tick_every_64(&mut checked)?;
+                    if a != b {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
         }
-        let mut fr = String::with_capacity(rhs.len());
-        for c in rhs.chars() {
-            push_unicode_casefold(c, &mut fr);
-        }
-        fl == fr
     }
 }
 
@@ -146,8 +234,10 @@ pub(super) struct Matcher<'a> {
     /// Optional `<(` / `)>` capture boundary overrides for the active rule.
     pub(super) cap_start_override: Option<usize>,
     pub(super) cap_end_override: Option<usize>,
-    /// Active rule parameter stack (for parameterized rules `<val('lambda')>`).
-    pub(super) param_stack: Vec<Vec<String>>,
+    /// Active rule parameter stack (for parameterized rules `<val('lambda')>`),
+    /// using `Option<Arc<[String]>>` so unparameterized calls allocate zero bytes
+    /// and `<*>` `ProtoDispatch` / identity forwarding clone in O(1).
+    pub(super) param_stack: Vec<Option<Arc<[String]>>>,
     /// Always-on farthest-failure diagnostic tracking.
     pub(super) current_rule: String,
     pub(super) furthest_pos: usize,
@@ -427,6 +517,7 @@ impl<'a> Matcher<'a> {
     pub(super) fn current_param(&self, index: usize) -> Option<&str> {
         self.param_stack
             .last()
+            .and_then(|opt| opt.as_deref())
             .and_then(|frame| frame.get(index))
             .map(String::as_str)
     }
@@ -439,29 +530,81 @@ impl<'a> Matcher<'a> {
         self.input.get(s..e)
     }
 
-    /// Evaluates `<?eq($param, rhs)>` / `<!eq($param, rhs)>`, honoring `:i` and `:a`.
+    /// Evaluates `<?eq($param, rhs)>` / `<!eq($param, rhs)>`, honoring `:i` and `:a`
+    /// with zero heap allocation and step-budget charging.
     #[inline]
-    pub(super) fn eval_param_eq(&self, index: usize, rhs: &RuleArg, positive: bool) -> bool {
-        let Some(lhs) = self.current_param(index) else {
-            return !positive;
+    pub(super) fn eval_param_eq(
+        &mut self,
+        index: usize,
+        rhs: &RuleArg,
+        positive: bool,
+    ) -> Result<bool, RegexRuntimeError> {
+        let frame = self.param_stack.last().and_then(|opt| opt.as_deref());
+        let Some(lhs) = frame.and_then(|f| f.get(index)).map(String::as_str) else {
+            return Ok(!positive);
         };
         let rhs_str = match rhs {
             RuleArg::Lit(s) => s.as_str(),
-            RuleArg::Param(rhs_idx) => match self.current_param(*rhs_idx) {
+            RuleArg::Param(rhs_idx) => match frame.and_then(|f| f.get(*rhs_idx)).map(String::as_str)
+            {
                 Some(s) => s,
-                None => return !positive,
+                None => return Ok(!positive),
             },
         };
-        eq_param_strings(lhs, rhs_str, self.flags) == positive
+        Ok(eq_param_strings_budgeted(lhs, rhs_str, self.flags, self.step_budget)? == positive)
     }
 
-    /// Builds `RuleArg::Param(0..N)` forwarding descriptors for the active parameter frame
-    /// (zero allocations when the current rule has no parameters).
-    #[inline]
-    pub(super) fn current_param_forward_args(&self) -> Vec<RuleArg> {
-        match self.param_stack.last() {
-            Some(frame) if !frame.is_empty() => (0..frame.len()).map(RuleArg::Param).collect(),
-            _ => Vec::new(),
+    /// Evaluates a subrule call's parameter frame with `alloc_budget` charging,
+    /// returning `Ok(None)` if a referenced `RuleArg::Param` is unbound,
+    /// `Ok(Some(None))` when unparameterized, or `Ok(Some(Some(arc)))` when bound
+    /// (reusing `Arc::clone` in O(1) for `ForwardActiveFrame` or identity forwarding).
+    pub(super) fn eval_param_frame(
+        &mut self,
+        args: SubruleArgs<'_>,
+    ) -> Result<Option<Option<Arc<[String]>>>, RegexRuntimeError> {
+        match args {
+            SubruleArgs::ForwardActiveFrame => {
+                Ok(Some(self.param_stack.last().cloned().flatten()))
+            }
+            SubruleArgs::Eval([]) => Ok(Some(None)),
+            SubruleArgs::Eval(slice) => {
+                // Fast O(1) zero-copy path when forwarding the exact active parameter frame
+                // (e.g., recursive `<loop($delim)>` or `<wrap($open, $close)>`).
+                if let Some(Some(cur)) = self.param_stack.last() {
+                    if slice.len() == cur.len()
+                        && slice
+                            .iter()
+                            .enumerate()
+                            .all(|(idx, a)| matches!(a, RuleArg::Param(i) if *i == idx))
+                    {
+                        return Ok(Some(Some(Arc::clone(cur))));
+                    }
+                }
+                let mut est_bytes = 32usize.saturating_add(slice.len().saturating_mul(24));
+                for a in slice {
+                    match a {
+                        RuleArg::Lit(s) => est_bytes = est_bytes.saturating_add(s.len()),
+                        RuleArg::Param(i) => {
+                            let Some(val) = self.current_param(*i) else {
+                                return Ok(None);
+                            };
+                            est_bytes = est_bytes.saturating_add(val.len());
+                        }
+                    }
+                }
+                self.charge_alloc(est_bytes)?;
+                let mut v = Vec::with_capacity(slice.len());
+                for a in slice {
+                    match a {
+                        RuleArg::Lit(s) => v.push(s.clone()),
+                        RuleArg::Param(i) => {
+                            let val = self.current_param(*i).unwrap();
+                            v.push(val.to_string());
+                        }
+                    }
+                }
+                Ok(Some(Some(Arc::from(v.into_boxed_slice()))))
+            }
         }
     }
 
@@ -780,37 +923,59 @@ impl<'a> Matcher<'a> {
             }
             Ok(Some(pos + consumed))
         } else {
-            // Full Unicode multi-scalar case folding (`ß` <-> `ss`, `ﬁ` <-> `fi`, etc.).
-            let mut folded_lit = String::with_capacity(lit.len());
-            for lc in lit.chars() {
-                push_unicode_casefold(lc, &mut folded_lit);
-            }
-            let target = folded_lit.as_str();
-            if target.is_empty() {
+            // Streaming zero-allocation Unicode full case folding (`ß` <-> `ss`, `ﬁ` <-> `fi`, etc.).
+            if lit.is_empty() {
                 return Ok(Some(pos));
             }
-            let mut matched = 0usize;
+            let mut l_chars = lit.chars();
+            let mut r_chars = rest.chars();
+            let mut l_fold = FoldedChars::empty();
+            let mut r_fold = FoldedChars::empty();
             let mut consumed = 0usize;
             let mut checked = 0usize;
-            let mut ch_buf = String::with_capacity(8);
-            for rc in rest.chars() {
+            loop {
+                let lc = match l_fold.next_char() {
+                    Some(c) => c,
+                    None => match l_chars.next() {
+                        Some(ch) => {
+                            l_fold = FoldedChars::of(ch);
+                            match l_fold.next_char() {
+                                Some(c) => c,
+                                None => continue,
+                            }
+                        }
+                        None => {
+                            // Succeed only on a whole input scalar boundary (never split e.g. `'ß'` -> `"ss"`).
+                            return Ok(if r_fold.is_empty() {
+                                Some(pos + consumed)
+                            } else {
+                                None
+                            });
+                        }
+                    },
+                };
+                let rc = match r_fold.next_char() {
+                    Some(c) => c,
+                    None => match r_chars.next() {
+                        Some(ch) => {
+                            consumed += ch.len_utf8();
+                            r_fold = FoldedChars::of(ch);
+                            match r_fold.next_char() {
+                                Some(c) => c,
+                                None => return Ok(None),
+                            }
+                        }
+                        None => return Ok(None),
+                    },
+                };
                 checked += 1;
                 if checked & 63 == 0 {
                     self.tick()?;
                 }
-                ch_buf.clear();
-                push_unicode_casefold(rc, &mut ch_buf);
-                let rem = &target[matched..];
-                if !rem.starts_with(ch_buf.as_str()) {
+                if lc != rc {
                     return Ok(None);
                 }
-                matched += ch_buf.len();
-                consumed += rc.len_utf8();
-                if matched == target.len() {
-                    return Ok(Some(pos + consumed));
-                }
             }
-            Ok(None)
         }
     }
 
