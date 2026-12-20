@@ -79,6 +79,24 @@ assert-eq (str-slice 0 1 "e\u{0301}x", str-scalar-slice 0 1 "e\u{0301}x") ("e\u{
 assert-eq (str-index-of "e" "e\u{0301}", str-index-of "=" "cafe\u{0301}=1") (None, Some 4)
 assert-eq (str-at 0 "👨‍👩‍👧‍👦x", str-reverse "e\u{0301}a") (Some "👨‍👩‍👧‍👦", "ae\u{0301}")
 assert-eq (bytes-len (str-to-bytes "Hi")) 2
+
+; Explicit Unicode 17.0 normalization, canonical equality/ordering, §3.13 caseless fold, and Raku S05 NFC/grapheme regex parity.
+assert-eq (str-nfc "e\u{0301}") "\u{00E9}"
+assert-eq (str-nfd "\u{00E9}") "e\u{0301}"
+assert-eq (str-nfkc "\u{FB01}le") "file"
+assert-eq (str-nfkd "\u{212B}") "A\u{030A}"
+assert-eq (str-is-nfc "\u{00E9}", str-is-nfc "e\u{0301}", str-is-nfc "\u{0F73}") (true, false, false)
+assert-eq (str-canon-eq "caf\u{00E9}" "cafe\u{0301}", str-canon-eq "e" "e\u{0301}") (true, false)
+assert-eq (str-canon-cmp "caf\u{00E9}" "cafe\u{0301}") 0
+assert-eq (str-fold-case "\u{0390}" == str-fold-case "\u{03AA}\u{0301}") true
+assert-eq (str-fold-case "\u{1F80}" == str-fold-case "\u{03B1}\u{0345}\u{0313}") true
+assert-eq (std.ord.nfc-ops.eq "caf\u{00E9}" "cafe\u{0301}") true
+assert-eq (std.ord.nfc-ops.sort ["b", "e\u{0301}", "a"]) ["a", "b", "e\u{0301}"]
+assert-eq ("cafe\u{0301}" ~~ /'caf\x[00E9]'/) true
+assert-eq ("e\u{0301}" ~~ /'e'/) false
+assert-eq ("\u{03AA}\u{0301}" ~~ /:i '\x[0390]'/) true
+assert-eq (regex-match /^ . $ / "e\u{0301}" |> map-option .text) (Some "e\u{0301}")
+assert-eq (regex-match /^ <[\x[AC00]..\x[D7A3]]> $ / "\u{1100}\u{1161}" |> map-option .text) (Some "\u{1100}\u{1161}")
 :ok
 "#,
     );

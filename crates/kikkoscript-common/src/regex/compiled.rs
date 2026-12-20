@@ -692,14 +692,15 @@ fn builtin_first_set(cls: BuiltinClass, flags: RegexFlags) -> FirstSet {
     }
 }
 
+/// ASCII bytes that have a non-ASCII Unicode 17.0 canonical singleton decomposition
+/// (`U+037E` -> `';'`, `U+212A` -> `'K'`, `U+1FEF` -> ``'`'``).
+const ASCII_CANON_SINGLETON_MASK: u128 = (1u128 << b';') | (1u128 << b'K') | (1u128 << b'`');
+
 fn charset_first_set(set: &CharSet, flags: RegexFlags) -> FirstSet {
-    let mut mask = 0u128;
-    for b in 0u8..128 {
-        if set.matches(b as char, flags.ignore_case, flags.ascii) {
-            mask |= 1u128 << b;
-        }
-    }
-    let matches_non_ascii = if set.negated || (flags.ignore_case && !flags.ascii) {
+    let mask = set.ascii_mask(flags.ignore_case, flags.ascii);
+    let matches_non_ascii = if set.negated
+        || (!flags.ascii && (flags.ignore_case || (mask & ASCII_CANON_SINGLETON_MASK) != 0))
+    {
         true
     } else {
         set.chars.iter().any(|c| !c.is_ascii())
@@ -715,11 +716,18 @@ fn charset_first_set(set: &CharSet, flags: RegexFlags) -> FirstSet {
 fn composite_class_first_set(cc: &CompositeCharClass, flags: RegexFlags) -> FirstSet {
     let mut mask = 0u128;
     for b in 0u8..128 {
-        if cc.matches(b as char, flags.ignore_case, flags.ascii) {
+        let hit = if flags.ascii {
+            cc.matches(b as char, flags.ignore_case, true)
+        } else {
+            let mut buf = [0u8; 4];
+            let s = (b as char).encode_utf8(&mut buf);
+            cc.matches_grapheme(s, flags.ignore_case)
+        };
+        if hit {
             mask |= 1u128 << b;
         }
     }
-    let matches_non_ascii = if cc.negated {
+    let matches_non_ascii = if cc.negated || (!flags.ascii && (mask & ASCII_CANON_SINGLETON_MASK) != 0) {
         true
     } else {
         cc.terms.iter().any(|(is_add, atom)| {
@@ -745,14 +753,31 @@ fn literal_first_set(lit: &str, flags: RegexFlags) -> FirstSet {
     };
     if !flags.ignore_case {
         if ch.is_ascii() {
+            let b = ch as u8;
+            let bit = 1u128 << b;
+            // In Unicode mode:
+            // - ASCII bytes `';'`, `'K'`, ``'`'`` match non-ASCII canonical singletons.
+            // - An ASCII char followed by a non-ASCII combining mark (`"e\u{0301}"`)
+            //   can match a precomposed non-ASCII character (`"é"`).
+            let matches_non_ascii = !flags.ascii
+                && ((bit & ASCII_CANON_SINGLETON_MASK) != 0
+                    || lit.as_bytes().get(1).is_some_and(|&nb| nb >= 128));
             FirstSet {
-                ascii_mask: 1u128 << (ch as u8),
-                matches_non_ascii: false,
+                ascii_mask: bit,
+                matches_non_ascii,
                 nullable: false,
             }
         } else {
+            let mut mask = 0u128;
+            if !flags.ascii {
+                if let Some(canon) = crate::unicode::norm::canon_decomp_1(ch) {
+                    if canon.is_ascii() {
+                        mask |= 1u128 << (canon as u8);
+                    }
+                }
+            }
             FirstSet {
-                ascii_mask: 0,
+                ascii_mask: mask,
                 matches_non_ascii: true,
                 nullable: false,
             }
@@ -778,13 +803,21 @@ fn literal_first_set(lit: &str, flags: RegexFlags) -> FirstSet {
         if ch.is_ascii() {
             mask |= 1u128 << (ch.to_ascii_lowercase() as u8);
             mask |= 1u128 << (ch.to_ascii_uppercase() as u8);
-        } else if let Some(first_folded) = super::unicode::FoldedChars::of(ch).next_char() {
-            // Non-ASCII scalars whose Unicode CaseFolding.txt C+F expansion begins
-            // with an ASCII scalar (`ﬁ` -> `fi`, `ß` -> `ss`, `ſ` -> `s`, `K` -> `k`,
-            // `ẖ` -> `h\u{0331}`, etc.) can match ASCII lead bytes under `:i`.
-            if first_folded.is_ascii() {
-                mask |= 1u128 << (first_folded.to_ascii_lowercase() as u8);
-                mask |= 1u128 << (first_folded.to_ascii_uppercase() as u8);
+        } else {
+            if let Some(canon) = crate::unicode::norm::canon_decomp_1(ch) {
+                if canon.is_ascii() {
+                    mask |= 1u128 << (canon.to_ascii_lowercase() as u8);
+                    mask |= 1u128 << (canon.to_ascii_uppercase() as u8);
+                }
+            }
+            if let Some(first_folded) = super::unicode::FoldedChars::of(ch).next_char() {
+                // Non-ASCII scalars whose Unicode CaseFolding.txt C+F expansion begins
+                // with an ASCII scalar (`ﬁ` -> `fi`, `ß` -> `ss`, `ſ` -> `s`, `K` -> `k`,
+                // `ẖ` -> `h\u{0331}`, etc.) can match ASCII lead bytes under `:i`.
+                if first_folded.is_ascii() {
+                    mask |= 1u128 << (first_folded.to_ascii_lowercase() as u8);
+                    mask |= 1u128 << (first_folded.to_ascii_uppercase() as u8);
+                }
             }
         }
         // Conservative on non-ASCII under full Unicode casefold (`ss` <-> `ß`, `fi` <-> `ﬁ`, etc.).

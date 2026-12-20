@@ -184,11 +184,21 @@ impl Unifier {
             | Builtin::StrTrimEnd
             | Builtin::StrUpper
             | Builtin::StrLower
-            | Builtin::StrFoldCase => pure_fn(self, Ty::String, Ty::String),
-            Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
+            | Builtin::StrFoldCase
+            | Builtin::StrNfc
+            | Builtin::StrNfd
+            | Builtin::StrNfkc
+            | Builtin::StrNfkd => pure_fn(self, Ty::String, Ty::String),
+            Builtin::StrIsNfc => pure_fn(self, Ty::String, Ty::Bool),
+            Builtin::StrContains
+            | Builtin::StrStartsWith
+            | Builtin::StrEndsWith
+            | Builtin::StrCanonEq => {
                 curried_fn(self, vec![Ty::String, Ty::String], Ty::Bool, None)
             }
-            Builtin::StrCompare => curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None),
+            Builtin::StrCompare | Builtin::StrCanonCmp => {
+                curried_fn(self, vec![Ty::String, Ty::String], Ty::Int, None)
+            }
             Builtin::StrIndexOf => {
                 let opt = self.option_ty(Ty::Int);
                 curried_fn(self, vec![Ty::String, Ty::String], opt, None)

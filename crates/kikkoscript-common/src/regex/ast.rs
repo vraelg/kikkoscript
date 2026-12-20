@@ -190,11 +190,81 @@ impl CharSet {
     pub fn ascii_mask(&self, ignore_case: bool, ascii: bool) -> u128 {
         let mut mask = 0u128;
         for b in 0u8..128 {
-            if self.matches(b as char, ignore_case, ascii) {
+            let hit = if ascii {
+                self.matches(b as char, ignore_case, true)
+            } else {
+                self.matches_single_unicode(b as char, ignore_case)
+            };
+            if hit {
                 mask |= 1u128 << b;
             }
         }
         mask
+    }
+
+    /// Canonical Unicode single-scalar match (honoring NFC singleton equivalence
+    /// such as `U+212A` <-> `'K'`, `U+037E` <-> `';'`, `U+1FEF` <-> ``'`'``,
+    /// `U+212B` <-> `'Å'`). Expects `ch` to already be in NFC when non-ASCII.
+    pub(super) fn matches_single_unicode(&self, ch: char, ignore_case: bool) -> bool {
+        let ch_nfc = crate::unicode::norm::canon_decomp_1(ch).unwrap_or(ch);
+        let mut hit = self.chars.iter().any(|&c| {
+            let c_nfc = crate::unicode::norm::canon_decomp_1(c).unwrap_or(c);
+            if ignore_case {
+                eq_char(ch_nfc, c_nfc, true, false)
+            } else {
+                ch_nfc == c_nfc
+            }
+        });
+        if !hit {
+            hit = self.ranges.iter().any(|&(lo, hi)| {
+                let lo_nfc = crate::unicode::norm::canon_decomp_1(lo).unwrap_or(lo);
+                let hi_nfc = crate::unicode::norm::canon_decomp_1(hi).unwrap_or(hi);
+                if ignore_case {
+                    let single_fold = super::unicode::FoldedChars::of(ch_nfc).as_single();
+                    let single_lo = {
+                        let mut it = ch_nfc.to_lowercase();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => Some(c),
+                            _ => None,
+                        }
+                    };
+                    let single_hi = {
+                        let mut it = ch_nfc.to_uppercase();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => Some(c),
+                            _ => None,
+                        }
+                    };
+                    (ch_nfc >= lo_nfc && ch_nfc <= hi_nfc)
+                        || single_fold.is_some_and(|c| c >= lo_nfc && c <= hi_nfc)
+                        || single_lo.is_some_and(|c| c >= lo_nfc && c <= hi_nfc)
+                        || single_hi.is_some_and(|c| c >= lo_nfc && c <= hi_nfc)
+                } else {
+                    ch_nfc >= lo_nfc && ch_nfc <= hi_nfc
+                }
+            });
+        }
+        if self.negated {
+            !hit
+        } else {
+            hit
+        }
+    }
+
+    /// Matches a single UAX #29 grapheme cluster (provided in NFC) against this
+    /// character class in Raku S05 Unicode mode. Single-scalar NFC graphemes
+    /// (including composed `"e\u{0301}"` -> `'é'` and Hangul NFD -> Hangul LV/LVT)
+    /// match canonically; multi-scalar NFC graphemes only match negated classes.
+    pub(super) fn matches_grapheme(&self, g_nfc: &str, ignore_case: bool) -> bool {
+        let mut chars = g_nfc.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if chars.next().is_none() {
+            self.matches_single_unicode(first, ignore_case)
+        } else {
+            self.negated
+        }
     }
 
     pub(super) fn matches(&self, ch: char, ignore_case: bool, ascii: bool) -> bool {
@@ -280,6 +350,32 @@ impl CompositeCharClass {
             let hit = match atom {
                 CharAtom::Builtin(cls) => cls.matches_char(ch, ignore_case, ascii),
                 CharAtom::Set(set) => set.matches(ch, ignore_case, ascii),
+            };
+            if *is_add {
+                acc |= hit;
+            } else {
+                acc &= !hit;
+            }
+        }
+        if self.negated {
+            !acc
+        } else {
+            acc
+        }
+    }
+
+    /// Matches a single UAX #29 grapheme cluster (provided in NFC) in Raku S05
+    /// Unicode mode: built-in Unicode classes inspect the cluster's base scalar,
+    /// while explicit `<[...]>` sets test canonical single-scalar equality.
+    pub(super) fn matches_grapheme(&self, g_nfc: &str, ignore_case: bool) -> bool {
+        let Some(base) = g_nfc.chars().next() else {
+            return false;
+        };
+        let mut acc = false;
+        for (is_add, atom) in &self.terms {
+            let hit = match atom {
+                CharAtom::Builtin(cls) => cls.matches_char(base, ignore_case, false),
+                CharAtom::Set(set) => set.matches_grapheme(g_nfc, ignore_case),
             };
             if *is_add {
                 acc |= hit;

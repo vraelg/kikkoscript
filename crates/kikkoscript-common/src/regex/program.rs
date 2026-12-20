@@ -7,7 +7,7 @@ use alloc::{
 use crate::error::RegexCompileError;
 use super::{
     ast::{node_has_backref, RegexFlags, RegexProgram},
-    matcher::{MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
+    matcher::{next_unit_end, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     parser::RxParser,
     types::{RegexMatch, RegexRuntimeError},
 };
@@ -250,7 +250,10 @@ impl RegexProgram {
             if pos >= input.len() {
                 return Ok(None);
             }
-            pos += input[pos..].chars().next().unwrap().len_utf8();
+            pos = match next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                Some(next) => next,
+                None => return Ok(None),
+            };
         }
     }
 
@@ -321,13 +324,13 @@ impl RegexProgram {
                 let advance = end.max(m_end);
                 if advance > pos {
                     pos = advance;
-                } else if pos < input.len() {
-                    pos += input[pos..].chars().next().unwrap().len_utf8();
+                } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                    pos = next;
                 } else {
                     break;
                 }
-            } else if pos < input.len() {
-                pos += input[pos..].chars().next().unwrap().len_utf8();
+            } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                pos = next;
             } else {
                 break;
             }
@@ -392,13 +395,13 @@ impl RegexProgram {
                 let advance = end.max(m_end);
                 if advance > pos {
                     pos = advance;
-                } else if pos < input.len() {
-                    pos += input[pos..].chars().next().unwrap().len_utf8();
+                } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                    pos = next;
                 } else {
                     break;
                 }
-            } else if pos < input.len() {
-                pos += input[pos..].chars().next().unwrap().len_utf8();
+            } else if let Some(next) = next_unit_end(input, pos, input.len(), self.flags.ascii) {
+                pos = next;
             } else {
                 break;
             }

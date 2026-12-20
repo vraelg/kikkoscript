@@ -154,6 +154,13 @@ impl Fiber {
             | Builtin::StrCodepoints
             | Builtin::StrFromCodepoints
             | Builtin::StrFoldCase
+            | Builtin::StrNfc
+            | Builtin::StrNfd
+            | Builtin::StrNfkc
+            | Builtin::StrNfkd
+            | Builtin::StrIsNfc
+            | Builtin::StrCanonEq
+            | Builtin::StrCanonCmp
             | Builtin::StrRepeat
             | Builtin::ParseIntRadix
             | Builtin::StrConcat

@@ -294,6 +294,13 @@ define_builtins! {
     StrCodepoints => ("str-codepoints", 1, Public),
     StrFromCodepoints => ("str-from-codepoints", 1, Public),
     StrFoldCase => ("str-fold-case", 1, Public),
+    StrNfc => ("str-nfc", 1, Public),
+    StrNfd => ("str-nfd", 1, Public),
+    StrNfkc => ("str-nfkc", 1, Public),
+    StrNfkd => ("str-nfkd", 1, Public),
+    StrIsNfc => ("str-is-nfc", 1, Public),
+    StrCanonEq => ("str-canon-eq", 2, Public),
+    StrCanonCmp => ("str-canon-cmp", 2, Public),
     StrRepeat => ("str-repeat", 2, Public),
     ParseIntRadix => ("parse-int-radix", 2, Public),
     /// Strict single-pass concatenation of a list of UTF-8 strings (`[String] -> String`).

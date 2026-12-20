@@ -1,4 +1,5 @@
 use alloc::{
+    borrow::Cow,
     collections::BTreeMap,
     format,
     string::{String, ToString},
@@ -15,7 +16,14 @@ use super::{
         format_found_at, line_col_at, HighlightSpan, ParseError, ParseErrorKind, RegexRuntimeError,
         RuleId, SliceContext, SpanNode, TraceEvent, TraceEventKind,
     },
-    unicode::{eq_char, is_word_char, is_ws_char, FoldedChars},
+    unicode::{eq_char, is_word_char, is_ws_char},
+};
+use crate::unicode::{
+    grapheme::next_grapheme_end,
+    norm::{
+        canon_decomp_1, canon_eq_budgeted, canonical_casefold_budgeted, is_nfc_quick,
+        normalize_nfc_budgeted, NfcQuickCheck, NormError,
+    },
 };
 
 mod engine;
@@ -23,6 +31,76 @@ mod ltm;
 mod quant;
 
 pub const DEFAULT_MAX_RULE_DEPTH: usize = 96;
+
+#[inline]
+pub(super) fn norm_err_to_regex(e: NormError, alloc_budget: usize) -> RegexRuntimeError {
+    match e {
+        NormError::StepBudgetExceeded => RegexRuntimeError::StepBudgetExceeded,
+        NormError::MemoryBudgetExceeded => RegexRuntimeError::OutputLimitExceeded(alloc_budget),
+    }
+}
+
+/// Advances one atomic matching unit from `pos` within `input[..match_end]`:
+/// one UTF-8 scalar under `:a` (`ascii == true`), or one full UAX #29 extended
+/// grapheme cluster in default Raku S05 Unicode mode (with O(1) isolated-ASCII fast path).
+#[inline]
+pub(super) fn next_unit_end(
+    input: &str,
+    pos: usize,
+    match_end: usize,
+    ascii: bool,
+) -> Option<usize> {
+    if pos >= match_end {
+        return None;
+    }
+    let bytes = &input.as_bytes()[..match_end];
+    let b0 = bytes[pos];
+    if ascii {
+        if b0 < 0x80 {
+            return Some(pos + 1);
+        }
+        return input[pos..match_end]
+            .chars()
+            .next()
+            .map(|c| pos + c.len_utf8());
+    }
+    if b0 < 0x80 && b0 != b'\r' && (pos + 1 >= match_end || bytes[pos + 1] < 0x80) {
+        return Some(pos + 1);
+    }
+    next_grapheme_end(&input[..match_end], pos)
+}
+
+/// Returns `true` if `end` is a UAX #29 extended grapheme cluster boundary
+/// inside `s` (knowing `start` is a grapheme boundary and `start < end <= s.len()`).
+#[inline]
+fn is_grapheme_boundary_after(s: &str, start: usize, end: usize) -> bool {
+    if end >= s.len() {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    let prev_b = bytes[end - 1];
+    let next_b = bytes[end];
+    if prev_b < 0x80 && prev_b != b'\r' && next_b < 0x80 {
+        return true;
+    }
+    // Back up at most to the nearest isolated ASCII byte to avoid rescanning
+    // huge ASCII prefixes before a trailing combining sequence.
+    let mut scan = end - 1;
+    while scan > start {
+        if bytes[scan] < 0x80 && bytes[scan] != b'\r' && bytes[scan - 1] < 0x80 && bytes[scan - 1] != b'\r' {
+            break;
+        }
+        scan -= 1;
+    }
+    let mut cur = scan;
+    while cur < end {
+        match next_grapheme_end(s, cur) {
+            Some(next) => cur = next,
+            None => return false,
+        }
+    }
+    cur == end
+}
 
 /// Parameter-passing descriptor for subrule calls so `<*>` `ProtoDispatch`
 /// forwards the active `Arc<[String]>` frame in O(1) with zero string copies.
@@ -32,9 +110,8 @@ pub(super) enum SubruleArgs<'b> {
     ForwardActiveFrame,
 }
 
-/// Zero-allocation, step-budgeted string equality honoring `:i` (`ignore_case`)
-/// and `:a` (`ascii`), matching `Matcher::match_literal` semantics (including
-/// full Unicode multi-scalar case folding).
+/// Step-budgeted string equality honoring `:i` (`ignore_case`), `:a` (`ascii`),
+/// and Unicode 17.0 canonical (NFC) / §3.13 canonical caseless equivalence.
 pub(super) fn eq_param_strings_budgeted(
     lhs: &str,
     rhs: &str,
@@ -51,84 +128,71 @@ pub(super) fn eq_param_strings_budgeted(
         }
         Ok(())
     };
-    if !flags.ignore_case {
-        if lhs.len() != rhs.len() {
-            return Ok(false);
-        }
-        let lb = lhs.as_bytes();
-        let rb = rhs.as_bytes();
-        let mut i = 0usize;
-        while i < lb.len() {
-            let end = (i + 64).min(lb.len());
-            if i > 0 {
-                if *step_budget == 0 {
-                    return Err(RegexRuntimeError::StepBudgetExceeded);
-                }
-                *step_budget -= 1;
-            }
-            if lb[i..end] != rb[i..end] {
+    const PARAM_NORM_LIMIT: usize = 4 * 1024 * 1024;
+    if flags.ascii {
+        if !flags.ignore_case {
+            if lhs.len() != rhs.len() {
                 return Ok(false);
             }
-            i = end;
-        }
-        Ok(true)
-    } else if flags.ascii {
-        if lhs.len() != rhs.len() {
-            return Ok(false);
-        }
-        let mut l_chars = lhs.chars();
-        let mut r_chars = rhs.chars();
-        let mut checked = 0usize;
-        loop {
-            match (l_chars.next(), r_chars.next()) {
-                (None, None) => return Ok(true),
-                (Some(a), Some(b)) => {
-                    tick_every_64(&mut checked)?;
-                    if !eq_char(a, b, true, true) {
-                        return Ok(false);
+            let lb = lhs.as_bytes();
+            let rb = rhs.as_bytes();
+            let mut i = 0usize;
+            while i < lb.len() {
+                let end = (i + 64).min(lb.len());
+                if i > 0 {
+                    if *step_budget == 0 {
+                        return Err(RegexRuntimeError::StepBudgetExceeded);
                     }
+                    *step_budget -= 1;
                 }
-                _ => return Ok(false),
+                if lb[i..end] != rb[i..end] {
+                    return Ok(false);
+                }
+                i = end;
+            }
+            Ok(true)
+        } else {
+            if lhs.len() != rhs.len() {
+                return Ok(false);
+            }
+            let mut l_chars = lhs.chars();
+            let mut r_chars = rhs.chars();
+            let mut checked = 0usize;
+            loop {
+                match (l_chars.next(), r_chars.next()) {
+                    (None, None) => return Ok(true),
+                    (Some(a), Some(b)) => {
+                        tick_every_64(&mut checked)?;
+                        if !eq_char(a, b, true, true) {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Ok(false),
+                }
             }
         }
+    } else if !flags.ignore_case {
+        canon_eq_budgeted(lhs, rhs, step_budget, PARAM_NORM_LIMIT)
+            .map_err(|e| norm_err_to_regex(e, PARAM_NORM_LIMIT))
     } else {
-        let mut l_chars = lhs.chars();
-        let mut r_chars = rhs.chars();
-        let mut l_fold = FoldedChars::empty();
-        let mut r_fold = FoldedChars::empty();
-        let mut checked = 0usize;
-        loop {
-            let lc = match l_fold.next_char() {
-                Some(c) => Some(c),
-                None => match l_chars.next() {
-                    Some(ch) => {
-                        l_fold = FoldedChars::of(ch);
-                        l_fold.next_char()
-                    }
-                    None => None,
-                },
-            };
-            let rc = match r_fold.next_char() {
-                Some(c) => Some(c),
-                None => match r_chars.next() {
-                    Some(ch) => {
-                        r_fold = FoldedChars::of(ch);
-                        r_fold.next_char()
-                    }
-                    None => None,
-                },
-            };
-            match (lc, rc) {
-                (None, None) => return Ok(true),
-                (Some(a), Some(b)) => {
-                    tick_every_64(&mut checked)?;
-                    if a != b {
-                        return Ok(false);
-                    }
-                }
-                _ => return Ok(false),
+        if lhs.is_ascii() && rhs.is_ascii() {
+            if lhs.len() != rhs.len() {
+                return Ok(false);
             }
+            let mut checked = 0usize;
+            for (&a, &b) in lhs.as_bytes().iter().zip(rhs.as_bytes().iter()) {
+                tick_every_64(&mut checked)?;
+                if !a.eq_ignore_ascii_case(&b) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
+        let lf = canonical_casefold_budgeted(lhs, step_budget, PARAM_NORM_LIMIT)
+            .map_err(|e| norm_err_to_regex(e, PARAM_NORM_LIMIT))?;
+        let rf = canonical_casefold_budgeted(rhs, step_budget, PARAM_NORM_LIMIT)
+            .map_err(|e| norm_err_to_regex(e, PARAM_NORM_LIMIT))?;
+        Ok(lf == rf)
     }
 }
 
@@ -973,31 +1037,67 @@ impl<'a> Matcher<'a> {
 
     #[inline]
     pub(super) fn first_set_may_match_at(&self, fs: super::compiled::FirstSet, pos: usize) -> bool {
-        fs.may_match_at(&self.input[..self.match_end], pos)
+        if fs.nullable {
+            return true;
+        }
+        let bytes = &self.input.as_bytes()[..self.match_end];
+        let Some(&b) = bytes.get(pos) else {
+            return false;
+        };
+        if b < 128 {
+            if ((fs.ascii_mask >> b) & 1) != 0 {
+                return true;
+            }
+            // In Unicode NFC/grapheme mode, an ASCII lead byte followed by a
+            // non-ASCII combining mark (`>= 0x80`) may compose into a non-ASCII
+            // character (e.g. `"e\u{0301}"` -> `'é'`).
+            !self.flags.ascii
+                && fs.matches_non_ascii
+                && bytes.get(pos + 1).is_some_and(|&nb| nb >= 128)
+        } else {
+            fs.matches_non_ascii
+        }
+    }
+
+    /// Returns the NFC of a single grapheme cluster `g`, borrowing with zero
+    /// allocation whenever `g` is already ASCII or passes `NFC_QC == Yes`.
+    #[inline]
+    pub(super) fn grapheme_nfc<'b>(&mut self, g: &'b str) -> Result<Cow<'b, str>, RegexRuntimeError> {
+        if g.len() <= 1 || is_nfc_quick(g) == NfcQuickCheck::Yes {
+            return Ok(Cow::Borrowed(g));
+        }
+        let rem = self.alloc_budget.saturating_sub(self.alloc_used).max(256);
+        let norm = normalize_nfc_budgeted(g, self.step_budget, rem)
+            .map_err(|e| norm_err_to_regex(e, self.alloc_budget))?;
+        Ok(Cow::Owned(norm))
     }
 
     #[inline]
     pub(super) fn match_literal(&mut self, lit: &str, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
+        if lit.is_empty() {
+            return Ok(Some(pos));
+        }
         let rest = self.rest_at(pos);
-        if !self.flags.ignore_case {
-            if rest.len() < lit.len() {
-                return Ok(None);
-            }
-            let rb = rest.as_bytes();
-            let lb = lit.as_bytes();
-            let mut i = 0usize;
-            while i < lb.len() {
-                let end = (i + 64).min(lb.len());
-                if i > 0 {
-                    self.tick()?;
-                }
-                if rb[i..end] != lb[i..end] {
+        if self.flags.ascii {
+            if !self.flags.ignore_case {
+                if rest.len() < lit.len() {
                     return Ok(None);
                 }
-                i = end;
+                let rb = rest.as_bytes();
+                let lb = lit.as_bytes();
+                let mut i = 0usize;
+                while i < lb.len() {
+                    let end = (i + 64).min(lb.len());
+                    if i > 0 {
+                        self.tick()?;
+                    }
+                    if rb[i..end] != lb[i..end] {
+                        return Ok(None);
+                    }
+                    i = end;
+                }
+                return Ok(Some(pos + lit.len()));
             }
-            Ok(Some(pos + lit.len()))
-        } else if self.flags.ascii {
             let mut r_chars = rest.chars();
             let mut consumed = 0usize;
             let mut checked = 0usize;
@@ -1014,62 +1114,150 @@ impl<'a> Matcher<'a> {
                 }
                 consumed += rc.len_utf8();
             }
-            Ok(Some(pos + consumed))
-        } else {
-            // Streaming zero-allocation Unicode full case folding (`ß` <-> `ss`, `ﬁ` <-> `fi`, etc.).
-            if lit.is_empty() {
-                return Ok(Some(pos));
+            return Ok(Some(pos + consumed));
+        }
+
+        // Default Raku S05 Unicode mode: grapheme-atomic + NFC canonical equivalence
+        // (and Unicode §3.13 canonical caseless equivalence under `:i`).
+        let bounded_input = &self.input[..self.match_end];
+        if !self.flags.ignore_case {
+            // Fast zero-alloc ASCII byte path when both `lit` and `rest` prefix match directly.
+            let lb = lit.as_bytes();
+            let rb = rest.as_bytes();
+            if rb.len() >= lb.len() {
+                let mut matched_exact = true;
+                let mut mismatch_byte = 0u8;
+                let mut i = 0usize;
+                while i < lb.len() {
+                    if (i & 63) == 0 && i > 0 {
+                        self.tick()?;
+                    }
+                    if rb[i] != lb[i] {
+                        matched_exact = false;
+                        mismatch_byte = rb[i];
+                        break;
+                    }
+                    i += 1;
+                }
+                if matched_exact {
+                    let end = pos + lit.len();
+                    if is_grapheme_boundary_after(bounded_input, pos, end) {
+                        return Ok(Some(end));
+                    }
+                    // Matched raw bytes landed mid-grapheme (e.g. `/e/` on `"e\u{0301}"` or
+                    // `/\r/` on `"\r\n"`): cannot split an atomic grapheme cluster.
+                    return Ok(None);
+                }
+                // If `lit` is pure ASCII and the mismatching input byte is also ASCII (not
+                // followed by a combining mark), no canonical NFC match is possible.
+                if lit.is_ascii()
+                    && mismatch_byte < 0x80
+                    && rb.get(i + 1).is_none_or(|&nb| nb < 0x80)
+                {
+                    return Ok(None);
+                }
+            } else if lit.is_ascii() && rest.is_ascii() {
+                return Ok(None);
             }
-            let mut l_chars = lit.chars();
-            let mut r_chars = rest.chars();
-            let mut l_fold = FoldedChars::empty();
-            let mut r_fold = FoldedChars::empty();
-            let mut consumed = 0usize;
+
+            // Grapheme-by-grapheme Unicode 17.0 canonical NFC comparison.
+            let mut l_pos = 0usize;
+            let mut r_pos = pos;
             let mut checked = 0usize;
-            loop {
-                let lc = match l_fold.next_char() {
-                    Some(c) => c,
-                    None => match l_chars.next() {
-                        Some(ch) => {
-                            l_fold = FoldedChars::of(ch);
-                            match l_fold.next_char() {
-                                Some(c) => c,
-                                None => continue,
-                            }
-                        }
-                        None => {
-                            // Succeed only on a whole input scalar boundary (never split e.g. `'ß'` -> `"ss"`).
-                            return Ok(if r_fold.is_empty() {
-                                Some(pos + consumed)
-                            } else {
-                                None
-                            });
-                        }
-                    },
-                };
-                let rc = match r_fold.next_char() {
-                    Some(c) => c,
-                    None => match r_chars.next() {
-                        Some(ch) => {
-                            consumed += ch.len_utf8();
-                            r_fold = FoldedChars::of(ch);
-                            match r_fold.next_char() {
-                                Some(c) => c,
-                                None => return Ok(None),
-                            }
-                        }
-                        None => return Ok(None),
-                    },
-                };
+            let rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used).max(4096);
+            while l_pos < lit.len() {
                 checked += 1;
-                if checked & 63 == 0 {
+                if (checked & 15) == 0 {
                     self.tick()?;
                 }
-                if lc != rc {
+                let Some(l_end) = next_grapheme_end(lit, l_pos) else {
+                    break;
+                };
+                let Some(r_end) = next_grapheme_end(bounded_input, r_pos) else {
+                    return Ok(None);
+                };
+                let lg = &lit[l_pos..l_end];
+                let rg = &bounded_input[r_pos..r_end];
+                let eq = canon_eq_budgeted(lg, rg, self.step_budget, rem_alloc)
+                    .map_err(|e| norm_err_to_regex(e, self.alloc_budget))?;
+                if !eq {
+                    return Ok(None);
+                }
+                l_pos = l_end;
+                r_pos = r_end;
+            }
+            return Ok(Some(r_pos));
+        }
+
+        // Unicode `:i` (case-insensitive) mode: fast ASCII path first.
+        if lit.is_ascii() && rest.len() >= lit.len() {
+            let lb = lit.as_bytes();
+            let rb = rest.as_bytes();
+            let mut all_ascii_match = true;
+            let mut saw_non_ascii = false;
+            for i in 0..lb.len() {
+                if (i & 63) == 0 && i > 0 {
+                    self.tick()?;
+                }
+                let r = rb[i];
+                if r >= 0x80 {
+                    saw_non_ascii = true;
+                    all_ascii_match = false;
+                    break;
+                }
+                if !r.eq_ignore_ascii_case(&lb[i]) {
+                    all_ascii_match = false;
+                    break;
+                }
+            }
+            if all_ascii_match {
+                let end = pos + lit.len();
+                if is_grapheme_boundary_after(bounded_input, pos, end) {
+                    return Ok(Some(end));
+                }
+                return Ok(None);
+            }
+            if !saw_non_ascii && rest.as_bytes().get(lit.len()).is_none_or(|&b| b < 0x80) {
+                // Verify no non-ASCII byte occurred anywhere in the mismatched prefix.
+                let mut has_non_ascii = false;
+                for &b in &rb[..lb.len()] {
+                    if b >= 0x80 {
+                        has_non_ascii = true;
+                        break;
+                    }
+                }
+                if !has_non_ascii {
                     return Ok(None);
                 }
             }
         }
+
+        // General Unicode §3.13 canonical caseless grapheme-atomic matcher.
+        let rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used).max(4096);
+        let lit_folded = canonical_casefold_budgeted(lit, self.step_budget, rem_alloc)
+            .map_err(|e| norm_err_to_regex(e, self.alloc_budget))?;
+        let mut matched_bytes = 0usize;
+        let mut cur = pos;
+        let mut checked = 0usize;
+        while matched_bytes < lit_folded.len() {
+            checked += 1;
+            if (checked & 15) == 0 {
+                self.tick()?;
+            }
+            let Some(g_end) = next_unit_end(self.input, cur, self.match_end, false) else {
+                return Ok(None);
+            };
+            let rg = &bounded_input[cur..g_end];
+            let rg_folded = canonical_casefold_budgeted(rg, self.step_budget, rem_alloc)
+                .map_err(|e| norm_err_to_regex(e, self.alloc_budget))?;
+            if lit_folded[matched_bytes..].starts_with(rg_folded.as_str()) {
+                matched_bytes += rg_folded.len();
+                cur = g_end;
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(cur))
     }
 
     #[inline]
@@ -1088,6 +1276,61 @@ impl<'a> Matcher<'a> {
         } else {
             self.slice_ctx.next_char
         }
+    }
+
+    /// Base scalar of the unit immediately before `pos` (honoring grapheme
+    /// boundaries in Unicode mode so `"cafe\u{0301}"` ends on a word character).
+    #[inline]
+    fn unit_base_before(&self, pos: usize) -> Option<char> {
+        if self.flags.ascii {
+            return self.char_before(pos);
+        }
+        if pos == 0 {
+            return self.slice_ctx.prev_char;
+        }
+        let bytes = self.input.as_bytes();
+        if bytes[pos - 1] < 0x80 {
+            return Some(bytes[pos - 1] as char);
+        }
+        // Scan back to the nearest isolated ASCII byte, then step forward by
+        // graphemes to locate the exact start of the grapheme ending at `pos`.
+        let mut scan = pos - 1;
+        while scan > 0 {
+            if bytes[scan] < 0x80
+                && bytes[scan] != b'\r'
+                && bytes[scan - 1] < 0x80
+                && bytes[scan - 1] != b'\r'
+            {
+                break;
+            }
+            scan -= 1;
+        }
+        while scan > 0 && !self.input.is_char_boundary(scan) {
+            scan -= 1;
+        }
+        let mut cur = scan;
+        let mut last_start = scan;
+        while cur < pos {
+            last_start = cur;
+            match next_grapheme_end(&self.input[..pos], cur) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        self.input[last_start..pos]
+            .chars()
+            .next()
+            .map(|c| canon_decomp_1(c).unwrap_or(c))
+    }
+
+    /// Base scalar of the unit immediately starting at `pos`.
+    #[inline]
+    fn unit_base_after(&self, pos: usize) -> Option<char> {
+        if self.flags.ascii {
+            return self.char_after(pos);
+        }
+        self.char_after(pos)
+            .map(|c| canon_decomp_1(c).unwrap_or(c))
     }
 
     pub(super) fn check_anchor(&self, anchor: Anchor, pos: usize) -> bool {
@@ -1116,37 +1359,37 @@ impl<'a> Matcher<'a> {
             }
             Anchor::WordBoundary => {
                 let before = self
-                    .char_before(pos)
+                    .unit_base_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
-                    .char_after(pos)
+                    .unit_base_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before != after
             }
             Anchor::NonWordBoundary => {
                 let before = self
-                    .char_before(pos)
+                    .unit_base_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
-                    .char_after(pos)
+                    .unit_base_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before == after
             }
             Anchor::LeftWordBoundary => {
                 let before = self
-                    .char_before(pos)
+                    .unit_base_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
-                    .char_after(pos)
+                    .unit_base_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 !before && after
             }
             Anchor::RightWordBoundary => {
                 let before = self
-                    .char_before(pos)
+                    .unit_base_before(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 let after = self
-                    .char_after(pos)
+                    .unit_base_after(pos)
                     .is_some_and(|c| is_word_char(c, self.flags.ascii));
                 before && !after
             }
@@ -1156,10 +1399,10 @@ impl<'a> Matcher<'a> {
     pub(super) fn match_default_ws(&mut self, pos: usize) -> Result<Option<usize>, RegexRuntimeError> {
         let ascii = self.flags.ascii;
         let before_word = self
-            .char_before(pos)
+            .unit_base_before(pos)
             .is_some_and(|c| is_word_char(c, ascii));
         let after_word = self
-            .char_after(pos)
+            .unit_base_after(pos)
             .is_some_and(|c| is_word_char(c, ascii));
         // Raku `<ws>`: fails between two adjacent word characters without whitespace;
         // otherwise consumes `\s*`.
@@ -1168,9 +1411,12 @@ impl<'a> Matcher<'a> {
         }
         let mut cur = pos;
         let mut scanned = 0usize;
-        for ch in self.rest_at(cur).chars() {
+        while let Some(next_end) = next_unit_end(self.input, cur, self.match_end, ascii) {
+            let Some(ch) = self.input[cur..next_end].chars().next() else {
+                break;
+            };
             if is_ws_char(ch, ascii) {
-                cur += ch.len_utf8();
+                cur = next_end;
                 scanned += 1;
                 if scanned & 63 == 0 {
                     self.tick()?;
@@ -1187,14 +1433,18 @@ impl<'a> Matcher<'a> {
         cls: BuiltinClass,
         pos: usize,
     ) -> Result<Option<usize>, RegexRuntimeError> {
-        let rest = self.rest_at(pos);
         let ascii = self.flags.ascii;
         match cls {
             BuiltinClass::Ws => self.match_default_ws(pos),
             BuiltinClass::Ident => {
-                let mut chars = rest.chars();
-                let Some(first) = chars.next() else {
+                let Some(first_end) = next_unit_end(self.input, pos, self.match_end, ascii) else {
                     return Ok(None);
+                };
+                let first_raw = self.input[pos..first_end].chars().next().unwrap();
+                let first = if ascii {
+                    first_raw
+                } else {
+                    canon_decomp_1(first_raw).unwrap_or(first_raw)
                 };
                 let valid_first = if ascii {
                     first.is_ascii_alphabetic() || first == '_'
@@ -1204,11 +1454,17 @@ impl<'a> Matcher<'a> {
                 if !valid_first {
                     return Ok(None);
                 }
-                let mut cur = pos + first.len_utf8();
+                let mut cur = first_end;
                 let mut scanned = 1usize;
-                for ch in chars {
+                while let Some(next_end) = next_unit_end(self.input, cur, self.match_end, ascii) {
+                    let raw = self.input[cur..next_end].chars().next().unwrap();
+                    let ch = if ascii {
+                        raw
+                    } else {
+                        canon_decomp_1(raw).unwrap_or(raw)
+                    };
                     if is_word_char(ch, ascii) {
-                        cur += ch.len_utf8();
+                        cur = next_end;
                         scanned += 1;
                         if scanned & 63 == 0 {
                             self.tick()?;
@@ -1220,11 +1476,17 @@ impl<'a> Matcher<'a> {
                 Ok(Some(cur))
             }
             other => {
-                let Some(ch) = rest.chars().next() else {
+                let Some(end) = next_unit_end(self.input, pos, self.match_end, ascii) else {
                     return Ok(None);
                 };
+                let raw = self.input[pos..end].chars().next().unwrap();
+                let ch = if ascii {
+                    raw
+                } else {
+                    canon_decomp_1(raw).unwrap_or(raw)
+                };
                 if other.matches_char(ch, self.flags.ignore_case, ascii) {
-                    Ok(Some(pos + ch.len_utf8()))
+                    Ok(Some(end))
                 } else {
                     Ok(None)
                 }

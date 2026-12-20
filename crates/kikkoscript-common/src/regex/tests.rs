@@ -2116,3 +2116,143 @@ fn full_unicode_casefolding_and_literal_first_set_soundness() {
         }
     }
 }
+
+#[test]
+fn raku_s05_grapheme_atomic_and_nfc_canonical_regex_parity() {
+    let u = RegexFlags::default();
+    let ic = RegexFlags {
+        ignore_case: true,
+        ..Default::default()
+    };
+    let ascii = RegexFlags {
+        ascii: true,
+        ..Default::default()
+    };
+    let mut b = 500_000usize;
+
+    // 1. `.` (`AnyChar`) and `\N` (`NotNewline`) are grapheme-atomic in Unicode mode
+    //    and scalar-oriented under `:a`.
+    let dot = RegexProgram::compile(".", u).unwrap();
+    let dot_a = RegexProgram::compile(".", ascii).unwrap();
+    assert_eq!(dot.find_all("e\u{0301}x", &mut b).unwrap().len(), 2);
+    assert_eq!(dot.find_first("e\u{0301}x", &mut b).unwrap().unwrap().text, "e\u{0301}");
+    assert_eq!(dot.find_first("👨‍👩‍👧‍👦z", &mut b).unwrap().unwrap().text, "👨‍👩‍👧‍👦");
+    assert_eq!(dot.find_first("\r\nx", &mut b).unwrap().unwrap().text, "\r\n");
+    assert_eq!(dot_a.find_all("e\u{0301}x", &mut b).unwrap().len(), 3);
+    assert_eq!(dot_a.find_first("\r\nx", &mut b).unwrap().unwrap().text, "\r");
+
+    let not_nl = RegexProgram::compile(r"\N", u).unwrap();
+    assert_eq!(not_nl.find_first("e\u{0301}", &mut b).unwrap().unwrap().text, "e\u{0301}");
+    assert!(not_nl.find_first("\r\n", &mut b).unwrap().is_none());
+
+    // 2. Literals honor NFC canonical equivalence and never split atomic graphemes.
+    let rx_e_acute = RegexProgram::compile("'\u{00E9}'", u).unwrap();
+    assert_eq!(
+        rx_e_acute.find_first("cafe\u{0301}", &mut b).unwrap().unwrap().text,
+        "e\u{0301}"
+    );
+    let rx_e_nfd = RegexProgram::compile("'e\u{0301}'", u).unwrap();
+    assert_eq!(
+        rx_e_nfd.find_first("caf\u{00E9}", &mut b).unwrap().unwrap().text,
+        "\u{00E9}"
+    );
+    let rx_plain_e = RegexProgram::compile("'e'", u).unwrap();
+    assert!(rx_plain_e.find_first("e\u{0301}", &mut b).unwrap().is_none());
+    assert!(rx_plain_e.find_first("\u{00E9}", &mut b).unwrap().is_none());
+    let rx_comb = RegexProgram::compile("'\u{0301}'", u).unwrap();
+    assert!(rx_comb.find_first("e\u{0301}", &mut b).unwrap().is_none());
+    assert_eq!(rx_comb.find_first("\u{0301}", &mut b).unwrap().unwrap().text, "\u{0301}");
+
+    // Canonical singletons (`U+212A` <-> 'K', `U+037E` <-> ';', `U+1FEF` <-> '`', `U+212B` <-> 'Å')
+    for (pat, hay) in [
+        ("K", "\u{212A}"),
+        ("\u{212A}", "K"),
+        (";", "\u{037E}"),
+        ("\u{037E}", ";"),
+        ("`", "\u{1FEF}"),
+        ("\u{1FEF}", "`"),
+        ("\u{00C5}", "\u{212B}"),
+        ("A\u{030A}", "\u{212B}"),
+    ] {
+        let rx = RegexProgram::compile(&format!("'{}'", pat), u).unwrap();
+        assert_eq!(
+            rx.find_first(hay, &mut b).unwrap().map(|m| m.text),
+            Some(hay.to_string()),
+            "expected '{}' to canonically match '{}'",
+            pat,
+            hay
+        );
+    }
+
+    // 3. Unicode §3.13 canonical caseless matching under `:i` (`U+0390` <-> `U+03AA U+0301`,
+    //    `U+1F80` <-> `α U+0345 U+0313`, `É` <-> `e U+0301`).
+    let rx_0390 = RegexProgram::compile("'\u{0390}'", ic).unwrap();
+    assert_eq!(
+        rx_0390.find_first("\u{03AA}\u{0301}", &mut b).unwrap().unwrap().text,
+        "\u{03AA}\u{0301}"
+    );
+    let rx_1f80 = RegexProgram::compile("'\u{1F80}'", ic).unwrap();
+    assert_eq!(
+        rx_1f80.find_first("\u{03B1}\u{0345}\u{0313}", &mut b).unwrap().unwrap().text,
+        "\u{03B1}\u{0345}\u{0313}"
+    );
+    let rx_cap_e_acute = RegexProgram::compile("'\u{00C9}'", ic).unwrap();
+    assert_eq!(
+        rx_cap_e_acute.find_first("e\u{0301}", &mut b).unwrap().unwrap().text,
+        "e\u{0301}"
+    );
+    let rx_e_ic = RegexProgram::compile("'e'", ic).unwrap();
+    assert!(rx_e_ic.find_first("E\u{0301}", &mut b).unwrap().is_none());
+
+    // 4. Character classes, built-in classes, `<ident>`, word boundaries, `$0` backrefs, and lookbehind.
+    let rx_cls_e = RegexProgram::compile("<[\u{00E9}]>", u).unwrap();
+    assert_eq!(rx_cls_e.find_first("e\u{0301}", &mut b).unwrap().unwrap().text, "e\u{0301}");
+    let rx_cls_az = RegexProgram::compile("<[a..z]>", u).unwrap();
+    assert!(rx_cls_az.find_first("e\u{0301}", &mut b).unwrap().is_none());
+    let rx_cls_hangul = RegexProgram::compile("<[\u{AC00}..\u{D7A3}]>", u).unwrap();
+    assert_eq!(
+        rx_cls_hangul.find_first("\u{1100}\u{1161}", &mut b).unwrap().unwrap().text,
+        "\u{1100}\u{1161}"
+    );
+    let rx_ident = RegexProgram::compile("^ <ident> $", u).unwrap();
+    assert_eq!(
+        rx_ident.find_first("cafe\u{0301}", &mut b).unwrap().unwrap().text,
+        "cafe\u{0301}"
+    );
+    let rx_wb = RegexProgram::compile("<< 'caf\u{00E9}' >>", u).unwrap();
+    assert_eq!(
+        rx_wb.find_first("cafe\u{0301} ok", &mut b).unwrap().unwrap().text,
+        "cafe\u{0301}"
+    );
+    // `$0` backreference matches canonically across NFC and NFD.
+    let rx_br = RegexProgram::compile("^ (.) '-' $0 $", u).unwrap();
+    assert_eq!(
+        rx_br.find_first("\u{00E9}-e\u{0301}", &mut b).unwrap().unwrap().text,
+        "\u{00E9}-e\u{0301}"
+    );
+    // Lookbehind respects grapheme boundaries and canonical NFC equivalence.
+    let rx_lb = RegexProgram::compile("<?after '\u{00E9}'> 'x'", u).unwrap();
+    assert_eq!(
+        rx_lb.find_first("e\u{0301}x", &mut b).unwrap().unwrap().text,
+        "x"
+    );
+    let rx_lb_no_split = RegexProgram::compile("<?after 'e'> .", u).unwrap();
+    assert!(rx_lb_no_split.find_first("e\u{0301}x", &mut b).unwrap().is_none());
+
+    // 5. CompiledGrammar FirstSet must never falsely prune NFD inputs or canonical singletons.
+    let mut g = BTreeMap::new();
+    g.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile("'\u{00E9}' | 'K' | ';' | '`' | 'zzz'", u).unwrap(),
+        ),
+    );
+    let cg = CompiledGrammar::compile(g).unwrap();
+    for hay in ["e\u{0301}", "\u{212A}", "\u{037E}", "\u{1FEF}"] {
+        let mut sb = 50_000usize;
+        let sp = cg
+            .parse_spans("top", hay, GrammarOptions::default(), &mut sb)
+            .unwrap_or_else(|e| panic!("CompiledGrammar falsely pruned '{}': {:?}", hay, e));
+        assert_eq!((sp.start, sp.end), (0, hay.len()));
+    }
+}

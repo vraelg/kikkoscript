@@ -4,7 +4,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use super::{LtmScore, MatchSignal, Matcher, PosEntry, SubruleArgs, MAX_CPS_DEPTH};
+use super::{next_unit_end, LtmScore, MatchSignal, Matcher, PosEntry, SubruleArgs, MAX_CPS_DEPTH};
 use crate::regex::{
     ast::{
         builtin_class_name, max_backref_index, node_is_non_greedy_driver,
@@ -12,6 +12,10 @@ use crate::regex::{
     },
     compiled::CompiledGrammar,
     types::{line_col_at, RegexRuntimeError, RuleId, SpanNode, TraceEvent, TraceEventKind},
+};
+use crate::unicode::{
+    grapheme::{is_flat_ascii, next_grapheme_end},
+    norm::canon_decomp_1,
 };
 
 impl<'a> Matcher<'a> {
@@ -26,20 +30,28 @@ impl<'a> Matcher<'a> {
             return Err(RegexRuntimeError::MaxDepthExceeded);
         }
         let prefix = &self.input[..pos];
-        // Fast path for a literal lookbehind when case-sensitive: check exact suffix.
+        // Fast path for a literal lookbehind when case-sensitive:
+        // exact suffix check under `:a`, or when both `lit` and `prefix` are flat ASCII
+        // (and `lit` contains no canonical-singleton ASCII targets `;`, `K`, `` ` ``).
         if !self.flags.ignore_case {
             if let RxNode::Literal(lit) = body {
-                self.tick()?;
-                if self.max_lookbehind_bytes.is_some_and(|cap| lit.len() > cap) {
-                    return Ok(false);
+                if self.flags.ascii
+                    || (is_flat_ascii(lit)
+                        && is_flat_ascii(prefix)
+                        && !lit.bytes().any(|b| matches!(b, b';' | b'K' | b'`')))
+                {
+                    self.tick()?;
+                    if self.max_lookbehind_bytes.is_some_and(|cap| lit.len() > cap) {
+                        return Ok(false);
+                    }
+                    return Ok(prefix.ends_with(lit.as_str()));
                 }
-                return Ok(prefix.ends_with(lit.as_str()));
             }
         }
-        // Scan backwards lazily over UTF-8 char boundaries from `pos` down to
-        // `min_start` (zero heap allocation, respecting optional `max_lookbehind_bytes`)
-        // while preserving full `self.input` for anchors (`$`, `\b`, `\B`, `>>`)
-        // and bounding character consumption at `pos`.
+        // Scan backwards over valid starting boundaries from `pos` down to
+        // `min_start` (UTF-8 scalars under `:a`, UAX #29 grapheme boundaries in
+        // default Unicode mode) while preserving full `self.input` for anchors
+        // (`$`, `\b`, `\B`, `>>`) and bounding character consumption at `pos`.
         let min_start = self
             .max_lookbehind_bytes
             .map_or(0, |cap| pos.saturating_sub(cap));
@@ -69,52 +81,95 @@ impl<'a> Matcher<'a> {
         } else {
             Vec::new()
         };
-        let starts = core::iter::once(pos).chain(
-            prefix
-                .char_indices()
-                .rev()
-                .map(|(idx, _)| idx)
-                .take_while(|&idx| idx >= min_start),
-        );
-        for start in starts {
-            self.tick()?;
-            let rem_alloc = self.alloc_budget.saturating_sub(self.alloc_used);
-            let mut sub = Matcher::new(
-                self.input,
-                self.grammar,
-                self.flags,
-                self.step_budget,
-                rem_depth,
-                rem_alloc,
-                false,
-                &self.current_rule,
+
+        let mut try_start =
+            |eng: &mut Matcher<'a>, start: usize| -> Result<bool, RegexRuntimeError> {
+                eng.tick()?;
+                let rem_alloc = eng.alloc_budget.saturating_sub(eng.alloc_used);
+                let mut sub = Matcher::new(
+                    eng.input,
+                    eng.grammar,
+                    eng.flags,
+                    eng.step_budget,
+                    rem_depth,
+                    rem_alloc,
+                    false,
+                    &eng.current_rule,
+                );
+                sub.match_end = pos.min(eng.match_end);
+                sub.cps_depth = eng.cps_depth + 1;
+                sub.max_lookbehind_bytes = eng.max_lookbehind_bytes;
+                sub.track_diagnostics = false;
+                sub.slice_ctx = eng.slice_ctx;
+                sub.compiled = eng.compiled;
+                sub.current_rule_id = eng.current_rule_id;
+                sub.param_stack = core::mem::take(&mut lb_params);
+                sub.record_pos_in_flat = eng.record_pos_in_flat || body_has_backref;
+                sub.pos_trail = core::mem::take(&mut lb_pos);
+                sub.suppress_failures = 1;
+                let res = sub.match_with_k(body, start, 0, &mut |_, end| {
+                    if end == pos {
+                        Ok(MatchSignal::Matched(end))
+                    } else {
+                        Ok(MatchSignal::Fail)
+                    }
+                });
+                let sub_alloc = sub.alloc_used;
+                sub.pos_trail.truncate(needed_pos);
+                lb_pos = core::mem::take(&mut sub.pos_trail);
+                lb_params = core::mem::take(&mut sub.param_stack);
+                eng.charge_alloc(sub_alloc)?;
+                let sig = res?;
+                Ok(matches!(sig, MatchSignal::Matched(e) if e == pos))
+            };
+
+        if self.flags.ascii || is_flat_ascii(prefix) {
+            let starts = core::iter::once(pos).chain(
+                prefix
+                    .char_indices()
+                    .rev()
+                    .map(|(idx, _)| idx)
+                    .take_while(|&idx| idx >= min_start),
             );
-            sub.match_end = pos.min(self.match_end);
-            sub.cps_depth = self.cps_depth + 1;
-            sub.max_lookbehind_bytes = self.max_lookbehind_bytes;
-            sub.track_diagnostics = false;
-            sub.slice_ctx = self.slice_ctx;
-            sub.compiled = self.compiled;
-            sub.current_rule_id = self.current_rule_id;
-            sub.param_stack = core::mem::take(&mut lb_params);
-            sub.record_pos_in_flat = self.record_pos_in_flat || body_has_backref;
-            sub.pos_trail = core::mem::take(&mut lb_pos);
-            sub.suppress_failures = 1;
-            let res = sub.match_with_k(body, start, 0, &mut |_, end| {
-                if end == pos {
-                    Ok(MatchSignal::Matched(end))
-                } else {
-                    Ok(MatchSignal::Fail)
+            for start in starts {
+                if try_start(self, start)? {
+                    return Ok(true);
                 }
-            });
-            let sub_alloc = sub.alloc_used;
-            sub.pos_trail.truncate(needed_pos);
-            lb_pos = core::mem::take(&mut sub.pos_trail);
-            lb_params = core::mem::take(&mut sub.param_stack);
-            self.charge_alloc(sub_alloc)?;
-            let sig = res?;
-            if matches!(sig, MatchSignal::Matched(e) if e == pos) {
-                return Ok(true);
+            }
+        } else {
+            // Collect UAX #29 grapheme boundaries in `min_start..=pos` (backing up to
+            // a safe isolated ASCII boundary before `min_start` if needed).
+            let bytes = prefix.as_bytes();
+            let mut scan = min_start;
+            while scan > 0 {
+                if bytes[scan - 1] < 0x80
+                    && bytes[scan - 1] != b'\r'
+                    && (scan >= pos || (bytes[scan] < 0x80 && bytes[scan] != b'\r'))
+                {
+                    break;
+                }
+                scan -= 1;
+            }
+            while scan > 0 && !prefix.is_char_boundary(scan) {
+                scan -= 1;
+            }
+            let mut starts: Vec<usize> = Vec::new();
+            let mut cur = scan;
+            while cur < pos {
+                if cur >= min_start {
+                    starts.push(cur);
+                }
+                match next_grapheme_end(prefix, cur) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            starts.push(pos);
+            self.charge_alloc(starts.len().saturating_mul(core::mem::size_of::<usize>()))?;
+            for &start in starts.iter().rev() {
+                if try_start(self, start)? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -177,14 +232,14 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::AnyChar => {
-                // Raku S05: `.` matches any single character including `\n`
-                // (`\N` / `RxNode::NotNewline` matches any non-newline character).
-                let rest = self.rest_at(pos);
-                let Some(ch) = rest.chars().next() else {
+                // Raku S05: `.` matches any single grapheme cluster (including `\n`, `\r\n`,
+                // combining sequences, and emoji ZWJ clusters) in Unicode mode, or one scalar
+                // under `:a`.
+                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
-                Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                Ok(MatchSignal::Matched(end))
             }
             RxNode::LogicalNewline => {
                 let rest = self.rest_at(pos);
@@ -203,13 +258,13 @@ impl<'a> Matcher<'a> {
                 }
             }
             RxNode::NotNewline => {
-                let rest = self.rest_at(pos);
-                let Some(ch) = rest.chars().next() else {
+                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
+                let ch = self.input[pos..end].chars().next().unwrap();
                 if !BuiltinClass::VSpace.matches_char(ch, false, self.flags.ascii) {
-                    Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                    Ok(MatchSignal::Matched(end))
                 } else {
                     self.note_failure(pos, node);
                     Ok(MatchSignal::Fail)
@@ -282,39 +337,58 @@ impl<'a> Matcher<'a> {
                 }
             },
             RxNode::NegBuiltin(cls) => {
-                let rest = self.rest_at(pos);
-                let Some(ch) = rest.chars().next() else {
+                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
+                let raw = self.input[pos..end].chars().next().unwrap();
+                let ch = if self.flags.ascii {
+                    raw
+                } else {
+                    canon_decomp_1(raw).unwrap_or(raw)
+                };
                 if !cls.matches_char(ch, self.flags.ignore_case, self.flags.ascii) {
-                    Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                    Ok(MatchSignal::Matched(end))
                 } else {
                     self.note_failure(pos, node);
                     Ok(MatchSignal::Fail)
                 }
             }
             RxNode::Class(set) => {
-                let rest = self.rest_at(pos);
-                let Some(ch) = rest.chars().next() else {
+                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
-                if set.matches(ch, self.flags.ignore_case, self.flags.ascii) {
-                    Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                let matched = if self.flags.ascii {
+                    let ch = self.input[pos..end].chars().next().unwrap();
+                    set.matches(ch, self.flags.ignore_case, true)
+                } else {
+                    let g = &self.input[pos..end];
+                    let g_nfc = self.grapheme_nfc(g)?;
+                    set.matches_grapheme(&g_nfc, self.flags.ignore_case)
+                };
+                if matched {
+                    Ok(MatchSignal::Matched(end))
                 } else {
                     self.note_failure(pos, node);
                     Ok(MatchSignal::Fail)
                 }
             }
             RxNode::CompositeClass(cc) => {
-                let rest = self.rest_at(pos);
-                let Some(ch) = rest.chars().next() else {
+                let Some(end) = next_unit_end(self.input, pos, self.match_end, self.flags.ascii) else {
                     self.note_failure(pos, node);
                     return Ok(MatchSignal::Fail);
                 };
-                if cc.matches(ch, self.flags.ignore_case, self.flags.ascii) {
-                    Ok(MatchSignal::Matched(pos + ch.len_utf8()))
+                let matched = if self.flags.ascii {
+                    let ch = self.input[pos..end].chars().next().unwrap();
+                    cc.matches(ch, self.flags.ignore_case, true)
+                } else {
+                    let g = &self.input[pos..end];
+                    let g_nfc = self.grapheme_nfc(g)?;
+                    cc.matches_grapheme(&g_nfc, self.flags.ignore_case)
+                };
+                if matched {
+                    Ok(MatchSignal::Matched(end))
                 } else {
                     self.note_failure(pos, node);
                     Ok(MatchSignal::Fail)

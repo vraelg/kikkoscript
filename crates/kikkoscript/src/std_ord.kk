@@ -60,6 +60,10 @@ std = mod do
         compare-str :: String -> String -> Int
         compare-str = a b -> str-compare a b
 
+        ;;; Unicode 17.0 canonical (NFC) lexicographic comparator on `String`.
+        compare-str-nfc :: String -> String -> Int
+        compare-str-nfc = a b -> str-canon-cmp a b
+
         ;;; Lexicographic comparator on interned `Keyword` values.
         compare-keyword :: Keyword -> Keyword -> Int
         compare-keyword = a b -> str-compare (to-string a) (to-string b)
@@ -151,6 +155,8 @@ std = mod do
         int-ops = make-ops (Ord-Spec { compare = compare-int })
         ;;; Pre-instantiated standard `String` ordering operations module.
         str-ops = make-ops (Ord-Spec { compare = compare-str })
+        ;;; Pre-instantiated canonical NFC `String` ordering operations module.
+        nfc-ops = make-ops (Ord-Spec { compare = compare-str-nfc })
         ;;; Pre-instantiated standard `Keyword` ordering operations module.
         keyword-ops = make-ops (Ord-Spec { compare = compare-keyword })
     end

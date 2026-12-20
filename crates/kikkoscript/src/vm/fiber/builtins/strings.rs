@@ -436,14 +436,103 @@ impl Fiber {
             }
             Builtin::StrFoldCase => {
                 let s = expect_str_ref(span, &arg, "str-fold-case")?;
-                self.charge_work_steps(s.len())?;
-                // Worst-case multi-scalar fold expands up to 3x; pre-charge input size, then delta.
-                self.charge_bytes(s.len())?;
-                let folded = crate::common::unicode::grapheme::fold_case_unicode(s);
-                if folded.len() > s.len() {
-                    self.charge_bytes(folded.len() - s.len())?;
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let res = crate::common::unicode::norm::canonical_casefold_budgeted(
+                    s,
+                    &mut budget,
+                    max_bytes,
+                );
+                self.commit_op_step_budget(init_budget, budget);
+                match res {
+                    Ok(folded) => {
+                        self.charge_bytes(folded.len())?;
+                        Ok(Data::string(folded))
+                    }
+                    Err(e) => Err(self.norm_err_to_trace(e, "str-fold-case", max_bytes, span)),
                 }
-                Ok(Data::string(folded))
+            }
+            Builtin::StrNfc | Builtin::StrNfd | Builtin::StrNfkc | Builtin::StrNfkd => {
+                let op_name = builtin.name();
+                let s = expect_str_ref(span, &arg, op_name)?;
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let res = match builtin {
+                    Builtin::StrNfc => crate::common::unicode::norm::normalize_nfc_budgeted(
+                        s,
+                        &mut budget,
+                        max_bytes,
+                    ),
+                    Builtin::StrNfd => crate::common::unicode::norm::normalize_nfd_budgeted(
+                        s,
+                        &mut budget,
+                        max_bytes,
+                    ),
+                    Builtin::StrNfkc => crate::common::unicode::norm::normalize_nfkc_budgeted(
+                        s,
+                        &mut budget,
+                        max_bytes,
+                    ),
+                    _ => crate::common::unicode::norm::normalize_nfkd_budgeted(
+                        s,
+                        &mut budget,
+                        max_bytes,
+                    ),
+                };
+                self.commit_op_step_budget(init_budget, budget);
+                match res {
+                    Ok(out) => {
+                        self.charge_bytes(out.len())?;
+                        Ok(Data::string(out))
+                    }
+                    Err(e) => Err(self.norm_err_to_trace(e, op_name, max_bytes, span)),
+                }
+            }
+            Builtin::StrIsNfc => {
+                let s = expect_str_ref(span, &arg, "str-is-nfc")?;
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let res = crate::common::unicode::norm::is_nfc_budgeted(s, &mut budget, max_bytes);
+                self.commit_op_step_budget(init_budget, budget);
+                match res {
+                    Ok(flag) => Ok(Data::Boolean(flag)),
+                    Err(e) => Err(self.norm_err_to_trace(e, "str-is-nfc", max_bytes, span)),
+                }
+            }
+            Builtin::StrCanonEq => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "str-canon-eq")?;
+                let a = expect_str_ref(span, &a_data, "str-canon-eq")?;
+                let b = expect_str_ref(span, &b_data, "str-canon-eq")?;
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let res =
+                    crate::common::unicode::norm::canon_eq_budgeted(a, b, &mut budget, max_bytes);
+                self.commit_op_step_budget(init_budget, budget);
+                match res {
+                    Ok(flag) => Ok(Data::Boolean(flag)),
+                    Err(e) => Err(self.norm_err_to_trace(e, "str-canon-eq", max_bytes, span)),
+                }
+            }
+            Builtin::StrCanonCmp => {
+                let (a_data, b_data) = expect_tuple2(span, arg, "str-canon-cmp")?;
+                let a = expect_str_ref(span, &a_data, "str-canon-cmp")?;
+                let b = expect_str_ref(span, &b_data, "str-canon-cmp")?;
+                let (_, init_budget) = self.take_op_step_budget(5_000_000);
+                let mut budget = init_budget;
+                let max_bytes = self.remaining_memory_budget().unwrap_or(64 * 1024 * 1024);
+                let res =
+                    crate::common::unicode::norm::canon_cmp_budgeted(a, b, &mut budget, max_bytes);
+                self.commit_op_step_budget(init_budget, budget);
+                match res {
+                    Ok(core::cmp::Ordering::Less) => Ok(Data::Integer(-1)),
+                    Ok(core::cmp::Ordering::Equal) => Ok(Data::Integer(0)),
+                    Ok(core::cmp::Ordering::Greater) => Ok(Data::Integer(1)),
+                    Err(e) => Err(self.norm_err_to_trace(e, "str-canon-cmp", max_bytes, span)),
+                }
             }
             Builtin::StrRepeat => {
                 let (count_data, s_data) = expect_tuple2(span, arg, "str-repeat")?;
@@ -588,6 +677,35 @@ impl Fiber {
                 }
             },
             _ => unreachable!("non-string builtin routed to strings"),
+        }
+    }
+
+    fn norm_err_to_trace(
+        &mut self,
+        err: crate::common::unicode::norm::NormError,
+        op_name: &str,
+        max_bytes: usize,
+        span: &Span,
+    ) -> Trace {
+        match err {
+            crate::common::unicode::norm::NormError::StepBudgetExceeded => Trace::error(
+                "Resource",
+                &format!("`{}` exceeded VM step budget", op_name),
+                vec![span.clone()],
+            ),
+            crate::common::unicode::norm::NormError::MemoryBudgetExceeded => {
+                if let Some(limit) = self.budgets.memory_budget {
+                    let _ = self.charge_bytes(limit.saturating_add(1));
+                }
+                Trace::error(
+                    "Resource",
+                    &format!(
+                        "`{}` exceeded maximum memory limit ({} bytes)",
+                        op_name, max_bytes
+                    ),
+                    vec![span.clone()],
+                )
+            }
         }
     }
 }
