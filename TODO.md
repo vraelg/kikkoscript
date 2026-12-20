@@ -96,9 +96,11 @@
 - [x] **Raku Completeness & CLI/TUI/OS Standard Library** (`~~`, callable `Regex`, S05 lookbehind/inline adverbs/`proto`/`multi` `:sym<...>`, `TraceEvent`-driven `kk debug-grammar`, `#!` shebangs, `std.io`, `std.cli`, `std.term`, `std.path`, `std.fmt`, `std.pred`, extended `std.os`/`Dir-Cap`, and full `kk run` confinement flags including `--allow-exec-interactive` and `--allow-exec-env`).
 
 ### Remaining Compiler, VM & Tooling Work
-- [ ] **Arbitrary-precision `BigInt` numeric tower extension** *(deferred until workloads beyond signed `i64` / wrapping `u64` / `i128/u128` `Rat` require it)*.
+- [ ] **Arbitrary-precision `BigInt` + `BigRat` numeric tower extension** *(deferred until post-`v1.0`; must upgrade `Rat` from `i128/u128` alongside `BigInt` to preserve integer-to-exact-decimal arithmetic closure)*.
 - [ ] **Polymorphic aborting custom effects** (`effect Parse-Error (String) -> Never`).
-- [ ] **Evaluate typed-AST macro introspection** (for ORM/serialization/DSL macros).
+- [ ] **Typed sequence / `[Token-Tree]` / `Bytes` grammar & parser combinators** *(Raku S05 grammars match UTF-8 `String` only; add a pure-`.kk` Shen-`defcc`-style typed CPS parser combinator module for `[Token-Tree]` macro streams, binary `Bytes` protocols, and structured `.ii`/JSON token streams, compatible with one-shot delimited continuations and Vaporization)*.
+- [ ] **Formal core language specification (pre-`v1.0` freeze)** *(concise 10-15 page normative core spec covering evaluation semantics, Gentzen-style Hybrid B typing + effect-row judgments, and the portable Core `.kkb` ISA — moved ahead of `Edition 2026` freeze so formalization catches corner cases before locking `v1.0`)*.
+- [x] **Portable Core `.kkb` ISA separation from VM-internal peephole superinstructions** *(all 16 interpreter-local peephole fusions are de-fused on `.kkb` encode, rejected on `.kkb` decode by `Lambda::verify_portable_core`, and re-fused at load time via `Lambda::fuse_superinstructions`)*.
 - [x] **Type-specialized arithmetic opcodes (`AddInt`, `LessInt`)** *(evaluated via CPU flamegraphs in Wave 10 `docs/logs/2026-12-19-wave10-profile-guided-optimization.md`: deliberately declined because polymorphic integer fast-paths + `MoveAdd`/`MoveSub` + tuple worker-wrapper flattening + zero-pop `TailCallSelfN` achieved 5.00x on `vm_tco_sum_50k` and 2.06x on `vm_fib_24` while untrusted `.kkb` v2 safety still requires runtime tag checks)*.
 - [x] **Cross-construct & inter-procedural `Opcode::Move` (`sink`) Vaporization** *(Wave 10: closed all three `O(N^2)` seams across failed `match`/`handle`/`restart` arm bindings, dead-base `RecordUpdate` `TakeField`/`TakeFieldAt` field moves, and strictly one-shot `ScopedHandle`/`ScopedRestart` by-move body captures, preserving `Arc::strong_count == 1` across helper calls)*.
 - [x] **Evaluate persistent HAMT / RRB-vector structural sharing** *(evaluated in Wave 10 via `shared_map_10_branches_2k` (`1.58 ms`) and unique-owner FBIP benchmarks: retained `Arc::make_mut` + `ListSlice` + `BTreeMap`/`BTreeSet` for deterministic ordering, O(1) slicing, and zero hash-DoS surface)*.
@@ -118,4 +120,4 @@
 ## Tier 4 — Umibudo Package Manager & Long-Term Formalization
 
 - [x] **Hardened `umibudo` package manager (`Umibudo.toml` + `Umibudo.lock`)** — Git-native, 40-hex commit-pinned & local `path = "..."` dependencies (zero central registry server), `--` flag-injection barriers, URL scheme allowlisting, symlink rejection, FIPS 180-4 SHA-256 content-tree lockfile verification, and `[package] edition = "2026"` validation cooperating with Nix flake inputs.
-- [ ] **Formal core language specification & mechanized soundness proof** *(deferred until syntax & type system freeze at `v1.0`)*.
+- [ ] **Mechanized soundness proof of the frozen formal core** *(builds atop the pre-`v1.0` formal core specification)*.

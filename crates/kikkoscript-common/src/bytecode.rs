@@ -281,7 +281,7 @@ fn decode_host_bytecode_with_policy(
         allow_builtin_std_effects,
         user_effect_remap: BTreeMap::new(),
     };
-    let lambda = decode_lambda_body(&mut cur, &mut ctx, 0)?;
+    let mut lambda = decode_lambda_body(&mut cur, &mut ctx, 0)?;
     if !cur.is_eof() {
         return Err(BytecodeError::new(format!(
             ".kkb payload has {} unexpected trailing byte(s)",
@@ -289,9 +289,13 @@ fn decode_host_bytecode_with_policy(
         )));
     }
 
+    // Strictly verify the decoded chunk against the normative portable Core ISA
+    // (rejecting any VM-internal superinstructions on disk), then perform
+    // interpreter-local peephole superinstruction fusion at load time.
     lambda
-        .verify_detailed()
+        .verify_portable_core()
         .map_err(|e| BytecodeError::new(format!("Decoded .kkb bytecode failed verification: {}", e)))?;
+    lambda.fuse_superinstructions();
 
     Ok((Arc::new(lambda), expected_globals))
 }
@@ -434,42 +438,51 @@ fn encode_lambda_body(
     if depth > MAX_DEPTH {
         return Err("Bytecode lambda nesting depth exceeds limit".to_string());
     }
-    if lambda.code.len() > MAX_CODE_BYTES {
+    // Emit strictly the normative portable Core ISA onto the `.kkb` wire format
+    // by expanding any interpreter-internal peephole superinstructions first.
+    let core_owned;
+    let frame = if lambda.has_vm_superinstructions() {
+        core_owned = lambda.defuse_frame_superinstructions()?;
+        &core_owned
+    } else {
+        lambda
+    };
+    if frame.code.len() > MAX_CODE_BYTES {
         return Err(format!(
             "Lambda code size {} exceeds limit {}",
-            lambda.code.len(),
+            frame.code.len(),
             MAX_CODE_BYTES
         ));
     }
-    if lambda.constants.len() > MAX_CONSTANTS {
+    if frame.constants.len() > MAX_CONSTANTS {
         return Err(format!(
             "Lambda constants count {} exceeds limit {}",
-            lambda.constants.len(),
+            frame.constants.len(),
             MAX_CONSTANTS
         ));
     }
-    if lambda.captures.len() > MAX_CAPTURES {
+    if frame.captures.len() > MAX_CAPTURES {
         return Err(format!(
             "Lambda captures count {} exceeds limit {}",
-            lambda.captures.len(),
+            frame.captures.len(),
             MAX_CAPTURES
         ));
     }
-    if lambda.spans.len() > MAX_SPANS {
+    if frame.spans.len() > MAX_SPANS {
         return Err(format!(
             "Lambda spans count {} exceeds limit {}",
-            lambda.spans.len(),
+            frame.spans.len(),
             MAX_SPANS
         ));
     }
 
-    write_u32(out, lambda.decls as u32);
-    write_u16(out, lambda.arity);
-    write_u32(out, lambda.code.len() as u32);
-    out.extend_from_slice(&lambda.code);
+    write_u32(out, frame.decls as u32);
+    write_u16(out, frame.arity);
+    write_u32(out, frame.code.len() as u32);
+    out.extend_from_slice(&frame.code);
 
-    write_u32(out, lambda.captures.len() as u32);
-    for cap in &lambda.captures {
+    write_u32(out, frame.captures.len() as u32);
+    for cap in &frame.captures {
         match *cap {
             Captured::Local(idx) => {
                 out.push(0);
@@ -482,8 +495,8 @@ fn encode_lambda_body(
         }
     }
 
-    write_u32(out, lambda.spans.len() as u32);
-    for (ip, sp) in &lambda.spans {
+    write_u32(out, frame.spans.len() as u32);
+    for (ip, sp) in &frame.spans {
         write_u32(out, *ip as u32);
         let key = (sp.source().path_display(), sp.source().contents.clone());
         let src_id = *source_index
@@ -494,8 +507,8 @@ fn encode_lambda_body(
         write_u32(out, sp.len() as u32);
     }
 
-    write_u32(out, lambda.constants.len() as u32);
-    for constant in &lambda.constants {
+    write_u32(out, frame.constants.len() as u32);
+    for constant in &frame.constants {
         encode_data(constant, source_index, out, depth + 1)?;
     }
     Ok(())
@@ -1298,5 +1311,111 @@ mod tests {
             panic!("expected Data::Regex constant");
         };
         assert_eq!(decoded_rx.params.as_slice(), &["delim".to_string()]);
+    }
+
+    #[test]
+    fn kkb_wire_format_excludes_vm_superinstructions_and_refuses_at_load_time() {
+        // Build a valid lambda containing fused superinstructions across jumps and constants.
+        let src = Source::named("x + 1", "super.kk");
+        let mut lam = Lambda::empty();
+        lam.decls = 2;
+        lam.constants.push(Data::Integer(10));
+        lam.constants.push(Data::Integer(1));
+        lam.constants.push(Data::string("field_a"));
+
+        // pc 0: Con 0; Save 0; Con 1; Save 1
+        lam.emit(Opcode::Con);
+        lam.emit_u16(0);
+        lam.emit(Opcode::Save);
+        lam.emit_u16(0);
+        lam.emit(Opcode::Con);
+        lam.emit_u16(1);
+        lam.emit(Opcode::Save);
+        lam.emit_u16(1);
+        // pc 12: LoadConLtJump(0, 1, end_pc) -> 9 bytes -> pc 21
+        let jmp_pc = lam.code.len();
+        lam.emit(Opcode::LoadConLtJump);
+        lam.emit_u16(0);
+        lam.emit_u16(1);
+        lam.emit_u32(0); // patched below
+        // pc 21: LoadAdd(0, 1); Del -> 6 bytes -> pc 27
+        lam.emit(Opcode::LoadAdd);
+        lam.emit_u16(0);
+        lam.emit_u16(1);
+        lam.emit(Opcode::Del);
+        // pc 27: MoveAddCon(0, 1) -> 5 bytes -> pc 32
+        lam.emit(Opcode::MoveAddCon);
+        lam.emit_u16(0);
+        lam.emit_u16(1);
+        // pc 32: Jump(end) -> 5 bytes -> pc 37
+        let jump2_pc = lam.code.len();
+        lam.emit(Opcode::Jump);
+        lam.emit_u32(0);
+        // pc 37: Con 0 (false branch)
+        let false_pc = lam.code.len() as u32;
+        lam.emit(Opcode::Con);
+        lam.emit_u16(0);
+        // pc 40: end
+        let end_pc = lam.code.len() as u32;
+        lam.code[jmp_pc + 5..jmp_pc + 9].copy_from_slice(&false_pc.to_le_bytes());
+        lam.code[jump2_pc + 1..jump2_pc + 5].copy_from_slice(&end_pc.to_le_bytes());
+        lam.spans.push((0, Span::new(&src, 0, 5)));
+
+        assert!(lam.has_vm_superinstructions());
+        assert!(lam.verify_detailed().is_ok());
+        assert!(lam.verify_portable_core().is_err());
+
+        // 1. Defused portable core passes verify_portable_core with zero superinstructions.
+        let core = lam.defuse_frame_superinstructions().expect("defuse");
+        assert!(!core.has_vm_superinstructions());
+        assert!(core.verify_portable_core().is_ok());
+
+        // 2. Wire `.kkb` encoding emits strictly portable Core ISA and round-trips deterministically.
+        let encoded_a = encode_host_bytecode(&lam, &[]).expect("encode fused lambda");
+        let (decoded, _) = decode_host_bytecode(&encoded_a).expect("decode + load-time fuse");
+        assert!(decoded.has_vm_superinstructions(), "load-time fusion must re-fuse hot windows");
+        assert!(decoded.verify_detailed().is_ok());
+        assert_eq!(*decoded, lam);
+        let encoded_b = encode_host_bytecode(&decoded, &[]).expect("re-encode");
+        assert_eq!(encoded_a, encoded_b);
+
+        // 3. Forged `.kkb` containing a raw VM-internal superinstruction (with valid SHA-256)
+        // must be rejected by `decode_lambda`.
+        let mut forged_payload = Vec::new();
+        write_u32(&mut forged_payload, 0); // globals
+        write_u32(&mut forged_payload, 0); // sources
+        write_u32(&mut forged_payload, 2); // decls
+        write_u16(&mut forged_payload, 0); // arity
+        let mut raw_code = Vec::new();
+        raw_code.push(Opcode::Con as u8);
+        raw_code.extend_from_slice(&0u16.to_le_bytes());
+        raw_code.push(Opcode::Save as u8);
+        raw_code.extend_from_slice(&0u16.to_le_bytes());
+        raw_code.push(Opcode::LoadAddCon as u8);
+        raw_code.extend_from_slice(&0u16.to_le_bytes());
+        raw_code.extend_from_slice(&0u16.to_le_bytes());
+        write_u32(&mut forged_payload, raw_code.len() as u32);
+        forged_payload.extend_from_slice(&raw_code);
+        write_u32(&mut forged_payload, 0); // captures
+        write_u32(&mut forged_payload, 0); // spans
+        write_u32(&mut forged_payload, 1); // 1 constant
+        forged_payload.push(TAG_INT);
+        forged_payload.extend_from_slice(&1i64.to_be_bytes());
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&BYTECODE_MAGIC);
+        frame.extend_from_slice(&BYTECODE_VERSION.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.extend_from_slice(&(forged_payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&forged_payload);
+        frame.extend_from_slice(&Sha256::digest_bytes(&frame));
+
+        let err = decode_lambda(&frame)
+            .expect_err("raw VM-internal superinstruction in .kkb must be rejected");
+        assert!(
+            err.message().contains("forbidden in portable .kkb core ISA"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

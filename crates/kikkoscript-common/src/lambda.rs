@@ -157,9 +157,21 @@ impl Lambda {
     /// `Data::Lambda` constants.
     ///
     /// Returns `Ok(max_stack_height)` when valid, or `Err(reason)` describing
+    /// Verifies a root bytecode chunk (entry stack height 0, plus all nested
+    /// child lambdas) including VM-internal load-time superinstructions,
+    /// returning the maximum operand stack height or an error describing
     /// the exact bytecode or stack-height invariant violation.
     pub fn verify_detailed(&self) -> Result<usize, VerifyError> {
-        self.verify_graph(true, None).map_err(VerifyError::new)
+        self.verify_graph(true, None, true).map_err(VerifyError::new)
+    }
+
+    /// Verifies a root bytecode chunk strictly against the **normative portable
+    /// Core `.kkb` ISA**, rejecting any interpreter-internal peephole
+    /// superinstruction (`Opcode::is_vm_superinstruction`) anywhere in the
+    /// lambda graph.
+    pub fn verify_portable_core(&self) -> Result<usize, VerifyError> {
+        self.verify_graph(true, None, false)
+            .map_err(VerifyError::new)
     }
 
     /// Like [`Lambda::verify_detailed`], skipping descent into any zero-capture
@@ -170,7 +182,7 @@ impl Lambda {
         &self,
         known_verified: &alloc::collections::BTreeSet<usize>,
     ) -> Result<usize, VerifyError> {
-        self.verify_graph(true, Some(known_verified))
+        self.verify_graph(true, Some(known_verified), true)
             .map_err(VerifyError::new)
     }
 
@@ -185,7 +197,8 @@ impl Lambda {
                 captures_len
             )));
         }
-        self.verify_graph(false, None).map_err(VerifyError::new)
+        self.verify_graph(false, None, true)
+            .map_err(VerifyError::new)
     }
 
     /// Like [`Lambda::verify_callable_detailed`], skipping descent into any
@@ -202,7 +215,7 @@ impl Lambda {
                 captures_len
             )));
         }
-        self.verify_graph(false, Some(known_verified))
+        self.verify_graph(false, Some(known_verified), true)
             .map_err(VerifyError::new)
     }
 
@@ -226,6 +239,7 @@ impl Lambda {
         &self,
         root_is_script: bool,
         known_verified: Option<&alloc::collections::BTreeSet<usize>>,
+        allow_vm_superinstructions: bool,
     ) -> Result<usize, String> {
         use alloc::collections::BTreeSet;
         type ParentShape = Option<(usize, usize)>;
@@ -235,7 +249,7 @@ impl Lambda {
         let mut seen: BTreeSet<SeenKey> = BTreeSet::new();
 
         let (root_max, root_closure_kids, root_standalone_kids) =
-            self.verify_single_frame(root_is_script, None)?;
+            self.verify_single_frame(root_is_script, None, allow_vm_superinstructions)?;
         seen.insert((core::ptr::from_ref(self) as usize, root_is_script, None));
         let root_parent = Some((self.decls, self.captures.len()));
         for child in root_closure_kids {
@@ -256,7 +270,8 @@ impl Lambda {
             if !seen.insert(key) {
                 continue;
             }
-            let (_, closure_kids, standalone_kids) = frame.verify_single_frame(is_root, parent)?;
+            let (_, closure_kids, standalone_kids) =
+                frame.verify_single_frame(is_root, parent, allow_vm_superinstructions)?;
             let next_parent = Some((frame.decls, frame.captures.len()));
             for child in closure_kids {
                 worklist.push((child, false, next_parent));
@@ -277,6 +292,7 @@ impl Lambda {
         &self,
         is_root: bool,
         parent: Option<(usize, usize)>,
+        allow_vm_superinstructions: bool,
     ) -> Result<FrameVerifyResult, String> {
         use alloc::collections::BTreeSet;
 
@@ -442,6 +458,12 @@ impl Lambda {
                     self.code[op_pc], op_pc
                 ));
             };
+            if !allow_vm_superinstructions && opcode.is_vm_superinstruction() {
+                return Err(alloc::format!(
+                    "VM-internal superinstruction {:?} at pc {} is forbidden in portable .kkb core ISA",
+                    opcode, op_pc
+                ));
+            }
 
             let mut op1 = 0usize;
             let mut op2 = 0usize;
@@ -1730,6 +1752,630 @@ impl Lambda {
         }
         mutated
     }
+
+    /// Returns `true` if this frame's bytecode contains any VM-internal peephole
+    /// superinstruction (`Opcode::is_vm_superinstruction`).
+    pub fn has_vm_superinstructions(&self) -> bool {
+        let mut pc = 0usize;
+        while pc < self.code.len() {
+            let Some((op, next_pc)) = self.decode_instr_at(pc) else {
+                break;
+            };
+            if op.is_vm_superinstruction() {
+                return true;
+            }
+            pc = next_pc;
+        }
+        false
+    }
+
+    /// Expands all 16 interpreter-internal peephole superinstructions in this
+    /// frame back into the normative portable Core `.kkb` ISA, remapping every
+    /// `u32` jump target and `(offset, Span)` entry cleanly in two linear passes.
+    pub fn defuse_frame_superinstructions(&self) -> Result<Lambda, String> {
+        let code_len = self.code.len();
+        let mut decoded: Vec<(usize, Opcode, usize)> = Vec::with_capacity((code_len / 2).max(4));
+        let mut old_to_new: Vec<u32> = alloc::vec![u32::MAX; code_len + 1];
+        let mut new_pc = 0usize;
+
+        let mut pc = 0usize;
+        while pc < code_len {
+            let Some((op, next_pc)) = self.decode_instr_at(pc) else {
+                return Err(alloc::format!(
+                    "Cannot defuse invalid or truncated instruction at pc {}",
+                    pc
+                ));
+            };
+            old_to_new[pc] = u32::try_from(new_pc)
+                .map_err(|_| "Defused bytecode offset exceeds u32::MAX".to_string())?;
+            let expanded_len = match op {
+                Opcode::LoadAdd
+                | Opcode::LoadSub
+                | Opcode::MoveAdd
+                | Opcode::MoveSub
+                | Opcode::LoadAddCon
+                | Opcode::LoadSubCon
+                | Opcode::MoveAddCon
+                | Opcode::MoveSubCon
+                | Opcode::LoadField => 7,
+                Opcode::LoadJumpIfFalse | Opcode::LoadFieldAt => 8,
+                Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump => 12,
+                _ => next_pc - pc,
+            };
+            new_pc = new_pc
+                .checked_add(expanded_len)
+                .ok_or_else(|| "Defused bytecode size overflow".to_string())?;
+            decoded.push((pc, op, next_pc));
+            pc = next_pc;
+        }
+        old_to_new[code_len] = u32::try_from(new_pc)
+            .map_err(|_| "Defused bytecode offset exceeds u32::MAX".to_string())?;
+
+        let remap = |old_target: u32| -> u32 {
+            old_to_new
+                .get(old_target as usize)
+                .copied()
+                .filter(|&v| v != u32::MAX)
+                .unwrap_or(old_target)
+        };
+
+        let mut out_code = Vec::with_capacity(new_pc);
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+
+        for (op_pc, op, next_pc) in decoded {
+            match op {
+                Opcode::LoadAdd | Opcode::LoadSub => {
+                    let a = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let b = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, a);
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, b);
+                    out_code.push(if op == Opcode::LoadAdd {
+                        Opcode::Add as u8
+                    } else {
+                        Opcode::Sub as u8
+                    });
+                }
+                Opcode::MoveAdd | Opcode::MoveSub => {
+                    let a = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let b = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    out_code.push(Opcode::Move as u8);
+                    push_u16(&mut out_code, a);
+                    out_code.push(Opcode::Move as u8);
+                    push_u16(&mut out_code, b);
+                    out_code.push(if op == Opcode::MoveAdd {
+                        Opcode::Add as u8
+                    } else {
+                        Opcode::Sub as u8
+                    });
+                }
+                Opcode::LoadAddCon | Opcode::LoadSubCon => {
+                    let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let c = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, l);
+                    out_code.push(Opcode::Con as u8);
+                    push_u16(&mut out_code, c);
+                    out_code.push(if op == Opcode::LoadAddCon {
+                        Opcode::Add as u8
+                    } else {
+                        Opcode::Sub as u8
+                    });
+                }
+                Opcode::MoveAddCon | Opcode::MoveSubCon => {
+                    let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let c = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    out_code.push(Opcode::Move as u8);
+                    push_u16(&mut out_code, l);
+                    out_code.push(Opcode::Con as u8);
+                    push_u16(&mut out_code, c);
+                    out_code.push(if op == Opcode::MoveAddCon {
+                        Opcode::Add as u8
+                    } else {
+                        Opcode::Sub as u8
+                    });
+                }
+                Opcode::LoadJumpIfFalse => {
+                    let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let target = remap(self.read_u32_at(op_pc + 3).unwrap_or(0));
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, l);
+                    out_code.push(Opcode::JumpIfFalse as u8);
+                    push_u32(&mut out_code, target);
+                }
+                Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump => {
+                    let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let c = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    let target = remap(self.read_u32_at(op_pc + 5).unwrap_or(0));
+                    let cmp_op = match op {
+                        Opcode::LoadConEqJump => Opcode::Equal,
+                        Opcode::LoadConLtJump => Opcode::Less,
+                        Opcode::LoadConLeJump => Opcode::LessEqual,
+                        Opcode::LoadConGtJump => Opcode::Greater,
+                        Opcode::LoadConGeJump => Opcode::GreaterEqual,
+                        _ => unreachable!(),
+                    };
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, l);
+                    out_code.push(Opcode::Con as u8);
+                    push_u16(&mut out_code, c);
+                    out_code.push(cmp_op as u8);
+                    out_code.push(Opcode::JumpIfFalse as u8);
+                    push_u32(&mut out_code, target);
+                }
+                Opcode::LoadField => {
+                    let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let k = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, l);
+                    out_code.push(Opcode::Con as u8);
+                    push_u16(&mut out_code, k);
+                    out_code.push(Opcode::Field as u8);
+                }
+                Opcode::LoadFieldAt => {
+                    let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let slot = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                    let k = self.read_u16_at(op_pc + 5).unwrap_or(0);
+                    out_code.push(Opcode::Load as u8);
+                    push_u16(&mut out_code, l);
+                    out_code.push(Opcode::FieldAt as u8);
+                    push_u16(&mut out_code, slot);
+                    push_u16(&mut out_code, k);
+                }
+                Opcode::Jump
+                | Opcode::JumpIfFalse
+                | Opcode::TryUnData
+                | Opcode::TryUnLabel
+                | Opcode::TryRecordField => {
+                    let target = remap(self.read_u32_at(op_pc + 1).unwrap_or(0));
+                    out_code.push(op as u8);
+                    push_u32(&mut out_code, target);
+                }
+                Opcode::TryTupleLen => {
+                    let len = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let target = remap(self.read_u32_at(op_pc + 3).unwrap_or(0));
+                    out_code.push(Opcode::TryTupleLen as u8);
+                    push_u16(&mut out_code, len);
+                    push_u32(&mut out_code, target);
+                }
+                Opcode::TryListLen => {
+                    let len = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                    let exact = self.code.get(op_pc + 3).copied().unwrap_or(0);
+                    let target = remap(self.read_u32_at(op_pc + 4).unwrap_or(0));
+                    out_code.push(Opcode::TryListLen as u8);
+                    push_u16(&mut out_code, len);
+                    out_code.push(exact);
+                    push_u32(&mut out_code, target);
+                }
+                _ => out_code.extend_from_slice(&self.code[op_pc..next_pc]),
+            }
+        }
+
+        let mut out_spans: Vec<(usize, Span)> = Vec::with_capacity(self.spans.len());
+        for (old_off, sp) in &self.spans {
+            let new_off = old_to_new
+                .get(*old_off)
+                .copied()
+                .filter(|&v| v != u32::MAX)
+                .map(|v| v as usize)
+                .unwrap_or(*old_off);
+            if let Some((prev_off, prev_sp)) = out_spans.last_mut() {
+                if *prev_off == new_off {
+                    *prev_sp = sp.clone();
+                    continue;
+                }
+            }
+            out_spans.push((new_off, sp.clone()));
+        }
+
+        Ok(Lambda {
+            decls: self.decls,
+            arity: self.arity,
+            code: out_code,
+            spans: out_spans,
+            constants: self.constants.clone(),
+            captures: self.captures.clone(),
+        })
+    }
+
+    /// Runs load-time Vaporization-safe peephole superinstruction fusion over
+    /// this verified [`Lambda`] and all nested constant lambdas, without ever
+    /// fusing across a jump target.
+    pub fn fuse_superinstructions(&mut self) {
+        self.fuse_superinstructions_depth(0);
+    }
+
+    fn fuse_superinstructions_depth(&mut self, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        for c in &mut self.constants {
+            fuse_data_lambdas(c, depth + 1);
+        }
+        self.fuse_frame_superinstructions();
+    }
+
+    fn fuse_frame_superinstructions(&mut self) {
+        let code_len = self.code.len();
+        if code_len < 5 {
+            return;
+        }
+        let mut ops: Vec<(usize, Opcode, usize)> = Vec::with_capacity((code_len / 2).max(4));
+        let mut is_jump_target: Vec<bool> = alloc::vec![false; code_len + 1];
+
+        let mut pc = 0usize;
+        while pc < code_len {
+            let Some((op, next_pc)) = self.decode_instr_at(pc) else {
+                return;
+            };
+            let target_opt = match op {
+                Opcode::Jump
+                | Opcode::JumpIfFalse
+                | Opcode::TryUnData
+                | Opcode::TryUnLabel
+                | Opcode::TryRecordField => self.read_u32_at(pc + 1),
+                Opcode::TryTupleLen | Opcode::LoadJumpIfFalse => self.read_u32_at(pc + 3),
+                Opcode::TryListLen => self.read_u32_at(pc + 4),
+                Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump => self.read_u32_at(pc + 5),
+                _ => None,
+            };
+            if let Some(t) = target_opt {
+                if (t as usize) <= code_len {
+                    is_jump_target[t as usize] = true;
+                }
+            }
+            ops.push((pc, op, next_pc));
+            pc = next_pc;
+        }
+
+        enum FusedItem {
+            Raw(usize, Opcode, usize),
+            Fused2(Opcode, u16, u16),
+            FusedJump(Opcode, u16, u32),
+            FusedCmpJump(Opcode, u16, u16, u32),
+            FusedFieldAt(u16, u16, u16),
+        }
+
+        let n = ops.len();
+        let mut items: Vec<(usize, usize, FusedItem)> = Vec::with_capacity(n);
+        let mut old_to_new: Vec<u32> = alloc::vec![u32::MAX; code_len + 1];
+        let mut fused_any = false;
+        let mut new_pc = 0usize;
+        let mut i = 0usize;
+
+        while i < n {
+            let (pc0, op0, next0) = ops[i];
+
+            // 4-instruction compare-and-branch window
+            if i + 3 < n
+                && !is_jump_target[ops[i + 1].0]
+                && !is_jump_target[ops[i + 2].0]
+                && !is_jump_target[ops[i + 3].0]
+                && op0 == Opcode::Load
+                && ops[i + 1].1 == Opcode::Con
+                && ops[i + 3].1 == Opcode::JumpIfFalse
+            {
+                let cmp_fused = match ops[i + 2].1 {
+                    Opcode::Equal => Some(Opcode::LoadConEqJump),
+                    Opcode::Less => Some(Opcode::LoadConLtJump),
+                    Opcode::LessEqual => Some(Opcode::LoadConLeJump),
+                    Opcode::Greater => Some(Opcode::LoadConGtJump),
+                    Opcode::GreaterEqual => Some(Opcode::LoadConGeJump),
+                    _ => None,
+                };
+                if let Some(fop) = cmp_fused {
+                    let l = self.read_u16_at(pc0 + 1).unwrap_or(0);
+                    let c = self.read_u16_at(ops[i + 1].0 + 1).unwrap_or(0);
+                    let t = self.read_u32_at(ops[i + 3].0 + 1).unwrap_or(0);
+                    let end_pc = ops[i + 3].2;
+                    for &(old_p, _, _) in &ops[i..i + 4] {
+                        old_to_new[old_p] = new_pc as u32;
+                    }
+                    items.push((pc0, end_pc, FusedItem::FusedCmpJump(fop, l, c, t)));
+                    new_pc += 9;
+                    fused_any = true;
+                    i += 4;
+                    continue;
+                }
+            }
+
+            // 3-instruction arithmetic / field window
+            if i + 2 < n && !is_jump_target[ops[i + 1].0] && !is_jump_target[ops[i + 2].0] {
+                let op1 = ops[i + 1].1;
+                let op2 = ops[i + 2].1;
+                let fop = match (op0, op1, op2) {
+                    (Opcode::Load, Opcode::Load, Opcode::Add) => Some(Opcode::LoadAdd),
+                    (Opcode::Load, Opcode::Load, Opcode::Sub) => Some(Opcode::LoadSub),
+                    (Opcode::Move, Opcode::Move, Opcode::Add) => Some(Opcode::MoveAdd),
+                    (Opcode::Move, Opcode::Move, Opcode::Sub) => Some(Opcode::MoveSub),
+                    (Opcode::Load, Opcode::Con, Opcode::Add) => Some(Opcode::LoadAddCon),
+                    (Opcode::Load, Opcode::Con, Opcode::Sub) => Some(Opcode::LoadSubCon),
+                    (Opcode::Move, Opcode::Con, Opcode::Add) => Some(Opcode::MoveAddCon),
+                    (Opcode::Move, Opcode::Con, Opcode::Sub) => Some(Opcode::MoveSubCon),
+                    (Opcode::Load, Opcode::Con, Opcode::Field) => {
+                        let k = self.read_u16_at(ops[i + 1].0 + 1).unwrap_or(u16::MAX);
+                        if matches!(self.constants.get(k as usize), Some(Data::String(_))) {
+                            Some(Opcode::LoadField)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(fop) = fop {
+                    let a = self.read_u16_at(pc0 + 1).unwrap_or(0);
+                    let b = self.read_u16_at(ops[i + 1].0 + 1).unwrap_or(0);
+                    let end_pc = ops[i + 2].2;
+                    for &(old_p, _, _) in &ops[i..i + 3] {
+                        old_to_new[old_p] = new_pc as u32;
+                    }
+                    items.push((pc0, end_pc, FusedItem::Fused2(fop, a, b)));
+                    new_pc += 5;
+                    fused_any = true;
+                    i += 3;
+                    continue;
+                }
+            }
+
+            // 2-instruction branch / guarded field window
+            if i + 1 < n && !is_jump_target[ops[i + 1].0] && op0 == Opcode::Load {
+                match ops[i + 1].1 {
+                    Opcode::JumpIfFalse => {
+                        let l = self.read_u16_at(pc0 + 1).unwrap_or(0);
+                        let t = self.read_u32_at(ops[i + 1].0 + 1).unwrap_or(0);
+                        let end_pc = ops[i + 1].2;
+                        old_to_new[pc0] = new_pc as u32;
+                        old_to_new[ops[i + 1].0] = new_pc as u32;
+                        items.push((pc0, end_pc, FusedItem::FusedJump(Opcode::LoadJumpIfFalse, l, t)));
+                        new_pc += 7;
+                        fused_any = true;
+                        i += 2;
+                        continue;
+                    }
+                    Opcode::FieldAt => {
+                        let l = self.read_u16_at(pc0 + 1).unwrap_or(0);
+                        let slot = self.read_u16_at(ops[i + 1].0 + 1).unwrap_or(0);
+                        let k = self.read_u16_at(ops[i + 1].0 + 3).unwrap_or(0);
+                        let end_pc = ops[i + 1].2;
+                        old_to_new[pc0] = new_pc as u32;
+                        old_to_new[ops[i + 1].0] = new_pc as u32;
+                        items.push((pc0, end_pc, FusedItem::FusedFieldAt(l, slot, k)));
+                        new_pc += 7;
+                        fused_any = true;
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            old_to_new[pc0] = new_pc as u32;
+            items.push((pc0, next0, FusedItem::Raw(pc0, op0, next0)));
+            new_pc += next0 - pc0;
+            i += 1;
+        }
+
+        if !fused_any {
+            return;
+        }
+        old_to_new[code_len] = new_pc as u32;
+
+        let remap = |old_target: u32| -> u32 {
+            old_to_new
+                .get(old_target as usize)
+                .copied()
+                .filter(|&v| v != u32::MAX)
+                .unwrap_or(old_target)
+        };
+
+        let mut out_code = Vec::with_capacity(new_pc);
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+
+        for (_, _, item) in items {
+            match item {
+                FusedItem::Fused2(fop, a, b) => {
+                    out_code.push(fop as u8);
+                    push_u16(&mut out_code, a);
+                    push_u16(&mut out_code, b);
+                }
+                FusedItem::FusedJump(fop, l, t) => {
+                    out_code.push(fop as u8);
+                    push_u16(&mut out_code, l);
+                    push_u32(&mut out_code, remap(t));
+                }
+                FusedItem::FusedCmpJump(fop, l, c, t) => {
+                    out_code.push(fop as u8);
+                    push_u16(&mut out_code, l);
+                    push_u16(&mut out_code, c);
+                    push_u32(&mut out_code, remap(t));
+                }
+                FusedItem::FusedFieldAt(l, slot, k) => {
+                    out_code.push(Opcode::LoadFieldAt as u8);
+                    push_u16(&mut out_code, l);
+                    push_u16(&mut out_code, slot);
+                    push_u16(&mut out_code, k);
+                }
+                FusedItem::Raw(op_pc, op, next_pc) => match op {
+                    Opcode::Jump
+                    | Opcode::JumpIfFalse
+                    | Opcode::TryUnData
+                    | Opcode::TryUnLabel
+                    | Opcode::TryRecordField => {
+                        let t = remap(self.read_u32_at(op_pc + 1).unwrap_or(0));
+                        out_code.push(op as u8);
+                        push_u32(&mut out_code, t);
+                    }
+                    Opcode::TryTupleLen | Opcode::LoadJumpIfFalse => {
+                        let a = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                        let t = remap(self.read_u32_at(op_pc + 3).unwrap_or(0));
+                        out_code.push(op as u8);
+                        push_u16(&mut out_code, a);
+                        push_u32(&mut out_code, t);
+                    }
+                    Opcode::TryListLen => {
+                        let len = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                        let exact = self.code.get(op_pc + 3).copied().unwrap_or(0);
+                        let t = remap(self.read_u32_at(op_pc + 4).unwrap_or(0));
+                        out_code.push(Opcode::TryListLen as u8);
+                        push_u16(&mut out_code, len);
+                        out_code.push(exact);
+                        push_u32(&mut out_code, t);
+                    }
+                    Opcode::LoadConEqJump
+                    | Opcode::LoadConLtJump
+                    | Opcode::LoadConLeJump
+                    | Opcode::LoadConGtJump
+                    | Opcode::LoadConGeJump => {
+                        let l = self.read_u16_at(op_pc + 1).unwrap_or(0);
+                        let c = self.read_u16_at(op_pc + 3).unwrap_or(0);
+                        let t = remap(self.read_u32_at(op_pc + 5).unwrap_or(0));
+                        out_code.push(op as u8);
+                        push_u16(&mut out_code, l);
+                        push_u16(&mut out_code, c);
+                        push_u32(&mut out_code, t);
+                    }
+                    _ => out_code.extend_from_slice(&self.code[op_pc..next_pc]),
+                },
+            }
+        }
+
+        let mut out_spans: Vec<(usize, Span)> = Vec::with_capacity(self.spans.len());
+        for (old_off, sp) in core::mem::take(&mut self.spans) {
+            let new_off = old_to_new
+                .get(old_off)
+                .copied()
+                .filter(|&v| v != u32::MAX)
+                .map(|v| v as usize)
+                .unwrap_or(old_off);
+            if let Some((prev_off, prev_sp)) = out_spans.last_mut() {
+                if *prev_off == new_off {
+                    *prev_sp = sp;
+                    continue;
+                }
+            }
+            out_spans.push((new_off, sp));
+        }
+
+        self.code = out_code;
+        self.spans = out_spans;
+    }
+}
+
+fn fuse_data_lambdas(data: &mut Data, depth: usize) {
+    if depth > 64 {
+        return;
+    }
+    match data {
+        Data::Lambda(arc) => {
+            Arc::make_mut(arc).fuse_superinstructions_depth(depth);
+        }
+        Data::List(slice) if slice.iter().any(data_contains_lambda) => {
+            let mut v: Vec<Data> = slice.iter().cloned().collect();
+            for item in &mut v {
+                fuse_data_lambdas(item, depth + 1);
+            }
+            *data = Data::list(v);
+        }
+        Data::Tuple(tup) if tup.iter().any(data_contains_lambda) => {
+            let mut v: Vec<Data> = tup.iter().cloned().collect();
+            for item in &mut v {
+                fuse_data_lambdas(item, depth + 1);
+            }
+            *data = Data::tuple(v);
+        }
+        Data::Record(rec) if rec.iter().any(|(_, v)| data_contains_lambda(v)) => {
+            let mut map = alloc::collections::BTreeMap::new();
+            for (k, v) in rec.iter() {
+                let mut nv = v.clone();
+                fuse_data_lambdas(&mut nv, depth + 1);
+                map.insert(k.to_string(), nv);
+            }
+            *data = Data::record(map);
+        }
+        Data::Label(lbl) if data_contains_lambda(&lbl.1) => {
+            let mut inner = lbl.1.clone();
+            fuse_data_lambdas(&mut inner, depth + 1);
+            *data = Data::label(lbl.0.clone(), inner);
+        }
+        Data::Map(m)
+            if m.iter()
+                .any(|(k, v)| data_contains_lambda(k) || data_contains_lambda(v)) =>
+        {
+            let mut nm = alloc::collections::BTreeMap::new();
+            for (k, v) in m.iter() {
+                let mut nk = k.clone();
+                let mut nv = v.clone();
+                fuse_data_lambdas(&mut nk, depth + 1);
+                fuse_data_lambdas(&mut nv, depth + 1);
+                nm.insert(nk, nv);
+            }
+            *data = Data::map(nm);
+        }
+        Data::Set(s) if s.iter().any(data_contains_lambda) => {
+            let mut ns = alloc::collections::BTreeSet::new();
+            for k in s.iter() {
+                let mut nk = k.clone();
+                fuse_data_lambdas(&mut nk, depth + 1);
+                ns.insert(nk);
+            }
+            *data = Data::set(ns);
+        }
+        Data::PartialBuiltin(pb) if pb.0.args.iter().any(data_contains_lambda) => {
+            let mut args = pb.0.args.clone();
+            for a in &mut args {
+                fuse_data_lambdas(a, depth + 1);
+            }
+            *data = Data::partial_builtin(pb.0.builtin, args);
+        }
+        _ => {}
+    }
+}
+
+fn data_contains_lambda(data: &Data) -> bool {
+    let mut stack = alloc::vec![data];
+    let mut steps = 0usize;
+    while let Some(d) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return true;
+        }
+        match d {
+            Data::Lambda(_) => return true,
+            Data::List(s) => stack.extend(s.iter()),
+            Data::Tuple(t) => stack.extend(t.iter()),
+            Data::Record(r) => {
+                for (_, v) in r.iter() {
+                    stack.push(v);
+                }
+            }
+            Data::Label(l) => stack.push(&l.1),
+            Data::Map(m) => {
+                for (k, v) in m.iter() {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+            Data::Set(s) => stack.extend(s.iter()),
+            Data::PartialBuiltin(pb) => stack.extend(pb.0.args.iter()),
+            _ => {}
+        }
+    }
+    false
 }
 
 impl fmt::Display for Lambda {

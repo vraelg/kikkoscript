@@ -211,6 +211,36 @@ impl TryFrom<u8> for Opcode {
 }
 
 impl Opcode {
+    /// Returns `true` if this opcode is an interpreter-internal peephole
+    /// superinstruction synthesized at load/compile time rather than part of
+    /// the normative portable Core `.kkb` wire ISA.
+    ///
+    /// Note that `Opcode::Move`, `Opcode::TakeField`, and `Opcode::TakeFieldAt`
+    /// are semantic Vaporization FBIP ownership opcodes and belong to the
+    /// portable Core ISA.
+    #[inline]
+    pub const fn is_vm_superinstruction(self) -> bool {
+        matches!(
+            self,
+            Opcode::LoadAdd
+                | Opcode::LoadSub
+                | Opcode::MoveAdd
+                | Opcode::MoveSub
+                | Opcode::LoadAddCon
+                | Opcode::LoadSubCon
+                | Opcode::MoveAddCon
+                | Opcode::MoveSubCon
+                | Opcode::LoadJumpIfFalse
+                | Opcode::LoadConEqJump
+                | Opcode::LoadConLtJump
+                | Opcode::LoadConLeJump
+                | Opcode::LoadConGtJump
+                | Opcode::LoadConGeJump
+                | Opcode::LoadField
+                | Opcode::LoadFieldAt
+        )
+    }
+
     /// Convert a raw byte to an opcode safely, returning `None` if out of range.
     #[inline]
     pub fn from_byte_safe(byte: u8) -> Option<Opcode> {
