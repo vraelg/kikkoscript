@@ -421,7 +421,7 @@ grammar Nix-Tokens do
     token:a ident {{ <alpha + [_]> <alnum + [_ -]>* }}
 end
 grammar Nix-G do
-    include Nix-Tokens
+    ..Nix-Tokens
     token:a str {{ '"' <[\x20..\x7E] - ["\\$]>* '"' }}
     rule:a attr {{ $<k>=<ident> '=' :: $<v>=<str> ';' }}
     rule:a top {{ ^ '{{' :: <attr>* '}}' $ }}

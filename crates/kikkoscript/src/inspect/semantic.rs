@@ -118,7 +118,7 @@ fn is_keyword_ident(name: &str) -> bool {
             | "effect"
             | "can"
             | "grammar"
-            | "include"
+            | "actions"
             | "proto"
             | "multi"
             | "token"

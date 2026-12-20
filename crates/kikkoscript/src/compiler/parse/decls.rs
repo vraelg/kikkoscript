@@ -421,7 +421,7 @@ impl Parser {
         ))
     }
 
-    /// Parses a Raku-inspired `grammar [Name] do [include Base] [token|rule|regex name { ... }]+ end`
+    /// Parses a Raku-inspired `grammar [Name] do [..Base] [token|rule|regex name { ... }]+ end`
     /// declaration, lowering directly onto KK's Raku S05 grammar record representation
     /// (binding `Name` in scope when named so `Name.rule` exports every rule directly).
     pub(super) fn parse_grammar(
@@ -491,10 +491,10 @@ impl Parser {
                 continue;
             }
             match &toks[0].item {
-                TokenTree::Iden(kw) if kw == "include" => {
+                TokenTree::Op(op, _) if op == ".." => {
                     if toks.len() < 2 {
                         return Err(Syntax::error(
-                            "Expected a base grammar expression after `include`",
+                            "Expected a base grammar expression after `..`",
                             &toks[0].span,
                         ));
                     }
@@ -507,7 +507,7 @@ impl Parser {
                     let base_expr = self.expr(&mut cur, Prec::None)?;
                     if !cur.is_eof() {
                         return Err(Syntax::error(
-                            "Unexpected trailing tokens after `include` inside `grammar`",
+                            "Unexpected trailing tokens after `..` grammar spread",
                             &toks[cur.idx].span,
                         ));
                     }
@@ -561,7 +561,7 @@ impl Parser {
                 other => {
                     return Err(Syntax::error(
                         &format!(
-                            "Expected `token`, `rule`, `regex`, or `include` inside `grammar`, found {}",
+                            "Expected `token`, `rule`, `regex`, or `..Base` spread inside `grammar`, found {}",
                             other
                         ),
                         &toks[0].span,
@@ -572,7 +572,7 @@ impl Parser {
 
         if includes.is_empty() && rules.is_empty() {
             return Err(Syntax::error(
-                "`grammar` block must declare at least one rule or `include` a base grammar",
+                "`grammar` block must declare at least one rule or spread (`..Base`) a base grammar",
                 &block_span,
             ));
         }
@@ -609,7 +609,7 @@ impl Parser {
         };
 
         if let Some((gname, gspan)) = binding_name {
-            // Merge any known base schemas from `include Base` and extract full static
+            // Merge any known base schemas from `..Base` spreads and extract full static
             // rule schemas over the combined rule-name set for `actions Name for G`.
             let mut schema_map: BTreeMap<String, crate::common::regex::RuleSchema> =
                 BTreeMap::new();
@@ -707,11 +707,10 @@ impl Parser {
             }
             let (rule_name, rule_span) = match &toks[0].item {
                 TokenTree::Iden(n) | TokenTree::Label(n) => (n.clone(), toks[0].span.clone()),
-                TokenTree::Lit(Lit::String(s)) => (s.clone(), toks[0].span.clone()),
                 other => {
                     return Err(Syntax::error(
                         &format!(
-                            "Expected rule name (identifier or ':sym' string key) in `actions {} for {}`, found {}",
+                            "Expected rule name (e.g. `rule` or `rule:sym<variant>`) in `actions {} for {}`, found {}",
                             actions_name, grammar_name, other
                         ),
                         &toks[0].span,

@@ -400,7 +400,7 @@ grammar Base-Tokens do
 end
 
 grammar Config-Grammar do
-    include Base-Tokens
+    ..Base-Tokens
     rule:a entry { $<k>=<ident> '=' $<v>=<num> ';' }
     rule:a top { ^ <entry>+ <end> $ }
 end

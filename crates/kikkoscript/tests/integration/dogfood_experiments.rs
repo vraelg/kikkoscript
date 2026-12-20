@@ -955,7 +955,7 @@ all-nums = "a12 b345 c6" |> regex-find-all (/:r <digit>+/) |> map (m -> m.text)
 replaced = "p=80 q=443" |> regex-replace (/:r <digit>+/) "X"
 is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 
-; 2. Composable grammars + `include` inheritance + pure `Actions`
+;; 2. Composable grammars + `..base` spread composition + pure `Actions`
 grammar base-grammar do
     regex:s pair {
         ; Comments and insignificant whitespace work just like Raku
@@ -963,9 +963,9 @@ grammar base-grammar do
     }
     regex:s top { ^ <pair>+ $ }
 end
-; Inherit & extend via `include base-grammar`
+;; Compose & extend via `..base-grammar`
 grammar ini-grammar do
-    include base-grammar
+    ..base-grammar
     regex:s header { '[' $<name>=<ident> ']' }
     regex:s section { <header> <pair>+ }
     regex:s top { ^ <section>+ $ }
@@ -1473,9 +1473,9 @@ fn kikko_wave_kk1_nix_security_grammars_policy_and_brick_dogfood() {
     // `lib.optionalAttrs (hasBrick "...")` gating, all 4 stub-differential RCEs,
     // Unicode/BiDi/CR/NUL rejection, 1,000-entry linear-time scaling, and
     // resource bounds) plus `kikko-brick.janet`'s `# --- config.h ---` sections
-    // sharing one audited `nix-tokens` base grammar via `include`.
+    // sharing one audited `nix-tokens` base grammar via `..nix-tokens` spread.
     let code = r###"
-; 1. Shared audited lexical & scalar mixins (`token:a` strict ASCII, custom `<ws>`)
+;; 1. Shared audited lexical & scalar mixins (`token:a` strict ASCII, custom `<ws>`)
 grammar nix-tokens do
     token:a ws      { [ <[\ \t\n]> | '#' <-[\n\r]>* ]* }
     token:a keyword { [ 'import' | 'let' | 'in' | 'inherit' | 'with' | 'rec' | 'assert' | 'or' ] <!before <alnum + [_ -]>> }
@@ -1489,10 +1489,10 @@ grammar nix-scalars do
     token:a scalar { <str> | <bool> | <int> }
 end
 
-; 2. Composed `kikko-options.nix` security grammar (`include nix-tokens`, `include nix-scalars`)
+;; 2. Composed `kikko-options.nix` security grammar (`..nix-tokens`, `..nix-scalars`)
 grammar kikko-opts-grammar do
-    include nix-tokens
-    include nix-scalars
+    ..nix-tokens
+    ..nix-scalars
     rule:a has-brick-def { 'hasBrick' '=' 'name' ':' 'builtins.elem' 'name' 'bricks' ';' }
     rule:a let-binding   { $<name>=<ident> '=' :: $<val>=<scalar> ';' }
     rule:a let-entry     { <has-brick-def> | <let-binding> }
@@ -1677,7 +1677,7 @@ end
 
 ; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
 grammar deep-g do
-    include nix-tokens
+    ..nix-tokens
     token:a list { '[' <list>? ']' }
 end
 mk-deep = (n, pre, post) ->
@@ -1711,7 +1711,7 @@ end
 
 ; 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
 grammar brick-grammar do
-    include nix-tokens
+    ..nix-tokens
     token:a sec-name { <alnum + [_ . -]>+ }
     token:a header   { '# --- ' $<name>=<sec-name> ' ---' '\n' }
     token:a body-ln  { <!before '# --- '> <-[\n\r]>* '\n' }

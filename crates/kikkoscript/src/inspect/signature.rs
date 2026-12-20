@@ -141,7 +141,7 @@ fn is_non_callee_keyword(s: &str) -> bool {
             | "macro"
             | "quote"
             | "grammar"
-            | "include"
+            | "actions"
             | "and"
             | "or"
     )

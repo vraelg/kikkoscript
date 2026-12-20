@@ -330,7 +330,7 @@ fn wave5_raku_proto_multi_sym_aliases_captures_all_and_cached_lr() {
         r#"
 use std.grammar.{ default-opts, parse-with-opts, reduce-tree }
 
-; 1. `proto` / `multi` `:sym<...>` dispatch + `include` inheritance
+; 1. `proto` / `multi` `:sym<...>` dispatch + `..Base` spread composition
 grammar Base-Expr do
     proto token term { <*> }
     multi token term:sym<num>  { <digit>+ }
@@ -340,7 +340,7 @@ grammar Base-Expr do
 end
 
 grammar Ext-Expr do
-    include Base-Expr
+    ..Base-Expr
     multi token term:sym<hex> { '0x' <xdigit>+ }
 end
 
@@ -586,10 +586,9 @@ assert-eq (pred-all [not-eq 0, matches (in-range 1 10)] 5, pred-any [eq-to 9, eq
 fn typed_heterogeneous_grammar_actions_and_static_checks() {
     // 1. Heterogeneous return types (`num :: Int`, `op :: String`, `pair :: Int`,
     //    `opt-pair :: (Int, Option Int)`, `nums :: Int`), exact static
-    //    cardinality (`T` vs `Option T` vs `[T]`), `include Base`, and
-    //    `proto`/`multi` `:sym<...>` auto-dispatch with zero sum-type wrappers.
-    let out = eval(
-        r#"
+    //    cardinality (`T` vs `Option T` vs `[T]`), `..Base` spread composition,
+    //    and unquoted `proto`/`multi` `:sym<...>` / `:sym('...')` auto-dispatch.
+    let src = r#"
 grammar Lex-Base do
     token:a ws  { <[\ \t]>* }
     token:a num { <digit>+ }
@@ -597,32 +596,35 @@ grammar Lex-Base do
 end
 
 grammar Calc do
-    include Lex-Base
+    ..Lex-Base
     rule:a pair     { $<lhs>=<num> <op> $<rhs>=<num> }
     rule:a opt-pair { $<first>=<num> [ ',' $<second>=<num> ]? }
     rule:a nums     { <num>+ % ',' }
     proto token:a lit { <*> }
     multi token:a lit:sym<int> { <digit>+ }
     multi token:a lit:sym<kw>  { 'true' | 'false' }
+    multi token:a lit:sym('->') { <sym> }
     rule:a top-lit  { <lit> }
 end
 
 type Lit-Val =
     | L-Int Int
     | L-Bool Bool
+    | L-Arrow
 
 actions Eval for Calc do
     num = ctx -> unwrap-or 0 (parse-int ctx.text)
-    ; `op` omitted intentionally: defaults cleanly to `String` (`ctx.text`).
+    ;; `op` omitted intentionally: defaults cleanly to `String` (`ctx.text`).
     pair = ctx -> if ctx.op == "+" then ctx.lhs + ctx.rhs else ctx.lhs - ctx.rhs
     opt-pair = ctx -> (ctx.first, ctx.second)
     nums = ctx -> sum ctx.num
-    'lit:sym<int>' = ctx -> L-Int (unwrap-or 0 (parse-int ctx.text))
-    'lit:sym<kw>'  = ctx -> L-Bool (ctx.text == "true")
+    lit:sym<int> = ctx -> L-Int (unwrap-or 0 (parse-int ctx.text))
+    lit:sym<kw> = ctx -> L-Bool (ctx.text == "true")
+    lit:sym('->') = _ -> L-Arrow
     top-lit = ctx -> ctx.lit
 end
 
-; Notice `actions` remains a normal variable name outside `actions Name for G do ... end`.
+;; Notice `actions` remains a normal variable name outside `actions Name for G do ... end`.
 actions = 99
 assert-eq actions 99
 
@@ -633,18 +635,19 @@ assert-eq (Eval.parse.opt-pair "7, 9") (Ok (7, Some 9))
 assert-eq (Eval.parse.nums "1, 2, 3, 4") (Ok 10)
 assert-eq (Eval.parse.top-lit "42") (Ok (L-Int 42))
 assert-eq (Eval.parse.top-lit "true") (Ok (L-Bool true))
+assert-eq (Eval.parse.top-lit "->") (Ok L-Arrow)
 
-; Also works via `Eval.reduce.<rule>` on an existing `Parse-Node`.
+;; Also works via `Eval.reduce.<rule>` on an existing `Parse-Node`.
 node = unwrap (grammar-parse-tree Calc "pair" "20 + 22")
 assert-eq (Eval.reduce.pair node) (Ok 42)
 
-; Multiple independent action sets on the same grammar (`Eval` vs `Fmt`).
+;; Multiple independent action sets on the same grammar (`Eval` vs `Fmt`).
 actions Fmt for Calc do
     pair = ctx -> "(" ~ ctx.captures.lhs ~ " " ~ ctx.op ~ " " ~ ctx.captures.rhs ~ ")"
 end
 assert-eq (Fmt.parse.pair "3 + 4") (Ok "(3 + 4)")
 
-; Mutually recursive heterogeneous grammar (`expr` <-> `factor`).
+;; Mutually recursive heterogeneous grammar (`expr` <-> `factor`).
 grammar Arith do
     token:a ws     { <[\ \t]>* }
     token:a num    { <digit>+ }
@@ -662,7 +665,7 @@ actions Arith-Eval for Arith do
 end
 assert-eq (Arith-Eval.parse.expr "1 + (2 + 3) + 4") (Ok 10)
 
-; Dynamic `std.grammar` convenience accessors (`action-one`, `action-all`, `action-cap`).
+;; Dynamic `std.grammar` convenience accessors (`action-one`, `action-all`, `action-cap`).
 use std.grammar.{ action-one, action-all, action-cap, parse-with-result-map }
 dyn-res = parse-with-result-map Calc "pair" {
     "num"  (ctx -> ctx.text),
@@ -676,9 +679,36 @@ dyn-res = parse-with-result-map Calc "pair" {
 } (ctx -> ctx.text) "5 + 6"
 assert-eq dyn-res (Ok "5|5,6|6")
 :ok
-"#,
-    );
+"#;
+    let out = eval(src);
     assert_eq!(out, Data::keyword("ok"));
+
+    // Formatter preserves `..Lex-Base` and unquoted `lit:sym<int>` / `lit:sym('->')` idempotently.
+    let fmt1 = kikkoscript::format::format_source(src).expect("format grammar spread + actions");
+    let fmt2 = kikkoscript::format::format_source(&fmt1).expect("idempotent re-format");
+    assert_eq!(fmt1, fmt2);
+    assert!(fmt1.contains("..Lex-Base"));
+    assert!(fmt1.contains("lit:sym<int> ="));
+    assert!(fmt1.contains("lit:sym('->') ="));
+
+    // Quoted LHS string keys in `actions` are rejected in favor of unquoted `:sym<...>`.
+    assert!(
+        kikkoscript::Host::new()
+            .eval_str(
+                r#"
+grammar G do
+    proto token:a lit { <*> }
+    multi token:a lit:sym<int> { <digit>+ }
+end
+actions A for G do
+    'lit:sym<int>' = ctx -> ctx.text
+end
+A
+"#,
+            )
+            .is_err(),
+        "quoted string LHS must be rejected in `actions` blocks"
+    );
 
     // 2. Compile-time typo check: misspelling a child field on `ctx` fails statically.
     let typo_field_err = kikkoscript::Host::new()

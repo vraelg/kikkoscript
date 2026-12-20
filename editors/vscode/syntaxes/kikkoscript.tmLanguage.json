@@ -240,7 +240,7 @@
         },
         {
           "name": "keyword.declaration.kikkoscript",
-          "match": "(?<![A-Za-z0-9_-])(?:mod|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|include|proto|multi|token|rule|regex|macro|quote|mut)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:mod|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|actions|proto|multi|token|rule|regex|macro|quote|mut)(?![A-Za-z0-9_-])"
         },
         {
           "name": "keyword.operator.logical.kikkoscript",

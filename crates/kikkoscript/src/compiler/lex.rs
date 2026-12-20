@@ -35,6 +35,7 @@ pub struct Lexer {
     tokens: Tokens,
     do_depth: usize,
     grammar_depths: Vec<usize>,
+    actions_depths: Vec<usize>,
 }
 
 impl Lexer {
@@ -72,6 +73,7 @@ impl Lexer {
             tokens: vec![],
             do_depth: 0,
             grammar_depths: vec![],
+            actions_depths: vec![],
         };
 
         // Skip POSIX `#!...` executable script shebang on line 1.
@@ -93,6 +95,11 @@ impl Lexer {
                 && looks_like_grammar_rule(rest)
             {
                 lexer.lex_grammar_rule()?;
+            } else if lexer.in_actions_body()
+                && lexer.at_grammar_stmt_start()
+                && looks_like_actions_sym_name(rest)
+            {
+                lexer.lex_actions_sym_name()?;
             } else if rest.starts_with('"') {
                 let qcount = count_leading_byte(rest, b'"');
                 if qcount >= 3 {
@@ -150,6 +157,164 @@ impl Lexer {
         self.do_depth > 0 && self.grammar_depths.last() == Some(&self.do_depth)
     }
 
+    fn in_actions_body(&self) -> bool {
+        self.do_depth > 0 && self.actions_depths.last() == Some(&self.do_depth)
+    }
+
+    /// Inside `actions Name for Grammar do ... end`, scans an unquoted Raku
+    /// `:sym<...>` or `:sym('...')` rule name on the LHS of an action binding
+    /// (e.g. `lit:sym<int> = ctx -> ...` or `op:sym('->') = ctx -> ...`),
+    /// emitting a single `Token::Iden` / `Token::Label` canonicalized identically
+    /// to `lex_grammar_rule`.
+    fn lex_actions_sym_name(&mut self) -> Result<(), Syntax> {
+        let rest = &self.source.contents[self.index..self.end];
+        let first_ch = rest.chars().next().unwrap();
+        let name_start = self.index;
+        let name_len = take_ident_len_at(&self.source.contents, name_start, self.end, first_ch);
+        let after_name = name_start + name_len;
+        let tail = &self.source.contents[after_name..self.end];
+        let base_name = &self.source.contents[name_start..after_name];
+        let mut full_name = String::from(base_name);
+        let bytes = self.source.contents.as_bytes();
+        let pos = if tail.starts_with(":sym<") {
+            let sym_open = after_name + 5;
+            let mut sym_end = sym_open;
+            while sym_end < self.end && bytes[sym_end] != b'>' && bytes[sym_end] != b'\n' {
+                sym_end += 1;
+            }
+            if sym_end >= self.end || bytes[sym_end] != b'>' {
+                return Err(Syntax::error(
+                    &format!("Unterminated `:sym<...>` in action `{}`", base_name),
+                    &Span::new(&self.source, after_name, (sym_end - after_name).max(1)),
+                ));
+            }
+            let sym_val = &self.source.contents[sym_open..sym_end];
+            if sym_val.is_empty() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Empty `:sym<>` variant in action `{}` (for variants containing `>`, use single-quoted `:sym('>')`)",
+                        base_name
+                    ),
+                    &Span::new(&self.source, after_name, sym_end + 1 - after_name),
+                ));
+            }
+            if sym_val.len() > 1_024 {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym<...>` variant in action `{}` exceeds maximum length of 1024 bytes",
+                        base_name
+                    ),
+                    &Span::new(&self.source, after_name, sym_end + 1 - after_name),
+                ));
+            }
+            full_name.push_str(&self.source.contents[after_name..=sym_end]);
+            sym_end + 1
+        } else {
+            let paren_start = after_name + 5;
+            if paren_start >= self.end {
+                return Err(Syntax::error(
+                    &format!("Unterminated `:sym('...')` in action `{}`", base_name),
+                    &Span::new(&self.source, after_name, self.end - after_name),
+                ));
+            }
+            if bytes[paren_start] == b'"' {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym(...)` in action `{}` requires a single-quoted raw string literal (e.g. `:sym('->')`)",
+                        base_name
+                    ),
+                    &Span::new(&self.source, after_name, (paren_start + 1) - after_name),
+                ));
+            }
+            if bytes[paren_start] != b'\'' {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected single-quoted raw string literal inside `:sym('...')` in action `{}`",
+                        base_name
+                    ),
+                    &Span::new(
+                        &self.source,
+                        after_name,
+                        (paren_start + 1).min(self.end) - after_name,
+                    ),
+                ));
+            }
+            let mut cur = paren_start + 1;
+            let mut sym_val = String::new();
+            let mut closed_quote = false;
+            while cur < self.end {
+                match bytes[cur] {
+                    b'\n' | b'\r' => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unterminated `:sym('...')` in action `{}` (newlines are not allowed inside `:sym`)",
+                                base_name
+                            ),
+                            &Span::new(&self.source, after_name, cur - after_name),
+                        ));
+                    }
+                    b'\\' => {
+                        if cur + 1 < self.end && matches!(bytes[cur + 1], b'\'' | b'\\') {
+                            sym_val.push(bytes[cur + 1] as char);
+                            cur += 2;
+                        } else {
+                            sym_val.push('\\');
+                            cur += 1;
+                        }
+                    }
+                    b'\'' => {
+                        cur += 1;
+                        closed_quote = true;
+                        break;
+                    }
+                    _ => {
+                        let ch = self.source.contents[cur..self.end].chars().next().unwrap();
+                        sym_val.push(ch);
+                        cur += ch.len_utf8();
+                    }
+                }
+            }
+            if !closed_quote || cur >= self.end || bytes[cur] != b')' {
+                return Err(Syntax::error(
+                    &format!(
+                        "Unterminated `:sym('...')` in action `{}` (expected closing `')`)",
+                        base_name
+                    ),
+                    &Span::new(&self.source, after_name, (cur - after_name).max(1)),
+                ));
+            }
+            let close_end = cur + 1;
+            if sym_val.is_empty() {
+                return Err(Syntax::error(
+                    &format!("Empty `:sym('')` variant in action `{}`", base_name),
+                    &Span::new(&self.source, after_name, close_end - after_name),
+                ));
+            }
+            if sym_val.len() > 1_024 {
+                return Err(Syntax::error(
+                    &format!(
+                        "`:sym('...')` variant in action `{}` exceeds maximum length of 1024 bytes",
+                        base_name
+                    ),
+                    &Span::new(&self.source, after_name, close_end - after_name),
+                ));
+            }
+            full_name.push_str(":sym<");
+            full_name.push_str(&sym_val);
+            full_name.push('>');
+            close_end
+        };
+        let sp = Span::new(&self.source, name_start, pos - name_start);
+        let tok = if first_ch.is_uppercase() {
+            Token::Label(full_name)
+        } else {
+            Token::Iden(full_name)
+        };
+        self.tokens.push(Spanned::new(tok, sp));
+        self.index = pos;
+        Ok(())
+    }
+
     fn at_grammar_stmt_start(&self) -> bool {
         match self.tokens.last().map(|t| &t.item) {
             None | Some(Token::Sep) => true,
@@ -159,7 +324,7 @@ impl Lexer {
     }
 
     /// Tracks `do ... end` nesting in the lexer strictly to know when we are
-    /// inside a `grammar [Name] do ... end` body for lexing rule `{ ... }` regexes.
+    /// inside a `grammar [Name] do ... end` or `actions Name for Grammar do ... end` body.
     fn track_do_end(&mut self, tok: &Spanned<Token>) {
         let prev_is_dot = self
             .tokens
@@ -188,18 +353,31 @@ impl Lexer {
                     }
                     _ => false,
                 };
+                let is_actions = matches!(
+                    self.tokens.as_slice(),
+                    [.., kw_act, name, kw_for, gram]
+                        if matches!(&kw_act.item, Token::Iden(k) if k == "actions")
+                            && matches!(name.item, Token::Label(_) | Token::Iden(_))
+                            && matches!(&kw_for.item, Token::Iden(k) if k == "for")
+                            && matches!(gram.item, Token::Label(_) | Token::Iden(_))
+                );
                 self.do_depth += 1;
                 if is_grammar {
                     self.grammar_depths.push(self.do_depth);
                 }
-            }
-            Token::Iden(s) if s == "end"
-                && self.do_depth > 0 => {
-                    if self.grammar_depths.last() == Some(&self.do_depth) {
-                        self.grammar_depths.pop();
-                    }
-                    self.do_depth -= 1;
+                if is_actions {
+                    self.actions_depths.push(self.do_depth);
                 }
+            }
+            Token::Iden(s) if s == "end" && self.do_depth > 0 => {
+                if self.grammar_depths.last() == Some(&self.do_depth) {
+                    self.grammar_depths.pop();
+                }
+                if self.actions_depths.last() == Some(&self.do_depth) {
+                    self.actions_depths.pop();
+                }
+                self.do_depth -= 1;
+            }
             _ => {}
         }
     }
@@ -1715,6 +1893,18 @@ fn take_ident_len_at(contents: &str, start: usize, end: usize, first: char) -> u
         }
     }
     len
+}
+
+fn looks_like_actions_sym_name(rest: &str) -> bool {
+    let Some(first_ch) = rest.chars().next() else {
+        return false;
+    };
+    if !(first_ch.is_alphabetic() || first_ch == '_') {
+        return false;
+    }
+    let name_len = take_ident_len_at(rest, 0, rest.len(), first_ch);
+    let tail = &rest[name_len..];
+    tail.starts_with(":sym<") || tail.starts_with(":sym(")
 }
 
 fn looks_like_grammar_rule(rest: &str) -> bool {

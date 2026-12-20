@@ -728,7 +728,7 @@ str-len s
     let opaque_update_exploit = r#"
 opaque record Boxed = { a :: Int }
 evil :: Boxed -> { c :: Regex, a :: String, bogus :: Int } = b -> grammar do
-    include b
+    ..b
     rule c { 'x' }
 end
 "#;
@@ -742,7 +742,7 @@ end
 record Bad = { a :: String }
 bad :: () -> Result Parse-Node Parse-Error | Int = _ ->
     grammar-parse-result (grammar do
-        include (Bad { a = "not-a-regex" })
+        ..(Bad { a = "not-a-regex" })
         rule b { 'x' }
     end) "a" "hi"
 "#;

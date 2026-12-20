@@ -147,7 +147,7 @@ module.exports = grammar({
       repeat(choice(
         '\n',
         $.discard,
-        seq('include', $.label),
+        seq('..', choice($.label, $.identifier)),
         seq(
           optional(choice('proto', 'multi')),
           choice('token', 'rule', 'regex'),
