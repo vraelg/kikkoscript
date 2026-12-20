@@ -367,7 +367,11 @@ impl Desugarer {
                 span,
             )),
             Sugar::TypeConstrained(lhs, _) => Err(Syntax::error(
-                "Trait constraint arrow `=>` is only valid inside type annotations or `impl` headers (e.g. `Describe a => a -> String`)",
+                "Constraint arrow `=>` is only valid inside type annotations or `impl` headers (e.g. `Describe a => a -> String` or `r has { val :: a } => r -> r`)",
+                &lhs.span,
+            )),
+            Sugar::TypeHasFields(lhs, _) => Err(Syntax::error(
+                "Record field constraint `r has { ... }` is only valid inside type annotations before `=>`",
                 &lhs.span,
             )),
             Sugar::EffectRow(_) => Err(Syntax::error(

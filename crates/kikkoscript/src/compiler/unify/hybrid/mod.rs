@@ -31,7 +31,7 @@ use super::Unifier;
 
 /// Parameter variance for declared algebraic data types (`type Foo a = ...`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
- enum Variance {
+pub(in crate::compiler::unify) enum Variance {
     /// Type parameter never appears (phantom): both `Foo A <: Foo B` and `Foo B <: Foo A`.
     Bivariant,
     /// Type parameter appears only in positive/output positions (`Foo A <: Foo B` iff `A <: B`).
@@ -263,28 +263,62 @@ impl Unifier {
     /// Returns `true` if `ty` (after pruning links) contains any set-theoretic
     /// construct (`Union`, `Intersection`, `Neg`, `Singleton`, or `Never`).
     pub(super) fn ty_contains_union(&self, ty: &Ty) -> bool {
+        let mut visited = HashSet::new();
+        self.ty_contains_union_inner(ty, &mut visited)
+    }
+
+    fn ty_contains_union_inner(&self, ty: &Ty, visited: &mut HashSet<crate::common::TyVarId>) -> bool {
         match self.prune_ty(ty) {
             Ty::Union(_)
             | Ty::Intersection(_)
             | Ty::Neg(_)
             | Ty::Singleton(_)
             | Ty::Never => true,
-            Ty::Tuple(xs) => xs.iter().any(|x| self.ty_contains_union(x)),
-            Ty::List(e) | Ty::Set(e) => self.ty_contains_union(&e),
-            Ty::Map(k, v) => self.ty_contains_union(&k) || self.ty_contains_union(&v),
+            Ty::Var(id) => {
+                if !visited.insert(id) {
+                    return false;
+                }
+                if let Some(rc) = self.record_constraint_of(id) {
+                    if rc
+                        .fields
+                        .values()
+                        .any(|v| self.ty_contains_union_inner(v, visited))
+                    {
+                        return true;
+                    }
+                    if let Some(ref hom) = rc.homogeneous {
+                        if self.ty_contains_union_inner(hom, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Ty::Tuple(xs) => xs.iter().any(|x| self.ty_contains_union_inner(x, visited)),
+            Ty::List(e) | Ty::Set(e) => self.ty_contains_union_inner(&e, visited),
+            Ty::Map(k, v) => {
+                self.ty_contains_union_inner(&k, visited)
+                    || self.ty_contains_union_inner(&v, visited)
+            }
             Ty::Function { arg, ret, .. } => {
-                self.ty_contains_union(&arg) || self.ty_contains_union(&ret)
+                self.ty_contains_union_inner(&arg, visited)
+                    || self.ty_contains_union_inner(&ret, visited)
             }
             Ty::Record(row) | Ty::Variant(row) => {
                 let (fields, _) = self.flatten_field_row(&row);
-                fields.values().any(|v| self.ty_contains_union(v))
+                fields
+                    .values()
+                    .any(|v| self.ty_contains_union_inner(v, visited))
             }
             Ty::Named(name, args) => {
                 self.is_unsealed_bidirectional_opaque(&name)
-                    || args.iter().any(|a| self.ty_contains_union(a))
+                    || args
+                        .iter()
+                        .any(|a| self.ty_contains_union_inner(a, visited))
             }
             Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_contains_union(&arg) || self.ty_contains_union(&ret)
+                self.ty_contains_union_inner(&arg, visited)
+                    || self.ty_contains_union_inner(&ret, visited)
             }
             _ => false,
         }
@@ -377,27 +411,66 @@ impl Unifier {
     /// Returns `true` if `ty` contains any function with a closed (exact) effect row
     /// (`/ {}`, `/ <>`, `/ <Ask>`), which requires covariant effect-row checking.
     pub(super) fn ty_has_closed_effect(&self, ty: &Ty) -> bool {
+        let mut visited = HashSet::new();
+        self.ty_has_closed_effect_inner(ty, &mut visited)
+    }
+
+    fn ty_has_closed_effect_inner(
+        &self,
+        ty: &Ty,
+        visited: &mut HashSet<crate::common::TyVarId>,
+    ) -> bool {
         match self.prune_ty(ty) {
-            Ty::Union(ms) | Ty::Intersection(ms) => {
-                ms.iter().any(|m| self.ty_has_closed_effect(m))
+            Ty::Var(id) => {
+                if !visited.insert(id) {
+                    return false;
+                }
+                if let Some(rc) = self.record_constraint_of(id) {
+                    if rc
+                        .fields
+                        .values()
+                        .any(|v| self.ty_has_closed_effect_inner(v, visited))
+                    {
+                        return true;
+                    }
+                    if let Some(ref hom) = rc.homogeneous {
+                        if self.ty_has_closed_effect_inner(hom, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
             }
-            Ty::Neg(inner) => self.ty_has_closed_effect(&inner),
-            Ty::Tuple(xs) => xs.iter().any(|x| self.ty_has_closed_effect(x)),
-            Ty::List(e) | Ty::Set(e) => self.ty_has_closed_effect(&e),
-            Ty::Map(k, v) => self.ty_has_closed_effect(&k) || self.ty_has_closed_effect(&v),
+            Ty::Union(ms) | Ty::Intersection(ms) => ms
+                .iter()
+                .any(|m| self.ty_has_closed_effect_inner(m, visited)),
+            Ty::Neg(inner) => self.ty_has_closed_effect_inner(&inner, visited),
+            Ty::Tuple(xs) => xs
+                .iter()
+                .any(|x| self.ty_has_closed_effect_inner(x, visited)),
+            Ty::List(e) | Ty::Set(e) => self.ty_has_closed_effect_inner(&e, visited),
+            Ty::Map(k, v) => {
+                self.ty_has_closed_effect_inner(&k, visited)
+                    || self.ty_has_closed_effect_inner(&v, visited)
+            }
             Ty::Function { arg, ret, effect } => {
                 let (_, tail) = self.flatten_effect_row(&effect);
                 tail.is_none()
-                    || self.ty_has_closed_effect(&arg)
-                    || self.ty_has_closed_effect(&ret)
+                    || self.ty_has_closed_effect_inner(&arg, visited)
+                    || self.ty_has_closed_effect_inner(&ret, visited)
             }
             Ty::Record(row) | Ty::Variant(row) => {
                 let (fields, _) = self.flatten_field_row(&row);
-                fields.values().any(|v| self.ty_has_closed_effect(v))
+                fields
+                    .values()
+                    .any(|v| self.ty_has_closed_effect_inner(v, visited))
             }
-            Ty::Named(_, args) => args.iter().any(|a| self.ty_has_closed_effect(a)),
+            Ty::Named(_, args) => args
+                .iter()
+                .any(|a| self.ty_has_closed_effect_inner(a, visited)),
             Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_has_closed_effect(&arg) || self.ty_has_closed_effect(&ret)
+                self.ty_has_closed_effect_inner(&arg, visited)
+                    || self.ty_has_closed_effect_inner(&ret, visited)
             }
             _ => false,
         }

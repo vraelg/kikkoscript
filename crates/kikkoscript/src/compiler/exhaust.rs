@@ -96,6 +96,15 @@ impl Ctor {
     }
 }
 
+/// Resolved structural shape of a nominal `Ty::Named` type for Maranget
+/// exhaustiveness checking (either an unsealed ADT's constructor list or an
+/// unsealed nominal `record`'s field map).
+#[derive(Debug, Clone)]
+pub(crate) enum ExhaustTypeInfo {
+    Adt(Vec<(String, Ty, bool)>),
+    Record(BTreeMap<String, Ty>),
+}
+
 /// Hard step cap on Maranget pattern-matrix specialization so adversarial
 /// wide-tuple matches cannot cause exponential compile-time DoS.
 const MAX_EXHAUST_STEPS: usize = 50_000;
@@ -109,7 +118,7 @@ pub(crate) fn check_match<T, F>(
     resolve_adt_ctors: &mut F,
 ) -> Result<(), Syntax>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     let guard_kinds = vec![ArmGuardKind::Normal; arms.len()];
     check_match_with_guards(
@@ -134,7 +143,7 @@ pub(crate) fn check_match_with_guards<T, F>(
     resolve_adt_ctors: &mut F,
 ) -> Result<(), Syntax>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(arms.len());
     let col_tys = vec![scrut_ty.clone()];
@@ -274,7 +283,7 @@ pub(crate) fn uncovered_union_members<F>(
     resolve_adt_ctors: &mut F,
 ) -> Result<Vec<Ty>, ()>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(covered_arms.len());
     for (pat, kind) in covered_arms {
@@ -430,7 +439,7 @@ fn complete_ctors<F>(
     resolve_adt_ctors: &mut F,
 ) -> Option<Vec<(Ctor, Vec<Ty>)>>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     match ty {
         Ty::Unit => Some(vec![(Ctor::Unit, Vec::new())]),
@@ -479,15 +488,34 @@ where
                 )
             }
         }
-        Ty::Named(name, args) => {
-            let ctors = resolve_adt_ctors(name, args)?;
-            Some(
+        Ty::Named(name, args) => match resolve_adt_ctors(name, args)? {
+            ExhaustTypeInfo::Adt(ctors) => Some(
                 ctors
                     .into_iter()
                     .map(|(tag, payload, _)| (Ctor::Label(tag), vec![payload]))
                     .collect(),
-            )
-        }
+            ),
+            ExhaustTypeInfo::Record(row_fields) => {
+                let mut key_set: BTreeSet<String> = BTreeSet::new();
+                for pat in col_pats {
+                    if let Pat::Ctor {
+                        ctor: Ctor::Record(keys),
+                        ..
+                    } = pat
+                    {
+                        for k in keys {
+                            key_set.insert(k.clone());
+                        }
+                    }
+                }
+                let keys: Vec<String> = key_set.into_iter().collect();
+                let field_tys: Vec<Ty> = keys
+                    .iter()
+                    .map(|k| row_fields.get(k).cloned().unwrap_or(Ty::Unit))
+                    .collect();
+                Some(vec![(Ctor::Record(keys), field_tys)])
+            }
+        },
         Ty::Singleton(s) => Some(vec![(
             match s {
                 SingletonTy::Bool(b) => Ctor::Bool(*b),
@@ -522,7 +550,7 @@ where
 /// Computes the argument types for a single constructor `ctor` applied to `ty`.
 fn ctor_arg_types<F>(ctor: &Ctor, ty: &Ty, resolve_adt_ctors: &mut F) -> Vec<Ty>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     match (ctor, ty) {
         (Ctor::Tuple(_), Ty::Tuple(elems)) => elems.clone(),
@@ -533,12 +561,21 @@ where
                 .map(|k| fields.get(k).cloned().unwrap_or(Ty::Unit))
                 .collect()
         }
+        (Ctor::Record(keys), Ty::Named(name, args)) => {
+            if let Some(ExhaustTypeInfo::Record(fields)) = resolve_adt_ctors(name, args) {
+                return keys
+                    .iter()
+                    .map(|k| fields.get(k).cloned().unwrap_or(Ty::Unit))
+                    .collect();
+            }
+            vec![Ty::Unit; keys.len()]
+        }
         (Ctor::Label(tag), Ty::Variant(row)) => {
             let (fields, _) = row.flatten();
             vec![fields.get(tag).cloned().unwrap_or(Ty::Unit)]
         }
         (Ctor::Label(tag), Ty::Named(name, args)) => {
-            if let Some(ctors) = resolve_adt_ctors(name, args) {
+            if let Some(ExhaustTypeInfo::Adt(ctors)) = resolve_adt_ctors(name, args) {
                 if let Some((_, payload, _)) = ctors.into_iter().find(|(t, _, _)| t == tag) {
                     return vec![payload];
                 }
@@ -628,7 +665,7 @@ fn is_useful<F>(
     steps: &mut usize,
 ) -> Result<bool, ()>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     Ok(find_witness(matrix, vec, col_tys, resolve_adt_ctors, steps)?.is_some())
 }
@@ -648,7 +685,7 @@ fn ctor_matches_member<F>(
     resolve_adt_ctors: &mut F,
 ) -> bool
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     if let Ty::Var(_) = member {
         return !for_coverage;
@@ -675,11 +712,19 @@ where
                     fields.contains_key(k) || (!for_coverage && tail.is_some())
                 })
             }
+            Ty::Named(name, args) => match resolve_adt_ctors(name, args) {
+                Some(ExhaustTypeInfo::Record(fields)) => {
+                    pat_keys.iter().all(|k| fields.contains_key(k))
+                }
+                _ => false,
+            },
             _ => false,
         },
         Ctor::Label(tag) => match member {
-            Ty::Named(name, args) => resolve_adt_ctors(name, args)
-                .is_some_and(|ctors| ctors.iter().any(|(c, _, _)| c == tag)),
+            Ty::Named(name, args) => matches!(
+                resolve_adt_ctors(name, args),
+                Some(ExhaustTypeInfo::Adt(ctors)) if ctors.iter().any(|(c, _, _)| c == tag)
+            ),
             Ty::Variant(row) => {
                 let (fields, tail) = row.flatten();
                 fields.contains_key(tag) || (!for_coverage && tail.is_some())
@@ -701,7 +746,7 @@ fn filter_matrix_for_member<F>(
     resolve_adt_ctors: &mut F,
 ) -> Vec<Vec<Pat>>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     let mut out = Vec::with_capacity(matrix.len());
     for row in matrix {
@@ -739,7 +784,7 @@ fn find_witness<F>(
     steps: &mut usize,
 ) -> Result<Option<Vec<Pat>>, ()>
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     *steps += 1;
     if *steps > MAX_EXHAUST_STEPS {
@@ -979,7 +1024,7 @@ where
 /// Formats a counterexample witness [`Pat`] into readable KikkoScript syntax.
 fn format_witness<F>(pat: &Pat, ty: &Ty, resolve_adt_ctors: &mut F) -> String
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     match pat {
         Pat::Wildcard | Pat::TypeGuard(_) => "_".to_string(),
@@ -1018,9 +1063,16 @@ where
             Ctor::ListCons => format_list_witness(pat, ty, resolve_adt_ctors),
             Ctor::ListAny => "[.._]".to_string(),
             Ctor::Record(keys) => {
-                let row_fields = match ty {
-                    Ty::Record(row) => row.flatten().0,
-                    _ => BTreeMap::new(),
+                let (nominal_prefix, row_fields) = match ty {
+                    Ty::Record(row) => (None, row.flatten().0),
+                    Ty::Named(name, args) => {
+                        let fields = match resolve_adt_ctors(name, args) {
+                            Some(ExhaustTypeInfo::Record(fs)) => fs,
+                            _ => BTreeMap::new(),
+                        };
+                        (Some(crate::common::nominal_display_name(name)), fields)
+                    }
+                    _ => (None, BTreeMap::new()),
                 };
                 let mut parts = Vec::new();
                 for (k, a) in keys.iter().zip(args.iter()) {
@@ -1030,10 +1082,14 @@ where
                     let fty = row_fields.get(k).unwrap_or(&Ty::Unit);
                     parts.push(format!("{} = {}", k, format_witness(a, fty, resolve_adt_ctors)));
                 }
-                if parts.is_empty() {
+                let body = if parts.is_empty() {
                     "{}".to_string()
                 } else {
                     format!("{{ {} }}", parts.join(", "))
+                };
+                match nominal_prefix {
+                    Some(prefix) => format!("{} {}", prefix, body),
+                    None => body,
                 }
             }
             Ctor::Label(tag) => {
@@ -1063,7 +1119,7 @@ where
 
 fn format_list_witness<F>(pat: &Pat, ty: &Ty, resolve_adt_ctors: &mut F) -> String
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     let elem_ty = match ty {
         Ty::List(e) => (**e).clone(),
@@ -1093,11 +1149,11 @@ where
 
 fn label_payload_info<F>(tag: &str, ty: &Ty, resolve_adt_ctors: &mut F) -> (Ty, bool)
 where
-    F: FnMut(&str, &[Ty]) -> Option<Vec<(String, Ty, bool)>>,
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     match ty {
         Ty::Named(name, args) => {
-            if let Some(ctors) = resolve_adt_ctors(name, args) {
+            if let Some(ExhaustTypeInfo::Adt(ctors)) = resolve_adt_ctors(name, args) {
                 if let Some((_, payload, is_nullary)) = ctors.into_iter().find(|(t, _, _)| t == tag)
                 {
                     return (payload, is_nullary);

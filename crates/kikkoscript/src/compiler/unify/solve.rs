@@ -1,7 +1,8 @@
 use crate::{
     common::{
         Span,
-        EffectRow, EffectTag, FieldRow, RowVarId, SingletonTy, Ty, TyVarId, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, SingletonTy, Ty, TyVarId,
+        VarKind,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -541,9 +542,270 @@ impl Unifier {
         }
     }
 
+    pub(super) fn attach_record_constraint(
+        &mut self,
+        ty: &Ty,
+        rc: RecordConstraint,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let req = self.fresh_record_var(rc);
+        self.unify(ty, &req, span)
+    }
+
+    pub(super) fn check_record_constraint_against(
+        &mut self,
+        target: &Ty,
+        rc: &RecordConstraint,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let pruned = self.prune_ty(target);
+        match pruned {
+            Ty::Var(other) => self.attach_record_constraint(&Ty::Var(other), rc.clone(), span),
+            Ty::Named(ref n, ref args) => {
+                match self.lookup_canonical_type_def(n).cloned() {
+                    Some(TypeDef::Record(rdef)) => {
+                        if rdef.is_opaque && rdef.sealed {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot access fields of sealed opaque record `{}` outside its defining module",
+                                    self.resolve_ty(&Ty::Named(n.clone(), args.clone()))
+                                ),
+                                span,
+                            ));
+                        }
+                        if rdef.param_count != args.len() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Record `{}` expects {} type argument(s), found {}",
+                                    rdef.name,
+                                    rdef.param_count,
+                                    args.len()
+                                ),
+                                span,
+                            ));
+                        }
+                        let mut rec_fields = BTreeMap::new();
+                        for (fname, fte) in &rdef.fields {
+                            let fty = self.resolve_portable_type_expr(fte, args, None, span)?;
+                            rec_fields.insert(fname.clone(), fty);
+                        }
+                        let mut missing: Vec<&str> = Vec::new();
+                        for req_key in rc.fields.keys() {
+                            if !rec_fields.contains_key(req_key) {
+                                missing.push(req_key.as_str());
+                            }
+                        }
+                        if !missing.is_empty() {
+                            let resolved_fields: BTreeMap<String, Ty> = rec_fields
+                                .iter()
+                                .map(|(k, v)| (k.clone(), self.resolve_ty(v)))
+                                .collect();
+                            let shape = Ty::Record(FieldRow::from_fields(resolved_fields, None));
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Record `{}` ({}) is missing required field(s): {}",
+                                    self.resolve_ty(&Ty::Named(n.clone(), args.clone())),
+                                    shape,
+                                    missing.join(", ")
+                                ),
+                                span,
+                            ));
+                        }
+                        for (k, req_ty) in &rc.fields {
+                            self.unify(&rec_fields[k], req_ty, span)?;
+                        }
+                        if let Some(ref hom_ty) = rc.homogeneous {
+                            for fty in rec_fields.values() {
+                                self.unify(fty, hom_ty, span)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Some(TypeDef::Alias { .. }) => {
+                        if let Some(unsealed) = self.unseal_opaque_alias_ty(n, args) {
+                            return self.check_record_constraint_against(&unsealed, rc, span);
+                        }
+                        Err(Syntax::error(
+                            &format!(
+                                "Cannot access fields of opaque type `{}` outside its defining module",
+                                self.resolve_ty(&Ty::Named(n.clone(), args.clone()))
+                            ),
+                            span,
+                        ))
+                    }
+                    Some(TypeDef::Contract {
+                        base,
+                        is_opaque,
+                        sealed,
+                        param_count,
+                        ..
+                    }) => {
+                        if !(is_opaque && sealed) && param_count == args.len() {
+                            let resolved_base =
+                                self.resolve_portable_type_expr(&base, args, None, span)?;
+                            return self.check_record_constraint_against(&resolved_base, rc, span);
+                        }
+                        Err(Syntax::error(
+                            &format!(
+                                "Cannot access fields of sealed opaque contract type `{}` outside its defining module",
+                                self.resolve_ty(&Ty::Named(n.clone(), args.clone()))
+                            ),
+                            span,
+                        ))
+                    }
+                    _ => {
+                        if rc.fields.is_empty() {
+                            Err(Syntax::error(
+                                &format!(
+                                    "Type `{}` is not a record",
+                                    self.resolve_ty(&Ty::Named(n.clone(), args.clone()))
+                                ),
+                                span,
+                            ))
+                        } else {
+                            let keys: Vec<&str> = rc.fields.keys().map(String::as_str).collect();
+                            Err(Syntax::error(
+                                &format!(
+                                    "Type `{}` is not a record (expected field(s): {})",
+                                    self.resolve_ty(&Ty::Named(n.clone(), args.clone())),
+                                    keys.join(", ")
+                                ),
+                                span,
+                            ))
+                        }
+                    }
+                }
+            }
+            Ty::Record(ref row) => {
+                if !rc.fields.is_empty() {
+                    let req_row =
+                        FieldRow::from_fields(rc.fields.clone(), Some(self.fresh_field_row_var()));
+                    self.unify_field_row(row, &req_row, false, span)?;
+                }
+                if let Some(ref hom_ty) = rc.homogeneous {
+                    let (fields, tail) = self.flatten_field_row(row);
+                    for fty in fields.values() {
+                        self.unify(fty, hom_ty, span)?;
+                    }
+                    if let Some(rv) = tail {
+                        self.attach_homogeneous(rv, hom_ty.clone(), span)?;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Union(ref members) if !members.is_empty() => {
+                for m in members {
+                    self.check_record_constraint_against(m, rc, span)?;
+                }
+                Ok(())
+            }
+            Ty::Skolem(_, ref name) => Err(Syntax::error(
+                &format!(
+                    "Rigid type variable `{}` does not satisfy record field constraint",
+                    name
+                ),
+                span,
+            )),
+            other => {
+                if rc.fields.is_empty() {
+                    Err(Syntax::error(
+                        &format!("Type `{}` is not a record", self.resolve_ty(&other)),
+                        span,
+                    ))
+                } else {
+                    let keys: Vec<&str> = rc.fields.keys().map(String::as_str).collect();
+                    Err(Syntax::error(
+                        &format!(
+                            "Type `{}` is not a record (expected field(s): {})",
+                            self.resolve_ty(&other),
+                            keys.join(", ")
+                        ),
+                        span,
+                    ))
+                }
+            }
+        }
+    }
+
+    fn check_record_skolems_and_lower(
+        &mut self,
+        id: TyVarId,
+        max_level: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        self.lower_ty_var_level(id, max_level);
+        if self.effects.skolem_levels.is_empty() || self.record_constraint_of(id).is_none() {
+            return Ok(());
+        }
+        let mut stack: Vec<Ty> = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(id);
+        if let Some(rc) = self.record_constraint_of(id).cloned() {
+            stack.extend(rc.fields.into_values());
+            if let Some(h) = rc.homogeneous {
+                stack.push(h);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            match self.prune_ty(&cur) {
+                Ty::Skolem(sk_id, sk_name) => {
+                    if let Some(&sk_level) = self.effects.skolem_levels.get(&sk_id) {
+                        if max_level < sk_level {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
+                                    sk_name
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                Ty::Var(vid) => {
+                    if visited.insert(vid) {
+                        if let Some(rc) = self.record_constraint_of(vid).cloned() {
+                            stack.extend(rc.fields.into_values());
+                            if let Some(h) = rc.homogeneous {
+                                stack.push(h);
+                            }
+                        }
+                    }
+                }
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(*e),
+                Ty::Map(k, v) => {
+                    stack.push(*k);
+                    stack.push(*v);
+                }
+                Ty::Tuple(xs)
+                | Ty::Named(_, xs)
+                | Ty::Union(xs)
+                | Ty::Intersection(xs) => stack.extend(xs),
+                Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                    stack.push(*arg);
+                    stack.push(*ret);
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let (fields, tail) = self.flatten_field_row(&row);
+                    stack.extend(fields.into_values());
+                    if let Some(rv) = tail {
+                        if let Some(hom) = self.field_row_homogeneous(rv) {
+                            stack.push(hom);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_ty_var(&mut self, var: TyVarId, target: Ty, span: &Span) -> Result<(), Syntax> {
-        let (var_level, var_kind) = match self.arena.ty_vars[var.0] {
-            TyVarState::Unbound { level, kind } => (level, kind),
+        let (var_level, var_kind, var_record) = match self.arena.ty_vars[var.0].clone() {
+            TyVarState::Unbound {
+                level,
+                kind,
+                record,
+            } => (level, kind, record),
             TyVarState::Link(_) => unreachable!("prune_ty returned a linked var"),
         };
 
@@ -551,8 +813,13 @@ impl Unifier {
             if other == var {
                 return Ok(());
             }
-            let (other_level, other_kind) = match self.arena.ty_vars[other.0] {
-                TyVarState::Unbound { level, kind } => (level, kind),
+            let (other_level, other_kind, other_record) = match self.arena.ty_vars[other.0].clone()
+            {
+                TyVarState::Unbound {
+                    level,
+                    kind,
+                    record,
+                } => (level, kind, record),
                 TyVarState::Link(_) => unreachable!(),
             };
             let Some(joined_kind) = var_kind.try_join(other_kind) else {
@@ -561,15 +828,65 @@ impl Unifier {
                     span,
                 ));
             };
+            let has_rec = var_record.is_some() || other_record.is_some();
+            if has_rec
+                && matches!(
+                    joined_kind,
+                    VarKind::Seq | VarKind::Numeric | VarKind::Fractional
+                )
+            {
+                return Err(Syntax::error(
+                    "Type mismatch: cannot combine record field constraint with numeric or sequence constraint",
+                    span,
+                ));
+            }
             let min_level = var_level.min(other_level);
+            let mut pending_unifies: Vec<(Ty, Ty)> = Vec::new();
+            let merged_record = match (var_record, other_record) {
+                (None, None) => None,
+                (Some(rc), None) | (None, Some(rc)) => Some(rc),
+                (Some(mut rc1), Some(rc2)) => {
+                    for (k, t2) in rc2.fields {
+                        if let Some(t1) = rc1.fields.get(&k) {
+                            pending_unifies.push((t1.clone(), t2));
+                        } else {
+                            rc1.fields.insert(k, t2);
+                        }
+                    }
+                    match (&rc1.homogeneous, rc2.homogeneous) {
+                        (Some(h1), Some(h2)) => {
+                            pending_unifies.push((h1.clone(), h2));
+                        }
+                        (None, Some(h2)) => {
+                            rc1.homogeneous = Some(h2);
+                        }
+                        _ => {}
+                    }
+                    if let Some(ref hom) = rc1.homogeneous {
+                        for fty in rc1.fields.values() {
+                            pending_unifies.push((fty.clone(), hom.clone()));
+                        }
+                    }
+                    Some(rc1)
+                }
+            };
+            let has_merged = merged_record.is_some();
             self.set_ty_var(
                 other,
                 TyVarState::Unbound {
                     level: min_level,
                     kind: joined_kind,
+                    record: merged_record,
                 },
             );
             self.set_ty_var(var, TyVarState::Link(Ty::Var(other)));
+            if has_merged {
+                self.clamp_record_constraint_at(other, min_level);
+                self.check_record_skolems_and_lower(other, min_level, span)?;
+            }
+            for (t1, t2) in pending_unifies {
+                self.unify(&t1, &t2, span)?;
+            }
             return Ok(());
         }
 
@@ -663,6 +980,13 @@ impl Unifier {
         }
 
         self.occurs_and_adjust_ty(var, var_level, &target, span)?;
+        if let Some(rc) = var_record {
+            // Link `var -> target` BEFORE checking `rc` so F-bounded recursive
+            // records (`record Node = { next :: Option Node }`) resolve `var`
+            // inside `rc.fields` immediately without looping.
+            self.set_ty_var(var, TyVarState::Link(target.clone()));
+            return self.check_record_constraint_against(&target, &rc, span);
+        }
         self.set_ty_var(var, TyVarState::Link(target));
         Ok(())
     }
@@ -687,13 +1011,19 @@ impl Unifier {
         match resolved {
             Ty::Map(_, v) => self.enforce_deep_merge_closed(&v, depth + 1, span),
             Ty::Var(id) => {
-                if let TyVarState::Unbound { level, kind } = self.arena.ty_vars[id.0] {
+                if let TyVarState::Unbound {
+                    level,
+                    kind,
+                    record,
+                } = self.arena.ty_vars[id.0].clone()
+                {
                     let joined = kind.try_join(VarKind::DeepMergeClosed).unwrap_or(kind);
                     self.set_ty_var(
                         id,
                         TyVarState::Unbound {
                             level,
                             kind: joined,
+                            record,
                         },
                     );
                 }
@@ -831,8 +1161,7 @@ impl Unifier {
                         span,
                     ));
                 }
-                self.lower_ty_var_level(id, target_level);
-                Ok(())
+                self.check_record_skolems_and_lower(id, target_level, span)
             }
             Ty::Tuple(elems) => {
                 for e in &elems {
@@ -915,6 +1244,18 @@ impl Unifier {
         ty: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
+        let mut visited_ty = HashSet::new();
+        self.occurs_row_in_ty_inner(target_row, target_level, ty, &mut visited_ty, span)
+    }
+
+    fn occurs_row_in_ty_inner(
+        &mut self,
+        target_row: RowVarId,
+        target_level: usize,
+        ty: &Ty,
+        visited_ty: &mut HashSet<TyVarId>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
         match self.prune_ty(ty) {
             Ty::Unit
             | Ty::Int
@@ -942,27 +1283,51 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::Neg(inner) => self.occurs_row_in_ty(target_row, target_level, &inner, span),
+            Ty::Neg(inner) => {
+                self.occurs_row_in_ty_inner(target_row, target_level, &inner, visited_ty, span)
+            }
             Ty::Var(id) => {
-                self.lower_ty_var_level(id, target_level);
+                self.check_record_skolems_and_lower(id, target_level, span)?;
+                if visited_ty.insert(id) {
+                    if let Some(rc) = self.record_constraint_of(id).cloned() {
+                        for fty in rc.fields.values() {
+                            self.occurs_row_in_ty_inner(
+                                target_row,
+                                target_level,
+                                fty,
+                                visited_ty,
+                                span,
+                            )?;
+                        }
+                        if let Some(ref hom) = rc.homogeneous {
+                            self.occurs_row_in_ty_inner(
+                                target_row,
+                                target_level,
+                                hom,
+                                visited_ty,
+                                span,
+                            )?;
+                        }
+                    }
+                }
                 Ok(())
             }
             Ty::Tuple(elems) => {
                 for e in &elems {
-                    self.occurs_row_in_ty(target_row, target_level, e, span)?;
+                    self.occurs_row_in_ty_inner(target_row, target_level, e, visited_ty, span)?;
                 }
                 Ok(())
             }
             Ty::List(elem) | Ty::Set(elem) => {
-                self.occurs_row_in_ty(target_row, target_level, &elem, span)
+                self.occurs_row_in_ty_inner(target_row, target_level, &elem, visited_ty, span)
             }
             Ty::Map(k, v) => {
-                self.occurs_row_in_ty(target_row, target_level, &k, span)?;
-                self.occurs_row_in_ty(target_row, target_level, &v, span)
+                self.occurs_row_in_ty_inner(target_row, target_level, &k, visited_ty, span)?;
+                self.occurs_row_in_ty_inner(target_row, target_level, &v, visited_ty, span)
             }
             Ty::Function { arg, ret, effect } => {
-                self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
-                self.occurs_row_in_ty(target_row, target_level, &ret, span)?;
+                self.occurs_row_in_ty_inner(target_row, target_level, &arg, visited_ty, span)?;
+                self.occurs_row_in_ty_inner(target_row, target_level, &ret, visited_ty, span)?;
                 let (_, tail) = self.flatten_effect_row(&effect);
                 if let Some(rv) = tail {
                     if rv == target_row {
@@ -987,27 +1352,33 @@ impl Unifier {
                     self.lower_row_var_level(rv, target_level);
                     let hom_ty = self.field_row_homogeneous(rv);
                     if let Some(elem_ty) = hom_ty {
-                        self.occurs_row_in_ty(target_row, target_level, &elem_ty, span)?;
+                        self.occurs_row_in_ty_inner(
+                            target_row,
+                            target_level,
+                            &elem_ty,
+                            visited_ty,
+                            span,
+                        )?;
                     }
                 }
                 for v in fields.values() {
-                    self.occurs_row_in_ty(target_row, target_level, v, span)?;
+                    self.occurs_row_in_ty_inner(target_row, target_level, v, visited_ty, span)?;
                 }
                 Ok(())
             }
             Ty::Named(_, args) => {
                 for a in &args {
-                    self.occurs_row_in_ty(target_row, target_level, a, span)?;
+                    self.occurs_row_in_ty_inner(target_row, target_level, a, visited_ty, span)?;
                 }
                 Ok(())
             }
             Ty::EffectHandle { arg, ret, .. } => {
-                self.occurs_row_in_ty(target_row, target_level, &arg, span)?;
-                self.occurs_row_in_ty(target_row, target_level, &ret, span)
+                self.occurs_row_in_ty_inner(target_row, target_level, &arg, visited_ty, span)?;
+                self.occurs_row_in_ty_inner(target_row, target_level, &ret, visited_ty, span)
             }
             Ty::Union(members) | Ty::Intersection(members) => {
                 for m in &members {
-                    self.occurs_row_in_ty(target_row, target_level, m, span)?;
+                    self.occurs_row_in_ty_inner(target_row, target_level, m, visited_ty, span)?;
                 }
                 Ok(())
             }

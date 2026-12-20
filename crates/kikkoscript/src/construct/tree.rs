@@ -89,12 +89,23 @@ pub enum TypeExpr {
     /// Explicit set-theoretic intersection type annotation (`String & not "a"`,
     /// `[&] ("a" -> True) ((String & not "a") -> False)`).
     Intersection(Vec<Spanned<TypeExpr>>),
-    /// Qualified single-parameter trait constraint annotation
-    /// (`Describe a => a -> String`, `(Describe a, Size b) => (a, b) -> String`).
+    /// Qualified trait and/or record-field constraint annotation
+    /// (`Describe a => a -> String`, `r has { val :: a } => r -> r`,
+    /// `(Describe a, r has { val :: a }) => r -> String`).
     Constrained {
         constraints: Vec<TraitConstraint>,
+        has_fields: Vec<HasFieldsConstraint>,
         ty: Box<Spanned<TypeExpr>>,
     },
+}
+
+/// A structural record-field constraint (`r has { val :: a }` or `r has {}`)
+/// appearing on the LHS of `=>` in a qualified type annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HasFieldsConstraint {
+    pub var: SharedSymbol,
+    pub fields: Vec<(String, Spanned<TypeExpr>)>,
+    pub span: Span,
 }
 
 /// A single single-parameter trait constraint (`Describe a` or `Render a can e`)
@@ -499,7 +510,8 @@ pub enum Sugar<T> {
     TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
     TypeReduce(TypeReduceOp), // `[&]` or `[|]` prefix reduction in type position
-    TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` in type annotation position
+    TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` or `r has { f :: T } => Ty` in type annotation position
+    TypeHasFields(Box<T>, Box<T>), // `r has { f :: T }` in type constraint position
     EffectRow(TypeEffectRow),  // `can ()`, `can Ask`, `can (Ask, ..e)` in type position
     Is(Box<T>, Box<T>),    // expr, type
     Comp(Box<T>, Box<T>),  // arg, function
@@ -1039,12 +1051,20 @@ impl TypeExpr {
                 TypeExpr::Neg(Box::new(TypeExpr::try_from_ast(*inner)?))
             }
             AST::Sugar(Sugar::TypeConstrained(lhs, rhs)) => {
-                let constraints = parse_trait_constraints(*lhs)?;
+                let (constraints, has_fields) = parse_type_constraints(*lhs)?;
                 let body = TypeExpr::try_from_ast(*rhs)?;
                 TypeExpr::Constrained {
                     constraints,
+                    has_fields,
                     ty: Box::new(body),
                 }
+            }
+            AST::Sugar(Sugar::TypeHasFields(_, _)) => {
+                return Err((
+                    "Record field constraint `r has { ... }` must appear before `=>` (e.g. `r has { field :: T } => r -> ...`)"
+                        .into(),
+                    span,
+                ))
             }
             AST::Base(Base::BinOp(BinOp::Div, lhs, eff_ast)) => {
                 let lhs_ty = TypeExpr::try_from_ast(*lhs)?;
@@ -1247,6 +1267,81 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
         }
         other => Ok(vec![parse_one(Spanned::new(other, ast.span))?]),
     }
+}
+
+/// Parses one or more trait and/or record-field (`r has { ... }`) constraints
+/// on the LHS of `=>` in a type annotation.
+pub fn parse_type_constraints(
+    ast: Spanned<AST>,
+) -> Result<(Vec<TraitConstraint>, Vec<HasFieldsConstraint>), (String, Span)> {
+    fn parse_one(
+        node: Spanned<AST>,
+        traits: &mut Vec<TraitConstraint>,
+        has_fields: &mut Vec<HasFieldsConstraint>,
+    ) -> Result<(), (String, Span)> {
+        let span = node.span.clone();
+        match node.item {
+            AST::Sugar(Sugar::Group(inner)) => parse_one(*inner, traits, has_fields),
+            AST::Sugar(Sugar::TypeHasFields(lhs, rhs)) => {
+                let var = match lhs.item {
+                    AST::Base(Base::Symbol(sym)) => sym,
+                    _ => {
+                        return Err((
+                            "Record field constraint `r has { ... }` requires a lowercase type variable before `has` (e.g. `r has { field :: T } => r -> ...`)"
+                                .into(),
+                            lhs.span,
+                        ))
+                    }
+                };
+                let raw_fields = match rhs.item {
+                    AST::Base(Base::Record(fs)) | AST::Sugar(Sugar::OpenRecord(fs)) => fs,
+                    _ => {
+                        return Err((
+                            "Expected `{ field :: Type, ... }` after `has` in record field constraint"
+                                .into(),
+                            rhs.span,
+                        ))
+                    }
+                };
+                let mut fields = Vec::with_capacity(raw_fields.len());
+                for (name, val_ast) in raw_fields {
+                    if fields.iter().any(|(existing, _)| existing == &name) {
+                        return Err((
+                            format!("Duplicate field `{}` in record field constraint", name),
+                            val_ast.span,
+                        ));
+                    }
+                    fields.push((name, TypeExpr::try_from_ast(val_ast)?));
+                }
+                has_fields.push(HasFieldsConstraint { var, fields, span });
+                Ok(())
+            }
+            other => {
+                let parsed = parse_trait_constraints(Spanned::new(other, span))?;
+                traits.extend(parsed);
+                Ok(())
+            }
+        }
+    }
+
+    let mut traits = Vec::new();
+    let mut has_fields = Vec::new();
+    match ast.item {
+        AST::Sugar(Sugar::Group(inner)) => return parse_type_constraints(*inner),
+        AST::Base(Base::Tuple(elems)) => {
+            if elems.is_empty() {
+                return Err((
+                    "Expected at least one constraint before `=>`".into(),
+                    ast.span,
+                ));
+            }
+            for elem in elems {
+                parse_one(elem, &mut traits, &mut has_fields)?;
+            }
+        }
+        other => parse_one(Spanned::new(other, ast.span), &mut traits, &mut has_fields)?,
+    }
+    Ok((traits, has_fields))
 }
 
 fn parse_effect_list(ast: Spanned<AST>) -> Result<TypeEffectRow, (String, Span)> {

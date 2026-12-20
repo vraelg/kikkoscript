@@ -1797,7 +1797,7 @@ impl Parser {
             {
                 break;
             }
-            if self.prec(&cur.trees[cur.idx])? < prec {
+            if self.prec(&cur.trees[cur.idx], cur.trees.get(cur.idx + 1))? < prec {
                 break;
             }
             left = self.rule_infix(left, cur)?;
@@ -2094,6 +2094,30 @@ impl Parser {
 
             TokenTree::Iden(name) if self.in_type_expr && name == "can" => {
                 self.parse_can_effect_row(left, cur)
+            }
+
+            TokenTree::Iden(name)
+                if self.in_type_expr
+                    && name == "has"
+                    && matches!(
+                        cur.trees.get(cur.idx + 1).map(|t| &t.item),
+                        Some(TokenTree::Brace(_))
+                    ) =>
+            {
+                cur.idx += 1;
+                let brace_tok = &cur.trees[cur.idx];
+                let brace_span = brace_tok.span.clone();
+                let lines = match &brace_tok.item {
+                    TokenTree::Brace(lines) => lines,
+                    _ => unreachable!(),
+                };
+                cur.idx += 1;
+                let right = self.parse_type_record_brace(lines, &brace_span)?;
+                let combined = Span::combine(&left.span, &right.span);
+                Ok(Spanned::new(
+                    AST::Sugar(Sugar::TypeHasFields(Box::new(left), Box::new(right))),
+                    combined,
+                ))
             }
 
             TokenTree::Iden(name) if !self.in_type_expr && name == "as" => {
@@ -2512,10 +2536,21 @@ impl Parser {
 
     /// Returns the precedence of the current non-sep token
     /// being parsed.
-    fn prec(&mut self, tree: &Spanned<TokenTree>) -> Result<Prec, Syntax> {
+    fn prec(
+        &mut self,
+        tree: &Spanned<TokenTree>,
+        next: Option<&Spanned<TokenTree>>,
+    ) -> Result<Prec, Syntax> {
         let result = match &tree.item {
-            // Infix keyword operators (`and`, `or`, `as`, type-mode `can`)
+            // Infix keyword operators (`and`, `or`, `as`, type-mode `can`, contextual type-mode `has { ... }`)
             TokenTree::Iden(name) if self.in_type_expr && name == "can" => Prec::MulDiv,
+            TokenTree::Iden(name)
+                if self.in_type_expr
+                    && name == "has"
+                    && matches!(next.map(|t| &t.item), Some(TokenTree::Brace(_))) =>
+            {
+                Prec::MulDiv
+            }
             TokenTree::Iden(name) if !self.in_type_expr && name == "or" => Prec::Or,
             TokenTree::Iden(name) if !self.in_type_expr && name == "and" => Prec::And,
             TokenTree::Iden(name) if !self.in_type_expr && name == "as" => Prec::As,

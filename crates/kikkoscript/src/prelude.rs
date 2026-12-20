@@ -1508,6 +1508,10 @@ pub(crate) fn build_std_bundle_interface(
                 if detached.free_var_kinds.is_empty() {
                     detached.free_var_kinds = compiled.interface.free_var_kinds.clone();
                 }
+                if detached.free_record_constraints.is_empty() {
+                    detached.free_record_constraints =
+                        compiled.interface.free_record_constraints.clone();
+                }
                 if detached.free_homogeneous_rows.is_empty() {
                     detached.free_homogeneous_rows =
                         compiled.interface.free_homogeneous_rows.clone();

@@ -580,6 +580,11 @@ impl Unifier {
             }
 
             // Case 3: Concrete literal or structural pattern matching member(s) of `remaining`.
+            self.check_untagged_record_union_overlap_for_pat(
+                &arm.pattern.item,
+                &remaining,
+                &arm.pattern.span,
+            )?;
             let matched_members = self.filter_union_for_pattern(&remaining, &arm.pattern.item);
             let matched_opaque_named: Option<Vec<Ty>> = matched_members.as_ref().and_then(|ms| {
                 if !ms.is_empty()
@@ -648,7 +653,7 @@ impl Unifier {
                 if irrefutable {
                     ArmGuardKind::PureTypeGuard(opaque_ms)
                 } else {
-                    ArmGuardKind::PartialTypeGuard(opaque_ms)
+                    ArmGuardKind::Normal
                 }
             } else {
                 ArmGuardKind::Normal
@@ -712,6 +717,142 @@ impl Unifier {
         })
     }
 
+    fn check_untagged_record_union_overlap_for_pat(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        remaining: &[Ty],
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let (pat_rec_name, pat_fields) = match pat {
+            Pattern::Record {
+                name: Some(name),
+                fields,
+                ..
+            } => (name.as_str(), fields.as_slice()),
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                return self.check_untagged_record_union_overlap_for_pat(
+                    &inner.item,
+                    remaining,
+                    span,
+                );
+            }
+            _ => return Ok(()),
+        };
+        // Struct-variant ADT constructors carry a runtime tag (`Data::Label`) and
+        // are always distinguishable in union matches.
+        if self.is_struct_variant_ctor(pat_rec_name) {
+            return Ok(());
+        }
+        if !matches!(
+            self.scopes.type_defs.get(pat_rec_name),
+            Some(TypeDef::Record(_))
+        ) {
+            return Ok(());
+        }
+        for other in remaining {
+            if matches!(
+                self.prune_ty(other),
+                Ty::Named(ref on, _) if self.pat_record_matches_named(Some(pat_rec_name), on)
+            ) {
+                continue;
+            }
+            if self.ty_overlaps_untagged_record_pattern(other, pat_fields, 0) {
+                let other_disp = self.resolve_ty(other);
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot distinguish nominal record `{}` from `{}` in union `match`: records have no runtime type tag and all matched fields overlap",
+                        pat_rec_name, other_disp
+                    ),
+                    span,
+                )
+                .with_hint(format!(
+                    "wrap overlapping records in a tagged `type` variant (e.g. `type Value = | A {} | B {}`) or include a distinguishing field",
+                    pat_rec_name, other_disp
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn ty_overlaps_untagged_record_pattern(
+        &self,
+        ty: &Ty,
+        pat_fields: &[(String, Spanned<Pattern<UniqueSymbol>>)],
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match self.prune_ty(ty) {
+            Ty::Named(ref on, _) => match self.lookup_canonical_type_def(on) {
+                Some(TypeDef::Record(orec)) => {
+                    if orec.is_opaque && orec.sealed {
+                        return true;
+                    }
+                    pat_fields
+                        .iter()
+                        .all(|(k, _)| orec.fields.iter().any(|(ok, _)| ok == k))
+                }
+                Some(TypeDef::Adt(_)) => false,
+                Some(TypeDef::Alias { target, .. })
+                | Some(TypeDef::Contract { base: target, .. }) => {
+                    self.portable_ty_overlaps_record_pattern(target, pat_fields, depth + 1)
+                }
+                None => false,
+            },
+            Ty::Record(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                tail.is_some() || pat_fields.iter().all(|(k, _)| fields.contains_key(k))
+            }
+            Ty::Union(ms) | Ty::Intersection(ms) => ms
+                .iter()
+                .any(|m| self.ty_overlaps_untagged_record_pattern(m, pat_fields, depth + 1)),
+            Ty::Var(_) | Ty::Skolem(_, _) => true,
+            _ => false,
+        }
+    }
+
+    fn portable_ty_overlaps_record_pattern(
+        &self,
+        te: &crate::compiler::interface::PortableTypeExpr,
+        pat_fields: &[(String, Spanned<Pattern<UniqueSymbol>>)],
+        depth: usize,
+    ) -> bool {
+        use crate::compiler::interface::PortableTypeExpr;
+        if depth > 16 {
+            return true;
+        }
+        match te {
+            PortableTypeExpr::Record { fields, open } => {
+                *open || pat_fields.iter().all(|(k, _)| fields.iter().any(|(ok, _)| ok == k))
+            }
+            PortableTypeExpr::Named(name, _) => match self.lookup_canonical_type_def(name) {
+                Some(TypeDef::Record(orec)) => {
+                    if orec.is_opaque && orec.sealed {
+                        return true;
+                    }
+                    pat_fields
+                        .iter()
+                        .all(|(k, _)| orec.fields.iter().any(|(ok, _)| ok == k))
+                }
+                Some(TypeDef::Adt(_)) => false,
+                Some(TypeDef::Alias { target, .. })
+                | Some(TypeDef::Contract { base: target, .. }) => {
+                    self.portable_ty_overlaps_record_pattern(target, pat_fields, depth + 1)
+                }
+                None => false,
+            },
+            PortableTypeExpr::Union(ms) | PortableTypeExpr::Intersection(ms) => ms
+                .iter()
+                .any(|m| self.portable_ty_overlaps_record_pattern(m, pat_fields, depth + 1)),
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.portable_ty_overlaps_record_pattern(ty, pat_fields, depth + 1)
+            }
+            PortableTypeExpr::Var(_) | PortableTypeExpr::Wildcard => true,
+            _ => false,
+        }
+    }
+
     fn pat_record_matches_named(&self, pat_rec_name: Option<&str>, ty_name: &str) -> bool {
         let Some(pn) = pat_rec_name else {
             return false;
@@ -750,7 +891,18 @@ impl Unifier {
                     .iter()
                     .filter(|m| match self.prune_ty(m) {
                         Ty::Named(n, _) => {
-                            self.pat_record_matches_named(pat_rec_name.as_deref(), &n)
+                            if pat_rec_name.is_some() {
+                                self.pat_record_matches_named(pat_rec_name.as_deref(), &n)
+                            } else {
+                                matches!(
+                                    self.lookup_canonical_type_def(&n),
+                                    Some(TypeDef::Record(rdef))
+                                        if !(rdef.is_opaque && rdef.sealed)
+                                            && req_fields.iter().all(|(k, _)| {
+                                                rdef.fields.iter().any(|(ok, _)| ok == k)
+                                            })
+                                )
+                            }
                         }
                         Ty::Record(row) => {
                             let (rec_fields, tail) = self.flatten_field_row(&row);
@@ -846,13 +998,29 @@ impl Unifier {
                 for (k, _) in pat_fields {
                     let mut vals = Vec::new();
                     for m in matched {
-                        if let Ty::Record(row) = self.prune_ty(m) {
-                            let (rec_fields, _) = self.flatten_field_row(&row);
-                            if let Some(ft) = rec_fields.get(k) {
-                                vals.push(ft.clone());
-                            } else {
-                                vals.push(self.fresh_ty_var(VarKind::Any));
+                        match self.prune_ty(m) {
+                            Ty::Record(row) => {
+                                let (rec_fields, _) = self.flatten_field_row(&row);
+                                if let Some(ft) = rec_fields.get(k) {
+                                    vals.push(ft.clone());
+                                } else {
+                                    vals.push(self.fresh_ty_var(VarKind::Any));
+                                }
                             }
+                            Ty::Named(n, args) => {
+                                let dummy_span =
+                                    Span::point(&crate::common::Source::source(""), 0);
+                                if let Ok(Some((rec_fields, false))) =
+                                    self.resolve_named_record_fields(&n, &args, &dummy_span)
+                                {
+                                    if let Some(ft) = rec_fields.get(k) {
+                                        vals.push(ft.clone());
+                                    } else {
+                                        vals.push(self.fresh_ty_var(VarKind::Any));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     if !vals.is_empty() {
@@ -1293,6 +1461,11 @@ impl Unifier {
                 Ty::Union(ms) => ms.clone(),
                 other => vec![other.clone()],
             };
+            self.check_untagged_record_union_overlap_for_pat(
+                &arm.pattern.item,
+                &cands,
+                &arm.pattern.span,
+            )?;
             let matched_members = self.filter_union_for_pattern(&cands, &arm.pattern.item);
             let target_ty = if let Some(matched) = matched_members {
                 if matched.is_empty() {
@@ -1474,7 +1647,9 @@ impl Unifier {
                     })
                 }
                 Ty::Named(ref n, ref args) => {
-                    if !self.pat_record_matches_named(pat_rec_name.as_deref(), n) {
+                    if pat_rec_name.is_some()
+                        && !self.pat_record_matches_named(pat_rec_name.as_deref(), n)
+                    {
                         return false;
                     }
                     if let Some(ctor_name) = pat_rec_name.as_deref() {
@@ -1492,6 +1667,19 @@ impl Unifier {
                                 .iter()
                                 .all(|(_, p)| matches!(p.item, Pattern::Symbol(_) | Pattern::Wildcard));
                         }
+                    }
+                    let dummy_span = Span::point(&crate::common::Source::source(""), 0);
+                    if let Ok(Some((rec_fields, is_sealed))) =
+                        self.resolve_named_record_fields(n, args, &dummy_span)
+                    {
+                        if is_sealed {
+                            return false;
+                        }
+                        return pat_fields.iter().all(|(k, p)| {
+                            rec_fields
+                                .get(k)
+                                .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
+                        });
                     }
                     let Some(unsealed) = self.unseal_opaque_alias_ty(n, args) else {
                         return false;

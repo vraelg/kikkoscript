@@ -165,7 +165,7 @@ f (Just 42)
 record Rec-A = { a :: Int }
 record Rec-B = { b :: String }
 
-handle-rec = (x :: { a :: Int } | { b :: String }) -> match x do
+handle-rec = (x :: Rec-A | Rec-B) -> match x do
     | Rec-A { a } -> a + 1
     | Rec-B { b } -> str-len b
 end

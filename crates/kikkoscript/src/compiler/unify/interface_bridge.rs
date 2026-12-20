@@ -5,7 +5,7 @@
 use crate::{
     common::{
         Span, Spanned,
-        EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId,
+        EffectTag, FieldRow, InferredType, RecordConstraint, RowVarId, Scheme, Ty, TyVarId,
     },
     compat::*,
     compiler::{
@@ -26,7 +26,7 @@ use crate::{
 
 use super::{
     collect_wrapper_param_syms,
-    traits::{impl_targets_overlap, ImplDef, ModuleTraitExports, TraitDef},
+    traits::{ImplDef, ModuleTraitExports, TraitDef},
     AdtDef, DictAccess, ModuleExports, ModuleImportCtx, RecordDef, RowVarState, TraitPlan,
     TyVarState, TypeDef, TypedSideTable, Unifier,
 };
@@ -600,6 +600,7 @@ impl Unifier {
             free_field_row: HashMap::new(),
             free_eff_row: HashMap::new(),
             free_var_kinds: iface.free_var_kinds.clone(),
+            free_record_constraints: iface.free_record_constraints.clone(),
             free_homogeneous_rows: iface.free_homogeneous_rows.clone(),
             free_lacks_rows: iface.free_lacks_rows.clone(),
         }
@@ -848,7 +849,7 @@ impl Unifier {
                 }
                 for existing in &self.traits.impl_defs {
                     if existing.trait_name == imp.trait_name
-                        && impl_targets_overlap(
+                        && self.impl_targets_overlap(
                             &existing.target_template,
                             existing.param_count,
                             &imp.target_template,
@@ -921,6 +922,7 @@ impl Unifier {
         is_pure_init: bool,
     ) -> ModuleInterface {
         let mut free_var_kinds = BTreeMap::new();
+        let mut free_record_constraints = BTreeMap::new();
         let mut free_homogeneous_rows = BTreeMap::new();
         let mut free_lacks_rows = BTreeMap::new();
         let mut iface = self.extract_exports_recursive(
@@ -929,6 +931,7 @@ impl Unifier {
             spec.canonical_name.clone(),
             spec.is_builtin_std,
             &mut free_var_kinds,
+            &mut free_record_constraints,
             &mut free_homogeneous_rows,
             &mut free_lacks_rows,
         );
@@ -938,6 +941,7 @@ impl Unifier {
         iface.effect_aliases = effect_aliases;
         iface.is_pure_init = is_pure_init;
         iface.free_var_kinds = free_var_kinds;
+        iface.free_record_constraints = free_record_constraints;
         iface.free_homogeneous_rows = free_homogeneous_rows;
         iface.free_lacks_rows = free_lacks_rows;
         iface
@@ -951,6 +955,7 @@ impl Unifier {
         canonical_name: String,
         is_builtin_std: bool,
         free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
+        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) -> ModuleInterface {
@@ -961,6 +966,7 @@ impl Unifier {
             self.collect_scheme_free_constraints(
                 &resolved,
                 free_var_kinds,
+                free_record_constraints,
                 free_homogeneous_rows,
                 free_lacks_rows,
             );
@@ -1013,6 +1019,7 @@ impl Unifier {
                 format!("{}.{}", canonical_name, sub_name),
                 is_builtin_std,
                 free_var_kinds,
+                free_record_constraints,
                 free_homogeneous_rows,
                 free_lacks_rows,
             );
@@ -1027,6 +1034,7 @@ impl Unifier {
             shape: PortableModuleShape::default(),
             value_schemes,
             free_var_kinds: BTreeMap::new(),
+            free_record_constraints: BTreeMap::new(),
             free_homogeneous_rows: BTreeMap::new(),
             free_lacks_rows: BTreeMap::new(),
             type_exports,
@@ -1048,6 +1056,7 @@ impl Unifier {
         &self,
         scheme: &Scheme,
         free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
+        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) {
@@ -1058,24 +1067,82 @@ impl Unifier {
             &bound_ty,
             &bound_row,
             free_var_kinds,
+            free_record_constraints,
             free_homogeneous_rows,
             free_lacks_rows,
         );
+        for (_, rc) in &scheme.record_constraints {
+            for fty in rc.fields.values() {
+                self.collect_free_vars_in_ty(
+                    fty,
+                    &bound_ty,
+                    &bound_row,
+                    free_var_kinds,
+                    free_record_constraints,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                self.collect_free_vars_in_ty(
+                    hom,
+                    &bound_ty,
+                    &bound_row,
+                    free_var_kinds,
+                    free_record_constraints,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                );
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_free_vars_in_ty(
         &self,
         ty: &Ty,
         bound_ty: &HashSet<TyVarId>,
         bound_row: &HashSet<RowVarId>,
         free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
+        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) {
         match ty {
             Ty::Var(id) if !bound_ty.contains(id) => {
-                if let Some(TyVarState::Unbound { kind, .. }) = self.arena.ty_vars.get(id.0) {
+                if let Some(TyVarState::Unbound { kind, record, .. }) = self.arena.ty_vars.get(id.0)
+                {
                     free_var_kinds.insert(*id, *kind);
+                    if let Some(rc) = record {
+                        let resolved_rc = self.resolve_record_constraint(rc);
+                        if free_record_constraints
+                            .insert(*id, resolved_rc.clone())
+                            .is_none()
+                        {
+                            for fty in resolved_rc.fields.values() {
+                                self.collect_free_vars_in_ty(
+                                    fty,
+                                    bound_ty,
+                                    bound_row,
+                                    free_var_kinds,
+                                    free_record_constraints,
+                                    free_homogeneous_rows,
+                                    free_lacks_rows,
+                                );
+                            }
+                            if let Some(ref hom) = resolved_rc.homogeneous {
+                                self.collect_free_vars_in_ty(
+                                    hom,
+                                    bound_ty,
+                                    bound_row,
+                                    free_var_kinds,
+                                    free_record_constraints,
+                                    free_homogeneous_rows,
+                                    free_lacks_rows,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
@@ -1085,6 +1152,7 @@ impl Unifier {
                         bound_ty,
                         bound_row,
                         free_var_kinds,
+                        free_record_constraints,
                         free_homogeneous_rows,
                         free_lacks_rows,
                     );
@@ -1095,6 +1163,7 @@ impl Unifier {
                 bound_ty,
                 bound_row,
                 free_var_kinds,
+                free_record_constraints,
                 free_homogeneous_rows,
                 free_lacks_rows,
             ),
@@ -1104,6 +1173,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );
@@ -1112,6 +1182,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );
@@ -1122,6 +1193,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );
@@ -1130,6 +1202,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );
@@ -1140,6 +1213,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );
@@ -1148,12 +1222,14 @@ impl Unifier {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_free_vars_in_field_row(
         &self,
         row: &FieldRow,
         bound_ty: &HashSet<TyVarId>,
         bound_row: &HashSet<RowVarId>,
         free_var_kinds: &mut BTreeMap<TyVarId, crate::common::VarKind>,
+        free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
     ) {
@@ -1175,6 +1251,7 @@ impl Unifier {
                                 bound_ty,
                                 bound_row,
                                 free_var_kinds,
+                                free_record_constraints,
                                 free_homogeneous_rows,
                                 free_lacks_rows,
                             );
@@ -1192,6 +1269,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );
@@ -1200,6 +1278,7 @@ impl Unifier {
                     bound_ty,
                     bound_row,
                     free_var_kinds,
+                    free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
                 );

@@ -173,7 +173,23 @@ fn collect_type_expr_refs(
             collect_type_expr_refs(arg, user_source, index, hovers, definitions, occurrences);
             collect_type_expr_refs(ret, user_source, index, hovers, definitions, occurrences);
         }
-        TypeExpr::Constrained { constraints, ty } => {
+        TypeExpr::Constrained {
+            constraints,
+            has_fields,
+            ty,
+        } => {
+            for hf in has_fields {
+                for (_, fty) in &hf.fields {
+                    collect_type_expr_refs(
+                        fty,
+                        user_source,
+                        index,
+                        hovers,
+                        definitions,
+                        occurrences,
+                    );
+                }
+            }
             for c in constraints {
                 if is_user_span(&c.span, user_source) {
                     if let Some((target, target_path, summary, doc)) =

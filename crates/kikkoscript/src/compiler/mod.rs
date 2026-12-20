@@ -507,6 +507,7 @@ pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             | crate::construct::tree::Sugar::TypeUnion(a, b)
             | crate::construct::tree::Sugar::TypeIntersection(a, b)
             | crate::construct::tree::Sugar::TypeConstrained(a, b)
+            | crate::construct::tree::Sugar::TypeHasFields(a, b)
             | crate::construct::tree::Sugar::Is(a, b)
             | crate::construct::tree::Sugar::As(a, b)
             | crate::construct::tree::Sugar::Comp(a, b) => {

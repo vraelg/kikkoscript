@@ -3,7 +3,7 @@ use crate::{
         Builtin,
         Lit,
         Span, Spanned,
-        EffectRow, FieldRow, Scheme, SingletonTy, Ty,
+        EffectRow, FieldRow, RecordConstraint, Scheme, SingletonTy, Ty,
     },
     compat::*,
     compiler::{
@@ -969,9 +969,8 @@ impl Unifier {
                     }
                 }
                 let base_ty = self.infer(base, eff)?;
-                let open_row = self.fresh_field_row();
-                self.unify(&base_ty, &Ty::Record(open_row.clone()), &base.span)?;
-                let (base_fields, base_tail) = self.flatten_field_row(&open_row);
+                let (base_fields, base_tail) =
+                    self.extract_structural_record_fields(&base_ty, &base.span)?;
                 let mut missing_from_base = BTreeMap::new();
                 for (req_k, exp_v) in &exp_fields {
                     if overridden.contains(req_k.as_str()) {
@@ -1178,22 +1177,40 @@ impl Unifier {
                         }
                         Ok(())
                     }
-                    Ty::Var(_) => {
-                        let hom_rv = self.fresh_homogeneous_field_row_var((**v_exp).clone());
-                        self.unify(&rec_ty, &Ty::Record(FieldRow::Var(hom_rv)), &arg.span)
-                    }
-                    _ => {
-                        let open_row = self.fresh_field_row();
-                        self.unify(&rec_ty, &Ty::Record(open_row.clone()), &arg.span)?;
-                        let (fields, tail) = self.flatten_field_row(&open_row);
-                        for field_ty in fields.values() {
-                            self.check_subtype(field_ty, v_exp, &arg.span)?;
+                    Ty::Named(rname, rargs) => {
+                        if let Some((fields, is_sealed)) =
+                            self.resolve_named_record_fields(&rname, &rargs, &arg.span)?
+                        {
+                            if is_sealed {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Cannot convert sealed opaque record `{}` with `record-to-map` outside its defining module",
+                                        self.resolve_ty(&rec_ty)
+                                    ),
+                                    &arg.span,
+                                ));
+                            }
+                            for field_ty in fields.values() {
+                                self.check_subtype(field_ty, v_exp, &arg.span)?;
+                            }
+                            return Ok(());
                         }
-                        if let Some(tail_rv) = tail {
-                            self.attach_homogeneous(tail_rv, (**v_exp).clone(), &arg.span)?;
-                        }
-                        Ok(())
+                        self.attach_record_constraint(
+                            &rec_ty,
+                            RecordConstraint::homogeneous((**v_exp).clone()),
+                            &arg.span,
+                        )
                     }
+                    Ty::Var(_) => self.attach_record_constraint(
+                        &rec_ty,
+                        RecordConstraint::homogeneous((**v_exp).clone()),
+                        &arg.span,
+                    ),
+                    _ => self.attach_record_constraint(
+                        &rec_ty,
+                        RecordConstraint::homogeneous((**v_exp).clone()),
+                        &arg.span,
+                    ),
                 }
             }
             // Spine-based bidirectional polymorphic call checking: unwinds curried

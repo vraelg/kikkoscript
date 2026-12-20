@@ -3,7 +3,8 @@ use crate::{
         Builtin,
         Lit,
         Span, Spanned,
-        EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, TyVarId, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, SingletonTy, Ty,
+        TyVarId, VarKind,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -175,21 +176,17 @@ impl Unifier {
 
                 Base::RecordUpdate(base, fields) => {
                     let base_ty = self.infer(base, eff)?;
-                    let open_row = self.fresh_field_row();
-                    self.unify(&base_ty, &Ty::Record(open_row.clone()), &base.span)?;
+                    let (mut result_fields, tail) =
+                        self.extract_structural_record_fields(&base_ty, &base.span)?;
 
                     let mut updated_vals = Vec::with_capacity(fields.len());
                     for (name, val) in fields {
                         updated_vals.push((name.clone(), self.infer(val, eff)?));
                     }
 
-                    // Leijen Scoped Labels: `{ ..base, k: v }` extends or shadows
-                    // `base`'s row on the outside without requiring `k` to exist
+                    // Leijen Scoped Labels: `{ ..base, k = v }` extends or shadows
+                    // `base`'s fields on the outside without requiring `k` to exist
                     // on `base`, preserving all untouched fields in `tail`.
-                    // Always flatten `open_row` (not `prune_ty(&base_ty)`) so in-module
-                    // `opaque type` aliases unsealed during unification never fall back
-                    // to an unconstrained bogus row variable.
-                    let (mut result_fields, tail) = self.flatten_field_row(&open_row);
                     for (name, val_ty) in updated_vals {
                         result_fields.insert(name, val_ty);
                     }
@@ -553,6 +550,7 @@ impl Unifier {
                     }
                 }
             }
+            self.instantiate_record_constraints(&scheme, &ty_subst, &row_subst, &mut budget, span)?;
             let inst_ty = self
                 .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
                 .map_err(|()| {
@@ -599,12 +597,10 @@ impl Unifier {
         }
         let rec_ty = self.infer(rec, eff)?;
         let field_ty = self.fresh_ty_var(VarKind::Any);
-        let tail = self.fresh_field_row();
-        let expected = Ty::Record(FieldRow::Extend {
-            label: field.to_string(),
-            ty: Box::new(field_ty.clone()),
-            tail: Box::new(tail),
-        });
+        let expected = self.fresh_record_var(RecordConstraint::single(
+            field.to_string(),
+            field_ty.clone(),
+        ));
         self.unify(&rec_ty, &expected, span)?;
         self.trackers.field_access_sites
             .push((span.key(), rec_ty, field.to_string()));
@@ -618,6 +614,137 @@ impl Unifier {
             );
         }
         Ok(field_ty)
+    }
+
+    pub(super) fn extract_structural_record_fields(
+        &mut self,
+        ty: &Ty,
+        span: &Span,
+    ) -> Result<(BTreeMap<String, Ty>, Option<RowVarId>), Syntax> {
+        match self.prune_ty(ty) {
+            Ty::Named(ref n, ref args) => {
+                if let Some((fields, is_sealed)) =
+                    self.resolve_named_record_fields(n, args, span)?
+                {
+                    if is_sealed {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot spread or merge sealed opaque record `{}` outside its defining module",
+                                self.resolve_ty(ty)
+                            ),
+                            span,
+                        ));
+                    }
+                    return Ok((fields, None));
+                }
+                let open_row = self.fresh_field_row();
+                self.unify(ty, &Ty::Record(open_row.clone()), span)?;
+                Ok(self.flatten_field_row(&open_row))
+            }
+            Ty::Record(row) => Ok(self.flatten_field_row(&row)),
+            _ => {
+                let open_row = self.fresh_field_row();
+                self.unify(ty, &Ty::Record(open_row.clone()), span)?;
+                Ok(self.flatten_field_row(&open_row))
+            }
+        }
+    }
+
+    fn snapshot_record_constraint_vars(
+        &self,
+        ty: &Ty,
+        explicit_has_vars: &[TyVarId],
+    ) -> Vec<(TyVarId, BTreeSet<String>, bool, bool)> {
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack = vec![ty.clone()];
+        for &v in explicit_has_vars {
+            stack.push(Ty::Var(v));
+        }
+        while let Some(cur) = stack.pop() {
+            match self.prune_ty(&cur) {
+                Ty::Var(id) => {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    if let Some(rc) = self.record_constraint_of(id) {
+                        let fields: BTreeSet<String> = rc.fields.keys().cloned().collect();
+                        out.push((
+                            id,
+                            fields,
+                            rc.homogeneous.is_some(),
+                            explicit_has_vars.contains(&id),
+                        ));
+                        stack.extend(rc.fields.values().cloned());
+                        if let Some(ref hom) = rc.homogeneous {
+                            stack.push(hom.clone());
+                        }
+                    }
+                }
+                Ty::Tuple(xs)
+                | Ty::Named(_, xs)
+                | Ty::Union(xs)
+                | Ty::Intersection(xs) => stack.extend(xs),
+                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(*e),
+                Ty::Map(k, v) => {
+                    stack.push(*k);
+                    stack.push(*v);
+                }
+                Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                    stack.push(*arg);
+                    stack.push(*ret);
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let (fields, _) = self.flatten_field_row(&row);
+                    stack.extend(fields.into_values());
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn verify_record_constraint_snapshots(
+        &self,
+        snapshots: &[(TyVarId, BTreeSet<String>, bool, bool)],
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        for (orig_id, declared_fields, had_hom, is_explicit_has) in snapshots {
+            match self.prune_ty(&Ty::Var(*orig_id)) {
+                Ty::Var(final_id) => {
+                    if let Some(final_rc) = self.record_constraint_of(final_id) {
+                        for k in final_rc.fields.keys() {
+                            if !declared_fields.contains(k) {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Binding body requires record field `{}` which is not declared in its type annotation",
+                                        k
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        if !had_hom && final_rc.homogeneous.is_some() {
+                            return Err(Syntax::error(
+                                "Binding body requires homogeneous record fields which are not declared in its type annotation",
+                                span,
+                            ));
+                        }
+                    }
+                }
+                concrete if *is_explicit_has => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Annotated record constraint variable was specialized to concrete type `{}` by binding body",
+                            self.resolve_ty(&concrete)
+                        ),
+                        span,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -1247,7 +1374,7 @@ impl Unifier {
                         }
                         for existing in &self.traits.impl_defs {
                             if existing.trait_name == imported_imp.trait_name
-                                && super::traits::impl_targets_overlap(
+                                && self.impl_targets_overlap(
                                     &existing.target_template,
                                     existing.param_count,
                                     &imported_imp.target_template,
@@ -1441,12 +1568,14 @@ impl Unifier {
                 self.arena.level += 1;
             }
             self.push_ann_scope(HashMap::new());
-            let (ann_spec, explicit_bounds) = match ty_ann {
+            let (ann_spec, explicit_bounds, ann_record_snapshots) = match ty_ann {
                 Some(ann) => {
-                    let (t, bounds) = self.resolve_maybe_constrained_type(ann)?;
-                    (Some((t, ann)), bounds)
+                    let (t, bounds, explicit_has_vars) =
+                        self.resolve_maybe_constrained_type(ann)?;
+                    let snaps = self.snapshot_record_constraint_vars(&t, &explicit_has_vars);
+                    (Some((t, ann)), bounds, snaps)
                 }
-                None => (None, Vec::new()),
+                None => (None, Vec::new(), Vec::new()),
             };
             let prev_givens_len = self.traits.given_dicts.len();
             let mut explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)> =
@@ -1562,6 +1691,10 @@ impl Unifier {
                 };
                 if let Some(p) = placeholder {
                     self.unify(&p, &final_ty, &pat.span)?;
+                }
+                if !ann_record_snapshots.is_empty() {
+                    let check_span = ty_ann.map(|a| &a.span).unwrap_or(&pat.span);
+                    self.verify_record_constraint_snapshots(&ann_record_snapshots, check_span)?;
                 }
                 Ok(final_ty)
             })();
@@ -3019,8 +3152,8 @@ impl Unifier {
         if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
             let arg_ty = self.infer(arg, eff)?;
             let val_ty = self.fresh_ty_var(VarKind::Any);
-            let hom_row = FieldRow::Var(self.fresh_homogeneous_field_row_var(val_ty.clone()));
-            self.unify(&arg_ty, &Ty::Record(hom_row), &arg.span)?;
+            let req = self.fresh_record_var(RecordConstraint::homogeneous(val_ty.clone()));
+            self.unify(&arg_ty, &req, &arg.span)?;
             return Ok(Ty::Map(Box::new(Ty::String), Box::new(val_ty)));
         }
 
@@ -3028,15 +3161,12 @@ impl Unifier {
         if let SST::Base(Base::Call(inner_fun, lhs)) = &fun.item {
             if let SST::Base(Base::Builtin(Builtin::RecordMerge)) = &inner_fun.item {
                 let lhs_ty = self.infer(lhs, eff)?;
-                let lhs_open = self.fresh_field_row();
-                self.unify(&lhs_ty, &Ty::Record(lhs_open.clone()), &lhs.span)?;
+                let (mut merged, lhs_tail) =
+                    self.extract_structural_record_fields(&lhs_ty, &lhs.span)?;
 
                 let rhs_ty = self.infer(arg, eff)?;
-                let rhs_open = self.fresh_field_row();
-                self.unify(&rhs_ty, &Ty::Record(rhs_open.clone()), &arg.span)?;
-
-                let (mut merged, lhs_tail) = self.flatten_field_row(&lhs_open);
-                let (rhs_fields, rhs_tail) = self.flatten_field_row(&rhs_open);
+                let (rhs_fields, rhs_tail) =
+                    self.extract_structural_record_fields(&rhs_ty, &arg.span)?;
                 if rhs_tail.is_some() {
                     return Err(Syntax::error(
                         "Cannot spread an open polymorphic record as a mixin in `{ ..base, ..mixin }` (bind or annotate the mixin record concretely)",
@@ -3316,6 +3446,15 @@ impl Unifier {
                 return true;
             }
             match u.prune_ty(ty) {
+                Ty::Var(id) => u.record_constraint_of(id).is_some_and(|rc| {
+                    rc.fields
+                        .values()
+                        .any(|ft| ty_contains_eff_rv(u, ft, target, depth + 1))
+                        || rc
+                            .homogeneous
+                            .as_ref()
+                            .is_some_and(|h| ty_contains_eff_rv(u, h, target, depth + 1))
+                }),
                 Ty::Function { arg, ret, effect } => {
                     u.flatten_effect_row(&effect).1 == Some(target)
                         || ty_contains_eff_rv(u, &arg, target, depth + 1)
@@ -3397,8 +3536,26 @@ impl Unifier {
                         scan_polarity(u, ft, target, covariant, depth + 1, pos, non_cov);
                     }
                 }
-                Ty::Named(_, args) => {
-                    if args
+                Ty::Named(ref name, ref args) => {
+                    let variances = u.adt_param_variances(name);
+                    if variances.len() == args.len() {
+                        for (arg, var) in args.iter().zip(variances) {
+                            match var {
+                                super::hybrid::Variance::Bivariant => {}
+                                super::hybrid::Variance::Covariant => {
+                                    scan_polarity(u, arg, target, covariant, depth + 1, pos, non_cov);
+                                }
+                                super::hybrid::Variance::Contravariant => {
+                                    scan_polarity(u, arg, target, !covariant, depth + 1, pos, non_cov);
+                                }
+                                super::hybrid::Variance::Invariant => {
+                                    if ty_contains_eff_rv(u, arg, target, depth + 1) {
+                                        *non_cov = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if args
                         .iter()
                         .any(|a| ty_contains_eff_rv(u, a, target, depth + 1))
                     {
@@ -3433,10 +3590,21 @@ impl Unifier {
                 continue;
             }
             let escaped_ty = (0..ty_vars_before.min(self.arena.ty_vars.len())).any(|i| {
-                matches!(
-                    self.arena.ty_vars.get(i),
-                    Some(super::TyVarState::Link(t)) if ty_contains_eff_rv(self, t, rv, 0)
-                )
+                match self.arena.ty_vars.get(i) {
+                    Some(super::TyVarState::Link(t)) => ty_contains_eff_rv(self, t, rv, 0),
+                    Some(super::TyVarState::Unbound {
+                        record: Some(rc), ..
+                    }) => {
+                        rc.fields
+                            .values()
+                            .any(|ft| ty_contains_eff_rv(self, ft, rv, 0))
+                            || rc
+                                .homogeneous
+                                .as_ref()
+                                .is_some_and(|h| ty_contains_eff_rv(self, h, rv, 0))
+                    }
+                    _ => false,
+                }
             });
             if escaped_ty {
                 continue;

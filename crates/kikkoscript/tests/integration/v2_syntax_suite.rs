@@ -1819,3 +1819,361 @@ a.add 31
         "inline functor private helper must remain hidden"
     );
 }
+
+#[test]
+fn batch2_nominal_records_has_fields_and_union_guard() {
+    use kikkoscript::{inspect, typecheck_with_prelude, Data, Host, Source};
+
+    let mut host = Host::sandbox(2_000_000);
+
+    // 1. Nominal separation (`Meters` vs `Seconds`) and distinct trait `impl`s.
+    let nominal_sep = r#"
+record Meters = { val :: Int }
+record Seconds = { val :: Int }
+
+trait Describe a = do
+    desc :: a -> String
+end
+
+impl Describe Meters = do
+    desc = m -> to-string m.val ~ "m"
+end
+
+impl Describe Seconds = do
+    desc = s -> to-string s.val ~ "s"
+end
+
+(desc (Meters { val = 10 }), desc (Seconds { val = 5 }))
+"#;
+    assert_eq!(
+        host.eval_str(nominal_sep)
+            .expect("distinct nominal records must support distinct trait impls"),
+        Data::tuple(vec![Data::string("10m"), Data::string("5s")])
+    );
+
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+record Meters = { val :: Int }
+record Seconds = { val :: Int }
+take-m :: Meters -> Int
+take-m = m -> m.val
+take-m (Seconds { val = 5 })
+"#
+        ))
+        .is_err(),
+        "Meters and Seconds must not unify even with identical field shapes"
+    );
+
+    // 2. Recursive nominal `record` and F-bounded `HasFields` polymorphism.
+    let recursive_rec = r#"
+record Node = { val :: Int, next :: Option Node }
+
+step-or-self = n -> match n.next do
+    | Some m -> m
+    | None -> n
+end
+
+n2 = Node { val = 2, next = None }
+n1 = Node { val = 1, next = Some n2 }
+(step-or-self n1).val + (step-or-self n2).val
+"#;
+    assert_eq!(
+        host.eval_str(recursive_rec)
+            .expect("recursive nominal record and F-bounded polymorphic helper must work"),
+        Data::Integer(4)
+    );
+    let f_bounded_sig = typecheck_with_prelude(Source::source(
+        "n -> match n.next do | Some m -> m | None -> n end",
+    ))
+    .expect("F-bounded polymorphic record function must typecheck")
+    .to_string();
+    assert_eq!(f_bounded_sig, "a has { next :: Option a } => a -> a");
+
+    // 3. `filter .healthy hosts` preserves nominal `[Host-Telemetry]` type.
+    let filter_hosts = r#"
+record Host-Telemetry = { name :: String, healthy :: Bool }
+hosts = [
+    Host-Telemetry { name = "web-1", healthy = true },
+    Host-Telemetry { name = "web-2", healthy = false },
+]
+filter .healthy hosts
+"#;
+    let filter_ty = typecheck_with_prelude(Source::source(filter_hosts))
+        .expect("filter .healthy hosts must typecheck")
+        .to_string();
+    assert_eq!(filter_ty, "[Host-Telemetry]");
+
+    // 4. Writable `r has { val :: a } => r -> r` preserves nominal type,
+    //    rejects missing fields, rejects over-constrained body, and round-trips
+    //    verbatim through `Scheme::to_string()` and LSP hover.
+    let has_fields_src = r#"
+record Box a = { val :: a, tag :: String }
+touch :: r has { val :: a } => r -> r
+touch = r -> do
+    _ = r.val
+    r
+end
+b :: Box Int = touch (Box { val = 41, tag = "k" })
+b.val + 1
+"#;
+    assert_eq!(
+        host.eval_str(has_fields_src)
+            .expect("touch :: r has { val :: a } => r -> r must preserve nominal Box Int"),
+        Data::Integer(42)
+    );
+
+    let touch_sig = typecheck_with_prelude(Source::source(
+        "r -> do _ = r.val\n r end",
+    ))
+    .unwrap()
+    .to_string();
+    assert_eq!(touch_sig, "a has { val :: b } => a -> a");
+    let roundtrip_src = format!(
+        "f :: {}\nf = r -> do\n    _ = r.val\n    r\nend\nf",
+        touch_sig
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(&roundtrip_src)).is_ok(),
+        "printed multi-position HasFields signature `{}` must re-parse verbatim",
+        touch_sig
+    );
+
+    let single_use_sig = typecheck_with_prelude(Source::source("r -> r.host"))
+        .unwrap()
+        .to_string();
+    assert_eq!(single_use_sig, "{ host :: a, .. } -> a");
+    let single_roundtrip = format!("f :: {}\nf = r -> r.host\nf", single_use_sig);
+    assert!(
+        typecheck_with_prelude(Source::source(&single_roundtrip)).is_ok(),
+        "printed single-use HasFields signature `{}` must re-parse verbatim",
+        single_use_sig
+    );
+
+    // Reject missing required field on `r has { ... }`.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+record Empty-Tag = { tag :: String }
+touch :: r has { val :: a } => r -> r
+touch = r -> do
+    _ = r.val
+    r
+end
+touch (Empty-Tag { tag = "x" })
+"#
+        ))
+        .is_err(),
+        "calling r has {{ val :: a }} function on record missing val must fail"
+    );
+
+    // Reject over-constrained body accessing undeclared field `.other`.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+bad :: r has { val :: a } => r -> Int
+bad = r -> r.other
+"#
+        ))
+        .is_err(),
+        "body accessing undeclared field .other under r has {{ val :: a }} must fail"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+bad :: { val :: Int, .. } -> Int
+bad = r -> r.other
+"#
+        ))
+        .is_err(),
+        "body accessing undeclared field .other under {{ val :: Int, .. }} must fail"
+    );
+
+    // LSP hover renders `touch` with round-trippable `has { ... }` constraint.
+    let analysis = inspect::analyze_document(Source::source(has_fields_src));
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "LSP analysis on has-fields program must have zero diagnostics, got: {:?}",
+        analysis.diagnostics
+    );
+    assert!(
+        analysis
+            .hovers
+            .iter()
+            .any(|h| h.contents.contains("has { val ::")),
+        "LSP hover must render `has {{ val :: ... }}` constraint, got: {:?}",
+        analysis.hovers
+    );
+
+    // 5. `opaque record` does not unify with raw structural `Ty::Record` or
+    //    another record even inside its defining module, stays usable inside,
+    //    and stays sealed outside.
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+m = mod do
+    @pub { Token, make-tok }
+    opaque record Token = { raw :: String }
+    record Plain = { raw :: String }
+    make-tok = s -> Token { raw = s }
+    bad :: Plain = Token { raw = "x" }
+end
+m
+"#
+        ))
+        .is_err(),
+        "opaque record must not unify with another record even inside its defining module"
+    );
+    let opaque_ok = r#"
+m = mod do
+    @pub { Token, make-tok, tok-len, peek }
+    opaque record Token = { raw :: String }
+    make-tok = s -> Token { raw = s }
+    tok-len :: Token -> Int
+    tok-len = t -> str-len t.raw
+    peek = -> str-len (make-tok "hi").raw
+end
+use m.{ Token, make-tok, tok-len, peek }
+(tok-len (make-tok "secret"), peek ())
+"#;
+    assert_eq!(
+        host.eval_str(opaque_ok)
+            .expect("opaque record must allow field access inside defining module"),
+        Data::tuple(vec![Data::Integer(6), Data::Integer(2)])
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+m = mod do
+    @pub { Token, make-tok }
+    opaque record Token = { raw :: String }
+    make-tok = s -> Token { raw = s }
+end
+use m.{ Token, make-tok }
+generic-raw = t -> str-len t.raw
+generic-raw (make-tok "secret")
+"#
+        ))
+        .is_err(),
+        "polymorphic HasFields function outside module must not pierce sealed opaque record"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+m = mod do
+    @pub { Token, make-tok }
+    opaque record Token = { raw :: String }
+    make-tok = s -> Token { raw = s }
+end
+use m.{ Token, make-tok }
+(make-tok "secret").raw
+"#
+        ))
+        .is_err(),
+        "sealed opaque record must reject field access outside its defining module"
+    );
+
+    // 6. Untagged-record union `match` guard: rejects overlapping nominal
+    //    records (`Meters | Seconds`) while keeping disjoint records and
+    //    `Meters | Int` sound.
+    let overlap_err = typecheck_with_prelude(Source::source(
+        r#"
+record Meters = { val :: Int }
+record Seconds = { val :: Int }
+f :: (Meters | Seconds) -> Int
+f = x -> match x do
+    | Meters { val } -> val
+    | Seconds { val } -> val * 10
+end
+f (Meters { val = 1 })
+"#,
+    ))
+    .expect_err("overlapping nominal records in union match must be rejected")
+    .to_string();
+    assert!(
+        overlap_err.contains("no runtime type tag") && overlap_err.contains("type"),
+        "expected untagged-record overlap error recommending `type` variant, got:\n{}",
+        overlap_err
+    );
+
+    let disjoint_union = r#"
+record Rec-A = { a :: Int }
+record Rec-B = { b :: String }
+record Meters = { val :: Int }
+
+f :: (Rec-A | Rec-B) -> Int
+f = x -> match x do
+    | Rec-A { a } -> a + 1
+    | Rec-B { b } -> str-len b
+end
+
+g :: (Meters | Int) -> Int
+g = x -> match x do
+    | Meters { val } -> val * 2
+    | n -> n + 1
+end
+
+(f (Rec-A { a = 10 }), f (Rec-B { b = "kikko" }), g (Meters { val = 4 }), g 9)
+"#;
+    assert_eq!(
+        host.eval_str(disjoint_union)
+            .expect("disjoint nominal record union and Meters | Int must pass"),
+        Data::tuple(vec![
+            Data::Integer(11),
+            Data::Integer(5),
+            Data::Integer(8),
+            Data::Integer(10),
+        ])
+    );
+
+    // 7. `record-keys`, `record-has`, `record-to-map`, and `record-merge` work
+    //    on unsealed nominal `record`s and reject sealed `opaque record`s.
+    let builtins_on_nominal = r#"
+record Pair-Nums = { a :: Int, b :: Int }
+record Extra-Tag = { tag :: String }
+p = Pair-Nums { a = 1, b = 2 }
+e = Extra-Tag { tag = "ok" }
+m = record-to-map p
+merged = record-merge p e
+(count (record-keys p), record-has "a" p, map-get "b" m, merged.a, merged.tag)
+"#;
+    assert_eq!(
+        host.eval_str(builtins_on_nominal)
+            .expect("record builtins must work on unsealed nominal records"),
+        Data::tuple(vec![
+            Data::Integer(2),
+            Data::Boolean(true),
+            Data::label("Some", Data::Integer(2)),
+            Data::Integer(1),
+            Data::string("ok"),
+        ])
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+m = mod do
+    @pub { Vault, mk }
+    opaque record Vault = { pin :: Int }
+    mk = n -> Vault { pin = n }
+end
+record-keys (m.mk 1234)
+"#
+        ))
+        .is_err(),
+        "record-keys must reject sealed opaque record outside its defining module"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+m = mod do
+    @pub { Vault, mk }
+    opaque record Vault = { pin :: Int }
+    mk = n -> Vault { pin = n }
+end
+record-to-map (m.mk 1234)
+"#
+        ))
+        .is_err(),
+        "record-to-map must reject sealed opaque record outside its defining module"
+    );
+}

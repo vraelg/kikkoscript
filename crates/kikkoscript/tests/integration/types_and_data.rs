@@ -218,10 +218,10 @@ opts = [Some 1, None]
     assert!(inferred.to_string().contains("[Option Int]"));
     assert!(run(closure).is_ok());
 
-    // Open record function prints with Rémy row variable `r`
+    // Open record function prints round-trippable `{ x :: a, .. } -> a`
     assert_eq!(
         typecheck(Source::source("r -> r.x")).unwrap().to_string(),
-        "{ x :: a | r } -> a"
+        "{ x :: a, .. } -> a"
     );
 
     // Missing field caught statically
@@ -538,8 +538,9 @@ record Point = { x :: Int, y :: Int }
 ; Open structural record annotation `{ name :: String, .. }` accepts extra fields.
 greet = (user :: { name :: String, .. }) -> "Hi, " ~ user.name
 
-; Exact closed record annotation `{ x :: Int, y :: Int }`
-origin :: { x :: Int, y :: Int } = Point { x = 0, y = 0 }
+; Nominal record annotation `Point` and open record annotation `{ x :: Int, .. }`
+origin :: Point = Point { x = 0, y = 0 }
+origin-open :: { x :: Int, .. } = Point { x = 0, y = 0 }
 
 ; Higher-order function parameter annotation + effect row annotation
 apply-twice = (f :: (Int -> Int), n :: Int) -> f (f n)
@@ -693,7 +694,7 @@ s := s ~ "script"
     assert!(rec_closure.lambda.count_opcode(Opcode::RecordUpdate) >= 2);
     assert!(rec_closure.lambda.count_opcode(Opcode::Move) >= 6);
     assert!(
-        rec_ty.to_string().contains("age :: Int") && rec_ty.to_string().contains("name :: String"),
+        rec_ty.to_string().starts_with("(User, "),
         "unexpected record update type: {}",
         rec_ty
     );
@@ -3553,7 +3554,7 @@ names-res = map-names [Person { name = "Ada" }, Person { name = "Lin" }]
         "formatting as, .field, and impl-for must be idempotent"
     );
 
-    // 7. LSP hover reports full inferred record type on `cfg` alias.
+    // 7. LSP hover reports nominal record type on `cfg` alias and full fields on `Db-Cfg`.
     let analysis = inspect::analyze_document(Source::source(
         "record Db-Cfg = { secret :: String, host :: String, port :: Int }\nDb-Cfg { secret, .. } as cfg = Db-Cfg { secret = 'tok', host = 'db', port = 5432 }\ncfg",
     ));
@@ -3562,14 +3563,18 @@ names-res = map-names [Person { name = "Ada" }, Person { name = "Lin" }]
         "LSP analysis on `as` pattern must have zero diagnostics, got: {:?}",
         analysis.diagnostics
     );
-    let has_cfg_hover = analysis.hovers.iter().any(|h| {
-        h.contents.contains("cfg")
+    let has_cfg_hover = analysis
+        .hovers
+        .iter()
+        .any(|h| h.contents.contains("cfg :: Db-Cfg"));
+    let has_def_hover = analysis.hovers.iter().any(|h| {
+        h.contents.contains("record Db-Cfg")
             && h.contents.contains("secret")
             && h.contents.contains("host")
     });
     assert!(
-        has_cfg_hover,
-        "LSP hover for `cfg` alias must show full record type including `secret`, got: {:?}",
+        has_cfg_hover && has_def_hover,
+        "LSP hover for `cfg` alias must show `cfg :: Db-Cfg` and record definition must show `secret`/`host`, got: {:?}",
         analysis.hovers
     );
 }

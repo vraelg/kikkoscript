@@ -1060,6 +1060,50 @@ impl TraitBound {
     }
 }
 
+/// Read-only field/record constraint attached to a polymorphic type variable
+/// (`r has { field :: T, ... }`, `AnyRecord` when `fields` is empty, and
+/// optional homogeneity for `record-to-map` / `grammar-*`).
+///
+/// Satisfied by any unsealed nominal `record` (`Ty::Named` resolving to a
+/// declared `record`) OR any structural `Ty::Record(FieldRow)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordConstraint {
+    pub fields: BTreeMap<String, Ty>,
+    pub homogeneous: Option<Ty>,
+}
+
+impl RecordConstraint {
+    pub fn any() -> Self {
+        RecordConstraint {
+            fields: BTreeMap::new(),
+            homogeneous: None,
+        }
+    }
+
+    pub fn single(field: String, ty: Ty) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(field, ty);
+        RecordConstraint {
+            fields,
+            homogeneous: None,
+        }
+    }
+
+    pub fn from_fields(fields: BTreeMap<String, Ty>) -> Self {
+        RecordConstraint {
+            fields,
+            homogeneous: None,
+        }
+    }
+
+    pub fn homogeneous(elem_ty: Ty) -> Self {
+        RecordConstraint {
+            fields: BTreeMap::new(),
+            homogeneous: Some(elem_ty),
+        }
+    }
+}
+
 /// Polymorphic type scheme (`forall a b r e. (Trait a) => ty`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scheme {
@@ -1071,6 +1115,10 @@ pub struct Scheme {
     /// Qualified Rémy lacks predicates `(row_var, absent_keys)` asserting that
     /// none of `absent_keys` may appear in `row_var` (set by `{ k, ..rest }`).
     pub lacks_rows: Vec<(RowVarId, BTreeSet<String>)>,
+    /// Qualified read-only field/record constraints `(ty_var, RecordConstraint)`
+    /// powering `r.field`, `.field`, anonymous `{ x, y }`, `{ field :: T, .. }`,
+    /// `r has { field :: T } => ...`, `record-keys`, `record-has`, and `record-to-map`.
+    pub record_constraints: Vec<(TyVarId, RecordConstraint)>,
     /// Qualified single-parameter trait bounds elaborated to compile-time
     /// dictionary parameters (e.g. `Describe a => a -> String` or
     /// `Render a can e => a -> String can e`).
@@ -1085,6 +1133,7 @@ impl Scheme {
             row_vars: Vec::new(),
             homogeneous_rows: Vec::new(),
             lacks_rows: Vec::new(),
+            record_constraints: Vec::new(),
             trait_bounds: Vec::new(),
             ty,
         }
@@ -1116,8 +1165,14 @@ impl Display for InferredType {
 
 impl Display for Scheme {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut printer = PrettyPrinter::new(&self.ty_vars, &self.trait_bounds, &self.ty);
+        let mut printer = PrettyPrinter::new(
+            &self.ty_vars,
+            &self.record_constraints,
+            &self.trait_bounds,
+            &self.ty,
+        );
         let body = printer.fmt_ty(&self.ty, false);
+        printer.visit_constraint_vars();
         if printer.has_constraints() {
             let constraints = printer.format_constraints();
             write!(f, "{} => {}", constraints, body)
@@ -1129,7 +1184,7 @@ impl Display for Scheme {
 
 impl Display for Ty {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut printer = PrettyPrinter::new(&[], &[], self);
+        let mut printer = PrettyPrinter::new(&[], &[], &[], self);
         write!(f, "{}", printer.fmt_ty(self, false))
     }
 }
@@ -1152,6 +1207,9 @@ fn format_effect_tag_names(tags: &BTreeSet<EffectTag>) -> Vec<String> {
 
 struct PrettyPrinter {
     ty_kinds: HashMap<TyVarId, VarKind>,
+    record_constraints: HashMap<TyVarId, RecordConstraint>,
+    inline_record_vars: BTreeSet<TyVarId>,
+    visiting_inline: BTreeSet<TyVarId>,
     trait_bounds: Vec<TraitBound>,
     ty_names: HashMap<TyVarId, String>,
     ty_order: Vec<TyVarId>,
@@ -1164,16 +1222,62 @@ struct PrettyPrinter {
 }
 
 impl PrettyPrinter {
-    fn new(ty_vars: &[(TyVarId, VarKind)], trait_bounds: &[TraitBound], root: &Ty) -> Self {
+    fn new(
+        ty_vars: &[(TyVarId, VarKind)],
+        record_constraints: &[(TyVarId, RecordConstraint)],
+        trait_bounds: &[TraitBound],
+        root: &Ty,
+    ) -> Self {
         let mut eff_var_counts = HashMap::new();
         count_eff_vars_in_ty(root, &mut eff_var_counts);
+        for (_, rc) in record_constraints {
+            for fty in rc.fields.values() {
+                count_eff_vars_in_ty(fty, &mut eff_var_counts);
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                count_eff_vars_in_ty(hom, &mut eff_var_counts);
+            }
+        }
         for bound in trait_bounds {
             if let Some(ev) = bound.eff_var {
                 *eff_var_counts.entry(ev).or_insert(0) += 1;
             }
         }
+        let ty_kinds: HashMap<TyVarId, VarKind> = ty_vars.iter().copied().collect();
+        let rc_map: HashMap<TyVarId, RecordConstraint> = record_constraints.iter().cloned().collect();
+
+        // Count occurrences of every `TyVarId` across `root`, `record_constraints`
+        // field types, and `trait_bounds`. A variable with a `RecordConstraint`
+        // that occurs exactly once (and has no `VarKind` or `TraitBound` constraint)
+        // inlines cleanly as `{ field :: T, .. }` (or `{ .. }` when empty), while
+        // multi-position constrained variables emit `a has { field :: T } => ...`.
+        let mut ty_var_counts: HashMap<TyVarId, usize> = HashMap::new();
+        count_ty_vars_in_ty(root, &mut ty_var_counts);
+        for (_, rc) in record_constraints {
+            for fty in rc.fields.values() {
+                count_ty_vars_in_ty(fty, &mut ty_var_counts);
+            }
+        }
+        let mut bound_in_trait: BTreeSet<TyVarId> = BTreeSet::new();
+        for b in trait_bounds {
+            for &v in &b.ty_vars {
+                bound_in_trait.insert(v);
+            }
+        }
+        let mut inline_record_vars = BTreeSet::new();
+        for (id, _) in record_constraints {
+            let count = ty_var_counts.get(id).copied().unwrap_or(0);
+            let kind = ty_kinds.get(id).copied().unwrap_or(VarKind::Any);
+            if count == 1 && kind == VarKind::Any && !bound_in_trait.contains(id) {
+                inline_record_vars.insert(*id);
+            }
+        }
+
         PrettyPrinter {
-            ty_kinds: ty_vars.iter().copied().collect(),
+            ty_kinds,
+            record_constraints: rc_map,
+            inline_record_vars,
+            visiting_inline: BTreeSet::new(),
             trait_bounds: trait_bounds.to_vec(),
             ty_names: HashMap::new(),
             ty_order: Vec::new(),
@@ -1183,6 +1287,21 @@ impl PrettyPrinter {
             next_ty: 0,
             next_row: 0,
             next_eff: 0,
+        }
+    }
+
+    /// Ensures every type variable appearing inside non-inlined `RecordConstraint`
+    /// field types is named and added to `ty_order` before formatting constraints.
+    fn visit_constraint_vars(&mut self) {
+        let mut idx = 0usize;
+        while idx < self.ty_order.len() {
+            let id = self.ty_order[idx];
+            idx += 1;
+            if let Some(rc) = self.record_constraints.get(&id).cloned() {
+                for fty in rc.fields.values() {
+                    let _ = self.fmt_ty(fty, false);
+                }
+            }
         }
     }
 
@@ -1196,7 +1315,8 @@ impl PrettyPrinter {
                         | VarKind::Fractional
                         | VarKind::DeepMergeClosed
                 )
-            )
+            ) || (!self.inline_record_vars.contains(id)
+                && self.record_constraints.contains_key(id))
         }) || self.trait_bounds.iter().any(|b| {
             !b.ty_vars.is_empty() && b.ty_vars.iter().all(|v| self.ty_names.contains_key(v))
         })
@@ -1204,7 +1324,8 @@ impl PrettyPrinter {
 
     fn format_constraints(&mut self) -> String {
         let mut parts = Vec::new();
-        for id in &self.ty_order {
+        let order_snapshot = self.ty_order.clone();
+        for id in &order_snapshot {
             if let Some(kind) = self.ty_kinds.get(id) {
                 let name = &self.ty_names[id];
                 match kind {
@@ -1213,6 +1334,21 @@ impl PrettyPrinter {
                     VarKind::Seq => parts.push(format!("Seq {}", name)),
                     VarKind::DeepMergeClosed => parts.push(format!("Mergeable {}", name)),
                     VarKind::Any => {}
+                }
+            }
+            if !self.inline_record_vars.contains(id) {
+                if let Some(rc) = self.record_constraints.get(id).cloned() {
+                    let name = self.ty_names[id].clone();
+                    if rc.fields.is_empty() {
+                        parts.push(format!("{} has {{}}", name));
+                    } else {
+                        let fparts: Vec<String> = rc
+                            .fields
+                            .iter()
+                            .map(|(k, v)| format!("{} :: {}", k, self.fmt_ty(v, false)))
+                            .collect();
+                        parts.push(format!("{} has {{ {} }}", name, fparts.join(", ")));
+                    }
                 }
             }
         }
@@ -1341,7 +1477,28 @@ impl PrettyPrinter {
                     rendered
                 }
             }
-            Ty::Var(id) => self.name_ty_var(*id),
+            Ty::Var(id) => {
+                if self.inline_record_vars.contains(id) && self.visiting_inline.insert(*id) {
+                    let rendered = if let Some(rc) = self.record_constraints.get(id).cloned() {
+                        if rc.fields.is_empty() {
+                            "{ .. }".to_string()
+                        } else {
+                            let parts: Vec<String> = rc
+                                .fields
+                                .iter()
+                                .map(|(k, v)| format!("{} :: {}", k, self.fmt_ty(v, false)))
+                                .collect();
+                            format!("{{ {}, .. }}", parts.join(", "))
+                        }
+                    } else {
+                        self.name_ty_var(*id)
+                    };
+                    self.visiting_inline.remove(id);
+                    rendered
+                } else {
+                    self.name_ty_var(*id)
+                }
+            }
             Ty::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|t| self.fmt_ty(t, false)).collect();
                 format!("({})", parts.join(", "))
@@ -1566,6 +1723,52 @@ fn format_singleton_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn count_ty_vars_in_ty(ty: &Ty, counts: &mut HashMap<TyVarId, usize>) {
+    match ty {
+        Ty::Unit
+        | Ty::Int
+        | Ty::Float
+        | Ty::Rat
+        | Ty::Bool
+        | Ty::String
+        | Ty::Keyword
+        | Ty::Bytes
+        | Ty::FloatArray
+        | Ty::Regex
+        | Ty::Never
+        | Ty::Singleton(_)
+        | Ty::Skolem(_, _) => {}
+        Ty::Var(id) => {
+            *counts.entry(*id).or_insert(0) += 1;
+        }
+        Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => count_ty_vars_in_ty(inner, counts),
+        Ty::Intersection(members) | Ty::Union(members) | Ty::Tuple(members) => {
+            for m in members {
+                count_ty_vars_in_ty(m, counts);
+            }
+        }
+        Ty::Named(_, args) => {
+            for a in args {
+                count_ty_vars_in_ty(a, counts);
+            }
+        }
+        Ty::Map(k, v) => {
+            count_ty_vars_in_ty(k, counts);
+            count_ty_vars_in_ty(v, counts);
+        }
+        Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+            count_ty_vars_in_ty(arg, counts);
+            count_ty_vars_in_ty(ret, counts);
+        }
+        Ty::Record(row) | Ty::Variant(row) => {
+            let (fields, _) = row.flatten();
+            for v in fields.values() {
+                count_ty_vars_in_ty(v, counts);
+            }
+        }
+    }
 }
 
 fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {

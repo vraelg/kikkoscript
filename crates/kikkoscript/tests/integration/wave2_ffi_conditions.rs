@@ -966,6 +966,7 @@ fn wave2_generic_nominal_structs_and_enums_across_modules() {
     }
 
     #[derive(Debug, Clone, PartialEq, Inject)]
+    #[inject(nominal = "Open-Box")]
     struct OpenBox<T> {
         label: String,
         value: T,

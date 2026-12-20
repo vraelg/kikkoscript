@@ -1,7 +1,7 @@
 use crate::{
     common::{
         Span, Spanned,
-        EffectRow, EffectTag, FieldRow, RowVarId, Scheme, Ty, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, Ty, VarKind,
     },
     compat::*,
     compiler::{
@@ -17,6 +17,7 @@ use crate::{
 use super::{AdtDef, ContractKind, DictAccess, TypeDef, Unifier};
 
 type InstantiatedRecord = (BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>);
+type ResolvedNamedRecord = (BTreeMap<String, Ty>, bool);
 
 impl Unifier {
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
@@ -67,6 +68,9 @@ impl Unifier {
                 let mut map = BTreeMap::new();
                 for (name, fty) in fields {
                     map.insert(name.clone(), self.resolve_type_expr(fty)?);
+                }
+                if *open && !self.limits.resolve_open_record_as_row {
+                    return Ok(self.fresh_record_var(RecordConstraint::from_fields(map)));
                 }
                 let tail = if *open {
                     Some(self.fresh_field_row_var())
@@ -192,31 +196,7 @@ impl Unifier {
                         for arg in args {
                             resolved.push(self.resolve_type_expr(arg)?);
                         }
-                        if rec.is_opaque {
-                            return Ok(Ty::Named(rec.qualified_name.clone(), resolved));
-                        }
-                        if self.limits.alias_depth >= 32 {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
-                                    name, name
-                                ),
-                                &te.span,
-                            ));
-                        }
-                        self.limits.alias_depth += 1;
-                        let res = (|| -> Result<Ty, Syntax> {
-                            let mut map = BTreeMap::new();
-                            for (fname, fte) in &rec.fields {
-                                map.insert(
-                                    fname.clone(),
-                                    self.resolve_portable_type_expr(fte, &resolved, None, &te.span)?,
-                                );
-                            }
-                            Ok(Ty::Record(FieldRow::from_fields(map, None)))
-                        })();
-                        self.limits.alias_depth -= 1;
-                        res
+                        Ok(Ty::Named(rec.qualified_name.clone(), resolved))
                     }
                     TypeDef::Alias {
                         qualified_name,
@@ -311,7 +291,11 @@ impl Unifier {
                 }
                 Ok(Ty::intersection(resolved))
             }
-            TypeExpr::Constrained { constraints, ty } => {
+            TypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
                 for c in constraints {
                     let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
@@ -336,6 +320,21 @@ impl Unifier {
                             c.span.clone(),
                         ))?;
                     }
+                }
+                for hf in has_fields {
+                    let var_ty = self.resolve_type_expr(&Spanned::new(
+                        TypeExpr::Var(hf.var),
+                        hf.span.clone(),
+                    ))?;
+                    let mut fields = BTreeMap::new();
+                    for (fname, fte) in &hf.fields {
+                        fields.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                    }
+                    self.attach_record_constraint(
+                        &var_ty,
+                        RecordConstraint::from_fields(fields),
+                        &hf.span,
+                    )?;
                 }
                 self.resolve_type_expr(ty)
             }
@@ -429,6 +428,9 @@ impl Unifier {
                             fty, param_tys, extra_vars, extra_effs, span,
                         )?,
                     );
+                }
+                if *open && !self.limits.resolve_open_record_as_row {
+                    return Ok(self.fresh_record_var(RecordConstraint::from_fields(map)));
                 }
                 let tail = if *open {
                     Some(self.fresh_field_row_var())
@@ -558,31 +560,7 @@ impl Unifier {
                                 arg, param_tys, extra_vars, extra_effs, span,
                             )?);
                         }
-                        if rec.is_opaque {
-                            return Ok(Ty::Named(rec.qualified_name.clone(), resolved));
-                        }
-                        if self.limits.alias_depth >= 32 {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Cyclic record type `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
-                                    rec.name, rec.name
-                                ),
-                                span,
-                            ));
-                        }
-                        self.limits.alias_depth += 1;
-                        let res = (|| -> Result<Ty, Syntax> {
-                            let mut map = BTreeMap::new();
-                            for (fname, fte) in &rec.fields {
-                                map.insert(
-                                    fname.clone(),
-                                    self.resolve_portable_type_expr(fte, &resolved, None, span)?,
-                                );
-                            }
-                            Ok(Ty::Record(FieldRow::from_fields(map, None)))
-                        })();
-                        self.limits.alias_depth -= 1;
-                        res
+                        Ok(Ty::Named(rec.qualified_name.clone(), resolved))
                     }
                     TypeDef::Alias {
                         name: alias_name,
@@ -685,7 +663,11 @@ impl Unifier {
                 }
                 Ok(Ty::intersection(resolved))
             }
-            PortableTypeExpr::Constrained { constraints, ty } => {
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
                 for c in constraints {
                     let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
                         return Err(Syntax::error(
@@ -713,6 +695,29 @@ impl Unifier {
                             span,
                         )?;
                     }
+                }
+                for hf in has_fields {
+                    let var_ty = self.resolve_portable_type_expr_inner(
+                        &PortableTypeExpr::Var(hf.var),
+                        param_tys,
+                        extra_vars,
+                        extra_effs,
+                        span,
+                    )?;
+                    let mut fields = BTreeMap::new();
+                    for (fname, fte) in &hf.fields {
+                        fields.insert(
+                            fname.clone(),
+                            self.resolve_portable_type_expr_inner(
+                                fte, param_tys, extra_vars, extra_effs, span,
+                            )?,
+                        );
+                    }
+                    self.attach_record_constraint(
+                        &var_ty,
+                        RecordConstraint::from_fields(fields),
+                        span,
+                    )?;
                 }
                 self.resolve_portable_type_expr_inner(ty, param_tys, extra_vars, extra_effs, span)
             }
@@ -859,12 +864,7 @@ impl Unifier {
                 }
                 match self.lookup_canonical_type_def(name) {
                     Some(TypeDef::Contract { is_opaque: false, .. }) => true,
-                    Some(TypeDef::Record(rec)) if !rec.is_opaque => {
-                        rec.contract.is_some()
-                            || rec.fields.iter().any(|(_, f)| {
-                                self.portable_ty_contains_non_opaque_contract(f, depth + 1)
-                            })
-                    }
+                    Some(TypeDef::Record(rec)) => rec.contract.is_some(),
                     Some(TypeDef::Alias {
                         is_opaque: false,
                         target,
@@ -880,21 +880,14 @@ impl Unifier {
     /// Shared lockstep predicate determining whether `def` may be unsealed into its
     /// underlying structural type (used identically by `unseal_opaque_alias_ty` and
     /// `is_unsealed_bidirectional_opaque`).
+    ///
+    /// Declared `record` types are always nominal (`Ty::Named`) and never unseal
+    /// into structural `Ty::Record`s; read-only polymorphism over records is
+    /// mediated uniformly by `HasFields` constraints, and Rust FFI bridging is
+    /// handled explicitly by `unify_host_boundary_ty`.
     fn can_unseal_type_def(&self, def: &TypeDef) -> bool {
         match def {
-            TypeDef::Record(rec) => {
-                if rec.sealed {
-                    false
-                } else if rec.is_opaque {
-                    true
-                } else {
-                    rec.contract.is_none()
-                        && !rec
-                            .fields
-                            .iter()
-                            .any(|(_, f)| self.portable_ty_contains_non_opaque_contract(f, 0))
-                }
-            }
+            TypeDef::Record(_) | TypeDef::Adt(_) => false,
             TypeDef::Alias {
                 is_opaque,
                 sealed,
@@ -912,18 +905,13 @@ impl Unifier {
             TypeDef::Contract {
                 is_opaque, sealed, ..
             } => *is_opaque && !*sealed,
-            TypeDef::Adt(_) => false,
         }
     }
 
-    /// If `name` resolves to a contract-free transparent `record` or `type` alias
-    /// (such as a Rust FFI `#[inject(nominal = "Name")]` binding targeting a plain
-    /// KikkoScript `record`) OR an unsealed `opaque` alias, contract, or `opaque record`
-    /// inside its defining module, resolves and returns its underlying representation
-    /// type. Returns `None` once an `opaque` type is sealed outside its defining `mod`,
-    /// and NEVER unseals non-opaque `where`-contracted records/contracts or any
-    /// transparent alias/record transitively containing one (preserving Wave 2 C2
-    /// anti-bypass soundness).
+    /// If `name` resolves to a contract-free transparent `type` alias OR an
+    /// unsealed `opaque` alias or contract inside its defining module, resolves
+    /// and returns its underlying representation type. Returns `None` for
+    /// nominal `record`s, ADTs, and sealed `opaque` types outside their defining `mod`.
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
         let def = self.lookup_canonical_type_def(name)?.clone();
         if !self.can_unseal_type_def(&def) {
@@ -931,25 +919,6 @@ impl Unifier {
         }
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
         match def {
-            TypeDef::Record(rec) => {
-                if rec.param_count != args.len() || self.limits.alias_depth >= 32 {
-                    return None;
-                }
-                self.limits.alias_depth += 1;
-                let res = (|| -> Result<Ty, Syntax> {
-                    let mut map = BTreeMap::new();
-                    for (fname, fte) in &rec.fields {
-                        map.insert(
-                            fname.clone(),
-                            self.resolve_portable_type_expr(fte, args, None, &dummy_span)?,
-                        );
-                    }
-                    Ok(Ty::Record(FieldRow::from_fields(map, None)))
-                })()
-                .ok();
-                self.limits.alias_depth -= 1;
-                res
-            }
             TypeDef::Alias {
                 param_count,
                 target,
@@ -970,8 +939,34 @@ impl Unifier {
                 self.limits.alias_depth -= 1;
                 res
             }
-            TypeDef::Adt(_) => None,
+            TypeDef::Record(_) | TypeDef::Adt(_) => None,
         }
+    }
+
+    /// Resolves the declared fields of a nominal `TypeDef::Record` instantiated
+    /// with `args`, returning `Some((fields, is_sealed))` or `None` if `name` is
+    /// not a `TypeDef::Record` or has an arity mismatch.
+    pub(super) fn resolve_named_record_fields(
+        &mut self,
+        name: &str,
+        args: &[Ty],
+        span: &Span,
+    ) -> Result<Option<ResolvedNamedRecord>, Syntax> {
+        let Some(TypeDef::Record(rdef)) = self.lookup_canonical_type_def(name).cloned() else {
+            return Ok(None);
+        };
+        if rdef.param_count != args.len() {
+            return Ok(None);
+        }
+        let is_sealed = rdef.is_opaque && rdef.sealed;
+        let mut fields = BTreeMap::new();
+        for (fname, fte) in &rdef.fields {
+            fields.insert(
+                fname.clone(),
+                self.resolve_portable_type_expr(fte, args, None, span)?,
+            );
+        }
+        Ok(Some((fields, is_sealed)))
     }
 
     /// Returns `true` if `name` is an unsealable alias/contract/record (matching
@@ -1030,8 +1025,7 @@ impl Unifier {
         match def {
             TypeDef::Alias { target, .. } => pte_needs_bidir(target),
             TypeDef::Contract { base, .. } => pte_needs_bidir(base),
-            TypeDef::Record(rec) => rec.fields.iter().any(|(_, f)| pte_needs_bidir(f)),
-            TypeDef::Adt(_) => false,
+            TypeDef::Record(_) | TypeDef::Adt(_) => false,
         }
     }
 
@@ -1201,8 +1195,23 @@ impl Unifier {
             PortableTypeExpr::Neg(inner) => {
                 PortableTypeExpr::Neg(Box::new(self.qualify_portable_type_expr(*inner, self_decl)))
             }
-            PortableTypeExpr::Constrained { constraints, ty } => PortableTypeExpr::Constrained {
+            PortableTypeExpr::Constrained {
                 constraints,
+                has_fields,
+                ty,
+            } => PortableTypeExpr::Constrained {
+                constraints,
+                has_fields: has_fields
+                    .into_iter()
+                    .map(|hf| crate::compiler::interface::PortableHasFieldsConstraint {
+                        var: hf.var,
+                        fields: hf
+                            .fields
+                            .into_iter()
+                            .map(|(k, v)| (k, self.qualify_portable_type_expr(v, self_decl)))
+                            .collect(),
+                    })
+                    .collect(),
                 ty: Box::new(self.qualify_portable_type_expr(*ty, self_decl)),
             },
             other => other,
@@ -1599,24 +1608,20 @@ impl Unifier {
         _span: &Span,
     ) -> Result<(), Syntax> {
         if let TypeDeclBody::Record {
-            fields,
-            contract: Some(c),
+            contract: Some(c), ..
         } = &td.body
         {
-            let mut scope = HashMap::new();
-            for (idx, &p) in td.params.iter().enumerate() {
-                scope.insert(p, self.fresh_skolem(&format!("c{}", idx)));
+            let mut skolem_args = Vec::with_capacity(td.params.len());
+            for idx in 0..td.params.len() {
+                skolem_args.push(self.fresh_skolem(&format!("c{}", idx)));
             }
-            self.push_ann_scope(scope);
-            let rec_ty_res = (|| -> Result<Ty, Syntax> {
-                let mut map = BTreeMap::new();
-                for (fname, fte) in fields {
-                    map.insert(fname.clone(), self.resolve_type_expr(fte)?);
-                }
-                Ok(Ty::Record(FieldRow::from_fields(map, None)))
-            })();
-            self.pop_ann_scope();
-            let rec_ty = rec_ty_res?;
+            let qname = self
+                .scopes
+                .type_defs
+                .get(&td.name)
+                .map(|def| def.qualified_name().to_string())
+                .unwrap_or_else(|| td.name.clone());
+            let rec_ty = Ty::Named(qname, skolem_args);
             let pred_ty = self.infer(&c.predicate, eff)?;
             let allowed_eff = EffectRow::Extend {
                 tag: EffectTag::condition(),
@@ -1750,11 +1755,7 @@ impl Unifier {
             );
         }
         let struct_ty = Ty::Record(FieldRow::from_fields(field_map.clone(), None));
-        let result_ty = if rec.is_opaque {
-            Ty::Named(rec.qualified_name.clone(), fresh_args)
-        } else {
-            struct_ty.clone()
-        };
+        let result_ty = Ty::Named(rec.qualified_name.clone(), fresh_args);
         let checks = match rec.contract {
             Some((access, _)) => vec![(rec.name, access)],
             None => Vec::new(),
@@ -1878,41 +1879,74 @@ impl Unifier {
         )))
     }
 
-    /// Instantiates all constructors of `adt_name` with concrete `type_args`
-    /// for Maranget exhaustiveness checking (`exhaust::check_match`).
-    /// Sealed `opaque` ADTs return `None` so external `match` expressions treat
-    /// them as opaque and require a wildcard arm without leaking internal tags.
+    /// Instantiates all constructors of an ADT OR declared fields of a nominal
+    /// `record` for Maranget exhaustiveness checking (`exhaust::check_match`).
+    /// Sealed `opaque` ADTs and records return `None` so external `match`
+    /// expressions treat them as opaque without leaking internal structure.
     pub(super) fn resolve_adt_ctors_for_exhaust(
         &mut self,
-        adt_name: &str,
+        type_name: &str,
         type_args: &[Ty],
-    ) -> Option<Vec<(String, Ty, bool)>> {
-        let adt = match self.lookup_canonical_type_def(adt_name) {
-            Some(TypeDef::Adt(def)) => def.clone(),
-            _ => return None,
-        };
-        if adt.is_opaque && adt.sealed {
-            return None;
-        }
-        if adt.param_count != type_args.len() {
-            return None;
-        }
+    ) -> Option<crate::compiler::exhaust::ExhaustTypeInfo> {
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
-        let mut out = Vec::with_capacity(adt.ctor_order.len());
-        for ctor_name in &adt.ctor_order {
-            let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
-            let is_nullary = payload_opt.is_none();
-            let payload_ty = match payload_opt {
-                Some(te) => match self.resolve_portable_type_expr(&te, type_args, None, &dummy_span)
-                {
-                    Ok(t) => self.resolve_ty(&t),
-                    Err(_) => return None,
-                },
-                None => Ty::Unit,
-            };
-            out.push((ctor_name.clone(), payload_ty, is_nullary));
+        match self.lookup_canonical_type_def(type_name).cloned()? {
+            TypeDef::Adt(adt) => {
+                if (adt.is_opaque && adt.sealed) || adt.param_count != type_args.len() {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(adt.ctor_order.len());
+                for ctor_name in &adt.ctor_order {
+                    let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
+                    let is_nullary = payload_opt.is_none();
+                    let payload_ty = match payload_opt {
+                        Some(te) => match self
+                            .resolve_portable_type_expr(&te, type_args, None, &dummy_span)
+                        {
+                            Ok(t) => self.resolve_ty(&t),
+                            Err(_) => return None,
+                        },
+                        None => Ty::Unit,
+                    };
+                    out.push((ctor_name.clone(), payload_ty, is_nullary));
+                }
+                Some(crate::compiler::exhaust::ExhaustTypeInfo::Adt(out))
+            }
+            TypeDef::Record(rec) => {
+                if (rec.is_opaque && rec.sealed) || rec.param_count != type_args.len() {
+                    return None;
+                }
+                let mut fields = BTreeMap::new();
+                for (fname, fte) in &rec.fields {
+                    let fty = match self
+                        .resolve_portable_type_expr(fte, type_args, None, &dummy_span)
+                    {
+                        Ok(t) => self.resolve_ty(&t),
+                        Err(_) => return None,
+                    };
+                    fields.insert(fname.clone(), fty);
+                }
+                Some(crate::compiler::exhaust::ExhaustTypeInfo::Record(fields))
+            }
+            _ => None,
         }
-        Some(out)
+    }
+
+    /// Resolves `ty` for Maranget exhaustiveness checking, projecting any
+    /// unbound `HasFields`-constrained type variable to an open structural
+    /// `Ty::Record` so polymorphic record matches stay exhaustively checked.
+    pub(super) fn resolve_ty_for_exhaust(&self, ty: &Ty) -> Ty {
+        let resolved = self.resolve_ty(ty);
+        if let Ty::Var(id) = resolved {
+            if let Some(rc) = self.record_constraint_of(id) {
+                let fields: BTreeMap<String, Ty> = rc
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.resolve_ty(v)))
+                    .collect();
+                return Ty::Record(FieldRow::from_fields(fields, Some(RowVarId(0))));
+            }
+        }
+        resolved
     }
 
 }

@@ -1,7 +1,7 @@
 use crate::{
     common::{
         Builtin,
-        EffectRow, EffectTag, FieldRow, Ty, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, Ty, VarKind,
     },
     compat::*,
 };
@@ -291,21 +291,17 @@ impl Unifier {
             | Builtin::BitShr => curried_fn(self, vec![Ty::Int, Ty::Int], Ty::Int, None),
             Builtin::BitNot => pure_fn(self, Ty::Int, Ty::Int),
             Builtin::RecordKeys => {
-                let row = self.fresh_field_row();
-                pure_fn(self, Ty::Record(row), Ty::List(Box::new(Ty::String)))
+                let rec = self.fresh_record_var(RecordConstraint::any());
+                pure_fn(self, rec, Ty::List(Box::new(Ty::String)))
             }
             Builtin::RecordHas => {
-                let row = self.fresh_field_row();
-                curried_fn(self, vec![Ty::String, Ty::Record(row)], Ty::Bool, None)
+                let rec = self.fresh_record_var(RecordConstraint::any());
+                curried_fn(self, vec![Ty::String, rec], Ty::Bool, None)
             }
             Builtin::RecordToMap => {
                 let v = self.fresh_ty_var(VarKind::Any);
-                let row_var = self.fresh_homogeneous_field_row_var(v.clone());
-                pure_fn(
-                    self,
-                    Ty::Record(FieldRow::Var(row_var)),
-                    Ty::Map(Box::new(Ty::String), Box::new(v)),
-                )
+                let rec = self.fresh_record_var(RecordConstraint::homogeneous(v.clone()));
+                pure_fn(self, rec, Ty::Map(Box::new(Ty::String), Box::new(v)))
             }
             Builtin::RatNew => {
                 let eff = EffectRow::Extend {
@@ -593,7 +589,7 @@ impl Unifier {
                 None,
             ),
             Builtin::GrammarParse => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
                 let mut s_fields = BTreeMap::new();
                 s_fields.insert("rule".to_string(), Ty::String);
                 s_fields.insert("text".to_string(), Ty::String);
@@ -616,138 +612,54 @@ impl Unifier {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                curried_fn(
-                    self,
-                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    opt,
-                    Some(eff),
-                )
+                curried_fn(self, vec![g_rec, Ty::String, Ty::String], opt, Some(eff))
             }
             Builtin::GrammarParseTree => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let node_ty = if self.scopes.type_defs.contains_key("Parse-Node") {
-                    Ty::Named("Parse-Node".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let node_ty = self.named_or_fresh("Parse-Node");
                 let opt = self.option_ty(node_ty);
                 let eff = EffectRow::Extend {
                     tag: EffectTag::condition(),
                     tail: Box::new(self.fresh_effect_row()),
                 };
-                curried_fn(
-                    self,
-                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    opt,
-                    Some(eff),
-                )
+                curried_fn(self, vec![g_rec, Ty::String, Ty::String], opt, Some(eff))
             }
             Builtin::GrammarParseResult => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let node_ty = if self.scopes.type_defs.contains_key("Parse-Node") {
-                    Ty::Named("Parse-Node".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
-                let mut err_fields = BTreeMap::new();
-                err_fields.insert("kind".to_string(), Ty::String);
-                err_fields.insert("offset".to_string(), Ty::Int);
-                err_fields.insert("line".to_string(), Ty::Int);
-                err_fields.insert("col".to_string(), Ty::Int);
-                err_fields.insert("rule".to_string(), Ty::String);
-                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
-                err_fields.insert("found".to_string(), Ty::String);
-                err_fields.insert("committed".to_string(), Ty::Bool);
-                err_fields.insert("message".to_string(), Ty::String);
-                let res = self.result_ty(node_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
-                curried_fn(
-                    self,
-                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    res,
-                    None,
-                )
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let node_ty = self.named_or_fresh("Parse-Node");
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(node_ty, err_ty);
+                curried_fn(self, vec![g_rec, Ty::String, Ty::String], res, None)
             }
             Builtin::GrammarParseSpans => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let span_ty = if self.scopes.type_defs.contains_key("Span-Node") {
-                    Ty::Named("Span-Node".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
-                let mut err_fields = BTreeMap::new();
-                err_fields.insert("kind".to_string(), Ty::String);
-                err_fields.insert("offset".to_string(), Ty::Int);
-                err_fields.insert("line".to_string(), Ty::Int);
-                err_fields.insert("col".to_string(), Ty::Int);
-                err_fields.insert("rule".to_string(), Ty::String);
-                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
-                err_fields.insert("found".to_string(), Ty::String);
-                err_fields.insert("committed".to_string(), Ty::Bool);
-                err_fields.insert("message".to_string(), Ty::String);
-                let res = self.result_ty(span_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
-                curried_fn(
-                    self,
-                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
-                    res,
-                    None,
-                )
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let span_ty = self.named_or_fresh("Span-Node");
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(span_ty, err_ty);
+                curried_fn(self, vec![g_rec, Ty::String, Ty::String], res, None)
             }
             Builtin::GrammarParseOpts => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let mut opt_fields = BTreeMap::new();
-                opt_fields.insert("max-depth".to_string(), Ty::Int);
-                opt_fields.insert("max-steps".to_string(), Ty::Int);
-                opt_fields.insert("max-bytes".to_string(), Ty::Int);
-                let opts_rec = Ty::Record(FieldRow::from_fields(opt_fields, None));
-                let node_ty = if self.scopes.type_defs.contains_key("Parse-Node") {
-                    Ty::Named("Parse-Node".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
-                let mut err_fields = BTreeMap::new();
-                err_fields.insert("kind".to_string(), Ty::String);
-                err_fields.insert("offset".to_string(), Ty::Int);
-                err_fields.insert("line".to_string(), Ty::Int);
-                err_fields.insert("col".to_string(), Ty::Int);
-                err_fields.insert("rule".to_string(), Ty::String);
-                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
-                err_fields.insert("found".to_string(), Ty::String);
-                err_fields.insert("committed".to_string(), Ty::Bool);
-                err_fields.insert("message".to_string(), Ty::String);
-                let res = self.result_ty(node_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let opts_rec = self.grammar_opts_ty();
+                let node_ty = self.named_or_fresh("Parse-Node");
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(node_ty, err_ty);
                 curried_fn(
                     self,
-                    vec![opts_rec, Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    vec![opts_rec, g_rec, Ty::String, Ty::String],
                     res,
                     None,
                 )
             }
             Builtin::GrammarParseSpansOpts => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
-                let mut opt_fields = BTreeMap::new();
-                opt_fields.insert("max-depth".to_string(), Ty::Int);
-                opt_fields.insert("max-steps".to_string(), Ty::Int);
-                opt_fields.insert("max-bytes".to_string(), Ty::Int);
-                let opts_rec = Ty::Record(FieldRow::from_fields(opt_fields, None));
-                let span_ty = if self.scopes.type_defs.contains_key("Span-Node") {
-                    Ty::Named("Span-Node".to_string(), Vec::new())
-                } else {
-                    self.fresh_ty_var(VarKind::Any)
-                };
-                let mut err_fields = BTreeMap::new();
-                err_fields.insert("kind".to_string(), Ty::String);
-                err_fields.insert("offset".to_string(), Ty::Int);
-                err_fields.insert("line".to_string(), Ty::Int);
-                err_fields.insert("col".to_string(), Ty::Int);
-                err_fields.insert("rule".to_string(), Ty::String);
-                err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
-                err_fields.insert("found".to_string(), Ty::String);
-                err_fields.insert("committed".to_string(), Ty::Bool);
-                err_fields.insert("message".to_string(), Ty::String);
-                let res = self.result_ty(span_ty, Ty::Record(FieldRow::from_fields(err_fields, None)));
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
+                let opts_rec = self.grammar_opts_ty();
+                let span_ty = self.named_or_fresh("Span-Node");
+                let err_ty = self.parse_error_ty();
+                let res = self.result_ty(span_ty, err_ty);
                 curried_fn(
                     self,
-                    vec![opts_rec, Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    vec![opts_rec, g_rec, Ty::String, Ty::String],
                     res,
                     None,
                 )
@@ -755,13 +667,13 @@ impl Unifier {
             Builtin::RecordMerge => {
                 // Unreachable when reached via `infer` (blocked at `Base::Builtin(RecordMerge)`);
                 // handled directly in `infer_call` with Leijen Scoped Labels row merging.
-                let r1 = self.fresh_field_row();
-                let r2 = self.fresh_field_row();
+                let r1 = self.fresh_record_var(RecordConstraint::any());
+                let r2 = self.fresh_record_var(RecordConstraint::any());
                 let ro = self.fresh_field_row();
-                curried_fn(self, vec![Ty::Record(r1), Ty::Record(r2)], Ty::Record(ro), None)
+                curried_fn(self, vec![r1, r2], Ty::Record(ro), None)
             }
             Builtin::GrammarTrace => {
-                let g_row = self.fresh_homogeneous_field_row_var(Ty::Regex);
+                let g_rec = self.fresh_record_var(RecordConstraint::homogeneous(Ty::Regex));
                 let mut s_fields = BTreeMap::new();
                 s_fields.insert("rule".to_string(), Ty::String);
                 s_fields.insert("text".to_string(), Ty::String);
@@ -798,7 +710,7 @@ impl Unifier {
                 };
                 curried_fn(
                     self,
-                    vec![Ty::Record(FieldRow::Var(g_row)), Ty::String, Ty::String],
+                    vec![g_rec, Ty::String, Ty::String],
                     Ty::Tuple(vec![opt, Ty::List(Box::new(ev_rec))]),
                     Some(eff),
                 )
@@ -865,5 +777,56 @@ impl Unifier {
             let tail = Some(self.fresh_field_row_var());
             Ty::Variant(FieldRow::from_fields(fields, tail))
         }
+    }
+
+    fn named_or_fresh(&mut self, name: &str) -> Ty {
+        if let Some(def) = self
+            .scopes
+            .type_defs
+            .get(name)
+            .or_else(|| self.scopes.canonical_type_defs.get(name))
+        {
+            Ty::Named(def.qualified_name().to_string(), Vec::new())
+        } else {
+            self.fresh_ty_var(VarKind::Any)
+        }
+    }
+
+    fn parse_error_ty(&self) -> Ty {
+        if let Some(def) = self
+            .scopes
+            .type_defs
+            .get("Parse-Error")
+            .or_else(|| self.scopes.canonical_type_defs.get("Parse-Error"))
+        {
+            return Ty::Named(def.qualified_name().to_string(), Vec::new());
+        }
+        let mut err_fields = BTreeMap::new();
+        err_fields.insert("kind".to_string(), Ty::String);
+        err_fields.insert("offset".to_string(), Ty::Int);
+        err_fields.insert("line".to_string(), Ty::Int);
+        err_fields.insert("col".to_string(), Ty::Int);
+        err_fields.insert("rule".to_string(), Ty::String);
+        err_fields.insert("expected".to_string(), Ty::List(Box::new(Ty::String)));
+        err_fields.insert("found".to_string(), Ty::String);
+        err_fields.insert("committed".to_string(), Ty::Bool);
+        err_fields.insert("message".to_string(), Ty::String);
+        Ty::Record(FieldRow::from_fields(err_fields, None))
+    }
+
+    fn grammar_opts_ty(&self) -> Ty {
+        if let Some(def) = self
+            .scopes
+            .type_defs
+            .get("Grammar-Opts")
+            .or_else(|| self.scopes.canonical_type_defs.get("Grammar-Opts"))
+        {
+            return Ty::Named(def.qualified_name().to_string(), Vec::new());
+        }
+        let mut opt_fields = BTreeMap::new();
+        opt_fields.insert("max-depth".to_string(), Ty::Int);
+        opt_fields.insert("max-steps".to_string(), Ty::Int);
+        opt_fields.insert("max-bytes".to_string(), Ty::Int);
+        Ty::Record(FieldRow::from_fields(opt_fields, None))
     }
 }

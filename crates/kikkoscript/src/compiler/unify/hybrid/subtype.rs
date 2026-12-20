@@ -285,6 +285,31 @@ impl Unifier {
                     Ok(a.clone())
                 }
             }
+            (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                if self.named_types_match(&n1, &n2) && a1.len() == a2.len() =>
+            {
+                let variances = self.adt_param_variances(&n1);
+                if variances.len() == a1.len() {
+                    let mut out = Vec::with_capacity(a1.len());
+                    for ((x, y), var) in a1.iter().zip(a2.iter()).zip(variances) {
+                        match var {
+                            Variance::Covariant => {
+                                out.push(self.join_effect_types_inner(x, y, span, depth + 1)?);
+                            }
+                            Variance::Bivariant
+                            | Variance::Contravariant
+                            | Variance::Invariant => {
+                                self.unify(x, y, span)?;
+                                out.push(x.clone());
+                            }
+                        }
+                    }
+                    Ok(Ty::Named(n1, out))
+                } else {
+                    self.unify(&Ty::Named(n1.clone(), a1.clone()), &Ty::Named(n2, a2), span)?;
+                    Ok(Ty::Named(n1, a1))
+                }
+            }
             (pa, pb) => {
                 self.unify(&pa, &pb, span)?;
                 Ok(pa)
@@ -335,6 +360,22 @@ impl Unifier {
                         Ty::Record(r)
                     }
                 }
+                Ty::Named(name, args) => {
+                    let variances = u.adt_param_variances(&name);
+                    if variances.len() == args.len() {
+                        let mapped = args
+                            .into_iter()
+                            .zip(variances)
+                            .map(|(a, var)| match var {
+                                Variance::Covariant => walk(u, &a, depth + 1),
+                                _ => a,
+                            })
+                            .collect();
+                        Ty::Named(name, mapped)
+                    } else {
+                        Ty::Named(name, args)
+                    }
+                }
                 other => other,
             }
         }
@@ -352,6 +393,9 @@ impl Unifier {
             (Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)), TypePred::Keyword) => true,
             (Ty::List(_), TypePred::List) => true,
             (Ty::Record(_), TypePred::Record) => true,
+            (Ty::Named(n, _), TypePred::Record) => {
+                matches!(self.lookup_canonical_type_def(&n), Some(TypeDef::Record(_)))
+            }
             (Ty::Map(_, _), TypePred::Map) => true,
             (Ty::Set(_), TypePred::Set) => true,
             (Ty::Bytes, TypePred::Bytes) => true,
@@ -847,6 +891,161 @@ impl Unifier {
                 }
                 Ok(())
             }
+            (Ty::Named(n, args), Ty::Record(r2)) => {
+                let (f2, t2) = self.flatten_field_row(&r2);
+                if t2.is_some() {
+                    if let Some((f1, is_sealed)) =
+                        self.resolve_named_record_fields(&n, &args, span)?
+                    {
+                        if is_sealed {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot access fields of sealed opaque record `{}` outside its defining module",
+                                    self.resolve_ty(&Ty::Named(n, args))
+                                ),
+                                span,
+                            ));
+                        }
+                        for (k, exp_ty) in &f2 {
+                            match f1.get(k) {
+                                Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
+                                None => {
+                                    let resolved_fields: BTreeMap<String, Ty> = f1
+                                        .iter()
+                                        .map(|(fk, fv)| (fk.clone(), self.resolve_ty(fv)))
+                                        .collect();
+                                    let shape =
+                                        Ty::Record(FieldRow::from_fields(resolved_fields, None));
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Record `{}` ({}) is missing required field `{}`",
+                                            self.resolve_ty(&Ty::Named(n, args)),
+                                            shape,
+                                            k
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
+                    return self.check_subtype(&unsealed, &Ty::Record(r2), span);
+                }
+                self.unify(&Ty::Named(n, args), &Ty::Record(r2), span)
+            }
+            (lhs @ (Ty::Named(_, _) | Ty::Record(_)), Ty::Var(v))
+                if self.record_constraint_of(v).is_some() =>
+            {
+                let rc = self.record_constraint_of(v).cloned().unwrap();
+                let rc_bidir = rc
+                    .fields
+                    .values()
+                    .any(|t| self.ty_needs_bidirectional(t))
+                    || rc
+                        .homogeneous
+                        .as_ref()
+                        .is_some_and(|h| self.ty_needs_bidirectional(h));
+                if !rc_bidir && !self.ty_needs_bidirectional(&lhs) {
+                    return self.unify(&lhs, &Ty::Var(v), span);
+                }
+                let var_level = match self.arena.ty_vars[v.0] {
+                    crate::compiler::unify::TyVarState::Unbound { level, .. } => level,
+                    _ => 0,
+                };
+                self.occurs_and_adjust_ty(v, var_level, &lhs, span)?;
+                match &lhs {
+                    Ty::Named(n, args) => {
+                        if let Some((f1, is_sealed)) =
+                            self.resolve_named_record_fields(n, args, span)?
+                        {
+                            if is_sealed {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Cannot access fields of sealed opaque record `{}` outside its defining module",
+                                        self.resolve_ty(&lhs)
+                                    ),
+                                    span,
+                                ));
+                            }
+                            self.set_ty_var(
+                                v,
+                                crate::compiler::unify::TyVarState::Link(lhs.clone()),
+                            );
+                            for (k, exp_ty) in &rc.fields {
+                                match f1.get(k) {
+                                    Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
+                                    None => {
+                                        return Err(Syntax::error(
+                                            &format!(
+                                                "Record `{}` is missing required field `{}`",
+                                                self.resolve_ty(&lhs),
+                                                k
+                                            ),
+                                            span,
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(ref hom) = rc.homogeneous {
+                                for act_ty in f1.values() {
+                                    self.check_subtype(act_ty, hom, span)?;
+                                }
+                            }
+                            return Ok(());
+                        }
+                        self.unify(&lhs, &Ty::Var(v), span)
+                    }
+                    Ty::Record(r1) => {
+                        let (f1, t1) = self.flatten_field_row(r1);
+                        self.set_ty_var(
+                            v,
+                            crate::compiler::unify::TyVarState::Link(lhs.clone()),
+                        );
+                        for (k, exp_ty) in &rc.fields {
+                            match f1.get(k) {
+                                Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
+                                None => {
+                                    if let Some(t1_rv) = t1 {
+                                        let tail_req = FieldRow::Extend {
+                                            label: k.clone(),
+                                            ty: Box::new(exp_ty.clone()),
+                                            tail: Box::new(self.fresh_field_row()),
+                                        };
+                                        self.unify_field_row(
+                                            &FieldRow::Var(t1_rv),
+                                            &tail_req,
+                                            false,
+                                            span,
+                                        )?;
+                                    } else {
+                                        return Err(Syntax::error(
+                                            &format!(
+                                                "Record `{}` is missing required field `{}`",
+                                                self.resolve_ty(&lhs),
+                                                k
+                                            ),
+                                            span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref hom) = rc.homogeneous {
+                            for act_ty in f1.values() {
+                                self.check_subtype(act_ty, hom, span)?;
+                            }
+                            if let Some(t1_rv) = t1 {
+                                self.attach_homogeneous(t1_rv, hom.clone(), span)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => unreachable!(),
+                }
+            }
             (Ty::Named(n, args), rhs) => {
                 if let Some(unsealed) = self.unseal_opaque_alias_ty(&n, &args) {
                     return self.check_subtype(&unsealed, &rhs, span);
@@ -874,7 +1073,7 @@ impl Unifier {
     ///
     /// Prevents the textbook soundness hole where `type Sink a = | Sink (a -> Int)`
     /// would falsely treat `Sink Int` as a subtype of `Sink (Int | String)`.
-    fn adt_param_variances(&self, adt_name: &str) -> Vec<Variance> {
+    pub(in crate::compiler::unify) fn adt_param_variances(&self, adt_name: &str) -> Vec<Variance> {
         let target_key = self
             .lookup_canonical_type_def(adt_name)
             .map(|d| d.qualified_name().to_string())
@@ -897,7 +1096,7 @@ impl Unifier {
                 } => {
                     table.insert(qname.clone(), vec![Variance::Bivariant; *param_count]);
                 }
-                TypeDef::Record(rec) if rec.is_opaque => {
+                TypeDef::Record(rec) => {
                     table.insert(qname.clone(), vec![Variance::Bivariant; rec.param_count]);
                 }
                 _ => {}
@@ -953,7 +1152,7 @@ impl Unifier {
                         );
                         v
                     }
-                    TypeDef::Record(rec) if rec.is_opaque => {
+                    TypeDef::Record(rec) => {
                         let mut v = vec![Variance::Bivariant; rec.param_count];
                         for (_, fte) in &rec.fields {
                             self.collect_portable_type_expr_variance(
@@ -1073,7 +1272,7 @@ impl Unifier {
                         }
                     }
                 }
-                Some(TypeDef::Record(rec)) if rec.is_opaque => {
+                Some(TypeDef::Record(rec)) => {
                     if let Some(vars) = table.get(&rec.qualified_name) {
                         for (arg, &v) in args.iter().zip(vars.iter()) {
                             let composed = Variance::compose(polarity, v);
@@ -1086,30 +1285,6 @@ impl Unifier {
                                     depth + 1,
                                 );
                             }
-                        }
-                    }
-                }
-                Some(TypeDef::Record(rec)) => {
-                    let mut rec_vars = vec![Variance::Bivariant; rec.param_count];
-                    for (_, fte) in &rec.fields {
-                        self.collect_portable_type_expr_variance(
-                            fte,
-                            Variance::Covariant,
-                            table,
-                            &mut rec_vars,
-                            depth + 1,
-                        );
-                    }
-                    for (arg, v) in args.iter().zip(rec_vars) {
-                        let composed = Variance::compose(polarity, v);
-                        if composed != Variance::Bivariant {
-                            self.collect_portable_type_expr_variance(
-                                arg,
-                                composed,
-                                table,
-                                out,
-                                depth + 1,
-                            );
                         }
                     }
                 }

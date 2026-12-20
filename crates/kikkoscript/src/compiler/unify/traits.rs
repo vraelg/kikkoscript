@@ -8,7 +8,8 @@
 use crate::{
     common::{
         Span, Spanned,
-        EffectRow, EffectTag, FieldRow, RowVarId, Scheme, TraitBound, Ty, TyVarId, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, TraitBound, Ty,
+        TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -817,7 +818,14 @@ impl Unifier {
                     contains_forbidden_impl_type(&arg.item)
                         || contains_forbidden_impl_type(&ret.item)
                 }
-                TypeExpr::Constrained { ty, .. } => contains_forbidden_impl_type(&ty.item),
+                TypeExpr::Constrained { has_fields, ty, .. } => {
+                    contains_forbidden_impl_type(&ty.item)
+                        || has_fields.iter().any(|hf| {
+                            hf.fields
+                                .iter()
+                                .any(|(_, v)| contains_forbidden_impl_type(&v.item))
+                        })
+                }
                 _ => false,
             }
         }
@@ -1014,7 +1022,10 @@ impl Unifier {
                 eff_scope.insert(ev_sym, rv);
             }
         }
+        let prev_open_as_row = self.limits.resolve_open_record_as_row;
+        self.limits.resolve_open_record_as_row = true;
         let target_template_raw = self.resolve_type_expr(&decl.target);
+        self.limits.resolve_open_record_as_row = prev_open_as_row;
         self.pop_ann_scope();
         let target_template =
             self.normalize_template_ty(&target_template_raw?, param_syms.len(), &tmpl_eff_rv_to_idx);
@@ -1022,7 +1033,7 @@ impl Unifier {
         // Static coherence check: reject duplicate or overlapping impls in scope.
         for existing in &self.traits.impl_defs {
             if existing.trait_name == trait_def.name
-                && impl_targets_overlap(
+                && self.impl_targets_overlap(
                     &existing.target_template,
                     existing.param_count,
                     &target_template,
@@ -1074,7 +1085,10 @@ impl Unifier {
                 eff_scope.insert(ev_sym, bound_rv);
             }
         }
+        let prev_open_as_row = self.limits.resolve_open_record_as_row;
+        self.limits.resolve_open_record_as_row = true;
         let skolem_target_res = self.resolve_type_expr(&decl.target);
+        self.limits.resolve_open_record_as_row = prev_open_as_row;
         self.pop_ann_scope();
         let skolem_target_raw = self.resolve_ty(&skolem_target_res?);
         let skolem_target = match skolem_target_raw {
@@ -2169,6 +2183,7 @@ impl Unifier {
                 }
             }
         }
+        self.instantiate_record_constraints(scheme, &ty_subst, &row_subst, &mut budget, span)?;
         let inst_ty = self
             .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
             .map_err(|()| {
@@ -2240,14 +2255,20 @@ impl Unifier {
     }
 
     /// Resolves a potentially constrained surface type annotation
-    /// (`Describe a => a -> String` or `Render a can e => [a] -> [String] can e`),
-    /// returning the resolved `Ty` plus any explicit [`TraitBound`]s in order.
+    /// (`Describe a => a -> String`, `r has { val :: a } => r -> r`,
+    /// or `Render a can e => [a] -> [String] can e`), returning the resolved
+    /// `Ty`, any explicit [`TraitBound`]s in order, and any `TyVarId`s explicitly
+    /// named on the LHS of `r has { ... }` constraints.
     pub(super) fn resolve_maybe_constrained_type(
         &mut self,
         te: &Spanned<TypeExpr>,
-    ) -> Result<(Ty, Vec<TraitBound>), Syntax> {
+    ) -> Result<(Ty, Vec<TraitBound>, Vec<TyVarId>), Syntax> {
         match &te.item {
-            TypeExpr::Constrained { constraints, ty } => {
+            TypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
                 let mut bounds = Vec::with_capacity(constraints.len());
                 for c in constraints {
                     let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
@@ -2328,59 +2349,163 @@ impl Unifier {
                         eff_var,
                     });
                 }
-                let inner_ty = self.resolve_type_expr(ty)?;
-                Ok((inner_ty, bounds))
+                let mut explicit_has_vars = Vec::with_capacity(has_fields.len());
+                for hf in has_fields {
+                    let var_ty = self.resolve_type_expr(&Spanned::new(
+                        TypeExpr::Var(hf.var),
+                        hf.span.clone(),
+                    ))?;
+                    let Ty::Var(v_id) = self.prune_ty(&var_ty) else {
+                        return Err(Syntax::error(
+                            "Record field constraint target must be a type variable",
+                            &hf.span,
+                        ));
+                    };
+                    let mut fields = BTreeMap::new();
+                    for (fname, fte) in &hf.fields {
+                        let fty = self.resolve_type_expr(fte)?;
+                        fields.insert(fname.clone(), fty);
+                    }
+                    self.attach_record_constraint(
+                        &Ty::Var(v_id),
+                        RecordConstraint::from_fields(fields),
+                        &hf.span,
+                    )?;
+                    if !explicit_has_vars.contains(&v_id) {
+                        explicit_has_vars.push(v_id);
+                    }
+                }
+                let (inner_ty, inner_bounds, inner_has) = self.resolve_maybe_constrained_type(ty)?;
+                bounds.extend(inner_bounds);
+                for v in inner_has {
+                    if !explicit_has_vars.contains(&v) {
+                        explicit_has_vars.push(v);
+                    }
+                }
+                Ok((inner_ty, bounds, explicit_has_vars))
             }
-            _ => Ok((self.resolve_type_expr(te)?, Vec::new())),
+            _ => Ok((self.resolve_type_expr(te)?, Vec::new(), Vec::new())),
         }
     }
 
     pub(super) fn ty_mentions_var(&self, ty: &Ty, target: TyVarId) -> bool {
-        match self.prune_ty(ty) {
-            Ty::Var(id) => id == target,
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                xs.iter().any(|x| self.ty_mentions_var(x, target))
-            }
-            Ty::Neg(inner) => self.ty_mentions_var(&inner, target),
-            Ty::List(e) | Ty::Set(e) => self.ty_mentions_var(&e, target),
-            Ty::Map(k, v) => self.ty_mentions_var(&k, target) || self.ty_mentions_var(&v, target),
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_mentions_var(&arg, target) || self.ty_mentions_var(&ret, target)
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let (fields, _) = self.flatten_field_row(&row);
-                fields.values().any(|v| self.ty_mentions_var(v, target))
-            }
-            Ty::Named(_, args) => args.iter().any(|a| self.ty_mentions_var(a, target)),
-            _ => false,
-        }
+        let mut visited = HashSet::new();
+        self.ty_mentions_var_inner(ty, target, &mut visited)
     }
 
-    pub(super) fn ty_mentions_any_var_in_set(&self, ty: &Ty, set: &HashSet<TyVarId>) -> bool {
+    fn ty_mentions_var_inner(
+        &self,
+        ty: &Ty,
+        target: TyVarId,
+        visited: &mut HashSet<TyVarId>,
+    ) -> bool {
         match self.prune_ty(ty) {
-            Ty::Var(id) => set.contains(&id),
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                xs.iter().any(|x| self.ty_mentions_any_var_in_set(x, set))
+            Ty::Var(id) => {
+                if id == target {
+                    return true;
+                }
+                if !visited.insert(id) {
+                    return false;
+                }
+                if let Some(rc) = self.record_constraint_of(id) {
+                    if rc
+                        .fields
+                        .values()
+                        .any(|v| self.ty_mentions_var_inner(v, target, visited))
+                    {
+                        return true;
+                    }
+                    if let Some(ref hom) = rc.homogeneous {
+                        if self.ty_mentions_var_inner(hom, target, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
             }
-            Ty::Neg(inner) => self.ty_mentions_any_var_in_set(&inner, set),
-            Ty::List(e) | Ty::Set(e) => self.ty_mentions_any_var_in_set(&e, set),
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => xs
+                .iter()
+                .any(|x| self.ty_mentions_var_inner(x, target, visited)),
+            Ty::Neg(inner) => self.ty_mentions_var_inner(&inner, target, visited),
+            Ty::List(e) | Ty::Set(e) => self.ty_mentions_var_inner(&e, target, visited),
             Ty::Map(k, v) => {
-                self.ty_mentions_any_var_in_set(&k, set)
-                    || self.ty_mentions_any_var_in_set(&v, set)
+                self.ty_mentions_var_inner(&k, target, visited)
+                    || self.ty_mentions_var_inner(&v, target, visited)
             }
             Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_mentions_any_var_in_set(&arg, set)
-                    || self.ty_mentions_any_var_in_set(&ret, set)
+                self.ty_mentions_var_inner(&arg, target, visited)
+                    || self.ty_mentions_var_inner(&ret, target, visited)
             }
             Ty::Record(row) | Ty::Variant(row) => {
                 let (fields, _) = self.flatten_field_row(&row);
                 fields
                     .values()
-                    .any(|v| self.ty_mentions_any_var_in_set(v, set))
+                    .any(|v| self.ty_mentions_var_inner(v, target, visited))
             }
             Ty::Named(_, args) => args
                 .iter()
-                .any(|a| self.ty_mentions_any_var_in_set(a, set)),
+                .any(|a| self.ty_mentions_var_inner(a, target, visited)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn ty_mentions_any_var_in_set(&self, ty: &Ty, set: &HashSet<TyVarId>) -> bool {
+        let mut visited = HashSet::new();
+        self.ty_mentions_any_var_in_set_inner(ty, set, &mut visited)
+    }
+
+    fn ty_mentions_any_var_in_set_inner(
+        &self,
+        ty: &Ty,
+        set: &HashSet<TyVarId>,
+        visited: &mut HashSet<TyVarId>,
+    ) -> bool {
+        match self.prune_ty(ty) {
+            Ty::Var(id) => {
+                if set.contains(&id) {
+                    return true;
+                }
+                if !visited.insert(id) {
+                    return false;
+                }
+                if let Some(rc) = self.record_constraint_of(id) {
+                    if rc
+                        .fields
+                        .values()
+                        .any(|v| self.ty_mentions_any_var_in_set_inner(v, set, visited))
+                    {
+                        return true;
+                    }
+                    if let Some(ref hom) = rc.homogeneous {
+                        if self.ty_mentions_any_var_in_set_inner(hom, set, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => xs
+                .iter()
+                .any(|x| self.ty_mentions_any_var_in_set_inner(x, set, visited)),
+            Ty::Neg(inner) => self.ty_mentions_any_var_in_set_inner(&inner, set, visited),
+            Ty::List(e) | Ty::Set(e) => self.ty_mentions_any_var_in_set_inner(&e, set, visited),
+            Ty::Map(k, v) => {
+                self.ty_mentions_any_var_in_set_inner(&k, set, visited)
+                    || self.ty_mentions_any_var_in_set_inner(&v, set, visited)
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_mentions_any_var_in_set_inner(&arg, set, visited)
+                    || self.ty_mentions_any_var_in_set_inner(&ret, set, visited)
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let (fields, _) = self.flatten_field_row(&row);
+                fields
+                    .values()
+                    .any(|v| self.ty_mentions_any_var_in_set_inner(v, set, visited))
+            }
+            Ty::Named(_, args) => args
+                .iter()
+                .any(|a| self.ty_mentions_any_var_in_set_inner(a, set, visited)),
             _ => false,
         }
     }
@@ -2534,7 +2659,17 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
                 collect_type_expr_vars(&a.item, out);
             }
         }
-        TypeExpr::Constrained { ty, .. } => collect_type_expr_vars(&ty.item, out),
+        TypeExpr::Constrained { has_fields, ty, .. } => {
+            for hf in has_fields {
+                if !out.contains(&hf.var) {
+                    out.push(hf.var);
+                }
+                for (_, f) in &hf.fields {
+                    collect_type_expr_vars(&f.item, out);
+                }
+            }
+            collect_type_expr_vars(&ty.item, out);
+        }
         TypeExpr::Unit
         | TypeExpr::Int
         | TypeExpr::Float
@@ -2618,6 +2753,140 @@ impl Unifier {
     /// Matches a concrete (resolved) target type against a polymorphic `impl`
     /// template whose bound parameters use `Ty::Var(TyVarId(0..param_count))` (and
     /// whose bound effect-row parameters use `EffectRow::Var(RowVarId(0..eff_param_count))`).
+    pub(super) fn resolve_portable_ty_pure(
+        &self,
+        pte: &PortableTypeExpr,
+        param_tys: &[Ty],
+        depth: usize,
+    ) -> Option<Ty> {
+        if depth > 24 {
+            return None;
+        }
+        match pte {
+            PortableTypeExpr::Unit => Some(Ty::Unit),
+            PortableTypeExpr::Int => Some(Ty::Int),
+            PortableTypeExpr::Float => Some(Ty::Float),
+            PortableTypeExpr::Bool => Some(Ty::Bool),
+            PortableTypeExpr::String => Some(Ty::String),
+            PortableTypeExpr::Never => Some(Ty::Never),
+            PortableTypeExpr::LitBool(b) => Some(Ty::singleton_bool(*b)),
+            PortableTypeExpr::LitInt(n) => Some(Ty::singleton_int(*n)),
+            PortableTypeExpr::LitString(s) => Some(Ty::singleton_str(s.clone())),
+            PortableTypeExpr::LitKeyword(k) => Some(Ty::singleton_keyword(k.clone())),
+            PortableTypeExpr::Neg(inner) => {
+                Some(Ty::neg(self.resolve_portable_ty_pure(inner, param_tys, depth + 1)?))
+            }
+            PortableTypeExpr::Var(idx) => param_tys.get(*idx as usize).cloned(),
+            PortableTypeExpr::Wildcard => None,
+            PortableTypeExpr::Tuple(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.resolve_portable_ty_pure(x, param_tys, depth + 1)?);
+                }
+                Some(Ty::Tuple(out))
+            }
+            PortableTypeExpr::List(inner) => Some(Ty::List(Box::new(
+                self.resolve_portable_ty_pure(inner, param_tys, depth + 1)?,
+            ))),
+            PortableTypeExpr::Record { fields, open } => {
+                if *open {
+                    return None;
+                }
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.resolve_portable_ty_pure(v, param_tys, depth + 1)?);
+                }
+                Some(Ty::Record(FieldRow::from_fields(map, None)))
+            }
+            PortableTypeExpr::Named(name, args)
+                if crate::common::builtin_type_arity(name).is_some() =>
+            {
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_portable_ty_pure(a, param_tys, depth + 1)?);
+                }
+                crate::common::builtin_type_from_name(name, resolved)
+            }
+            PortableTypeExpr::Named(name, args) => {
+                let def = self
+                    .scopes
+                    .canonical_type_defs
+                    .get(name)
+                    .or_else(|| self.scopes.type_defs.get(name))?;
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_portable_ty_pure(a, param_tys, depth + 1)?);
+                }
+                match def {
+                    super::TypeDef::Adt(adt) if adt.param_count == resolved.len() => {
+                        Some(Ty::Named(adt.qualified_name.clone(), resolved))
+                    }
+                    super::TypeDef::Record(rec) if rec.param_count == resolved.len() => {
+                        Some(Ty::Named(rec.qualified_name.clone(), resolved))
+                    }
+                    super::TypeDef::Alias {
+                        qualified_name,
+                        param_count,
+                        target,
+                        is_opaque,
+                        ..
+                    } if *param_count == resolved.len() => {
+                        if *is_opaque {
+                            Some(Ty::Named(qualified_name.clone(), resolved))
+                        } else {
+                            self.resolve_portable_ty_pure(target, &resolved, depth + 1)
+                        }
+                    }
+                    super::TypeDef::Contract {
+                        qualified_name,
+                        param_count,
+                        base,
+                        is_opaque,
+                        ..
+                    } if *param_count == resolved.len() => {
+                        if *is_opaque {
+                            Some(Ty::Named(qualified_name.clone(), resolved))
+                        } else {
+                            self.resolve_portable_ty_pure(base, &resolved, depth + 1)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            PortableTypeExpr::Union(ms) => {
+                let mut out = Vec::with_capacity(ms.len());
+                for m in ms {
+                    out.push(self.resolve_portable_ty_pure(m, param_tys, depth + 1)?);
+                }
+                Some(Ty::union(out))
+            }
+            PortableTypeExpr::Intersection(ms) => {
+                let mut out = Vec::with_capacity(ms.len());
+                for m in ms {
+                    out.push(self.resolve_portable_ty_pure(m, param_tys, depth + 1)?);
+                }
+                Some(Ty::intersection(out))
+            }
+            PortableTypeExpr::Constrained { ty, .. } => {
+                self.resolve_portable_ty_pure(ty, param_tys, depth + 1)
+            }
+            PortableTypeExpr::Function { .. } => None,
+        }
+    }
+
+    /// Checks whether two `impl` target templates overlap (for coherence),
+    /// including open structural record templates `{ field :: T, .. }` vs
+    /// matching unsealed nominal `record`s.
+    pub(super) fn impl_targets_overlap(
+        &self,
+        a: &Ty,
+        a_params: usize,
+        b: &Ty,
+        b_params: usize,
+    ) -> bool {
+        impl_targets_overlap_with(self, a, a_params, b, b_params)
+    }
+
     pub(super) fn match_impl_target(
         &self,
         template: &Ty,
@@ -2676,6 +2945,30 @@ impl Unifier {
                     a1.iter()
                         .zip(a2.iter())
                         .all(|(x, y)| go(u, x, y, bindings, eff_bindings))
+                }
+                (Ty::Record(r1), Ty::Named(n2, a2)) => {
+                    let (f1, t1) = r1.flatten();
+                    if t1.is_none() {
+                        return false;
+                    }
+                    let Some(super::TypeDef::Record(rdef)) = u.lookup_canonical_type_def(n2) else {
+                        return false;
+                    };
+                    if (rdef.is_opaque && rdef.sealed) || rdef.param_count != a2.len() {
+                        return false;
+                    }
+                    for (k, v1) in &f1 {
+                        let Some((_, fte)) = rdef.fields.iter().find(|(fk, _)| fk == k) else {
+                            return false;
+                        };
+                        let Some(v2) = u.resolve_portable_ty_pure(fte, a2, 0) else {
+                            return false;
+                        };
+                        if !go(u, v1, &v2, bindings, eff_bindings) {
+                            return false;
+                        }
+                    }
+                    true
                 }
                 (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
                     let (f1, t1) = r1.flatten();
@@ -2951,6 +3244,30 @@ impl Unifier {
                     tys_compat_approx(u, a1, a2, depth + 1)
                         && tys_compat_approx(u, r1, r2, depth + 1)
                 }
+                (Ty::Record(r1), Ty::Named(n2, a2)) | (Ty::Named(n2, a2), Ty::Record(r1)) => {
+                    let (f1, t1) = r1.flatten();
+                    if t1.is_none() {
+                        return false;
+                    }
+                    let Some(super::TypeDef::Record(rdef)) = u.lookup_canonical_type_def(n2) else {
+                        return false;
+                    };
+                    if (rdef.is_opaque && rdef.sealed) || rdef.param_count != a2.len() {
+                        return false;
+                    }
+                    for (k, v1) in &f1 {
+                        let Some((_, fte)) = rdef.fields.iter().find(|(fk, _)| fk == k) else {
+                            return false;
+                        };
+                        let Some(v2) = u.resolve_portable_ty_pure(fte, a2, 0) else {
+                            return false;
+                        };
+                        if !tys_compat_approx(u, v1, &v2, depth + 1) {
+                            return false;
+                        }
+                    }
+                    true
+                }
                 (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
                     let (f1, t1) = r1.flatten();
                     let (f2, t2) = r2.flatten();
@@ -3028,6 +3345,30 @@ impl Unifier {
                 ) => {
                     compat_with_vars(u, a1, a2, param_count, bindings)
                         && compat_with_vars(u, r1, r2, param_count, bindings)
+                }
+                (Ty::Record(r1), Ty::Named(n2, a2)) => {
+                    let (f1, t1) = r1.flatten();
+                    if t1.is_none() {
+                        return false;
+                    }
+                    let Some(super::TypeDef::Record(rdef)) = u.lookup_canonical_type_def(n2) else {
+                        return false;
+                    };
+                    if (rdef.is_opaque && rdef.sealed) || rdef.param_count != a2.len() {
+                        return false;
+                    }
+                    for (k, v1) in &f1 {
+                        let Some((_, fte)) = rdef.fields.iter().find(|(fk, _)| fk == k) else {
+                            return false;
+                        };
+                        let Some(v2) = u.resolve_portable_ty_pure(fte, a2, 0) else {
+                            return false;
+                        };
+                        if !compat_with_vars(u, v1, &v2, param_count, bindings) {
+                            return false;
+                        }
+                    }
+                    true
                 }
                 (Ty::Record(r1), Ty::Record(r2)) | (Ty::Variant(r1), Ty::Variant(r2)) => {
                     let (f1, t1) = r1.flatten();
@@ -3289,7 +3630,13 @@ impl Unifier {
 /// Coherence overlap check: returns `true` if there exists ANY substitution of
 /// `a`'s parameters (`0..a_params`) and `b`'s parameters (`0..b_params`) that
 /// makes `a` and `b` equal (e.g. `Int` & `Int`, `[a]` & `[Int]`, `Tree a` & `Tree b`).
-pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: usize) -> bool {
+fn impl_targets_overlap_with(
+    u: &Unifier,
+    a: &Ty,
+    a_params: usize,
+    b: &Ty,
+    b_params: usize,
+) -> bool {
     let total = a_params + b_params;
     let mut subst: Vec<Option<Ty>> = vec![None; total];
 
@@ -3390,7 +3737,13 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
         }
     }
 
-    fn unify_unordered_set(xs: &[Ty], ys: &[Ty], is_union: bool, subst: &mut [Option<Ty>]) -> bool {
+    fn unify_unordered_set(
+        u: &Unifier,
+        xs: &[Ty],
+        ys: &[Ty],
+        is_union: bool,
+        subst: &mut [Option<Ty>],
+    ) -> bool {
         let mut flat_x = Vec::new();
         for x in xs {
             flatten_set_members(x, is_union, subst, &mut flat_x);
@@ -3429,11 +3782,12 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                 && x_conc
                     .iter()
                     .zip(y_conc.iter())
-                    .all(|(x, y)| unify_pair(x, y, subst));
+                    .all(|(x, y)| unify_pair(u, x, y, subst));
         }
 
         #[allow(clippy::too_many_arguments)]
         fn bt_y(
+            u: &Unifier,
             yi: usize,
             x_conc: &[Ty],
             y_conc: &[Ty],
@@ -3461,7 +3815,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                     } else {
                         Ty::intersection(y_leftover.clone())
                     };
-                    if !unify_pair(&Ty::Var(TyVarId(x_vars[0])), &combined, subst) {
+                    if !unify_pair(u, &Ty::Var(TyVarId(x_vars[0])), &combined, subst) {
                         subst.clone_from_slice(&saved);
                         return false;
                     }
@@ -3474,7 +3828,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                     } else {
                         Ty::intersection(x_leftover.to_vec())
                     };
-                    if !unify_pair(&Ty::Var(TyVarId(y_vars[0])), &combined, subst) {
+                    if !unify_pair(u, &Ty::Var(TyVarId(y_vars[0])), &combined, subst) {
                         subst.clone_from_slice(&saved);
                         return false;
                     }
@@ -3483,6 +3837,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             }
             if y_matched[yi] {
                 return bt_y(
+                    u,
                     yi + 1,
                     x_conc,
                     y_conc,
@@ -3501,8 +3856,9 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                 if *budget == 0 {
                     return true;
                 }
-                if unify_pair(x, &y_conc[yi], subst)
+                if unify_pair(u, x, &y_conc[yi], subst)
                     && bt_y(
+                        u,
                         yi + 1,
                         x_conc,
                         y_conc,
@@ -3523,6 +3879,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             if !x_vars.is_empty() {
                 y_leftover.push(y_conc[yi].clone());
                 let ok = bt_y(
+                    u,
                     yi + 1,
                     x_conc,
                     y_conc,
@@ -3546,6 +3903,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
 
         #[allow(clippy::too_many_arguments)]
         fn bt_x(
+            u: &Unifier,
             xi: usize,
             x_conc: &[Ty],
             y_conc: &[Ty],
@@ -3565,6 +3923,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             if xi == x_conc.len() {
                 let mut y_leftover = Vec::new();
                 return bt_y(
+                    u,
                     0,
                     x_conc,
                     y_conc,
@@ -3588,10 +3947,11 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                     if *budget == 0 {
                         return true;
                     }
-                    if unify_pair(&x_conc[xi], &y_conc[yj], subst) {
+                    if unify_pair(u, &x_conc[xi], &y_conc[yj], subst) {
                         let prev_m = y_matched[yj];
                         y_matched[yj] = true;
                         if bt_x(
+                            u,
                             xi + 1,
                             x_conc,
                             y_conc,
@@ -3613,6 +3973,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             if !y_vars.is_empty() {
                 x_leftover.push(x_conc[xi].clone());
                 let ok = bt_x(
+                    u,
                     xi + 1,
                     x_conc,
                     y_conc,
@@ -3637,6 +3998,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
         let mut x_leftover = Vec::new();
         let mut budget = 512usize;
         bt_x(
+            u,
             0,
             &x_conc,
             &y_conc,
@@ -3650,7 +4012,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
         )
     }
 
-    fn unify_pair(t1: &Ty, t2: &Ty, subst: &mut [Option<Ty>]) -> bool {
+    fn unify_pair(u: &Unifier, t1: &Ty, t2: &Ty, subst: &mut [Option<Ty>]) -> bool {
         let p1 = prune(t1, subst);
         let p2 = prune(t2, subst);
         match (p1, p2) {
@@ -3683,26 +4045,53 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
             (Ty::Singleton(s1), Ty::Singleton(s2)) => s1 == s2,
             (Ty::List(x), Ty::List(y))
             | (Ty::Set(x), Ty::Set(y))
-            | (Ty::Neg(x), Ty::Neg(y)) => unify_pair(&x, &y, subst),
+            | (Ty::Neg(x), Ty::Neg(y)) => unify_pair(u, &x, &y, subst),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                unify_pair(&k1, &k2, subst) && unify_pair(&v1, &v2, subst)
+                unify_pair(u, &k1, &k2, subst) && unify_pair(u, &v1, &v2, subst)
             }
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => xs
                 .iter()
                 .zip(ys.iter())
-                .all(|(x, y)| unify_pair(x, y, subst)),
-            (Ty::Union(xs), Ty::Union(ys)) => unify_unordered_set(&xs, &ys, true, subst),
-            (Ty::Union(xs), other) => unify_unordered_set(&xs, &[other], true, subst),
-            (other, Ty::Union(ys)) => unify_unordered_set(&[other], &ys, true, subst),
+                .all(|(x, y)| unify_pair(u, x, y, subst)),
+            (Ty::Union(xs), Ty::Union(ys)) => unify_unordered_set(u, &xs, &ys, true, subst),
+            (Ty::Union(xs), other) => unify_unordered_set(u, &xs, &[other], true, subst),
+            (other, Ty::Union(ys)) => unify_unordered_set(u, &[other], &ys, true, subst),
             (Ty::Intersection(xs), Ty::Intersection(ys)) => {
-                unify_unordered_set(&xs, &ys, false, subst)
+                unify_unordered_set(u, &xs, &ys, false, subst)
             }
-            (Ty::Intersection(xs), other) => unify_unordered_set(&xs, &[other], false, subst),
-            (other, Ty::Intersection(ys)) => unify_unordered_set(&[other], &ys, false, subst),
-            (Ty::Named(n1, a1), Ty::Named(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
-                .iter()
-                .zip(a2.iter())
-                .all(|(x, y)| unify_pair(x, y, subst)),
+            (Ty::Intersection(xs), other) => unify_unordered_set(u, &xs, &[other], false, subst),
+            (other, Ty::Intersection(ys)) => unify_unordered_set(u, &[other], &ys, false, subst),
+            (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                if u.named_types_match(&n1, &n2) && a1.len() == a2.len() =>
+            {
+                a1.iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| unify_pair(u, x, y, subst))
+            }
+            (Ty::Record(r1), Ty::Named(n2, a2)) | (Ty::Named(n2, a2), Ty::Record(r1)) => {
+                let (f1, t1) = r1.flatten();
+                if t1.is_none() {
+                    return false;
+                }
+                let Some(super::TypeDef::Record(rdef)) = u.lookup_canonical_type_def(&n2) else {
+                    return false;
+                };
+                if (rdef.is_opaque && rdef.sealed) || rdef.param_count != a2.len() {
+                    return false;
+                }
+                for (k, v1) in &f1 {
+                    let Some((_, fte)) = rdef.fields.iter().find(|(fk, _)| fk == k) else {
+                        return false;
+                    };
+                    let Some(v2) = u.resolve_portable_ty_pure(fte, &a2, 0) else {
+                        return true;
+                    };
+                    if !unify_pair(u, v1, &v2, subst) {
+                        return false;
+                    }
+                }
+                true
+            }
             (Ty::Record(r1), Ty::Record(r2)) => {
                 let (f1, t1) = r1.flatten();
                 let (f2, t2) = r2.flatten();
@@ -3711,7 +4100,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                 }
                 for (k, v1) in &f1 {
                     if let Some(v2) = f2.get(k) {
-                        if !unify_pair(v1, v2, subst) {
+                        if !unify_pair(u, v1, v2, subst) {
                             return false;
                         }
                     } else if t2.is_none() {
@@ -3732,7 +4121,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                 Ty::Function {
                     arg: a2, ret: r2, ..
                 },
-            ) => unify_pair(&a1, &a2, subst) && unify_pair(&r1, &r2, subst),
+            ) => unify_pair(u, &a1, &a2, subst) && unify_pair(u, &r1, &r2, subst),
             (Ty::Variant(r1), Ty::Variant(r2)) => {
                 let (f1, t1) = r1.flatten();
                 let (f2, t2) = r2.flatten();
@@ -3741,7 +4130,7 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                 }
                 for (k, v1) in &f1 {
                     if let Some(v2) = f2.get(k) {
-                        if !unify_pair(v1, v2, subst) {
+                        if !unify_pair(u, v1, v2, subst) {
                             return false;
                         }
                     } else if t2.is_none() {
@@ -3766,11 +4155,11 @@ pub(super) fn impl_targets_overlap(a: &Ty, a_params: usize, b: &Ty, b_params: us
                     arg: a2,
                     ret: r2,
                 },
-            ) => t1 == t2 && unify_pair(&a1, &a2, subst) && unify_pair(&r1, &r2, subst),
+            ) => t1 == t2 && unify_pair(u, &a1, &a2, subst) && unify_pair(u, &r1, &r2, subst),
             _ => false,
         }
     }
 
     let b_shifted = shift_vars(b, a_params, b_params);
-    unify_pair(a, &b_shifted, &mut subst)
+    unify_pair(u, a, &b_shifted, &mut subst)
 }

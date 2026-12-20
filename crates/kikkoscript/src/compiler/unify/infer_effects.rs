@@ -2,7 +2,7 @@ use crate::{
     common::{
         Lit,
         Span, Spanned,
-        EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Ty, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, Scheme, SingletonTy, Ty, VarKind,
     },
     compat::*,
     compiler::{exhaust, syntax::Syntax},
@@ -94,7 +94,7 @@ impl Unifier {
             arm_res?;
         }
 
-        let resolved_scrut = self.resolve_ty(&scrut_ty);
+        let resolved_scrut = self.resolve_ty_for_exhaust(&scrut_ty);
         let sv_ctors = self.struct_variant_ctor_names();
         exhaust::check_match(arms, &resolved_scrut, span, &sv_ctors, &mut |name, args| {
             self.resolve_adt_ctors_for_exhaust(name, args)
@@ -419,6 +419,7 @@ impl Unifier {
                         row_vars: vec![poly_restart_eff_id],
                         homogeneous_rows: Vec::new(),
                         lacks_rows: Vec::new(),
+                        record_constraints: Vec::new(),
                         trait_bounds: Vec::new(),
                         ty: Ty::Function {
                             arg: Box::new(Ty::Keyword),
@@ -470,6 +471,7 @@ impl Unifier {
                         row_vars: vec![poly_try_eff1, poly_try_eff2],
                         homogeneous_rows: Vec::new(),
                         lacks_rows: Vec::new(),
+                        record_constraints: Vec::new(),
                         trait_bounds: Vec::new(),
                         ty: Ty::Function {
                             arg: Box::new(Ty::Keyword),
@@ -795,8 +797,7 @@ impl Unifier {
                     ));
                     pairs.push((sub, fty));
                 }
-                let tail_var = self.fresh_field_row_var();
-                let rec_ty = Ty::Record(FieldRow::from_fields(field_tys, Some(tail_var)));
+                let rec_ty = self.fresh_record_var(RecordConstraint::from_fields(field_tys));
                 self.unify(expected, &rec_ty, span)?;
                 for (sub, ty) in pairs {
                     self.bind_pattern(sub, &ty, out, allow_open_label)?;

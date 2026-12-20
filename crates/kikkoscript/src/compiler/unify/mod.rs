@@ -27,7 +27,8 @@
 use crate::{
     common::{
         Spanned,
-        EffectRow, EffectTag, FieldRow, InferredType, RowVarId, Scheme, Ty, TyVarId, VarKind,
+        EffectRow, EffectTag, FieldRow, InferredType, RecordConstraint, RowVarId, Scheme, Ty,
+        TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -159,6 +160,7 @@ struct ModuleImportCtx {
     pub free_field_row: HashMap<RowVarId, RowVarId>,
     pub free_eff_row: HashMap<RowVarId, RowVarId>,
     pub free_var_kinds: BTreeMap<TyVarId, VarKind>,
+    pub free_record_constraints: BTreeMap<TyVarId, RecordConstraint>,
     pub free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
     pub free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
 }
@@ -224,7 +226,11 @@ impl TypeDef {
 
 #[derive(Debug, Clone)]
 pub(super) enum TyVarState {
-    Unbound { level: usize, kind: VarKind },
+    Unbound {
+        level: usize,
+        kind: VarKind,
+        record: Option<Box<RecordConstraint>>,
+    },
     Link(Ty),
 }
 
@@ -342,6 +348,10 @@ struct CheckLimits {
     alias_depth: usize,
     /// Cumulative node budget for `resolve_type_expr` to prevent exponential alias DAG OOM.
     resolve_type_budget: usize,
+    /// When `true` (exclusively while resolving `impl Trait for Target`), lower
+    /// `{ field :: T, .. }` to structural `Ty::Record(FieldRow::from_fields(..., Some(rv)))`
+    /// instead of a `HasFields`-constrained type variable.
+    resolve_open_record_as_row: bool,
 }
 
 impl Default for CheckLimits {
@@ -353,6 +363,7 @@ impl Default for CheckLimits {
             hybrid_check_depth: 0,
             alias_depth: 0,
             resolve_type_budget: MAX_TYPE_EXPR_NODES,
+            resolve_open_record_as_row: false,
         }
     }
 }
@@ -1413,6 +1424,14 @@ impl Unifier {
         let mut ext_field_rvs: HashSet<RowVarId> = HashSet::new();
         let mut ext_eff_rvs: HashSet<RowVarId> = HashSet::new();
         collect_scheme_row_var_kinds(&ext.ty, &mut ext_field_rvs, &mut ext_eff_rvs);
+        for (_, rc) in &ext.record_constraints {
+            for fty in rc.fields.values() {
+                collect_scheme_row_var_kinds(fty, &mut ext_field_rvs, &mut ext_eff_rvs);
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                collect_scheme_row_var_kinds(hom, &mut ext_field_rvs, &mut ext_eff_rvs);
+            }
+        }
         for (rv, _) in &ext.homogeneous_rows {
             ext_field_rvs.insert(*rv);
         }
@@ -1471,6 +1490,45 @@ impl Unifier {
                 );
             }
         }
+        for (v_id, rc) in &ext.record_constraints {
+            if let Some(&Ty::Var(fresh_v)) = ty_map.get(v_id) {
+                let mut refreshed_fields = BTreeMap::new();
+                for (k, fty) in &rc.fields {
+                    refreshed_fields.insert(
+                        k.clone(),
+                        self.refresh_scheme_ty(
+                            fty,
+                            &mut ty_map,
+                            &mut field_row_map,
+                            &mut eff_row_map,
+                            ctx,
+                        ),
+                    );
+                }
+                let refreshed_hom = rc.homogeneous.as_ref().map(|h| {
+                    self.refresh_scheme_ty(
+                        h,
+                        &mut ty_map,
+                        &mut field_row_map,
+                        &mut eff_row_map,
+                        ctx,
+                    )
+                });
+                if let TyVarState::Unbound { level, kind, .. } = self.arena.ty_vars[fresh_v.0] {
+                    self.set_ty_var(
+                        fresh_v,
+                        TyVarState::Unbound {
+                            level,
+                            kind,
+                            record: Some(Box::new(RecordConstraint {
+                                fields: refreshed_fields,
+                                homogeneous: refreshed_hom,
+                            })),
+                        },
+                    );
+                }
+            }
+        }
         let instantiated = self.refresh_scheme_ty(
             &ext.ty,
             &mut ty_map,
@@ -1514,7 +1572,14 @@ impl Unifier {
         scheme
     }
 
-    fn alloc_free_ty_var(&mut self, id: TyVarId, ctx: &mut ModuleImportCtx) -> Ty {
+    fn alloc_free_ty_var(
+        &mut self,
+        id: TyVarId,
+        ty_map: &mut HashMap<TyVarId, Ty>,
+        field_row_map: &mut HashMap<RowVarId, RowVarId>,
+        eff_row_map: &mut HashMap<RowVarId, RowVarId>,
+        ctx: &mut ModuleImportCtx,
+    ) -> Ty {
         if let Some(existing) = ctx.free_ty.get(&id) {
             return existing.clone();
         }
@@ -1524,9 +1589,34 @@ impl Unifier {
         self.arena.ty_vars.push(TyVarState::Unbound {
             level: outer_level,
             kind,
+            record: None,
         });
         let ty = Ty::Var(fresh_id);
         ctx.free_ty.insert(id, ty.clone());
+        if let Some(rc) = ctx.free_record_constraints.get(&id).cloned() {
+            let mut refreshed_fields = BTreeMap::new();
+            for (k, fty) in &rc.fields {
+                refreshed_fields.insert(
+                    k.clone(),
+                    self.refresh_scheme_ty(fty, ty_map, field_row_map, eff_row_map, ctx),
+                );
+            }
+            let refreshed_hom = rc
+                .homogeneous
+                .as_ref()
+                .map(|h| self.refresh_scheme_ty(h, ty_map, field_row_map, eff_row_map, ctx));
+            self.set_ty_var(
+                fresh_id,
+                TyVarState::Unbound {
+                    level: outer_level,
+                    kind,
+                    record: Some(Box::new(RecordConstraint {
+                        fields: refreshed_fields,
+                        homogeneous: refreshed_hom,
+                    })),
+                },
+            );
+        }
         ty
     }
 
@@ -1602,7 +1692,7 @@ impl Unifier {
                 if let Some(mapped) = ty_map.get(id) {
                     mapped.clone()
                 } else {
-                    self.alloc_free_ty_var(*id, ctx)
+                    self.alloc_free_ty_var(*id, ty_map, field_row_map, eff_row_map, ctx)
                 }
             }
             Ty::Tuple(elems) => Ty::Tuple(
@@ -2148,8 +2238,46 @@ impl Unifier {
         self.arena.ty_vars.push(TyVarState::Unbound {
             level: self.arena.level,
             kind,
+            record: None,
         });
         Ty::Var(id)
+    }
+
+    pub(super) fn fresh_record_var(&mut self, rc: RecordConstraint) -> Ty {
+        let id = TyVarId(self.arena.ty_vars.len());
+        let level = self.arena.level;
+        self.arena.ty_vars.push(TyVarState::Unbound {
+            level,
+            kind: VarKind::Any,
+            record: Some(Box::new(rc)),
+        });
+        self.clamp_record_constraint_at(id, level);
+        Ty::Var(id)
+    }
+
+    pub(super) fn record_constraint_of(&self, id: TyVarId) -> Option<&RecordConstraint> {
+        match &self.arena.ty_vars[id.0] {
+            TyVarState::Unbound {
+                record: Some(rc), ..
+            } => Some(rc.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn clamp_record_constraint_at(&mut self, id: TyVarId, max_level: usize) {
+        let Some(rc) = self.record_constraint_of(id).cloned() else {
+            return;
+        };
+        let mut visited_ty = HashSet::new();
+        visited_ty.insert(id);
+        let mut visited_row = HashSet::new();
+        let mut budget = MAX_RESOLVE_NODES;
+        for fty in rc.fields.values() {
+            self.clamp_levels_inner(fty, max_level, &mut visited_ty, &mut visited_row, &mut budget);
+        }
+        if let Some(ref hom) = rc.homogeneous {
+            self.clamp_levels_inner(hom, max_level, &mut visited_ty, &mut visited_row, &mut budget);
+        }
     }
 
     fn fresh_field_row(&mut self) -> FieldRow {
@@ -2167,16 +2295,6 @@ impl Unifier {
         self.arena.row_vars.push(RowVarState::UnboundField {
             level: self.arena.level,
             homogeneous: None,
-            lacks: BTreeSet::new(),
-        });
-        id
-    }
-
-    fn fresh_homogeneous_field_row_var(&mut self, elem_ty: Ty) -> RowVarId {
-        let id = RowVarId(self.arena.row_vars.len());
-        self.arena.row_vars.push(RowVarState::UnboundField {
-            level: self.arena.level,
-            homogeneous: Some(elem_ty),
             lacks: BTreeSet::new(),
         });
         id
@@ -2206,6 +2324,15 @@ impl Unifier {
                 Ty::Var(id) => {
                     if !visited_vars.insert(id) {
                         continue;
+                    }
+                    if let TyVarState::Unbound {
+                        record: Some(rc), ..
+                    } = &self.arena.ty_vars[id.0]
+                    {
+                        stack.extend(rc.fields.values().cloned());
+                        if let Some(ref hom) = rc.homogeneous {
+                            stack.push(hom.clone());
+                        }
                     }
                 }
                 Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(*e),
@@ -2368,6 +2495,31 @@ impl Unifier {
         EffectRow::from_tags(tags, tail)
     }
 
+    fn resolve_record_constraint_bounded(
+        &self,
+        rc: &RecordConstraint,
+        budget: &mut usize,
+    ) -> RecordConstraint {
+        let fields = rc
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), self.resolve_ty_bounded(v, budget)))
+            .collect();
+        let homogeneous = rc
+            .homogeneous
+            .as_ref()
+            .map(|h| self.resolve_ty_bounded(h, budget));
+        RecordConstraint {
+            fields,
+            homogeneous,
+        }
+    }
+
+    fn resolve_record_constraint(&self, rc: &RecordConstraint) -> RecordConstraint {
+        let mut budget = MAX_RESOLVE_NODES;
+        self.resolve_record_constraint_bounded(rc, &mut budget)
+    }
+
     fn resolve_scheme_inner(&self, scheme: &Scheme, quantify_free_for_display: bool) -> Scheme {
         let ty = self.resolve_ty(&scheme.ty);
         let mut ty_vars = Vec::new();
@@ -2385,7 +2537,8 @@ impl Unifier {
         }
         if quantify_free_for_display {
             // Also collect any remaining unbound constrained vars in `ty` so
-            // human-facing display always prints `Numeric a => ...` accurately.
+            // human-facing display always prints `Numeric a => ...` and
+            // `r has { ... } => ...` accurately.
             let mut free_ty = Vec::new();
             let mut free_row = Vec::new();
             let mut budget = MAX_RESOLVE_NODES;
@@ -2393,6 +2546,34 @@ impl Unifier {
             for (id, kind) in free_ty {
                 if seen_ty.insert(id) {
                     ty_vars.push((id, kind));
+                }
+            }
+        }
+        let mut record_constraints = Vec::new();
+        let mut seen_rc = HashSet::new();
+        for (id, rc) in &scheme.record_constraints {
+            if let Ty::Var(resolved_id) = self.prune_ty(&Ty::Var(*id)) {
+                if seen_rc.insert(resolved_id) {
+                    let effective_rc = match &self.arena.ty_vars[resolved_id.0] {
+                        TyVarState::Unbound {
+                            record: Some(live_rc),
+                            ..
+                        } => self.resolve_record_constraint(live_rc),
+                        _ => self.resolve_record_constraint(rc),
+                    };
+                    record_constraints.push((resolved_id, effective_rc));
+                }
+            }
+        }
+        for &(id, _) in &ty_vars {
+            if !seen_rc.contains(&id) {
+                if let TyVarState::Unbound {
+                    record: Some(live_rc),
+                    ..
+                } = &self.arena.ty_vars[id.0]
+                {
+                    seen_rc.insert(id);
+                    record_constraints.push((id, self.resolve_record_constraint(live_rc)));
                 }
             }
         }
@@ -2451,6 +2632,7 @@ impl Unifier {
             row_vars,
             homogeneous_rows,
             lacks_rows,
+            record_constraints,
             trait_bounds,
             ty,
         }
@@ -2543,9 +2725,34 @@ impl Unifier {
             | Ty::FloatArray
             | Ty::Regex => {}
             Ty::Var(id) => {
-                if let TyVarState::Unbound { level, kind } = self.arena.ty_vars[id.0] {
+                if let TyVarState::Unbound {
+                    level,
+                    kind,
+                    ref record,
+                } = self.arena.ty_vars[id.0]
+                {
                     if level > min_level_exclusive && !ty_out.iter().any(|(v, _)| *v == id) {
                         ty_out.push((id, kind));
+                        if let Some(rc) = record {
+                            for fty in rc.fields.values() {
+                                self.collect_unbound_vars(
+                                    fty,
+                                    min_level_exclusive,
+                                    ty_out,
+                                    row_out,
+                                    budget,
+                                );
+                            }
+                            if let Some(ref hom) = rc.homogeneous {
+                                self.collect_unbound_vars(
+                                    hom,
+                                    min_level_exclusive,
+                                    ty_out,
+                                    row_out,
+                                    budget,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2644,11 +2851,21 @@ impl Unifier {
                 }
             }
         }
+        let mut record_constraints = Vec::new();
+        for &(id, _) in &ty_vars {
+            if let TyVarState::Unbound {
+                record: Some(rc), ..
+            } = &self.arena.ty_vars[id.0]
+            {
+                record_constraints.push((id, self.resolve_record_constraint(rc)));
+            }
+        }
         Scheme {
             ty_vars,
             row_vars,
             homogeneous_rows,
             lacks_rows,
+            record_constraints,
             trait_bounds: Vec::new(),
             ty: self.resolve_ty(ty),
         }
@@ -2679,19 +2896,32 @@ impl Unifier {
     }
 
     /// Lowers an unbound type variable's level to at most `max_level` while
-    /// recording the mutation onto the WAM undo trail if active.
+    /// recording the mutation onto the WAM undo trail if active, and recursively
+    /// clamping any variables inside an attached [`RecordConstraint`].
     #[inline]
     pub(super) fn lower_ty_var_level(&mut self, id: TyVarId, max_level: usize) {
-        if let TyVarState::Unbound { level, kind } = self.arena.ty_vars[id.0] {
-            if level > max_level {
-                self.set_ty_var(
-                    id,
-                    TyVarState::Unbound {
-                        level: max_level,
-                        kind,
-                    },
-                );
-            }
+        let should_lower = match &self.arena.ty_vars[id.0] {
+            TyVarState::Unbound { level, .. } => *level > max_level,
+            TyVarState::Link(_) => false,
+        };
+        if !should_lower {
+            return;
+        }
+        let (kind, record) = match self.arena.ty_vars[id.0].clone() {
+            TyVarState::Unbound { kind, record, .. } => (kind, record),
+            TyVarState::Link(_) => return,
+        };
+        let has_record = record.is_some();
+        self.set_ty_var(
+            id,
+            TyVarState::Unbound {
+                level: max_level,
+                kind,
+                record,
+            },
+        );
+        if has_record {
+            self.clamp_record_constraint_at(id, max_level);
         }
     }
 
@@ -2829,6 +3059,7 @@ impl Unifier {
             if let TyVarState::Unbound {
                 level,
                 kind: VarKind::Fractional,
+                record: None,
             } = self.arena.ty_vars[idx]
             {
                 if level > min_level_exclusive {
@@ -2965,11 +3196,28 @@ impl Unifier {
                 }
             }
         }
+        let mut record_constraints = Vec::new();
+        for &(id, _) in &ty_vars {
+            if let TyVarState::Unbound {
+                record: Some(rc), ..
+            } = &self.arena.ty_vars[id.0]
+            {
+                let resolved_rc = self.resolve_record_constraint_bounded(rc, &mut resolve_budget);
+                if resolve_budget == 0 {
+                    return Err(Syntax::error(
+                        "Type inference exceeded complexity limit (inferred type too large)",
+                        span,
+                    ));
+                }
+                record_constraints.push((id, resolved_rc));
+            }
+        }
         Ok(Scheme {
             ty_vars,
             row_vars,
             homogeneous_rows,
             lacks_rows,
+            record_constraints,
             trait_bounds: Vec::new(),
             ty: resolved_ty,
         })
@@ -2998,6 +3246,26 @@ impl Unifier {
             &mut visited_row,
             &mut budget,
         );
+        for (_, rc) in &scheme.record_constraints {
+            for fty in rc.fields.values() {
+                self.clamp_levels_inner(
+                    fty,
+                    max_level,
+                    &mut visited_ty,
+                    &mut visited_row,
+                    &mut budget,
+                );
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                self.clamp_levels_inner(
+                    hom,
+                    max_level,
+                    &mut visited_ty,
+                    &mut visited_row,
+                    &mut budget,
+                );
+            }
+        }
     }
 
     fn clamp_levels_inner(
@@ -3031,7 +3299,34 @@ impl Unifier {
             | Ty::Skolem(_, _) => {}
             Ty::Var(id) => {
                 visited_ty.insert(id);
-                self.lower_ty_var_level(id, max_level);
+                let rc_opt = match self.arena.ty_vars[id.0].clone() {
+                    TyVarState::Unbound {
+                        level,
+                        kind,
+                        record,
+                    } => {
+                        if level > max_level {
+                            self.set_ty_var(
+                                id,
+                                TyVarState::Unbound {
+                                    level: max_level,
+                                    kind,
+                                    record: record.clone(),
+                                },
+                            );
+                        }
+                        record
+                    }
+                    TyVarState::Link(_) => None,
+                };
+                if let Some(rc) = rc_opt {
+                    for fty in rc.fields.values() {
+                        self.clamp_levels_inner(fty, max_level, visited_ty, visited_row, budget);
+                    }
+                    if let Some(ref hom) = rc.homogeneous {
+                        self.clamp_levels_inner(hom, max_level, visited_ty, visited_row, budget);
+                    }
+                }
             }
             Ty::Tuple(elems) => {
                 for e in &elems {
@@ -3099,6 +3394,58 @@ impl Unifier {
             Ty::Never | Ty::Singleton(_) => {}
             _ => {}
         }
+    }
+
+    pub(super) fn instantiate_record_constraints(
+        &mut self,
+        scheme: &Scheme,
+        ty_subst: &HashMap<TyVarId, Ty>,
+        row_subst: &HashMap<RowVarId, RowVarId>,
+        budget: &mut usize,
+        span: &crate::common::Span,
+    ) -> Result<(), Syntax> {
+        for (id, rc) in &scheme.record_constraints {
+            if let Some(&Ty::Var(fresh_id)) = ty_subst.get(id) {
+                let mut fields = BTreeMap::new();
+                for (k, fty) in &rc.fields {
+                    let inst_fty = self
+                        .apply_subst(fty, ty_subst, row_subst, budget)
+                        .map_err(|()| {
+                            Syntax::error(
+                                "Type inference exceeded complexity limit (instantiated type too large)",
+                                span,
+                            )
+                        })?;
+                    fields.insert(k.clone(), inst_fty);
+                }
+                let homogeneous = match &rc.homogeneous {
+                    Some(h) => Some(
+                        self.apply_subst(h, ty_subst, row_subst, budget)
+                            .map_err(|()| {
+                                Syntax::error(
+                                    "Type inference exceeded complexity limit (instantiated type too large)",
+                                    span,
+                                )
+                            })?,
+                    ),
+                    None => None,
+                };
+                if let TyVarState::Unbound { level, kind, .. } = self.arena.ty_vars[fresh_id.0] {
+                    self.set_ty_var(
+                        fresh_id,
+                        TyVarState::Unbound {
+                            level,
+                            kind,
+                            record: Some(Box::new(RecordConstraint {
+                                fields,
+                                homogeneous,
+                            })),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn instantiate(
@@ -3170,6 +3517,7 @@ impl Unifier {
                 }
             }
         }
+        self.instantiate_record_constraints(scheme, &ty_subst, &row_subst, &mut budget, span)?;
         self.apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
             .map_err(|()| {
                 Syntax::error(

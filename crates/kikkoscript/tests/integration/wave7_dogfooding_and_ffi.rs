@@ -984,7 +984,7 @@ secret-box.label
         )
         .expect_err("sealed opaque record must remain sealed against field access");
     assert!(
-        sealed_err.to_string().contains("cannot unify"),
+        sealed_err.to_string().contains("sealed opaque record"),
         "expected sealed opaque record error, got: {}",
         sealed_err
     );

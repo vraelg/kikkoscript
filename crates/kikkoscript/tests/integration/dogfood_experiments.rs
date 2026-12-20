@@ -600,7 +600,7 @@ fire-rules [
 ]
 "#;
     let hm_ty = typecheck_with_prelude(Source::source(rules_hm)).expect("O'Doyle Rules");
-    assert_eq!(hm_ty.to_string(), "[{ id :: Int, remaining-hp :: Int }]");
+    assert_eq!(hm_ty.to_string(), "[Player-Status]");
     let res = eval_kk(rules_hm);
     assert!(res.to_string().contains("remaining-hp: 45"));
     assert!(res.to_string().contains("remaining-hp: 50"));
@@ -1233,7 +1233,7 @@ end with do
 end
 
 base = Endpoint { host = "localhost", port = 80 }
-updated :: { host :: String, port :: Int | String } = Endpoint { ..base, port = "8080" }
+updated :: Endpoint (Int | String) = Endpoint { ..base, port = "8080" }
 
 joined :: [Int | String] = [1] ++ ["two"]
 

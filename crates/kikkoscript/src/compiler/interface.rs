@@ -14,7 +14,7 @@ use crate::{
         lambda::Lambda,
         sha256::Sha256,
         Spanned,
-        EffectTag, RowVarId, Scheme, Ty, TyVarId, VarKind,
+        EffectTag, RecordConstraint, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -23,7 +23,7 @@ use crate::{
     },
     construct::{
         symbol::SharedSymbol,
-        tree::{TraitConstraint, TypeEffectRow, TypeEffectTail, TypeExpr},
+        tree::{HasFieldsConstraint, TraitConstraint, TypeEffectRow, TypeEffectTail, TypeExpr},
     },
 };
 
@@ -137,6 +137,13 @@ pub struct PortableTraitConstraint {
     pub effect: Option<PortableEffectRow>,
 }
 
+/// Portable, [`SharedSymbol`]-free record-field constraint in a type signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableHasFieldsConstraint {
+    pub var: u32,
+    pub fields: Vec<(String, PortableTypeExpr)>,
+}
+
 /// Canonical, [`SharedSymbol`]-free and [`Span`](crate::common::Span)-free
 /// representation of a surface [`TypeExpr`] stored inside type and trait
 /// definitions and [`ModuleInterface`]s.
@@ -174,6 +181,7 @@ pub enum PortableTypeExpr {
     Intersection(Vec<PortableTypeExpr>),
     Constrained {
         constraints: Vec<PortableTraitConstraint>,
+        has_fields: Vec<PortableHasFieldsConstraint>,
         ty: Box<PortableTypeExpr>,
     },
 }
@@ -253,6 +261,21 @@ impl PortableTypeExpr {
         }
     }
 
+    fn convert_has_fields(
+        c: &HasFieldsConstraint,
+        ty_map: &mut HashMap<SharedSymbol, u32>,
+        eff_map: &mut HashMap<SharedSymbol, u32>,
+    ) -> PortableHasFieldsConstraint {
+        PortableHasFieldsConstraint {
+            var: Self::intern_ty(ty_map, c.var),
+            fields: c
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), Self::convert_inner(&v.item, ty_map, eff_map)))
+                .collect(),
+        }
+    }
+
     fn convert_inner(
         te: &TypeExpr,
         ty_map: &mut HashMap<SharedSymbol, u32>,
@@ -312,10 +335,18 @@ impl PortableTypeExpr {
                     .map(|x| Self::convert_inner(&x.item, ty_map, eff_map))
                     .collect(),
             ),
-            TypeExpr::Constrained { constraints, ty } => Self::Constrained {
+            TypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => Self::Constrained {
                 constraints: constraints
                     .iter()
                     .map(|c| Self::convert_constraint(c, ty_map, eff_map))
+                    .collect(),
+                has_fields: has_fields
+                    .iter()
+                    .map(|c| Self::convert_has_fields(c, ty_map, eff_map))
                     .collect(),
                 ty: Box::new(Self::convert_inner(&ty.item, ty_map, eff_map)),
             },
@@ -449,6 +480,9 @@ pub struct ModuleInterface {
     /// Constraint kinds (`Seq`, `Numeric`, `Fractional`) for any unquantified
     /// module-shared free type variables referenced in `value_schemes`.
     pub(crate) free_var_kinds: BTreeMap<TyVarId, VarKind>,
+    /// Structural `HasFields` constraints for any unquantified module-shared
+    /// free type variables referenced in `value_schemes`.
+    pub(crate) free_record_constraints: BTreeMap<TyVarId, RecordConstraint>,
     /// Homogeneity constraints for any unquantified module-shared free field row vars.
     pub(crate) free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
     /// Lacks constraints for any unquantified module-shared free field row vars.
@@ -482,6 +516,7 @@ impl ModuleInterface {
             shape: PortableModuleShape::default(),
             value_schemes: BTreeMap::new(),
             free_var_kinds: BTreeMap::new(),
+            free_record_constraints: BTreeMap::new(),
             free_homogeneous_rows: BTreeMap::new(),
             free_lacks_rows: BTreeMap::new(),
             type_exports: BTreeMap::new(),
