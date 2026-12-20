@@ -73,7 +73,7 @@ impl Desugarer {
         for item in items {
             let item_span = item.span;
             match item.item {
-                AST::Sugar(Sugar::Spread(inner)) => {
+                AST::Sugar(Sugar::Spread(Some(inner))) => {
                     if !current.is_empty() {
                         let chunk_span =
                             Spanned::build(&current).unwrap_or_else(|| list_span.clone());
@@ -83,6 +83,12 @@ impl Desugarer {
                         ));
                     }
                     chunks.push(self.walk(*inner)?);
+                }
+                AST::Sugar(Sugar::Spread(None)) => {
+                    return Err(Syntax::error(
+                        "Bare `..` is only valid in list patterns (e.g. `[a, ..]`); provide a list expression after `..` in list literals (e.g. `[..xs]`)",
+                        &item_span,
+                    ));
                 }
                 other => {
                     current.push(self.walk(Spanned::new(other, item_span))?);

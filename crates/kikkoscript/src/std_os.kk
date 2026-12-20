@@ -144,7 +144,6 @@ std = mod do
     os = mod do
         @pub {
             cmd, cmd-in,
-            __cmd-arg, __cmd-args, __cmd-run, __cmd-run-in,
             default-proc, default-interactive-proc,
             exec-proc, exec-shell, exec, exec-interactive,
             env, clock-now, clock-monotonic, sleep-ms, format-utc-iso8601,

@@ -471,7 +471,7 @@ impl Parser {
 
     /// Detects a function equation line of the form:
     /// `name pat1 [pat2 ...] [if guard] = body`
-    fn as_fn_clause_line(tokens: &[Spanned<TokenTree>]) -> Option<FnClauseParts<'_>> {
+    pub(super) fn as_fn_clause_line(tokens: &[Spanned<TokenTree>]) -> Option<FnClauseParts<'_>> {
         if tokens.len() < 4 {
             return None;
         }
@@ -541,15 +541,15 @@ impl Parser {
     }
 
     /// Lowers one or more contiguous function clauses (`f pat... [if g] = body`)
-    /// into a single `Assign(f [:: Type], lambda_or_match)` binding.
-    fn build_fn_clauses(
+    /// into the RHS lambda/match expression (shared by block definitions and
+    /// `impl` method equations).
+    pub(super) fn build_fn_clauses_body(
         &mut self,
         fn_name: &str,
         start_span: &Span,
         name_span: &Span,
-        ty_expr: Option<Spanned<TypeExpr>>,
         clause_lines: &[Spanned<Vec<Spanned<TokenTree>>>],
-    ) -> Result<Spanned<AST>, Syntax> {
+    ) -> Result<(Spanned<AST>, Span), Syntax> {
         let mut parsed_clauses = Vec::with_capacity(clause_lines.len());
         let mut expected_arity: Option<usize> = None;
 
@@ -570,12 +570,32 @@ impl Parser {
             match expected_arity {
                 None => expected_arity = Some(pats.len()),
                 Some(arity) if arity != pats.len() => {
+                    let absorbed_ctor = pats
+                        .iter()
+                        .chain(parsed_clauses.iter().flat_map(|(ps, _, _, _): &(Vec<Spanned<Pattern<SharedSymbol>>>, _, _, _)| ps.iter()))
+                        .find_map(|p| match &p.item {
+                            Pattern::Label(tag, inner)
+                                if !matches!(inner.item, Pattern::Lit(Lit::Unit))
+                                    || inner.span != p.span =>
+                            {
+                                Some(tag.as_str())
+                            }
+                            _ => None,
+                        });
+                    let hint = match absorbed_ctor {
+                        Some(tag) => format!(
+                            " (hint: bare constructor `{0}` absorbs the following parameter in a multi-argument clause; parenthesize nullary constructors as `({0})`)",
+                            tag
+                        ),
+                        None => String::new(),
+                    };
                     return Err(Syntax::error(
                         &format!(
-                            "All clauses of `{}` must have the same number of parameters (expected {}, found {})",
+                            "All clauses of `{}` must have the same number of parameters (expected {}, found {}){}",
                             fn_name,
                             arity,
-                            pats.len()
+                            pats.len(),
+                            hint
                         ),
                         &line.span,
                     ));
@@ -669,7 +689,21 @@ impl Parser {
             }
             acc
         };
+        Ok((fn_body, full_span))
+    }
 
+    /// Lowers one or more contiguous function clauses (`f pat... [if g] = body`)
+    /// into a single `Assign(f [:: Type], lambda_or_match)` binding.
+    fn build_fn_clauses(
+        &mut self,
+        fn_name: &str,
+        start_span: &Span,
+        name_span: &Span,
+        ty_expr: Option<Spanned<TypeExpr>>,
+        clause_lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+    ) -> Result<Spanned<AST>, Syntax> {
+        let (fn_body, full_span) =
+            self.build_fn_clauses_body(fn_name, start_span, name_span, clause_lines)?;
         let fn_sym = self.intern_user_symbol(fn_name, name_span)?;
         let base_pat = Spanned::new(Pattern::Symbol(fn_sym), name_span.clone());
         let lhs_pat = match ty_expr {
@@ -987,7 +1021,7 @@ impl Parser {
                 &entry[0].item,
                 TokenTree::Iden(s)
                     if s != "_"
-                        && !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with" | "do" | "end")
+                        && !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with")
                         && ResIden::try_new(s).is_none()
             );
         is_eq || is_pun
@@ -1115,8 +1149,8 @@ impl Parser {
                 let esp = Spanned::build(last).unwrap_or_else(|| span.clone());
                 return Err(Syntax::error(
                     &format!(
-                        "Nominal record `{}` does not support `..rest` sub-record capture; use `{} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select-map`",
-                        rec_name, rec_name
+                        "Record updates place the base first: write `{0} {{ ..base, field = val }}`. In patterns, nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select-map`",
+                        rec_name
                     ),
                     &esp,
                 ));
@@ -1189,15 +1223,16 @@ impl Parser {
             if let Some(first) = slice.first() {
                 if matches!(&first.item, TokenTree::Op(op, _) if op == "..") {
                     if slice.len() < 2 {
-                        return Err(Syntax::error(
-                            "Expected a pattern after `..`",
-                            &first.span,
+                        items.push(Spanned::new(
+                            AST::Sugar(Sugar::Spread(None)),
+                            first.span.clone(),
                         ));
+                        continue;
                     }
                     let inner = self.expr(&mut Cursor::new(&slice[1..]), Prec::None)?;
                     let combined = Span::combine(&first.span, &inner.span);
                     items.push(Spanned::new(
-                        AST::Sugar(Sugar::Spread(Box::new(inner))),
+                        AST::Sugar(Sugar::Spread(Some(Box::new(inner)))),
                         combined,
                     ));
                     continue;
@@ -1413,7 +1448,10 @@ impl Parser {
                     Spanned::new(AST::Base(Base::Lit(Lit::Unit)), token_tree.span.clone())
                 } else {
                     let inner = self.expr(&mut Cursor::new(trees), Prec::None)?;
-                    if matches!(inner.item, AST::Base(Base::Tuple(_))) {
+                    if matches!(
+                        inner.item,
+                        AST::Base(Base::Tuple(_)) | AST::Base(Base::Label(_, _))
+                    ) {
                         Spanned::new(
                             AST::Sugar(Sugar::Group(Box::new(inner))),
                             token_tree.span.clone(),
@@ -1946,10 +1984,15 @@ impl Parser {
                         let field_tok = &cur.trees[cur.idx];
                         let field_name = match &field_tok.item {
                             TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                            TokenTree::Lit(Lit::Integer(idx))
+                                if *idx >= 0 && !self.in_type_expr =>
+                            {
+                                idx.to_string()
+                            }
                             other => {
                                 return Err(Syntax::error(
                                     &format!(
-                                        "Expected a field identifier after `.`, found {}",
+                                        "Expected a field identifier or tuple index after `.`, found {}",
                                         other
                                     ),
                                     &field_tok.span,
@@ -2507,8 +2550,44 @@ impl Parser {
     /// Raises a syntax error if the operator string is
     /// invalid.
     pub(super) fn to_op(name: &str, span: &Span) -> Result<ResOp, Syntax> {
+        if name == "@" {
+            return Err(Syntax::error(
+                "Invalid operator `@` (for whole-pattern alias bindings write postfix `pattern as name`, e.g. `Cfg { host, .. } as cfg`; `@pub` is only valid at module top level)",
+                span,
+            ));
+        }
         ResOp::try_new(name)
             .ok_or_else(|| Syntax::error(&format!("Invalid operator `{}`", name), span))
+    }
+
+    /// Parses an expression inside an `if`/`else` branch or lambda body,
+    /// allowing direct mutation (`x := expr`) while stopping before `,` and `else`.
+    pub(super) fn expr_in_branch_or_lambda(
+        &mut self,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let lhs = self.expr(cur, Prec::Or)?;
+        if cur.idx < cur.trees.len() {
+            if let TokenTree::Op(op, spacing) = &cur.trees[cur.idx].item {
+                if op == ":=" {
+                    if !spacing.is_symmetric() {
+                        return Err(Syntax::error(
+                            "Asymmetric whitespace around binary operator `:=`: put spaces on both sides (`a := b`) or neither side (`a:=b`)",
+                            &cur.trees[cur.idx].span,
+                        ));
+                    }
+                    let pat = self.ast_to_pattern(lhs)?;
+                    cur.idx += 1;
+                    let rhs = self.expr_in_branch_or_lambda(cur)?;
+                    let combined = Span::combine(&pat.span, &rhs.span);
+                    return Ok(Spanned::new(
+                        AST::Base(Base::mut_assign(pat, rhs)),
+                        combined,
+                    ));
+                }
+            }
+        }
+        Ok(lhs)
     }
 
     fn op_prec(op: ResOp) -> Prec {
@@ -2603,10 +2682,11 @@ impl Parser {
         let first_tok = &cur.trees[cur.idx];
         let first_field = match &first_tok.item {
             TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+            TokenTree::Lit(Lit::Integer(idx)) if *idx >= 0 => idx.to_string(),
             other => {
                 return Err(Syntax::error(
                     &format!(
-                        "Expected a field identifier after `.`, found {}",
+                        "Expected a field identifier or tuple index after `.`, found {}",
                         other
                     ),
                     &first_tok.span,
@@ -2625,7 +2705,7 @@ impl Parser {
             Span::combine(&start_span, &end_span),
         );
 
-        // Chain immediately adjacent `.sub` projections inside the same section (`.db.port`).
+        // Chain immediately adjacent `.sub` projections inside the same section (`.db.port`, `.0.1`).
         while cur.idx + 1 < cur.trees.len()
             && matches!(
                 &cur.trees[cur.idx].item,
@@ -2636,9 +2716,13 @@ impl Parser {
             let seg_tok = &cur.trees[cur.idx];
             let seg_name = match &seg_tok.item {
                 TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                TokenTree::Lit(Lit::Integer(idx)) if *idx >= 0 => idx.to_string(),
                 other => {
                     return Err(Syntax::error(
-                        &format!("Expected a field identifier after `.`, found {}", other),
+                        &format!(
+                            "Expected a field identifier or tuple index after `.`, found {}",
+                            other
+                        ),
                         &seg_tok.span,
                     ))
                 }

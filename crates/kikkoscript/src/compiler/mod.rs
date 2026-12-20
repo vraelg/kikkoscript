@@ -495,9 +495,11 @@ pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
                 xs.iter().any(|x| ast_contains_trait_or_impl(&x.item))
             }
             crate::construct::tree::Sugar::Group(e)
-            | crate::construct::tree::Sugar::Spread(e)
             | crate::construct::tree::Sugar::TypeNot(e) => {
                 ast_contains_trait_or_impl(&e.item)
+            }
+            crate::construct::tree::Sugar::Spread(opt) => {
+                opt.as_deref().is_some_and(|e| ast_contains_trait_or_impl(&e.item))
             }
             crate::construct::tree::Sugar::OpenRecord(fs)
             | crate::construct::tree::Sugar::NominalOpenRecord(_, fs) => {

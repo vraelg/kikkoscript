@@ -226,10 +226,11 @@ impl Parser {
         }
         let params = self.extract_lambda_params(left)?;
         cur.idx += 1; // move past `->`
-        // Allow boolean chains and pipelines inside unparenthesized lambda bodies
-        // (`n -> n >= 1 and n <= 65535`, `x -> x |> f |> g`) while still terminating
+        // Allow boolean chains, pipelines, and direct `:=` mutations inside
+        // unparenthesized lambda bodies (`n -> n >= 1 and n <= 65535`,
+        // `x -> x |> f |> g`, `x -> cnt := cnt + x`) while still terminating
         // before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
-        let mut body = self.expr(cur, Prec::Or)?;
+        let mut body = self.expr_in_branch_or_lambda(cur)?;
         for pat in params.into_iter().rev() {
             let combined = Span::combine(&pat.span, &body.span);
             body = Spanned::new(AST::Lambda(Lambda::new(pat, body)), combined);

@@ -195,7 +195,7 @@ impl Fiber {
                 .ok_or_else(|| {
                     Trace::error(
                         "Arithmetic",
-                        "Rational overflow in addition",
+                        "Rational overflow in addition (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                         vec![self.current_span()],
                     )
                 }),
@@ -341,7 +341,7 @@ impl Fiber {
                 .ok_or_else(|| {
                     Trace::error(
                         "Arithmetic",
-                        "Rational overflow in subtraction",
+                        "Rational overflow in subtraction (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                         vec![self.current_span()],
                     )
                 }),
@@ -396,7 +396,7 @@ impl Fiber {
             Data::Rat(r) => Data::rat(r.checked_neg().ok_or_else(|| {
                 Trace::error(
                     "Arithmetic",
-                    "Rational overflow in negation",
+                    "Rational overflow in negation (exact `Rat` value exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                     vec![self.current_span()],
                 )
             })?),
@@ -447,7 +447,7 @@ impl Fiber {
                 Data::rat(l.checked_mul(*r).ok_or_else(|| {
                     Trace::error(
                         "Arithmetic",
-                        "Rational overflow in multiplication",
+                        "Rational overflow in multiplication (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                         vec![self.current_span()],
                     )
                 })?)
@@ -526,7 +526,7 @@ impl Fiber {
                 Ok(None) => {
                     return Err(Trace::error(
                         "Arithmetic",
-                        "Rational overflow in division",
+                        "Rational overflow in division (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                         vec![self.current_span()],
                     ))
                 }
@@ -588,7 +588,7 @@ impl Fiber {
                 Ok(None) => {
                     return Err(Trace::error(
                         "Arithmetic",
-                        "Rational overflow in remainder",
+                        "Rational overflow in remainder (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                         vec![self.current_span()],
                     ))
                 }
@@ -659,7 +659,7 @@ impl Fiber {
                     Ok(None) => {
                         return Err(Trace::error(
                             "Arithmetic",
-                            "Rational overflow in exponentiation",
+                            "Rational overflow in exponentiation (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                             vec![self.current_span()],
                         ))
                     }
@@ -1059,6 +1059,32 @@ impl Fiber {
         // Perceus borrowed read: read field directly off the stack before replacing.
         let found = match (self.stack.peek_at(1), self.stack.peek_at(0)) {
             (Data::Record(map), Data::String(key)) => map.get(key).cloned(),
+            (Data::Tuple(elems), Data::String(key)) => {
+                if let Ok(idx) = key.as_str().parse::<usize>() {
+                    if let Some(val) = elems.get(idx).cloned() {
+                        Some(val)
+                    } else {
+                        return Err(Trace::error(
+                            "Field",
+                            &format!(
+                                "Tuple index `.{}` is out of bounds for {}-element tuple",
+                                idx,
+                                elems.len()
+                            ),
+                            vec![self.current_span()],
+                        ));
+                    }
+                } else {
+                    return Err(Trace::error(
+                        "Field",
+                        &format!(
+                            "Cannot access field `{}` on tuple (use numeric index like `.0`)",
+                            key
+                        ),
+                        vec![self.current_span()],
+                    ));
+                }
+            }
             (other, Data::String(key)) => {
                 return Err(Trace::error(
                     "Field",
@@ -1152,13 +1178,25 @@ impl Fiber {
                 ))
             }
         };
-        // Perceus borrowed-read fast path: inspect inline local record without cloning `Arc`.
-        if let Some(Slot::Data(Data::Record(map))) = self.stack.get_local_slot(local) {
-            if let Some(val) = map.get(key.as_str()).cloned() {
-                self.stack.push_data(val);
-                self.ip += 5;
-                return Ok(Tick::Continue);
+        // Perceus borrowed-read fast path: inspect inline local record/tuple without cloning `Arc`.
+        match self.stack.get_local_slot(local) {
+            Some(Slot::Data(Data::Record(map))) => {
+                if let Some(val) = map.get(key.as_str()).cloned() {
+                    self.stack.push_data(val);
+                    self.ip += 5;
+                    return Ok(Tick::Continue);
+                }
             }
+            Some(Slot::Data(Data::Tuple(elems))) => {
+                if let Ok(idx) = key.as_str().parse::<usize>() {
+                    if let Some(val) = elems.get(idx).cloned() {
+                        self.stack.push_data(val);
+                        self.ip += 5;
+                        return Ok(Tick::Continue);
+                    }
+                }
+            }
+            _ => {}
         }
         let key_owned = key.clone();
         let rec_val = self.load_local_val(local)?;
@@ -1171,6 +1209,34 @@ impl Fiber {
                 } else {
                     self.ip += 5;
                     Ok(Tick::Yield(Self::missing_field_condition(key_owned, rec_val)))
+                }
+            }
+            Data::Tuple(ref elems) => {
+                if let Ok(idx) = key_owned.as_str().parse::<usize>() {
+                    if let Some(val) = elems.get(idx).cloned() {
+                        self.stack.push_data(val);
+                        self.ip += 5;
+                        Ok(Tick::Continue)
+                    } else {
+                        Err(Trace::error(
+                            "Field",
+                            &format!(
+                                "Tuple index `.{}` is out of bounds for {}-element tuple",
+                                idx,
+                                elems.len()
+                            ),
+                            vec![self.current_span()],
+                        ))
+                    }
+                } else {
+                    Err(Trace::error(
+                        "Field",
+                        &format!(
+                            "Cannot access field `{}` on tuple (use numeric index like `.0`)",
+                            key_owned
+                        ),
+                        vec![self.current_span()],
+                    ))
                 }
             }
             other => Err(Trace::error(

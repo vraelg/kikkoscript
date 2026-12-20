@@ -127,6 +127,7 @@ impl RegexProgram {
             sym_literal,
             params,
             in_capture_markers: 0,
+            in_bracket_group: 0,
             next_pos_slot: 0,
         };
         let root = parser.parse_alt(None).map_err(RegexCompileError::new)?;

@@ -1417,14 +1417,12 @@ impl Parser {
         cur.idx += 1;
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
-                "Expected `<Trait> <Type> = { method = fn, ... }` after `impl`",
+                "Expected `<Trait> <Type> = do method = fn, ... end` after `impl`",
                 &kw_span,
             ));
         }
 
-        // Scan header tokens up to the `=` (if present) or `{ ... }` body block.
-        // Note: a structural record target `{ name: String }` may itself be a
-        // `TokenTree::Block`, so find the LAST `TokenTree::Block` in `cur.trees[cur.idx..]`.
+        // Scan header tokens up to the `=` (if present) or `do ... end` body block.
         let header_start = cur.idx;
         let mut block_idx = None;
         for idx in (header_start..cur.trees.len()).rev() {
@@ -1435,7 +1433,7 @@ impl Parser {
         }
         let Some(block_idx) = block_idx else {
             return Err(Syntax::error(
-                "Expected `{ method = fn, ... }` body in `impl` declaration",
+                "Expected `do method = fn, ... end` body in `impl` declaration",
                 &cur.trees[header_start].span,
             ));
         };
@@ -1449,7 +1447,7 @@ impl Parser {
         let header = &cur.trees[header_start..header_end];
         if header.is_empty() {
             return Err(Syntax::error(
-                "Expected `<Trait> <Type>` header before `{ ... }` in `impl`",
+                "Expected `<Trait> <Type>` header before `do ... end` in `impl`",
                 &cur.trees[block_idx].span,
             ));
         }
@@ -1464,7 +1462,7 @@ impl Parser {
             .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"));
         if let (Some(_), Some(wp)) = (fat_arrow_pos, where_pos) {
             return Err(Syntax::error(
-                "Use either `impl Constraint => Trait for Type { ... }` or `impl Trait for Type where Constraint { ... }`, not both",
+                "Use either `impl Constraint => Trait for Type do ... end` or `impl Trait for Type where Constraint do ... end`, not both",
                 &header[wp].span,
             ));
         }
@@ -1542,7 +1540,7 @@ impl Parser {
         if target_tokens.is_empty() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected a target type after `impl {}` (e.g. `impl {} for Int {{ ... }}`)",
+                    "Expected a target type after `impl {}` (e.g. `impl {} for Int do ... end`)",
                     trait_name, trait_name
                 ),
                 &trait_span,
@@ -1585,65 +1583,94 @@ impl Parser {
         let mut methods = Vec::new();
         let mut seen = HashSet::new();
 
+        let mut flat_entries: Vec<Spanned<Vec<Spanned<TokenTree>>>> = Vec::new();
         for line in lines {
-            let slices = Parser::split_top_level_commas(&line.item, false);
-            for entry in slices {
-                if entry.is_empty() {
-                    continue;
+            for slice in Parser::split_top_level_commas(&line.item, false) {
+                if !slice.is_empty() {
+                    let sp = Spanned::build(slice).unwrap_or_else(|| line.span.clone());
+                    flat_entries.push(Spanned::new(slice.to_vec(), sp));
                 }
-                let method_name = match &entry[0].item {
-                    TokenTree::Iden(s) if ResIden::try_new(s).is_none() => s.clone(),
-                    other => {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Expected a method definition `name = fn` inside `impl {}`, found {}",
-                                trait_name, other
-                            ),
-                            &entry[0].span,
-                        ))
-                    }
-                };
-                if crate::compiler::interface::is_reserved_compiler_ident(&method_name) {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Identifier `{}` uses a compiler-reserved internal prefix",
-                            method_name
-                        ),
-                        &entry[0].span,
-                    ));
-                }
-                if !seen.insert(method_name.clone()) {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Duplicate method `{}` inside `impl {}`",
-                            method_name, trait_name
-                        ),
-                        &entry[0].span,
-                    ));
-                }
-                if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=") {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Expected `{} = <function>` inside `impl {}`",
-                            method_name, trait_name
-                        ),
-                        &entry[0].span,
-                    ));
-                }
-                let impl_tokens = &entry[2..];
-                let mut impl_cur = Cursor::new(impl_tokens);
-                let impl_ast = self.expr(&mut impl_cur, Prec::None)?;
-                if impl_cur.idx < impl_tokens.len() {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Unexpected trailing tokens in implementation of `{}` inside `impl {}`",
-                            method_name, trait_name
-                        ),
-                        &impl_tokens[impl_cur.idx].span,
-                    ));
-                }
-                methods.push((method_name, entry[0].span.clone(), impl_ast));
             }
+        }
+
+        let mut ei = 0usize;
+        while ei < flat_entries.len() {
+            let entry = &flat_entries[ei].item;
+            let method_name = match &entry[0].item {
+                TokenTree::Iden(s) if ResIden::try_new(s).is_none() => s.clone(),
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a method definition `name = fn` or `name x = body` inside `impl {}`, found {}",
+                            trait_name, other
+                        ),
+                        &entry[0].span,
+                    ))
+                }
+            };
+            if crate::compiler::interface::is_reserved_compiler_ident(&method_name) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Identifier `{}` uses a compiler-reserved internal prefix",
+                        method_name
+                    ),
+                    &entry[0].span,
+                ));
+            }
+            if !seen.insert(method_name.clone()) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Duplicate method `{}` inside `impl {}`",
+                        method_name, trait_name
+                    ),
+                    &entry[0].span,
+                ));
+            }
+
+            if Self::as_fn_clause_line(entry).is_some() {
+                let mut end = ei + 1;
+                while end < flat_entries.len()
+                    && Self::as_fn_clause_line(&flat_entries[end].item)
+                        .is_some_and(|(next_name, _, _, _)| next_name == method_name)
+                {
+                    end += 1;
+                }
+                let start_span = flat_entries[ei].span.clone();
+                let name_span = flat_entries[ei].item[0].span.clone();
+                let (impl_ast, _) = self.build_fn_clauses_body(
+                    &method_name,
+                    &start_span,
+                    &name_span,
+                    &flat_entries[ei..end],
+                )?;
+                methods.push((method_name, name_span, impl_ast));
+                ei = end;
+                continue;
+            }
+
+            if entry.len() < 3 || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=") {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `{0} = <function>` or `{0} <params> = <body>` inside `impl {1}`",
+                        method_name, trait_name
+                    ),
+                    &entry[0].span,
+                ));
+            }
+            let impl_tokens = &entry[2..];
+            let mut impl_cur = Cursor::new(impl_tokens);
+            let impl_ast = self.expr(&mut impl_cur, Prec::None)?;
+            if impl_cur.idx < impl_tokens.len() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Unexpected trailing tokens in implementation of `{}` inside `impl {}`",
+                        method_name, trait_name
+                    ),
+                    &impl_tokens[impl_cur.idx].span,
+                ));
+            }
+            methods.push((method_name, entry[0].span.clone(), impl_ast));
+            ei += 1;
         }
 
         if methods.is_empty() {
@@ -1816,7 +1843,7 @@ impl Parser {
         }
     }
 
-    /// Parses `mod { ... }` module definitions.
+    /// Parses `mod do ... end` module definitions.
     pub(super) fn parse_mod(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -1824,14 +1851,14 @@ impl Parser {
         let kw_span = cur.trees[cur.idx].span.clone();
         cur.idx += 1;
         if cur.idx >= cur.trees.len() {
-            return Err(Syntax::error("Expected `{ ... }` block after `mod`", &kw_span));
+            return Err(Syntax::error("Expected `do ... end` block after `mod`", &kw_span));
         }
         let block_tok = &cur.trees[cur.idx];
         let lines = match &block_tok.item {
             TokenTree::Block(lines) => lines,
             other => {
                 return Err(Syntax::error(
-                    &format!("Expected `{{ ... }}` block after `mod`, found {}", other),
+                    &format!("Expected `do ... end` block after `mod`, found {}", other),
                     &block_tok.span,
                 ))
             }
@@ -2029,6 +2056,18 @@ impl Parser {
         let mut block_items: Option<UseItems<SharedSymbol>> = None;
 
         while cur.idx < cur.trees.len() {
+            if matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "::") {
+                return Err(Syntax::error(
+                    "KikkoScript uses `.` rather than `::` in `use` module paths (write `use a.b` or `use a.{ b }`)",
+                    &cur.trees[cur.idx].span,
+                ));
+            }
+            if matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == ".*") {
+                return Err(Syntax::error(
+                    "KikkoScript uses `{ .. }` rather than `*` for wildcard imports (write `use a.{ .. }`)",
+                    &cur.trees[cur.idx].span,
+                ));
+            }
             if !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == ".") {
                 break;
             }
@@ -2054,6 +2093,12 @@ impl Parser {
                     last_span = next_tok.span.clone();
                     cur.idx += 1;
                     break;
+                }
+                TokenTree::Op(op, _) if op == "*" => {
+                    return Err(Syntax::error(
+                        "KikkoScript uses `{ .. }` rather than `*` for wildcard imports (write `use a.{ .. }`)",
+                        &next_tok.span,
+                    ));
                 }
                 other => {
                     return Err(Syntax::error(
@@ -2168,6 +2213,12 @@ impl Parser {
                 [tok] => {
                     let name = match &tok.item {
                         TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        TokenTree::Op(op, _) if op == "*" => {
+                            return Err(Syntax::error(
+                                "KikkoScript uses `..` rather than `*` for wildcard imports (write `use a.{ .. }`)",
+                                &tok.span,
+                            ));
+                        }
                         other => {
                             return Err(Syntax::error(
                                 &format!("Expected an import name, found {}", other),

@@ -59,7 +59,7 @@
   - Raku-style indented heredocs (`q:to/END/` with arbitrary delimiter text and closing-delimiter column indent stripping).
   - Explicit UTF-8 layers (`str-bytes`, `str-scalars`, `str-graphemes` with zero-dep UAX #29 extended grapheme cluster splitting).
 - [x] **Macro Ergonomics (`quote` Quasiquote) & `match` Guards**
-  - Compile-time `quote { ... }` / `quote (...)` / `quote [...]` quasiquote with `$var`, `$(expr)`, and `..$list` splicing preserving macro hygiene.
+  - Compile-time `quote do ... end` / `quote { ... }` / `quote (...)` / `quote [...]` quasiquote with `$var`, `$(expr)`, and `..$list` splicing preserving macro hygiene.
   - Pattern `match` guards (`| pat if cond -> body`) wired through parser, exhaustiveness, HM, `Simple-Sub`, Vaporization, and compiler.
 - [x] **Stage-1 & Stage-2 Real-World Dogfooding & Soundness Suite (`tests/dogfood_experiments.rs`, `tests/hm_vs_simplesub.rs`)**
   - Metacircular evaluator in `.kk`, pure-`.kk` condition-powered TOML parser (Exp #3), mini O'Doyle Rules (Exp #5), Kikko/Nix config evaluator (Exp #9), JSON/`jq`-lite (Exp #14), and 40-case HM soundness `proptest` fuzz suite.

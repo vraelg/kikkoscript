@@ -35,7 +35,9 @@ fn source_path_string(source: &Source) -> String {
 fn filter_public_symbols(symbols: Vec<DocumentSymbolInfo>) -> Vec<DocumentSymbolInfo> {
     symbols
         .into_iter()
-        .filter(|sym| sym.is_public && !sym.name.starts_with("__"))
+        .filter(|sym| {
+            sym.is_public && !sym.name.starts_with("__") && !sym.name.ends_with("#mh")
+        })
         .map(|mut sym| {
             if !sym.children.is_empty() {
                 sym.children = filter_public_symbols(sym.children);

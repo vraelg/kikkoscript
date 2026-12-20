@@ -25,13 +25,33 @@ type PhaserCapBlock<'a> = (
     Span,
 );
 
+/// Returns `true` when the token slice immediately following a top-level `|`
+/// begins a new `match` / `handle` / `restart` arm (reaching a top-level `->`
+/// before any unannotated `|` delimiter) rather than continuing a union type
+/// annotation (`expr :: Int | String`) in an arm body.
+fn starts_new_arm(rest: &[Spanned<TokenTree>]) -> bool {
+    let mut pat_ann = false;
+    for tok in rest {
+        match &tok.item {
+            TokenTree::Op(op, _) if op == "::" => pat_ann = true,
+            TokenTree::Op(op, _) if op == "->" => return true,
+            TokenTree::Iden(kw) if kw == "if" => pat_ann = false,
+            TokenTree::Op(op, _) if op == "|" && !pat_ann => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Splits a `match` / `handle` / `restart` arm line on top-level `|` arm
 /// delimiters while preserving `|` inside inline union type annotations
-/// (`| x :: Int | String -> ...`) before `->`.
+/// (`| x :: Int | String -> ...`) before `->` as well as body union annotations
+/// (`| 1 -> y :: Int | String | 2 -> 3`).
 fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
     let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
     let mut slice_start = 0usize;
     let mut in_type_ann = false;
+    let mut in_body = false;
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.item {
             TokenTree::Op(op, _) if op == "::" => {
@@ -39,15 +59,21 @@ fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]
             }
             TokenTree::Op(op, _) if op == "->" => {
                 in_type_ann = false;
+                in_body = true;
             }
             TokenTree::Iden(kw) if kw == "if" => {
                 in_type_ann = false;
             }
-            TokenTree::Op(op, _) if op == "|" && !in_type_ann => {
+            TokenTree::Op(op, _)
+                if op == "|"
+                    && (!in_type_ann || (in_body && starts_new_arm(&tokens[idx + 1..]))) =>
+            {
                 if idx > slice_start {
                     arm_slices.push(&tokens[slice_start..idx]);
                 }
                 slice_start = idx + 1;
+                in_type_ann = false;
+                in_body = false;
             }
             _ => {}
         }
@@ -99,7 +125,7 @@ impl Parser {
             ));
         }
 
-        let then_branch = self.expr(cur, Prec::Or)?;
+        let then_branch = self.expr_in_branch_or_lambda(cur)?;
 
         let (else_branch, end_span) = if cur.idx < cur.trees.len()
             && matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "else")
@@ -112,7 +138,7 @@ impl Parser {
                     &else_kw_span,
                 ));
             }
-            let branch = self.expr(cur, Prec::Or)?;
+            let branch = self.expr_in_branch_or_lambda(cur)?;
             let span = branch.span.clone();
             (branch, span)
         } else {
@@ -346,8 +372,8 @@ impl Parser {
         None
     }
 
-    /// Parses optional explicit capability binder `[k]` followed by `{ | ... }`
-    /// handler arms for `handle ... with [k] { ... }` and `handler [k] { ... }`.
+    /// Parses optional explicit capability binder `[k]` followed by `do | ... end`
+    /// handler arms for `handle ... with [k] do ... end` and `handler [k] do ... end`.
     fn parse_with_cap_and_handle_arms(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -357,7 +383,7 @@ impl Parser {
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected a `{{ ... }}` handler block (or `k {{ ... }}`) in `{}`",
+                    "Expected a `do ... end` handler block (or `k do ... end`) in `{}`",
                     form_name
                 ),
                 head_span,
@@ -373,7 +399,7 @@ impl Parser {
             {
                 return Err(Syntax::error(
                     &format!(
-                        "Cannot use keyword `{}` as handler capability name (e.g. `with k {{ ... }}`)",
+                        "Cannot use keyword `{}` as handler capability name (e.g. `with k do ... end`)",
                         cap_name
                     ),
                     &cur.trees[cur.idx].span,
@@ -394,7 +420,7 @@ impl Parser {
                 .unwrap_or_else(|| head_span.clone());
             return Err(Syntax::error(
                 &format!(
-                    "Expected a `{{ ... }}` handler arm block in `{}`",
+                    "Expected a `do ... end` handler arm block in `{}`",
                     form_name
                 ),
                 &err_span,
@@ -565,7 +591,7 @@ impl Parser {
         let body_start = cur.idx;
         if body_start >= cur.trees.len() {
             return Err(Syntax::error(
-                "Expected an expression and `with [k] { ... }` handler block after `handle`",
+                "Expected an expression and `with [k] do ... end` handler block after `handle`",
                 &kw_span,
             ));
         }
@@ -576,7 +602,7 @@ impl Parser {
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| kw_span.clone());
             return Err(Syntax::error(
-                "Expected `with` before handler block (e.g. `handle expr with { | raise _ -> ... }` or `handle expr with k { | Ask x -> k.resume x }`)",
+                "Expected `with` before handler block (e.g. `handle expr with do | raise _ -> ... end` or `handle expr with k do | Ask x -> k.resume x end`)",
                 &err_span,
             ));
         };
@@ -717,7 +743,7 @@ impl Parser {
         cur.idx += 1;
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
-                "Expected a cleanup expression after `defer` (e.g. `defer (Close h)` or `defer { ... }`)",
+                "Expected a cleanup expression after `defer` (e.g. `defer (Close h)` or `defer do ... end`)",
                 &kw_span,
             ));
         }
@@ -812,7 +838,7 @@ impl Parser {
                         .map(|t| t.span.clone())
                         .unwrap_or_else(|| kw_span.clone());
                     return Err(Syntax::error(
-                        "Expected a `{ | Restart-Label ... -> ... }` block after `on-restart`",
+                        "Expected a `do | :restart-name ... -> ... end` block after `on-restart`",
                         &err_span,
                     ));
                 }
@@ -824,7 +850,7 @@ impl Parser {
                 idx += 1;
                 if idx < line.len() {
                     return Err(Syntax::error(
-                        "Place the protected body on the lines following `on-restart { ... }`",
+                        "Place the protected body on the lines following `on-restart do ... end`",
                         &line[idx].span,
                     ));
                 }
@@ -843,7 +869,7 @@ impl Parser {
                 if idx < line.len() {
                     return Err(Syntax::error(
                         &format!(
-                            "Place the protected body on the lines following `{} {{ ... }}`",
+                            "Place the protected body on the lines following `{} do ... end`",
                             kw_name
                         ),
                         &line[idx].span,
@@ -866,7 +892,7 @@ impl Parser {
                 idx = line_cur.idx;
                 if idx < line.len() {
                     return Err(Syntax::error(
-                        "Place the protected body on the lines following `on-effect { ... }`",
+                        "Place the protected body on the lines following `on-effect do ... end`",
                         &line[idx].span,
                     ));
                 }
@@ -891,7 +917,7 @@ impl Parser {
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected a `{{ ... }}` handler block (or `err {{ ... }}`) after `{}`",
+                    "Expected a `do ... end` handler block (or `err do ... end`) after `{}`",
                     form_name
                 ),
                 head_span,
@@ -907,7 +933,7 @@ impl Parser {
             {
                 return Err(Syntax::error(
                     &format!(
-                        "Cannot use keyword `{}` as handler capability name (e.g. `{} err {{ ... }}`)",
+                        "Cannot use keyword `{}` as handler capability name (e.g. `{} err do ... end`)",
                         cap_name, form_name
                     ),
                     &cur.trees[cur.idx].span,
@@ -928,7 +954,7 @@ impl Parser {
                 .unwrap_or_else(|| head_span.clone());
             return Err(Syntax::error(
                 &format!(
-                    "Expected a `{{ ... }}` handler arm block after `{}`",
+                    "Expected a `do ... end` handler arm block after `{}`",
                     form_name
                 ),
                 &err_span,
@@ -1072,7 +1098,7 @@ impl Parser {
                         let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                         Syntax::error(
                             &format!(
-                                "Expected `Restart-Label pattern -> body` inside `{}` arm",
+                                "Expected `:restart-name pattern -> body` inside `{}` arm",
                                 form_name
                             ),
                             &span,
@@ -1085,7 +1111,7 @@ impl Parser {
                     let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
                     return Err(Syntax::error(
                         &format!(
-                            "Expected `Restart-Label pattern -> body` inside `{}` arm",
+                            "Expected `:restart-name pattern -> body` inside `{}` arm",
                             form_name
                         ),
                         &span,
@@ -1131,7 +1157,7 @@ impl Parser {
         Ok(arms)
     }
 
-    /// Parses `restart <body> with { | <Title-Kebab> [<pattern>] -> <recovery> }`.
+    /// Parses `restart <body> with do | <:restart-name> [<pattern>] -> <recovery> end`.
     pub(super) fn parse_restart(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -1142,7 +1168,7 @@ impl Parser {
         let body_start = cur.idx;
         if body_start >= cur.trees.len() {
             return Err(Syntax::error(
-                "Expected an expression and `with { ... }` restart block after `restart`",
+                "Expected an expression and `with do ... end` restart block after `restart`",
                 &kw_span,
             ));
         }
@@ -1153,7 +1179,7 @@ impl Parser {
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| kw_span.clone());
             return Err(Syntax::error(
-                "Expected `with` before restart block (e.g. `restart expr with { | Use-Value v -> v }`)",
+                "Expected `with` before restart block (e.g. `restart expr with do | :use-value v -> v end`)",
                 &err_span,
             ));
         };
@@ -1185,7 +1211,7 @@ impl Parser {
                 .map(|t| t.span.clone())
                 .unwrap_or_else(|| cur.trees[with_idx].span.clone());
             return Err(Syntax::error(
-                "Expected a `{ ... }` restart block after `with`",
+                "Expected a `do ... end` restart block after `with`",
                 &err_span,
             ));
         }

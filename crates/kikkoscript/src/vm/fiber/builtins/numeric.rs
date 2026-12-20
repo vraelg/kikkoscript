@@ -142,7 +142,7 @@ impl Fiber {
                 Data::Rat(r) => r.checked_abs().map(Data::rat).ok_or_else(|| {
                     Trace::error(
                         "Arithmetic",
-                        "Rational overflow in `abs`",
+                        "Rational overflow in `abs` (exact `Rat` value exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
                         vec![span.clone()],
                     )
                 }),

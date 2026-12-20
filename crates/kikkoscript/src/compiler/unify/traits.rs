@@ -742,7 +742,7 @@ impl Unifier {
         let trait_def = self.traits.trait_defs.get(&decl.trait_name).cloned().ok_or_else(|| {
             Syntax::error(
                 &format!(
-                    "Unknown trait `{}` in `impl` (declare `trait {} a = {{ ... }}` or import it with `use` first)",
+                    "Unknown trait `{}` in `impl` (declare `trait {} a = do ... end` or import it with `use` first)",
                     decl.trait_name, decl.trait_name
                 ),
                 &decl.trait_span,

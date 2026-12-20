@@ -940,6 +940,12 @@ impl Unifier {
                         span,
                     ))
                 }
+                Ty::Regex => {
+                    return Err(Syntax::error(
+                        "Type `Regex` does not support numeric operations (if you intended division `/`, add spaces around `/` like `a / b` so `/.../` is not lexed as a regex literal)",
+                        span,
+                    ))
+                }
                 Ty::Bytes | Ty::List(_) => {
                     return Err(Syntax::error(
                         &format!(

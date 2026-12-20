@@ -3093,7 +3093,14 @@ pub(super) fn collect_defs_and_symbols(
             }
             Base::Pub(items) => {
                 if is_user_span(&node.span, user_source) {
-                    index.pub_decls.push((owner_mod, (**items).clone()));
+                    let public_items: Vec<_> = items
+                        .iter()
+                        .filter(|(_, exp)| !exp.item.ends_with("#mh"))
+                        .cloned()
+                        .collect();
+                    if !public_items.is_empty() {
+                        index.pub_decls.push((owner_mod, public_items));
+                    }
                 }
             }
             Base::Lit(_)

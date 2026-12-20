@@ -663,6 +663,15 @@ impl Unifier {
                 {
                     self.unify(expected, &adt_ty, span)?;
                     if is_nullary {
+                        if !matches!(inner.item, Pattern::Lit(Lit::Unit)) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Nullary constructor `{0}` takes no payload and cannot match a following pattern (if `{0}` is a parameter before another argument in a lambda or function equation, parenthesize it as `({0})`)",
+                                    tag
+                                ),
+                                span,
+                            ));
+                        }
                         self.bind_pattern(inner, &Ty::Unit, out, allow_open_label)
                     } else {
                         self.bind_pattern(inner, &payload_ty, out, allow_open_label)

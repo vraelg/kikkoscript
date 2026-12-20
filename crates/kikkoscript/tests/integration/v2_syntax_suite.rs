@@ -2177,3 +2177,447 @@ record-to-map (m.mk 1234)
         "record-to-map must reject sealed opaque record outside its defining module"
     );
 }
+
+#[test]
+fn batch3_syntax_parser_macros_and_diagnostics_polish() {
+    let mut host = Host::sandbox(500_000);
+
+    // 10. Parenthesized nullary constructor patterns and unparenthesized hints.
+    let nullary_ok = r#"
+add-opt (Some x) y = x + y
+add-opt (None) y = y
+
+lam = (None) y -> y + 1
+
+(add-opt (Some 10) 5, add-opt None 7, lam None 41)
+"#;
+    assert_eq!(
+        host.eval_str(nullary_ok)
+            .expect("parenthesized (None) must stop parameter absorption"),
+        Data::tuple(vec![Data::Integer(15), Data::Integer(7), Data::Integer(42)])
+    );
+
+    let err_eq = typecheck_with_prelude(Source::source(
+        "add-opt (Some x) y = x + y\nadd-opt None y = y\n",
+    ))
+    .expect_err("unparenthesized None in multi-arg clause must error")
+    .to_string();
+    assert!(
+        err_eq.contains("(None)"),
+        "expected `(None)` hint in multi-clause arity mismatch, got:\n{}",
+        err_eq
+    );
+
+    let err_lam = typecheck_with_prelude(Source::source("f = None y -> y\nf None\n"))
+        .expect_err("bare None absorbing payload must error")
+        .to_string();
+    assert!(
+        err_lam.contains("(None)"),
+        "expected `(None)` hint when nullary constructor absorbs pattern, got:\n{}",
+        err_lam
+    );
+
+    // 11. `end` and `do` shorthand record punning plus formatter idempotence.
+    let pun_src = r#"
+record Span-Rec = { start :: Int, end :: Int }
+record Step-Rec = { do :: Int, end :: Int }
+
+start = 3
+end = 9
+s1 = Span-Rec { start, end }
+s2 = Span-Rec {
+    start,
+    end
+}
+Span-Rec { start = a, end = b } = s1
+Span-Rec { start = c, end } = s2
+
+do = 11
+st = Step-Rec { do, end }
+
+(a, b, c, s1.end, st.do, st.end)
+"#;
+    assert_eq!(
+        host.eval_str(pun_src)
+            .expect("`end` and `do` shorthand record punning must work"),
+        Data::tuple(vec![
+            Data::Integer(3),
+            Data::Integer(9),
+            Data::Integer(3),
+            Data::Integer(9),
+            Data::Integer(11),
+            Data::Integer(9),
+        ])
+    );
+    let formatted_pun =
+        kikkoscript::format::format_source("record Span = { start :: Int, end :: Int }\nmk = s -> Span { start, end }\n")
+            .expect("formatter must accept `end` record punning");
+    let formatted_pun_2 = kikkoscript::format::format_source(&formatted_pun)
+        .expect("second format pass must succeed");
+    assert_eq!(formatted_pun, formatted_pun_2);
+
+    // 12. Syntax and parser ergonomics: `[a, ..]`, `split_arms_on_bar`, `t.0`,
+    //     direct `:=` in `if`/`->`, `impl` equation syntax, and `_` separators.
+    let ergo_src = r#"
+; 12a. `[a, ..]` unnamed rest in list patterns
+head-or-zero = xs -> match xs do
+    | [a, ..] -> a
+    | [] -> 0
+end
+any-list = xs -> match xs do
+    | [..] -> 1
+end
+
+; 12b. `split_arms_on_bar` after body type annotation
+bar-fix = x -> match x do
+    | 1 -> (10 :: Int) | 2 -> 20 | _ -> 30
+end
+bar-unparen = x -> match x do
+    | 1 -> 10 :: Int | 2 -> 20 | _ -> 30
+end
+bar-union :: Int -> Int | String
+bar-union = x -> match x do
+    | 1 -> 10 :: Int | String | 2 -> 20 | _ -> 30
+end
+
+; 12c. Tuple projection `t.0`, `t.1`, chained `.0.1`, annotated function
+pair = (10, "ok")
+nested = ((1, 2), 3)
+first-of :: (Int, String) -> Int
+first-of = t -> t.0
+
+; 12d. Direct `:=` in `if` branches and lambda bodies
+mut total = 0
+if true then total := total + 5 else total := total + 100
+if false then total := total + 100 else total := total + 7
+_ = map (x -> total := total + x) [1, 2, 3]
+(bump, tag) = (x -> total := total + x, 99)
+bump 4
+
+; 12e. `impl` method equation syntax (1-arg, multi-arg, multi-clause guarded)
+trait Combine a = do
+    comb :: a -> a -> a
+    label-of :: a -> String
+end
+type Box-Val = | Empty | Full Int
+impl Combine Box-Val = do
+    comb (Empty) b = b
+    comb a Empty = a
+    comb (Full x) (Full y) = Full (x + y)
+    label-of Empty = "empty"
+    label-of (Full n) if n > 0 = "pos"
+    label-of (Full _) = "nonpos"
+end
+
+; 12f. Numeric `_` digit separators
+big = 1_000_000
+hex = 0xFF_FF
+bin = 0b1010_0101
+dec = 1_000.5_0
+flt = 1_000e1_0
+
+(
+    head-or-zero [7, 8, 9],
+    any-list [],
+    bar-fix 2 + bar-unparen 2,
+    bar-union 2,
+    pair.0,
+    nested.0.1,
+    first-of pair,
+    total,
+    tag,
+    label-of (comb (Full 2) (Full 3)),
+    label-of Empty,
+    big,
+    hex,
+    bin,
+    dec == 1000.5,
+    flt == 1000e10,
+)
+"#;
+    assert_eq!(
+        host.eval_str(ergo_src)
+            .expect("all Batch 3 syntax ergonomics features must run cleanly"),
+        Data::tuple(vec![
+            Data::Integer(7),
+            Data::Integer(1),
+            Data::Integer(40),
+            Data::Integer(20),
+            Data::Integer(10),
+            Data::Integer(2),
+            Data::Integer(10),
+            Data::Integer(22),
+            Data::Integer(99),
+            Data::string("pos"),
+            Data::string("empty"),
+            Data::Integer(1_000_000),
+            Data::Integer(0xFFFF),
+            Data::Integer(0b1010_0101),
+            Data::Boolean(true),
+            Data::Boolean(true),
+        ])
+    );
+
+    // Bare `[1, ..]` in expression position is rejected cleanly.
+    assert!(
+        typecheck_with_prelude(Source::source("xs = [1, ..]\n")).is_err(),
+        "bare `..` in list literal expression must fail"
+    );
+    // Out-of-bounds tuple index and unknown-arity tuple index fail cleanly.
+    let oob_err = typecheck_with_prelude(Source::source("t = (1, 2)\nt.2\n"))
+        .expect_err("t.2 on 2-tuple must fail")
+        .to_string();
+    assert!(oob_err.contains("out of bounds"), "got:\n{}", oob_err);
+    let unk_err = typecheck_with_prelude(Source::source("f = t -> t.0\n"))
+        .expect_err("unannotated t -> t.0 must fail")
+        .to_string();
+    assert!(unk_err.contains("known tuple type"), "got:\n{}", unk_err);
+
+    // 13. Macro hygiene: local variable shadowing, pipe RHS, infix diagnostic.
+    let macro_hygiene_src = r#"
+; Local variable bindings shadow unsigiled prelude macros (`comment`, `when`, `unless`).
+comment = "a note"
+c-copy = comment
+
+mut when = 10
+when := when + 5
+
+f-param = comment -> comment
+g-param = unless -> if true then unless else 0
+m-arm = s -> match s do
+    | comment if comment != "" -> comment
+    | _ -> "empty"
+end
+when-eq x = x + 1
+
+val-mod = mod do
+    @pub { comment }
+    comment = "from-mod"
+end
+use-shadow = do
+    use val-mod.{ comment }
+    comment
+end
+
+; Pipe RHS macro calls
+macro adder = [n] -> quote do x -> x + $n end
+piped = 5 |> adder 10 |> adder 2
+
+; Zero-arg macro on pipe RHS
+macro dbl-fn = [] -> quote do x -> x * 2 end
+piped-zero = 7 |> dbl-fn |> adder 1
+
+(c-copy, when, f-param "ok", g-param 8, m-arm "hi", when-eq 4, use-shadow, piped, piped-zero)
+"#;
+    assert_eq!(
+        host.eval_str(macro_hygiene_src)
+            .expect("local lexical shadowing and pipe RHS macro calls must work"),
+        Data::tuple(vec![
+            Data::string("a note"),
+            Data::Integer(15),
+            Data::string("ok"),
+            Data::Integer(8),
+            Data::string("hi"),
+            Data::Integer(5),
+            Data::string("from-mod"),
+            Data::Integer(17),
+            Data::Integer(15),
+        ])
+    );
+
+    let infix_mac_err = typecheck_with_prelude(Source::source(
+        "macro dbl = [x] -> quote do $x * 2 end\ny = 1 + dbl 5\n",
+    ))
+    .expect_err("unparenthesized macro after infix + must emit direct hint")
+    .to_string();
+    assert!(
+        infix_mac_err.contains("1 + (dbl") || infix_mac_err.contains("parenthesize"),
+        "expected infix macro parenthesization hint, got:\n{}",
+        infix_mac_err
+    );
+
+    // 14. `quote { ... }` block-statement diagnostic and private `#mh` macro helpers.
+    let quote_brace_err = typecheck_with_prelude(Source::source(
+        "macro bad = [x] -> quote {\n    tmp = $x + 1\n    tmp * 2\n}\n",
+    ))
+    .expect_err("block statements inside `quote { ... }` must hint `quote do ... end`")
+    .to_string();
+    assert!(
+        quote_brace_err.contains("quote do ... end"),
+        "expected `quote do ... end` hint, got:\n{}",
+        quote_brace_err
+    );
+
+    let quote_expr_err = typecheck_with_prelude(Source::source(
+        "macro bad = [x] -> quote { $x + 1 }\n",
+    ))
+    .expect_err("infix expression inside `quote { ... }` must hint `quote do ... end`")
+    .to_string();
+    assert!(
+        quote_expr_err.contains("quote do ... end"),
+        "expected `quote do ... end` hint, got:\n{}",
+        quote_expr_err
+    );
+
+    let priv_helper_src = r#"
+helper-mod = mod do
+    @pub { wrap }
+    secret-triple x = x * 3
+    macro wrap = [v] -> quote do secret-triple ($v) end
+end
+use helper-mod.{ wrap }
+wrap 14
+"#;
+    assert_eq!(
+        host.eval_str(priv_helper_src)
+            .expect("macro must access private module helper via hidden `#mh` export"),
+        Data::Integer(42)
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+helper-mod = mod do
+    @pub { wrap }
+    secret-triple x = x * 3
+    macro wrap = [v] -> quote do secret-triple ($v) end
+end
+helper-mod.secret-triple 14
+"#
+        ))
+        .is_err(),
+        "private macro helper must NOT be accessible via `.` from outside module"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source(
+            r#"
+helper-mod = mod do
+    @pub { wrap }
+    secret-triple x = x * 3
+    macro wrap = [v] -> quote do secret-triple ($v) end
+end
+use helper-mod.{ secret-triple }
+"#
+        ))
+        .is_err(),
+        "private macro helper must NOT be importable via `use`"
+    );
+    // `std.os.__cmd-run` is no longer leaked into `@pub` or `use std.os.{ .. }`.
+    assert!(
+        typecheck_with_prelude(Source::source("std.os.__cmd-run [\"echo\"]\n")).is_err(),
+        "std.os.__cmd-run must not be publicly accessible via `.`"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("use std.os.{ __cmd-run }\n")).is_err(),
+        "std.os.__cmd-run must not be importable via `use`"
+    );
+    assert!(
+        typecheck_with_prelude(Source::source("use std.os.{ .. }\n__cmd-run [\"echo\"]\n"))
+            .is_err(),
+        "std.os.__cmd-run must not be imported by wildcard `use std.os.{{ .. }}`"
+    );
+    // `kk doc` hides private macro helpers.
+    let doc = kikkoscript::docgen::extract_module_doc(Source::source(
+        "@pub { wrap }\nsecret-triple x = x * 3\nmacro wrap = [v] -> quote do secret-triple ($v) end\n",
+    ));
+    assert!(
+        !doc.symbols.iter().any(|s| s.name.contains("secret-triple")),
+        "kk doc must not expose private macro helpers: {:?}",
+        doc.symbols
+    );
+
+    // 15. Diagnostic and hint sweep.
+    let stale_mod = typecheck_with_prelude(Source::source("m = mod\n"))
+        .expect_err("incomplete mod must fail")
+        .to_string();
+    assert!(stale_mod.contains("do ... end"), "got:\n{}", stale_mod);
+
+    let at_pat = typecheck_with_prelude(Source::source("f = cfg @ (a, b) -> a\n"))
+        .expect_err("prefix `@` pattern must hint `pattern as name`")
+        .to_string();
+    assert!(at_pat.contains("pattern as name"), "got:\n{}", at_pat);
+
+    let trailing_spread = typecheck_with_prelude(Source::source(
+        "record Cfg = { host :: String, port :: Int }\nc = Cfg { host = \"a\", port = 80 }\nc2 = Cfg { port = 9090, ..c }\n",
+    ))
+    .expect_err("trailing ..base update must hint leading-base order")
+    .to_string();
+    assert!(
+        trailing_spread.contains("Cfg { ..base, field = val }"),
+        "got:\n{}",
+        trailing_spread
+    );
+
+    let rat_ovf = host
+        .eval_str(
+            r#"
+step = (w, n) -> if n == 0 then w else step (w * 0.99 + 0.01, n - 1)
+step (0.5, 40)
+"#,
+        )
+        .expect_err("iterative Rat loop must overflow with Float hint")
+        .to_string();
+    assert!(
+        rat_ovf.contains("Rational overflow") && rat_ovf.contains(":: Float") && rat_ovf.contains("0.0e0"),
+        "got:\n{}",
+        rat_ovf
+    );
+
+    let str_ord = typecheck_with_prelude(Source::source("\"a\" < \"b\"\n"))
+        .expect_err("`<` on String must hint str-compare / std.ord")
+        .to_string();
+    assert!(
+        str_ord.contains("str-compare") && str_ord.contains("std.ord"),
+        "got:\n{}",
+        str_ord
+    );
+
+    let neg_fn = typecheck_with_prelude(Source::source("-abs 5\n"))
+        .expect_err("unary `-` on function must hint `-(f x)`")
+        .to_string();
+    assert!(neg_fn.contains("-(f x)"), "got:\n{}", neg_fn);
+
+    let rx_num = typecheck_with_prelude(Source::source("1 + /abc/\n"))
+        .expect_err("Regex in numeric expression must hint division spaces")
+        .to_string();
+    assert!(rx_num.contains("a / b"), "got:\n{}", rx_num);
+
+    let rx_call = typecheck_with_prelude(Source::source("x = 10\nx /2 + x /2\n"))
+        .expect_err("x /2 + x /2 parsed as Int called with Regex must hint division spaces")
+        .to_string();
+    assert!(rx_call.contains("a / b"), "got:\n{}", rx_call);
+
+    for (pat, expected_hint) in [
+        ("/[a-z]/", "<[a..z]>"),
+        ("/a{1,3}/", "** n..m"),
+        ("/(?:abc)/", "[...]"),
+        ("/(?=abc)/", "<?before ...>"),
+        ("/(?!abc)/", "<!before ...>"),
+        ("/(?<name>a)/", "$<name>=(...)"),
+    ] {
+        let msg = typecheck_with_prelude(Source::source(pat))
+            .expect_err(&format!("PCRE regex `{}` must fail with hint", pat))
+            .to_string();
+        assert!(
+            msg.contains(expected_hint),
+            "regex `{}` expected hint `{}` in:\n{}",
+            pat,
+            expected_hint,
+            msg
+        );
+    }
+
+    let use_colons = typecheck_with_prelude(Source::source("use std::io\n"))
+        .expect_err("`use std::io` must hint `.`")
+        .to_string();
+    assert!(use_colons.contains("use a.b"), "got:\n{}", use_colons);
+
+    let use_star = typecheck_with_prelude(Source::source("use std.*\n"))
+        .expect_err("`use std.*` must hint `{ .. }`")
+        .to_string();
+    assert!(use_star.contains("{ .. }"), "got:\n{}", use_star);
+
+    let use_brace_star = typecheck_with_prelude(Source::source("use std.{ * }\n"))
+        .expect_err("`use std.{ * }` must hint `{ .. }`")
+        .to_string();
+    assert!(use_brace_star.contains("{ .. }"), "got:\n{}", use_brace_star);
+}

@@ -1644,7 +1644,9 @@ impl Hoister {
 
                 let mut record_pats = Vec::with_capacity(shape.exports.len());
                 for (field_name, _orig_shared, sub) in shape.exports {
-                    if crate::compiler::interface::is_reserved_compiler_ident(&field_name) {
+                    if crate::compiler::interface::is_reserved_compiler_ident(&field_name)
+                        || field_name.ends_with("#mh")
+                    {
                         continue;
                     }
                     let is_internal_dict = field_name.starts_with("__impl_")
@@ -1756,6 +1758,14 @@ impl Hoister {
         for (local_spanned, exported_spanned) in &ctx.pub_entries {
             let local_name = &local_spanned.item;
             let exported_name = &exported_spanned.item;
+            if exported_name.ends_with("#mh") {
+                if let Some(&unique) = local_by_name.get(local_name) {
+                    if seen_exported.insert(exported_name.clone()) {
+                        exports.push((exported_name.clone(), unique));
+                    }
+                }
+                continue;
+            }
             if !seen_exported.insert(exported_name.clone()) {
                 return Err(Syntax::error(
                     &format!("Duplicate `@pub` export `{}`", exported_name),
@@ -1880,7 +1890,7 @@ impl Hoister {
                 }
                 let shared = self.symbol_table.name(&local);
                 if let Some(name) = self.shared_names.get(&shared) {
-                    if name.ends_with("#mod") {
+                    if name.ends_with("#mod") || name.ends_with("#mh") {
                         continue;
                     }
                     if let Some(existing) = exports.iter_mut().find(|(n, _)| n == name) {

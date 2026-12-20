@@ -497,7 +497,7 @@ impl Lexer {
         &self,
         remaining: &mut RemainingIter!(),
         wrap: impl Fn(&str) -> T,
-        pred: impl Fn(char) -> bool,
+        mut pred: impl FnMut(char) -> bool,
     ) -> (T, usize) {
         let mut len = 0;
         while let Some(n) = remaining.peek() {
@@ -1057,9 +1057,23 @@ impl Lexer {
             )
         })?;
         let pattern = pattern_slice.replace("\r\n", "\n");
+        let prev_is_val = matches!(
+            self.tokens.last().map(|t| &t.item),
+            Some(
+                Token::Iden(_)
+                    | Token::Lit(Lit::Integer(_) | Lit::Float(_) | Lit::Decimal(_))
+                    | Token::Close(Delim::Paren)
+            )
+        );
         let compiled = RegexProgram::compile(&pattern, flags).map_err(|msg| {
+            let msg_str = msg.to_string();
+            let div_hint = if prev_is_val && !pattern.is_empty() && !msg_str.contains("PCRE") {
+                " (if you intended division `/`, add spaces around `/` like `a / b` so `/.../` is not lexed as a regex literal)"
+            } else {
+                ""
+            };
             Syntax::error(
-                &format!("Invalid regex pattern: {}", msg),
+                &format!("Invalid regex pattern: {}{}", msg_str, div_hint),
                 &Span::new(&self.source, start, close_end - start),
             )
         })?;
@@ -1537,24 +1551,53 @@ impl Lexer {
         Ok(())
     }
 
+    /// Returns `true` when the immediately preceding token is a tight or prefix `.`
+    /// (`t.0.1` or `.0.1`), so a following digit sequence lexes as an integer tuple
+    /// projection index rather than consuming `.1` as a decimal fraction.
+    fn is_after_field_dot(&self) -> bool {
+        matches!(
+            self.tokens.last().map(|t| &t.item),
+            Some(Token::Op(op, spacing)) if op == "." && (spacing.is_tight() || spacing.is_prefix())
+        )
+    }
+
     /// Must start with two-byte prefix `0?`, where `?` indicates radix.
     fn integer_literal(
         &self,
         radix: u32,
         mut remaining: RemainingIter!(),
     ) -> Result<(Token, usize), Syntax> {
+        let mut has_digit = false;
         let digits_len = self
-            .take_while(&mut remaining, |_| (), |n| n.is_digit(radix))
+            .take_while(
+                &mut remaining,
+                |_| (),
+                |n| {
+                    if n.is_digit(radix) {
+                        has_digit = true;
+                        true
+                    } else {
+                        n == '_'
+                    }
+                },
+            )
             .1;
         let len = 2 + digits_len;
-        if digits_len == 0 {
+        if !has_digit {
             return Err(Syntax::error(
                 "Expected digits after integer radix prefix",
                 &Span::new(&self.source, self.index, len),
             ));
         }
 
-        let integer = i64::from_str_radix(&self.grab_from_index(len)[2..], radix).map_err(|_| {
+        let raw_digits = &self.grab_from_index(len)[2..];
+        let integer = if raw_digits.contains('_') {
+            let cleaned: String = raw_digits.chars().filter(|&c| c != '_').collect();
+            i64::from_str_radix(&cleaned, radix)
+        } else {
+            i64::from_str_radix(raw_digits, radix)
+        }
+        .map_err(|_| {
             Syntax::error(
                 "Integer literal too large to fit in a signed 64-bit integer",
                 &Span::new(&self.source, self.index, len),
@@ -1583,7 +1626,7 @@ impl Lexer {
 
     fn decimal_literal(&self, mut remaining: RemainingIter!()) -> Result<(Token, usize), Syntax> {
         let mut len = self
-            .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit())
+            .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit() || n == '_')
             .1;
 
         let mut has_dot = false;
@@ -1598,7 +1641,7 @@ impl Lexer {
                 remaining.next(); // consume '.'
                 len += 1;
                 len += self
-                    .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit())
+                    .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit() || n == '_')
                     .1;
                 has_dot = true;
             }
@@ -1611,10 +1654,22 @@ impl Lexer {
                 remaining.next();
                 len += 1;
             }
+            let mut has_exp_digit = false;
             let exp_digits = self
-                .take_while(&mut remaining, |_| (), |n| n.is_ascii_digit())
+                .take_while(
+                    &mut remaining,
+                    |_| (),
+                    |n| {
+                        if n.is_ascii_digit() {
+                            has_exp_digit = true;
+                            true
+                        } else {
+                            n == '_'
+                        }
+                    },
+                )
                 .1;
-            if exp_digits == 0 {
+            if !has_exp_digit {
                 return Err(Syntax::error(
                     "Expected exponent digits in floating-point literal",
                     &Span::new(&self.source, self.index, len),
@@ -1625,8 +1680,15 @@ impl Lexer {
         }
 
         let raw = self.grab_from_index(len);
+        let cleaned_buf;
+        let num_str: &str = if raw.contains('_') {
+            cleaned_buf = raw.chars().filter(|&c| c != '_').collect::<String>();
+            &cleaned_buf
+        } else {
+            raw
+        };
         if has_exp {
-            let float = f64::from_str(raw).ok().filter(|f| f.is_finite()).ok_or_else(|| {
+            let float = f64::from_str(num_str).ok().filter(|f| f.is_finite()).ok_or_else(|| {
                 Syntax::error(
                     "Float literal does not fit in a finite 64-bit floating-point number",
                     &Span::new(&self.source, self.index, len),
@@ -1634,18 +1696,18 @@ impl Lexer {
             })?;
             Ok((Token::Lit(Lit::Float(float)), len))
         } else if has_dot {
-            let float = f64::from_str(raw).ok().filter(|f| f.is_finite()).ok_or_else(|| {
+            let float = f64::from_str(num_str).ok().filter(|f| f.is_finite()).ok_or_else(|| {
                 Syntax::error(
                     "Decimal literal does not fit in a finite 64-bit floating-point number",
                     &Span::new(&self.source, self.index, len),
                 )
             })?;
-            match Rat::from_decimal_str(raw) {
+            match Rat::from_decimal_str(num_str) {
                 Ok(rat) => Ok((Token::Lit(Lit::decimal(rat, float)), len)),
                 Err(_) => Ok((Token::Lit(Lit::Float(float)), len)),
             }
         } else {
-            let integer = i64::from_str(raw).map_err(|_| {
+            let integer = i64::from_str(num_str).map_err(|_| {
                 Syntax::error(
                     "Decimal literal too large to fit in a signed 64-bit integer",
                     &Span::new(&self.source, self.index, len),
@@ -1856,7 +1918,23 @@ impl Lexer {
             }
 
             c @ '0'..='9' => {
-                if c == '0' {
+                if self.is_after_field_dot() {
+                    let len = self
+                        .take_while(
+                            &mut once(c).chain(remaining).peekable(),
+                            |_| (),
+                            |n| n.is_ascii_digit(),
+                        )
+                        .1;
+                    let raw = self.grab_from_index(len);
+                    let integer = i64::from_str(raw).map_err(|_| {
+                        Syntax::error(
+                            "Tuple index literal too large to fit in a signed 64-bit integer",
+                            &Span::new(&self.source, self.index, len),
+                        )
+                    })?;
+                    (Token::Lit(Lit::Integer(integer)), len)
+                } else if c == '0' {
                     if let Some(n) = remaining.next() {
                         self.radix_literal(n, remaining)?
                     } else {

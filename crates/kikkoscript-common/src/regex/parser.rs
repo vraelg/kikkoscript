@@ -25,6 +25,8 @@ pub(super) struct RxParser<'a> {
     pub(super) sym_literal: Option<&'a str>,
     pub(super) params: &'a [String],
     pub(super) in_capture_markers: usize,
+    /// Depth inside `[...]` non-capturing groups (used to give PCRE-aware hints on `[a-z]`).
+    pub(super) in_bracket_group: usize,
     /// Next Raku S05 static positional capture slot in the active capture scope.
     /// Resets to `entry_slot` across `|` / `||` branches (resuming at max branch width)
     /// and resets to `0` inside nested `(...)` capture groups.
@@ -532,7 +534,9 @@ impl<'a> RxParser<'a> {
                     }
                 }
                 self.flags = group_flags;
+                self.in_bracket_group += 1;
                 let inner_res = self.parse_alt(Some(']'));
+                self.in_bracket_group -= 1;
                 self.flags = saved_flags;
                 let inner = inner_res?;
                 if self.bump() != Some(']') {
@@ -549,6 +553,25 @@ impl<'a> RxParser<'a> {
             }
             '(' => {
                 self.bump();
+                if self.peek() == Some('?') {
+                    let rest = self.rest();
+                    let hint = if rest.starts_with("?:") {
+                        "PCRE non-capturing group `(?:...)` is not valid in Raku S05 regex syntax; use `[...]` for non-capturing groups"
+                    } else if rest.starts_with("?=") {
+                        "PCRE lookahead `(?=...)` is not valid in Raku S05 regex syntax; use `<?before ...>`"
+                    } else if rest.starts_with("?!") {
+                        "PCRE negative lookahead `(?!...)` is not valid in Raku S05 regex syntax; use `<!before ...>`"
+                    } else if rest.starts_with("?<=") {
+                        "PCRE lookbehind `(?<=...)` is not valid in Raku S05 regex syntax; use `<?after ...>`"
+                    } else if rest.starts_with("?<!") {
+                        "PCRE negative lookbehind `(?<!...)` is not valid in Raku S05 regex syntax; use `<!after ...>`"
+                    } else if rest.starts_with("?P<") || rest.starts_with("?<") {
+                        "PCRE named capture `(?<name>...)` is not valid in Raku S05 regex syntax; use `$<name>=(...)`"
+                    } else {
+                        "PCRE group modifier `(?...)` is not valid in Raku S05 regex syntax; use `[:i ...]` for inline adverbs, `[...]` for non-capturing groups, `$<name>=(...)` for named captures, or `<?before ...>` / `<!before ...>` for lookarounds"
+                    };
+                    return Err(hint.to_string());
+                }
                 let my_slot = self.next_pos_slot;
                 if my_slot >= MAX_POS_SLOTS_PER_SCOPE {
                     return Err(format!(
@@ -600,6 +623,14 @@ impl<'a> RxParser<'a> {
                 }
                 Ok(RxNode::Literal(lit))
             }
+            '{' => Err(
+                "Unexpected `{` in regex: Raku S05 uses `** n..m` (or `** n`) instead of PCRE `{n,m}` quantifiers; quote a literal brace with `'{'`"
+                    .to_string(),
+            ),
+            '-' if self.in_bracket_group > 0 => Err(
+                "Unexpected `-` inside `[...]` group: in Raku S05 regex syntax, `[...]` is a non-capturing group rather than a character class; use `<[a..z]>` (or `<-[a..z]>` for negated classes), or quote a literal hyphen with `'-'`"
+                    .to_string(),
+            ),
             other => Err(format!(
                 "Unexpected character `{}` in regex (quote literal punctuation with `'{}'`)",
                 other, other

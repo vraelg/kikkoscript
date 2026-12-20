@@ -197,9 +197,9 @@ pub enum Pattern<S> {
         /// `true` when `, ..` was explicitly written to ignore omitted fields.
         open: bool,
     },
-    /// Optional inline type annotation on a pattern (`x: Int`, `(a: Int, b: Int)`).
+    /// Optional inline type annotation on a pattern (`x :: Int`, `(a :: Int, b :: Int)`).
     Typed(Box<Spanned<Self>>, Box<Spanned<TypeExpr>>),
-    /// Whole-pattern alias binding (`cfg @ { host, port, .. }`, `xs @ [h, ..t]`).
+    /// Whole-pattern alias binding (`Cfg { host, port, .. } as cfg`, `[h, ..t] as xs`).
     As(Spanned<S>, Box<Spanned<Self>>),
 }
 
@@ -501,7 +501,7 @@ pub enum Sugar<T> {
     Group(Box<T>),
     Form(Vec<T>),
     Keyword(ResIden),
-    Spread(Box<T>),        // `..rest` inside list patterns
+    Spread(Option<Box<T>>), // `..rest` or unnamed `..` inside list patterns/literals
     As(Box<T>, Box<T>),    // `pattern as name` whole-pattern alias
     OpenRecord(Vec<(String, T)>), // `{ x :: Int, .. }`
     NominalOpenRecord(String, Vec<(String, T)>), // `Cfg { host, .. }`
@@ -626,7 +626,7 @@ impl Pattern<SharedSymbol> {
                 let mut rest = None;
                 let total = elems.len();
                 for (idx, elem) in elems.into_iter().enumerate() {
-                    if let AST::Sugar(Sugar::Spread(inner)) = elem.item {
+                    if let AST::Sugar(Sugar::Spread(inner_opt)) = elem.item {
                         if idx + 1 != total {
                             return Err((
                                 "Spread pattern `..rest` must be the last element of a list pattern"
@@ -634,10 +634,11 @@ impl Pattern<SharedSymbol> {
                                 elem.span,
                             ));
                         }
-                        rest = Some(Box::new(Pattern::try_from_spanned_with(
-                            *inner,
-                            resolve_name,
-                        )?));
+                        let rest_pat = match inner_opt {
+                            Some(inner) => Pattern::try_from_spanned_with(*inner, resolve_name)?,
+                            None => Spanned::new(Pattern::Wildcard, elem.span),
+                        };
+                        rest = Some(Box::new(rest_pat));
                     } else {
                         head.push(Pattern::try_from_spanned_with(elem, resolve_name)?);
                     }
@@ -714,7 +715,7 @@ impl Pattern<SharedSymbol> {
             AST::Base(Base::Block(exprs)) if !exprs.is_empty() => {
                 // Shorthand record-pattern punning: `{ target, amount }` or `{ target }`.
                 // Blocks are never otherwise valid patterns, so bare identifiers inside
-                // `{ ... }` in pattern position unambiguously desugar to `{ k: k }`.
+                // `{ ... }` in pattern position unambiguously desugar to `{ k = k }`.
                 let mut pats = Vec::new();
                 for expr in exprs {
                     let items = match expr.item {
@@ -737,7 +738,7 @@ impl Pattern<SharedSymbol> {
                             }
                             _ => {
                                 return Err((
-                                    "Unexpected construct inside record pattern; use `{ field }` or `{ field: pat }`"
+                                    "Unexpected construct inside record pattern; use `{ field }` or `{ field = pat }`"
                                         .into(),
                                     item.span,
                                 ))

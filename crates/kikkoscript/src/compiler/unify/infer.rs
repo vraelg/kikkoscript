@@ -289,8 +289,19 @@ impl Unifier {
 
                 Base::BinOp(op, left, right) => self.infer_binop(*op, left, right, eff, span),
 
-                Base::UnaryOp(UnaryOp::Neg | UnaryOp::Pos, operand) => {
+                Base::UnaryOp(op @ (UnaryOp::Neg | UnaryOp::Pos), operand) => {
                     let op_ty = self.infer(operand, eff)?;
+                    if matches!(self.prune_ty(&op_ty), Ty::Function { .. }) {
+                        let op_str = if matches!(op, UnaryOp::Neg) { "-" } else { "+" };
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unary `{0}` binds tighter than function application, so `{0}f x` parses as `({0}f) x` (cannot apply `{0}` to function `{1}`); parenthesize the call as `{0}(f x)`",
+                                op_str,
+                                self.resolve_ty(&op_ty)
+                            ),
+                            span,
+                        ));
+                    }
                     let num = self.fresh_ty_var(VarKind::Numeric);
                     self.unify(&op_ty, &num, span)?;
                     Ok(num)
@@ -594,6 +605,87 @@ impl Unifier {
                 self.traits.trait_plan.field_call_sites.insert(field_key, args);
             }
             return Ok(inst_ty);
+        }
+        if let Ok(tuple_idx) = field.parse::<usize>() {
+            let rec_ty = self.infer(rec, eff)?;
+            let elem_ty = match self.prune_ty(&rec_ty) {
+                Ty::Tuple(elems) => {
+                    if let Some(elem) = elems.get(tuple_idx) {
+                        elem.clone()
+                    } else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Tuple index `.{}` is out of bounds for {}-element tuple `{}`",
+                                tuple_idx,
+                                elems.len(),
+                                self.resolve_ty(&rec_ty)
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                Ty::Union(members) => {
+                    let mut proj_members = Vec::with_capacity(members.len());
+                    for m in &members {
+                        match self.prune_ty(m) {
+                            Ty::Tuple(elems) => {
+                                if let Some(elem) = elems.get(tuple_idx) {
+                                    proj_members.push(elem.clone());
+                                } else {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Tuple index `.{}` is out of bounds for union member `{}`",
+                                            tuple_idx,
+                                            self.resolve_ty(m)
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Cannot apply tuple index `.{}` to non-tuple union member `{}`",
+                                        tuple_idx,
+                                        self.resolve_ty(m)
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+                    Ty::union(proj_members)
+                }
+                Ty::Var(_) => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Tuple index `.{0}` requires a known tuple type; annotate the tuple parameter (e.g. `t :: (a, b) -> t.{0}`) or destructure with `(a, b)`",
+                            tuple_idx
+                        ),
+                        span,
+                    ));
+                }
+                _ => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot apply tuple index `.{}` to non-tuple type `{}`",
+                            tuple_idx,
+                            self.resolve_ty(&rec_ty)
+                        ),
+                        span,
+                    ));
+                }
+            };
+            if let Some(ref mut st) = self.trackers.side_table {
+                st.field_resolutions.insert(
+                    span.key(),
+                    super::RawFieldResolution::RecordField {
+                        field: field.to_string(),
+                        ty: elem_ty.clone(),
+                    },
+                );
+            }
+            return Ok(elem_ty);
         }
         let rec_ty = self.infer(rec, eff)?;
         let field_ty = self.fresh_ty_var(VarKind::Any);
@@ -3410,6 +3502,18 @@ impl Unifier {
             return Ok(*fn_ret);
         }
 
+        if matches!(self.prune_ty(&fun_ty), Ty::Int | Ty::Float | Ty::Rat)
+            && matches!(self.prune_ty(&arg_ty), Ty::Regex)
+        {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot call numeric value `{}` with a `Regex` argument (if you intended division `/`, add spaces around `/` like `a / b` so `/.../` is not lexed as a regex literal)",
+                    self.resolve_ty(&fun_ty)
+                ),
+                span,
+            ));
+        }
+
         let ret_ty = self.fresh_ty_var(VarKind::Any);
         let expected_fn = Ty::Function {
             arg: Box::new(arg_ty),
@@ -3665,6 +3769,14 @@ impl Unifier {
 
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow => {
+                if matches!(self.prune_ty(&lt), Ty::Regex)
+                    || matches!(self.prune_ty(&rt), Ty::Regex)
+                {
+                    return Err(Syntax::error(
+                        "Type `Regex` does not support numeric operations (if you intended division `/`, add spaces around `/` like `a / b` so `/.../` is not lexed as a regex literal)",
+                        span,
+                    ));
+                }
                 let numeric = self.fresh_ty_var(VarKind::Numeric);
                 self.unify(&lt, &numeric, &left.span)?;
                 self.unify(&rt, &numeric, &right.span)?;
@@ -3684,6 +3796,14 @@ impl Unifier {
                 Ok(seq)
             }
             BinOp::Less | BinOp::LessEqual | BinOp::Greater | BinOp::GreaterEqual => {
+                if matches!(self.prune_ty(&lt), Ty::String)
+                    || matches!(self.prune_ty(&rt), Ty::String)
+                {
+                    return Err(Syntax::error(
+                        "Ordering operators `<`, `<=`, `>`, `>=` only accept numeric types (`Int`, `Float`, `Rat`); for `String` ordering use `str-compare` or `std.ord` (e.g. `str-compare a b < 0` or `std.ord.sort-with std.ord.compare-str xs`)",
+                        span,
+                    ));
+                }
                 let numeric = self.fresh_ty_var(VarKind::Numeric);
                 self.unify(&lt, &numeric, &left.span)?;
                 self.unify(&rt, &numeric, &right.span)?;
