@@ -24,7 +24,12 @@ Use lowercase `kebab-case` everywhere an identifier or keyword begins with a low
   - Attach prefix unary `-`, `+`, and `.` directly to their operand with whitespace or an open delimiter before them (`add -5 +3`, `map .name users`, `-2 ** 2 == 4`, `-(2 ** 2) == -4`). Binary field access `.` is always tight (`rec.field`; `rec . field` is a syntax error).
   - Keep operators to their strict roles: `+` and `-` (binary and unary) are strictly numeric (`Num a =>`), `~` is strictly `String -> String -> String` (no unary `~`), and `++` is strictly sequence concatenation (`[a] ++ [a]`, `Bytes ++ Bytes`).
 - **Lowercase booleans**: Boolean values are lowercase `true` and `false`; the `Bool` type name stays capitalized.
-- **Unified `;` comments and `#_` structural discard**: Use `;` / `;;` line comments everywhere — including inside `/regex/` literals and `grammar` blocks (quote literal `;` as `';'`, `\;`, or `<[;]>`) — and `#_` to structurally discard a single form in expressions, lists, maps, sets, or blocks.
+- **Unified 4-tier `;` comments and `#_` structural discard**: Use semicolon line comments everywhere — including inside `/regex/` literals and `grammar` blocks (quote literal `;` as `';'`, `\;`, or `<[;]>`) — following the 4-tier Lisp/Clojure convention enforced by `kk doc`:
+  - `;;;;` — **Module / file header doc comment** at the top of a `.kk` file (extracted by `kk doc`, analogous to Rust `//!`).
+  - `;;;` — **Declaration-attached doc comment** directly above a public binding, type, record, trait, effect, or grammar (extracted by `kk doc`, analogous to Rust `///`).
+  - `;;` — **Standalone or indented block comment** for non-doc implementation notes, section dividers, or commented explanations on their own line.
+  - `;` — **Trailing end-of-line comment** placed on the same line after code (`x = 1 ; trailing note`). Do not use a single `;` for standalone full-line comments.
+  - Use `#_` to structurally discard a single form in expressions, lists, maps, sets, or blocks.
 
 ---
 
