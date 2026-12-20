@@ -34,6 +34,7 @@ pub struct Lexer {
     depth: usize,
     tokens: Tokens,
     do_depth: usize,
+    curly_depth: usize,
     grammar_depths: Vec<usize>,
     actions_depths: Vec<usize>,
 }
@@ -72,6 +73,7 @@ impl Lexer {
             depth,
             tokens: vec![],
             do_depth: 0,
+            curly_depth: 0,
             grammar_depths: vec![],
             actions_depths: vec![],
         };
@@ -183,6 +185,17 @@ impl Lexer {
                 sym_end += 1;
             }
             if sym_end >= self.end || bytes[sym_end] != b'>' {
+                return Err(Syntax::error(
+                    &format!("Unterminated `:sym<...>` in action `{}`", base_name),
+                    &Span::new(&self.source, after_name, (sym_end - after_name).max(1)),
+                ));
+            }
+            let after_gt = self.source.contents[sym_end + 1..self.end]
+                .trim_start_matches([' ', '\t']);
+            let followed_by_eq = after_gt.starts_with('=')
+                && !after_gt.starts_with("==")
+                && !after_gt.starts_with("=>");
+            if !followed_by_eq {
                 return Err(Syntax::error(
                     &format!("Unterminated `:sym<...>` in action `{}`", base_name),
                     &Span::new(&self.source, after_name, (sym_end - after_name).max(1)),
@@ -326,6 +339,17 @@ impl Lexer {
     /// Tracks `do ... end` nesting in the lexer strictly to know when we are
     /// inside a `grammar [Name] do ... end` or `actions Name for Grammar do ... end` body.
     fn track_do_end(&mut self, tok: &Spanned<Token>) {
+        match &tok.item {
+            Token::Open(Delim::Curly | Delim::NsCurly(_)) => {
+                self.curly_depth += 1;
+                return;
+            }
+            Token::Close(Delim::Curly) => {
+                self.curly_depth = self.curly_depth.saturating_sub(1);
+                return;
+            }
+            _ => {}
+        }
         let prev_is_dot = self
             .tokens
             .last()
@@ -333,10 +357,11 @@ impl Lexer {
         if prev_is_dot {
             return;
         }
-        // Look ahead past horizontal whitespace to avoid misclassifying field names
-        // such as `end = ...` or `end :: Int` inside `{ ... }`.
+        // Look ahead past horizontal whitespace to avoid misclassifying field or
+        // action rule names such as `end = ...` or `{ end :: Int }`. Note that
+        // `end :: Type` outside `{ ... }` is a block type ascription and MUST close `do`.
         let after = self.source.contents[self.index..self.end].trim_start_matches([' ', '\t']);
-        let followed_by_field_op = after.starts_with("::")
+        let followed_by_field_op = (self.curly_depth > 0 && after.starts_with("::"))
             || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"));
         if followed_by_field_op {
             return;
@@ -353,14 +378,26 @@ impl Lexer {
                     }
                     _ => false,
                 };
-                let is_actions = matches!(
-                    self.tokens.as_slice(),
-                    [.., kw_act, name, kw_for, gram]
+                let is_actions = match self.tokens.as_slice() {
+                    [prefix @ .., kw_act, name, kw_for, gram]
                         if matches!(&kw_act.item, Token::Iden(k) if k == "actions")
                             && matches!(name.item, Token::Label(_) | Token::Iden(_))
                             && matches!(&kw_for.item, Token::Iden(k) if k == "for")
-                            && matches!(gram.item, Token::Label(_) | Token::Iden(_))
-                );
+                            && matches!(gram.item, Token::Label(_) | Token::Iden(_)) =>
+                    {
+                        let prev = prefix.last().map(|t| &t.item);
+                        matches!(prev, None | Some(Token::Sep))
+                            || matches!(
+                                prev,
+                                Some(Token::Iden(k)) if matches!(k.as_str(), "do" | "then" | "else")
+                            )
+                            || matches!(
+                                prev,
+                                Some(Token::Op(op, _)) if op == "=" || op == "->"
+                            )
+                    }
+                    _ => false,
+                };
                 self.do_depth += 1;
                 if is_grammar {
                     self.grammar_depths.push(self.do_depth);
@@ -1904,7 +1941,65 @@ fn looks_like_actions_sym_name(rest: &str) -> bool {
     }
     let name_len = take_ident_len_at(rest, 0, rest.len(), first_ch);
     let tail = &rest[name_len..];
-    tail.starts_with(":sym<") || tail.starts_with(":sym(")
+    let after_sym = if let Some(inner) = tail.strip_prefix(":sym<") {
+        let line = inner.split('\n').next().unwrap_or(inner);
+        match line.find('>') {
+            Some(gt) => {
+                let tail_after = line[gt + 1..].trim_start_matches([' ', '\t']);
+                if tail_after.starts_with('=')
+                    && !tail_after.starts_with("==")
+                    && !tail_after.starts_with("=>")
+                {
+                    return true;
+                }
+                // Unterminated `:sym<int = ctx -> ...` where `>` only appeared later inside `->`.
+                return line[..gt].contains(" = ");
+            }
+            // Still trigger on unterminated `:sym<... = ...` so the lexer
+            // reports a crisp unterminated `:sym<...>` diagnostic.
+            None => return line.contains(" = "),
+        }
+    } else if let Some(inner) = tail.strip_prefix(":sym(") {
+        let bytes = inner.as_bytes();
+        let scan_limit = bytes.len().min(2048);
+        let mut i = 0usize;
+        let mut in_quote: Option<u8> = None;
+        let mut close_idx = None;
+        while i < scan_limit {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if b == b'\\' && i + 1 < scan_limit {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_quote = None;
+                }
+            } else if b == b'\n' || b == b'\r' {
+                break;
+            } else if b == b'\'' || b == b'"' {
+                in_quote = Some(b);
+            } else if b == b')' {
+                close_idx = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        match close_idx {
+            Some(rp) => {
+                let tail_line = inner[rp + 1..].split('\n').next().unwrap_or("");
+                tail_line
+            }
+            None => {
+                let line = inner.split('\n').next().unwrap_or(inner);
+                return line.contains(" = ");
+            }
+        }
+    } else {
+        return false;
+    };
+    let after_ws = after_sym.trim_start_matches([' ', '\t']);
+    after_ws.starts_with('=') && !after_ws.starts_with("==") && !after_ws.starts_with("=>")
 }
 
 fn looks_like_grammar_rule(rest: &str) -> bool {
@@ -2672,5 +2767,34 @@ mod test {
         assert_eq!(compact_div[1].item, Token::Op("/".into(), OpSpacing::Tight));
         let rx = Lexer::lex(Source::source("r = /:i '/nix/store/' \\w+/")).unwrap().item;
         assert!(matches!(rx[2].item, Token::Lit(Lit::Regex(_))));
+    }
+
+    #[test]
+    fn actions_sym_token_isolation() {
+        // 1. Inside `actions A for G do ... end`, LHS `:sym<...>` and `:sym('...')`
+        //    before `=` lex as a single `Token::Iden` canonicalized to `:sym<...>`,
+        //    while continuation lines without `=` (e.g. `foo:sym('x')` or `==`) lex
+        //    normally without triggering `:sym` LHS lexing.
+        let inside = Lexer::lex(Source::source(
+            "actions A for G do\n    lit:sym<int> = ctx ->\n        foo:sym('x')\n    op:sym('->') = _ ->\n        bar:sym<y> == 1\nend",
+        ))
+        .unwrap()
+        .item;
+        assert!(inside.iter().any(|t| t.item == Token::Iden("lit:sym<int>".into())));
+        assert!(inside.iter().any(|t| t.item == Token::Iden("op:sym<->".to_string() + ">")));
+        assert!(!inside.iter().any(|t| t.item == Token::Iden("foo:sym<x>".into())));
+        assert!(!inside.iter().any(|t| t.item == Token::Iden("bar:sym<y>".into())));
+
+        // 2. Outside `actions`, `lit:sym<int> = 1` never produces a combined `:sym<int>` ident.
+        let outside = Lexer::lex(Source::source("lit:sym<int> = 1")).unwrap().item;
+        assert!(!outside.iter().any(|t| t.item == Token::Iden("lit:sym<int>".into())));
+
+        // 3. Call expression `f actions a for b do ... end` does NOT enter `actions_depths`.
+        let fake_call = Lexer::lex(Source::source(
+            "f actions a for b do\n    lit:sym<int> = 1\nend",
+        ))
+        .unwrap()
+        .item;
+        assert!(!fake_call.iter().any(|t| t.item == Token::Iden("lit:sym<int>".into())));
     }
 }

@@ -500,10 +500,15 @@ fn is_do_open_token(
     } else {
         delim_stack.last()
     };
-    if enclosing.is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)))
-        && tokens
-            .get(idx + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
+    let next_is_eq = tokens
+        .get(idx + 1)
+        .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "="));
+    let next_is_colon = tokens
+        .get(idx + 1)
+        .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "::"));
+    if next_is_eq
+        || (enclosing.is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)))
+            && next_is_colon)
     {
         return false;
     }
@@ -532,12 +537,17 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
             _ => {}
         }
     }
-    if delim_stack
-        .last()
-        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)))
-        && tokens
-            .get(idx + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
+    let next_is_eq = tokens
+        .get(idx + 1)
+        .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "="));
+    let next_is_colon = tokens
+        .get(idx + 1)
+        .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "::"));
+    if next_is_eq
+        || (delim_stack
+            .last()
+            .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)))
+            && next_is_colon)
     {
         return false;
     }

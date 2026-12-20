@@ -202,8 +202,9 @@ impl Reader {
                 return false;
             }
         }
-        if self.opening.last().map(|d| &d.item) == Some(&Delim::Curly)
-            && matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "=" || op == "::")
+        if matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "=")
+            || (self.opening.last().map(|d| &d.item) == Some(&Delim::Curly)
+                && matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "::"))
         {
             return false;
         }
@@ -211,8 +212,9 @@ impl Reader {
     }
 
     /// Returns `true` when `Token::Iden("end")` closes a `do ... end` code block
-    /// rather than acting as a field name (`.end`, `info.end`, `Span-Node { end = ... }`,
-    /// `record Span-Node = { end :: Int }`, or grammar rule name `token end { ... }`).
+    /// rather than acting as a field or action rule name (`.end`, `info.end`,
+    /// `Span-Node { end = ... }`, `record Span-Node = { end :: Int }`,
+    /// `actions A for G do end = ... end`, or grammar rule `token end { ... }`).
     fn is_end_closer(&mut self, prev: Option<&TokenTree>) -> bool {
         if let Some(TokenTree::Op(op, _)) = prev {
             if op == "." {
@@ -230,8 +232,9 @@ impl Reader {
                 return false;
             }
         }
-        if self.opening.last().map(|d| &d.item) == Some(&Delim::Curly)
-            && matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "=" || op == "::")
+        if matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "=")
+            || (self.opening.last().map(|d| &d.item) == Some(&Delim::Curly)
+                && matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "::"))
         {
             return false;
         }

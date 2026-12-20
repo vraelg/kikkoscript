@@ -777,3 +777,152 @@ A.parse.pair "1 + 2"
         msg3
     );
 }
+
+#[test]
+fn actions_sym_lexer_isolation_and_edge_cases() {
+    // 1. Positive end-to-end matrix: operator `:sym<...>` / `:sym('...')` (including
+    //    `>`, `->`, `>=`, `==`, escaped single quote), multi-line action bodies with
+    //    nested `do ... end` and `match ... do ... end`, rule named `end`, continuation
+    //    lines containing `:sym` without `=` and `==` comparisons, and `actions` used
+    //    as an ordinary variable/parameter/call argument outside `actions` blocks.
+    let src = r#"
+grammar Op-Lang do
+    token:a ws { <[\ \t]>* }
+    proto token:a op { <*> }
+    multi token:a op:sym<+>      { <sym> }
+    multi token:a op:sym<==>     { <sym> }
+    multi token:a op:sym('->')   { <sym> }
+    multi token:a op:sym('>=')   { <sym> }
+    multi token:a op:sym('>')    { <sym> }
+    multi token:a op:sym('a\'b') { <sym> }
+    token:a end { 'END' }
+    rule:a top { <op> $<tail>=<end> }
+end
+
+;; `actions` as ordinary local binding, parameter, and call argument (`f actions a for b do ... end`).
+call-like-actions = a b c d body -> (a, b, c, d, body)
+actions = 10
+for = 20
+call-res = call-like-actions actions 1 for 2 do
+    x = 3
+    x + 4
+end
+
+helper-fn = tag s -> (tag, s)
+
+actions Op-Eval for Op-Lang do
+    op:sym<+> = ctx ->
+        do
+            x = ctx.text
+            if x == "+" then "plus" else "other"
+        end
+    op:sym<==> = ctx -> match ctx.text do
+        | "==" -> "eq"
+        | _    -> "bad"
+    end
+    op:sym('->') = _ -> "arrow"
+    op:sym('>=') = _ -> "ge"
+    op:sym('>')  = _ -> "gt"
+    op:sym('a\'b') = ctx -> do
+        ;; Continuation line mentioning `:sym` without `=` must NOT trigger `:sym` LHS lexing.
+        pair = (helper-fn
+            :sym
+            ctx.text)
+        match pair do
+            | (:sym, s) -> "quoted:" ~ s
+            | _         -> "bad"
+        end
+    end
+    end = ctx -> ctx.text
+    top = ctx -> ctx.op ~ "|" ~ ctx.tail
+end
+
+assert-eq call-res (10, 1, 20, 2, 7)
+assert-eq (Op-Eval.parse.top "+ END") (Ok "plus|END")
+assert-eq (Op-Eval.parse.top "== END") (Ok "eq|END")
+assert-eq (Op-Eval.parse.top "-> END") (Ok "arrow|END")
+assert-eq (Op-Eval.parse.top ">= END") (Ok "ge|END")
+assert-eq (Op-Eval.parse.top "> END") (Ok "gt|END")
+assert-eq (Op-Eval.parse.top "a'b END") (Ok "quoted:a'b|END")
+:ok
+"#;
+    let out = eval(src);
+    assert_eq!(out, Data::keyword("ok"));
+
+    let fmt1 = kikkoscript::format::format_source(src).expect("format operator :sym actions");
+    let fmt2 = kikkoscript::format::format_source(&fmt1).expect("idempotent re-format");
+    assert_eq!(fmt1, fmt2);
+    assert!(fmt1.contains("op:sym('->') ="));
+    assert!(fmt1.contains("op:sym('>=') ="));
+    assert!(fmt1.contains("op:sym('>') ="));
+
+    // 2. Continuation line inside an `actions` block containing `:sym` without `=`
+    //    must NOT be mislexed as an action `:sym` LHS token (it lexes as normal tokens).
+    let cont_src = r#"
+grammar G do
+    token:a a { 'a' }
+end
+check-tag = k -> k == :sym
+actions A for G do
+    a = ctx ->
+        (check-tag
+            :sym)
+end
+assert-eq (A.parse.a "a") (Ok true)
+:ok
+"#;
+    assert_eq!(eval(cont_src), Data::keyword("ok"));
+
+    // 3. Outside `actions`, `lit:sym<int> = 1` must NEVER lex as a single `:sym<int>` identifier.
+    let outside_err = kikkoscript::Host::new()
+        .eval_str("lit:sym<int> = 1\nlit")
+        .expect_err("`lit:sym<int> = 1` outside actions must not lex as a single identifier");
+    let _ = format!("{:?}", outside_err);
+
+    // 4. Negative matrix: malformed `:sym` variants inside `actions` produce crisp syntax errors.
+    let malformed_cases = [
+        (
+            "empty angle :sym<>",
+            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym<> = ctx -> ctx.text\nend\nA",
+            "Empty `:sym<>`",
+        ),
+        (
+            "empty single-quoted :sym('')",
+            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym('') = ctx -> ctx.text\nend\nA",
+            "Empty `:sym('')`",
+        ),
+        (
+            "double-quoted :sym(\"int\")",
+            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym(\"int\") = ctx -> ctx.text\nend\nA",
+            "single-quoted raw string literal",
+        ),
+        (
+            "unterminated angle :sym<int",
+            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym<int = ctx -> ctx.text\nend\nA",
+            "Unterminated `:sym<...>`",
+        ),
+        (
+            "unterminated quoted :sym('int",
+            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym('int = ctx -> ctx.text\nend\nA",
+            "Unterminated `:sym('...')`",
+        ),
+        (
+            "newline inside :sym('a\\nb')",
+            "grammar G do proto token:a lit { <*> }\nmulti token:a lit:sym<int> { '1' } end\nactions A for G do\n    lit:sym('a\nb') = ctx -> ctx.text\nend\nA",
+            "newlines are not allowed",
+        ),
+    ];
+    for (label, bad_src, expected_sub) in malformed_cases {
+        let err = kikkoscript::Host::new()
+            .eval_str(bad_src)
+            .expect_err(label);
+        let msg = format!("{:?}", err);
+        assert!(
+            msg.contains(expected_sub),
+            "case `{}`: expected `{}` in error, got: {}",
+            label,
+            expected_sub,
+            msg
+        );
+    }
+}
