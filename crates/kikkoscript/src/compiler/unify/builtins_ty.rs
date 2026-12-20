@@ -165,7 +165,7 @@ impl Unifier {
             }
             Builtin::StrLen
             | Builtin::StrByteLen
-            | Builtin::StrGraphemeLen
+            | Builtin::StrScalarLen
             | Builtin::StrDisplayWidth => pure_fn(self, Ty::String, Ty::Int),
             Builtin::StrSplit => curried_fn(
                 self,
@@ -184,8 +184,7 @@ impl Unifier {
             | Builtin::StrTrimEnd
             | Builtin::StrUpper
             | Builtin::StrLower
-            | Builtin::StrFoldCase
-            | Builtin::StrScrubAnsi => pure_fn(self, Ty::String, Ty::String),
+            | Builtin::StrFoldCase => pure_fn(self, Ty::String, Ty::String),
             Builtin::StrContains | Builtin::StrStartsWith | Builtin::StrEndsWith => {
                 curried_fn(self, vec![Ty::String, Ty::String], Ty::Bool, None)
             }
@@ -204,22 +203,20 @@ impl Unifier {
                 Ty::String,
                 None,
             ),
-            Builtin::StrChars
-            | Builtin::StrScalars
-            | Builtin::StrGraphemes
-            | Builtin::StrWords => pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String))),
-            Builtin::StrBytes | Builtin::StrCodepoints => {
+            Builtin::StrScalars | Builtin::StrGraphemes => {
+                pure_fn(self, Ty::String, Ty::List(Box::new(Ty::String)))
+            }
+            Builtin::StrCodepoints => {
                 pure_fn(self, Ty::String, Ty::List(Box::new(Ty::Int)))
             }
             Builtin::StrFromCodepoints => {
                 let res = self.result_ty(Ty::String, Ty::String);
                 pure_fn(self, Ty::List(Box::new(Ty::Int)), res)
             }
-            Builtin::StrSlice | Builtin::StrByteSlice | Builtin::StrGraphemeSlice => {
+            Builtin::StrSlice | Builtin::StrByteSlice | Builtin::StrScalarSlice => {
                 curried_fn(self, vec![Ty::Int, Ty::Int, Ty::String], Ty::String, None)
             }
             Builtin::StrRepeat => curried_fn(self, vec![Ty::Int, Ty::String], Ty::String, None),
-            Builtin::IntToHex => pure_fn(self, Ty::Int, Ty::String),
             Builtin::ParseIntRadix => {
                 let res = self.result_ty(Ty::Int, Ty::String);
                 curried_fn(self, vec![Ty::Int, Ty::String], res, None)

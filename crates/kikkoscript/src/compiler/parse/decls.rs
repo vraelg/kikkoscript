@@ -1023,7 +1023,7 @@ impl Parser {
                     }
                 }
 
-                // Subrules & aliases: dispatch directly to target rule's typed reducer!
+                // Subrules & aliases: dispatch directly to target rule's typed reducer.
                 for (s_idx, (fname, (target_rule, card))) in schema.subrules.iter().enumerate() {
                     if RESERVED_CTX_FIELDS.contains(&fname.as_str())
                         || !is_valid_record_field_ident(fname)

@@ -261,7 +261,7 @@ std = mod do
                         end
                     end
                     | [tok, ..tail] if str-starts-with "-" tok and str-len tok > 1 -> do
-                        chars = str-chars (str-slice 1 (str-len tok) tok)
+                        chars = str-graphemes (str-slice 1 (str-len tok) tok)
                         consume-short = (cs, fs, om, rem-argv) -> match cs do
                             | [] -> step (rem-argv, fs, om, pos-args)
                             | [ch, ..rest-cs] -> match find-flag-short (ch, info.flags) do

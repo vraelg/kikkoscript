@@ -4,7 +4,9 @@
 //! Control/CR/LF isolation GB4/GB5, SpacingMark/Prepend GB9a/GB9b, and
 //! Regional Indicator pairing GB12/GB13).
 
-use crate::compat::*;
+use alloc::string::String;
+#[cfg(test)]
+use alloc::{string::ToString, vec::Vec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gcb {
@@ -809,15 +811,35 @@ fn classify_incb(c: char, gcb: Gcb) -> Incb {
 
 /// Zero-allocation iterator yielding `(byte_offset, &str)` for every UAX #29
 /// Extended Grapheme Cluster in `s`.
-pub(super) struct GraphemeIndices<'a> {
+#[derive(Debug, Clone)]
+pub struct GraphemeIndices<'a> {
     s: &'a str,
     pos: usize,
 }
 
 impl<'a> GraphemeIndices<'a> {
-    pub(super) fn new(s: &'a str) -> Self {
+    #[inline]
+    pub fn new(s: &'a str) -> Self {
         Self { s, pos: 0 }
     }
+}
+
+/// Returns `true` when every byte of `s` is 7-bit ASCII and contains no `\r`
+/// (guaranteeing a 1:1 bijection between UTF-8 bytes, Unicode scalars, and
+/// UAX #29 Extended Grapheme Clusters, because `\r\n` is the only ASCII
+/// multi-byte grapheme cluster under UAX #29 GB3).
+#[inline]
+pub fn is_flat_ascii(s: &str) -> bool {
+    s.bytes().all(|b| b < 0x80 && b != b'\r')
+}
+
+/// Returns the end byte offset of the first UAX #29 Extended Grapheme Cluster
+/// starting at `pos` inside `s` (or `None` if `pos >= s.len()`).
+#[inline]
+pub fn next_grapheme_end(s: &str, pos: usize) -> Option<usize> {
+    let rest = s.get(pos..)?;
+    let (_, cluster) = GraphemeIndices::new(rest).next()?;
+    Some(pos + cluster.len())
 }
 
 impl<'a> Iterator for GraphemeIndices<'a> {
@@ -923,23 +945,44 @@ pub(super) fn split_graphemes(s: &str) -> Vec<String> {
 }
 
 /// Counts UAX #29 Extended Grapheme Clusters in `s` with zero heap allocation.
-pub(super) fn grapheme_len(s: &str) -> usize {
-    GraphemeIndices::new(s).count()
+/// Uses an O(N) vectorized flat-ASCII fast path (`< 0x80` and no `\r`).
+#[inline]
+pub fn grapheme_len(s: &str) -> usize {
+    if is_flat_ascii(s) {
+        s.len()
+    } else {
+        GraphemeIndices::new(s).count()
+    }
 }
 
 /// Returns the byte range `(start, end)` of the `idx`-th UAX #29 Extended
 /// Grapheme Cluster in `s`.
-pub(super) fn grapheme_at_bytes(s: &str, idx: usize) -> Option<(usize, usize)> {
-    GraphemeIndices::new(s)
-        .nth(idx)
-        .map(|(off, g)| (off, off + g.len()))
+#[inline]
+pub fn grapheme_at_bytes(s: &str, idx: usize) -> Option<(usize, usize)> {
+    if is_flat_ascii(s) {
+        if idx < s.len() {
+            Some((idx, idx + 1))
+        } else {
+            None
+        }
+    } else {
+        GraphemeIndices::new(s)
+            .nth(idx)
+            .map(|(off, g)| (off, off + g.len()))
+    }
 }
 
 /// Returns the byte range `(start, end)` covering `[start..end)` UAX #29
 /// Extended Grapheme Cluster indices in `s`.
-pub(super) fn grapheme_slice_bytes(s: &str, start: usize, end: usize) -> (usize, usize) {
+#[inline]
+pub fn grapheme_slice_bytes(s: &str, start: usize, end: usize) -> (usize, usize) {
     if start >= end {
         return (0, 0);
+    }
+    if is_flat_ascii(s) {
+        let lo = start.min(s.len());
+        let hi = end.min(s.len());
+        return if lo >= hi { (0, 0) } else { (lo, hi) };
     }
     let mut byte_start = s.len();
     let mut byte_end = s.len();
@@ -959,6 +1002,49 @@ pub(super) fn grapheme_slice_bytes(s: &str, start: usize, end: usize) -> (usize,
     } else {
         (byte_start, byte_end)
     }
+}
+
+/// Finds the first occurrence of `needle` inside `hay` aligned on UAX #29
+/// Extended Grapheme Cluster boundaries, returning its 0-based grapheme index.
+///
+/// On flat ASCII (`< 0x80` and no `\r`), delegates directly to Rust's SIMD
+/// `str::find`. On non-ASCII or CRLF inputs, never splits an extended grapheme
+/// cluster (for example, searching `"e"` inside `"e\u{0301}"` returns `None`).
+pub fn grapheme_index_of(hay: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    if is_flat_ascii(hay) && is_flat_ascii(needle) {
+        return hay.find(needle);
+    }
+    // Check grapheme-aligned start and end boundaries.
+    let mut cur_gi = 0usize;
+    let mut iter = GraphemeIndices::new(hay).peekable();
+    while let Some((off, g)) = iter.next() {
+        let rest = &hay[off..];
+        if rest.starts_with(needle) {
+            let match_end = off + needle.len();
+            // Confirm `match_end` also lands on a UAX #29 grapheme boundary in `hay`.
+            if match_end == hay.len() || match_end == off + g.len() {
+                return Some(cur_gi);
+            }
+            let mut probe = iter.clone();
+            for (next_off, next_g) in probe.by_ref() {
+                let end_off = next_off + next_g.len();
+                if end_off == match_end {
+                    return Some(cur_gi);
+                }
+                if end_off > match_end {
+                    break;
+                }
+            }
+        }
+        cur_gi += 1;
+    }
+    None
 }
 
 /// Returns the `idx`-th UAX #29 Extended Grapheme Cluster in `s`.
@@ -994,7 +1080,7 @@ const WIDE_RANGES: &[(u32, u32)] = &[
 /// Computes terminal display column width (wcwidth) of `s` across UAX #29
 /// grapheme clusters, accounting for ANSI control stripping, zero-width
 /// combining marks, East Asian Wide/Fullwidth characters, and wide Emoji.
-pub(super) fn display_width(s: &str) -> usize {
+pub fn display_width(s: &str) -> usize {
     let clean = scrub_ansi(s);
     let mut total = 0usize;
     for (_, cluster) in GraphemeIndices::new(&clean) {
@@ -1032,10 +1118,10 @@ pub(super) fn display_width(s: &str) -> usize {
 /// Complete Unicode 17.0 full case folding (`CaseFolding.txt` C+F), delegating
 /// directly to [`kikkoscript_common::regex::FoldedChars`] so `str-fold-case`
 /// and regex `:i` share a single zero-duplication table.
-pub(super) fn fold_case_unicode(s: &str) -> String {
+pub fn fold_case_unicode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        let folded = crate::common::regex::FoldedChars::of(ch);
+        let folded = crate::regex::FoldedChars::of(ch);
         for &fc in folded.as_slice() {
             out.push(fc);
         }
@@ -1045,7 +1131,7 @@ pub(super) fn fold_case_unicode(s: &str) -> String {
 
 /// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC
 /// terminal escape sequences from `s`.
-pub(super) fn scrub_ansi(s: &str) -> String {
+pub fn scrub_ansi(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;

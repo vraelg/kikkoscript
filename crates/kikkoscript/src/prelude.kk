@@ -1288,11 +1288,54 @@ end
 
 ; --- Pure UTF-8 String Helpers & Static `To-String` Trait --------------------
 
-;;; Returns `true` when `text` has zero Unicode scalar values.
-str-is-empty = text -> str-len text == 0
+;;; Returns `true` when `text` has zero UTF-8 bytes (O(1)).
+str-is-empty = text -> str-byte-len text == 0
+
+;;; Returns the `idx`-th UAX #29 Extended Grapheme Cluster of `text` (`Option String`).
+str-at = str-grapheme-at
+
+;;; Backward-compatible alias for Elixir-style grapheme-first `str-len`.
+str-grapheme-len = str-len
+
+;;; Backward-compatible alias for Elixir-style grapheme-first `str-slice`.
+str-grapheme-slice = str-slice
+
+;;; Zero-blowup UTF-8 byte-buffer view of `text` (`String -> Bytes`).
+str-to-bytes = bytes-from-str
+
+;;; Returns the raw UTF-8 byte values of `text` as `[Int]`; prefer `str-to-bytes` for `Bytes`.
+str-bytes = text -> bytes-to-list (bytes-from-str text)
+
+;;; Reverses `text` by UAX #29 Extended Grapheme Clusters so combining marks stay attached.
+str-reverse = text -> str-concat (reverse (str-graphemes text))
+
+;;; Splits `text` into Unicode whitespace-delimited non-empty words.
+str-words = text -> map .text (regex-find-all /\S+/ text)
+
+;;; Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC sequences.
+str-scrub-ansi = text -> regex-replace /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <[\x40..\x7E]> | \e ']' .*? [ '\x07' | '\e\\' ] | \e ./ "" text
+
+;;; Formats a signed 64-bit integer as lowercase hexadecimal (overflow-safe for `i64::MIN`).
+int-to-hex = n -> do
+    hex-digit = d -> str-byte-slice d (d + 1) "0123456789abcdef"
+    go = (v, acc) ->
+        if v == 0 then str-concat acc else go (v / 16, [hex-digit (v % 16), ..acc])
+    if n == 0 then
+        "0"
+    else if n < 0 then do
+        u = 0 - (n + 1)
+        lo = (u % 16) + 1
+        if lo == 16 then
+            "-" ~ go (u / 16 + 1, ["0"])
+        else
+            "-" ~ go (u / 16, [hex-digit lo])
+    end
+    else
+        go (n, [])
+end
 
 ;;; Splits `text` into lines, normalizing `\r\n` to `\n` and returning `[]` for `""`.
-str-lines = text -> if str-len text == 0 then [] else str-split "\n" (str-replace "\r\n" "\n" text)
+str-lines = text -> if str-byte-len text == 0 then [] else str-split "\n" (str-replace "\r\n" "\n" text)
 
 ;;; Replaces every non-overlapping match of `rx` in `text` by applying
 ;;; `transform` to each match record (`{ text, start, end, captures, pos }`).

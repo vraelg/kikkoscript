@@ -21,6 +21,13 @@ impl Fiber {
             Builtin::StrLen => {
                 let s = expect_str_ref(span, &arg, "str-len")?;
                 self.charge_work_steps(s.len())?;
+                Ok(Data::Integer(
+                    crate::common::unicode::grapheme::grapheme_len(s) as i64,
+                ))
+            }
+            Builtin::StrScalarLen => {
+                let s = expect_str_ref(span, &arg, "str-scalar-len")?;
+                self.charge_work_steps(s.len())?;
                 Ok(Data::Integer(s.chars().count() as i64))
             }
             Builtin::StrSplit => {
@@ -196,32 +203,20 @@ impl Fiber {
                 }
                 Ok(Data::string(out))
             }
-            Builtin::StrChars | Builtin::StrScalars => {
-                let name = if builtin == Builtin::StrChars {
-                    "str-chars"
-                } else {
-                    "str-scalars"
-                };
-                let s = expect_str_ref(span, &arg, name)?;
+            Builtin::StrScalars => {
+                let s = expect_str_ref(span, &arg, "str-scalars")?;
                 self.charge_work_steps(s.len())?;
                 let n = s.chars().count();
                 self.charge_bytes(s.len().saturating_add(n.saturating_mul(core::mem::size_of::<Data>())))?;
                 let chars: Vec<Data> = s.chars().map(|c| Data::string(c.to_string())).collect();
                 Ok(Data::list(chars))
             }
-            Builtin::StrBytes => {
-                let s = expect_str_ref(span, &arg, "str-bytes")?;
-                self.charge_work_steps(s.len())?;
-                self.charge_bytes(s.len().saturating_mul(core::mem::size_of::<Data>()))?;
-                let bytes: Vec<Data> = s.bytes().map(|b| Data::Integer(b as i64)).collect();
-                Ok(Data::list(bytes))
-            }
             Builtin::StrGraphemes => {
                 let kk = expect_kk_str_ref(span, &arg, "str-graphemes")?;
                 let s = kk.as_str();
                 self.charge_work_steps(s.len())?;
                 let mut clusters = Vec::new();
-                for (off, g) in super::super::grapheme::GraphemeIndices::new(s) {
+                for (off, g) in crate::common::unicode::grapheme::GraphemeIndices::new(s) {
                     let (sl, alloc_b) = kk
                         .slice_bytes_with_alloc(off, off + g.len())
                         .expect("valid grapheme slice");
@@ -239,10 +234,33 @@ impl Fiber {
                 self.charge_work_steps(s.len())?;
                 let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
                 let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
+                let (blo, bhi) =
+                    crate::common::unicode::grapheme::grapheme_slice_bytes(s, lo, hi);
+                if blo >= bhi {
+                    Ok(Data::string(""))
+                } else {
+                    let (sliced, alloc_b) = kk
+                        .slice_bytes_with_alloc(blo, bhi)
+                        .expect("valid grapheme slice");
+                    if alloc_b > 0 {
+                        self.charge_bytes(alloc_b)?;
+                    }
+                    Ok(Data::String(sliced))
+                }
+            }
+            Builtin::StrScalarSlice => {
+                let (start_data, end_data, s_data) =
+                    expect_tuple3(span, arg, "str-scalar-slice")?;
+                let start = expect_int(span, start_data, "str-scalar-slice")?;
+                let end = expect_int(span, end_data, "str-scalar-slice")?;
+                let kk = expect_kk_str_ref(span, &s_data, "str-scalar-slice")?;
+                let s = kk.as_str();
+                self.charge_work_steps(s.len())?;
+                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
                 if lo >= hi {
                     Ok(Data::string(""))
                 } else {
-                    // Single pass over char_indices to locate exact [lo..hi) byte offsets.
                     let mut byte_lo = s.len();
                     let mut byte_hi = s.len();
                     let mut found_lo = false;
@@ -295,11 +313,6 @@ impl Fiber {
                 let s = expect_str_ref(span, &arg, "str-byte-len")?;
                 Ok(Data::Integer(s.len() as i64))
             }
-            Builtin::StrGraphemeLen => {
-                let s = expect_str_ref(span, &arg, "str-grapheme-len")?;
-                self.charge_work_steps(s.len())?;
-                Ok(Data::Integer(super::super::grapheme::grapheme_len(s) as i64))
-            }
             Builtin::StrGraphemeAt => {
                 let (idx_data, s_data) = expect_tuple2(span, arg, "str-grapheme-at")?;
                 let idx = expect_int(span, idx_data, "str-grapheme-at")?;
@@ -309,7 +322,7 @@ impl Fiber {
                 if idx < 0 {
                     Ok(Data::label("None", Data::Unit))
                 } else {
-                    match super::super::grapheme::grapheme_at_bytes(s, idx as usize) {
+                    match crate::common::unicode::grapheme::grapheme_at_bytes(s, idx as usize) {
                         Some((lo, hi)) => {
                             let (sliced, alloc_b) = kk
                                 .slice_bytes_with_alloc(lo, hi)
@@ -323,43 +336,20 @@ impl Fiber {
                     }
                 }
             }
-            Builtin::StrGraphemeSlice => {
-                let (start_data, end_data, s_data) = expect_tuple3(span, arg, "str-grapheme-slice")?;
-                let start = expect_int(span, start_data, "str-grapheme-slice")?;
-                let end = expect_int(span, end_data, "str-grapheme-slice")?;
-                let kk = expect_kk_str_ref(span, &s_data, "str-grapheme-slice")?;
-                let s = kk.as_str();
-                self.charge_work_steps(s.len())?;
-                let lo = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
-                let hi = usize::try_from(end.max(0)).unwrap_or(usize::MAX);
-                let (blo, bhi) = super::super::grapheme::grapheme_slice_bytes(s, lo, hi);
-                if blo >= bhi {
-                    Ok(Data::string(""))
-                } else {
-                    let (sliced, alloc_b) = kk
-                        .slice_bytes_with_alloc(blo, bhi)
-                        .expect("valid grapheme slice");
-                    if alloc_b > 0 {
-                        self.charge_bytes(alloc_b)?;
-                    }
-                    Ok(Data::String(sliced))
-                }
-            }
             Builtin::StrDisplayWidth => {
                 let s = expect_str_ref(span, &arg, "str-display-width")?;
                 self.charge_work_steps(s.len())?;
-                Ok(Data::Integer(super::super::grapheme::display_width(s) as i64))
+                Ok(Data::Integer(
+                    crate::common::unicode::grapheme::display_width(s) as i64,
+                ))
             }
             Builtin::StrIndexOf => {
                 let (needle_data, hay_data) = expect_tuple2(span, arg, "str-index-of")?;
                 let needle = expect_str_ref(span, &needle_data, "str-index-of")?;
                 let hay = expect_str_ref(span, &hay_data, "str-index-of")?;
                 self.charge_work_steps(hay.len())?;
-                match hay.find(needle) {
-                    Some(byte_idx) => {
-                        let scalar_idx = hay[..byte_idx].chars().count() as i64;
-                        Ok(Data::label("Some", Data::Integer(scalar_idx)))
-                    }
+                match crate::common::unicode::grapheme::grapheme_index_of(hay, needle) {
+                    Some(g_idx) => Ok(Data::label("Some", Data::Integer(g_idx as i64))),
                     None => Ok(Data::label("None", Data::Unit)),
                 }
             }
@@ -449,18 +439,11 @@ impl Fiber {
                 self.charge_work_steps(s.len())?;
                 // Worst-case multi-scalar fold expands up to 3x; pre-charge input size, then delta.
                 self.charge_bytes(s.len())?;
-                let folded = super::super::grapheme::fold_case_unicode(s);
+                let folded = crate::common::unicode::grapheme::fold_case_unicode(s);
                 if folded.len() > s.len() {
                     self.charge_bytes(folded.len() - s.len())?;
                 }
                 Ok(Data::string(folded))
-            }
-            Builtin::StrScrubAnsi => {
-                let s = expect_str_ref(span, &arg, "str-scrub-ansi")?;
-                self.charge_work_steps(s.len())?;
-                self.charge_bytes(s.len())?;
-                let clean = super::super::grapheme::scrub_ansi(s);
-                Ok(Data::string(clean))
             }
             Builtin::StrRepeat => {
                 let (count_data, s_data) = expect_tuple2(span, arg, "str-repeat")?;
@@ -493,27 +476,6 @@ impl Fiber {
                         }
                     }
                 }
-            }
-            Builtin::StrWords => {
-                let s = expect_str_ref(span, &arg, "str-words")?;
-                self.charge_work_steps(s.len())?;
-                let word_count = s.split_whitespace().count();
-                self.charge_bytes(
-                    s.len()
-                        .saturating_add(word_count.saturating_mul(core::mem::size_of::<Data>())),
-                )?;
-                let words: Vec<Data> = s.split_whitespace().map(Data::string).collect();
-                Ok(Data::list(words))
-            }
-            Builtin::IntToHex => {
-                let n = expect_int(span, arg, "int-to-hex")?;
-                let rendered = if n < 0 {
-                    format!("-{:x}", n.unsigned_abs())
-                } else {
-                    format!("{:x}", n)
-                };
-                self.charge_bytes(rendered.len())?;
-                Ok(Data::string(rendered))
             }
             Builtin::ParseIntRadix => {
                 let (radix_data, s_data) = expect_tuple2(span, arg, "parse-int-radix")?;

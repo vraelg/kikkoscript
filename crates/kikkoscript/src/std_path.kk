@@ -91,9 +91,9 @@ std = mod do
         path-join-all :: [String] -> String
         path-join-all = join-all
 
-        ; Internal helper finding the last `/` index in `p` via grapheme-free char split.
+        ; Internal helper finding the last `/` scalar index in `p`.
         last-slash-index = p -> do
-            chars = str-chars p
+            chars = str-scalars p
             go = (idx, last-idx, rem) -> match rem do
                 | [] -> last-idx
                 | ["/", ..rest] -> go (idx + 1, Some idx, rest)
@@ -104,8 +104,8 @@ std = mod do
 
         ; Strips trailing `/` characters except when the entire path is `/`.
         strip-trailing-slashes = p -> do
-            go = s -> if str-len s > 1 and str-ends-with "/" s then
-                go (str-slice 0 (str-len s - 1) s)
+            go = s -> if str-scalar-len s > 1 and str-ends-with "/" s then
+                go (str-scalar-slice 0 (str-scalar-len s - 1) s)
             else
                 s
             go p
@@ -121,10 +121,10 @@ std = mod do
                 ("/", "")
             else match last-slash-index cleaned do
                 | None -> (".", cleaned)
-                | Some 0 -> ("/", str-slice 1 (str-len cleaned) cleaned)
+                | Some 0 -> ("/", str-scalar-slice 1 (str-scalar-len cleaned) cleaned)
                 | Some idx -> (
-                    str-slice 0 idx cleaned,
-                    str-slice (idx + 1) (str-len cleaned) cleaned,
+                    str-scalar-slice 0 idx cleaned,
+                    str-scalar-slice (idx + 1) (str-scalar-len cleaned) cleaned,
                 )
             end
         end
@@ -155,9 +155,9 @@ std = mod do
         path-basename :: String -> String
         path-basename = basename
 
-        ; Internal helper finding the last `.` index in a basename (`> 0`).
+        ; Internal helper finding the last `.` scalar index in a basename (`> 0`).
         last-dot-index = name -> do
-            chars = str-chars name
+            chars = str-scalars name
             go = (idx, last-idx, rem) -> match rem do
                 | [] -> last-idx
                 | [".", ..rest] -> go (idx + 1, Some idx, rest)
@@ -175,7 +175,7 @@ std = mod do
         ext = p -> do
             b = basename p
             match last-dot-index b do
-                | Some idx -> Some (str-slice idx (str-len b) b)
+                | Some idx -> Some (str-scalar-slice idx (str-scalar-len b) b)
                 | None -> None
             end
         end
@@ -189,7 +189,7 @@ std = mod do
         stem = p -> do
             b = basename p
             match last-dot-index b do
-                | Some idx -> str-slice 0 idx b
+                | Some idx -> str-scalar-slice 0 idx b
                 | None -> b
             end
         end

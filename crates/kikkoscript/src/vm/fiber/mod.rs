@@ -17,7 +17,6 @@ use crate::{
 
 mod builtins;
 mod effects;
-mod grapheme;
 pub(crate) mod json;
 mod ops;
 

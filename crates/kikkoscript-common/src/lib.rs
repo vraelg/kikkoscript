@@ -42,6 +42,7 @@ mod span;
 #[doc(hidden)]
 pub mod sync;
 mod ty;
+pub mod unicode;
 
 pub use builtins::{Builtin, BuiltinSpec, BuiltinVisibility};
 pub use closure::{Closure, RecGroup, Upvalue, UpvalueCell};

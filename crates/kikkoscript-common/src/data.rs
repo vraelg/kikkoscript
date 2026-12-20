@@ -2856,10 +2856,6 @@ impl Data {
                 let w = v.len();
                 return if w > max_work { Err(()) } else { Ok(w) };
             }
-            Data::Lambda(l) => {
-                let w = l.code.len() / 32;
-                return if w > max_work { Err(()) } else { Ok(w) };
-            }
             _ => {}
         }
 
@@ -2900,7 +2896,17 @@ impl Data {
                         .saturating_add(r.params.len());
                 }
                 Data::Lambda(l) => {
-                    leaf_and_edge_work = leaf_and_edge_work.saturating_add(l.code.len() / 32);
+                    compound_nodes = compound_nodes.saturating_add(1);
+                    leaf_and_edge_work = leaf_and_edge_work
+                        .saturating_add(l.code.len() / 32)
+                        .saturating_add(l.captures.len())
+                        .saturating_add(l.constants.len());
+                    if leaf_and_edge_work > max_work {
+                        return Err(());
+                    }
+                    for c in &l.constants {
+                        stack.push(c);
+                    }
                 }
                 Data::RestartChecker(v) => {
                     leaf_and_edge_work = leaf_and_edge_work.saturating_add(v.len());
@@ -2983,9 +2989,14 @@ impl Data {
                     compound_nodes = compound_nodes.saturating_add(1);
                     leaf_and_edge_work = leaf_and_edge_work
                         .saturating_add(c.lambda.code.len() / 32)
+                        .saturating_add(c.lambda.captures.len())
+                        .saturating_add(c.lambda.constants.len())
                         .saturating_add(c.partial_args.len());
                     if leaf_and_edge_work > max_work {
                         return Err(());
+                    }
+                    for k in &c.lambda.constants {
+                        stack.push(k);
                     }
                     for x in &c.partial_args {
                         stack.push(x);
@@ -3423,5 +3434,35 @@ mod tests {
         let i_fn_dup = lam.index_data(rx_fn_dup);
         assert_ne!(i_fn, i_let);
         assert_eq!(i_fn, i_fn_dup);
+    }
+
+    #[test]
+    fn key_structural_cost_bounded_charges_lambda_and_closure_constants() {
+        use crate::{closure::Closure, lambda::Lambda};
+
+        let mut lam = Lambda::empty();
+        lam.code = alloc::vec![0, 0, 0]; // 3-byte code body (code.len()/32 == 0)
+        lam.constants.push(Data::string("a".repeat(64 * 1024))); // 64 KiB constant
+        let lam_arc = Arc::new(lam);
+
+        let lam_data = Data::Lambda(Arc::clone(&lam_arc));
+        let cost = lam_data
+            .key_structural_cost_bounded(100_000)
+            .expect("within generous budget");
+        assert!(
+            cost >= 2_000,
+            "Lambda key cost must include 64 KiB constant pool, got {}",
+            cost
+        );
+        assert!(
+            lam_data.key_structural_cost_bounded(100).is_err(),
+            "tiny budget must reject 64 KiB Lambda constant key"
+        );
+
+        let clo_data = Data::Closure(Box::new(Closure::wrap(lam_arc)));
+        assert!(
+            clo_data.key_structural_cost_bounded(100).is_err(),
+            "tiny budget must reject 64 KiB Closure constant key"
+        );
     }
 }

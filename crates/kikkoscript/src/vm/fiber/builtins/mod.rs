@@ -139,16 +139,14 @@ impl Fiber {
             | Builtin::StrReplace
             | Builtin::StrUpper
             | Builtin::StrLower
-            | Builtin::StrChars
             | Builtin::StrScalars
-            | Builtin::StrBytes
+            | Builtin::StrScalarLen
+            | Builtin::StrScalarSlice
             | Builtin::StrGraphemes
             | Builtin::StrSlice
             | Builtin::StrByteSlice
             | Builtin::StrByteLen
-            | Builtin::StrGraphemeLen
             | Builtin::StrGraphemeAt
-            | Builtin::StrGraphemeSlice
             | Builtin::StrDisplayWidth
             | Builtin::StrIndexOf
             | Builtin::StrTrimStart
@@ -156,10 +154,7 @@ impl Fiber {
             | Builtin::StrCodepoints
             | Builtin::StrFromCodepoints
             | Builtin::StrFoldCase
-            | Builtin::StrScrubAnsi
             | Builtin::StrRepeat
-            | Builtin::StrWords
-            | Builtin::IntToHex
             | Builtin::ParseIntRadix
             | Builtin::StrConcat
             | Builtin::Inspect

@@ -71,6 +71,14 @@ assert-eq parsed-hex (Ok 255)
 assert-eq parsed-neg (Ok (-255))
 assert-eq parsed-bin (Ok 22)
 assert-eq (is-err parsed-bad) true
+; Pure `.kk` `int-to-hex` handles 0, negative boundaries, and `i64::MIN` safely.
+assert-eq (int-to-hex 0, int-to-hex (-16), int-to-hex (-9223372036854775807 - 1)) ("0", "-10", "-8000000000000000")
+; Elixir-style grapheme-first `str-len`, `str-slice`, `str-index-of`, `str-at`, `str-reverse`, `str-to-bytes`.
+assert-eq (str-len "e\u{0301}", str-scalar-len "e\u{0301}", str-byte-len "e\u{0301}") (1, 2, 3)
+assert-eq (str-slice 0 1 "e\u{0301}x", str-scalar-slice 0 1 "e\u{0301}x") ("e\u{0301}", "e")
+assert-eq (str-index-of "e" "e\u{0301}", str-index-of "=" "cafe\u{0301}=1") (None, Some 4)
+assert-eq (str-at 0 "👨‍👩‍👧‍👦x", str-reverse "e\u{0301}a") (Some "👨‍👩‍👧‍👦", "ae\u{0301}")
+assert-eq (bytes-len (str-to-bytes "Hi")) 2
 :ok
 "#,
     );
