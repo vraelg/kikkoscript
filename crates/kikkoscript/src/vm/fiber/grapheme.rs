@@ -1029,31 +1029,15 @@ pub(super) fn display_width(s: &str) -> usize {
     total
 }
 
-/// Unicode full case folding (`CaseFolding.txt` C+F mappings for common multi-scalar
-/// folds plus standard lowercase folding).
+/// Complete Unicode 17.0 full case folding (`CaseFolding.txt` C+F), delegating
+/// directly to [`kikkoscript_common::regex::FoldedChars`] so `str-fold-case`
+/// and regex `:i` share a single zero-duplication table.
 pub(super) fn fold_case_unicode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        match ch {
-            '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"), // ß / ẞ
-            '\u{0130}' => out.push_str("i\u{0307}"),       // İ
-            '\u{03C2}' => out.push('\u{03C3}'),            // final sigma ς -> σ
-            '\u{0149}' => out.push_str("\u{02BC}n"),
-            '\u{01F0}' => out.push_str("j\u{030C}"),
-            '\u{0390}' => out.push_str("\u{03B9}\u{0308}\u{0301}"),
-            '\u{03B0}' => out.push_str("\u{03C5}\u{0308}\u{0301}"),
-            '\u{0587}' => out.push_str("\u{0565}\u{0582}"),
-            '\u{FB00}' => out.push_str("ff"),
-            '\u{FB01}' => out.push_str("fi"),
-            '\u{FB02}' => out.push_str("fl"),
-            '\u{FB03}' => out.push_str("ffi"),
-            '\u{FB04}' => out.push_str("ffl"),
-            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
-            _ => {
-                for lc in ch.to_lowercase() {
-                    out.push(lc);
-                }
-            }
+        let folded = crate::common::regex::FoldedChars::of(ch);
+        for &fc in folded.as_slice() {
+            out.push(fc);
         }
     }
     out
@@ -1176,9 +1160,13 @@ mod tests {
         assert_eq!(display_width("\x1b[31mhi\x1b[0m"), 2);
         assert_eq!(scrub_ansi("\x1b[1;32mok\x1b[0m\x1b]0;title\x07."), "ok.");
 
-        // Full Unicode case folding
+        // Full Unicode 17.0 case folding (`CaseFolding.txt` C+F)
         assert_eq!(fold_case_unicode("Straße"), "strasse");
         assert_eq!(fold_case_unicode("ﬁle"), "file");
         assert_eq!(fold_case_unicode("ὈΔΥΣΣΕΎΣ"), "ὀδυσσεύσ");
+        assert_eq!(fold_case_unicode("\u{0345}\u{017F}\u{00B5}\u{212A}"), "\u{03B9}s\u{03BC}k");
+        assert_eq!(fold_case_unicode("\u{1E96}\u{1F82}\u{1FB7}"), "h\u{0331}\u{1F02}\u{03B9}\u{03B1}\u{0342}\u{03B9}");
+        assert_eq!(fold_case_unicode("\u{13A0}\u{AB70}\u{13FD}"), "\u{13A0}\u{13A0}\u{13F5}");
+        assert_eq!(fold_case_unicode("\u{1C80}"), "\u{0432}");
     }
 }

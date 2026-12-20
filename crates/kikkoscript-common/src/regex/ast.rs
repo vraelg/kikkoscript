@@ -223,6 +223,7 @@ impl CharSet {
                         // Single-char case folding only (consistent with `eq_char`;
                         // prevents multi-char expansions like `'ß'` -> `"SS"` or
                         // `'ﬁ'` -> `"FI"` from matching ASCII `<[A..Z]>` ranges).
+                        let single_fold = super::unicode::FoldedChars::of(ch).as_single();
                         let single_lo = {
                             let mut it = ch.to_lowercase();
                             match (it.next(), it.next()) {
@@ -238,6 +239,7 @@ impl CharSet {
                             }
                         };
                         (ch >= lo && ch <= hi)
+                            || single_fold.is_some_and(|c| c >= lo && c <= hi)
                             || single_lo.is_some_and(|c| c >= lo && c <= hi)
                             || single_hi.is_some_and(|c| c >= lo && c <= hi)
                     }

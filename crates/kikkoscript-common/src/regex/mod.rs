@@ -58,6 +58,7 @@ pub use types::{
     ParseErrorKind, ParseNode, PartialScanResult, RegexMatch, RegexRuntimeError, RuleId,
     SliceContext, SpanNode, TraceEvent, TraceEventKind,
 };
+pub use unicode::FoldedChars;
 
 #[cfg(test)]
 mod tests;

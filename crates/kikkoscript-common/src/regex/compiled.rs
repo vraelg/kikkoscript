@@ -778,8 +778,16 @@ fn literal_first_set(lit: &str, flags: RegexFlags) -> FirstSet {
         if ch.is_ascii() {
             mask |= 1u128 << (ch.to_ascii_lowercase() as u8);
             mask |= 1u128 << (ch.to_ascii_uppercase() as u8);
+        } else if let Some(first_folded) = super::unicode::FoldedChars::of(ch).next_char() {
+            // Non-ASCII scalars whose Unicode CaseFolding.txt C+F expansion begins
+            // with an ASCII scalar (`ﬁ` -> `fi`, `ß` -> `ss`, `ſ` -> `s`, `K` -> `k`,
+            // `ẖ` -> `h\u{0331}`, etc.) can match ASCII lead bytes under `:i`.
+            if first_folded.is_ascii() {
+                mask |= 1u128 << (first_folded.to_ascii_lowercase() as u8);
+                mask |= 1u128 << (first_folded.to_ascii_uppercase() as u8);
+            }
         }
-        // Conservative on non-ASCII under full Unicode casefold (`ss` <-> `ß`, etc.).
+        // Conservative on non-ASCII under full Unicode casefold (`ss` <-> `ß`, `fi` <-> `ﬁ`, etc.).
         FirstSet {
             ascii_mask: mask,
             matches_non_ascii: true,

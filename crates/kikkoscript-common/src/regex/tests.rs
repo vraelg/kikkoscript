@@ -1985,3 +1985,134 @@ fn raku_s05_static_positional_capture_slots_and_nqp_backref_semantics() {
     let rx_zero_star = RegexProgram::compile("('a')* $0", d).unwrap();
     assert!(rx_zero_star.find_first("b", &mut b).unwrap().is_none());
 }
+
+#[test]
+fn full_unicode_casefolding_and_literal_first_set_soundness() {
+    let ic = RegexFlags {
+        ignore_case: true,
+        ..RegexFlags::default()
+    };
+    let mut b = 500_000usize;
+
+    // Previously omitted CaseFolding.txt C+F mappings (1-to-1, 1-to-2, 1-to-3, Cherokee).
+    let pairs: &[(&str, &str)] = &[
+        ("\u{0345}", "\u{03B9}"),         // combining Greek ypogegrammeni -> ι
+        ("\u{017F}", "S"),                // Latin long s -> s/S
+        ("\u{00B5}", "\u{039C}"),         // micro sign -> μ/Μ
+        ("\u{212A}", "k"),                // Kelvin sign -> k
+        ("\u{1E96}", "H\u{0331}"),        // ẖ -> h + combining macron below
+        ("\u{1F82}", "\u{1F02}\u{0399}"), // Greek extended 1-to-2 + uppercase iota
+        ("\u{1FB7}", "\u{0391}\u{0342}\u{0399}"), // Greek extended 1-to-3
+        ("\u{13A0}", "\u{AB70}"),         // Cherokee uppercase <-> lowercase
+        ("\u{13F5}", "\u{13FD}"),         // Cherokee 13F8..=13FD -> cp - 8
+        ("\u{1C80}", "\u{0412}"),         // Cyrillic rounded ve -> в/В
+        ("\u{FB01}", "FI"),               // ﬁ -> fi/FI
+        ("\u{FB04}", "FFL"),              // ﬄ -> ffl/FFL
+        ("\u{FB13}", "\u{0544}\u{0546}"), // Armenian ligature mn
+        ("\u{0130}", "I\u{0307}"),        // Turkish dotted I
+    ];
+    for &(pat, hay) in pairs {
+        let rx = RegexProgram::compile(&format!("'{}'", pat), ic).unwrap();
+        let m = rx
+            .find_first(hay, &mut b)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected :i literal '{}' to match '{}'", pat, hay));
+        assert_eq!(m.text, hay);
+
+        let rx_rev = RegexProgram::compile(&format!("'{}'", hay), ic).unwrap();
+        let m_rev = rx_rev
+            .find_first(pat, &mut b)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected :i literal '{}' to match '{}'", hay, pat));
+        assert_eq!(m_rev.text, pat);
+    }
+
+    // Character classes and ranges honor full 1-to-1 CaseFolding.txt C+F.
+    let rx_cls = RegexProgram::compile("<[\u{017F}\u{00B5}\u{13A0}]>", ic).unwrap();
+    assert_eq!(rx_cls.find_first("S", &mut b).unwrap().map(|m| m.text), Some("S".to_string()));
+    assert_eq!(rx_cls.find_first("\u{039C}", &mut b).unwrap().map(|m| m.text), Some("\u{039C}".to_string()));
+    assert_eq!(rx_cls.find_first("\u{AB70}", &mut b).unwrap().map(|m| m.text), Some("\u{AB70}".to_string()));
+    let rx_rng = RegexProgram::compile("<[a..z]>", ic).unwrap();
+    assert_eq!(rx_rng.find_first("\u{017F}", &mut b).unwrap().map(|m| m.text), Some("\u{017F}".to_string()));
+    assert_eq!(rx_rng.find_first("\u{212A}", &mut b).unwrap().map(|m| m.text), Some("\u{212A}".to_string()));
+
+    // CompiledGrammar AltLongest & ProtoDispatch must not falsely prune non-ASCII
+    // `:i` literals whose folded lead scalar is ASCII (`ﬁ` -> `fi`, `ß` -> `ss`, etc.).
+    let mut g = BTreeMap::new();
+    g.insert(
+        "top".to_string(),
+        Arc::new(
+            RegexProgram::compile(
+                "'\u{FB01}' | '\u{00DF}' | '\u{017F}' | '\u{212A}' | '\u{1E96}' | '\u{FB04}' | 'zzz'",
+                ic,
+            )
+            .unwrap(),
+        ),
+    );
+    g.insert("tok".to_string(), Arc::new(RegexProgram::compile("<*>", ic).unwrap()));
+    g.insert(
+        "tok:sym<\u{FB01}>".to_string(),
+        Arc::new(RegexProgram::compile_with_sym("<sym>", ic, Some("\u{FB01}")).unwrap()),
+    );
+    g.insert(
+        "tok:sym<zzz>".to_string(),
+        Arc::new(RegexProgram::compile_with_sym("<sym>", ic, Some("zzz")).unwrap()),
+    );
+    let cg = CompiledGrammar::compile(g).expect("compile :i FirstSet grammar");
+    for hay in ["fi", "FI", "ss", "SS", "s", "S", "k", "K", "h\u{0331}", "H\u{0331}", "ffl", "FFL"] {
+        let mut step_b = 50_000usize;
+        let span = cg
+            .parse_spans("top", hay, GrammarOptions::default(), &mut step_b)
+            .unwrap_or_else(|e| panic!("CompiledGrammar pruned :i match for '{}': {:?}", hay, e));
+        assert_eq!((span.start, span.end), (0, hay.len()));
+    }
+    for hay in ["fi", "FI", "\u{FB01}"] {
+        let mut step_b = 50_000usize;
+        let span = cg
+            .parse_spans("tok", hay, GrammarOptions::default(), &mut step_b)
+            .unwrap_or_else(|e| panic!("ProtoDispatch pruned :i match for '{}': {:?}", hay, e));
+        assert_eq!((span.start, span.end), (0, hay.len()));
+    }
+
+    // Exhaustive soundness check across all 1,112,064 Unicode scalars:
+    // if a scalar's folded prefix starts with an ASCII letter/byte `f0`, a compiled
+    // `:i` literal rule for that scalar must accept both lowercase and uppercase `f0`
+    // in its `FirstSet` (zero false pruning).
+    for cp in 0u32..=0x10FFFF {
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        if ch.is_ascii() {
+            continue;
+        }
+        let mut fc = super::unicode::FoldedChars::of(ch);
+        if let Some(f0) = fc.next_char() {
+            if f0.is_ascii() {
+                let mut map = BTreeMap::new();
+                let mut lit = String::new();
+                lit.push('\'');
+                lit.push(ch);
+                lit.push('\'');
+                map.insert("r".to_string(), Arc::new(RegexProgram::compile(&lit, ic).unwrap()));
+                let compiled = CompiledGrammar::compile(map).unwrap();
+                let fs = compiled
+                    .first_set(compiled.rule_id("r").unwrap())
+                    .expect("first_set for rule r");
+                let lo = f0.to_ascii_lowercase();
+                let hi = f0.to_ascii_uppercase();
+                assert!(
+                    fs.may_match_at(&lo.to_string(), 0),
+                    "FirstSet falsely pruned U+{:04X} against '{}'",
+                    cp,
+                    lo
+                );
+                assert!(
+                    fs.may_match_at(&hi.to_string(), 0),
+                    "FirstSet falsely pruned U+{:04X} against '{}'",
+                    cp,
+                    hi
+                );
+            }
+        }
+    }
+}
