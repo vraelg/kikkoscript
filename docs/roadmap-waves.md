@@ -169,9 +169,9 @@ Because 36 commits (`6172387..8703483`) landed major syntax, type-system, byteco
 
 ---
 
-## 8. `/compact`-Optimized Development Loop Protocol & Copy/Paste Prompts
+## 8. Execution Protocols & Copy/Paste Prompts
 
-Execute remaining waves in bounded single-wave batches separated by `/compact` so context stays sharp and every wave passes all 6 Section 2 gates independently:
+Execute remaining waves either interactively in single-wave `/compact`-separated batches (Section 8.1) or unattended across a multi-hour AFK window via a thin `/goal` Orchestrator that isolates context into per-wave `self` workers and fresh read-only `research` oversight panels (Section 8.2):
 
 1. **Completed — Group A (Batches 1–4, Waves 1–6)**:
    - [x] Batch 1: Wave 1 (`234c6a0`)
@@ -189,37 +189,121 @@ Execute remaining waves in bounded single-wave batches separated by `/compact` s
    - [x] Batch P3: Milestone 10c (`fdfeabb`, `bf7266e`..`8703483` — 5-batch Rustacean DWIM & Principle-of-Least-Surprise remediation sweep)
 4. **Next — Group B Cycle 2 (Batches 9–10, Waves 8b & 9b)**:
    - [ ] Batch 9: Wave 8b (Post-DWIM editor grammars, `kk lsp`, `kk doc`, `kk fmt --check`, and `docs/stability.md` / `ARCHITECTURE.md` / `docs/benchmarks.md` lockstep)
-   - [ ] Batch 10: Wave 9b (Post-DWIM 10-target fuzz corpus refresh, differential soak, and dual Security & Rust Critic re-audit of `6172387..8703483`)
+   - [ ] Batch 10: Wave 9b (Post-DWIM 10-target fuzz corpus refresh, differential soak, and dual Security & Rust Critic re-audit of `6172387..HEAD`)
 5. **Next — Group C (Batches 11–13, Waves 11 & 12)**:
    - [ ] Batch 11: Wave 11 `/grill-me` opt-in gate (and execution of any opted-in pre-`v1.0` item such as `|` or-patterns)
    - [ ] Batch 12: Wave 12a (Pre-`v1.0` Formal Core Specification + `docs/coming-from-rust.md`)
    - [ ] Batch 13: Wave 12b (`Edition 2026` freeze, `cargo publish --dry-run`, CI matrix, signed reproducible binaries, RC soak)
 
-### Copy/Paste Prompts for Upcoming Batches
+### 8.1 Interactive Single-Wave Prompts (`/compact`-Separated)
 
 Run `/compact` between batches, then paste the corresponding prompt directly:
 
 #### Batch 9 — Wave 8b (Post-DWIM Editor, LSP, `kk fmt` & Docs Lockstep)
 ```text
-/goal Read docs/roadmap-waves.md (Sections 1, 2, 5, and Wave 8b) and execute Wave 8b end to end: synchronize editors/tree-sitter-kikkoscript/ and editors/vscode/ to all Milestones 10a-10c syntax and stdlib additions (verified with tree-sitter generate/parse if installed), verify kk lsp / kk doc on HasFields, nominal records, struct-variant ADTs, actions blocks, tuple .0 projections, and private <name>#mh macro helpers, fix kk fmt --check on std_grammar.kk so all 19 stdlib and 7 example files pass, refresh docs/stability.md, docs/reference.md, docs/embedding-rust.md, ARCHITECTURE.md, and docs/benchmarks.md, pass all 6 Section 2 quality gates with an adversarial self-audit PASS, tick Wave 8b in docs/roadmap-waves.md, and commit locally (never git push).
+/goal Read docs/roadmap-waves.md (Sections 1, 2, 5, and Wave 8b) and execute Wave 8b end to end: synchronize editors/tree-sitter-kikkoscript/ and editors/vscode/ to all Milestones 10a-10c syntax and stdlib additions (verified with tree-sitter generate/parse if installed), verify kk lsp / kk doc on HasFields, nominal records, struct-variant ADTs, actions blocks, tuple .0 projections, and private <name>#mh macro helpers, fix kk fmt --check on std_grammar.kk so all 19 stdlib and 7 example files pass, refresh docs/stability.md, docs/reference.md, docs/embedding-rust.md, ARCHITECTURE.md, and docs/benchmarks.md, pass all 6 Section 2 quality gates with an independent research audit panel returning VERDICT: PASS (0C/0H/0M/0L), tick Wave 8b in docs/roadmap-waves.md, and commit locally (never git push).
 ```
 
 #### Batch 10 — Wave 9b (Post-DWIM Fuzz Corpus Refresh, Soak & Dual Adversarial Re-Audit)
 ```text
-/goal Read docs/roadmap-waves.md (Sections 1, 2, 5, and Wave 9b) and execute Wave 9b end to end: add curated seeds across all 10 fuzz/fuzz_targets/ covering Milestones 10a-10c (Unicode 17.0 UAX #15, actions blocks, nominal records and HasFields, EnterDeferScope/ExitDeferScope, IsRecord, TakeCap, KkBytes slicing, KkStr is_flat_ascii, relaxed uncurry_sst, private macro helpers), run a bounded release soak across the fuzz targets and differential oracles, spawn fresh independent Security & Infrastructure and Rust FOSS Critic re-audit panels scoped to 6172387..HEAD until both return VERDICT: PASS (0C/0H/0M/0L), log results under docs/logs/, pass all 6 Section 2 quality gates, tick Wave 9b in docs/roadmap-waves.md, and commit locally (never git push).
+/goal Read docs/roadmap-waves.md (Sections 1, 2, 5, and Wave 9b) and execute Wave 9b end to end: add curated seeds across all 10 fuzz/fuzz_targets/ covering Milestones 10a-10c (Unicode 17.0 UAX #15, actions blocks, nominal records and HasFields, EnterDeferScope/ExitDeferScope, IsRecord, TakeCap, KkBytes slicing, KkStr is_flat_ascii, relaxed uncurry_sst, private macro helpers), run a bounded release soak across the fuzz targets and differential oracles following docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md, spawn fresh independent Security & Infrastructure and Rust FOSS Critic re-audit panels scoped to 6172387..HEAD until both return VERDICT: PASS (0C/0H/0M/0L), log results under docs/logs/, pass all 6 Section 2 quality gates, tick Wave 9b in docs/roadmap-waves.md, and commit locally (never git push).
 ```
 
 #### Batch 11 — Wave 11 (Pre-`v1.0` Frontier Opt-In Gate)
 ```text
-/grill-me Read docs/roadmap-waves.md (Section 7, Wave 11) and TODO.md (lines 98-110), then interview me concisely to lock in which pre-v1.0 candidates to implement vs. defer past v1.0 (pattern `|` or-patterns, pure-.kk Shen-defcc-style typed sequence/Token-Tree/Bytes parser combinators, and polymorphic aborting `Never` custom effects), including scope, syntax edge cases, and LOC/complexity tradeoffs. Do not edit code until we finalize the opt-in list.
+/grill-me Read docs/roadmap-waves.md (Section 7, Wave 11), TODO.md (lines 98-110), and any Wave 11 opt-in dossier under docs/logs/, then interview me concisely to lock in which pre-v1.0 candidates to implement vs. defer past v1.0 (pattern `|` or-patterns, pure-.kk Shen-defcc-style typed sequence/Token-Tree/Bytes parser combinators, and polymorphic aborting `Never` custom effects), including scope, syntax edge cases, and LOC/complexity tradeoffs. Do not edit code until we finalize the opt-in list.
 ```
 
 #### Batch 12 — Wave 12a (Pre-`v1.0` Formal Core Specification & `docs/coming-from-rust.md`)
 ```text
-/goal Read docs/roadmap-waves.md (Sections 1, 2, and Wave 12a), docs/stability.md, docs/bidirectional-types.md, and TODO.md, then execute Wave 12a end to end: author the concise 10-15 page normative Formal Core Specification (operational evaluation semantics, Gentzen-style Hybrid B + HasFields + Castagna + Koka effect-row typing judgments, and the normative portable Core .kkb ISA) to catch any pre-freeze corner cases, author docs/coming-from-rust.md with live verified doctests covering all items listed in TODO.md, verify every doctest and all 6 Section 2 quality gates pass, tick Wave 12a in docs/roadmap-waves.md, and commit locally (never git push).
+/goal Read docs/roadmap-waves.md (Sections 1, 2, and Wave 12a), docs/stability.md, docs/bidirectional-types.md, and TODO.md, then execute Wave 12a end to end: author the concise 10-15 page normative Formal Core Specification (operational evaluation semantics, Gentzen-style Hybrid B + HasFields + Castagna + Koka effect-row typing judgments, and the normative portable Core .kkb ISA) to catch any pre-freeze corner cases, author docs/coming-from-rust.md with live verified doctests covering all items listed in TODO.md, verify every doctest and all 6 Section 2 quality gates pass with fresh independent Formal Methods and Rustacean Skeptic audit panels returning VERDICT: PASS (0C/0H/0M/0L), tick Wave 12a in docs/roadmap-waves.md, and commit locally (never git push).
 ```
 
 #### Batch 13 — Wave 12b (`Edition 2026` Freeze & Release Engineering)
 ```text
 /goal Read docs/roadmap-waves.md (Sections 1, 2, and Wave 12b) and docs/stability.md, then execute Wave 12b release engineering: audit and freeze Edition 2026 grammar, prelude, .kkb v2 wire format, and curated Rust crate facades, verify `cargo publish --dry-run` across kikkoscript-derive, kikkoscript-common, kikkoscript, and kikkoscript-cli, audit .github/workflows/ci.yml and flake.nix for the full cross-platform / MSRV 1.82 / wasm32 no_std / reproducible release binary matrix, pass all 6 Section 2 quality gates with an adversarial release-readiness audit PASS, tick Wave 12b in docs/roadmap-waves.md, and commit locally (never git push).
+```
+
+### 8.2 Unattended Multi-Wave AFK Runbook & Orchestrator Prompts (6–10h Windows)
+
+Use a single `/goal` **Orchestrator** rather than staggered cron/timer jobs for sequential roadmap waves. Staggered cron jobs risk concurrent writes on the same git working tree if an earlier wave takes longer than expected; a single `/goal` Orchestrator preserves strict sequential commit order on `master` while avoiding context rot (without manual `/compact`) by delegating each wave to a fresh `self` subagent (`Workspace: "inherit"`) and each oversight review to fresh read-only `research` audit panel subagents.
+
+#### Pre-AFK Checklist (Verify Before Stepping Away)
+1. **Antigravity Settings**: Set project Tool Execution Policy so `nix develop`, `cargo`, `git`, and shell read/build checks proceed unattended; set Artifact Review Mode to `always-proceed`; enable App Settings **Keep computer awake** / **Run in background**.
+2. **Clean Starting Tree**: Confirm `git status` is clean on `master` before pasting the prompt.
+3. **Hard Autonomy Boundaries Built Into Both Prompts**:
+   - **Orchestrator-owned gates and commits**: Workers never commit directly. After every worker handoff, the Orchestrator independently executes all 6 Section 2 CLI gates via `nix develop --command ...`, launches fresh read-only `research` audit panel(s) on `git diff` / `base_sha..HEAD`, loops fixes with bounded retries (max 4 rounds per stage), and only then ticks the completed wave and makes a local commit (`git commit --no-gpg-sign --author="Gavriel Aela <aela@tuta.com>"`).
+   - **Never cross human gates unattended**: Never run `git push`, never run live `cargo publish`, never implement Wave 11 opt-in features (`|` or-patterns, typed sequence combinators, `Never` effects) without user sign-off, and never declare `Edition 2026` frozen or cut an RC tag.
+   - **Never weaken invariants**: Never suppress Clippy lints, delete failing tests, add external deps, add `unsafe`, break `#![no_std]`, or introduce natural-language exclamation marks to pass a gate. If any stage fails to reach `VERDICT: PASS (0C/0H/0M/0L)` within 4 audit rounds, halt cleanly, leave `master` at the last verified green commit, and record the exact blocker in the briefing log.
+
+#### Prompt AFK-A (Recommended for 10h AFK) — Full Unattended Pre-Freeze Pipeline (`Wave 8b -> Wave 9b -> Wave 11 Prep Dossier -> Wave 12a -> Wave 12b-Preflight`)
+
+Executes all safe, non-blocking pre-freeze waves sequentially (~6.5–9.5h total), stopping cleanly right before the human Wave 11 `/grill-me` opt-in and Wave 12b `Edition 2026` freeze sign-off. Note: if you later opt into `|` or-patterns in Wave 11, updating the drafted `docs/formal-core-spec.md` and `docs/coming-from-rust.md` is a small follow-up edit.
+
+```text
+/goal Act as a thin, strict Multi-Wave AFK Release Orchestrator for a 10-hour unattended run on KikkoScript. Read docs/roadmap-waves.md (Sections 1, 2, 5, 6, 7, and 8.2), TODO.md, and docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md.
+
+OPERATING ARCHITECTURE (CONTEXT HYGIENE & INDEPENDENT OVERSIGHT):
+- Stay lightweight as Orchestrator: do NOT do bulk coding inline. For each stage below, invoke a fresh `self` subagent (`Workspace: "inherit"`) as the Stage Worker with a crisp scope and explicit instruction NOT to run `git commit` or `git push`.
+- After the Stage Worker finishes, YOU (Orchestrator) independently run all 6 Section 2 quality gates via `nix develop --command ...` (clippy -D warnings + cargo check --benches; cargo test --workspace including doctests::invariant_no_exclamation_marks_in_docs_or_code_comments; pure no_std lib tests on kikkoscript-common and kikkoscript; kk fmt --check across all 19 stdlib .kk files and all examples/*.kk).
+- Once gates are green, spawn fresh, independent read-only `research` Audit Panel subagents (never reuse an earlier round's panel; give each panel the exact git diff/commit range and standing invariants). Require structured severity-tagged verdicts (`VERDICT: PASS (0C/0H/0M/0L)` or `VERDICT: FAIL (...)`).
+- If ANY finding (Critical, High, Medium, or Low) is reported, send targeted fix instructions to the Stage Worker (or spawn a fresh Remediation `self` worker), re-run all 6 gates yourself, and spawn a fresh Round N+1 `research` panel. Cap at 4 audit-fix rounds per stage.
+- Once ALL required panels return `VERDICT: PASS (0C/0H/0M/0L)` and all 6 gates pass simultaneously, YOU tick only the completed checkboxes in docs/roadmap-waves.md, re-verify `invariant_no_exclamation_marks_in_docs_or_code_comments`, and make one clean local commit with `git commit --no-gpg-sign --author="Gavriel Aela <aela@tuta.com>"`.
+
+HARD SAFETY GUARDRAILS:
+- NEVER run `git push`, `cargo publish` (live), `git reset --hard` past committed work, or tag releases.
+- NEVER weaken tests, suppress Clippy warnings, add external runtime/build/proc-macro deps, introduce `unsafe`, break `#![no_std]` + `alloc`, or write natural-language exclamation marks in docs, comments, logs, or commit messages.
+- NEVER implement Wave 11 opt-in features or declare Edition 2026 frozen.
+- CIRCUIT BREAKER: If any stage fails to achieve all 6 gates + dual/panel PASS within 4 rounds, STOP advancing, revert only broken uncommitted work (never discard prior green stage commits) or preserve exact diagnostics in `docs/logs/2026-12-20-afk-overnight-briefing.md`, and halt cleanly.
+
+EXECUTE THESE 5 STAGES SEQUENTIALLY:
+
+STAGE 1 — Wave 8b (Post-DWIM Editor Grammars, LSP, `kk doc`, `kk fmt` & Docs Lockstep):
+- Worker scope: Complete every Wave 8b item in docs/roadmap-waves.md: sync editors/tree-sitter-kikkoscript/grammar.js (verify with `tree-sitter generate`/`parse` if installed, otherwise JS syntax + corpus audit) and editors/vscode/syntaxes/kikkoscript.tmLanguage.json for all Milestones 10a-10c syntax/stdlib additions; verify and add regression tests for `kk lsp` and `kk doc` on HasFields (`has .field`), nominal records, struct-variant ADTs, `actions Name for Grammar`, tuple `.0` projections, and zero `<name>#mh` macro helper leaks; format `crates/kikkoscript/src/std_grammar.kk` so all 19 stdlib and 7 example files pass `kk fmt --check`; refresh `docs/stability.md`, `docs/reference.md`, `docs/embedding-rust.md`, `ARCHITECTURE.md`, and `docs/benchmarks.md`.
+- Oversight Panel (fresh `research`): Wave 8b Lockstep & Docs Accuracy Auditor (verify every doc claim, opcode count, struct size, grammar rule, LSP behavior, and zero-exclamation-mark compliance against actual source code).
+- Commit Wave 8b locally and tick Wave 8b checkboxes.
+
+STAGE 2 — Wave 9b (Post-DWIM Fuzz Corpus Refresh, Extended 10-Target Soak & Dual Adversarial Re-Audit):
+- Worker scope: Complete every Wave 9b item in docs/roadmap-waves.md: add curated Milestones 10a-10c seeds across all 10 `fuzz/fuzz_targets/` corpora (Unicode 17.0 UAX #15 + `:i`/`CaseFolding`, `CompiledGrammar`/`IncrementalHighlighter`, `actions` blocks, nominal `record` + `HasFields` + untagged-record union guard, `EnterDeferScope`/`ExitDeferScope`, `IsRecord`, `TakeCap`, `KkBytes` slicing/compaction, `KkStr` `is_flat_ascii` + `\r\n`, relaxed `uncurry_sst`, private `<name>#mh` helpers); update offline CI mirror tests (`fuzz_smoke`, `wave9_differential_oracles`, `wave9_lsp_fuzz`); run a substantial multi-threaded native release soak (`opt-level = 3`, `debug-assertions = true`, `overflow-checks = true`, compiling verbatim `fuzz/fuzz_targets/*.rs` sources as in Wave 9) targeting >= 1.5e8 cumulative clean executions across all 10 targets (fixing every crash/panic/oracle mismatch with permanent regression tests); write `docs/logs/2026-12-20-wave9b-post-dwim-fuzz-and-reaudit.md`.
+- Oversight Panels (2 fresh independent `research` panels in parallel):
+  1. Security & Infrastructure Re-Audit Panel scoped to `6172387..HEAD` (bytecode verifier for `TakeCap`/`EnterDeferScope`/`ExitDeferScope`/`IsRecord`/`TAG_REGEX`, `CompiledGrammar`/`IncrementalHighlighter` memory/step budgets & `no_std`, Unicode 17.0 UAX #15 / `CaseFolding` DoS & accounting, `KkBytes` retention/aliasing/identity, `TakeField`/`TakeCap` soundness, 3-way `ParSafetyCheck`, `kk lsp` & CLI confinement).
+  2. Rust FOSS Critic & Language Soundness Re-Audit Panel scoped to `6172387..HEAD` (`HasFields` + nominal `record` + untagged-record union guard soundness, `uncurry_sst` + `TailCallSelfN` soundness, `no_std`/MSRV 1.82/zero-dep/facade hygiene, Wave 8b lockstep & test quality).
+- Loop until BOTH panels independently return `VERDICT: PASS (0C/0H/0M/0L)`. Record full round history and final soak counts in the Wave 9b log, tick Wave 9b checkboxes, and commit locally.
+
+STAGE 3 — Wave 11 Prep (Read-Only Design & Tradeoff Dossier — NO Feature Implementation):
+- Do NOT edit compiler/stdlib code for Wave 11 and do NOT tick Wave 11 checkboxes.
+- Spawn 2 fresh independent `research` panelists in parallel (1. PL Type-Theorist & Compiler Architect; 2. Pragmatic Rustacean & KikkoScript Maintainer) to inspect the exact codebase for the 3 pre-v1.0 Wave 11 candidates (`|` or-patterns, pure-.kk Shen-defcc-style typed sequence/`[Token-Tree]`/`Bytes` parser combinators, polymorphic aborting `Never` custom effects) and produce a concise, code-grounded decision dossier at `docs/logs/2026-12-20-wave11-opt-in-dossier.md` (exact files, estimated LOC, parser/hoist/unify/exhaust/compiler/Formal-Spec interactions, syntax edge cases, and clear opt-in vs. defer recommendations). Commit this dossier locally after verifying `invariant_no_exclamation_marks_in_docs_or_code_comments`.
+
+STAGE 4 — Wave 12a (Pre-`v1.0` Formal Core Specification & `docs/coming-from-rust.md`):
+- Worker scope: Author a concise 10-15 page normative Formal Core Specification (`docs/formal-core-spec.md`) grounded directly in the post-Wave-9b compiler and VM (operational evaluation semantics, Gentzen-style Hybrid B + `HasFields` + Castagna + Koka effect-row typing judgments, and the normative portable Core `.kkb` ISA) plus `docs/coming-from-rust.md` covering every item in TODO.md line 99 with live verified doctests wired into the doc test harness. If formalization uncovers an unambiguous soundness/spec bug, fix it with regression tests; if it uncovers an ambiguous design choice, document it clearly as an Open Pre-Freeze Question instead of guessing.
+- Oversight Panels (2 fresh independent `research` panels in parallel):
+  1. Formal Methods & Type-Soundness Verifier (cross-check every judgment, operational step, and `.kkb` Core opcode in `docs/formal-core-spec.md` against `crates/kikkoscript/src/` and `crates/kikkoscript-common/src/`).
+  2. Rustacean Skeptic & Onboarding Auditor (audit `docs/coming-from-rust.md` for technical precision, misleading Rust analogies, missing caveats, and live doctest verification).
+- Loop until BOTH panels return `VERDICT: PASS (0C/0H/0M/0L)` and all 6 gates pass. Tick Wave 12a checkboxes and commit locally.
+
+STAGE 5 — Wave 12b-Preflight (Non-Freezing Release Engineering Dry-Run) & Morning Briefing:
+- Do NOT declare `Edition 2026` frozen, do NOT tag an RC, and do NOT tick Wave 12b complete.
+- Worker scope: Run packaging checks (`cargo package --list` and `cargo publish --dry-run`, noting `--no-verify` only where unpublished sibling workspace crates block crates.io lookup) across `kikkoscript-derive`, `kikkoscript-common`, `kikkoscript`, and `kikkoscript-cli`; fix any real manifest/README/license/include-list packaging blockers; audit `.github/workflows/ci.yml` and `flake.nix` against MSRV 1.82, `wasm32-unknown-unknown --no-default-features`, cross-platform CI matrix, and reproducible release binary flags (fixing clear CI/packaging omissions if safe and verified).
+- Oversight Panel (fresh `research`): Release Engineering & Packaging Auditor verifying clean dry-run results, zero accidental freeze/version-bump changes, and all 6 gates.
+- Commit any verified preflight fixes locally.
+- FINAL DELIVERABLE: Write a concise `docs/logs/2026-12-20-afk-overnight-briefing.md` (and commit it locally) containing: exact commit list (`SHA` + title), final workspace test counts, Wave 9b fuzz soak table, summary of every audit panel verdict and remediated finding, Wave 12b preflight findings, and the short prioritized Decision Checklist awaiting my review (Wave 11 `/grill-me` opt-ins + Wave 12b `Edition 2026` freeze sign-off).
+```
+
+#### Prompt AFK-B (Conservative 4–6h AFK) — Group B Cycle 2 Lockstep, Deep Fuzz Soak & Wave 11 Dossier Only
+
+Use this if you want Group C (`Wave 12a` Formal Core Spec & `docs/coming-from-rust.md`) to wait until after your interactive Wave 11 `/grill-me` decision, while using the extra AFK compute time for a deeper `>= 3e8` 10-target release fuzz soak.
+
+```text
+/goal Act as a thin, strict Multi-Wave AFK Release Orchestrator for a conservative Group B Cycle 2 unattended run on KikkoScript. Read docs/roadmap-waves.md (Sections 1, 2, 5, 6, 7, and 8.2), TODO.md, and docs/logs/2026-12-18-wave9-fuzzing-and-reaudit.md.
+
+OPERATING ARCHITECTURE:
+- Delegate each stage's edits to a fresh `self` subagent (`Workspace: "inherit"`) that must NOT commit or push.
+- Independently verify all 6 Section 2 gates via `nix develop --command ...` yourself after every worker pass.
+- Spawn fresh read-only `research` Audit Panel subagents (never reusing prior rounds) requiring `VERDICT: PASS (0C/0H/0M/0L)` (capped at 4 audit-fix rounds per stage; halt cleanly and log blockers if exceeded).
+- Commit each verified stage locally with `git commit --no-gpg-sign --author="Gavriel Aela <aela@tuta.com>"`. Never run `git push`, never implement Wave 11 features, never touch Wave 12a/12b, never weaken lints/tests/invariants, and never use natural-language exclamation marks.
+
+EXECUTE THESE 3 STAGES SEQUENTIALLY:
+1. STAGE 1 — Wave 8b (Post-DWIM Editor Grammars, `kk lsp`, `kk doc`, `kk fmt --check` on `std_grammar.kk`, and docs lockstep across `docs/stability.md`, `docs/reference.md`, `docs/embedding-rust.md`, `ARCHITECTURE.md`, and `docs/benchmarks.md`), audited by a fresh `research` Lockstep & Docs Accuracy Panel until `PASS`, then ticked and committed locally.
+2. STAGE 2 — Wave 9b (Post-DWIM 10-target fuzz corpus refresh for Milestones 10a-10c, offline CI mirror updates, extended multi-threaded release soak targeting >= 3e8 cumulative clean executions across all 10 targets compiling verbatim `fuzz/fuzz_targets/*.rs` sources, and parallel fresh Security & Infrastructure + Rust FOSS Critic re-audit panels scoped to `6172387..HEAD` looped until both independently return `VERDICT: PASS (0C/0H/0M/0L)`), logged under `docs/logs/2026-12-20-wave9b-post-dwim-fuzz-and-reaudit.md`, ticked, and committed locally.
+3. STAGE 3 — Read-only Wave 11 Design & Tradeoff Dossier (2 independent `research` panelists: PL Type-Theorist + Pragmatic Maintainer) saved to `docs/logs/2026-12-20-wave11-opt-in-dossier.md` plus a concise Morning Briefing at `docs/logs/2026-12-20-afk-overnight-briefing.md` summarizing commits, fuzz counts, audit verdicts, and open `/grill-me` decisions, committed locally.
 ```
