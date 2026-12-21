@@ -14,7 +14,7 @@ use crate::{
         interface::{
             ModuleId, ModuleInterface, PortableAdtDef, PortableEffectExport, PortableImplDef,
             PortableModuleShape, PortableRecordDef, PortableTraitDef, PortableTraitExports,
-            PortableTypeDef,
+            PortableTypeDef, PortableTypeExpr,
         },
         syntax::Syntax,
     },
@@ -236,6 +236,7 @@ impl TraitDef {
             param_count: p.param_count,
             has_effect_param: p.has_effect_param,
             methods: p.methods.clone(),
+            origin_id: 0,
         }
     }
 }
@@ -257,6 +258,7 @@ impl ImplDef {
             constraints: self.constraints.clone(),
             dict_field_name: self.dict_field_name.clone(),
             origin,
+            has_escape_sink: self.has_escape_sink,
         }
     }
 
@@ -280,6 +282,7 @@ impl ImplDef {
             access,
             dict_field_name: p.dict_field_name.clone(),
             origin: p.origin.clone(),
+            has_escape_sink: p.has_escape_sink,
         }
     }
 }
@@ -431,7 +434,8 @@ impl Unifier {
                                 // raw parameter name is never referenced directly by user code.
                                 if dep.needed_value_names.is_none() {
                                     let mod_ty = self.module_record_ty_for_sym(sym, &fallback_span)?;
-                                    self.scopes.env.insert(sym, Scheme::mono(mod_ty));
+                                    let boxed = self.box_mono_ty(mod_ty);
+                                    self.scopes.env.insert(sym, Scheme::mono(boxed));
                                 }
                                 continue;
                             }
@@ -449,10 +453,10 @@ impl Unifier {
                                         }
                                         self.scopes.modules.insert(
                                             sym,
-                                            ModuleExports {
+                                            Arc::new(ModuleExports {
                                                 schemes: field_schemes,
                                                 ..ModuleExports::default()
-                                            },
+                                            }),
                                         );
                                     }
                                 }
@@ -578,7 +582,8 @@ impl Unifier {
                     spec,
                     new_aliases,
                     is_pure_init,
-                ))
+                    &fallback_span,
+                )?)
             }
             _ => None,
         };
@@ -603,6 +608,8 @@ impl Unifier {
             free_record_constraints: iface.free_record_constraints.clone(),
             free_homogeneous_rows: iface.free_homogeneous_rows.clone(),
             free_lacks_rows: iface.free_lacks_rows.clone(),
+            free_escape_sink_ty_vars: iface.free_escape_sink_ty_vars.clone(),
+            free_escape_sink_row_vars: iface.free_escape_sink_row_vars.clone(),
         }
     }
 
@@ -613,7 +620,7 @@ impl Unifier {
         is_std_root: bool,
         needed_value_names: Option<&HashSet<String>>,
         fallback_span: &Span,
-    ) -> ModuleExports {
+    ) -> Arc<ModuleExports> {
         if is_std_root {
             self.scopes.std_root_sym = Some(sym);
         }
@@ -643,10 +650,13 @@ impl Unifier {
                 }
             } else if !eff_exp.is_builtin_std {
                 if let Some(imported_sch) = exports.schemes.get(name) {
-                    if let Ty::EffectHandle { ref arg, ref ret, .. } = imported_sch.ty {
-                        self.effects.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
-                            ((**arg).clone(), (**ret).clone(), fallback_span.clone())
-                        });
+                    if let Ty::EffectHandle { arg, ret, .. } = self.prune_ty(&imported_sch.ty) {
+                        if !self.effects.effect_tag_handles.contains_key(&eff_exp.tag) {
+                            self.effects.effect_tag_handles.insert(
+                                eff_exp.tag.clone(),
+                                (*arg, *ret, fallback_span.clone()),
+                            );
+                        }
                     }
                 }
             }
@@ -686,7 +696,7 @@ impl Unifier {
         path: &[String],
         ctx: &mut ModuleImportCtx,
         needed_value_names: Option<&HashSet<String>>,
-    ) -> ModuleExports {
+    ) -> Arc<ModuleExports> {
         let mut schemes = HashMap::new();
         if let Some(needed) = needed_value_names {
             for name in needed {
@@ -727,29 +737,121 @@ impl Unifier {
         for (cname, cinfo) in &iface.trait_exports.contracts {
             traits.contracts.insert(cname.clone(), cinfo.clone());
         }
+        let mut internal_contracts: Vec<(String, String, super::ContractKind)> = Vec::new();
+        let mut seen_internal_qnames: HashSet<String> = HashSet::new();
         for (tname, (ptdef, ctors)) in &iface.trait_exports.types {
             let tdef = TypeDef::from_portable(ptdef, root_sym, path);
+            match &tdef {
+                TypeDef::Contract {
+                    qualified_name,
+                    check_field_name,
+                    kind,
+                    ..
+                } => {
+                    if seen_internal_qnames.insert(qualified_name.clone()) {
+                        internal_contracts.push((
+                            qualified_name.clone(),
+                            check_field_name.clone(),
+                            *kind,
+                        ));
+                    }
+                }
+                TypeDef::Record(rec) => {
+                    if let Some((_, ref check_field_name)) = rec.contract {
+                        if seen_internal_qnames.insert(rec.qualified_name.clone()) {
+                            internal_contracts.push((
+                                rec.qualified_name.clone(),
+                                check_field_name.clone(),
+                                super::ContractKind::Fn,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
             self.scopes
                 .canonical_type_defs
                 .insert(tdef.qualified_name().to_string(), tdef.clone());
+            self.bump_variance_epoch();
             traits.types.insert(tname.clone(), (tdef, ctors.clone()));
         }
         // Also ensure top-level `type_exports` are present on `traits.types`.
         for (tname, (ptdef, ctors)) in &iface.type_exports {
             let tdef = TypeDef::from_portable(ptdef, root_sym, path);
+            match &tdef {
+                TypeDef::Contract {
+                    qualified_name,
+                    check_field_name,
+                    kind,
+                    ..
+                } => {
+                    if seen_internal_qnames.insert(qualified_name.clone()) {
+                        internal_contracts.push((
+                            qualified_name.clone(),
+                            check_field_name.clone(),
+                            *kind,
+                        ));
+                    }
+                }
+                TypeDef::Record(rec) => {
+                    if let Some((_, ref check_field_name)) = rec.contract {
+                        if seen_internal_qnames.insert(rec.qualified_name.clone()) {
+                            internal_contracts.push((
+                                rec.qualified_name.clone(),
+                                check_field_name.clone(),
+                                super::ContractKind::Fn,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
             self.scopes
                 .canonical_type_defs
                 .insert(tdef.qualified_name().to_string(), tdef.clone());
+            self.bump_variance_epoch();
             traits
                 .types
                 .entry(tname.clone())
                 .or_insert_with(|| (tdef, ctors.clone()));
         }
+        // Import hidden runtime contract definitions ONLY into
+        // `canonical_type_defs` and `internal_contracts` (never `traits.types`
+        // or `type_defs`), keeping private contract names unimportable while
+        // allowing exported aliases/ADTs/derived contracts to check cleanly.
+        for (qname, ptdef) in &iface.internal_contract_defs {
+            let tdef = TypeDef::from_portable(ptdef, root_sym, path);
+            match &tdef {
+                TypeDef::Contract {
+                    check_field_name,
+                    kind,
+                    ..
+                } => {
+                    if seen_internal_qnames.insert(qname.clone()) {
+                        internal_contracts.push((qname.clone(), check_field_name.clone(), *kind));
+                    }
+                }
+                TypeDef::Record(rec) => {
+                    if let Some((_, ref check_field_name)) = rec.contract {
+                        if seen_internal_qnames.insert(qname.clone()) {
+                            internal_contracts.push((
+                                qname.clone(),
+                                check_field_name.clone(),
+                                super::ContractKind::Fn,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.scopes.canonical_type_defs.insert(qname.clone(), tdef);
+            self.bump_variance_epoch();
+        }
         for (aname, tags) in &iface.effect_aliases {
             traits.effect_aliases.insert(aname.clone(), tags.clone());
         }
 
-        let mut nested = HashMap::new();
+        let mut nested: HashMap<String, Arc<ModuleExports>> = HashMap::new();
         for (sub_name, sub_iface) in &iface.nested {
             let mut sub_path = path.to_vec();
             sub_path.push(sub_name.clone());
@@ -768,13 +870,18 @@ impl Unifier {
             nested.insert(sub_name.clone(), sub_exports);
         }
 
-        ModuleExports {
+        let has_contracts_in_subtree = !traits.contracts.is_empty()
+            || !internal_contracts.is_empty()
+            || nested.values().any(|sub| sub.has_contracts_in_subtree);
+        Arc::new(ModuleExports {
             schemes,
             traits,
             nested,
+            internal_contracts,
             is_pure_init: iface.is_pure_init,
             expose_types_to_outer: false,
-        }
+            has_contracts_in_subtree,
+        })
     }
 
     fn open_interface_top_level(
@@ -808,6 +915,7 @@ impl Unifier {
                 .canonical_type_defs
                 .insert(tdef.qualified_name().to_string(), tdef.clone());
             self.scopes.type_defs.insert(tname.clone(), tdef);
+            self.bump_variance_epoch();
             for (ctor, adt) in ctors {
                 self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
             }
@@ -894,10 +1002,13 @@ impl Unifier {
                 }
             } else if !eff_exp.is_builtin_std {
                 if let Some(imported_sch) = exports.schemes.get(name) {
-                    if let Ty::EffectHandle { ref arg, ref ret, .. } = imported_sch.ty {
-                        self.effects.effect_tag_handles.entry(eff_exp.tag.clone()).or_insert_with(|| {
-                            ((**arg).clone(), (**ret).clone(), span.clone())
-                        });
+                    if let Ty::EffectHandle { arg, ret, .. } = self.prune_ty(&imported_sch.ty) {
+                        if !self.effects.effect_tag_handles.contains_key(&eff_exp.tag) {
+                            self.effects.effect_tag_handles.insert(
+                                eff_exp.tag.clone(),
+                                (*arg, *ret, span.clone()),
+                            );
+                        }
                     }
                 }
             }
@@ -920,11 +1031,17 @@ impl Unifier {
         spec: &ExtractModuleSpec,
         effect_aliases: BTreeMap<String, Vec<EffectTag>>,
         is_pure_init: bool,
-    ) -> ModuleInterface {
+        span: &Span,
+    ) -> Result<ModuleInterface, Syntax> {
         let mut free_var_kinds = BTreeMap::new();
         let mut free_record_constraints = BTreeMap::new();
         let mut free_homogeneous_rows = BTreeMap::new();
         let mut free_lacks_rows = BTreeMap::new();
+        let mut free_escape_sink_ty_vars = BTreeSet::new();
+        let mut free_escape_sink_row_vars = BTreeSet::new();
+        let mut visited_free_ty = HashSet::new();
+        let mut visited_free_row = HashSet::new();
+        let mut budget = super::MAX_UNIFY_STEPS;
         let mut iface = self.extract_exports_recursive(
             exports,
             spec.id,
@@ -934,7 +1051,14 @@ impl Unifier {
             &mut free_record_constraints,
             &mut free_homogeneous_rows,
             &mut free_lacks_rows,
-        );
+            &mut free_escape_sink_ty_vars,
+            &mut free_escape_sink_row_vars,
+            &mut visited_free_ty,
+            &mut visited_free_row,
+            0,
+            &mut budget,
+            span,
+        )?;
         iface.dep_order = spec.dep_order.clone();
         iface.macros = spec.macros.clone();
         iface.shape = spec.shape.clone();
@@ -944,7 +1068,467 @@ impl Unifier {
         iface.free_record_constraints = free_record_constraints;
         iface.free_homogeneous_rows = free_homogeneous_rows;
         iface.free_lacks_rows = free_lacks_rows;
-        iface
+        iface.free_escape_sink_ty_vars = free_escape_sink_ty_vars;
+        iface.free_escape_sink_row_vars = free_escape_sink_row_vars;
+        Ok(iface)
+    }
+
+    pub(super) fn str_export_cost(s: &str) -> usize {
+        1usize.saturating_add(s.len() / 64)
+    }
+
+    /// Computes string-weighted export cost of a resolved [`Ty`] iteratively up
+    /// to `cap`, charging every node plus every embedded string (`SingletonTy`,
+    /// `Named`, `Skolem`, `EffectTag.name`, and `FieldRow::Extend` labels).
+    pub(super) fn ty_export_cost_capped(ty: &Ty, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let mut cost = 0usize;
+        let mut stack: Vec<&Ty> = vec![ty];
+        while let Some(cur) = stack.pop() {
+            cost = cost.saturating_add(1);
+            if cost >= cap {
+                return cap;
+            }
+            match cur {
+                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                    stack.push(inner);
+                }
+                Ty::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Ty::EffectHandle { tag, arg, ret } => {
+                    cost = cost.saturating_add(Self::str_export_cost(&tag.name));
+                    if cost >= cap {
+                        return cap;
+                    }
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                Ty::Function { arg, ret, effect } => {
+                    stack.push(arg);
+                    stack.push(ret);
+                    let mut er = effect;
+                    while let crate::common::EffectRow::Extend { tag, tail } = er {
+                        cost = cost.saturating_add(Self::str_export_cost(&tag.name));
+                        if cost >= cap {
+                            return cap;
+                        }
+                        er = tail;
+                    }
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Ty::Named(name, xs) => {
+                    cost = cost.saturating_add(Self::str_export_cost(name));
+                    if cost >= cap {
+                        return cap;
+                    }
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut r = row;
+                    while let FieldRow::Extend {
+                        label,
+                        ty: fty,
+                        tail,
+                    } = r
+                    {
+                        cost = cost.saturating_add(Self::str_export_cost(label));
+                        if cost >= cap {
+                            return cap;
+                        }
+                        stack.push(fty);
+                        r = tail;
+                    }
+                }
+                Ty::Singleton(
+                    crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
+                ) => {
+                    cost = cost.saturating_add(Self::str_export_cost(s));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+                Ty::Skolem(_, name) => {
+                    cost = cost.saturating_add(Self::str_export_cost(name));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cost.min(cap)
+    }
+
+    pub(super) fn debit_export_budget(
+        budget: &mut usize,
+        cost: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if cost > *budget {
+            *budget = 0;
+            return Err(Syntax::error(
+                "Module interface export exceeded complexity limit (possible exponential nested module re-export DAG)",
+                span,
+            ));
+        }
+        *budget -= cost;
+        Ok(())
+    }
+
+    fn portable_type_expr_cost(te: &PortableTypeExpr, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let mut cost = 0usize;
+        let mut stack: Vec<&PortableTypeExpr> = vec![te];
+        while let Some(cur) = stack.pop() {
+            cost = cost.saturating_add(1);
+            if cost >= cap {
+                return cap;
+            }
+            match cur {
+                PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                    stack.push(inner);
+                }
+                PortableTypeExpr::Tuple(xs)
+                | PortableTypeExpr::Union(xs)
+                | PortableTypeExpr::Intersection(xs) => {
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                PortableTypeExpr::Named(name, xs) => {
+                    cost = cost.saturating_add(Self::str_export_cost(name));
+                    if cost >= cap {
+                        return cap;
+                    }
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                PortableTypeExpr::Record { fields, .. } => {
+                    for (k, fte) in fields {
+                        cost = cost.saturating_add(Self::str_export_cost(k));
+                        if cost >= cap {
+                            return cap;
+                        }
+                        stack.push(fte);
+                    }
+                }
+                PortableTypeExpr::Function { arg, ret, effects } => {
+                    if let Some(eff) = effects {
+                        for tag in &eff.tags {
+                            cost = cost.saturating_add(Self::str_export_cost(tag));
+                            if cost >= cap {
+                                return cap;
+                            }
+                        }
+                        if let Some(ref resolved) = eff.resolved_tags {
+                            for tag in resolved {
+                                cost = cost.saturating_add(Self::str_export_cost(&tag.name));
+                                if cost >= cap {
+                                    return cap;
+                                }
+                            }
+                        }
+                    }
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                PortableTypeExpr::Constrained {
+                    constraints,
+                    has_fields,
+                    ty,
+                } => {
+                    for c in constraints {
+                        cost = cost
+                            .saturating_add(1)
+                            .saturating_add(Self::str_export_cost(&c.trait_name))
+                            .saturating_add(c.type_vars.len());
+                        if let Some(ref eff) = c.effect {
+                            for tag in &eff.tags {
+                                cost = cost.saturating_add(Self::str_export_cost(tag));
+                                if cost >= cap {
+                                    return cap;
+                                }
+                            }
+                            if let Some(ref resolved) = eff.resolved_tags {
+                                for tag in resolved {
+                                    cost = cost.saturating_add(Self::str_export_cost(&tag.name));
+                                    if cost >= cap {
+                                        return cap;
+                                    }
+                                }
+                            }
+                        }
+                        if cost >= cap {
+                            return cap;
+                        }
+                    }
+                    for hf in has_fields {
+                        cost = cost.saturating_add(1);
+                        if cost >= cap {
+                            return cap;
+                        }
+                        for (k, fte) in &hf.fields {
+                            cost = cost.saturating_add(Self::str_export_cost(k));
+                            if cost >= cap {
+                                return cap;
+                            }
+                            stack.push(fte);
+                        }
+                    }
+                    stack.push(ty);
+                }
+                PortableTypeExpr::LitString(s) | PortableTypeExpr::LitKeyword(s) => {
+                    cost = cost.saturating_add(Self::str_export_cost(s));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+                PortableTypeExpr::Unit
+                | PortableTypeExpr::Int
+                | PortableTypeExpr::Float
+                | PortableTypeExpr::Bool
+                | PortableTypeExpr::String
+                | PortableTypeExpr::Wildcard
+                | PortableTypeExpr::Var(_)
+                | PortableTypeExpr::Never
+                | PortableTypeExpr::LitBool(_)
+                | PortableTypeExpr::LitInt(_) => {}
+            }
+        }
+        cost
+    }
+
+    fn type_def_export_cost(
+        tdef: &TypeDef,
+        ctors: &[(String, String)],
+        cap: usize,
+    ) -> usize {
+        let mut cost = 1usize;
+        for (c_name, adt_name) in ctors {
+            cost = cost
+                .saturating_add(Self::str_export_cost(c_name))
+                .saturating_add(Self::str_export_cost(adt_name));
+            if cost >= cap {
+                return cap;
+            }
+        }
+        match tdef {
+            TypeDef::Adt(adt) => {
+                cost = cost
+                    .saturating_add(Self::str_export_cost(&adt.name))
+                    .saturating_add(Self::str_export_cost(&adt.qualified_name));
+                if cost >= cap {
+                    return cap;
+                }
+                for cname in &adt.ctor_order {
+                    cost = cost.saturating_add(Self::str_export_cost(cname));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+                for (cname, payload) in &adt.constructors {
+                    cost = cost.saturating_add(Self::str_export_cost(cname));
+                    if cost >= cap {
+                        return cap;
+                    }
+                    if let Some(p) = payload {
+                        let rem = cap.saturating_sub(cost);
+                        cost = cost.saturating_add(Self::portable_type_expr_cost(p, rem));
+                        if cost >= cap {
+                            return cap;
+                        }
+                    }
+                }
+            }
+            TypeDef::Record(rec) => {
+                cost = cost
+                    .saturating_add(Self::str_export_cost(&rec.name))
+                    .saturating_add(Self::str_export_cost(&rec.qualified_name));
+                if let Some((_, ref cf)) = rec.contract {
+                    cost = cost.saturating_add(Self::str_export_cost(cf));
+                }
+                if cost >= cap {
+                    return cap;
+                }
+                for (fname, fte) in &rec.fields {
+                    cost = cost.saturating_add(Self::str_export_cost(fname));
+                    if cost >= cap {
+                        return cap;
+                    }
+                    let rem = cap.saturating_sub(cost);
+                    cost = cost.saturating_add(Self::portable_type_expr_cost(fte, rem));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+            }
+            TypeDef::Alias {
+                name,
+                qualified_name,
+                target,
+                ..
+            } => {
+                cost = cost
+                    .saturating_add(Self::str_export_cost(name))
+                    .saturating_add(Self::str_export_cost(qualified_name));
+                if cost >= cap {
+                    return cap;
+                }
+                let rem = cap.saturating_sub(cost);
+                cost = cost.saturating_add(Self::portable_type_expr_cost(target, rem));
+            }
+            TypeDef::Contract {
+                name,
+                qualified_name,
+                base,
+                check_field_name,
+                ..
+            } => {
+                cost = cost
+                    .saturating_add(Self::str_export_cost(name))
+                    .saturating_add(Self::str_export_cost(qualified_name))
+                    .saturating_add(Self::str_export_cost(check_field_name));
+                if cost >= cap {
+                    return cap;
+                }
+                let rem = cap.saturating_sub(cost);
+                cost = cost.saturating_add(Self::portable_type_expr_cost(base, rem));
+            }
+        }
+        cost.min(cap)
+    }
+
+    fn trait_def_export_cost(tdef: &TraitDef, cap: usize) -> usize {
+        let mut cost = 1usize.saturating_add(Self::str_export_cost(&tdef.name));
+        if cost >= cap {
+            return cap;
+        }
+        for (mname, sig) in &tdef.methods {
+            cost = cost.saturating_add(Self::str_export_cost(mname));
+            if cost >= cap {
+                return cap;
+            }
+            let rem = cap.saturating_sub(cost);
+            cost = cost.saturating_add(Self::portable_type_expr_cost(sig, rem));
+            if cost >= cap {
+                return cap;
+            }
+        }
+        cost.min(cap)
+    }
+
+    fn impl_def_export_cost(imp: &ImplDef, cap: usize) -> usize {
+        let mut cost = 1usize
+            .saturating_add(Self::str_export_cost(&imp.trait_name))
+            .saturating_add(Self::str_export_cost(&imp.dict_field_name));
+        for tag in &imp.effect_tags {
+            cost = cost.saturating_add(Self::str_export_cost(&tag.name));
+            if cost >= cap {
+                return cap;
+            }
+        }
+        if cost >= cap {
+            return cap;
+        }
+        for (c_trait, c_vars, c_eff) in &imp.constraints {
+            cost = cost
+                .saturating_add(1)
+                .saturating_add(Self::str_export_cost(c_trait))
+                .saturating_add(c_vars.len());
+            if let super::ConstraintEffect::Concrete(tags) = c_eff {
+                for tag in tags {
+                    cost = cost.saturating_add(Self::str_export_cost(&tag.name));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+            }
+            if cost >= cap {
+                return cap;
+            }
+        }
+        let rem = cap.saturating_sub(cost);
+        cost = cost.saturating_add(Self::ty_export_cost_capped(&imp.target_template, rem));
+        cost.min(cap)
+    }
+
+    fn scheme_export_cost(sch: &Scheme, cap: usize) -> usize {
+        let mut cost = 1usize
+            .saturating_add(sch.ty_vars.len())
+            .saturating_add(sch.row_vars.len())
+            .saturating_add(sch.escape_sink_ty_vars.len())
+            .saturating_add(sch.escape_sink_row_vars.len());
+        if cost >= cap {
+            return cap;
+        }
+        for bound in &sch.trait_bounds {
+            cost = cost
+                .saturating_add(1)
+                .saturating_add(Self::str_export_cost(&bound.trait_name))
+                .saturating_add(bound.ty_vars.len());
+            if cost >= cap {
+                return cap;
+            }
+        }
+        for (_, lacks) in &sch.lacks_rows {
+            cost = cost.saturating_add(1);
+            for field in lacks {
+                cost = cost.saturating_add(Self::str_export_cost(field));
+                if cost >= cap {
+                    return cap;
+                }
+            }
+        }
+        let rem = cap.saturating_sub(cost);
+        cost = cost.saturating_add(Self::ty_export_cost_capped(&sch.ty, rem));
+        if cost >= cap {
+            return cap;
+        }
+        for (_, rc) in &sch.record_constraints {
+            cost = cost.saturating_add(1);
+            if cost >= cap {
+                return cap;
+            }
+            for (k, fty) in &rc.fields {
+                cost = cost.saturating_add(Self::str_export_cost(k));
+                if cost >= cap {
+                    return cap;
+                }
+                let rem = cap.saturating_sub(cost);
+                cost = cost.saturating_add(Self::ty_export_cost_capped(fty, rem));
+                if cost >= cap {
+                    return cap;
+                }
+            }
+            if let Some(ref hom) = rc.homogeneous {
+                let rem = cap.saturating_sub(cost);
+                cost = cost.saturating_add(Self::ty_export_cost_capped(hom, rem));
+                if cost >= cap {
+                    return cap;
+                }
+            }
+        }
+        for (_, hty) in &sch.homogeneous_rows {
+            let rem = cap.saturating_sub(cost);
+            cost = cost.saturating_add(Self::ty_export_cost_capped(hty, rem));
+            if cost >= cap {
+                return cap;
+            }
+        }
+        cost.min(cap)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -958,24 +1542,52 @@ impl Unifier {
         free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-    ) -> ModuleInterface {
+        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
+        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
+        visited_free_ty: &mut HashSet<TyVarId>,
+        visited_free_row: &mut HashSet<RowVarId>,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<ModuleInterface, Syntax> {
+        if depth > 128 {
+            return Err(Syntax::error(
+                "Module interface export exceeded complexity limit (possible exponential nested module re-export DAG)",
+                span,
+            ));
+        }
+        Self::debit_export_budget(budget, Self::str_export_cost(&canonical_name), span)?;
         let mut value_schemes = BTreeMap::new();
         let mut effect_exports = BTreeMap::new();
         for (name, sch) in &exports.schemes {
-            let resolved = self.resolve_scheme_for_export(sch);
+            Self::debit_export_budget(budget, Self::str_export_cost(name), span)?;
+            let resolved = self.resolve_scheme_for_export(sch, budget, span)?;
             self.collect_scheme_free_constraints(
                 &resolved,
                 free_var_kinds,
                 free_record_constraints,
                 free_homogeneous_rows,
                 free_lacks_rows,
-            );
-            if let Ty::EffectHandle { ref tag, .. } = resolved.ty {
-                let is_poly = self.effects.poly_effect_schemes.contains_key(tag);
+                free_escape_sink_ty_vars,
+                free_escape_sink_row_vars,
+                visited_free_ty,
+                visited_free_row,
+                budget,
+                span,
+            )?;
+            if let Ty::EffectHandle { tag, .. } = self.prune_ty(&resolved.ty) {
+                let eff_cost =
+                    Self::scheme_export_cost(&resolved, (*budget).saturating_add(1)).max(1);
+                Self::debit_export_budget(
+                    budget,
+                    eff_cost.saturating_add(Self::str_export_cost(name)),
+                    span,
+                )?;
+                let is_poly = self.effects.poly_effect_schemes.contains_key(&tag);
                 effect_exports.insert(
                     name.clone(),
                     PortableEffectExport {
-                        tag: tag.clone(),
+                        tag,
                         scheme: resolved.clone(),
                         is_poly,
                         is_builtin_std,
@@ -987,32 +1599,115 @@ impl Unifier {
 
         let mut trait_exports = PortableTraitExports::default();
         for (tname, tdef) in &exports.traits.traits {
+            let cost = Self::trait_def_export_cost(tdef, (*budget).saturating_add(1))
+                .saturating_add(Self::str_export_cost(tname));
+            Self::debit_export_budget(budget, cost, span)?;
             trait_exports
                 .traits
                 .insert(tname.clone(), tdef.to_portable());
         }
         for (mname, pair) in &exports.traits.method_to_trait {
+            let cost = Self::str_export_cost(mname)
+                .saturating_add(Self::str_export_cost(&pair.0))
+                .saturating_add(Self::str_export_cost(&pair.1));
+            Self::debit_export_budget(budget, cost, span)?;
             trait_exports
                 .method_to_trait
                 .insert(mname.clone(), pair.clone());
         }
         for imp in &exports.traits.impls {
+            let cost = Self::impl_def_export_cost(imp, (*budget).saturating_add(1));
+            Self::debit_export_budget(budget, cost, span)?;
             trait_exports.impls.push(imp.to_portable(id));
         }
         for (cname, cinfo) in &exports.traits.contracts {
+            let cost = Self::str_export_cost(cname).saturating_add(Self::str_export_cost(&cinfo.0));
+            Self::debit_export_budget(budget, cost, span)?;
             trait_exports.contracts.insert(cname.clone(), cinfo.clone());
         }
         let mut type_exports = BTreeMap::new();
         for (tname, (tdef, ctors)) in &exports.traits.types {
+            let single_cost =
+                Self::type_def_export_cost(tdef, ctors, (*budget).saturating_add(1))
+                    .saturating_add(Self::str_export_cost(tname));
+            Self::debit_export_budget(budget, single_cost.saturating_mul(2), span)?;
             let portable = tdef.to_portable();
             trait_exports
                 .types
                 .insert(tname.clone(), (portable.clone(), ctors.clone()));
             type_exports.insert(tname.clone(), (portable, ctors.clone()));
         }
+        let mut internal_contract_defs = BTreeMap::new();
+        for (qname, field_name, _kind) in &exports.internal_contracts {
+            if let Some(cdef_ref) = self.scopes.canonical_type_defs.get(qname) {
+                if !matches!(
+                    cdef_ref,
+                    TypeDef::Contract { .. }
+                        | TypeDef::Record(super::RecordDef {
+                            contract: Some(_),
+                            ..
+                        })
+                ) {
+                    Self::debit_export_budget(budget, 1, span)?;
+                    continue;
+                }
+                let cost = Self::type_def_export_cost(cdef_ref, &[], (*budget).saturating_add(1))
+                    .saturating_add(Self::str_export_cost(qname))
+                    .saturating_add(Self::str_export_cost(field_name));
+                Self::debit_export_budget(budget, cost, span)?;
+                let mut portable = cdef_ref.to_portable();
+                match &mut portable {
+                    PortableTypeDef::Contract {
+                        check_field_name, ..
+                    } => {
+                        *check_field_name = field_name.clone();
+                    }
+                    PortableTypeDef::Record(rec) => {
+                        if rec.contract_field_name.is_some() {
+                            rec.contract_field_name = Some(field_name.clone());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                internal_contract_defs.insert(qname.clone(), portable);
+            } else {
+                Self::debit_export_budget(budget, 1, span)?;
+            }
+        }
+        let mut effect_aliases_cost = 0usize;
+        for (aname, tags) in &exports.traits.effect_aliases {
+            effect_aliases_cost = effect_aliases_cost.saturating_add(Self::str_export_cost(aname));
+            for tag in tags {
+                effect_aliases_cost =
+                    effect_aliases_cost.saturating_add(Self::str_export_cost(&tag.name));
+                if effect_aliases_cost > *budget {
+                    break;
+                }
+            }
+            if effect_aliases_cost > *budget {
+                break;
+            }
+        }
+        Self::debit_export_budget(budget, effect_aliases_cost, span)?;
+        let effect_aliases: BTreeMap<String, Vec<EffectTag>> = exports
+            .traits
+            .effect_aliases
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         let mut nested = BTreeMap::new();
         for (sub_name, sub_exports) in &exports.nested {
+            let name_cost = Self::str_export_cost(sub_name).saturating_add(
+                1usize.saturating_add(
+                    canonical_name
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(sub_name.len())
+                        / 64,
+                ),
+            );
+            Self::debit_export_budget(budget, name_cost, span)?;
             let sub_iface = self.extract_exports_recursive(
                 sub_exports,
                 id,
@@ -1022,11 +1717,18 @@ impl Unifier {
                 free_record_constraints,
                 free_homogeneous_rows,
                 free_lacks_rows,
-            );
+                free_escape_sink_ty_vars,
+                free_escape_sink_row_vars,
+                visited_free_ty,
+                visited_free_row,
+                depth + 1,
+                budget,
+                span,
+            )?;
             nested.insert(sub_name.clone(), sub_iface);
         }
 
-        ModuleInterface {
+        Ok(ModuleInterface {
             id,
             canonical_name,
             dep_order: Vec::new(),
@@ -1037,21 +1739,20 @@ impl Unifier {
             free_record_constraints: BTreeMap::new(),
             free_homogeneous_rows: BTreeMap::new(),
             free_lacks_rows: BTreeMap::new(),
+            free_escape_sink_ty_vars: BTreeSet::new(),
+            free_escape_sink_row_vars: BTreeSet::new(),
             type_exports,
             trait_exports,
+            internal_contract_defs,
             effect_exports,
-            effect_aliases: exports
-                .traits
-                .effect_aliases
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            effect_aliases,
             nested,
             is_pure_init: exports.is_pure_init,
             is_builtin_std,
-        }
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_scheme_free_constraints(
         &self,
         scheme: &Scheme,
@@ -1059,7 +1760,13 @@ impl Unifier {
         free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-    ) {
+        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
+        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
+        visited_free_ty: &mut HashSet<TyVarId>,
+        visited_free_row: &mut HashSet<RowVarId>,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
         let bound_ty: HashSet<TyVarId> = scheme.ty_vars.iter().map(|(id, _)| *id).collect();
         let bound_row: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
         self.collect_free_vars_in_ty(
@@ -1070,7 +1777,14 @@ impl Unifier {
             free_record_constraints,
             free_homogeneous_rows,
             free_lacks_rows,
-        );
+            free_escape_sink_ty_vars,
+            free_escape_sink_row_vars,
+            visited_free_ty,
+            visited_free_row,
+            0,
+            budget,
+            span,
+        )?;
         for (_, rc) in &scheme.record_constraints {
             for fty in rc.fields.values() {
                 self.collect_free_vars_in_ty(
@@ -1081,7 +1795,14 @@ impl Unifier {
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    0,
+                    budget,
+                    span,
+                )?;
             }
             if let Some(ref hom) = rc.homogeneous {
                 self.collect_free_vars_in_ty(
@@ -1092,9 +1813,35 @@ impl Unifier {
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    0,
+                    budget,
+                    span,
+                )?;
             }
         }
+        for (_, hty) in &scheme.homogeneous_rows {
+            self.collect_free_vars_in_ty(
+                hty,
+                &bound_ty,
+                &bound_row,
+                free_var_kinds,
+                free_record_constraints,
+                free_homogeneous_rows,
+                free_lacks_rows,
+                free_escape_sink_ty_vars,
+                free_escape_sink_row_vars,
+                visited_free_ty,
+                visited_free_row,
+                0,
+                budget,
+                span,
+            )?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1107,18 +1854,37 @@ impl Unifier {
         free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-    ) {
+        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
+        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
+        visited_free_ty: &mut HashSet<TyVarId>,
+        visited_free_row: &mut HashSet<RowVarId>,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > 128 {
+            return Err(Syntax::error(
+                "Module interface export exceeded complexity limit (deeply nested free variable constraint)",
+                span,
+            ));
+        }
+        Self::debit_export_budget(budget, 1, span)?;
         match ty {
             Ty::Var(id) if !bound_ty.contains(id) => {
+                if !visited_free_ty.insert(*id) {
+                    return Ok(());
+                }
+                if self.effects.escape_sink_ty_vars.contains_key(id) {
+                    free_escape_sink_ty_vars.insert(*id);
+                }
                 if let Some(TyVarState::Unbound { kind, record, .. }) = self.arena.ty_vars.get(id.0)
                 {
                     free_var_kinds.insert(*id, *kind);
                     if let Some(rc) = record {
-                        let resolved_rc = self.resolve_record_constraint(rc);
-                        if free_record_constraints
-                            .insert(*id, resolved_rc.clone())
-                            .is_none()
-                        {
+                        if !free_record_constraints.contains_key(id) {
+                            let resolved_rc =
+                                self.resolve_record_constraint_export(rc, budget, span)?;
+                            free_record_constraints.insert(*id, resolved_rc.clone());
                             for fty in resolved_rc.fields.values() {
                                 self.collect_free_vars_in_ty(
                                     fty,
@@ -1128,7 +1894,14 @@ impl Unifier {
                                     free_record_constraints,
                                     free_homogeneous_rows,
                                     free_lacks_rows,
-                                );
+                                    free_escape_sink_ty_vars,
+                                    free_escape_sink_row_vars,
+                                    visited_free_ty,
+                                    visited_free_row,
+                                    depth + 1,
+                                    budget,
+                                    span,
+                                )?;
                             }
                             if let Some(ref hom) = resolved_rc.homogeneous {
                                 self.collect_free_vars_in_ty(
@@ -1139,11 +1912,19 @@ impl Unifier {
                                     free_record_constraints,
                                     free_homogeneous_rows,
                                     free_lacks_rows,
-                                );
+                                    free_escape_sink_ty_vars,
+                                    free_escape_sink_row_vars,
+                                    visited_free_ty,
+                                    visited_free_row,
+                                    depth + 1,
+                                    budget,
+                                    span,
+                                )?;
                             }
                         }
                     }
                 }
+                Ok(())
             }
             Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
                 for x in xs {
@@ -1155,8 +1936,16 @@ impl Unifier {
                         free_record_constraints,
                         free_homogeneous_rows,
                         free_lacks_rows,
-                    );
+                        free_escape_sink_ty_vars,
+                        free_escape_sink_row_vars,
+                        visited_free_ty,
+                        visited_free_row,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
                 }
+                Ok(())
             }
             Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => self.collect_free_vars_in_ty(
                 e,
@@ -1166,6 +1955,13 @@ impl Unifier {
                 free_record_constraints,
                 free_homogeneous_rows,
                 free_lacks_rows,
+                free_escape_sink_ty_vars,
+                free_escape_sink_row_vars,
+                visited_free_ty,
+                visited_free_row,
+                depth + 1,
+                budget,
+                span,
             ),
             Ty::Map(k, v) => {
                 self.collect_free_vars_in_ty(
@@ -1176,7 +1972,14 @@ impl Unifier {
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    depth + 1,
+                    budget,
+                    span,
+                )?;
                 self.collect_free_vars_in_ty(
                     v,
                     bound_ty,
@@ -1185,9 +1988,16 @@ impl Unifier {
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    depth + 1,
+                    budget,
+                    span,
+                )
             }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+            Ty::Function { arg, ret, effect } => {
                 self.collect_free_vars_in_ty(
                     arg,
                     bound_ty,
@@ -1196,7 +2006,14 @@ impl Unifier {
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    depth + 1,
+                    budget,
+                    span,
+                )?;
                 self.collect_free_vars_in_ty(
                     ret,
                     bound_ty,
@@ -1205,20 +2022,80 @@ impl Unifier {
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    depth + 1,
+                    budget,
+                    span,
+                )?;
+                let mut cur_eff = effect;
+                while let crate::common::EffectRow::Extend { tail, .. } = cur_eff {
+                    Self::debit_export_budget(budget, 1, span)?;
+                    cur_eff = tail;
+                }
+                if let crate::common::EffectRow::Var(rv) = cur_eff {
+                    if !bound_row.contains(rv)
+                        && visited_free_row.insert(*rv)
+                        && self.effects.escape_sink_row_vars.contains_key(rv)
+                    {
+                        free_escape_sink_row_vars.insert(*rv);
+                    }
+                }
+                Ok(())
             }
-            Ty::Record(row) | Ty::Variant(row) => {
-                self.collect_free_vars_in_field_row(
-                    row,
+            Ty::EffectHandle { arg, ret, .. } => {
+                self.collect_free_vars_in_ty(
+                    arg,
                     bound_ty,
                     bound_row,
                     free_var_kinds,
                     free_record_constraints,
                     free_homogeneous_rows,
                     free_lacks_rows,
-                );
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    depth + 1,
+                    budget,
+                    span,
+                )?;
+                self.collect_free_vars_in_ty(
+                    ret,
+                    bound_ty,
+                    bound_row,
+                    free_var_kinds,
+                    free_record_constraints,
+                    free_homogeneous_rows,
+                    free_lacks_rows,
+                    free_escape_sink_ty_vars,
+                    free_escape_sink_row_vars,
+                    visited_free_ty,
+                    visited_free_row,
+                    depth + 1,
+                    budget,
+                    span,
+                )
             }
-            _ => {}
+            Ty::Record(row) | Ty::Variant(row) => self.collect_free_vars_in_field_row(
+                row,
+                bound_ty,
+                bound_row,
+                free_var_kinds,
+                free_record_constraints,
+                free_homogeneous_rows,
+                free_lacks_rows,
+                free_escape_sink_ty_vars,
+                free_escape_sink_row_vars,
+                visited_free_ty,
+                visited_free_row,
+                depth + 1,
+                budget,
+                span,
+            ),
+            _ => Ok(()),
         }
     }
 
@@ -1232,20 +2109,63 @@ impl Unifier {
         free_record_constraints: &mut BTreeMap<TyVarId, RecordConstraint>,
         free_homogeneous_rows: &mut BTreeMap<RowVarId, Ty>,
         free_lacks_rows: &mut BTreeMap<RowVarId, BTreeSet<String>>,
-    ) {
-        match row {
-            FieldRow::Empty => {}
+        free_escape_sink_ty_vars: &mut BTreeSet<TyVarId>,
+        free_escape_sink_row_vars: &mut BTreeSet<RowVarId>,
+        visited_free_ty: &mut HashSet<TyVarId>,
+        visited_free_row: &mut HashSet<RowVarId>,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > 128 {
+            return Err(Syntax::error(
+                "Module interface export exceeded complexity limit (deeply nested row constraint)",
+                span,
+            ));
+        }
+        // Iterate flat `FieldRow::Extend` spines at constant `depth` so wide
+        // records (>= 128 fields) never hit the nesting depth cap while each
+        // field label and value still charges `budget` and increments `depth`
+        // only when recursing into nested field types.
+        let mut cur = row;
+        while let FieldRow::Extend { label, ty, tail } = cur {
+            Self::debit_export_budget(budget, Self::str_export_cost(label), span)?;
+            self.collect_free_vars_in_ty(
+                ty,
+                bound_ty,
+                bound_row,
+                free_var_kinds,
+                free_record_constraints,
+                free_homogeneous_rows,
+                free_lacks_rows,
+                free_escape_sink_ty_vars,
+                free_escape_sink_row_vars,
+                visited_free_ty,
+                visited_free_row,
+                depth + 1,
+                budget,
+                span,
+            )?;
+            cur = tail;
+        }
+        Self::debit_export_budget(budget, 1, span)?;
+        match cur {
+            FieldRow::Empty => Ok(()),
             FieldRow::Var(rv) if !bound_row.contains(rv) => {
+                if !visited_free_row.insert(*rv) {
+                    return Ok(());
+                }
+                if self.effects.escape_sink_row_vars.contains_key(rv) {
+                    free_escape_sink_row_vars.insert(*rv);
+                }
                 if let Some(RowVarState::UnboundField {
                     homogeneous, lacks, ..
                 }) = self.arena.row_vars.get(rv.0)
                 {
                     if let Some(hom) = homogeneous {
-                        let resolved_hom = self.resolve_ty(hom);
-                        if free_homogeneous_rows
-                            .insert(*rv, resolved_hom.clone())
-                            .is_none()
-                        {
+                        if !free_homogeneous_rows.contains_key(rv) {
+                            let resolved_hom = self.resolve_ty_export(hom, budget, span)?;
+                            free_homogeneous_rows.insert(*rv, resolved_hom.clone());
                             self.collect_free_vars_in_ty(
                                 &resolved_hom,
                                 bound_ty,
@@ -1254,35 +2174,31 @@ impl Unifier {
                                 free_record_constraints,
                                 free_homogeneous_rows,
                                 free_lacks_rows,
-                            );
+                                free_escape_sink_ty_vars,
+                                free_escape_sink_row_vars,
+                                visited_free_ty,
+                                visited_free_row,
+                                depth + 1,
+                                budget,
+                                span,
+                            )?;
                         }
                     }
-                    if !lacks.is_empty() {
+                    if !lacks.is_empty() && !free_lacks_rows.contains_key(rv) {
+                        let mut lacks_cost = 1usize;
+                        for f in lacks {
+                            lacks_cost = lacks_cost.saturating_add(Self::str_export_cost(f));
+                            if lacks_cost > *budget {
+                                break;
+                            }
+                        }
+                        Self::debit_export_budget(budget, lacks_cost, span)?;
                         free_lacks_rows.insert(*rv, lacks.clone());
                     }
                 }
+                Ok(())
             }
-            FieldRow::Var(_) => {}
-            FieldRow::Extend { ty, tail, .. } => {
-                self.collect_free_vars_in_ty(
-                    ty,
-                    bound_ty,
-                    bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                );
-                self.collect_free_vars_in_field_row(
-                    tail,
-                    bound_ty,
-                    bound_row,
-                    free_var_kinds,
-                    free_record_constraints,
-                    free_homogeneous_rows,
-                    free_lacks_rows,
-                );
-            }
+            FieldRow::Var(_) | FieldRow::Extend { .. } => Ok(()),
         }
     }
 }

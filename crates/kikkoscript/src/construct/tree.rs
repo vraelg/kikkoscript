@@ -203,6 +203,131 @@ pub enum Pattern<S> {
     As(Spanned<S>, Box<Spanned<Self>>),
 }
 
+/// Owned decomposition of [`Pattern`] mirroring its variants so callers can
+/// move fields out by value while [`Pattern`] implements iterative [`Drop`].
+#[derive(Debug)]
+pub enum PatternParts<S> {
+    Wildcard,
+    Symbol(S),
+    Lit(Lit),
+    Label(String, Box<Spanned<Pattern<S>>>),
+    Tuple(Vec<Spanned<Pattern<S>>>),
+    List {
+        head: Vec<Spanned<Pattern<S>>>,
+        rest: Option<Box<Spanned<Pattern<S>>>>,
+    },
+    Record {
+        name: Option<String>,
+        fields: Vec<(String, Spanned<Pattern<S>>)>,
+        open: bool,
+    },
+    Typed(Box<Spanned<Pattern<S>>>, Box<Spanned<TypeExpr>>),
+    As(Spanned<S>, Box<Spanned<Pattern<S>>>),
+}
+
+impl<S: Copy> Pattern<S> {
+    #[inline]
+    pub fn into_parts(mut self) -> PatternParts<S> {
+        match &mut self {
+            Pattern::Wildcard => PatternParts::Wildcard,
+            Pattern::Symbol(s) => PatternParts::Symbol(*s),
+            Pattern::Lit(l) => PatternParts::Lit(core::mem::replace(l, Lit::Unit)),
+            Pattern::Label(n, inner) => {
+                let span = inner.span.clone();
+                PatternParts::Label(
+                    core::mem::take(n),
+                    core::mem::replace(inner, Box::new(Spanned::new(Pattern::Wildcard, span))),
+                )
+            }
+            Pattern::Tuple(xs) => PatternParts::Tuple(core::mem::take(xs)),
+            Pattern::List { head, rest } => PatternParts::List {
+                head: core::mem::take(head),
+                rest: rest.take(),
+            },
+            Pattern::Record { name, fields, open } => PatternParts::Record {
+                name: name.take(),
+                fields: core::mem::take(fields),
+                open: *open,
+            },
+            Pattern::Typed(p, ty) => {
+                let pspan = p.span.clone();
+                let tspan = ty.span.clone();
+                PatternParts::Typed(
+                    core::mem::replace(p, Box::new(Spanned::new(Pattern::Wildcard, pspan))),
+                    core::mem::replace(ty, Box::new(Spanned::new(TypeExpr::Wildcard, tspan))),
+                )
+            }
+            Pattern::As(a, p) => {
+                let pspan = p.span.clone();
+                PatternParts::As(
+                    Spanned::new(a.item, a.span.clone()),
+                    core::mem::replace(p, Box::new(Spanned::new(Pattern::Wildcard, pspan))),
+                )
+            }
+        }
+    }
+}
+
+impl<S> Pattern<S> {
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        matches!(self, Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_))
+    }
+
+    fn drain_children(&mut self, stack: &mut Vec<Pattern<S>>) {
+        match self {
+            Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => {}
+            Pattern::Label(_, inner) | Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                let child = core::mem::replace(&mut inner.item, Pattern::Wildcard);
+                if !child.is_drop_leaf() {
+                    stack.push(child);
+                }
+            }
+            Pattern::Tuple(xs) => {
+                for x in core::mem::take(xs) {
+                    if !x.item.is_drop_leaf() {
+                        stack.push(x.item);
+                    }
+                }
+            }
+            Pattern::List { head, rest } => {
+                for x in core::mem::take(head) {
+                    if !x.item.is_drop_leaf() {
+                        stack.push(x.item);
+                    }
+                }
+                if let Some(r) = rest.take() {
+                    if !r.item.is_drop_leaf() {
+                        stack.push(r.item);
+                    }
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in core::mem::take(fields) {
+                    if !p.item.is_drop_leaf() {
+                        stack.push(p.item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S> Drop for Pattern<S> {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack: Vec<Pattern<S>> = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut cur) = stack.pop() {
+            if !cur.is_drop_leaf() {
+                cur.drain_children(&mut stack);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm<T, S> {
     pub pattern: Spanned<Pattern<S>>,
@@ -506,8 +631,8 @@ pub enum Sugar<T> {
     OpenRecord(Vec<(String, T)>), // `{ x :: Int, .. }`
     NominalOpenRecord(String, Vec<(String, T)>), // `Cfg { host, .. }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
-    TypeUnion(Box<T>, Box<T>), // `A | B` in type annotation position
-    TypeIntersection(Box<T>, Box<T>), // `A & B` in type annotation position
+    TypeUnion(Vec<T>), // `A | B | ...` in type annotation position
+    TypeIntersection(Vec<T>), // `A & B & ...` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
     TypeReduce(TypeReduceOp), // `[&]` or `[|]` prefix reduction in type position
     TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` or `r has { f :: T } => Ty` in type annotation position
@@ -550,6 +675,242 @@ pub enum AST {
     Lambda(Lambda<Spanned<AST>>),
 }
 
+/// Owned decomposed view of [`AST`] returned by [`AST::into_parts`], enabling
+/// by-value destructuring alongside an iterative `Drop` implementation on [`AST`].
+pub enum AstParts {
+    Base(Base<Spanned<AST>, SharedSymbol>),
+    Sugar(Sugar<Spanned<AST>>),
+    Lambda(Lambda<Spanned<AST>>),
+}
+
+impl AST {
+    /// Moves the inner variant out of an owned [`AST`], replacing `self` with a
+    /// zero-allocation leaf so dropping `self` performs O(1) work.
+    #[inline]
+    pub fn into_parts(mut self) -> AstParts {
+        match &mut self {
+            AST::Base(b) => AstParts::Base(core::mem::replace(b, Base::Wildcard)),
+            AST::Sugar(s) => AstParts::Sugar(core::mem::replace(s, Sugar::Spread(None))),
+            AST::Lambda(l) => {
+                let empty_span = l.arg.span.clone();
+                let dummy = Lambda::new(
+                    Spanned::new(Pattern::Wildcard, empty_span.clone()),
+                    Spanned::new(AST::Base(Base::Wildcard), empty_span),
+                );
+                AstParts::Lambda(core::mem::replace(l, dummy))
+            }
+        }
+    }
+
+    /// Unwraps nested `Sugar::Group` wrappers iteratively.
+    #[inline]
+    pub fn peel_groups(mut ast: Spanned<AST>) -> Spanned<AST> {
+        loop {
+            if matches!(ast.item, AST::Sugar(Sugar::Group(_))) {
+                match ast.item.into_parts() {
+                    AstParts::Sugar(Sugar::Group(inner)) => ast = *inner,
+                    _ => unreachable!(),
+                }
+            } else {
+                return ast;
+            }
+        }
+    }
+
+    /// Unwraps a top-level `Base::Block` into its statement list or wraps a
+    /// non-block expression as a single-element vector.
+    #[inline]
+    pub fn into_block_stmts(ast: Spanned<AST>) -> Vec<Spanned<AST>> {
+        if matches!(ast.item, AST::Base(Base::Block(_))) {
+            match ast.item.into_parts() {
+                AstParts::Base(Base::Block(stmts)) => stmts,
+                _ => unreachable!(),
+            }
+        } else {
+            vec![ast]
+        }
+    }
+
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        matches!(
+            self,
+            AST::Base(
+                Base::Wildcard
+                    | Base::Symbol(_)
+                    | Base::Label(_, _)
+                    | Base::Lit(_)
+                    | Base::Use(_)
+                    | Base::Pub(_)
+                    | Base::Effect(_, _)
+                    | Base::EffectAlias(_, _)
+                    | Base::Builtin(_)
+                    | Base::Trait(_)
+            ) | AST::Sugar(
+                Sugar::Keyword(_)
+                    | Sugar::Spread(None)
+                    | Sugar::TypeReduce(_)
+                    | Sugar::EffectRow(_)
+            )
+        )
+    }
+
+    fn drain_children(&mut self, stack: &mut Vec<AST>) {
+        match self {
+            AST::Base(b) => drain_base_children(b, stack),
+            AST::Sugar(s) => match core::mem::replace(s, Sugar::Spread(None)) {
+                Sugar::Keyword(_)
+                | Sugar::Spread(None)
+                | Sugar::TypeReduce(_)
+                | Sugar::EffectRow(_) => {}
+                Sugar::Group(e) | Sugar::TypeNot(e) | Sugar::Spread(Some(e)) => {
+                    stack.push(e.item);
+                }
+                Sugar::Form(xs) | Sugar::TypeUnion(xs) | Sugar::TypeIntersection(xs) => {
+                    for x in xs {
+                        stack.push(x.item);
+                    }
+                }
+                Sugar::OpenRecord(fs) | Sugar::NominalOpenRecord(_, fs) => {
+                    for (_, v) in fs {
+                        stack.push(v.item);
+                    }
+                }
+                Sugar::As(a, b)
+                | Sugar::Arrow(a, b)
+                | Sugar::TypeConstrained(a, b)
+                | Sugar::TypeHasFields(a, b)
+                | Sugar::Is(a, b)
+                | Sugar::Comp(a, b) => {
+                    stack.push(a.item);
+                    stack.push(b.item);
+                }
+            },
+            AST::Lambda(l) => {
+                let body = core::mem::replace(&mut l.body.item, AST::Base(Base::Wildcard));
+                if !body.is_drop_leaf() {
+                    stack.push(body);
+                }
+            }
+        }
+    }
+}
+
+fn drain_base_children<T, S>(base: &mut Base<Spanned<T>, S>, stack: &mut Vec<T>) {
+    match core::mem::replace(base, Base::Wildcard) {
+        Base::Wildcard
+        | Base::Symbol(_)
+        | Base::Label(_, _)
+        | Base::Lit(_)
+        | Base::Use(_)
+        | Base::Pub(_)
+        | Base::Effect(_, _)
+        | Base::EffectAlias(_, _)
+        | Base::Builtin(_)
+        | Base::Trait(_) => {}
+        Base::Tuple(xs) | Base::List(xs) | Base::Block(xs) => {
+            for x in xs {
+                stack.push(x.item);
+            }
+        }
+        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            for (_, v) in fs {
+                stack.push(v.item);
+            }
+        }
+        Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+            stack.push(b.item);
+            for (_, v) in fs {
+                stack.push(v.item);
+            }
+        }
+        Base::Field(e, _)
+        | Base::Module(e, _)
+        | Base::Assign(_, e)
+        | Base::DeclareMut(_, e)
+        | Base::MutAssign(_, e)
+        | Base::UnaryOp(_, e)
+        | Base::TypeAscribe(e, _)
+        | Base::Raise(e)
+        | Base::Warn(e)
+        | Base::Defer(e) => {
+            stack.push(e.item);
+        }
+        Base::TypeUse(pair) => {
+            stack.push(pair.0.item);
+        }
+        Base::Call(a, b) | Base::BinOp(_, a, b) => {
+            stack.push(a.item);
+            stack.push(b.item);
+        }
+        Base::If(c, t, e) => {
+            stack.push(c.item);
+            stack.push(t.item);
+            stack.push(e.item);
+        }
+        Base::Match(scrut, arms) => {
+            stack.push(scrut.item);
+            for arm in arms {
+                if let Some(g) = arm.guard {
+                    stack.push(g.item);
+                }
+                stack.push(arm.body.item);
+            }
+        }
+        Base::TypeDecl(td) => match td.body {
+            TypeDeclBody::Contract { predicate, .. } => {
+                stack.push(predicate.item);
+            }
+            TypeDeclBody::Record {
+                contract: Some(c), ..
+            } => {
+                stack.push(c.predicate.item);
+            }
+            _ => {}
+        },
+        Base::Impl(imp) => {
+            for (_, _, m) in imp.methods {
+                stack.push(m.item);
+            }
+        }
+        Base::Restart { body, arms } => {
+            stack.push(body.item);
+            for arm in arms {
+                stack.push(arm.body.item);
+            }
+        }
+        Base::Handle { body, arms, .. } => {
+            stack.push(body.item);
+            for arm in arms {
+                if let HandleArmKind::Effect(e) = arm.kind {
+                    stack.push(e.item);
+                }
+                if let Some(g) = arm.guard {
+                    stack.push(g.item);
+                }
+                stack.push(arm.body.item);
+            }
+        }
+    }
+}
+
+impl Drop for AST {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack: Vec<AST> = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut cur) = stack.pop() {
+            if !cur.is_drop_leaf() {
+                cur.drain_children(&mut stack);
+            }
+        }
+    }
+}
+
+const MAX_PATTERN_DEPTH: usize = 64;
+
 impl Pattern<SharedSymbol> {
     /// Converts a spanned [`AST`] expression into a spanned [`Pattern`],
     /// using `resolve_name` to support shorthand record-pattern punning
@@ -566,26 +927,67 @@ impl Pattern<SharedSymbol> {
         ast: Spanned<AST>,
         resolve_name: &dyn Fn(SharedSymbol) -> Option<&'a str>,
     ) -> Result<Spanned<Pattern<SharedSymbol>>, (String, Span)> {
+        Pattern::try_from_spanned_depth(ast, resolve_name, 0)
+    }
+
+    fn try_from_spanned_depth<'a>(
+        ast: Spanned<AST>,
+        resolve_name: &dyn Fn(SharedSymbol) -> Option<&'a str>,
+        depth: usize,
+    ) -> Result<Spanned<Pattern<SharedSymbol>>, (String, Span)> {
+        if depth >= MAX_PATTERN_DEPTH {
+            return Err((
+                format!(
+                    "Maximum pattern nesting depth ({}) exceeded",
+                    MAX_PATTERN_DEPTH
+                ),
+                ast.span,
+            ));
+        }
+        let mut ast = AST::peel_groups(ast);
+        // Iteratively peel `List([single])` / `Sugar::Form([Label, ...])` without
+        // native stack recursion or O(N^2) tail re-wrapping (`R19-A-C1`).
+        let mut list_prefix_spans: Vec<Span> = Vec::new();
+        while matches!(&ast.item, AST::Base(Base::List(xs)) if xs.len() == 1 && !matches!(xs[0].item, AST::Sugar(Sugar::Spread(_))))
+        {
+            if depth + list_prefix_spans.len() + 1 >= MAX_PATTERN_DEPTH {
+                return Err((
+                    format!(
+                        "Maximum pattern nesting depth ({}) exceeded",
+                        MAX_PATTERN_DEPTH
+                    ),
+                    ast.span,
+                ));
+            }
+            let sp = ast.span;
+            let single = match ast.item.into_parts() {
+                AstParts::Base(Base::List(mut xs)) => xs.pop().unwrap(),
+                _ => unreachable!(),
+            };
+            list_prefix_spans.push(sp);
+            ast = AST::peel_groups(single);
+        }
+        let eff_depth = depth + list_prefix_spans.len();
         let Spanned { item, span } = ast;
-        let pattern = match item {
-            AST::Base(Base::Wildcard) => Pattern::Wildcard,
-            AST::Base(Base::Symbol(s)) => Pattern::Symbol(s),
-            AST::Base(Base::Lit(d)) => Pattern::Lit(d),
-            AST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match inner.item {
-                AST::Base(Base::Lit(Lit::Integer(n))) => {
+        let pattern = match item.into_parts() {
+            AstParts::Base(Base::Wildcard) => Pattern::Wildcard,
+            AstParts::Base(Base::Symbol(s)) => Pattern::Symbol(s),
+            AstParts::Base(Base::Lit(d)) => Pattern::Lit(d),
+            AstParts::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match inner.item.into_parts() {
+                AstParts::Base(Base::Lit(Lit::Integer(n))) => {
                     let neg = n
                         .checked_neg()
                         .ok_or_else(|| ("Integer literal overflow in pattern".into(), span.clone()))?;
                     Pattern::Lit(Lit::Integer(neg))
                 }
-                AST::Base(Base::Lit(Lit::Float(f))) => Pattern::Lit(Lit::Float(-f)),
-                AST::Base(Base::Lit(Lit::Rat(r))) => {
+                AstParts::Base(Base::Lit(Lit::Float(f))) => Pattern::Lit(Lit::Float(-f)),
+                AstParts::Base(Base::Lit(Lit::Rat(r))) => {
                     let neg = r
                         .checked_neg()
                         .ok_or_else(|| ("Rational literal overflow in pattern".into(), span.clone()))?;
                     Pattern::Lit(Lit::rat(neg))
                 }
-                AST::Base(Base::Lit(Lit::Decimal(pair))) => {
+                AstParts::Base(Base::Lit(Lit::Decimal(pair))) => {
                     let (r, f) = *pair;
                     let neg = r
                         .checked_neg()
@@ -599,8 +1001,8 @@ impl Pattern<SharedSymbol> {
                     ))
                 }
             },
-            AST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match inner.item {
-                AST::Base(Base::Lit(
+            AstParts::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match inner.item.into_parts() {
+                AstParts::Base(Base::Lit(
                     lit @ (Lit::Integer(_) | Lit::Float(_) | Lit::Rat(_) | Lit::Decimal(_)),
                 )) => Pattern::Lit(lit),
                 _ => {
@@ -610,23 +1012,27 @@ impl Pattern<SharedSymbol> {
                     ))
                 }
             },
-            AST::Base(Base::Label(_, name)) => Pattern::Label(
+            AstParts::Base(Base::Label(_, name)) => Pattern::Label(
                 name,
                 Box::new(Spanned::new(Pattern::Lit(Lit::Unit), span.clone())),
             ),
-            AST::Base(Base::Tuple(t)) => {
+            AstParts::Base(Base::Tuple(t)) => {
                 let mut patterns = Vec::with_capacity(t.len());
                 for elem in t {
-                    patterns.push(Pattern::try_from_spanned_with(elem, resolve_name)?);
+                    patterns.push(Pattern::try_from_spanned_depth(
+                        elem,
+                        resolve_name,
+                        eff_depth + 1,
+                    )?);
                 }
                 Pattern::Tuple(patterns)
             }
-            AST::Base(Base::List(elems)) => {
+            AstParts::Base(Base::List(elems)) => {
                 let mut head = Vec::new();
                 let mut rest = None;
                 let total = elems.len();
                 for (idx, elem) in elems.into_iter().enumerate() {
-                    if let AST::Sugar(Sugar::Spread(inner_opt)) = elem.item {
+                    if let AST::Sugar(Sugar::Spread(_)) = elem.item {
                         if idx + 1 != total {
                             return Err((
                                 "Spread pattern `..rest` must be the last element of a list pattern"
@@ -634,21 +1040,36 @@ impl Pattern<SharedSymbol> {
                                 elem.span,
                             ));
                         }
+                        let inner_opt = match elem.item.into_parts() {
+                            AstParts::Sugar(Sugar::Spread(opt)) => opt,
+                            _ => unreachable!(),
+                        };
                         let rest_pat = match inner_opt {
-                            Some(inner) => Pattern::try_from_spanned_with(*inner, resolve_name)?,
+                            Some(inner) => Pattern::try_from_spanned_depth(
+                                *inner,
+                                resolve_name,
+                                eff_depth + 1,
+                            )?,
                             None => Spanned::new(Pattern::Wildcard, elem.span),
                         };
                         rest = Some(Box::new(rest_pat));
                     } else {
-                        head.push(Pattern::try_from_spanned_with(elem, resolve_name)?);
+                        head.push(Pattern::try_from_spanned_depth(
+                            elem,
+                            resolve_name,
+                            eff_depth + 1,
+                        )?);
                     }
                 }
                 Pattern::List { head, rest }
             }
-            AST::Base(Base::Record(fields)) => {
+            AstParts::Base(Base::Record(fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
-                    pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
+                    pats.push((
+                        name,
+                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
+                    ));
                 }
                 Pattern::Record {
                     name: None,
@@ -656,10 +1077,13 @@ impl Pattern<SharedSymbol> {
                     open: false,
                 }
             }
-            AST::Base(Base::NominalRecord(rec_name, fields)) => {
+            AstParts::Base(Base::NominalRecord(rec_name, fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (fname, val) in fields {
-                    pats.push((fname, Pattern::try_from_spanned_with(val, resolve_name)?));
+                    pats.push((
+                        fname,
+                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
+                    ));
                 }
                 Pattern::Record {
                     name: Some(rec_name),
@@ -667,10 +1091,13 @@ impl Pattern<SharedSymbol> {
                     open: false,
                 }
             }
-            AST::Sugar(Sugar::OpenRecord(fields)) => {
+            AstParts::Sugar(Sugar::OpenRecord(fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
-                    pats.push((name, Pattern::try_from_spanned_with(val, resolve_name)?));
+                    pats.push((
+                        name,
+                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
+                    ));
                 }
                 Pattern::Record {
                     name: None,
@@ -678,10 +1105,13 @@ impl Pattern<SharedSymbol> {
                     open: true,
                 }
             }
-            AST::Sugar(Sugar::NominalOpenRecord(rec_name, fields)) => {
+            AstParts::Sugar(Sugar::NominalOpenRecord(rec_name, fields)) => {
                 let mut pats = Vec::with_capacity(fields.len());
                 for (fname, val) in fields {
-                    pats.push((fname, Pattern::try_from_spanned_with(val, resolve_name)?));
+                    pats.push((
+                        fname,
+                        Pattern::try_from_spanned_depth(val, resolve_name, eff_depth + 1)?,
+                    ));
                 }
                 Pattern::Record {
                     name: Some(rec_name),
@@ -689,14 +1119,14 @@ impl Pattern<SharedSymbol> {
                     open: true,
                 }
             }
-            AST::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
+            AstParts::Base(Base::RecordUpdate(_, _) | Base::NominalRecordUpdate(_, _, _)) => {
                 return Err((
                     "Record spread `..base` is only valid in expressions; use `Name { field, .. }` to ignore remaining fields in patterns"
                         .into(),
                     span,
                 ));
             }
-            AST::Base(Base::Call(inner, _))
+            AstParts::Base(Base::Call(inner, _))
                 if matches!(
                     &inner.item,
                     AST::Base(Base::Call(f, _))
@@ -712,15 +1142,19 @@ impl Pattern<SharedSymbol> {
                     span,
                 ));
             }
-            AST::Base(Base::Block(exprs)) if !exprs.is_empty() => {
+            AstParts::Base(Base::Block(exprs)) if !exprs.is_empty() => {
                 // Shorthand record-pattern punning: `{ target, amount }` or `{ target }`.
                 // Blocks are never otherwise valid patterns, so bare identifiers inside
                 // `{ ... }` in pattern position unambiguously desugar to `{ k = k }`.
                 let mut pats = Vec::new();
                 for expr in exprs {
-                    let items = match expr.item {
-                        AST::Base(Base::Tuple(elems)) => elems,
-                        other => vec![Spanned::new(other, expr.span)],
+                    let items = if matches!(expr.item, AST::Base(Base::Tuple(_))) {
+                        match expr.item.into_parts() {
+                            AstParts::Base(Base::Tuple(elems)) => elems,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        vec![expr]
                     };
                     for item in items {
                         match item.item {
@@ -752,27 +1186,67 @@ impl Pattern<SharedSymbol> {
                     open: true,
                 }
             }
-            AST::Sugar(Sugar::Form(form)) => {
+            AstParts::Sugar(Sugar::Form(form)) => {
                 // Label application pattern: `Banana color`, `Some (a, b)`, `Some Ok x`.
+                // Iteratively peel label prefixes in O(N) with O(1) stack frames (`R19-A-C1`).
                 if form.len() >= 2 && matches!(form[0].item, AST::Base(Base::Label(_, _))) {
-                    let mut iter = form.into_iter();
-                    let Some(head) = iter.next() else {
-                        unreachable!("checked form.len() >= 2");
-                    };
-                    let name = match head.item {
-                        AST::Base(Base::Label(_, name)) => name,
-                        _ => unreachable!("checked form[0] is Base::Label"),
-                    };
-                    let rest = if iter.len() == 1 {
-                        iter.next().expect("checked iter.len() == 1")
-                    } else {
-                        let tail: Vec<_> = iter.collect();
-                        let rest_span = Spanned::build(&tail)
-                            .expect("non-empty form tail has a combined span");
-                        Spanned::new(AST::Sugar(Sugar::Form(tail)), rest_span)
-                    };
-                    let inner = Pattern::try_from_spanned_with(rest, resolve_name)?;
-                    Pattern::Label(name, Box::new(inner))
+                    let mut label_chain: Vec<(String, Span)> = Vec::new();
+                    let mut iter = form.into_iter().peekable();
+                    while iter.len() >= 2
+                        && iter
+                            .peek()
+                            .is_some_and(|t| matches!(t.item, AST::Base(Base::Label(_, _))))
+                    {
+                        if eff_depth + label_chain.len() >= MAX_PATTERN_DEPTH {
+                            let err_span =
+                                iter.peek().map_or_else(|| span.clone(), |t| t.span.clone());
+                            return Err((
+                                format!(
+                                    "Maximum pattern nesting depth ({}) exceeded",
+                                    MAX_PATTERN_DEPTH
+                                ),
+                                err_span,
+                            ));
+                        }
+                        let head = iter.next().expect("checked iter.len() >= 2");
+                        let head_span = head.span;
+                        let name = match head.item.into_parts() {
+                            AstParts::Base(Base::Label(_, name)) => name,
+                            _ => unreachable!("checked peek is Base::Label"),
+                        };
+                        label_chain.push((name, head_span));
+                    }
+                    let tail: Vec<Spanned<AST>> = iter.collect();
+                    if tail.len() != 1 {
+                        return Err((
+                            "Chained patterns like `a b` are only valid as curried lambda parameters (`a b -> ...`); use tuples `(a, b)` in match/binding patterns"
+                                .into(),
+                            span,
+                        ));
+                    }
+                    let tail_ast = tail.into_iter().next().unwrap();
+                    let mut inner = Pattern::try_from_spanned_depth(
+                        tail_ast,
+                        resolve_name,
+                        eff_depth + label_chain.len(),
+                    )?;
+                    let mut iter_rev = label_chain.into_iter().rev();
+                    let mut last_name = String::new();
+                    let mut first = true;
+                    // Build nested `Pattern::Label` right-to-left, keeping outermost `Pattern` unspanned
+                    // so the caller's outer `span` wraps it.
+                    let chain_len = iter_rev.len();
+                    for (step, (name, head_span)) in iter_rev.by_ref().enumerate() {
+                        if step + 1 == chain_len {
+                            last_name = name;
+                            first = false;
+                        } else {
+                            let combined = Span::combine(&head_span, &inner.span);
+                            inner = Spanned::new(Pattern::Label(name, Box::new(inner)), combined);
+                        }
+                    }
+                    debug_assert!(!first);
+                    Pattern::Label(last_name, Box::new(inner))
                 } else {
                     return Err((
                         "Chained patterns like `a b` are only valid as curried lambda parameters (`a b -> ...`); use tuples `(a, b)` in match/binding patterns"
@@ -781,15 +1255,15 @@ impl Pattern<SharedSymbol> {
                     ));
                 }
             }
-            AST::Sugar(Sugar::Group(e)) => {
-                return Pattern::try_from_spanned_with(*e, resolve_name);
+            AstParts::Sugar(Sugar::Group(e)) => {
+                return Pattern::try_from_spanned_depth(*e, resolve_name, eff_depth);
             }
-            AST::Sugar(Sugar::Is(lhs, rhs)) => {
-                let pat = Pattern::try_from_spanned_with(*lhs, resolve_name)?;
+            AstParts::Sugar(Sugar::Is(lhs, rhs)) => {
+                let pat = Pattern::try_from_spanned_depth(*lhs, resolve_name, eff_depth + 1)?;
                 let ty = TypeExpr::try_from_ast(*rhs)?;
                 Pattern::Typed(Box::new(pat), Box::new(ty))
             }
-            AST::Sugar(Sugar::As(pat_ast, alias_ast)) => {
+            AstParts::Sugar(Sugar::As(pat_ast, alias_ast)) => {
                 let alias_sym = match alias_ast.item {
                     AST::Base(Base::Symbol(sym)) => sym,
                     _ => {
@@ -800,358 +1274,810 @@ impl Pattern<SharedSymbol> {
                         ))
                     }
                 };
-                let inner = Pattern::try_from_spanned_with(*pat_ast, resolve_name)?;
+                let inner =
+                    Pattern::try_from_spanned_depth(*pat_ast, resolve_name, eff_depth + 1)?;
                 Pattern::As(Spanned::new(alias_sym, alias_ast.span), Box::new(inner))
             }
             _ => return Err(("Unexpected construct inside pattern".into(), span)),
         };
 
-        Ok(Spanned::new(pattern, span))
+        let mut out = Spanned::new(pattern, span);
+        while let Some(lsp) = list_prefix_spans.pop() {
+            out = Spanned::new(
+                Pattern::List {
+                    head: vec![out],
+                    rest: None,
+                },
+                lsp,
+            );
+        }
+        Ok(out)
     }
 }
 
 impl TypeExpr {
     /// Parses a surface [`AST`] node in type position (the RHS of `:`) into a
-    /// structured [`TypeExpr`].
-    pub fn try_from_ast(ast: Spanned<AST>) -> Result<Spanned<TypeExpr>, (String, Span)> {
-        let Spanned { item, span } = ast;
-        let ty = match item {
-            AST::Sugar(Sugar::Group(inner)) => return TypeExpr::try_from_ast(*inner),
-            AST::Base(Base::Lit(Lit::Unit)) => TypeExpr::Unit,
-            AST::Base(Base::Lit(Lit::Boolean(b))) => TypeExpr::LitBool(b),
-            AST::Base(Base::Lit(Lit::Integer(n))) => TypeExpr::LitInt(n),
-            AST::Base(Base::Lit(Lit::String(s))) => TypeExpr::LitString(s),
-            AST::Base(Base::Lit(Lit::Keyword(k))) => TypeExpr::LitKeyword(k),
-            AST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match inner.item {
-                AST::Base(Base::Lit(Lit::Integer(n))) => {
-                    let Some(neg) = n.checked_neg() else {
-                        return Err((
-                            "Negative integer singleton type overflows i64".into(),
-                            span,
-                        ));
-                    };
-                    TypeExpr::LitInt(neg)
-                }
-                _ => {
-                    return Err((
-                        "Unary `-` in type annotations is only valid on integer literal singletons (e.g. `-1`)"
-                            .into(),
-                        span,
-                    ))
-                }
+    /// structured [`TypeExpr`] using an explicit heap stack so arbitrarily
+    /// nested type expressions (`Tuple`, `Record`, `OpenRecord`, `TypeNot`,
+    /// `Arrow`, `Lambda`, `Named`, `TypeConstrained`, `BinOp(Div)`, `TypeUnion`,
+    /// `TypeIntersection`, `List`, `Group`) use O(1) native call stack.
+    pub fn try_from_ast(root: Spanned<AST>) -> Result<Spanned<TypeExpr>, (String, Span)> {
+        enum Frame {
+            Named {
+                name: String,
+                span: Span,
+                rem: Vec<Spanned<AST>>,
+                done: Vec<Spanned<TypeExpr>>,
             },
-            AST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => match inner.item {
-                AST::Base(Base::Lit(Lit::Integer(n))) => TypeExpr::LitInt(n),
-                _ => {
-                    return Err((
-                        "Unary `+` in type annotations is only valid on integer literal singletons (e.g. `+1`)"
-                            .into(),
-                        span,
-                    ))
-                }
+            TypeReduce {
+                op: TypeReduceOp,
+                span: Span,
+                rem: Vec<Spanned<AST>>,
+                done: Vec<Spanned<TypeExpr>>,
             },
-            AST::Base(Base::Wildcard) => TypeExpr::Wildcard,
-            AST::Base(Base::Symbol(sym)) => TypeExpr::Var(sym),
-            AST::Base(Base::Label(_, name)) => match name.as_str() {
-                "Int" => TypeExpr::Int,
-                "Float" => TypeExpr::Float,
-                "Bool" => TypeExpr::Bool,
-                "String" => TypeExpr::String,
-                "Never" => TypeExpr::Never,
-                _ => TypeExpr::Named(name, Vec::new()),
+            Tuple {
+                span: Span,
+                rem: Vec<Spanned<AST>>,
+                done: Vec<Spanned<TypeExpr>>,
             },
-            AST::Sugar(Sugar::TypeReduce(op)) => {
-                let op_str = op.as_str();
-                return Err((
-                    format!(
-                        "Type reduction `{}` requires at least one operand type (e.g. `{} (Int -> Bool) (String -> Bool)`)",
-                        op_str, op_str
-                    ),
-                    span,
-                ));
-            }
-            AST::Sugar(Sugar::Form(items)) => {
-                let mut iter = items.into_iter();
-                let Some(head) = iter.next() else {
-                    return Err(("Empty type application".into(), span));
-                };
-                match head.item {
-                    AST::Base(Base::Label(_, name)) => {
-                        let mut args = Vec::with_capacity(iter.len());
-                        for item in iter {
-                            args.push(TypeExpr::try_from_ast(item)?);
-                        }
-                        TypeExpr::Named(name, args)
+            List {
+                span: Span,
+            },
+            Record {
+                span: Span,
+                open: bool,
+                cur_name: String,
+                rem: Vec<(String, Spanned<AST>)>,
+                done: Vec<(String, Spanned<TypeExpr>)>,
+            },
+            FnArg {
+                span: Span,
+                ret_ast: Spanned<AST>,
+                effects: Option<TypeEffectRow>,
+            },
+            FnRet {
+                span: Span,
+                arg: Spanned<TypeExpr>,
+                effects: Option<TypeEffectRow>,
+            },
+            Union {
+                span: Span,
+                rem: Vec<Spanned<AST>>,
+                done: Vec<Spanned<TypeExpr>>,
+            },
+            Intersection {
+                span: Span,
+                rem: Vec<Spanned<AST>>,
+                done: Vec<Spanned<TypeExpr>>,
+            },
+            Neg {
+                span: Span,
+            },
+            Constrained {
+                span: Span,
+                constraints: Vec<TraitConstraint>,
+                has_fields: Vec<HasFieldsConstraint>,
+            },
+            DivEffects {
+                span: Span,
+                effs: TypeEffectRow,
+            },
+        }
+
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut cur_ast: Option<Spanned<AST>> = Some(root);
+        let mut ready: Option<Spanned<TypeExpr>> = None;
+
+        loop {
+            if let Some(ast) = cur_ast.take() {
+                let Spanned { item, span } = ast;
+                match item.into_parts() {
+                    AstParts::Sugar(Sugar::Group(inner)) => {
+                        cur_ast = Some(*inner);
                     }
-                    AST::Sugar(Sugar::TypeReduce(op)) => {
-                        if iter.len() == 0 {
-                            return Err((
-                                format!(
-                                    "Type reduction `{}` requires at least one operand type",
-                                    op.as_str()
-                                ),
-                                head.span,
-                            ));
-                        }
-                        let mut args = Vec::with_capacity(iter.len());
-                        for item in iter {
-                            args.push(TypeExpr::try_from_ast(item)?);
-                        }
-                        if args.len() == 1 {
-                            if let Some(single) = args.pop() {
-                                return Ok(single);
+                    AstParts::Base(Base::Lit(Lit::Unit)) => {
+                        ready = Some(Spanned::new(TypeExpr::Unit, span));
+                    }
+                    AstParts::Base(Base::Lit(Lit::Boolean(b))) => {
+                        ready = Some(Spanned::new(TypeExpr::LitBool(b), span));
+                    }
+                    AstParts::Base(Base::Lit(Lit::Integer(n))) => {
+                        ready = Some(Spanned::new(TypeExpr::LitInt(n), span));
+                    }
+                    AstParts::Base(Base::Lit(Lit::String(s))) => {
+                        ready = Some(Spanned::new(TypeExpr::LitString(s), span));
+                    }
+                    AstParts::Base(Base::Lit(Lit::Keyword(k))) => {
+                        ready = Some(Spanned::new(TypeExpr::LitKeyword(k), span));
+                    }
+                    AstParts::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => {
+                        match inner.item.into_parts() {
+                            AstParts::Base(Base::Lit(Lit::Integer(n))) => {
+                                let Some(neg) = n.checked_neg() else {
+                                    return Err((
+                                        "Negative integer singleton type overflows i64".into(),
+                                        span,
+                                    ));
+                                };
+                                ready = Some(Spanned::new(TypeExpr::LitInt(neg), span));
+                            }
+                            _ => {
+                                return Err((
+                                    "Unary `-` in type annotations is only valid on integer literal singletons (e.g. `-1`)"
+                                        .into(),
+                                    span,
+                                ))
                             }
                         }
-                        match op {
-                            TypeReduceOp::Intersection => TypeExpr::Intersection(args),
-                            TypeReduceOp::Union => TypeExpr::Union(args),
+                    }
+                    AstParts::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => {
+                        match inner.item.into_parts() {
+                            AstParts::Base(Base::Lit(Lit::Integer(n))) => {
+                                ready = Some(Spanned::new(TypeExpr::LitInt(n), span));
+                            }
+                            _ => {
+                                return Err((
+                                    "Unary `+` in type annotations is only valid on integer literal singletons (e.g. `+1`)"
+                                        .into(),
+                                    span,
+                                ))
+                            }
                         }
                     }
-                    _ => {
+                    AstParts::Base(Base::Wildcard) => {
+                        ready = Some(Spanned::new(TypeExpr::Wildcard, span));
+                    }
+                    AstParts::Base(Base::Symbol(sym)) => {
+                        ready = Some(Spanned::new(TypeExpr::Var(sym), span));
+                    }
+                    AstParts::Base(Base::Label(_, name)) => {
+                        let ty = match name.as_str() {
+                            "Int" => TypeExpr::Int,
+                            "Float" => TypeExpr::Float,
+                            "Bool" => TypeExpr::Bool,
+                            "String" => TypeExpr::String,
+                            "Never" => TypeExpr::Never,
+                            _ => TypeExpr::Named(name, Vec::new()),
+                        };
+                        ready = Some(Spanned::new(ty, span));
+                    }
+                    AstParts::Sugar(Sugar::TypeReduce(op)) => {
+                        let op_str = op.as_str();
                         return Err((
-                            "Type application must start with a capitalized type name (e.g. `Tree Int`) or reduction operator (`[&]`, `[|]`)"
+                            format!(
+                                "Type reduction `{}` requires at least one operand type (e.g. `{} (Int -> Bool) (String -> Bool)`)",
+                                op_str, op_str
+                            ),
+                            span,
+                        ));
+                    }
+                    AstParts::Sugar(Sugar::Form(mut items)) => {
+                        if items.is_empty() {
+                            return Err(("Empty type application".into(), span));
+                        }
+                        items.reverse();
+                        let head = items.pop().unwrap();
+                        match head.item.into_parts() {
+                            AstParts::Base(Base::Label(_, name)) => {
+                                if let Some(first) = items.pop() {
+                                    let done = Vec::with_capacity(items.len() + 1);
+                                    stack.push(Frame::Named {
+                                        name,
+                                        span,
+                                        rem: items,
+                                        done,
+                                    });
+                                    cur_ast = Some(first);
+                                } else {
+                                    ready = Some(Spanned::new(TypeExpr::Named(name, Vec::new()), span));
+                                }
+                            }
+                            AstParts::Sugar(Sugar::TypeReduce(op)) => {
+                                let Some(first) = items.pop() else {
+                                    return Err((
+                                        format!(
+                                            "Type reduction `{}` requires at least one operand type",
+                                            op.as_str()
+                                        ),
+                                        head.span,
+                                    ));
+                                };
+                                let done = Vec::with_capacity(items.len() + 1);
+                                stack.push(Frame::TypeReduce {
+                                    op,
+                                    span,
+                                    rem: items,
+                                    done,
+                                });
+                                cur_ast = Some(first);
+                            }
+                            _ => {
+                                return Err((
+                                    "Type application must start with a capitalized type name (e.g. `Tree Int`) or reduction operator (`[&]`, `[|]`)"
+                                        .into(),
+                                    head.span,
+                                ))
+                            }
+                        }
+                    }
+                    AstParts::Base(Base::Tuple(mut elems)) => {
+                        if elems.is_empty() {
+                            ready = Some(Spanned::new(TypeExpr::Tuple(Vec::new()), span));
+                        } else {
+                            elems.reverse();
+                            let first = elems.pop().unwrap();
+                            let done = Vec::with_capacity(elems.len() + 1);
+                            stack.push(Frame::Tuple {
+                                span,
+                                rem: elems,
+                                done,
+                            });
+                            cur_ast = Some(first);
+                        }
+                    }
+                    AstParts::Base(Base::List(mut elems)) => {
+                        if elems.len() != 1 {
+                            return Err((
+                                "List type annotation must have exactly one element type, e.g. `[Int]`"
+                                    .into(),
+                                span,
+                            ));
+                        }
+                        stack.push(Frame::List { span });
+                        cur_ast = Some(elems.pop().unwrap());
+                    }
+                    AstParts::Base(Base::Record(mut fields)) => {
+                        if fields.is_empty() {
+                            ready = Some(Spanned::new(
+                                TypeExpr::Record {
+                                    fields: Vec::new(),
+                                    open: false,
+                                },
+                                span,
+                            ));
+                        } else {
+                            fields.reverse();
+                            let (cur_name, first_val) = fields.pop().unwrap();
+                            let done = Vec::with_capacity(fields.len() + 1);
+                            stack.push(Frame::Record {
+                                span,
+                                open: false,
+                                cur_name,
+                                rem: fields,
+                                done,
+                            });
+                            cur_ast = Some(first_val);
+                        }
+                    }
+                    AstParts::Sugar(Sugar::As(_, _)) => {
+                        return Err((
+                            "Pattern alias `as` is only valid in destructuring patterns, not in type annotations"
                                 .into(),
-                            head.span,
+                            span,
                         ))
                     }
-                }
-            }
-            AST::Base(Base::Tuple(elems)) => {
-                let mut out = Vec::with_capacity(elems.len());
-                for elem in elems {
-                    out.push(TypeExpr::try_from_ast(elem)?);
-                }
-                TypeExpr::Tuple(out)
-            }
-            AST::Base(Base::List(mut elems)) => {
-                if elems.len() != 1 {
-                    return Err((
-                        "List type annotation must have exactly one element type, e.g. `[Int]`"
-                            .into(),
-                        span,
-                    ));
-                }
-                let inner = TypeExpr::try_from_ast(elems.pop().unwrap())?;
-                TypeExpr::List(Box::new(inner))
-            }
-            AST::Base(Base::Record(fields)) => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    out.push((name, TypeExpr::try_from_ast(val)?));
-                }
-                TypeExpr::Record {
-                    fields: out,
-                    open: false,
-                }
-            }
-            AST::Sugar(Sugar::As(_, _)) => {
-                return Err((
-                    "Pattern alias `as` is only valid in destructuring patterns, not in type annotations"
-                        .into(),
-                    span,
-                ))
-            }
-            AST::Sugar(Sugar::OpenRecord(fields)) => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    out.push((name, TypeExpr::try_from_ast(val)?));
-                }
-                TypeExpr::Record {
-                    fields: out,
-                    open: true,
-                }
-            }
-            AST::Lambda(Lambda { arg, body }) => {
-                let arg_ty = TypeExpr::try_from_pattern(arg)?;
-                // Support both `(() -> Int / Condition)` and `((() -> Int) / Condition)`.
-                match body.item {
-                    AST::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
-                        let ret_ty = TypeExpr::try_from_ast(*ret_ast)?;
+                    AstParts::Sugar(Sugar::OpenRecord(mut fields)) => {
+                        if fields.is_empty() {
+                            ready = Some(Spanned::new(
+                                TypeExpr::Record {
+                                    fields: Vec::new(),
+                                    open: true,
+                                },
+                                span,
+                            ));
+                        } else {
+                            fields.reverse();
+                            let (cur_name, first_val) = fields.pop().unwrap();
+                            let done = Vec::with_capacity(fields.len() + 1);
+                            stack.push(Frame::Record {
+                                span,
+                                open: true,
+                                cur_name,
+                                rem: fields,
+                                done,
+                            });
+                            cur_ast = Some(first_val);
+                        }
+                    }
+                    AstParts::Lambda(Lambda { arg, body }) => {
+                        let arg_ty = TypeExpr::try_from_pattern(arg)?;
+                        // Support both `(() -> Int / Condition)` and `((() -> Int) / Condition)`.
+                        let body_span = body.span;
+                        match body.item.into_parts() {
+                            AstParts::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
+                                let effs = parse_effect_list(*eff_ast)?;
+                                stack.push(Frame::FnRet {
+                                    span,
+                                    arg: arg_ty,
+                                    effects: Some(effs),
+                                });
+                                cur_ast = Some(*ret_ast);
+                            }
+                            other => {
+                                let ret_ast = Spanned::new(
+                                    match other {
+                                        AstParts::Base(b) => AST::Base(b),
+                                        AstParts::Sugar(s) => AST::Sugar(s),
+                                        AstParts::Lambda(l) => AST::Lambda(l),
+                                    },
+                                    body_span,
+                                );
+                                stack.push(Frame::FnRet {
+                                    span,
+                                    arg: arg_ty,
+                                    effects: None,
+                                });
+                                cur_ast = Some(ret_ast);
+                            }
+                        }
+                    }
+                    AstParts::Sugar(Sugar::Arrow(lhs, body)) => {
+                        let body_span = body.span;
+                        let (ret_ast, effects) = match body.item.into_parts() {
+                            AstParts::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
+                                let effs = parse_effect_list(*eff_ast)?;
+                                (*ret_ast, Some(effs))
+                            }
+                            other => (
+                                Spanned::new(
+                                    match other {
+                                        AstParts::Base(b) => AST::Base(b),
+                                        AstParts::Sugar(s) => AST::Sugar(s),
+                                        AstParts::Lambda(l) => AST::Lambda(l),
+                                    },
+                                    body_span,
+                                ),
+                                None,
+                            ),
+                        };
+                        stack.push(Frame::FnArg {
+                            span,
+                            ret_ast,
+                            effects,
+                        });
+                        cur_ast = Some(*lhs);
+                    }
+                    AstParts::Sugar(Sugar::TypeUnion(members)) => {
+                        let mut work: Vec<Spanned<AST>> = Vec::with_capacity(members.len());
+                        for m in members.into_iter().rev() {
+                            work.push(m);
+                        }
+                        let mut rem_flat: Vec<Spanned<AST>> = Vec::with_capacity(work.len());
+                        while let Some(node) = work.pop() {
+                            if matches!(node.item, AST::Sugar(Sugar::TypeUnion(_))) {
+                                if let AstParts::Sugar(Sugar::TypeUnion(sub)) = node.item.into_parts() {
+                                    for s in sub.into_iter().rev() {
+                                        work.push(s);
+                                    }
+                                }
+                            } else {
+                                rem_flat.push(node);
+                            }
+                        }
+                        if rem_flat.is_empty() {
+                            ready = Some(Spanned::new(TypeExpr::Union(Vec::new()), span));
+                        } else {
+                            rem_flat.reverse();
+                            let first = rem_flat.pop().unwrap();
+                            let done = Vec::with_capacity(rem_flat.len() + 1);
+                            stack.push(Frame::Union {
+                                span,
+                                rem: rem_flat,
+                                done,
+                            });
+                            cur_ast = Some(first);
+                        }
+                    }
+                    AstParts::Sugar(Sugar::TypeIntersection(members)) => {
+                        let mut work: Vec<Spanned<AST>> = Vec::with_capacity(members.len());
+                        for m in members.into_iter().rev() {
+                            work.push(m);
+                        }
+                        let mut rem_flat: Vec<Spanned<AST>> = Vec::with_capacity(work.len());
+                        while let Some(node) = work.pop() {
+                            if matches!(node.item, AST::Sugar(Sugar::TypeIntersection(_))) {
+                                if let AstParts::Sugar(Sugar::TypeIntersection(sub)) =
+                                    node.item.into_parts()
+                                {
+                                    for s in sub.into_iter().rev() {
+                                        work.push(s);
+                                    }
+                                }
+                            } else {
+                                rem_flat.push(node);
+                            }
+                        }
+                        if rem_flat.is_empty() {
+                            ready = Some(Spanned::new(TypeExpr::Intersection(Vec::new()), span));
+                        } else {
+                            rem_flat.reverse();
+                            let first = rem_flat.pop().unwrap();
+                            let done = Vec::with_capacity(rem_flat.len() + 1);
+                            stack.push(Frame::Intersection {
+                                span,
+                                rem: rem_flat,
+                                done,
+                            });
+                            cur_ast = Some(first);
+                        }
+                    }
+                    AstParts::Sugar(Sugar::TypeNot(inner)) => {
+                        stack.push(Frame::Neg { span });
+                        cur_ast = Some(*inner);
+                    }
+                    AstParts::Sugar(Sugar::TypeConstrained(lhs, rhs)) => {
+                        let (constraints, has_fields) = parse_type_constraints(*lhs)?;
+                        stack.push(Frame::Constrained {
+                            span,
+                            constraints,
+                            has_fields,
+                        });
+                        cur_ast = Some(*rhs);
+                    }
+                    AstParts::Sugar(Sugar::TypeHasFields(_, _)) => {
+                        return Err((
+                            "Record field constraint `r has { ... }` must appear before `=>` (e.g. `r has { field :: T } => r -> ...`)"
+                                .into(),
+                            span,
+                        ))
+                    }
+                    AstParts::Base(Base::BinOp(BinOp::Div, lhs, eff_ast)) => {
                         let effs = parse_effect_list(*eff_ast)?;
-                        TypeExpr::Function {
-                            arg: Box::new(arg_ty),
-                            ret: Box::new(ret_ty),
-                            effects: Some(effs),
-                        }
+                        stack.push(Frame::DivEffects { span, effs });
+                        cur_ast = Some(*lhs);
                     }
-                    other => {
-                        let ret_ty = TypeExpr::try_from_ast(Spanned::new(other, body.span))?;
-                        TypeExpr::Function {
-                            arg: Box::new(arg_ty),
-                            ret: Box::new(ret_ty),
-                            effects: None,
-                        }
-                    }
-                }
-            }
-            AST::Sugar(Sugar::Arrow(lhs, body)) => {
-                let arg_ty = TypeExpr::try_from_ast(*lhs)?;
-                match body.item {
-                    AST::Base(Base::BinOp(BinOp::Div, ret_ast, eff_ast)) => {
-                        let ret_ty = TypeExpr::try_from_ast(*ret_ast)?;
-                        let effs = parse_effect_list(*eff_ast)?;
-                        TypeExpr::Function {
-                            arg: Box::new(arg_ty),
-                            ret: Box::new(ret_ty),
-                            effects: Some(effs),
-                        }
-                    }
-                    other => {
-                        let ret_ty = TypeExpr::try_from_ast(Spanned::new(other, body.span))?;
-                        TypeExpr::Function {
-                            arg: Box::new(arg_ty),
-                            ret: Box::new(ret_ty),
-                            effects: None,
-                        }
-                    }
-                }
-            }
-            AST::Sugar(Sugar::TypeUnion(lhs, rhs)) => {
-                let mut members = Vec::new();
-                fn collect_union(
-                    node: Spanned<AST>,
-                    out: &mut Vec<Spanned<TypeExpr>>,
-                ) -> Result<(), (String, Span)> {
-                    match node.item {
-                        AST::Sugar(Sugar::TypeUnion(l, r)) => {
-                            collect_union(*l, out)?;
-                            collect_union(*r, out)
-                        }
-                        _ => {
-                            out.push(TypeExpr::try_from_ast(node)?);
-                            Ok(())
-                        }
-                    }
-                }
-                collect_union(*lhs, &mut members)?;
-                collect_union(*rhs, &mut members)?;
-                TypeExpr::Union(members)
-            }
-            AST::Sugar(Sugar::TypeIntersection(lhs, rhs)) => {
-                let mut members = Vec::new();
-                fn collect_inter(
-                    node: Spanned<AST>,
-                    out: &mut Vec<Spanned<TypeExpr>>,
-                ) -> Result<(), (String, Span)> {
-                    match node.item {
-                        AST::Sugar(Sugar::TypeIntersection(l, r)) => {
-                            collect_inter(*l, out)?;
-                            collect_inter(*r, out)
-                        }
-                        _ => {
-                            out.push(TypeExpr::try_from_ast(node)?);
-                            Ok(())
-                        }
-                    }
-                }
-                collect_inter(*lhs, &mut members)?;
-                collect_inter(*rhs, &mut members)?;
-                TypeExpr::Intersection(members)
-            }
-            AST::Sugar(Sugar::TypeNot(inner)) => {
-                TypeExpr::Neg(Box::new(TypeExpr::try_from_ast(*inner)?))
-            }
-            AST::Sugar(Sugar::TypeConstrained(lhs, rhs)) => {
-                let (constraints, has_fields) = parse_type_constraints(*lhs)?;
-                let body = TypeExpr::try_from_ast(*rhs)?;
-                TypeExpr::Constrained {
-                    constraints,
-                    has_fields,
-                    ty: Box::new(body),
-                }
-            }
-            AST::Sugar(Sugar::TypeHasFields(_, _)) => {
-                return Err((
-                    "Record field constraint `r has { ... }` must appear before `=>` (e.g. `r has { field :: T } => r -> ...`)"
-                        .into(),
-                    span,
-                ))
-            }
-            AST::Base(Base::BinOp(BinOp::Div, lhs, eff_ast)) => {
-                let lhs_ty = TypeExpr::try_from_ast(*lhs)?;
-                let effs = parse_effect_list(*eff_ast)?;
-                match lhs_ty.item {
-                    TypeExpr::Function { arg, ret, .. } => TypeExpr::Function {
-                        arg,
-                        ret,
-                        effects: Some(effs),
-                    },
                     _ => {
                         return Err((
-                            "Effect clause `can ...` may only annotate a function type (e.g. `Int -> Port can Condition`)"
+                            "Invalid type annotation (expected Int, Float, Bool, String, Keyword, (), [T], (A, B), { k :: T }, or A -> B)"
                                 .into(),
                             span,
                         ))
                     }
                 }
+            } else if let Some(val) = ready.take() {
+                let Some(frame) = stack.pop() else {
+                    return Ok(val);
+                };
+                match frame {
+                    Frame::Named {
+                        name,
+                        span,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rem.pop() {
+                            stack.push(Frame::Named {
+                                name,
+                                span,
+                                rem,
+                                done,
+                            });
+                            cur_ast = Some(next);
+                        } else {
+                            ready = Some(Spanned::new(TypeExpr::Named(name, done), span));
+                        }
+                    }
+                    Frame::TypeReduce {
+                        op,
+                        span,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rem.pop() {
+                            stack.push(Frame::TypeReduce {
+                                op,
+                                span,
+                                rem,
+                                done,
+                            });
+                            cur_ast = Some(next);
+                        } else if done.len() == 1 {
+                            ready = Some(done.pop().unwrap());
+                        } else {
+                            let ty = match op {
+                                TypeReduceOp::Intersection => TypeExpr::Intersection(done),
+                                TypeReduceOp::Union => TypeExpr::Union(done),
+                            };
+                            ready = Some(Spanned::new(ty, span));
+                        }
+                    }
+                    Frame::Tuple {
+                        span,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rem.pop() {
+                            stack.push(Frame::Tuple { span, rem, done });
+                            cur_ast = Some(next);
+                        } else {
+                            ready = Some(Spanned::new(TypeExpr::Tuple(done), span));
+                        }
+                    }
+                    Frame::List { span } => {
+                        ready = Some(Spanned::new(TypeExpr::List(Box::new(val)), span));
+                    }
+                    Frame::Record {
+                        span,
+                        open,
+                        cur_name,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push((cur_name, val));
+                        if let Some((next_name, next_ast)) = rem.pop() {
+                            stack.push(Frame::Record {
+                                span,
+                                open,
+                                cur_name: next_name,
+                                rem,
+                                done,
+                            });
+                            cur_ast = Some(next_ast);
+                        } else {
+                            ready = Some(Spanned::new(
+                                TypeExpr::Record { fields: done, open },
+                                span,
+                            ));
+                        }
+                    }
+                    Frame::FnArg {
+                        span,
+                        ret_ast,
+                        effects,
+                    } => {
+                        stack.push(Frame::FnRet {
+                            span,
+                            arg: val,
+                            effects,
+                        });
+                        cur_ast = Some(ret_ast);
+                    }
+                    Frame::FnRet { span, arg, effects } => {
+                        ready = Some(Spanned::new(
+                            TypeExpr::Function {
+                                arg: Box::new(arg),
+                                ret: Box::new(val),
+                                effects,
+                            },
+                            span,
+                        ));
+                    }
+                    Frame::Union {
+                        span,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rem.pop() {
+                            stack.push(Frame::Union { span, rem, done });
+                            cur_ast = Some(next);
+                        } else {
+                            ready = Some(Spanned::new(TypeExpr::Union(done), span));
+                        }
+                    }
+                    Frame::Intersection {
+                        span,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rem.pop() {
+                            stack.push(Frame::Intersection { span, rem, done });
+                            cur_ast = Some(next);
+                        } else {
+                            ready = Some(Spanned::new(TypeExpr::Intersection(done), span));
+                        }
+                    }
+                    Frame::Neg { span } => {
+                        ready = Some(Spanned::new(TypeExpr::Neg(Box::new(val)), span));
+                    }
+                    Frame::Constrained {
+                        span,
+                        constraints,
+                        has_fields,
+                    } => {
+                        ready = Some(Spanned::new(
+                            TypeExpr::Constrained {
+                                constraints,
+                                has_fields,
+                                ty: Box::new(val),
+                            },
+                            span,
+                        ));
+                    }
+                    Frame::DivEffects { span, effs } => match val.item {
+                        TypeExpr::Function { arg, ret, .. } => {
+                            ready = Some(Spanned::new(
+                                TypeExpr::Function {
+                                    arg,
+                                    ret,
+                                    effects: Some(effs),
+                                },
+                                span,
+                            ));
+                        }
+                        _ => {
+                            return Err((
+                                "Effect clause `can ...` may only annotate a function type (e.g. `Int -> Port can Condition`)"
+                                    .into(),
+                                span,
+                            ))
+                        }
+                    },
+                }
+            } else {
+                unreachable!("either cur_ast or ready is always Some");
             }
-            _ => {
-                return Err((
-                    "Invalid type annotation (expected Int, Float, Bool, String, Keyword, (), [T], (A, B), { k :: T }, or A -> B)"
-                        .into(),
-                    span,
-                ))
-            }
-        };
-
-        Ok(Spanned::new(ty, span))
+        }
     }
 
     fn try_from_pattern(
-        pat: Spanned<Pattern<SharedSymbol>>,
+        root: Spanned<Pattern<SharedSymbol>>,
     ) -> Result<Spanned<TypeExpr>, (String, Span)> {
-        let Spanned { item, span } = pat;
-        let ty = match item {
-            Pattern::Lit(Lit::Unit) => TypeExpr::Unit,
-            Pattern::Lit(Lit::Boolean(b)) => TypeExpr::LitBool(b),
-            Pattern::Lit(Lit::Integer(n)) => TypeExpr::LitInt(n),
-            Pattern::Lit(Lit::String(s)) => TypeExpr::LitString(s),
-            Pattern::Lit(Lit::Keyword(k)) => TypeExpr::LitKeyword(k),
-            Pattern::Wildcard => TypeExpr::Wildcard,
-            Pattern::Symbol(sym) => TypeExpr::Var(sym),
-            Pattern::Label(name, inner) => {
-                if matches!(inner.item, Pattern::Lit(Lit::Unit)) {
-                    match name.as_str() {
-                        "Int" => TypeExpr::Int,
-                        "Float" => TypeExpr::Float,
-                        "Bool" => TypeExpr::Bool,
-                        "String" => TypeExpr::String,
-                        _ => TypeExpr::Named(name, Vec::new()),
+        enum PatFrame {
+            Label {
+                name: String,
+                span: Span,
+            },
+            Tuple {
+                span: Span,
+                rem: Vec<Spanned<Pattern<SharedSymbol>>>,
+                done: Vec<Spanned<TypeExpr>>,
+            },
+            List {
+                span: Span,
+            },
+            Record {
+                span: Span,
+                cur_name: String,
+                rem: Vec<(String, Spanned<Pattern<SharedSymbol>>)>,
+                done: Vec<(String, Spanned<TypeExpr>)>,
+            },
+        }
+
+        let mut stack: Vec<PatFrame> = Vec::new();
+        let mut cur_pat: Option<Spanned<Pattern<SharedSymbol>>> = Some(root);
+        let mut ready: Option<Spanned<TypeExpr>> = None;
+
+        loop {
+            if let Some(pat) = cur_pat.take() {
+                let Spanned { item, span } = pat;
+                match item.into_parts() {
+                    PatternParts::Lit(Lit::Unit) => ready = Some(Spanned::new(TypeExpr::Unit, span)),
+                    PatternParts::Lit(Lit::Boolean(b)) => {
+                        ready = Some(Spanned::new(TypeExpr::LitBool(b), span));
                     }
-                } else {
-                    let arg = TypeExpr::try_from_pattern(*inner)?;
-                    TypeExpr::Named(name, vec![arg])
+                    PatternParts::Lit(Lit::Integer(n)) => {
+                        ready = Some(Spanned::new(TypeExpr::LitInt(n), span));
+                    }
+                    PatternParts::Lit(Lit::String(s)) => {
+                        ready = Some(Spanned::new(TypeExpr::LitString(s), span));
+                    }
+                    PatternParts::Lit(Lit::Keyword(k)) => {
+                        ready = Some(Spanned::new(TypeExpr::LitKeyword(k), span));
+                    }
+                    PatternParts::Wildcard => ready = Some(Spanned::new(TypeExpr::Wildcard, span)),
+                    PatternParts::Symbol(sym) => ready = Some(Spanned::new(TypeExpr::Var(sym), span)),
+                    PatternParts::Label(name, inner) => {
+                        if matches!(inner.item, Pattern::Lit(Lit::Unit)) {
+                            let ty = match name.as_str() {
+                                "Int" => TypeExpr::Int,
+                                "Float" => TypeExpr::Float,
+                                "Bool" => TypeExpr::Bool,
+                                "String" => TypeExpr::String,
+                                _ => TypeExpr::Named(name, Vec::new()),
+                            };
+                            ready = Some(Spanned::new(ty, span));
+                        } else {
+                            stack.push(PatFrame::Label { name, span });
+                            cur_pat = Some(*inner);
+                        }
+                    }
+                    PatternParts::Tuple(mut elems) => {
+                        if elems.is_empty() {
+                            ready = Some(Spanned::new(TypeExpr::Tuple(Vec::new()), span));
+                        } else {
+                            elems.reverse();
+                            let first = elems.pop().unwrap();
+                            let done = Vec::with_capacity(elems.len() + 1);
+                            stack.push(PatFrame::Tuple {
+                                span,
+                                rem: elems,
+                                done,
+                            });
+                            cur_pat = Some(first);
+                        }
+                    }
+                    PatternParts::List { mut head, rest } if rest.is_none() && head.len() == 1 => {
+                        stack.push(PatFrame::List { span });
+                        cur_pat = Some(head.pop().unwrap());
+                    }
+                    PatternParts::Record { mut fields, .. } => {
+                        if fields.is_empty() {
+                            ready = Some(Spanned::new(
+                                TypeExpr::Record {
+                                    fields: Vec::new(),
+                                    open: false,
+                                },
+                                span,
+                            ));
+                        } else {
+                            fields.reverse();
+                            let (cur_name, first) = fields.pop().unwrap();
+                            let done = Vec::with_capacity(fields.len() + 1);
+                            stack.push(PatFrame::Record {
+                                span,
+                                cur_name,
+                                rem: fields,
+                                done,
+                            });
+                            cur_pat = Some(first);
+                        }
+                    }
+                    _ => {
+                        return Err((
+                            "Invalid parameter type inside function type annotation".into(),
+                            span,
+                        ))
+                    }
                 }
-            }
-            Pattern::Tuple(elems) => {
-                let mut out = Vec::with_capacity(elems.len());
-                for elem in elems {
-                    out.push(TypeExpr::try_from_pattern(elem)?);
+            } else if let Some(val) = ready.take() {
+                let Some(frame) = stack.pop() else {
+                    return Ok(val);
+                };
+                match frame {
+                    PatFrame::Label { name, span } => {
+                        ready = Some(Spanned::new(TypeExpr::Named(name, vec![val]), span));
+                    }
+                    PatFrame::Tuple {
+                        span,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push(val);
+                        if let Some(next) = rem.pop() {
+                            stack.push(PatFrame::Tuple { span, rem, done });
+                            cur_pat = Some(next);
+                        } else {
+                            ready = Some(Spanned::new(TypeExpr::Tuple(done), span));
+                        }
+                    }
+                    PatFrame::List { span } => {
+                        ready = Some(Spanned::new(TypeExpr::List(Box::new(val)), span));
+                    }
+                    PatFrame::Record {
+                        span,
+                        cur_name,
+                        mut rem,
+                        mut done,
+                    } => {
+                        done.push((cur_name, val));
+                        if let Some((next_name, next_pat)) = rem.pop() {
+                            stack.push(PatFrame::Record {
+                                span,
+                                cur_name: next_name,
+                                rem,
+                                done,
+                            });
+                            cur_pat = Some(next_pat);
+                        } else {
+                            ready = Some(Spanned::new(
+                                TypeExpr::Record {
+                                    fields: done,
+                                    open: false,
+                                },
+                                span,
+                            ));
+                        }
+                    }
                 }
-                TypeExpr::Tuple(out)
+            } else {
+                unreachable!("either cur_pat or ready is always Some");
             }
-            Pattern::List { mut head, rest } if rest.is_none() && head.len() == 1 => {
-                let inner = TypeExpr::try_from_pattern(head.pop().unwrap())?;
-                TypeExpr::List(Box::new(inner))
-            }
-            Pattern::Record { fields, .. } => {
-                let mut out = Vec::with_capacity(fields.len());
-                for (name, sub) in fields {
-                    out.push((name, TypeExpr::try_from_pattern(sub)?));
-                }
-                TypeExpr::Record {
-                    fields: out,
-                    open: false,
-                }
-            }
-            _ => {
-                return Err((
-                    "Invalid parameter type inside function type annotation".into(),
-                    span,
-                ))
-            }
-        };
-        Ok(Spanned::new(ty, span))
+        }
     }
 }
 
@@ -1159,14 +2085,14 @@ impl TypeExpr {
 /// e.g. `Describe a` or `(Describe a, Size b)`.
 pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>, (String, Span)> {
     fn parse_one(node: Spanned<AST>) -> Result<TraitConstraint, (String, Span)> {
+        let node = AST::peel_groups(node);
         let span = node.span.clone();
-        match node.item {
-            AST::Sugar(Sugar::Group(inner)) => parse_one(*inner),
-            AST::Base(Base::BinOp(BinOp::Div, left, rhs))
+        match node.item.into_parts() {
+            AstParts::Base(Base::BinOp(BinOp::Div, left, rhs))
                 if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_))) =>
             {
-                let eff_row = match rhs.item {
-                    AST::Sugar(Sugar::EffectRow(r)) => r,
+                let eff_row = match rhs.item.into_parts() {
+                    AstParts::Sugar(Sugar::EffectRow(r)) => r,
                     _ => unreachable!(),
                 };
                 let mut c = parse_one(*left)?;
@@ -1180,13 +2106,13 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 c.span = span;
                 Ok(c)
             }
-            AST::Sugar(Sugar::Form(items)) if items.len() >= 2 => {
+            AstParts::Sugar(Sugar::Form(items)) if items.len() >= 2 => {
                 let mut iter = items.into_iter();
                 let Some(head) = iter.next() else {
                     unreachable!("checked items.len() >= 2");
                 };
-                let trait_name = match head.item {
-                    AST::Base(Base::Label(_, name)) => name,
+                let trait_name = match head.item.into_parts() {
+                    AstParts::Base(Base::Label(_, name)) => name,
                     _ => {
                         return Err((
                             "Trait constraint must start with a capitalized trait name (e.g. `Describe a`)"
@@ -1198,9 +2124,9 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 let mut type_vars = Vec::with_capacity(iter.len());
                 if iter.len() == 1 {
                     let arg = iter.next().expect("checked iter.len() == 1");
-                    match arg.item {
-                        AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
-                        AST::Base(Base::Tuple(elems)) if !elems.is_empty() => {
+                    match arg.item.into_parts() {
+                        AstParts::Base(Base::Symbol(sym)) => type_vars.push(sym),
+                        AstParts::Base(Base::Tuple(elems)) if !elems.is_empty() => {
                             for el in elems {
                                 match el.item {
                                     AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
@@ -1251,22 +2177,25 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
         }
     }
 
-    match ast.item {
-        AST::Sugar(Sugar::Group(inner)) => parse_trait_constraints(*inner),
-        AST::Base(Base::Tuple(elems)) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for elem in elems {
-                out.push(parse_one(elem)?);
-            }
-            if out.is_empty() {
-                return Err((
-                    "Expected at least one trait constraint before `=>`".into(),
-                    ast.span,
-                ));
-            }
-            Ok(out)
+    let ast = AST::peel_groups(ast);
+    if matches!(ast.item, AST::Base(Base::Tuple(_))) {
+        let elems = match ast.item.into_parts() {
+            AstParts::Base(Base::Tuple(elems)) => elems,
+            _ => unreachable!(),
+        };
+        let mut out = Vec::with_capacity(elems.len());
+        for elem in elems {
+            out.push(parse_one(elem)?);
         }
-        other => Ok(vec![parse_one(Spanned::new(other, ast.span))?]),
+        if out.is_empty() {
+            return Err((
+                "Expected at least one trait constraint before `=>`".into(),
+                ast.span,
+            ));
+        }
+        Ok(out)
+    } else {
+        Ok(vec![parse_one(ast)?])
     }
 }
 
@@ -1280,75 +2209,80 @@ pub fn parse_type_constraints(
         traits: &mut Vec<TraitConstraint>,
         has_fields: &mut Vec<HasFieldsConstraint>,
     ) -> Result<(), (String, Span)> {
+        let node = AST::peel_groups(node);
         let span = node.span.clone();
-        match node.item {
-            AST::Sugar(Sugar::Group(inner)) => parse_one(*inner, traits, has_fields),
-            AST::Sugar(Sugar::TypeHasFields(lhs, rhs)) => {
-                let var = match lhs.item {
-                    AST::Base(Base::Symbol(sym)) => sym,
-                    _ => {
-                        return Err((
-                            "Record field constraint `r has { ... }` requires a lowercase type variable before `has` (e.g. `r has { field :: T } => r -> ...`)"
-                                .into(),
-                            lhs.span,
-                        ))
-                    }
-                };
-                let raw_fields = match rhs.item {
-                    AST::Base(Base::Record(fs)) | AST::Sugar(Sugar::OpenRecord(fs)) => fs,
-                    _ => {
-                        return Err((
-                            "Expected `{ field :: Type, ... }` after `has` in record field constraint"
-                                .into(),
-                            rhs.span,
-                        ))
-                    }
-                };
-                let mut fields = Vec::with_capacity(raw_fields.len());
-                for (name, val_ast) in raw_fields {
-                    if fields.iter().any(|(existing, _)| existing == &name) {
-                        return Err((
-                            format!("Duplicate field `{}` in record field constraint", name),
-                            val_ast.span,
-                        ));
-                    }
-                    fields.push((name, TypeExpr::try_from_ast(val_ast)?));
+        if matches!(node.item, AST::Sugar(Sugar::TypeHasFields(_, _))) {
+            let (lhs, rhs) = match node.item.into_parts() {
+                AstParts::Sugar(Sugar::TypeHasFields(l, r)) => (l, r),
+                _ => unreachable!(),
+            };
+            let var = match lhs.item {
+                AST::Base(Base::Symbol(sym)) => sym,
+                _ => {
+                    return Err((
+                        "Record field constraint `r has { ... }` requires a lowercase type variable before `has` (e.g. `r has { field :: T } => r -> ...`)"
+                            .into(),
+                        lhs.span,
+                    ))
                 }
-                has_fields.push(HasFieldsConstraint { var, fields, span });
-                Ok(())
+            };
+            let raw_fields = match rhs.item.into_parts() {
+                AstParts::Base(Base::Record(fs)) | AstParts::Sugar(Sugar::OpenRecord(fs)) => fs,
+                _ => {
+                    return Err((
+                        "Expected `{ field :: Type, ... }` after `has` in record field constraint"
+                            .into(),
+                        rhs.span,
+                    ))
+                }
+            };
+            let mut seen_fields: BTreeSet<String> = BTreeSet::new();
+            let mut fields = Vec::with_capacity(raw_fields.len());
+            for (name, val_ast) in raw_fields {
+                if !seen_fields.insert(name.clone()) {
+                    return Err((
+                        format!("Duplicate field `{}` in record field constraint", name),
+                        val_ast.span,
+                    ));
+                }
+                fields.push((name, TypeExpr::try_from_ast(val_ast)?));
             }
-            other => {
-                let parsed = parse_trait_constraints(Spanned::new(other, span))?;
-                traits.extend(parsed);
-                Ok(())
-            }
+            has_fields.push(HasFieldsConstraint { var, fields, span });
+            Ok(())
+        } else {
+            let parsed = parse_trait_constraints(node)?;
+            traits.extend(parsed);
+            Ok(())
         }
     }
 
+    let ast = AST::peel_groups(ast);
     let mut traits = Vec::new();
     let mut has_fields = Vec::new();
-    match ast.item {
-        AST::Sugar(Sugar::Group(inner)) => return parse_type_constraints(*inner),
-        AST::Base(Base::Tuple(elems)) => {
-            if elems.is_empty() {
-                return Err((
-                    "Expected at least one constraint before `=>`".into(),
-                    ast.span,
-                ));
-            }
-            for elem in elems {
-                parse_one(elem, &mut traits, &mut has_fields)?;
-            }
+    if matches!(ast.item, AST::Base(Base::Tuple(_))) {
+        let elems = match ast.item.into_parts() {
+            AstParts::Base(Base::Tuple(elems)) => elems,
+            _ => unreachable!(),
+        };
+        if elems.is_empty() {
+            return Err((
+                "Expected at least one constraint before `=>`".into(),
+                ast.span,
+            ));
         }
-        other => parse_one(Spanned::new(other, ast.span), &mut traits, &mut has_fields)?,
+        for elem in elems {
+            parse_one(elem, &mut traits, &mut has_fields)?;
+        }
+    } else {
+        parse_one(ast, &mut traits, &mut has_fields)?;
     }
     Ok((traits, has_fields))
 }
 
 fn parse_effect_list(ast: Spanned<AST>) -> Result<TypeEffectRow, (String, Span)> {
-    match ast.item {
-        AST::Sugar(Sugar::Group(inner)) => parse_effect_list(*inner),
-        AST::Sugar(Sugar::EffectRow(row)) => Ok(row),
+    let ast = AST::peel_groups(ast);
+    match ast.item.into_parts() {
+        AstParts::Sugar(Sugar::EffectRow(row)) => Ok(row),
         _ => Err((
             "Expected a `can` effect clause (e.g. `can ()`, `can Condition`, `can Ask`, or `can (Ask, ..e)`)"
                 .into(),
@@ -1362,6 +2296,77 @@ fn parse_effect_list(ast: Spanned<AST>) -> Result<TypeEffectRow, (String, Span)>
 pub enum CST {
     Base(Base<Spanned<CST>, SharedSymbol>),
     Lambda(Lambda<Spanned<CST>>),
+}
+
+/// Owned decomposition of [`CST`] so callers can move out by value while [`CST`]
+/// implements iterative [`Drop`].
+#[derive(Debug)]
+pub enum CstParts {
+    Base(Base<Spanned<CST>, SharedSymbol>),
+    Lambda(Lambda<Spanned<CST>>),
+}
+
+impl CST {
+    #[inline]
+    pub fn into_parts(mut self) -> CstParts {
+        match &mut self {
+            CST::Base(b) => CstParts::Base(core::mem::replace(b, Base::Wildcard)),
+            CST::Lambda(l) => {
+                let empty_span = l.arg.span.clone();
+                let dummy = Lambda::new(
+                    Spanned::new(Pattern::Wildcard, empty_span.clone()),
+                    Spanned::new(CST::Base(Base::Wildcard), empty_span),
+                );
+                CstParts::Lambda(core::mem::replace(l, dummy))
+            }
+        }
+    }
+
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        matches!(
+            self,
+            CST::Base(
+                Base::Wildcard
+                    | Base::Symbol(_)
+                    | Base::Label(_, _)
+                    | Base::Lit(_)
+                    | Base::Use(_)
+                    | Base::Pub(_)
+                    | Base::Effect(_, _)
+                    | Base::EffectAlias(_, _)
+                    | Base::Builtin(_)
+                    | Base::Trait(_)
+            )
+        )
+    }
+
+    fn drain_children(&mut self, stack: &mut Vec<CST>) {
+        match self {
+            CST::Base(b) => drain_base_children(b, stack),
+            CST::Lambda(l) => {
+                let body = core::mem::replace(&mut l.body.item, CST::Base(Base::Wildcard));
+                if !body.is_drop_leaf() {
+                    stack.push(body);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CST {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack: Vec<CST> = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut cur) = stack.pop() {
+            if !cur.is_drop_leaf() {
+                cur.drain_children(&mut stack);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1457,6 +2462,165 @@ pub enum SST {
     ScopedHandle(Box<ScopedHandle<Spanned<SST>>>),
     ScopedRestart(Box<ScopedRestart<Spanned<SST>>>),
     ScopedDefer(Box<ScopedLambda<Spanned<SST>>>),
+}
+
+/// Owned decomposition of [`SST`] so callers can move out by value while [`SST`]
+/// implements iterative [`Drop`].
+#[derive(Debug)]
+pub enum SstParts {
+    Base(Base<Spanned<SST>, UniqueSymbol>),
+    ScopedLambda(Box<ScopedLambda<Spanned<SST>>>),
+    ScopedModule(Box<ScopedModule<Spanned<SST>>>),
+    ScopedHandle(Box<ScopedHandle<Spanned<SST>>>),
+    ScopedRestart(Box<ScopedRestart<Spanned<SST>>>),
+    ScopedDefer(Box<ScopedLambda<Spanned<SST>>>),
+}
+
+impl SST {
+    #[inline]
+    pub fn into_parts(mut self) -> SstParts {
+        match &mut self {
+            SST::Base(b) => SstParts::Base(core::mem::replace(b, Base::Wildcard)),
+            SST::ScopedLambda(sl) => {
+                let empty_span = sl.arg.span.clone();
+                let dummy = Box::new(ScopedLambda::new(
+                    Spanned::new(Pattern::Wildcard, empty_span.clone()),
+                    Spanned::new(SST::Base(Base::Wildcard), empty_span),
+                    Scope::new(),
+                ));
+                SstParts::ScopedLambda(core::mem::replace(sl, dummy))
+            }
+            SST::ScopedModule(sm) => {
+                let empty_span = sm.body.span.clone();
+                let dummy = Box::new(ScopedModule {
+                    body: Box::new(Spanned::new(SST::Base(Base::Wildcard), empty_span)),
+                    scope: Scope::new(),
+                    exports: Vec::new(),
+                    type_exports: None,
+                });
+                SstParts::ScopedModule(core::mem::replace(sm, dummy))
+            }
+            SST::ScopedHandle(sh) => {
+                let empty_span = sh.body.span.clone();
+                let dummy = Box::new(ScopedHandle {
+                    body: Box::new(Spanned::new(SST::Base(Base::Wildcard), empty_span)),
+                    body_scope: Scope::new(),
+                    arms: Vec::new(),
+                    dispatch_scope: Scope::new(),
+                    raised_eff_sym: sh.raised_eff_sym,
+                    payload_sym: sh.payload_sym,
+                    cap_sym: None,
+                    decline_sym: sh.decline_sym,
+                });
+                SstParts::ScopedHandle(core::mem::replace(sh, dummy))
+            }
+            SST::ScopedRestart(sr) => {
+                let empty_span = sr.body.span.clone();
+                let dummy = Box::new(ScopedRestart {
+                    body: Box::new(Spanned::new(SST::Base(Base::Wildcard), empty_span)),
+                    body_scope: Scope::new(),
+                    arms: Vec::new(),
+                    dispatch_scope: Scope::new(),
+                    name_sym: sr.name_sym,
+                    arg_sym: sr.arg_sym,
+                });
+                SstParts::ScopedRestart(core::mem::replace(sr, dummy))
+            }
+            SST::ScopedDefer(sd) => {
+                let empty_span = sd.arg.span.clone();
+                let dummy = Box::new(ScopedLambda::new(
+                    Spanned::new(Pattern::Wildcard, empty_span.clone()),
+                    Spanned::new(SST::Base(Base::Wildcard), empty_span),
+                    Scope::new(),
+                ));
+                SstParts::ScopedDefer(core::mem::replace(sd, dummy))
+            }
+        }
+    }
+
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        matches!(
+            self,
+            SST::Base(
+                Base::Wildcard
+                    | Base::Symbol(_)
+                    | Base::Label(_, _)
+                    | Base::Lit(_)
+                    | Base::Use(_)
+                    | Base::Pub(_)
+                    | Base::Effect(_, _)
+                    | Base::EffectAlias(_, _)
+                    | Base::Builtin(_)
+                    | Base::Trait(_)
+            )
+        )
+    }
+
+    fn drain_children(&mut self, stack: &mut Vec<SST>) {
+        match self {
+            SST::Base(b) => drain_base_children(b, stack),
+            SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+                let body = core::mem::replace(&mut sl.body.item, SST::Base(Base::Wildcard));
+                if !body.is_drop_leaf() {
+                    stack.push(body);
+                }
+            }
+            SST::ScopedModule(sm) => {
+                let body = core::mem::replace(&mut sm.body.item, SST::Base(Base::Wildcard));
+                if !body.is_drop_leaf() {
+                    stack.push(body);
+                }
+            }
+            SST::ScopedHandle(sh) => {
+                let body = core::mem::replace(&mut sh.body.item, SST::Base(Base::Wildcard));
+                if !body.is_drop_leaf() {
+                    stack.push(body);
+                }
+                for arm in core::mem::take(&mut sh.arms) {
+                    if let HandleArmMatch::Effect(e) = arm.matcher {
+                        if !e.item.is_drop_leaf() {
+                            stack.push(e.item);
+                        }
+                    }
+                    if let Some(g) = arm.guard {
+                        if !g.item.is_drop_leaf() {
+                            stack.push(g.item);
+                        }
+                    }
+                    if !arm.body.item.is_drop_leaf() {
+                        stack.push(arm.body.item);
+                    }
+                }
+            }
+            SST::ScopedRestart(sr) => {
+                let body = core::mem::replace(&mut sr.body.item, SST::Base(Base::Wildcard));
+                if !body.is_drop_leaf() {
+                    stack.push(body);
+                }
+                for arm in core::mem::take(&mut sr.arms) {
+                    if !arm.body.item.is_drop_leaf() {
+                        stack.push(arm.body.item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SST {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack: Vec<SST> = Vec::new();
+        self.drain_children(&mut stack);
+        while let Some(mut cur) = stack.pop() {
+            if !cur.is_drop_leaf() {
+                cur.drain_children(&mut stack);
+            }
+        }
+    }
 }
 
 // Keep `SST` compact so deep compiler walks stay well within default thread

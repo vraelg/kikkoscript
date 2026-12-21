@@ -1557,17 +1557,23 @@ impl Parser {
                 &target_tokens[target_cur.idx].span,
             ));
         }
-        let (target_ast, impl_effect) = match target_ast.item {
-            AST::Base(Base::BinOp(BinOp::Div, left, rhs))
-                if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_))) =>
-            {
-                let eff_row = match rhs.item {
-                    AST::Sugar(Sugar::EffectRow(r)) => r,
-                    _ => unreachable!(),
-                };
-                (*left, Some(eff_row))
+        let (target_ast, impl_effect) = if matches!(
+            &target_ast.item,
+            AST::Base(Base::BinOp(BinOp::Div, _, rhs))
+                if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_)))
+        ) {
+            match target_ast.item.into_parts() {
+                crate::construct::tree::AstParts::Base(Base::BinOp(BinOp::Div, left, rhs)) => {
+                    let eff_row = match rhs.item.into_parts() {
+                        crate::construct::tree::AstParts::Sugar(Sugar::EffectRow(r)) => r,
+                        _ => unreachable!(),
+                    };
+                    (*left, Some(eff_row))
+                }
+                _ => unreachable!(),
             }
-            _ => (target_ast, None),
+        } else {
+            (target_ast, None)
         };
         let target = TypeExpr::try_from_ast(target_ast)
             .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;

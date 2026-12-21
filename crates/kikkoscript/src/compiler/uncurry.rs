@@ -71,7 +71,9 @@ pub(crate) fn uncurry_sst(sst: &mut Spanned<SST>) {
             }
             let placeholder = Spanned::new(SST::Base(Base::Wildcard), sl.body.span.clone());
             let inner_spanned = core::mem::replace(&mut *sl.body, placeholder);
-            let SST::ScopedLambda(inner) = inner_spanned.item else {
+            let crate::construct::tree::SstParts::ScopedLambda(inner) =
+                inner_spanned.item.into_parts()
+            else {
                 unreachable!()
             };
             // Merge inner locals into outer scope; drop any inner nonlocals

@@ -89,143 +89,146 @@ fn find_cap_ident_subrange(span: &Span, ident: &str) -> TextRange {
     find_ident_subrange(span, ident)
 }
 
-fn collect_used_symbols(node: &Spanned<SST>, used: &mut HashSet<UniqueSymbol>) {
-    match &node.item {
-        SST::Base(base) => match base {
-            Base::Symbol(sym) => {
-                used.insert(*sym);
-            }
-            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
-                for x in xs {
-                    collect_used_symbols(x, used);
-                }
-            }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                for (_, v) in fs {
-                    collect_used_symbols(v, used);
-                }
-            }
-            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                collect_used_symbols(b, used);
-                for (_, v) in fs {
-                    collect_used_symbols(v, used);
-                }
-            }
-            Base::Assign(_, rhs)
-            | Base::DeclareMut(_, rhs)
-            | Base::MutAssign(_, rhs)
-            | Base::Field(rhs, _)
-            | Base::UnaryOp(_, rhs)
-            | Base::Module(rhs, _)
-            | Base::Raise(rhs)
-            | Base::Warn(rhs)
-            | Base::Defer(rhs)
-            | Base::TypeAscribe(rhs, _) => {
-                collect_used_symbols(rhs, used);
-            }
-            Base::TypeUse(tu) => {
-                collect_used_symbols(&tu.0, used);
-            }
-            Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_used_symbols(l, used);
-                collect_used_symbols(r, used);
-            }
-            Base::If(c, t, e) => {
-                collect_used_symbols(c, used);
-                collect_used_symbols(t, used);
-                collect_used_symbols(e, used);
-            }
-            Base::Match(s, arms) => {
-                collect_used_symbols(s, used);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        collect_used_symbols(g, used);
-                    }
-                    collect_used_symbols(&arm.body, used);
-                }
-            }
-            Base::Handle { body, arms, .. } => {
-                collect_used_symbols(body, used);
-                for arm in arms {
-                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &arm.kind {
-                        collect_used_symbols(eff, used);
-                    }
-                    if let Some(g) = &arm.guard {
-                        collect_used_symbols(g, used);
-                    }
-                    collect_used_symbols(&arm.body, used);
-                }
-            }
-            Base::Restart { body, arms } => {
-                collect_used_symbols(body, used);
-                for arm in arms {
-                    collect_used_symbols(&arm.body, used);
-                }
-            }
-            Base::TypeDecl(td) => match &td.body {
-                TypeDeclBody::Contract { predicate, .. } => {
-                    collect_used_symbols(predicate, used);
-                }
-                TypeDeclBody::Record {
-                    contract: Some(c), ..
-                } => {
-                    collect_used_symbols(&c.predicate, used);
-                }
-                _ => {}
-            },
-            Base::Impl(imp) => {
-                for (_, _, body) in &imp.methods {
-                    collect_used_symbols(body, used);
-                }
-            }
-            Base::Wildcard
-            | Base::Label(_, _)
-            | Base::Lit(_)
-            | Base::Effect(_, _)
-            | Base::EffectAlias(_, _)
-            | Base::Builtin(_)
-            | Base::Trait(_)
-            | Base::Use(_)
-            | Base::Pub(_) => {}
-        },
-        SST::ScopedLambda(sl) => {
-            collect_used_symbols(&sl.body, used);
-        }
-        SST::ScopedModule(sm) => {
-            for (exp_name, sym) in &sm.exports {
-                if !exp_name.ends_with("#mh") {
+fn collect_used_symbols(root: &Spanned<SST>, used: &mut HashSet<UniqueSymbol>) {
+    let mut stack: Vec<&Spanned<SST>> = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.item {
+            SST::Base(base) => match base {
+                Base::Symbol(sym) => {
                     used.insert(*sym);
                 }
-            }
-            collect_used_symbols(&sm.body, used);
-        }
-        SST::ScopedHandle(sh) => {
-            collect_used_symbols(&sh.body, used);
-            for arm in &sh.arms {
-                if let HandleArmMatch::Effect(eff) = &arm.matcher {
-                    collect_used_symbols(eff, used);
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs.iter().rev() {
+                        stack.push(x);
+                    }
                 }
-                if let Some(g) = &arm.guard {
-                    collect_used_symbols(g, used);
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs.iter().rev() {
+                        stack.push(v);
+                    }
                 }
-                collect_used_symbols(&arm.body, used);
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    for (_, v) in fs.iter().rev() {
+                        stack.push(v);
+                    }
+                    stack.push(b);
+                }
+                Base::Assign(_, rhs)
+                | Base::DeclareMut(_, rhs)
+                | Base::MutAssign(_, rhs)
+                | Base::Field(rhs, _)
+                | Base::UnaryOp(_, rhs)
+                | Base::Module(rhs, _)
+                | Base::Raise(rhs)
+                | Base::Warn(rhs)
+                | Base::Defer(rhs)
+                | Base::TypeAscribe(rhs, _) => {
+                    stack.push(rhs);
+                }
+                Base::TypeUse(tu) => {
+                    stack.push(&tu.0);
+                }
+                Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                    stack.push(r);
+                    stack.push(l);
+                }
+                Base::If(c, t, e) => {
+                    stack.push(e);
+                    stack.push(t);
+                    stack.push(c);
+                }
+                Base::Match(s, arms) => {
+                    for arm in arms.iter().rev() {
+                        stack.push(&arm.body);
+                        if let Some(g) = &arm.guard {
+                            stack.push(g);
+                        }
+                    }
+                    stack.push(s);
+                }
+                Base::Handle { body, arms, .. } => {
+                    for arm in arms.iter().rev() {
+                        stack.push(&arm.body);
+                        if let Some(g) = &arm.guard {
+                            stack.push(g);
+                        }
+                        if let crate::construct::tree::HandleArmKind::Effect(eff) = &arm.kind {
+                            stack.push(eff);
+                        }
+                    }
+                    stack.push(body);
+                }
+                Base::Restart { body, arms } => {
+                    for arm in arms.iter().rev() {
+                        stack.push(&arm.body);
+                    }
+                    stack.push(body);
+                }
+                Base::TypeDecl(td) => match &td.body {
+                    TypeDeclBody::Contract { predicate, .. } => {
+                        stack.push(predicate);
+                    }
+                    TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        stack.push(&c.predicate);
+                    }
+                    _ => {}
+                },
+                Base::Impl(imp) => {
+                    for (_, _, body) in imp.methods.iter().rev() {
+                        stack.push(body);
+                    }
+                }
+                Base::Wildcard
+                | Base::Label(_, _)
+                | Base::Lit(_)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Builtin(_)
+                | Base::Trait(_)
+                | Base::Use(_)
+                | Base::Pub(_) => {}
+            },
+            SST::ScopedLambda(sl) => {
+                stack.push(&sl.body);
             }
-        }
-        SST::ScopedRestart(sr) => {
-            collect_used_symbols(&sr.body, used);
-            for arm in &sr.arms {
-                collect_used_symbols(&arm.body, used);
+            SST::ScopedModule(sm) => {
+                for (exp_name, sym) in &sm.exports {
+                    if !exp_name.ends_with("#mh") {
+                        used.insert(*sym);
+                    }
+                }
+                stack.push(&sm.body);
             }
-        }
-        SST::ScopedDefer(sd) => {
-            collect_used_symbols(&sd.body, used);
+            SST::ScopedHandle(sh) => {
+                for arm in sh.arms.iter().rev() {
+                    stack.push(&arm.body);
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                    if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                        stack.push(eff);
+                    }
+                }
+                stack.push(&sh.body);
+            }
+            SST::ScopedRestart(sr) => {
+                for arm in sr.arms.iter().rev() {
+                    stack.push(&arm.body);
+                }
+                stack.push(&sr.body);
+            }
+            SST::ScopedDefer(sd) => {
+                stack.push(&sd.body);
+            }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_pattern_candidates(
-    pat: &Spanned<Pattern<UniqueSymbol>>,
+    root: &Spanned<Pattern<UniqueSymbol>>,
     in_nominal_record_field: Option<&str>,
     skip_capitalized: bool,
     skip_names: Option<&HashSet<String>>,
@@ -233,133 +236,89 @@ fn record_pattern_candidates(
     names: &HashMap<UniqueSymbol, String>,
     out: &mut Vec<CandidateBinding>,
 ) {
-    match &pat.item {
-        Pattern::Symbol(sym) => {
-            if !source_filter(&pat.span) {
-                return;
+    let mut stack: Vec<(&Spanned<Pattern<UniqueSymbol>>, Option<&str>)> =
+        vec![(root, in_nominal_record_field)];
+    while let Some((pat, pun_field)) = stack.pop() {
+        match &pat.item {
+            Pattern::Symbol(sym) => {
+                if !source_filter(&pat.span) {
+                    continue;
+                }
+                let Some(name) = names.get(sym) else {
+                    continue;
+                };
+                if should_skip_lint_name(name) {
+                    continue;
+                }
+                if skip_capitalized && name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    continue;
+                }
+                if skip_names.is_some_and(|s| s.contains(name)) {
+                    continue;
+                }
+                let is_record_punning = pun_field == Some(name.as_str());
+                out.push(CandidateBinding {
+                    sym: *sym,
+                    name: name.clone(),
+                    file: pat.span.source().path_display(),
+                    range: span_to_text_range(&pat.span),
+                    is_record_punning,
+                    is_module_level: false,
+                });
             }
-            let Some(name) = names.get(sym) else {
-                return;
-            };
-            if should_skip_lint_name(name) {
-                return;
+            Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+                stack.push((inner, None));
             }
-            if skip_capitalized && name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                return;
-            }
-            if skip_names.is_some_and(|s| s.contains(name)) {
-                return;
-            }
-            let is_record_punning = in_nominal_record_field == Some(name.as_str());
-            out.push(CandidateBinding {
-                sym: *sym,
-                name: name.clone(),
-                file: pat.span.source().path_display(),
-                range: span_to_text_range(&pat.span),
-                is_record_punning,
-                is_module_level: false,
-            });
-        }
-        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
-            record_pattern_candidates(
-                inner,
-                None,
-                skip_capitalized,
-                skip_names,
-                source_filter,
-                names,
-                out,
-            );
-        }
-        Pattern::As(alias, inner) => {
-            if source_filter(&alias.span) {
-                if let Some(name) = names.get(&alias.item) {
-                    if !should_skip_lint_name(name)
-                        && !(skip_capitalized
-                            && name.chars().next().is_some_and(|c| c.is_uppercase()))
-                        && !skip_names.is_some_and(|s| s.contains(name))
-                    {
-                        out.push(CandidateBinding {
-                            sym: alias.item,
-                            name: name.clone(),
-                            file: alias.span.source().path_display(),
-                            range: span_to_text_range(&alias.span),
-                            is_record_punning: false,
-                            is_module_level: false,
-                        });
+            Pattern::As(alias, inner) => {
+                if source_filter(&alias.span) {
+                    if let Some(name) = names.get(&alias.item) {
+                        if !should_skip_lint_name(name)
+                            && !(skip_capitalized
+                                && name.chars().next().is_some_and(|c| c.is_uppercase()))
+                            && !skip_names.is_some_and(|s| s.contains(name))
+                        {
+                            out.push(CandidateBinding {
+                                sym: alias.item,
+                                name: name.clone(),
+                                file: alias.span.source().path_display(),
+                                range: span_to_text_range(&alias.span),
+                                is_record_punning: false,
+                                is_module_level: false,
+                            });
+                        }
                     }
                 }
+                stack.push((inner, None));
             }
-            record_pattern_candidates(
-                inner,
-                None,
-                skip_capitalized,
-                skip_names,
-                source_filter,
-                names,
-                out,
-            );
+            Pattern::Tuple(items) => {
+                for item in items.iter().rev() {
+                    stack.push((item, None));
+                }
+            }
+            Pattern::List { head, rest } => {
+                if let Some(r) = rest {
+                    stack.push((r, None));
+                }
+                for item in head.iter().rev() {
+                    stack.push((item, None));
+                }
+            }
+            Pattern::Record {
+                name: rec_name,
+                fields,
+                ..
+            } => {
+                for (fname, fpat) in fields.iter().rev() {
+                    let pf = if rec_name.is_some() {
+                        Some(fname.as_str())
+                    } else {
+                        None
+                    };
+                    stack.push((fpat, pf));
+                }
+            }
+            Pattern::Wildcard | Pattern::Lit(_) => {}
         }
-        Pattern::Tuple(items) => {
-            for item in items {
-                record_pattern_candidates(
-                    item,
-                    None,
-                    skip_capitalized,
-                    skip_names,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-        }
-        Pattern::List { head, rest } => {
-            for item in head {
-                record_pattern_candidates(
-                    item,
-                    None,
-                    skip_capitalized,
-                    skip_names,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-            if let Some(r) = rest {
-                record_pattern_candidates(
-                    r,
-                    None,
-                    skip_capitalized,
-                    skip_names,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-        }
-        Pattern::Record {
-            name: rec_name,
-            fields,
-            ..
-        } => {
-            for (fname, fpat) in fields {
-                let pun_field = if rec_name.is_some() {
-                    Some(fname.as_str())
-                } else {
-                    None
-                };
-                record_pattern_candidates(
-                    fpat,
-                    pun_field,
-                    skip_capitalized,
-                    skip_names,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-        }
-        Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
 
@@ -376,9 +335,9 @@ fn is_wildcard_use_pattern(pat: &Spanned<Pattern<UniqueSymbol>>, stmt_span: &Spa
 
 #[allow(clippy::too_many_arguments)]
 fn collect_candidate_bindings(
-    node: &Spanned<SST>,
-    scope_mode: LintScope,
-    is_root_block: bool,
+    root: &Spanned<SST>,
+    root_scope_mode: LintScope,
+    root_is_root_block: bool,
     doc_pub_locals: &HashSet<String>,
     use_import_syms: &HashSet<UniqueSymbol>,
     pub_use_import_syms: &HashSet<UniqueSymbol>,
@@ -386,52 +345,30 @@ fn collect_candidate_bindings(
     names: &HashMap<UniqueSymbol, String>,
     out: &mut Vec<CandidateBinding>,
 ) {
-    match &node.item {
-        SST::Base(base) => match base {
-            Base::Block(stmts) => {
-                let is_use_block = stmts.len() == 2
-                    && matches!(stmts[1].item, SST::Base(Base::TypeUse(_)));
-                let child_scope = if is_root_block || is_use_block {
-                    scope_mode
-                } else {
-                    LintScope::Local
-                };
-                for stmt in stmts {
-                    collect_candidate_bindings(
-                        stmt,
-                        child_scope,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-            }
-            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
-                // Walk RHS first (scoped modules establish their own top-level scope).
-                collect_candidate_bindings(
-                    rhs,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
+    enum CandWork<'a> {
+        Node(&'a Spanned<SST>, LintScope, bool),
+        AssignPat(&'a Spanned<Pattern<UniqueSymbol>>, &'a Span, LintScope),
+        Pat(&'a Spanned<Pattern<UniqueSymbol>>),
+    }
 
+    let mut stack: Vec<CandWork<'_>> = vec![CandWork::Node(
+        root,
+        root_scope_mode,
+        root_is_root_block,
+    )];
+    while let Some(item) = stack.pop() {
+        match item {
+            CandWork::Pat(pat) => {
+                record_pattern_candidates(pat, None, false, None, source_filter, names, out);
+            }
+            CandWork::AssignPat(pat, stmt_span, scope_mode) => {
                 if pattern_intersects_sym_set(&pat.item, pub_use_import_syms) {
-                    return;
+                    continue;
                 }
                 let is_use = pattern_intersects_sym_set(&pat.item, use_import_syms);
-                if is_use && is_wildcard_use_pattern(pat, &node.span) {
-                    return;
+                if is_use && is_wildcard_use_pattern(pat, stmt_span) {
+                    continue;
                 }
-
                 match scope_mode {
                     LintScope::TopScript | LintScope::OpenModBody => {}
                     LintScope::TopPubModule => {
@@ -477,637 +414,341 @@ fn collect_candidate_bindings(
                     }
                 }
             }
-            Base::MutAssign(_, rhs)
-            | Base::Field(rhs, _)
-            | Base::UnaryOp(_, rhs)
-            | Base::Module(rhs, _)
-            | Base::Raise(rhs)
-            | Base::Warn(rhs)
-            | Base::Defer(rhs)
-            | Base::TypeAscribe(rhs, _) => {
-                collect_candidate_bindings(
-                    rhs,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-            Base::Tuple(xs) | Base::List(xs) => {
-                for x in xs {
-                    collect_candidate_bindings(
-                        x,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-            }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                for (_, v) in fs {
-                    collect_candidate_bindings(
-                        v,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-            }
-            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                collect_candidate_bindings(
-                    b,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                for (_, v) in fs {
-                    collect_candidate_bindings(
-                        v,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-            }
-            Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_candidate_bindings(
-                    l,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                collect_candidate_bindings(
-                    r,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-            Base::If(c, t, e) => {
-                collect_candidate_bindings(
-                    c,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                collect_candidate_bindings(
-                    t,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                collect_candidate_bindings(
-                    e,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-            Base::Match(s, arms) => {
-                collect_candidate_bindings(
-                    s,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                for arm in arms {
-                    record_pattern_candidates(
-                        &arm.pattern,
-                        None,
-                        false,
-                        None,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                    if let Some(g) = &arm.guard {
-                        collect_candidate_bindings(
-                            g,
-                            LintScope::Local,
-                            false,
-                            doc_pub_locals,
-                            use_import_syms,
-                            pub_use_import_syms,
-                            source_filter,
-                            names,
-                            out,
-                        );
+            CandWork::Node(node, scope_mode, is_root_block) => match &node.item {
+                SST::Base(base) => match base {
+                    Base::Block(stmts) => {
+                        let is_use_block = stmts.len() == 2
+                            && matches!(stmts[1].item, SST::Base(Base::TypeUse(_)));
+                        let child_scope = if is_root_block || is_use_block {
+                            scope_mode
+                        } else {
+                            LintScope::Local
+                        };
+                        for stmt in stmts.iter().rev() {
+                            stack.push(CandWork::Node(stmt, child_scope, false));
+                        }
                     }
-                    collect_candidate_bindings(
-                        &arm.body,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-            }
-            Base::Handle { body, arms, .. } => {
-                collect_candidate_bindings(
-                    body,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                for arm in arms {
-                    record_pattern_candidates(
-                        &arm.pattern,
-                        None,
-                        false,
-                        None,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                    if let Some(g) = &arm.guard {
-                        collect_candidate_bindings(
-                            g,
-                            LintScope::Local,
-                            false,
-                            doc_pub_locals,
-                            use_import_syms,
-                            pub_use_import_syms,
-                            source_filter,
-                            names,
-                            out,
-                        );
+                    Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                        // Walk RHS first (scoped modules establish their own top-level scope).
+                        stack.push(CandWork::AssignPat(pat, &node.span, scope_mode));
+                        stack.push(CandWork::Node(rhs, LintScope::Local, false));
                     }
-                    collect_candidate_bindings(
-                        &arm.body,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
+                    Base::MutAssign(_, rhs)
+                    | Base::Field(rhs, _)
+                    | Base::UnaryOp(_, rhs)
+                    | Base::Module(rhs, _)
+                    | Base::Raise(rhs)
+                    | Base::Warn(rhs)
+                    | Base::Defer(rhs)
+                    | Base::TypeAscribe(rhs, _) => {
+                        stack.push(CandWork::Node(rhs, LintScope::Local, false));
+                    }
+                    Base::Tuple(xs) | Base::List(xs) => {
+                        for x in xs.iter().rev() {
+                            stack.push(CandWork::Node(x, LintScope::Local, false));
+                        }
+                    }
+                    Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                        for (_, v) in fs.iter().rev() {
+                            stack.push(CandWork::Node(v, LintScope::Local, false));
+                        }
+                    }
+                    Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                        for (_, v) in fs.iter().rev() {
+                            stack.push(CandWork::Node(v, LintScope::Local, false));
+                        }
+                        stack.push(CandWork::Node(b, LintScope::Local, false));
+                    }
+                    Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                        stack.push(CandWork::Node(r, LintScope::Local, false));
+                        stack.push(CandWork::Node(l, LintScope::Local, false));
+                    }
+                    Base::If(c, t, e) => {
+                        stack.push(CandWork::Node(e, LintScope::Local, false));
+                        stack.push(CandWork::Node(t, LintScope::Local, false));
+                        stack.push(CandWork::Node(c, LintScope::Local, false));
+                    }
+                    Base::Match(s, arms) => {
+                        for arm in arms.iter().rev() {
+                            stack.push(CandWork::Node(&arm.body, LintScope::Local, false));
+                            if let Some(g) = &arm.guard {
+                                stack.push(CandWork::Node(g, LintScope::Local, false));
+                            }
+                            stack.push(CandWork::Pat(&arm.pattern));
+                        }
+                        stack.push(CandWork::Node(s, LintScope::Local, false));
+                    }
+                    Base::Handle { body, arms, .. } => {
+                        for arm in arms.iter().rev() {
+                            stack.push(CandWork::Node(&arm.body, LintScope::Local, false));
+                            if let Some(g) = &arm.guard {
+                                stack.push(CandWork::Node(g, LintScope::Local, false));
+                            }
+                            stack.push(CandWork::Pat(&arm.pattern));
+                        }
+                        stack.push(CandWork::Node(body, LintScope::Local, false));
+                    }
+                    Base::Restart { body, arms } => {
+                        for arm in arms.iter().rev() {
+                            stack.push(CandWork::Node(&arm.body, LintScope::Local, false));
+                            stack.push(CandWork::Pat(&arm.pattern));
+                        }
+                        stack.push(CandWork::Node(body, LintScope::Local, false));
+                    }
+                    Base::TypeDecl(td) => match &td.body {
+                        TypeDeclBody::Contract { predicate, .. } => {
+                            stack.push(CandWork::Node(predicate, LintScope::Local, false));
+                        }
+                        TypeDeclBody::Record {
+                            contract: Some(c), ..
+                        } => {
+                            stack.push(CandWork::Node(&c.predicate, LintScope::Local, false));
+                        }
+                        _ => {}
+                    },
+                    Base::Impl(imp) => {
+                        for (_, _, body) in imp.methods.iter().rev() {
+                            stack.push(CandWork::Node(body, LintScope::Local, false));
+                        }
+                    }
+                    Base::Wildcard
+                    | Base::Symbol(_)
+                    | Base::Label(_, _)
+                    | Base::Lit(_)
+                    | Base::Effect(_, _)
+                    | Base::EffectAlias(_, _)
+                    | Base::Builtin(_)
+                    | Base::Trait(_)
+                    | Base::Use(_)
+                    | Base::Pub(_)
+                    | Base::TypeUse(_) => {}
+                },
+                SST::ScopedLambda(sl) => {
+                    stack.push(CandWork::Node(&sl.body, LintScope::Local, false));
+                    stack.push(CandWork::Pat(&sl.arg));
                 }
-            }
-            Base::Restart { body, arms } => {
-                collect_candidate_bindings(
-                    body,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-                for arm in arms {
-                    record_pattern_candidates(
-                        &arm.pattern,
-                        None,
-                        false,
-                        None,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                    collect_candidate_bindings(
-                        &arm.body,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
+                SST::ScopedModule(sm) => {
+                    let mod_scope = if sm.type_exports.is_some() {
+                        LintScope::PubModBody
+                    } else {
+                        LintScope::OpenModBody
+                    };
+                    stack.push(CandWork::Node(&sm.body, mod_scope, true));
                 }
-            }
-            Base::TypeDecl(td) => match &td.body {
-                TypeDeclBody::Contract { predicate, .. } => {
-                    collect_candidate_bindings(
-                        predicate,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
+                SST::ScopedHandle(sh) => {
+                    if let Some(cap_sym) = sh.cap_sym {
+                        if source_filter(&node.span) {
+                            if let Some(cap_name) = names.get(&cap_sym) {
+                                if !should_skip_lint_name(cap_name) {
+                                    out.push(CandidateBinding {
+                                        sym: cap_sym,
+                                        name: cap_name.clone(),
+                                        file: node.span.source().path_display(),
+                                        range: find_cap_ident_subrange(&node.span, cap_name),
+                                        is_record_punning: false,
+                                        is_module_level: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    for arm in sh.arms.iter().rev() {
+                        stack.push(CandWork::Node(&arm.body, LintScope::Local, false));
+                        if let Some(g) = &arm.guard {
+                            stack.push(CandWork::Node(g, LintScope::Local, false));
+                        }
+                        stack.push(CandWork::Pat(&arm.pattern));
+                        if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                            stack.push(CandWork::Node(eff, LintScope::Local, false));
+                        }
+                    }
+                    stack.push(CandWork::Node(&sh.body, LintScope::Local, false));
                 }
-                TypeDeclBody::Record {
-                    contract: Some(c), ..
-                } => {
-                    collect_candidate_bindings(
-                        &c.predicate,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
+                SST::ScopedRestart(sr) => {
+                    for arm in sr.arms.iter().rev() {
+                        stack.push(CandWork::Node(&arm.body, LintScope::Local, false));
+                        stack.push(CandWork::Pat(&arm.pattern));
+                    }
+                    stack.push(CandWork::Node(&sr.body, LintScope::Local, false));
+                }
+                SST::ScopedDefer(sd) => {
+                    stack.push(CandWork::Node(&sd.body, LintScope::Local, false));
+                }
+            },
+        }
+    }
+}
+
+fn collect_direct_defer_spans<'a>(root: &'a Spanned<SST>, out: &mut Vec<&'a Span>) {
+    let mut stack: Vec<&'a Spanned<SST>> = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.item {
+            SST::ScopedDefer(_) => out.push(&node.span),
+            SST::ScopedLambda(_)
+            | SST::ScopedModule(_)
+            | SST::ScopedHandle(_)
+            | SST::ScopedRestart(_) => {}
+            SST::Base(base) => match base {
+                Base::Defer(_) => out.push(&node.span),
+                Base::Block(_) => {}
+                Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs.iter().rev() {
+                        stack.push(x);
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs.iter().rev() {
+                        stack.push(v);
+                    }
+                }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    for (_, v) in fs.iter().rev() {
+                        stack.push(v);
+                    }
+                    stack.push(b);
+                }
+                Base::Assign(_, e)
+                | Base::DeclareMut(_, e)
+                | Base::MutAssign(_, e)
+                | Base::Field(e, _)
+                | Base::UnaryOp(_, e)
+                | Base::Module(e, _)
+                | Base::Raise(e)
+                | Base::Warn(e)
+                | Base::TypeAscribe(e, _) => stack.push(e),
+                Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                    stack.push(r);
+                    stack.push(l);
+                }
+                Base::If(c, t, e) => {
+                    stack.push(e);
+                    stack.push(t);
+                    stack.push(c);
+                }
+                Base::Match(scrut, arms) => {
+                    for arm in arms.iter().rev() {
+                        stack.push(&arm.body);
+                        if let Some(g) = &arm.guard {
+                            stack.push(g);
+                        }
+                    }
+                    stack.push(scrut);
                 }
                 _ => {}
             },
-            Base::Impl(imp) => {
-                for (_, _, body) in &imp.methods {
-                    collect_candidate_bindings(
-                        body,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-            }
-            Base::Wildcard
-            | Base::Symbol(_)
-            | Base::Label(_, _)
-            | Base::Lit(_)
-            | Base::Effect(_, _)
-            | Base::EffectAlias(_, _)
-            | Base::Builtin(_)
-            | Base::Trait(_)
-            | Base::Use(_)
-            | Base::Pub(_)
-            | Base::TypeUse(_) => {}
-        },
-        SST::ScopedLambda(sl) => {
-            record_pattern_candidates(&sl.arg, None, false, None, source_filter, names, out);
-            collect_candidate_bindings(
-                &sl.body,
-                LintScope::Local,
-                false,
-                doc_pub_locals,
-                use_import_syms,
-                pub_use_import_syms,
-                source_filter,
-                names,
-                out,
-            );
-        }
-        SST::ScopedModule(sm) => {
-            let mod_scope = if sm.type_exports.is_some() {
-                LintScope::PubModBody
-            } else {
-                LintScope::OpenModBody
-            };
-            collect_candidate_bindings(
-                &sm.body,
-                mod_scope,
-                true,
-                doc_pub_locals,
-                use_import_syms,
-                pub_use_import_syms,
-                source_filter,
-                names,
-                out,
-            );
-        }
-        SST::ScopedHandle(sh) => {
-            if let Some(cap_sym) = sh.cap_sym {
-                if source_filter(&node.span) {
-                    if let Some(cap_name) = names.get(&cap_sym) {
-                        if !should_skip_lint_name(cap_name) {
-                            out.push(CandidateBinding {
-                                sym: cap_sym,
-                                name: cap_name.clone(),
-                                file: node.span.source().path_display(),
-                                range: find_cap_ident_subrange(&node.span, cap_name),
-                                is_record_punning: false,
-                                is_module_level: false,
-                            });
-                        }
-                    }
-                }
-            }
-            collect_candidate_bindings(
-                &sh.body,
-                LintScope::Local,
-                false,
-                doc_pub_locals,
-                use_import_syms,
-                pub_use_import_syms,
-                source_filter,
-                names,
-                out,
-            );
-            for arm in &sh.arms {
-                if let HandleArmMatch::Effect(eff) = &arm.matcher {
-                    collect_candidate_bindings(
-                        eff,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-                record_pattern_candidates(
-                    &arm.pattern,
-                    None,
-                    false,
-                    None,
-                    source_filter,
-                    names,
-                    out,
-                );
-                if let Some(g) = &arm.guard {
-                    collect_candidate_bindings(
-                        g,
-                        LintScope::Local,
-                        false,
-                        doc_pub_locals,
-                        use_import_syms,
-                        pub_use_import_syms,
-                        source_filter,
-                        names,
-                        out,
-                    );
-                }
-                collect_candidate_bindings(
-                    &arm.body,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-        }
-        SST::ScopedRestart(sr) => {
-            collect_candidate_bindings(
-                &sr.body,
-                LintScope::Local,
-                false,
-                doc_pub_locals,
-                use_import_syms,
-                pub_use_import_syms,
-                source_filter,
-                names,
-                out,
-            );
-            for arm in &sr.arms {
-                record_pattern_candidates(
-                    &arm.pattern,
-                    None,
-                    false,
-                    None,
-                    source_filter,
-                    names,
-                    out,
-                );
-                collect_candidate_bindings(
-                    &arm.body,
-                    LintScope::Local,
-                    false,
-                    doc_pub_locals,
-                    use_import_syms,
-                    pub_use_import_syms,
-                    source_filter,
-                    names,
-                    out,
-                );
-            }
-        }
-        SST::ScopedDefer(sd) => {
-            collect_candidate_bindings(
-                &sd.body,
-                LintScope::Local,
-                false,
-                doc_pub_locals,
-                use_import_syms,
-                pub_use_import_syms,
-                source_filter,
-                names,
-                out,
-            );
         }
     }
 }
 
-fn collect_direct_defer_spans<'a>(node: &'a Spanned<SST>, out: &mut Vec<&'a Span>) {
-    match &node.item {
-        SST::ScopedDefer(_) => out.push(&node.span),
-        SST::ScopedLambda(_)
-        | SST::ScopedModule(_)
-        | SST::ScopedHandle(_)
-        | SST::ScopedRestart(_) => {}
-        SST::Base(base) => match base {
-            Base::Defer(_) => out.push(&node.span),
-            Base::Block(_) => {}
-            Base::Tuple(xs) | Base::List(xs) => {
-                for x in xs {
-                    collect_direct_defer_spans(x, out);
+fn call_callee_symbol(mut node: &SST) -> Option<UniqueSymbol> {
+    loop {
+        match node {
+            SST::Base(Base::Symbol(sym)) => return Some(*sym),
+            SST::Base(Base::Call(fun, _)) => node = &fun.item,
+            SST::Base(Base::TypeAscribe(inner, _)) => node = &inner.item,
+            _ => return None,
+        }
+    }
+}
+
+fn has_tail_self_call(root: &Spanned<SST>, self_sym: UniqueSymbol) -> bool {
+    let mut stack: Vec<&Spanned<SST>> = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.item {
+            SST::Base(Base::Call(_, _)) => {
+                if call_callee_symbol(&node.item) == Some(self_sym) {
+                    return true;
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                for (_, v) in fs {
-                    collect_direct_defer_spans(v, out);
+            SST::Base(Base::Block(stmts)) => {
+                if let Some(last) = stmts.last() {
+                    stack.push(last);
                 }
             }
-            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                collect_direct_defer_spans(b, out);
-                for (_, v) in fs {
-                    collect_direct_defer_spans(v, out);
+            SST::Base(Base::If(_, t, e)) => {
+                stack.push(e);
+                stack.push(t);
+            }
+            SST::Base(Base::Match(_, arms)) => {
+                for arm in arms.iter().rev() {
+                    stack.push(&arm.body);
                 }
             }
-            Base::Assign(_, e)
-            | Base::DeclareMut(_, e)
-            | Base::MutAssign(_, e)
-            | Base::Field(e, _)
-            | Base::UnaryOp(_, e)
-            | Base::Module(e, _)
-            | Base::Raise(e)
-            | Base::Warn(e)
-            | Base::TypeAscribe(e, _) => collect_direct_defer_spans(e, out),
-            Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_direct_defer_spans(l, out);
-                collect_direct_defer_spans(r, out);
-            }
-            Base::If(c, t, e) => {
-                collect_direct_defer_spans(c, out);
-                collect_direct_defer_spans(t, out);
-                collect_direct_defer_spans(e, out);
-            }
-            Base::Match(scrut, arms) => {
-                collect_direct_defer_spans(scrut, out);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        collect_direct_defer_spans(g, out);
-                    }
-                    collect_direct_defer_spans(&arm.body, out);
-                }
-            }
+            SST::Base(Base::TypeAscribe(inner, _)) => stack.push(inner),
             _ => {}
-        },
-    }
-}
-
-fn call_callee_symbol(node: &SST) -> Option<UniqueSymbol> {
-    match node {
-        SST::Base(Base::Symbol(sym)) => Some(*sym),
-        SST::Base(Base::Call(fun, _)) => call_callee_symbol(&fun.item),
-        SST::Base(Base::TypeAscribe(inner, _)) => call_callee_symbol(&inner.item),
-        _ => None,
-    }
-}
-
-fn has_tail_self_call(node: &Spanned<SST>, self_sym: UniqueSymbol) -> bool {
-    match &node.item {
-        SST::Base(Base::Call(_, _)) => call_callee_symbol(&node.item) == Some(self_sym),
-        SST::Base(Base::Block(stmts)) => stmts
-            .last()
-            .is_some_and(|last| has_tail_self_call(last, self_sym)),
-        SST::Base(Base::If(_, t, e)) => {
-            has_tail_self_call(t, self_sym) || has_tail_self_call(e, self_sym)
         }
-        SST::Base(Base::Match(_, arms)) => {
-            arms.iter().any(|arm| has_tail_self_call(&arm.body, self_sym))
-        }
-        SST::Base(Base::TypeAscribe(inner, _)) => has_tail_self_call(inner, self_sym),
-        _ => false,
     }
+    false
 }
 
 fn check_tail_defer_in_fn<'a>(
-    node: &'a Spanned<SST>,
+    root: &'a Spanned<SST>,
     self_sym: UniqueSymbol,
     fn_name: &str,
     source_filter: &dyn Fn(&Span) -> bool,
     warnings: &mut Vec<(String, DiagnosticInfo)>,
 ) {
-    match &node.item {
-        SST::Base(Base::Block(stmts)) => {
-            let mut defer_spans = Vec::new();
-            for s in stmts {
-                collect_direct_defer_spans(s, &mut defer_spans);
-            }
-            if !defer_spans.is_empty()
-                && stmts
-                    .last()
-                    .is_some_and(|last| has_tail_self_call(last, self_sym))
-            {
-                for span in defer_spans {
-                    if source_filter(span) {
-                        warnings.push((
-                            span.source().path_display(),
-                            DiagnosticInfo {
-                                message: format!(
-                                    "`defer` in the same block as a tail-recursive call to `{}` disables tail-call optimization",
-                                    fn_name
-                                ),
-                                range: span_to_text_range(span),
-                                hint: Some(
-                                    "Wrap resource work and `defer` in an inner `do ... end` block before the recursive call to preserve tail-call optimization"
-                                        .to_string(),
-                                ),
-                                macro_trace: Vec::new(),
-                            },
-                        ));
-                    }
+    let mut stack: Vec<&'a Spanned<SST>> = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.item {
+            SST::Base(Base::Block(stmts)) => {
+                let mut defer_spans = Vec::new();
+                for s in stmts {
+                    collect_direct_defer_spans(s, &mut defer_spans);
                 }
-            } else if let Some(last) = stmts.last() {
-                check_tail_defer_in_fn(last, self_sym, fn_name, source_filter, warnings);
+                if !defer_spans.is_empty()
+                    && stmts
+                        .last()
+                        .is_some_and(|last| has_tail_self_call(last, self_sym))
+                {
+                    for span in defer_spans {
+                        if source_filter(span) {
+                            warnings.push((
+                                span.source().path_display(),
+                                DiagnosticInfo {
+                                    message: format!(
+                                        "`defer` in the same block as a tail-recursive call to `{}` disables tail-call optimization",
+                                        fn_name
+                                    ),
+                                    range: span_to_text_range(span),
+                                    hint: Some(
+                                        "Wrap resource work and `defer` in an inner `do ... end` block before the recursive call to preserve tail-call optimization"
+                                            .to_string(),
+                                    ),
+                                    macro_trace: Vec::new(),
+                                },
+                            ));
+                        }
+                    }
+                } else if let Some(last) = stmts.last() {
+                    stack.push(last);
+                }
             }
-        }
-        SST::Base(Base::If(_, t, e)) => {
-            check_tail_defer_in_fn(t, self_sym, fn_name, source_filter, warnings);
-            check_tail_defer_in_fn(e, self_sym, fn_name, source_filter, warnings);
-        }
-        SST::Base(Base::Match(_, arms)) => {
-            for arm in arms {
-                check_tail_defer_in_fn(&arm.body, self_sym, fn_name, source_filter, warnings);
+            SST::Base(Base::If(_, t, e)) => {
+                stack.push(e);
+                stack.push(t);
             }
+            SST::Base(Base::Match(_, arms)) => {
+                for arm in arms.iter().rev() {
+                    stack.push(&arm.body);
+                }
+            }
+            SST::Base(Base::TypeAscribe(inner, _)) => {
+                stack.push(inner);
+            }
+            _ => {}
         }
-        SST::Base(Base::TypeAscribe(inner, _)) => {
-            check_tail_defer_in_fn(inner, self_sym, fn_name, source_filter, warnings);
-        }
-        _ => {}
     }
 }
 
-fn pattern_single_symbol(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
-    match pat {
-        Pattern::Symbol(sym) => Some(*sym),
-        Pattern::Typed(inner, _) => pattern_single_symbol(&inner.item),
-        Pattern::As(alias, _) => Some(alias.item),
-        _ => None,
+fn pattern_single_symbol(mut pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    loop {
+        match pat {
+            Pattern::Symbol(sym) => return Some(*sym),
+            Pattern::Typed(inner, _) => pat = &inner.item,
+            Pattern::As(alias, _) => return Some(alias.item),
+            _ => return None,
+        }
     }
 }
 
@@ -1127,111 +768,114 @@ fn unwrap_curried_lambda_body(mut node: &Spanned<SST>) -> Option<&Spanned<SST>> 
 }
 
 fn collect_defer_tco_warnings(
-    node: &Spanned<SST>,
+    root: &Spanned<SST>,
     names: &HashMap<UniqueSymbol, String>,
     source_filter: &dyn Fn(&Span) -> bool,
     warnings: &mut Vec<(String, DiagnosticInfo)>,
 ) {
-    match &node.item {
-        SST::Base(base) => match base {
-            Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
-                for x in xs {
-                    collect_defer_tco_warnings(x, names, source_filter, warnings);
-                }
-            }
-            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
-                if let (Some(sym), Some(body)) = (
-                    pattern_single_symbol(&pat.item),
-                    unwrap_curried_lambda_body(rhs),
-                ) {
-                    let fn_name = names.get(&sym).map(|s| s.as_str()).unwrap_or("function");
-                    check_tail_defer_in_fn(body, sym, fn_name, source_filter, warnings);
-                }
-                collect_defer_tco_warnings(rhs, names, source_filter, warnings);
-            }
-            Base::MutAssign(_, rhs)
-            | Base::Field(rhs, _)
-            | Base::UnaryOp(_, rhs)
-            | Base::Module(rhs, _)
-            | Base::Raise(rhs)
-            | Base::Warn(rhs)
-            | Base::Defer(rhs)
-            | Base::TypeAscribe(rhs, _) => {
-                collect_defer_tco_warnings(rhs, names, source_filter, warnings);
-            }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                for (_, v) in fs {
-                    collect_defer_tco_warnings(v, names, source_filter, warnings);
-                }
-            }
-            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                collect_defer_tco_warnings(b, names, source_filter, warnings);
-                for (_, v) in fs {
-                    collect_defer_tco_warnings(v, names, source_filter, warnings);
-                }
-            }
-            Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_defer_tco_warnings(l, names, source_filter, warnings);
-                collect_defer_tco_warnings(r, names, source_filter, warnings);
-            }
-            Base::If(c, t, e) => {
-                collect_defer_tco_warnings(c, names, source_filter, warnings);
-                collect_defer_tco_warnings(t, names, source_filter, warnings);
-                collect_defer_tco_warnings(e, names, source_filter, warnings);
-            }
-            Base::Match(scrut, arms) => {
-                collect_defer_tco_warnings(scrut, names, source_filter, warnings);
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        collect_defer_tco_warnings(g, names, source_filter, warnings);
+    let mut stack: Vec<&Spanned<SST>> = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.item {
+            SST::Base(base) => match base {
+                Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs.iter().rev() {
+                        stack.push(x);
                     }
-                    collect_defer_tco_warnings(&arm.body, names, source_filter, warnings);
                 }
-            }
-            Base::Impl(imp) => {
-                for (_, _, e) in &imp.methods {
-                    collect_defer_tco_warnings(e, names, source_filter, warnings);
+                Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                    if let (Some(sym), Some(body)) = (
+                        pattern_single_symbol(&pat.item),
+                        unwrap_curried_lambda_body(rhs),
+                    ) {
+                        let fn_name = names.get(&sym).map(|s| s.as_str()).unwrap_or("function");
+                        check_tail_defer_in_fn(body, sym, fn_name, source_filter, warnings);
+                    }
+                    stack.push(rhs);
                 }
-            }
-            Base::TypeDecl(td) => match &td.body {
-                TypeDeclBody::Contract { predicate, .. } => {
-                    collect_defer_tco_warnings(predicate, names, source_filter, warnings);
+                Base::MutAssign(_, rhs)
+                | Base::Field(rhs, _)
+                | Base::UnaryOp(_, rhs)
+                | Base::Module(rhs, _)
+                | Base::Raise(rhs)
+                | Base::Warn(rhs)
+                | Base::Defer(rhs)
+                | Base::TypeAscribe(rhs, _) => {
+                    stack.push(rhs);
                 }
-                TypeDeclBody::Record {
-                    contract: Some(c), ..
-                } => {
-                    collect_defer_tco_warnings(&c.predicate, names, source_filter, warnings);
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs.iter().rev() {
+                        stack.push(v);
+                    }
                 }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    for (_, v) in fs.iter().rev() {
+                        stack.push(v);
+                    }
+                    stack.push(b);
+                }
+                Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                    stack.push(r);
+                    stack.push(l);
+                }
+                Base::If(c, t, e) => {
+                    stack.push(e);
+                    stack.push(t);
+                    stack.push(c);
+                }
+                Base::Match(scrut, arms) => {
+                    for arm in arms.iter().rev() {
+                        stack.push(&arm.body);
+                        if let Some(g) = &arm.guard {
+                            stack.push(g);
+                        }
+                    }
+                    stack.push(scrut);
+                }
+                Base::Impl(imp) => {
+                    for (_, _, e) in imp.methods.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+                Base::TypeDecl(td) => match &td.body {
+                    TypeDeclBody::Contract { predicate, .. } => {
+                        stack.push(predicate);
+                    }
+                    TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        stack.push(&c.predicate);
+                    }
+                    _ => {}
+                },
                 _ => {}
             },
-            _ => {}
-        },
-        SST::ScopedLambda(sl) => {
-            collect_defer_tco_warnings(&sl.body, names, source_filter, warnings);
-        }
-        SST::ScopedModule(sm) => {
-            collect_defer_tco_warnings(&sm.body, names, source_filter, warnings);
-        }
-        SST::ScopedHandle(sh) => {
-            collect_defer_tco_warnings(&sh.body, names, source_filter, warnings);
-            for arm in &sh.arms {
-                if let HandleArmMatch::Effect(eff) = &arm.matcher {
-                    collect_defer_tco_warnings(eff, names, source_filter, warnings);
-                }
-                if let Some(g) = &arm.guard {
-                    collect_defer_tco_warnings(g, names, source_filter, warnings);
-                }
-                collect_defer_tco_warnings(&arm.body, names, source_filter, warnings);
+            SST::ScopedLambda(sl) => {
+                stack.push(&sl.body);
             }
-        }
-        SST::ScopedRestart(sr) => {
-            collect_defer_tco_warnings(&sr.body, names, source_filter, warnings);
-            for arm in &sr.arms {
-                collect_defer_tco_warnings(&arm.body, names, source_filter, warnings);
+            SST::ScopedModule(sm) => {
+                stack.push(&sm.body);
             }
-        }
-        SST::ScopedDefer(sd) => {
-            collect_defer_tco_warnings(&sd.body, names, source_filter, warnings);
+            SST::ScopedHandle(sh) => {
+                for arm in sh.arms.iter().rev() {
+                    stack.push(&arm.body);
+                    if let Some(g) = &arm.guard {
+                        stack.push(g);
+                    }
+                    if let HandleArmMatch::Effect(eff) = &arm.matcher {
+                        stack.push(eff);
+                    }
+                }
+                stack.push(&sh.body);
+            }
+            SST::ScopedRestart(sr) => {
+                for arm in sr.arms.iter().rev() {
+                    stack.push(&arm.body);
+                }
+                stack.push(&sr.body);
+            }
+            SST::ScopedDefer(sd) => {
+                stack.push(&sd.body);
+            }
         }
     }
 }

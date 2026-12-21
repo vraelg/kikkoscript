@@ -377,10 +377,7 @@ fn build_wrapped_ast<'a>(
             body_ast
         }
     } else {
-        match body_ast.item {
-            AST::Base(Base::Block(mut user_stmts)) => rebind_stmts.append(&mut user_stmts),
-            other => rebind_stmts.push(Spanned::new(other, body_ast.span)),
-        }
+        rebind_stmts.extend(AST::into_block_stmts(body_ast));
         Spanned::new(AST::Base(Base::Block(rebind_stmts)), body_span.clone())
     };
 
@@ -542,7 +539,8 @@ pub(crate) fn compile_module_unit_front(
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, scope, meta, shape_opt) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
-    let shape = shape_opt.unwrap_or_default();
+    let mut shape = shape_opt.unwrap_or_default();
+    shape.qualify_local_origins(&mod_id.to_hex());
 
     let check_out = Unifier::check_with_external_deps(
         &sst,
@@ -864,6 +862,9 @@ fn collect_iface_elab_names(
         contract_names.insert(name.clone());
         *has_contracts = true;
     }
+    if !iface.internal_contract_defs.is_empty() {
+        *has_contracts = true;
+    }
     for (name, (td, _)) in &iface.type_exports {
         match td {
             crate::compiler::interface::PortableTypeDef::Contract { .. } => {
@@ -905,6 +906,9 @@ fn collect_nested_elab_names(
     }
     for name in iface.trait_exports.contracts.keys() {
         contract_names.insert(name.clone());
+        *has_contracts = true;
+    }
+    if !iface.internal_contract_defs.is_empty() {
         *has_contracts = true;
     }
     for (name, (td, _)) in &iface.type_exports {
@@ -1655,8 +1659,8 @@ fn prune_unused_pure_deps(
     active_dep_indices.clear();
     if has_globals {
         if let SST::ScopedLambda(ref mut outer) = sst.item {
-            if let Pattern::Tuple(mut elems) =
-                core::mem::replace(&mut outer.arg.item, Pattern::Wildcard)
+            if let crate::construct::tree::PatternParts::Tuple(mut elems) =
+                core::mem::replace(&mut outer.arg.item, Pattern::Wildcard).into_parts()
             {
                 let globals_pat = elems.pop().expect("checked len == 2");
                 outer.arg = globals_pat;
@@ -1664,7 +1668,7 @@ fn prune_unused_pure_deps(
         }
         (sst, scope)
     } else {
-        let SST::ScopedLambda(outer) = sst.item else {
+        let crate::construct::tree::SstParts::ScopedLambda(outer) = sst.item.into_parts() else {
             unreachable!()
         };
         scope = outer.scope;
@@ -1866,10 +1870,10 @@ pub(crate) fn inspect_unit_with_deps<'a>(
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
     let (result, env_schemes, side_table) =
         Unifier::check_for_inspect_with_external_deps(&sst, &meta, &external_deps, has_outer);
-    let user_sst = if has_outer {
-        match sst.item {
-            SST::ScopedLambda(sl) => *sl.body,
-            other => Spanned::new(other, sst.span),
+    let user_sst = if has_outer && matches!(sst.item, SST::ScopedLambda(_)) {
+        match sst.item.into_parts() {
+            crate::construct::tree::SstParts::ScopedLambda(sl) => *sl.body,
+            _ => unreachable!(),
         }
     } else {
         sst

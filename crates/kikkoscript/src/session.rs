@@ -21,8 +21,8 @@ use crate::{
     },
     compat::*,
     compiler::{
-        compile_session_wrapper, typecheck_ast, Expander, Lexer, MacroModule, Parser, Reader,
-        Syntax,
+        ast_contains_effect_or_signal, compile_session_wrapper, typecheck_ast,
+        unify::SessionModuleSchemes, Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
     construct::{
         symbol::SharedSymbol,
@@ -265,9 +265,13 @@ pub struct Session {
     /// Whether any boundary contract (`type T = Base where ...`) or `opaque type`
     /// has been declared in this session.
     has_persisted_contracts: bool,
-    /// Polymorphic schemes for persisted prelude functions so static trait and
-    /// boundary-contract elaboration preserves full polymorphism across calls.
+    /// Polymorphic schemes for persisted prelude and session functions so
+    /// static trait, contract, and escape-sink checking persists across turns
+    /// (`R20-B-C1`).
     env_schemes: HashMap<String, Scheme>,
+    /// Persisted module-export schemes (recursively across nested submodules)
+    /// for user-defined `mod do ... end` values in the session (`R20-B-C1`).
+    env_module_schemes: HashMap<String, SessionModuleSchemes>,
     /// Committed declaration sources kept purely for zero-execution static
     /// `:type` inference across prompts, paired with the live top-level
     /// function name when the prompt was a single pure function definition.
@@ -308,6 +312,7 @@ impl Default for Session {
             constrained_fn_names: HashSet::new(),
             has_persisted_contracts: false,
             env_schemes: HashMap::new(),
+            env_module_schemes: HashMap::new(),
             type_history: Vec::new(),
             prelude_names: HashSet::new(),
             std_map_path_names: HashSet::new(),
@@ -477,6 +482,7 @@ impl Session {
         self.constrained_fn_names.clear();
         self.has_persisted_contracts = false;
         self.env_schemes.clear();
+        self.env_module_schemes.clear();
         self.type_history.clear();
         self.prelude_names.clear();
         self.std_map_path_names.clear();
@@ -575,10 +581,7 @@ impl Session {
                     let (std_expanded, std_macs) = Expander::expand_with_env(std_tree, &macro_env)?;
                     merge_macro_module(&mut macro_env, std_macs);
                     let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
-                    match std_parsed.item {
-                        AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-                        other => stmts.push(Spanned::new(other, std_parsed.span)),
-                    }
+                    stmts.extend(AST::into_block_stmts(std_parsed));
                 }
                 continue;
             }
@@ -597,10 +600,7 @@ impl Session {
             let (expanded, new_macs) = Expander::expand_with_env(tree, &macro_env)?;
             merge_macro_module(&mut macro_env, new_macs);
             let parsed = Parser::parse_with_symbols(expanded, &mut symbols)?;
-            match parsed.item {
-                AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-                other => stmts.push(Spanned::new(other, parsed.span)),
-            }
+            stmts.extend(AST::into_block_stmts(parsed));
         }
 
         if let Some(fname) = replace_live_fn {
@@ -615,20 +615,14 @@ impl Session {
             let (std_expanded, std_macs) = Expander::expand_with_env(std_tree, &macro_env)?;
             merge_macro_module(&mut macro_env, std_macs);
             let std_parsed = Parser::parse_with_symbols(std_expanded, &mut symbols)?;
-            match std_parsed.item {
-                AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-                other => stmts.push(Spanned::new(other, std_parsed.span)),
-            }
+            stmts.extend(AST::into_block_stmts(std_parsed));
         }
         let expr_tree = Reader::read(expr_toks)?;
         let (expr_expanded, _) =
             Expander::expand_with_options(expr_tree, &macro_env, false, self.allow_user_macros)?;
         let expr_ast = Parser::parse_with_symbols(expr_expanded, &mut symbols)?;
         let expr_span = expr_ast.span.clone();
-        match expr_ast.item {
-            AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-            other => stmts.push(Spanned::new(other, expr_ast.span)),
-        }
+        stmts.extend(AST::into_block_stmts(expr_ast));
 
         let combined = Spanned::new(AST::Base(Base::Block(stmts)), expr_span);
         Ok(typecheck_ast(combined, symbols)?)
@@ -847,10 +841,7 @@ impl Session {
         let user_ast = Parser::parse_with_symbols(expanded, &mut symbols)?;
         let user_span = user_ast.span.clone();
 
-        let raw_stmts = match user_ast.item {
-            AST::Base(Base::Block(stmts)) => stmts,
-            other => vec![Spanned::new(other, user_ast.span)],
-        };
+        let raw_stmts = AST::into_block_stmts(user_ast);
 
         // Purely macro-only or comment-only input: persist macros and finish.
         if raw_stmts.is_empty() {
@@ -1002,6 +993,9 @@ impl Session {
             }
         }
 
+        let prompt_has_effects_or_signals =
+            stmts.iter().any(|s| ast_contains_effect_or_signal(&s.item));
+
         // Re-parse persisted `type`, `trait`, `impl`, and constrained function
         // declarations directly into this prompt's `symbols` table when static
         // traits are active so SharedSymbols never alias across prompts.
@@ -1018,62 +1012,69 @@ impl Session {
                 let d_tree = Reader::read(d_toks)?;
                 let (d_expanded, _) = Expander::expand_with_env(d_tree, &self.macros)?;
                 let d_ast = Parser::parse_with_symbols(d_expanded, &mut symbols)?;
-                let d_stmts = match d_ast.item {
-                    AST::Base(Base::Block(s)) => s,
-                    other => vec![Spanned::new(other, d_ast.span)],
-                };
+                let d_stmts = AST::into_block_stmts(d_ast);
                 let d_sym_to_name: HashMap<SharedSymbol, String> =
                     symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
                 for s in d_stmts {
-                    match s.item {
-                        AST::Base(Base::TypeDecl(mut td)) => {
-                            if let TypeDeclBody::Contract {
-                                ref mut check_sym,
-                                ref mut check_field_name,
-                                ..
-                            } = td.body
-                            {
-                                let uniq_name = format!(
-                                    "__contract_{}_hist_{}",
-                                    td.name, hist_contract_counter
-                                );
-                                hist_contract_counter += 1;
-                                *check_sym = intern_sym(&mut symbols, &uniq_name);
-                                *check_field_name = uniq_name;
-                                hist_trait_and_impl_decls
-                                    .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
-                            } else if let TypeDeclBody::Record {
-                                contract: Some(ref mut c),
-                                ..
-                            } = td.body
-                            {
-                                let uniq_name = format!(
-                                    "__contract_{}_hist_{}",
-                                    td.name, hist_contract_counter
-                                );
-                                hist_contract_counter += 1;
-                                c.check_sym = intern_sym(&mut symbols, &uniq_name);
-                                c.check_field_name = uniq_name;
-                                hist_trait_and_impl_decls
-                                    .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
-                            } else {
-                                hist_type_decls
-                                    .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s.span));
+                    if matches!(
+                        s.item,
+                        AST::Base(Base::TypeDecl(_) | Base::Impl(_))
+                    ) {
+                        let s_span = s.span;
+                        match s.item.into_parts() {
+                            crate::construct::tree::AstParts::Base(Base::TypeDecl(mut td)) => {
+                                if let TypeDeclBody::Contract {
+                                    ref mut check_sym,
+                                    ref mut check_field_name,
+                                    ..
+                                } = td.body
+                                {
+                                    let uniq_name = format!(
+                                        "__contract_{}_hist_{}",
+                                        td.name, hist_contract_counter
+                                    );
+                                    hist_contract_counter += 1;
+                                    *check_sym = intern_sym(&mut symbols, &uniq_name);
+                                    *check_field_name = uniq_name;
+                                    hist_trait_and_impl_decls
+                                        .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
+                                } else if let TypeDeclBody::Record {
+                                    contract: Some(ref mut c),
+                                    ..
+                                } = td.body
+                                {
+                                    let uniq_name = format!(
+                                        "__contract_{}_hist_{}",
+                                        td.name, hist_contract_counter
+                                    );
+                                    hist_contract_counter += 1;
+                                    c.check_sym = intern_sym(&mut symbols, &uniq_name);
+                                    c.check_field_name = uniq_name;
+                                    hist_trait_and_impl_decls
+                                        .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
+                                } else {
+                                    hist_type_decls
+                                        .push(Spanned::new(AST::Base(Base::TypeDecl(td)), s_span));
+                                }
                             }
+                            crate::construct::tree::AstParts::Base(Base::Impl(mut imp)) => {
+                                let uniq_name = format!(
+                                    "__impl_{}_hist_{}",
+                                    imp.trait_name, hist_impl_counter
+                                );
+                                hist_impl_counter += 1;
+                                imp.dict_sym = intern_sym(&mut symbols, &uniq_name);
+                                imp.dict_field_name = uniq_name;
+                                hist_trait_and_impl_decls
+                                    .push(Spanned::new(AST::Base(Base::Impl(imp)), s_span));
+                            }
+                            _ => unreachable!(),
                         }
+                        continue;
+                    }
+                    match &s.item {
                         AST::Base(Base::Trait(_)) => hist_trait_and_impl_decls.push(s),
-                        AST::Base(Base::Impl(mut imp)) => {
-                            let uniq_name = format!(
-                                "__impl_{}_hist_{}",
-                                imp.trait_name, hist_impl_counter
-                            );
-                            hist_impl_counter += 1;
-                            imp.dict_sym = intern_sym(&mut symbols, &uniq_name);
-                            imp.dict_field_name = uniq_name;
-                            hist_trait_and_impl_decls
-                                .push(Spanned::new(AST::Base(Base::Impl(imp)), s.span));
-                        }
-                        AST::Base(Base::Assign(ref pat, _)) => {
+                        AST::Base(Base::Assign(pat, _)) => {
                             let mut unwrapped = &pat.item;
                             while let Pattern::Typed(inner, _) = unwrapped {
                                 unwrapped = &inner.item;
@@ -1193,9 +1194,13 @@ impl Session {
         }
         let export_names: Vec<String> = export_names_map.into_keys().collect();
 
+        let needs_typecheck = needs_trait_context
+            || prompt_has_effects_or_signals
+            || !self.env_schemes.is_empty()
+            || !self.env_module_schemes.is_empty();
         let mut global_tys = BTreeMap::new();
         let mut std_bundle_iface = None;
-        if needs_trait_context {
+        if needs_typecheck {
             global_tys.insert(
                 "__repl_env".to_string(),
                 infer_session_env_ty(&self.values, &self.adt_ctors),
@@ -1206,7 +1211,7 @@ impl Session {
                 std_bundle_iface = Some(crate::prelude::build_std_bundle_interface(&std_mods));
             }
         }
-        let (outer_lambda, newly_constrained) = compile_session_wrapper(
+        let (outer_lambda, newly_constrained, extracted_schemes) = compile_session_wrapper(
             wrapper_stmts,
             export_names,
             env_sym,
@@ -1215,8 +1220,10 @@ impl Session {
             symbols,
             &global_tys,
             &self.env_schemes,
+            &self.env_module_schemes,
             std_bundle_iface.as_ref(),
             float_spans,
+            needs_typecheck,
         )?;
         let wrapper_closure = match Fiber::init(Closure::wrap(outer_lambda)).eval()? {
             Data::Closure(c) => *c,
@@ -1330,10 +1337,21 @@ impl Session {
                 self.std_map_path_names.remove(&name);
             }
             self.env_schemes.remove(&name);
+            self.env_module_schemes.remove(&name);
             if is_mut {
                 self.mutable_names.insert(name);
             } else {
                 self.mutable_names.remove(&name);
+            }
+        }
+        for (name, scheme) in extracted_schemes.value_schemes {
+            if !self.mutable_names.contains(&name) && !self.constrained_fn_names.contains(&name) {
+                self.env_schemes.insert(name, scheme);
+            }
+        }
+        for (name, mod_schemes) in extracted_schemes.module_schemes {
+            if !self.mutable_names.contains(&name) && !self.constrained_fn_names.contains(&name) {
+                self.env_module_schemes.insert(name, mod_schemes);
             }
         }
         merge_macro_module(&mut self.macros, new_macros);
@@ -1391,30 +1409,36 @@ impl Session {
         symbols: &mut HashMap<String, SharedSymbol>,
     ) -> Spanned<AST> {
         let span = stmt.span.clone();
-        match stmt.item {
-            AST::Base(Base::Use(mut spec)) if matches!(spec.items, UseItems::Wildcard) => {
-                let mut cur = self.values.get(&spec.root_name);
-                for seg in &spec.path {
-                    cur = match cur {
-                        Some(Data::Record(map)) => map.get(&seg.item),
-                        _ => None,
-                    };
-                }
-                if let Some(Data::Record(map)) = cur {
-                    if !map.is_empty() {
-                        let entries = map
-                            .keys()
-                            .map(|k| {
-                                let sym = intern_sym(symbols, k);
-                                (k.to_string(), Spanned::new(sym, span.clone()))
-                            })
-                            .collect();
-                        spec.items = UseItems::Named(entries);
-                    }
-                }
-                Spanned::new(AST::Base(Base::Use(spec)), span)
+        if matches!(
+            &stmt.item,
+            AST::Base(Base::Use(spec)) if matches!(spec.items, UseItems::Wildcard)
+        ) {
+            let mut spec = match stmt.item.into_parts() {
+                crate::construct::tree::AstParts::Base(Base::Use(spec)) => spec,
+                _ => unreachable!(),
+            };
+            let mut cur = self.values.get(&spec.root_name);
+            for seg in &spec.path {
+                cur = match cur {
+                    Some(Data::Record(map)) => map.get(&seg.item),
+                    _ => None,
+                };
             }
-            other => Spanned::new(other, span),
+            if let Some(Data::Record(map)) = cur {
+                if !map.is_empty() {
+                    let entries = map
+                        .keys()
+                        .map(|k| {
+                            let sym = intern_sym(symbols, k);
+                            (k.to_string(), Spanned::new(sym, span.clone()))
+                        })
+                        .collect();
+                    spec.items = UseItems::Named(entries);
+                }
+            }
+            Spanned::new(AST::Base(Base::Use(spec)), span)
+        } else {
+            stmt
         }
     }
 }

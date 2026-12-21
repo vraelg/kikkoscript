@@ -24,6 +24,12 @@ type PhaserCapBlock<'a> = (
     &'a [Spanned<Vec<Spanned<TokenTree>>>],
     Span,
 );
+type HandleArmHead = (
+    HandleArmKind<Spanned<AST>>,
+    Spanned<Pattern<SharedSymbol>>,
+    Option<Spanned<AST>>,
+);
+type TokenSlicePair<'a> = (&'a [Spanned<TokenTree>], &'a [Spanned<TokenTree>]);
 
 /// Returns `true` when the token slice immediately following a top-level `|`
 /// begins a new `match` / `handle` / `restart` arm (reaching a top-level `->`
@@ -159,6 +165,83 @@ impl Parser {
     ///
     /// Accepts newline-separated arms, `|`-prefixed ML-style arms, and optional
     /// trailing/inline commas between arms.
+    #[inline(never)]
+    fn parse_match_guarded_arm(
+        &mut self,
+        slice: &[Spanned<TokenTree>],
+        if_idx: usize,
+        arrow_idx: usize,
+    ) -> Result<MatchArm<Spanned<AST>, SharedSymbol>, Syntax> {
+        if if_idx == 0 {
+            return Err(Syntax::error(
+                "Expected a pattern before `if` guard in `match` arm",
+                &slice[0].span,
+            ));
+        }
+        if if_idx + 1 >= arrow_idx {
+            return Err(Syntax::error(
+                "Expected a boolean guard expression between `if` and `->`",
+                &slice[if_idx].span,
+            ));
+        }
+        if arrow_idx + 1 >= slice.len() {
+            return Err(Syntax::error(
+                "Expected an arm body expression after `->`",
+                &slice[arrow_idx].span,
+            ));
+        }
+        let pat_ast = self.expr(&mut Cursor::new(&slice[..if_idx]), Prec::None)?;
+        let pattern = self.ast_to_pattern(pat_ast)?;
+        let guard = self.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
+        let body = self.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
+        Ok(MatchArm {
+            pattern,
+            guard: Some(guard),
+            body,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_match_unguarded_arm(
+        &mut self,
+        slice: &[Spanned<TokenTree>],
+        arms: &mut Vec<MatchArm<Spanned<AST>, SharedSymbol>>,
+    ) -> Result<(), Syntax> {
+        let arm_ast = self.expr(&mut Cursor::new(slice), Prec::None)?;
+        let arm_span = arm_ast.span.clone();
+        match arm_ast.item.into_parts() {
+            crate::construct::tree::AstParts::Lambda(Lambda { arg, body }) => {
+                arms.push(MatchArm {
+                    pattern: arg,
+                    guard: None,
+                    body: *body,
+                });
+                Ok(())
+            }
+            crate::construct::tree::AstParts::Base(Base::Tuple(elems))
+                if !elems.is_empty() && elems.iter().all(|e| matches!(e.item, AST::Lambda(_))) =>
+            {
+                for elem in elems {
+                    if let crate::construct::tree::AstParts::Lambda(Lambda { arg, body }) =
+                        elem.item.into_parts()
+                    {
+                        arms.push(MatchArm {
+                            pattern: arg,
+                            guard: None,
+                            body: *body,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(Syntax::error(
+                "Expected a `pattern -> body` arm inside `match`",
+                &arm_span,
+            )),
+        }
+    }
+
+    #[inline(never)]
     pub(super) fn parse_match(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -202,10 +285,7 @@ impl Parser {
 
         let mut arms = Vec::new();
         for line in lines {
-            // Split each line on top-level `|` delimiters (preserving union `|`
-            // inside type annotations such as `| x: Int | String -> ...`).
             let arm_slices = split_arms_on_bar(&line.item);
-
             for mut slice in arm_slices {
                 if let Some(last) = slice.last() {
                     if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
@@ -216,8 +296,6 @@ impl Parser {
                     continue;
                 }
 
-                // Check for a `match` guard (`| pat if cond -> body` or `| pat where cond -> body`):
-                // a top-level `if` or `where` keyword appearing strictly before the first top-level `->`.
                 let arrow_pos = slice
                     .iter()
                     .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
@@ -227,67 +305,10 @@ impl Parser {
                         .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
                 });
                 if let (Some(if_idx), Some(arrow_idx)) = (if_pos, arrow_pos) {
-                    if if_idx == 0 {
-                        return Err(Syntax::error(
-                            "Expected a pattern before `if` guard in `match` arm",
-                            &slice[0].span,
-                        ));
-                    }
-                    if if_idx + 1 >= arrow_idx {
-                        return Err(Syntax::error(
-                            "Expected a boolean guard expression between `if` and `->`",
-                            &slice[if_idx].span,
-                        ));
-                    }
-                    if arrow_idx + 1 >= slice.len() {
-                        return Err(Syntax::error(
-                            "Expected an arm body expression after `->`",
-                            &slice[arrow_idx].span,
-                        ));
-                    }
-                    let pat_ast = self.expr(&mut Cursor::new(&slice[..if_idx]), Prec::None)?;
-                    let pattern = self.ast_to_pattern(pat_ast)?;
-                    let guard = self.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
-                    let body = self.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
-                    arms.push(MatchArm {
-                        pattern,
-                        guard: Some(guard),
-                        body,
-                    });
+                    arms.push(self.parse_match_guarded_arm(slice, if_idx, arrow_idx)?);
                     continue;
                 }
-
-                let arm_ast = self.expr(&mut Cursor::new(slice), Prec::None)?;
-                let arm_span = arm_ast.span.clone();
-                match arm_ast.item {
-                    AST::Lambda(Lambda { arg, body }) => {
-                        arms.push(MatchArm {
-                            pattern: arg,
-                            guard: None,
-                            body: *body,
-                        });
-                    }
-                    AST::Base(Base::Tuple(elems))
-                        if !elems.is_empty()
-                            && elems.iter().all(|e| matches!(e.item, AST::Lambda(_))) =>
-                    {
-                        for elem in elems {
-                            if let AST::Lambda(Lambda { arg, body }) = elem.item {
-                                arms.push(MatchArm {
-                                    pattern: arg,
-                                    guard: None,
-                                    body: *body,
-                                });
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(Syntax::error(
-                            "Expected a `pattern -> body` arm inside `match`",
-                            &arm_span,
-                        ))
-                    }
-                }
+                self.parse_match_unguarded_arm(slice, &mut arms)?;
             }
         }
 
@@ -439,6 +460,133 @@ impl Parser {
         Ok((cap_binding, arms, block_span))
     }
 
+    #[inline(never)]
+    fn parse_handle_arm_head(
+        &mut self,
+        lhs: &[Spanned<TokenTree>],
+    ) -> Result<Box<HandleArmHead>, Syntax> {
+        let (head_slice, guard) = if let Some(if_idx) = lhs
+            .iter()
+            .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
+        {
+            if if_idx == 0 {
+                return Err(Syntax::error(
+                    "Expected an effect or `raise`/`warn` pattern before `if` guard in handler arm",
+                    &lhs[0].span,
+                ));
+            }
+            if if_idx + 1 >= lhs.len() {
+                return Err(Syntax::error(
+                    "Expected a boolean guard expression between `if` and `->` in handler arm",
+                    &lhs[if_idx].span,
+                ));
+            }
+            let g = self.expr(&mut Cursor::new(&lhs[if_idx + 1..]), Prec::None)?;
+            (&lhs[..if_idx], Some(g))
+        } else {
+            (lhs, None)
+        };
+
+        let (kind, pattern) = match &head_slice[0].item {
+            TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
+                let kind = if kw == "raise" {
+                    HandleArmKind::Raise
+                } else {
+                    HandleArmKind::Warn
+                };
+                let pattern = if head_slice.len() == 1 {
+                    Spanned::new(Pattern::Wildcard, head_slice[0].span.clone())
+                } else {
+                    self.parse_condition_pattern(&head_slice[1..])?
+                };
+                (kind, pattern)
+            }
+            TokenTree::Label(_) | TokenTree::Iden(_) => {
+                let mut eff = self.rule_prefix(&head_slice[0])?;
+                let mut pat_start = 1;
+                while pat_start + 1 < head_slice.len()
+                    && matches!(
+                        &head_slice[pat_start].item,
+                        TokenTree::Op(op, spacing) if op == "." && (spacing.is_tight() || spacing.is_synthetic())
+                    )
+                {
+                    let field_tok = &head_slice[pat_start + 1];
+                    let field_name = match &field_tok.item {
+                        TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                        other => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected a field name after `.` in handler arm, found {}",
+                                    other
+                                ),
+                                &field_tok.span,
+                            ))
+                        }
+                    };
+                    let combined = Span::combine(&eff.span, &field_tok.span);
+                    eff = Spanned::new(AST::Base(Base::field(eff, field_name)), combined);
+                    pat_start += 2;
+                }
+                let pattern = if pat_start >= head_slice.len() {
+                    Spanned::new(Pattern::Wildcard, eff.span.clone())
+                } else {
+                    let pat_ast =
+                        self.expr(&mut Cursor::new(&head_slice[pat_start..]), Prec::None)?;
+                    self.ast_to_pattern(pat_ast)?
+                };
+                (HandleArmKind::Effect(eff), pattern)
+            }
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected an effect name, `raise`, or `warn` in handler arm, found {}",
+                        other
+                    ),
+                    &head_slice[0].span,
+                ))
+            }
+        };
+        Ok(Box::new((kind, pattern, guard)))
+    }
+
+    #[inline(never)]
+    fn split_handle_arm_slice<'a>(
+        mut slice: &'a [Spanned<TokenTree>],
+        block_span: &Span,
+    ) -> Result<Option<TokenSlicePair<'a>>, Syntax> {
+        if let Some(last) = slice.last() {
+            if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
+                slice = &slice[..slice.len() - 1];
+            }
+        }
+        if slice.is_empty() {
+            return Ok(None);
+        }
+
+        let arrow_idx = slice
+            .iter()
+            .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+            .ok_or_else(|| {
+                let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+                Syntax::error(
+                    "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
+                    &span,
+                )
+            })?;
+
+        let lhs = &slice[..arrow_idx];
+        let rhs = &slice[arrow_idx + 1..];
+        if lhs.is_empty() || rhs.is_empty() {
+            let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
+            return Err(Syntax::error(
+                "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
+                &span,
+            ));
+        }
+        Ok(Some((lhs, rhs)))
+    }
+
+    #[inline(never)]
     fn parse_handle_arms(
         &mut self,
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
@@ -446,121 +594,13 @@ impl Parser {
     ) -> Result<Vec<HandleArm<Spanned<AST>, SharedSymbol>>, Syntax> {
         let mut arms = Vec::new();
         for line in lines {
-            for mut slice in split_arms_on_bar(&line.item) {
-                if let Some(last) = slice.last() {
-                    if matches!(&last.item, TokenTree::Op(op, _) if op == ",") {
-                        slice = &slice[..slice.len() - 1];
-                    }
-                }
-                if slice.is_empty() {
+            for slice in split_arms_on_bar(&line.item) {
+                let Some((lhs, rhs)) = Self::split_handle_arm_slice(slice, block_span)? else {
                     continue;
-                }
-
-                let arrow_idx = slice
-                    .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
-                    .ok_or_else(|| {
-                        let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
-                        Syntax::error(
-                            "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
-                            &span,
-                        )
-                    })?;
-
-                let lhs = &slice[..arrow_idx];
-                let rhs = &slice[arrow_idx + 1..];
-                if lhs.is_empty() || rhs.is_empty() {
-                    let span = Spanned::build(slice).unwrap_or_else(|| block_span.clone());
-                    return Err(Syntax::error(
-                        "Expected `Effect pattern -> body` or `raise pattern -> body` inside handler arm",
-                        &span,
-                    ));
-                }
-
-                // Optional `if <guard>` or `where <guard>` strictly before `->` (symmetric with `match` guards).
-                let (head_slice, guard) = if let Some(if_idx) = lhs
-                    .iter()
-                    .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
-                {
-                    if if_idx == 0 {
-                        return Err(Syntax::error(
-                            "Expected an effect or `raise`/`warn` pattern before `if` guard in handler arm",
-                            &lhs[0].span,
-                        ));
-                    }
-                    if if_idx + 1 >= lhs.len() {
-                        return Err(Syntax::error(
-                            "Expected a boolean guard expression between `if` and `->` in handler arm",
-                            &lhs[if_idx].span,
-                        ));
-                    }
-                    let g = self.expr(&mut Cursor::new(&lhs[if_idx + 1..]), Prec::None)?;
-                    (&lhs[..if_idx], Some(g))
-                } else {
-                    (lhs, None)
                 };
-
-                let (kind, pattern) = match &head_slice[0].item {
-                    TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
-                        let kind = if kw == "raise" {
-                            HandleArmKind::Raise
-                        } else {
-                            HandleArmKind::Warn
-                        };
-                        let pattern = if head_slice.len() == 1 {
-                            Spanned::new(Pattern::Wildcard, head_slice[0].span.clone())
-                        } else {
-                            self.parse_condition_pattern(&head_slice[1..])?
-                        };
-                        (kind, pattern)
-                    }
-                    TokenTree::Label(_) | TokenTree::Iden(_) => {
-                        // Parse generative effect path: `Ask`, `m1.Read`, `outer.inner.Ask`
-                        let mut eff = self.rule_prefix(&head_slice[0])?;
-                        let mut pat_start = 1;
-                        while pat_start + 1 < head_slice.len()
-                            && matches!(
-                                &head_slice[pat_start].item,
-                                TokenTree::Op(op, spacing) if op == "." && (spacing.is_tight() || spacing.is_synthetic())
-                            )
-                        {
-                            let field_tok = &head_slice[pat_start + 1];
-                            let field_name = match &field_tok.item {
-                                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                                other => {
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "Expected a field name after `.` in handler arm, found {}",
-                                            other
-                                        ),
-                                        &field_tok.span,
-                                    ))
-                                }
-                            };
-                            let combined = Span::combine(&eff.span, &field_tok.span);
-                            eff = Spanned::new(AST::Base(Base::field(eff, field_name)), combined);
-                            pat_start += 2;
-                        }
-                        let pattern = if pat_start >= head_slice.len() {
-                            Spanned::new(Pattern::Wildcard, eff.span.clone())
-                        } else {
-                            let pat_ast = self.expr(&mut Cursor::new(&head_slice[pat_start..]), Prec::None)?;
-                            self.ast_to_pattern(pat_ast)?
-                        };
-                        (HandleArmKind::Effect(eff), pattern)
-                    }
-                    other => {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Expected an effect name, `raise`, or `warn` in handler arm, found {}",
-                                other
-                            ),
-                            &head_slice[0].span,
-                        ))
-                    }
-                };
-
+                let head = self.parse_handle_arm_head(lhs)?;
                 let arm_body = self.expr(&mut Cursor::new(rhs), Prec::None)?;
+                let (kind, pattern, guard) = *head;
                 arms.push(HandleArm {
                     kind,
                     pattern,

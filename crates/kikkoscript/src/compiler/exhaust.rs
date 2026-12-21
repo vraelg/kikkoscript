@@ -115,45 +115,36 @@ pub(crate) enum ExhaustTypeInfo {
 /// wide-tuple matches cannot cause exponential compile-time DoS.
 const MAX_EXHAUST_STEPS: usize = 50_000;
 
+/// Borrowed zero-allocation lookup context supplied to Maranget pattern
+/// lowering and exhaustiveness checking (`R20-A-H1`), replacing per-match
+/// cloning of all in-scope struct-variant constructors and nominal records.
+pub(crate) trait ExhaustLookup {
+    fn is_struct_variant_ctor(&self, name: &str) -> bool;
+    fn nominal_record_qname(&self, name: &str) -> Option<&str>;
+    fn resolve_adt_ctors(&mut self, name: &str, args: &[Ty]) -> Option<ExhaustTypeInfo>;
+}
+
 /// Runs compile-time redundancy and exhaustiveness checks on a typed `match`.
-pub(crate) fn check_match<T, F>(
+pub(crate) fn check_match<T, L: ExhaustLookup>(
     arms: &[MatchArm<T, UniqueSymbol>],
     scrut_ty: &Ty,
     match_span: &Span,
-    struct_variant_ctors: &HashSet<String>,
-    nominal_record_qnames: &HashMap<String, String>,
-    resolve_adt_ctors: &mut F,
-) -> Result<(), Syntax>
-where
-    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
-{
+    lookup: &mut L,
+) -> Result<(), Syntax> {
     let guard_kinds = vec![ArmGuardKind::Normal; arms.len()];
-    check_match_with_guards(
-        arms,
-        &guard_kinds,
-        scrut_ty,
-        match_span,
-        struct_variant_ctors,
-        nominal_record_qnames,
-        resolve_adt_ctors,
-    )
+    check_match_with_guards(arms, &guard_kinds, scrut_ty, match_span, lookup)
 }
 
 /// Unified Maranget pattern-matrix redundancy and exhaustiveness checker for
 /// both standard HM scrutinees and Hybrid B `Ty::Union` scrutinees (including
 /// pure `is-*` / `not (is-*)` type-predicate arms and arbitrarily nested unions).
-pub(crate) fn check_match_with_guards<T, F>(
+pub(crate) fn check_match_with_guards<T, L: ExhaustLookup>(
     arms: &[MatchArm<T, UniqueSymbol>],
     guard_kinds: &[ArmGuardKind],
     scrut_ty: &Ty,
     match_span: &Span,
-    struct_variant_ctors: &HashSet<String>,
-    nominal_record_qnames: &HashMap<String, String>,
-    resolve_adt_ctors: &mut F,
-) -> Result<(), Syntax>
-where
-    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
-{
+    lookup: &mut L,
+) -> Result<(), Syntax> {
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(arms.len());
     let col_tys = vec![scrut_ty.clone()];
     let mut steps = 0usize;
@@ -163,13 +154,14 @@ where
             ArmGuardKind::PureTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), true),
             ArmGuardKind::PartialTypeGuard(matched) => (Pat::TypeGuard(matched.clone()), false),
             ArmGuardKind::Normal => (
-                lower_pattern(&arm.pattern.item, struct_variant_ctors, nominal_record_qnames),
+                lower_pattern(&arm.pattern.item, lookup),
                 arm.guard.is_none(),
             ),
         };
         let row = vec![pat];
 
-        let useful = is_useful(&matrix, &row, &col_tys, resolve_adt_ctors, &mut steps).map_err(
+        let mut resolve_adt = |name: &str, args: &[Ty]| lookup.resolve_adt_ctors(name, args);
+        let useful = is_useful(&matrix, &row, &col_tys, &mut resolve_adt, &mut steps).map_err(
             |()| {
                 Syntax::error(
                     "Match exhaustiveness/redundancy check exceeded complexity limit",
@@ -192,6 +184,8 @@ where
         }
     }
 
+    let mut resolve_adt = |name: &str, args: &[Ty]| lookup.resolve_adt_ctors(name, args);
+
     // For top-level union scrutinees, check each union member individually so
     // non-exhaustiveness errors identify either the exact concrete missing
     // pattern (e.g. `(True, False)`) or the exact unhandled union member type
@@ -199,12 +193,12 @@ where
     if let Ty::Union(members) = scrut_ty {
         let mut missing_members: Vec<String> = Vec::new();
         for member in members {
-            let sub_mat = filter_matrix_for_member(&matrix, member, resolve_adt_ctors);
+            let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt);
             let witness_opt = find_witness(
                 &sub_mat,
                 &[Pat::Wildcard],
                 core::slice::from_ref(member),
-                resolve_adt_ctors,
+                &mut resolve_adt,
                 &mut steps,
             )
             .map_err(|()| {
@@ -218,7 +212,7 @@ where
                 if matches!(witness, Pat::Wildcard) {
                     missing_members.push(member.to_string());
                 } else {
-                    let rendered = format_witness(&witness, member, resolve_adt_ctors);
+                    let rendered = format_witness(&witness, member, &mut resolve_adt);
                     let hint = format!(
                         "Add a matching arm such as `| {} -> ...` (or a wildcard `| _ -> ...`)",
                         rendered
@@ -249,7 +243,7 @@ where
     }
 
     let witness_opt =
-        find_witness(&matrix, &[Pat::Wildcard], &col_tys, resolve_adt_ctors, &mut steps).map_err(
+        find_witness(&matrix, &[Pat::Wildcard], &col_tys, &mut resolve_adt, &mut steps).map_err(
             |()| {
                 Syntax::error(
                     "Match exhaustiveness/redundancy check exceeded complexity limit",
@@ -259,7 +253,7 @@ where
         )?;
     if let Some(mut witnesses) = witness_opt {
         let witness = witnesses.pop().unwrap_or(Pat::Wildcard);
-        let rendered = format_witness(&witness, scrut_ty, resolve_adt_ctors);
+        let rendered = format_witness(&witness, scrut_ty, &mut resolve_adt);
         let hint = if rendered == "_" {
             "Add a catch-all wildcard arm `| _ -> ...` to handle all remaining values".to_string()
         } else {
@@ -285,16 +279,11 @@ where
 /// automatically narrows later binder/wildcard arms after multi-arm structural
 /// coverage (for example `(True, True)`, `(True, False)`, `(False, _)` fully
 /// subtracts `(Bool, Bool)` from `(Bool, Bool) | String`).
-pub(crate) fn uncovered_union_members<F>(
+pub(crate) fn uncovered_union_members<L: ExhaustLookup>(
     covered_arms: &[(&Pattern<UniqueSymbol>, &ArmGuardKind)],
     members: &[Ty],
-    struct_variant_ctors: &HashSet<String>,
-    nominal_record_qnames: &HashMap<String, String>,
-    resolve_adt_ctors: &mut F,
-) -> Result<Vec<Ty>, ()>
-where
-    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
-{
+    lookup: &mut L,
+) -> Result<Vec<Ty>, ()> {
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(covered_arms.len());
     for (pat, kind) in covered_arms {
         match kind {
@@ -303,24 +292,21 @@ where
             }
             ArmGuardKind::PartialTypeGuard(_) => {}
             ArmGuardKind::Normal => {
-                matrix.push(vec![lower_pattern(
-                    pat,
-                    struct_variant_ctors,
-                    nominal_record_qnames,
-                )]);
+                matrix.push(vec![lower_pattern(pat, lookup)]);
             }
         }
     }
 
+    let mut resolve_adt = |name: &str, args: &[Ty]| lookup.resolve_adt_ctors(name, args);
     let mut steps = 0usize;
     let mut uncovered = Vec::new();
     for member in members {
-        let sub_mat = filter_matrix_for_member(&matrix, member, resolve_adt_ctors);
+        let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt);
         let witness = find_witness(
             &sub_mat,
             &[Pat::Wildcard],
             core::slice::from_ref(member),
-            resolve_adt_ctors,
+            &mut resolve_adt,
             &mut steps,
         )?;
         if witness.is_some() {
@@ -331,16 +317,10 @@ where
 }
 
 /// Converts a KikkoScript surface [`Pattern`] into a normalized [`Pat`].
-fn lower_pattern(
-    pat: &Pattern<UniqueSymbol>,
-    struct_variant_ctors: &HashSet<String>,
-    nominal_record_qnames: &HashMap<String, String>,
-) -> Pat {
+fn lower_pattern<L: ExhaustLookup>(pat: &Pattern<UniqueSymbol>, lookup: &L) -> Pat {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => Pat::Wildcard,
-        Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-            lower_pattern(&inner.item, struct_variant_ctors, nominal_record_qnames)
-        }
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => lower_pattern(&inner.item, lookup),
         Pattern::Lit(lit) => match lit {
             Lit::Unit => Pat::Ctor {
                 ctor: Ctor::Unit,
@@ -381,17 +361,13 @@ fn lower_pattern(
         },
         Pattern::Label(tag, inner) => Pat::Ctor {
             ctor: Ctor::Label(tag.clone()),
-            args: vec![lower_pattern(
-                &inner.item,
-                struct_variant_ctors,
-                nominal_record_qnames,
-            )],
+            args: vec![lower_pattern(&inner.item, lookup)],
         },
         Pattern::Tuple(elems) => Pat::Ctor {
             ctor: Ctor::Tuple(elems.len()),
             args: elems
                 .iter()
-                .map(|e| lower_pattern(&e.item, struct_variant_ctors, nominal_record_qnames))
+                .map(|e| lower_pattern(&e.item, lookup))
                 .collect(),
         },
         Pattern::List { head, rest } => {
@@ -399,11 +375,7 @@ fn lower_pattern(
                 return match rest {
                     Some(r) => Pat::Ctor {
                         ctor: Ctor::ListAny,
-                        args: vec![lower_pattern(
-                            &r.item,
-                            struct_variant_ctors,
-                            nominal_record_qnames,
-                        )],
+                        args: vec![lower_pattern(&r.item, lookup)],
                     },
                     None => Pat::Ctor {
                         ctor: Ctor::ListNil,
@@ -412,7 +384,7 @@ fn lower_pattern(
                 };
             }
             let mut acc = match rest {
-                Some(r) => lower_pattern(&r.item, struct_variant_ctors, nominal_record_qnames),
+                Some(r) => lower_pattern(&r.item, lookup),
                 None => Pat::Ctor {
                     ctor: Ctor::ListNil,
                     args: Vec::new(),
@@ -421,10 +393,7 @@ fn lower_pattern(
             for elem in head.iter().rev() {
                 acc = Pat::Ctor {
                     ctor: Ctor::ListCons,
-                    args: vec![
-                        lower_pattern(&elem.item, struct_variant_ctors, nominal_record_qnames),
-                        acc,
-                    ],
+                    args: vec![lower_pattern(&elem.item, lookup), acc],
                 };
             }
             acc
@@ -432,14 +401,14 @@ fn lower_pattern(
         Pattern::Record { name, fields, .. } => {
             let mut sorted: BTreeMap<String, Pat> = BTreeMap::new();
             for (k, sub) in fields {
-                sorted.entry(k.clone()).or_insert_with(|| {
-                    lower_pattern(&sub.item, struct_variant_ctors, nominal_record_qnames)
-                });
+                sorted
+                    .entry(k.clone())
+                    .or_insert_with(|| lower_pattern(&sub.item, lookup));
             }
             let keys: Vec<String> = sorted.keys().cloned().collect();
             let args: Vec<Pat> = sorted.into_values().collect();
             if let Some(ctor_name) = name {
-                if struct_variant_ctors.contains(ctor_name) {
+                if lookup.is_struct_variant_ctor(ctor_name) {
                     let rec_pat = Pat::Ctor {
                         ctor: Ctor::Record {
                             nominal: None,
@@ -452,10 +421,10 @@ fn lower_pattern(
                         args: vec![rec_pat],
                     };
                 }
-                let qname = nominal_record_qnames
-                    .get(ctor_name)
-                    .cloned()
-                    .unwrap_or_else(|| ctor_name.clone());
+                let qname = lookup
+                    .nominal_record_qname(ctor_name)
+                    .unwrap_or(ctor_name.as_str())
+                    .to_string();
                 return Pat::Ctor {
                     ctor: Ctor::Record {
                         nominal: Some(qname),
@@ -583,8 +552,8 @@ where
             match s {
                 SingletonTy::Bool(b) => Ctor::Bool(*b),
                 SingletonTy::Int(n) => Ctor::Int(*n),
-                SingletonTy::String(st) => Ctor::String(st.clone()),
-                SingletonTy::Keyword(kw) => Ctor::Keyword(kw.clone()),
+                SingletonTy::String(st) => Ctor::String(st.to_string()),
+                SingletonTy::Keyword(kw) => Ctor::Keyword(kw.to_string()),
             },
             Vec::new(),
         )]),
@@ -780,9 +749,9 @@ where
         Ctor::Rat(_, _) => matches!(member, Ty::Rat | Ty::Float),
         Ctor::Regex(_) => matches!(member, Ty::Regex),
         Ctor::String(s) => matches!(member, Ty::String)
-            || matches!(member, Ty::Singleton(SingletonTy::String(ss)) if ss == s),
+            || matches!(member, Ty::Singleton(SingletonTy::String(ss)) if ss.as_ref() == s.as_str()),
         Ctor::Keyword(k) => matches!(member, Ty::Keyword)
-            || matches!(member, Ty::Singleton(SingletonTy::Keyword(sk)) if sk == k),
+            || matches!(member, Ty::Singleton(SingletonTy::Keyword(sk)) if sk.as_ref() == k.as_str()),
         Ctor::Tuple(n) => matches!(member, Ty::Tuple(ts) if ts.len() == *n),
         Ctor::ListNil | Ctor::ListCons | Ctor::ListAny => matches!(member, Ty::List(_)),
         Ctor::Record {

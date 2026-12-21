@@ -1051,10 +1051,7 @@ pub(crate) fn parse_prelude_with_std(
             merge_macro_modules(&mut macros, &std_macros);
             let std_parsed = Parser::parse_with_symbols(std_expanded, &mut syms)
                 .expect("built-in std module must parse cleanly");
-            match std_parsed.item {
-                AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-                other => stmts.push(Spanned::new(other, std_parsed.span)),
-            }
+            stmts.extend(AST::into_block_stmts(std_parsed));
             let built = Arc::new(CachedPreludeWithStd {
                 stmts,
                 macros,
@@ -1074,10 +1071,7 @@ pub(crate) fn parse_prelude_with_std(
     let (std_expanded, std_macros) = Expander::expand_with_env(std_tree, &macros)?;
     merge_macro_modules(&mut macros, &std_macros);
     let std_parsed = Parser::parse_with_symbols(std_expanded, symbols)?;
-    match std_parsed.item {
-        AST::Base(Base::Block(mut s)) => stmts.append(&mut s),
-        other => stmts.push(Spanned::new(other, std_parsed.span)),
-    }
+    stmts.extend(AST::into_block_stmts(std_parsed));
     Ok((stmts, macros))
 }
 
@@ -1159,10 +1153,7 @@ fn parse_prelude_uncached(
     let tree = Reader::read(tokens)?;
     let (expanded, macros) = Expander::expand_with_env(tree, &MacroModule::default())?;
     let parsed = Parser::parse_with_symbols(expanded, symbols)?;
-    let stmts = match parsed.item {
-        AST::Base(Base::Block(stmts)) => stmts,
-        other => vec![Spanned::new(other, parsed.span)],
-    };
+    let stmts = AST::into_block_stmts(parsed);
     Ok((stmts, macros))
 }
 
@@ -1200,10 +1191,7 @@ pub(crate) fn build_module_ast_with_full_options(
 
     let combined = if use_prelude {
         append_host_global_rebinds(&mut stmts, global_names, &mut symbols, &mod_span);
-        match mod_ast.item {
-            AST::Base(Base::Block(mut mod_stmts)) => stmts.append(&mut mod_stmts),
-            other => stmts.push(Spanned::new(other, mod_ast.span)),
-        }
+        stmts.extend(AST::into_block_stmts(mod_ast));
         Spanned::new(AST::Base(Base::Block(stmts)), mod_span)
     } else {
         mod_ast
@@ -1542,6 +1530,7 @@ pub(crate) fn build_std_bundle_interface(
     bundle.shape = PortableModuleShape {
         exports: shape_exports,
         type_exports: BTreeSet::new(),
+        internal_origins: BTreeMap::new(),
     };
     bundle.is_pure_init = all_pure;
     bundle

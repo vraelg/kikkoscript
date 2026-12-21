@@ -149,7 +149,10 @@ impl<'a> RxParser<'a> {
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
         } else {
-            Ok(RxNode::ConjOrdered(branches))
+            Ok(RxNode::ConjOrdered {
+                branches,
+                pure_span_preds: Vec::new(),
+            })
         }
     }
 
@@ -167,7 +170,11 @@ impl<'a> RxParser<'a> {
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
         } else {
-            Ok(RxNode::ConjLongest(branches))
+            Ok(RxNode::ConjLongest {
+                branches,
+                pure_span_preds: Vec::new(),
+                fallback_driver_idx: 0,
+            })
         }
     }
 

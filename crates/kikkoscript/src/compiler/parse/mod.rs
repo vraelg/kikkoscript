@@ -232,146 +232,98 @@ impl Parser {
         result
     }
 
-    pub(super) fn parse_block(
+    #[inline(never)]
+    fn parse_block_try_sig_line(
         &mut self,
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
-        span: &Span,
-    ) -> Result<Spanned<AST>, Syntax> {
-        let mut phasers = Vec::new();
-        let mut idx = 0usize;
-        while idx < lines.len() && Self::block_phaser_keyword(&lines[idx].item).is_some() {
-            phasers.push(self.parse_block_phaser(&lines[idx].item)?);
-            idx += 1;
-        }
-
-        let mut expressions = Vec::with_capacity(lines.len().saturating_sub(idx));
-        let mut line_i = idx;
-        while line_i < lines.len() {
-            let line = &lines[line_i];
-            if let Some(kw) = Self::block_phaser_keyword(&line.item) {
+        line_i: usize,
+        sig_name: &str,
+        ty_tokens: &[Spanned<TokenTree>],
+    ) -> Result<Option<(Spanned<AST>, usize)>, Syntax> {
+        let line = &lines[line_i];
+        let Some(next_line) = lines.get(line_i + 1) else {
+            return Ok(None);
+        };
+        if Self::as_fn_clause_line(&next_line.item)
+            .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name)
+        {
+            let mut ty_idx_cur = Cursor::at(ty_tokens, 0);
+            let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
+            let ty_idx = ty_idx_cur.idx;
+            if ty_idx < ty_tokens.len() {
                 return Err(Syntax::error(
                     &format!(
-                        "Block phaser `{}` must appear at the top of its enclosing `do ... end` block before regular statements",
-                        kw
+                        "Unexpected trailing tokens in type signature for `{}`",
+                        sig_name
                     ),
-                    &line.item[0].span,
+                    &ty_tokens[ty_idx].span,
                 ));
             }
-            // Standalone type signature line (`name :: Type`) immediately above
-            // `[mut] name = expr` or function clause(s) `name pat... = body`.
-            if let Some((sig_name, ty_tokens)) = Self::as_standalone_sig_line(&line.item) {
-                if let Some(next_line) = lines.get(line_i + 1) {
-                    if Self::as_fn_clause_line(&next_line.item)
-                        .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name)
-                    {
-                        let mut ty_idx = 0;
-                        let mut ty_idx_cur = Cursor::at(ty_tokens, ty_idx);
-                        let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
-                        ty_idx = ty_idx_cur.idx;
-                        if ty_idx < ty_tokens.len() {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Unexpected trailing tokens in type signature for `{}`",
-                                    sig_name
-                                ),
-                                &ty_tokens[ty_idx].span,
-                            ));
-                        }
-                        let ty_expr = TypeExpr::try_from_ast(ty_ast)
-                            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-                        let mut end_i = line_i + 1;
-                        while end_i < lines.len()
-                            && Self::as_fn_clause_line(&lines[end_i].item)
-                                .is_some_and(|(cn, _, _, _)| cn == sig_name)
-                        {
-                            end_i += 1;
-                        }
-                        let merged = self.build_fn_clauses(
-                            sig_name,
-                            &line.span,
-                            &line.item[0].span,
-                            Some(ty_expr),
-                            &lines[line_i + 1..end_i],
-                        )?;
-                        expressions.push(merged);
-                        line_i = end_i;
-                        continue;
-                    } else if Self::line_binds_name(&next_line.item, sig_name) {
-                        let mut ty_idx = 0;
-                        let mut ty_idx_cur = Cursor::at(ty_tokens, ty_idx);
-                        let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
-                        ty_idx = ty_idx_cur.idx;
-                        if ty_idx < ty_tokens.len() {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Unexpected trailing tokens in type signature for `{}`",
-                                    sig_name
-                                ),
-                                &ty_tokens[ty_idx].span,
-                            ));
-                        }
-                        let ty_expr = TypeExpr::try_from_ast(ty_ast)
-                            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-                        let next_expr = self.expr(&mut Cursor::new(&next_line.item), Prec::None)?;
-                        let combined_span = Span::combine(&line.span, &next_expr.span);
-                        let merged = match next_expr.item {
-                            AST::Base(Base::Assign(pat, rhs)) => {
-                                let pat_span = Span::combine(&line.item[0].span, &pat.span);
-                                let typed_pat = Spanned::new(
-                                    Pattern::Typed(pat, Box::new(ty_expr)),
-                                    pat_span,
-                                );
-                                Spanned::new(
-                                    AST::Base(Base::Assign(Box::new(typed_pat), rhs)),
-                                    combined_span,
-                                )
-                            }
-                            AST::Base(Base::DeclareMut(pat, rhs)) => {
-                                let pat_span = Span::combine(&line.item[0].span, &pat.span);
-                                let typed_pat = Spanned::new(
-                                    Pattern::Typed(pat, Box::new(ty_expr)),
-                                    pat_span,
-                                );
-                                Spanned::new(
-                                    AST::Base(Base::DeclareMut(Box::new(typed_pat), rhs)),
-                                    combined_span,
-                                )
-                            }
-                            _ => unreachable!("checked by line_binds_name"),
-                        };
-                        expressions.push(merged);
-                        line_i += 2;
-                        continue;
-                    }
-                }
+            let ty_expr =
+                TypeExpr::try_from_ast(ty_ast).map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+            let mut end_i = line_i + 1;
+            while end_i < lines.len()
+                && Self::as_fn_clause_line(&lines[end_i].item)
+                    .is_some_and(|(cn, _, _, _)| cn == sig_name)
+            {
+                end_i += 1;
             }
-            if let Some((clause_name, _, _, _)) = Self::as_fn_clause_line(&line.item) {
-                let mut end_i = line_i + 1;
-                while end_i < lines.len()
-                    && Self::as_fn_clause_line(&lines[end_i].item)
-                        .is_some_and(|(cn, _, _, _)| cn == clause_name)
-                {
-                    end_i += 1;
-                }
-                let fn_def = self.build_fn_clauses(
-                    clause_name,
-                    &line.span,
-                    &line.item[0].span,
-                    None,
-                    &lines[line_i..end_i],
-                )?;
-                expressions.push(fn_def);
-                line_i = end_i;
-                continue;
+            let merged = self.build_fn_clauses(
+                sig_name,
+                &line.span,
+                &line.item[0].span,
+                Some(ty_expr),
+                &lines[line_i + 1..end_i],
+            )?;
+            return Ok(Some((merged, end_i)));
+        }
+        if Self::line_binds_name(&next_line.item, sig_name) {
+            let mut ty_idx_cur = Cursor::at(ty_tokens, 0);
+            let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
+            let ty_idx = ty_idx_cur.idx;
+            if ty_idx < ty_tokens.len() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Unexpected trailing tokens in type signature for `{}`",
+                        sig_name
+                    ),
+                    &ty_tokens[ty_idx].span,
+                ));
             }
-            expressions.push(self.expr(&mut Cursor::new(&line.item), Prec::None)?);
-            line_i += 1;
+            let ty_expr =
+                TypeExpr::try_from_ast(ty_ast).map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+            let next_expr = self.expr(&mut Cursor::new(&next_line.item), Prec::None)?;
+            let combined_span = Span::combine(&line.span, &next_expr.span);
+            let merged = match next_expr.item.into_parts() {
+                crate::construct::tree::AstParts::Base(Base::Assign(pat, rhs)) => {
+                    let pat_span = Span::combine(&line.item[0].span, &pat.span);
+                    let typed_pat = Spanned::new(Pattern::Typed(pat, Box::new(ty_expr)), pat_span);
+                    Spanned::new(
+                        AST::Base(Base::Assign(Box::new(typed_pat), rhs)),
+                        combined_span,
+                    )
+                }
+                crate::construct::tree::AstParts::Base(Base::DeclareMut(pat, rhs)) => {
+                    let pat_span = Span::combine(&line.item[0].span, &pat.span);
+                    let typed_pat = Spanned::new(Pattern::Typed(pat, Box::new(ty_expr)), pat_span);
+                    Spanned::new(
+                        AST::Base(Base::DeclareMut(Box::new(typed_pat), rhs)),
+                        combined_span,
+                    )
+                }
+                _ => unreachable!("checked by line_binds_name"),
+            };
+            return Ok(Some((merged, line_i + 2)));
         }
+        Ok(None)
+    }
 
-        if phasers.is_empty() {
-            return Ok(Spanned::new(AST::Base(Base::Block(expressions)), span.clone()));
-        }
-
+    #[inline(never)]
+    fn wrap_block_phasers(
+        phasers: Vec<control::BlockPhaser>,
+        expressions: Vec<Spanned<AST>>,
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
         if expressions.is_empty() {
             let last = phasers.last().unwrap();
             return Err(Syntax::error(
@@ -420,6 +372,79 @@ impl Parser {
         }
 
         Ok(wrapped)
+    }
+
+    #[inline(never)]
+    pub(super) fn parse_block(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut phasers = Vec::new();
+        let mut idx = 0usize;
+        while idx < lines.len() && Self::block_phaser_keyword(&lines[idx].item).is_some() {
+            if self.depth + phasers.len() >= MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        MAX_PARSE_DEPTH
+                    ),
+                    &lines[idx].item[0].span,
+                ));
+            }
+            phasers.push(self.parse_block_phaser(&lines[idx].item)?);
+            idx += 1;
+        }
+
+        let mut expressions = Vec::with_capacity(lines.len().saturating_sub(idx));
+        let mut line_i = idx;
+        while line_i < lines.len() {
+            let line = &lines[line_i];
+            if let Some(kw) = Self::block_phaser_keyword(&line.item) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Block phaser `{}` must appear at the top of its enclosing `do ... end` block before regular statements",
+                        kw
+                    ),
+                    &line.item[0].span,
+                ));
+            }
+            if let Some((sig_name, ty_tokens)) = Self::as_standalone_sig_line(&line.item) {
+                if let Some((merged, next_i)) =
+                    self.parse_block_try_sig_line(lines, line_i, sig_name, ty_tokens)?
+                {
+                    expressions.push(merged);
+                    line_i = next_i;
+                    continue;
+                }
+            }
+            if let Some((clause_name, _, _, _)) = Self::as_fn_clause_line(&line.item) {
+                let mut end_i = line_i + 1;
+                while end_i < lines.len()
+                    && Self::as_fn_clause_line(&lines[end_i].item)
+                        .is_some_and(|(cn, _, _, _)| cn == clause_name)
+                {
+                    end_i += 1;
+                }
+                let fn_def = self.build_fn_clauses(
+                    clause_name,
+                    &line.span,
+                    &line.item[0].span,
+                    None,
+                    &lines[line_i..end_i],
+                )?;
+                expressions.push(fn_def);
+                line_i = end_i;
+                continue;
+            }
+            expressions.push(self.expr(&mut Cursor::new(&line.item), Prec::None)?);
+            line_i += 1;
+        }
+
+        if phasers.is_empty() {
+            return Ok(Spanned::new(AST::Base(Base::Block(expressions)), span.clone()));
+        }
+        Self::wrap_block_phasers(phasers, expressions, span)
     }
 
     fn as_standalone_sig_line(
@@ -567,6 +592,15 @@ impl Parser {
                 ));
             }
             let pats = self.extract_lambda_params(pat_ast)?;
+            if self.depth + pats.len() >= MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        MAX_PARSE_DEPTH
+                    ),
+                    &line.span,
+                ));
+            }
             match expected_arity {
                 None => expected_arity = Some(pats.len()),
                 Some(arity) if arity != pats.len() => {
@@ -742,63 +776,120 @@ impl Parser {
 
     /// Parses a structural record type `{ field :: Type, ... }` or open row
     /// `{ field :: Type, .. }` when in type annotation mode.
+    #[inline(never)]
     fn parse_type_record_brace(
         &mut self,
-        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        mut lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
-        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
-        for line in lines {
-            entries.extend(Self::split_top_level_commas(&line.item, true));
-        }
-        if entries.is_empty() {
-            return Ok(Spanned::new(AST::Base(Base::Record(Vec::new())), span.clone()));
-        }
-
-        let is_open_tail = entries
-            .last()
-            .is_some_and(|last| last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op, _) if op == ".."));
-        let field_entries = if is_open_tail {
-            &entries[..entries.len() - 1]
-        } else {
-            &entries[..]
-        };
-
-        let mut fields = Vec::with_capacity(field_entries.len());
-        for entry in field_entries {
-            if entry.len() < 3
-                || !matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
-                || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "::")
-            {
-                let esp = Spanned::build(entry).unwrap_or_else(|| span.clone());
-                return Err(Syntax::error(
-                    "Expected `field :: Type` inside record type annotation (e.g. `{ host :: String, .. }`)",
-                    &esp,
-                ));
+        // Iteratively peel nested single-field `{ k :: { k2 :: ... } }` record
+        // type braces in O(1) native stack frames while enforcing `MAX_PARSE_DEPTH`.
+        let mut outer_layers: Vec<(Span, String, bool)> = Vec::new();
+        let mut cur_span = span.clone();
+        loop {
+            let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            for line in lines {
+                entries.extend(Self::split_top_level_commas(&line.item, true));
             }
-            let key = match &entry[0].item {
-                TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                _ => unreachable!(),
+            if entries.is_empty() {
+                let mut acc = Spanned::new(AST::Base(Base::Record(Vec::new())), cur_span);
+                while let Some((sp, key, open)) = outer_layers.pop() {
+                    let node = if open {
+                        AST::Sugar(Sugar::OpenRecord(vec![(key, acc)]))
+                    } else {
+                        AST::Base(Base::Record(vec![(key, acc)]))
+                    };
+                    acc = Spanned::new(node, sp);
+                }
+                return Ok(acc);
+            }
+
+            let is_open_tail = entries.last().is_some_and(|last| {
+                last.len() == 1 && matches!(&last[0].item, TokenTree::Op(op, _) if op == "..")
+            });
+            let field_entries = if is_open_tail {
+                &entries[..entries.len() - 1]
+            } else {
+                &entries[..]
             };
-            let mut idx = 0;
-            let mut idx_cur = Cursor::at(&entry[2..], idx);
-            let val = self.expr_in_type_mode(&mut idx_cur, Prec::None)?;
-            idx = idx_cur.idx;
-            if idx < entry.len() - 2 {
-                return Err(Syntax::error(
-                    "Unexpected trailing tokens in record field type annotation",
-                    &entry[2 + idx].span,
-                ));
-            }
-            fields.push((key, val));
-        }
 
-        let node = if is_open_tail {
-            AST::Sugar(Sugar::OpenRecord(fields))
-        } else {
-            AST::Base(Base::Record(fields))
-        };
-        Ok(Spanned::new(node, span.clone()))
+            if field_entries.len() == 1 {
+                let entry = field_entries[0];
+                if entry.len() == 3
+                    && matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
+                    && matches!(&entry[1].item, TokenTree::Op(op, _) if op == "::")
+                {
+                    if let TokenTree::Brace(next_lines) = &entry[2].item {
+                        if self.depth + outer_layers.len() + 1 >= MAX_PARSE_DEPTH {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Maximum expression nesting depth ({}) exceeded",
+                                    MAX_PARSE_DEPTH
+                                ),
+                                &entry[2].span,
+                            ));
+                        }
+                        let key = match &entry[0].item {
+                            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                            _ => unreachable!(),
+                        };
+                        outer_layers.push((cur_span, key, is_open_tail));
+                        cur_span = entry[2].span.clone();
+                        lines = next_lines;
+                        continue;
+                    }
+                }
+            }
+
+            let mut fields = Vec::with_capacity(field_entries.len());
+            for entry in field_entries {
+                if entry.len() < 3
+                    || !matches!(entry[0].item, TokenTree::Iden(_) | TokenTree::Label(_))
+                    || !matches!(&entry[1].item, TokenTree::Op(op, _) if op == "::")
+                {
+                    let esp = Spanned::build(entry).unwrap_or_else(|| cur_span.clone());
+                    return Err(Syntax::error(
+                        "Expected `field :: Type` inside record type annotation (e.g. `{ host :: String, .. }`)",
+                        &esp,
+                    ));
+                }
+                let key = match &entry[0].item {
+                    TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let mut idx = 0;
+                let mut idx_cur = Cursor::at(&entry[2..], idx);
+                let prev_depth = self.depth;
+                self.depth = self.depth.saturating_add(outer_layers.len());
+                let val_res = self.expr_in_type_mode(&mut idx_cur, Prec::None);
+                self.depth = prev_depth;
+                let val = val_res?;
+                idx = idx_cur.idx;
+                if idx < entry.len() - 2 {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens in record field type annotation",
+                        &entry[2 + idx].span,
+                    ));
+                }
+                fields.push((key, val));
+            }
+
+            let node = if is_open_tail {
+                AST::Sugar(Sugar::OpenRecord(fields))
+            } else {
+                AST::Base(Base::Record(fields))
+            };
+            let mut acc = Spanned::new(node, cur_span);
+            while let Some((sp, key, open)) = outer_layers.pop() {
+                let wrap = if open {
+                    AST::Sugar(Sugar::OpenRecord(vec![(key, acc)]))
+                } else {
+                    AST::Base(Base::Record(vec![(key, acc)]))
+                };
+                acc = Spanned::new(wrap, sp);
+            }
+            return Ok(acc);
+        }
     }
 
     /// Parses bare `{ ... }` or Clojure-style namespaced `#:ns{ ... }` as a
@@ -810,102 +901,63 @@ impl Parser {
     ///   -> `map-from [(:db/host, "localhost"), (:debug, true), (:other/k, 1)]`
     /// - `{ ..base, :port 8443 }` / `{ ..m1, ..m2, :k v }`
     ///   -> `map-merge` / `map-assoc` chain (rightmost entries override earlier ones).
-    fn parse_map_literal(
+    #[inline(never)]
+    fn parse_map_kv_entry(
         &mut self,
-        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        entry: &[Spanned<TokenTree>],
+        span: &Span,
+        default_ns: Option<&str>,
+    ) -> Result<(Spanned<AST>, Spanned<AST>), Syntax> {
+        let esp = Spanned::build(entry).unwrap_or_else(|| span.clone());
+        if entry.len() < 2 {
+            return Err(Syntax::error(
+                "Expected `key value` pair inside `{ ... }` map literal (or `Record-Name { field = value }` for a declared record)",
+                &esp,
+            ));
+        }
+        if matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=" || op == "::") {
+            return Err(Syntax::error(
+                "Anonymous record literals are not permitted; declare `record Name = { ... }` and construct `Name { field = value }`, or write a map `{ :key value }`",
+                &esp,
+            ));
+        }
+        let mut key_idx_cur = Cursor::at(entry, 0);
+        let mut key = self.expr(&mut key_idx_cur, Prec::Field)?;
+        let key_idx = key_idx_cur.idx;
+        if key_idx >= entry.len() {
+            return Err(Syntax::error(
+                "Expected a value expression after map key inside `{ ... }`",
+                &key.span,
+            ));
+        }
+        if let Some(ns) = default_ns {
+            if let AST::Base(Base::Lit(Lit::Keyword(kw))) = &mut key.item {
+                if let Some(unqualified) = kw.strip_prefix("_/") {
+                    *kw = unqualified.to_string();
+                } else if !kw.contains('/') {
+                    *kw = format!("{}/{}", ns, kw);
+                }
+            }
+        }
+        let mut val_idx_cur = Cursor::at(entry, key_idx);
+        let val = self.expr(&mut val_idx_cur, Prec::None)?;
+        let val_idx = val_idx_cur.idx;
+        if val_idx < entry.len() {
+            return Err(Syntax::error(
+                "Unexpected trailing token inside `{ ... }` map entry (separate multiple entries on the same line with `,`)",
+                &entry[val_idx].span,
+            ));
+        }
+        Ok((key, val))
+    }
+
+    #[inline(never)]
+    fn parse_map_literal_spread(
+        &mut self,
+        entries: Vec<&[Spanned<TokenTree>]>,
         span: &Span,
         default_ns: Option<&str>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
-        for line in lines {
-            entries.extend(Self::split_top_level_commas(&line.item, false));
-        }
-
-        if entries.is_empty() {
-            let empty_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::Builtin::MapEmpty)),
-                span.clone(),
-            );
-            let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone());
-            return Ok(Spanned::new(
-                AST::Base(Base::Call(Box::new(empty_fn), Box::new(unit))),
-                span.clone(),
-            ));
-        }
-
-        let is_spread = |entry: &[Spanned<TokenTree>]| {
-            entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op, _) if op == "..")
-        };
-
-        let parse_kv_entry = |p: &mut Self,
-                              entry: &[Spanned<TokenTree>]|
-         -> Result<(Spanned<AST>, Spanned<AST>), Syntax> {
-            let esp = Spanned::build(entry).unwrap_or_else(|| span.clone());
-            if entry.len() < 2 {
-                return Err(Syntax::error(
-                    "Expected `key value` pair inside `{ ... }` map literal (or `Record-Name { field = value }` for a declared record)",
-                    &esp,
-                ));
-            }
-            if matches!(&entry[1].item, TokenTree::Op(op, _) if op == "=" || op == "::") {
-                return Err(Syntax::error(
-                    "Anonymous record literals are not permitted; declare `record Name = { ... }` and construct `Name { field = value }`, or write a map `{ :key value }`",
-                    &esp,
-                ));
-            }
-            let mut key_idx = 0;
-            let mut key_idx_cur = Cursor::at(entry, key_idx);
-            let mut key = p.expr(&mut key_idx_cur, Prec::Field)?;
-            key_idx = key_idx_cur.idx;
-            if key_idx >= entry.len() {
-                return Err(Syntax::error(
-                    "Expected a value expression after map key inside `{ ... }`",
-                    &key.span,
-                ));
-            }
-            if let Some(ns) = default_ns {
-                if let AST::Base(Base::Lit(Lit::Keyword(kw))) = &mut key.item {
-                    if let Some(unqualified) = kw.strip_prefix("_/") {
-                        *kw = unqualified.to_string();
-                    } else if !kw.contains('/') {
-                        *kw = format!("{}/{}", ns, kw);
-                    }
-                }
-            }
-            let mut val_idx = key_idx;
-            let mut val_idx_cur = Cursor::at(entry, val_idx);
-            let val = p.expr(&mut val_idx_cur, Prec::None)?;
-            val_idx = val_idx_cur.idx;
-            if val_idx < entry.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing token inside `{ ... }` map entry (separate multiple entries on the same line with `,`)",
-                    &entry[val_idx].span,
-                ));
-            }
-            Ok((key, val))
-        };
-
-        let has_spread = entries.iter().any(|e| is_spread(e));
-        if !has_spread {
-            let mut pairs = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let (k, v) = parse_kv_entry(self, entry)?;
-                let pair_span = Span::combine(&k.span, &v.span);
-                pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
-            }
-            let list_ast = Spanned::new(AST::Base(Base::List(pairs)), span.clone());
-            let from_fn = Spanned::new(
-                AST::Base(Base::Builtin(crate::common::Builtin::MapFrom)),
-                span.clone(),
-            );
-            return Ok(Spanned::new(
-                AST::Base(Base::Call(Box::new(from_fn), Box::new(list_ast))),
-                span.clone(),
-            ));
-        }
-
-        // Map literal with one or more `..base` spreads: `{ ..base, :port 8443 }`
-        // Note: `map-merge override base` takes the overriding map first and base second.
         let mut acc: Option<Spanned<AST>> = None;
         let mut pending_pairs: Vec<Spanned<AST>> = Vec::new();
 
@@ -947,17 +999,26 @@ impl Parser {
         let mut spread_count = 0usize;
         let mut had_kv = false;
         for entry in entries {
-            if is_spread(entry) {
+            let is_sp =
+                entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op, _) if op == "..");
+            if is_sp {
                 flush_pairs(&mut acc, &mut pending_pairs, span);
                 spread_count += 1;
-                let mut i = 1;
-                let mut i_cur = Cursor::at(entry, i);
+                if self.depth + spread_count * 2 >= MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            MAX_PARSE_DEPTH
+                        ),
+                        &entry[0].span,
+                    ));
+                }
+                let mut i_cur = Cursor::at(entry, 1);
                 let mixin = self.expr(&mut i_cur, Prec::None)?;
-                i = i_cur.idx;
-                if i < entry.len() {
+                if i_cur.idx < entry.len() {
                     return Err(Syntax::error(
                         "Unexpected trailing token after `..` spread in `{ ... }` map literal",
-                        &entry[i].span,
+                        &entry[i_cur.idx].span,
                     ));
                 }
                 acc = Some(match acc.take() {
@@ -979,7 +1040,7 @@ impl Parser {
                 });
             } else {
                 had_kv = true;
-                let (k, v) = parse_kv_entry(self, entry)?;
+                let (k, v) = self.parse_map_kv_entry(entry, span, default_ns)?;
                 let pair_span = Span::combine(&k.span, &v.span);
                 pending_pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
             }
@@ -1010,6 +1071,54 @@ impl Parser {
             ));
         }
         Ok(result)
+    }
+
+    #[inline(never)]
+    fn parse_map_literal(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+        default_ns: Option<&str>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut entries: Vec<&[Spanned<TokenTree>]> = Vec::new();
+        for line in lines {
+            entries.extend(Self::split_top_level_commas(&line.item, false));
+        }
+
+        if entries.is_empty() {
+            let empty_fn = Spanned::new(
+                AST::Base(Base::Builtin(crate::common::Builtin::MapEmpty)),
+                span.clone(),
+            );
+            let unit = Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone());
+            return Ok(Spanned::new(
+                AST::Base(Base::Call(Box::new(empty_fn), Box::new(unit))),
+                span.clone(),
+            ));
+        }
+
+        let has_spread = entries.iter().any(|entry| {
+            entry.len() >= 2 && matches!(&entry[0].item, TokenTree::Op(op, _) if op == "..")
+        });
+        if has_spread {
+            return self.parse_map_literal_spread(entries, span, default_ns);
+        }
+
+        let mut pairs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (k, v) = self.parse_map_kv_entry(entry, span, default_ns)?;
+            let pair_span = Span::combine(&k.span, &v.span);
+            pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
+        }
+        let list_ast = Spanned::new(AST::Base(Base::List(pairs)), span.clone());
+        let from_fn = Spanned::new(
+            AST::Base(Base::Builtin(crate::common::Builtin::MapFrom)),
+            span.clone(),
+        );
+        Ok(Spanned::new(
+            AST::Base(Base::Call(Box::new(from_fn), Box::new(list_ast))),
+            span.clone(),
+        ))
     }
 
     fn is_record_field_entry(entry: &[Spanned<TokenTree>]) -> bool {
@@ -1178,9 +1287,10 @@ impl Parser {
         ))
     }
 
+    #[inline(never)]
     fn parse_list(
         &mut self,
-        trees: &[Spanned<TokenTree>],
+        mut trees: &[Spanned<TokenTree>],
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
         if trees.is_empty() {
@@ -1188,24 +1298,58 @@ impl Parser {
         }
 
         if self.in_type_expr && !trees.is_empty() {
-            if trees.len() == 1 {
-                if let TokenTree::Op(op, _) = &trees[0].item {
-                    if op == "&" || op == "|" {
-                        let reduce_op = if op == "&" {
-                            crate::construct::tree::TypeReduceOp::Intersection
-                        } else {
-                            crate::construct::tree::TypeReduceOp::Union
-                        };
-                        return Ok(Spanned::new(
-                            AST::Sugar(Sugar::TypeReduce(reduce_op)),
-                            span.clone(),
-                        ));
+            // Iteratively peel nested `[...]` list wrappers in type position
+            // so deep `[[[...]]]` annotations use O(1) native stack frames.
+            let mut list_spans: Vec<Span> = Vec::new();
+            let mut cur_span = span.clone();
+            loop {
+                if trees.len() == 1 {
+                    if let TokenTree::Op(op, _) = &trees[0].item {
+                        if op == "&" || op == "|" {
+                            if !list_spans.is_empty() {
+                                return Err(Syntax::error(
+                                    "Type reduction `[&]` or `[|]` requires operand types",
+                                    &cur_span,
+                                ));
+                            }
+                            let reduce_op = if op == "&" {
+                                crate::construct::tree::TypeReduceOp::Intersection
+                            } else {
+                                crate::construct::tree::TypeReduceOp::Union
+                            };
+                            return Ok(Spanned::new(
+                                AST::Sugar(Sugar::TypeReduce(reduce_op)),
+                                cur_span,
+                            ));
+                        }
+                    }
+                    if let TokenTree::List(inner_trees) = &trees[0].item {
+                        if !inner_trees.is_empty() {
+                            if self.depth + list_spans.len() + 1 >= MAX_PARSE_DEPTH {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Maximum expression nesting depth ({}) exceeded",
+                                        MAX_PARSE_DEPTH
+                                    ),
+                                    &trees[0].span,
+                                ));
+                            }
+                            list_spans.push(cur_span);
+                            cur_span = trees[0].span.clone();
+                            trees = inner_trees;
+                            continue;
+                        }
                     }
                 }
+                break;
             }
             let mut idx = 0;
             let mut idx_cur = Cursor::at(trees, idx);
-            let elem = self.expr(&mut idx_cur, Prec::None)?;
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(list_spans.len());
+            let elem_res = self.expr(&mut idx_cur, Prec::None);
+            self.depth = prev_depth;
+            let elem = elem_res?;
             idx = idx_cur.idx;
             if idx < trees.len() {
                 return Err(Syntax::error(
@@ -1213,35 +1357,75 @@ impl Parser {
                     &trees[idx].span,
                 ));
             }
-            return Ok(Spanned::new(AST::Base(Base::List(vec![elem])), span.clone()));
+            let mut out = Spanned::new(AST::Base(Base::List(vec![elem])), cur_span);
+            while let Some(lsp) = list_spans.pop() {
+                out = Spanned::new(AST::Base(Base::List(vec![out])), lsp);
+            }
+            return Ok(out);
+        }
+
+        // Iteratively peel nested single-element non-spread `[ [ ... ] ]` in
+        // value mode too so deep list expressions use O(1) native stack frames (`R19-A-H1`).
+        let mut val_list_spans: Vec<Span> = Vec::new();
+        let mut cur_span = span.clone();
+        while trees.len() == 1 {
+            if let TokenTree::List(inner_trees) = &trees[0].item {
+                if !inner_trees.is_empty() {
+                    if self.depth + val_list_spans.len() + 1 >= MAX_PARSE_DEPTH {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Maximum expression nesting depth ({}) exceeded",
+                                MAX_PARSE_DEPTH
+                            ),
+                            &trees[0].span,
+                        ));
+                    }
+                    val_list_spans.push(cur_span);
+                    cur_span = trees[0].span.clone();
+                    trees = inner_trees;
+                    continue;
+                }
+            }
+            break;
         }
 
         let slices = Self::split_top_level_commas(trees, self.in_type_expr);
 
-        let mut items = Vec::with_capacity(slices.len());
-        for slice in slices {
-            if let Some(first) = slice.first() {
-                if matches!(&first.item, TokenTree::Op(op, _) if op == "..") {
-                    if slice.len() < 2 {
+        let prev_depth = self.depth;
+        self.depth = self.depth.saturating_add(val_list_spans.len());
+        let items_res: Result<Vec<Spanned<AST>>, Syntax> = (|| {
+            let mut items = Vec::with_capacity(slices.len());
+            for slice in slices {
+                if let Some(first) = slice.first() {
+                    if matches!(&first.item, TokenTree::Op(op, _) if op == "..") {
+                        if slice.len() < 2 {
+                            items.push(Spanned::new(
+                                AST::Sugar(Sugar::Spread(None)),
+                                first.span.clone(),
+                            ));
+                            continue;
+                        }
+                        let inner = self.expr(&mut Cursor::new(&slice[1..]), Prec::None)?;
+                        let combined = Span::combine(&first.span, &inner.span);
                         items.push(Spanned::new(
-                            AST::Sugar(Sugar::Spread(None)),
-                            first.span.clone(),
+                            AST::Sugar(Sugar::Spread(Some(Box::new(inner)))),
+                            combined,
                         ));
                         continue;
                     }
-                    let inner = self.expr(&mut Cursor::new(&slice[1..]), Prec::None)?;
-                    let combined = Span::combine(&first.span, &inner.span);
-                    items.push(Spanned::new(
-                        AST::Sugar(Sugar::Spread(Some(Box::new(inner)))),
-                        combined,
-                    ));
-                    continue;
                 }
+                items.push(self.expr(&mut Cursor::new(slice), Prec::None)?);
             }
-            items.push(self.expr(&mut Cursor::new(slice), Prec::None)?);
-        }
+            Ok(items)
+        })();
+        self.depth = prev_depth;
+        let items = items_res?;
 
-        Ok(Spanned::new(AST::Base(Base::List(items)), span.clone()))
+        let mut out = Spanned::new(AST::Base(Base::List(items)), cur_span);
+        while let Some(lsp) = val_list_spans.pop() {
+            out = Spanned::new(AST::Base(Base::List(vec![out])), lsp);
+        }
+        Ok(out)
     }
 
     /// Parses a persistent `Set` literal `#{ ... }`:
@@ -1383,6 +1567,15 @@ impl Parser {
                 }
                 flush(&mut acc, &mut pending, span);
                 spread_count += 1;
+                if self.depth + spread_count * 2 >= MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            MAX_PARSE_DEPTH
+                        ),
+                        &slice[0].span,
+                    ));
+                }
                 let mut i = 1;
                 let mut i_cur = Cursor::at(slice, i);
                 let mixin = self.expr(&mut i_cur, Prec::None)?;
@@ -1430,43 +1623,74 @@ impl Parser {
         Ok(result)
     }
 
+    #[inline(never)]
+    fn parse_paren_form(
+        &mut self,
+        mut trees: &[Spanned<TokenTree>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut outer_spans: Vec<Span> = Vec::new();
+        let mut cur_span = span.clone();
+        while trees.len() == 1 {
+            if let TokenTree::Form(inner) = &trees[0].item {
+                if self.depth + outer_spans.len() + 1 >= MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            MAX_PARSE_DEPTH
+                        ),
+                        &trees[0].span,
+                    ));
+                }
+                outer_spans.push(cur_span);
+                cur_span = trees[0].span.clone();
+                trees = inner;
+                continue;
+            }
+            break;
+        }
+        let mut inner = if trees.is_empty() {
+            Spanned::new(AST::Base(Base::Lit(Lit::Unit)), cur_span)
+        } else {
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(outer_spans.len());
+            let parsed_res = self.expr(&mut Cursor::new(trees), Prec::None);
+            self.depth = prev_depth;
+            let parsed = parsed_res?;
+            if matches!(
+                parsed.item,
+                AST::Base(Base::Tuple(_)) | AST::Base(Base::Label(_, _))
+            ) {
+                Spanned::new(AST::Sugar(Sugar::Group(Box::new(parsed))), cur_span)
+            } else {
+                parsed
+            }
+        };
+        if let Some(outermost) = outer_spans.into_iter().next() {
+            inner.span = outermost;
+        }
+        Ok(inner)
+    }
+
     // TODO: rename to `walk` or something?
     /// Entry point to parse a token tree into an AST
+    #[inline(never)]
     pub(super) fn rule_prefix(&mut self, token_tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
-        let result = match &token_tree.item {
-            TokenTree::Lit(_) => self.literal(token_tree)?,
-            TokenTree::Op(name, _) => {
-                return Err(Syntax::error(
-                    &format!("Unexpected operator `{}`", name),
-                    &token_tree.span,
-                ));
-            }
-            TokenTree::Label(_) => self.label(token_tree)?,
-            TokenTree::Iden(_) => self.symbol(token_tree)?,
-            TokenTree::Form(trees) => {
-                if trees.is_empty() {
-                    Spanned::new(AST::Base(Base::Lit(Lit::Unit)), token_tree.span.clone())
-                } else {
-                    let inner = self.expr(&mut Cursor::new(trees), Prec::None)?;
-                    if matches!(
-                        inner.item,
-                        AST::Base(Base::Tuple(_)) | AST::Base(Base::Label(_, _))
-                    ) {
-                        Spanned::new(
-                            AST::Sugar(Sugar::Group(Box::new(inner))),
-                            token_tree.span.clone(),
-                        )
-                    } else {
-                        inner
-                    }
-                }
-            }
-            TokenTree::Block(lines) => self.parse_block(lines, &token_tree.span)?,
+        match &token_tree.item {
+            TokenTree::Lit(_) => self.literal(token_tree),
+            TokenTree::Op(name, _) => Err(Syntax::error(
+                &format!("Unexpected operator `{}`", name),
+                &token_tree.span,
+            )),
+            TokenTree::Label(_) => self.label(token_tree),
+            TokenTree::Iden(_) => self.symbol(token_tree),
+            TokenTree::Form(trees) => self.parse_paren_form(trees, &token_tree.span),
+            TokenTree::Block(lines) => self.parse_block(lines, &token_tree.span),
             TokenTree::Brace(lines) => {
                 if self.in_type_expr {
-                    self.parse_type_record_brace(lines, &token_tree.span)?
+                    self.parse_type_record_brace(lines, &token_tree.span)
                 } else {
-                    self.parse_map_literal(lines, &token_tree.span, None)?
+                    self.parse_map_literal(lines, &token_tree.span, None)
                 }
             }
             TokenTree::NsBrace(ns, lines) => {
@@ -1476,12 +1700,11 @@ impl Parser {
                         &token_tree.span,
                     ));
                 }
-                self.parse_map_literal(lines, &token_tree.span, Some(ns))?
+                self.parse_map_literal(lines, &token_tree.span, Some(ns))
             }
-            TokenTree::Set(trees) => self.parse_set(trees, &token_tree.span)?,
-            TokenTree::List(trees) => self.parse_list(trees, &token_tree.span)?,
-        };
-        Ok(result)
+            TokenTree::Set(trees) => self.parse_set(trees, &token_tree.span),
+            TokenTree::List(trees) => self.parse_list(trees, &token_tree.span),
+        }
     }
 
     pub(super) fn expr(
@@ -1591,15 +1814,54 @@ impl Parser {
         iden: &str,
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
+        // Fast path for the recursively-nesting control/module keywords so
+        // their stack frames stay minimal on 2 MiB debug stacks.
+        match iden {
+            "if" => self.parse_if(cur),
+            "match" => self.parse_match(cur),
+            "handle" => self.parse_handle(cur),
+            "handler" => self.parse_handler(cur),
+            "restart" => self.parse_restart(cur),
+            "mod" => self.parse_mod(cur),
+            _ => self.parse_iden_prefix_slow(iden, cur),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_iden_prefix_slow(
+        &mut self,
+        iden: &str,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
         if self.in_type_expr && iden == "not" && cur.idx + 1 < cur.trees.len() {
-            let not_span = cur.trees[cur.idx].span.clone();
-            cur.idx += 1;
-            let operand = self.expr(cur, Prec::Call)?;
-            let combined = Span::combine(&not_span, &operand.span);
-            Ok(Spanned::new(
-                AST::Sugar(Sugar::TypeNot(Box::new(operand))),
-                combined,
-            ))
+            // Iteratively peel repeated `not not ...` prefixes in type mode
+            // so deep negation chains use O(1) native stack frames.
+            let mut not_spans = Vec::new();
+            while cur.idx + 1 < cur.trees.len()
+                && matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "not")
+            {
+                if self.depth + not_spans.len() >= MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            MAX_PARSE_DEPTH
+                        ),
+                        &cur.trees[cur.idx].span,
+                    ));
+                }
+                not_spans.push(cur.trees[cur.idx].span.clone());
+                cur.idx += 1;
+            }
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(not_spans.len());
+            let operand_res = self.expr(cur, Prec::Call);
+            self.depth = prev_depth;
+            let mut out = operand_res?;
+            while let Some(not_span) = not_spans.pop() {
+                let combined = Span::combine(&not_span, &out.span);
+                out = Spanned::new(AST::Sugar(Sugar::TypeNot(Box::new(out))), combined);
+            }
+            Ok(out)
         } else if iden == "opaque"
             && matches!(
                 cur.trees.get(cur.idx + 1).map(|t| &t.item),
@@ -1720,88 +1982,112 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
+    fn parse_op_prefix(
+        &mut self,
+        name: &str,
+        spacing: OpSpacing,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if !self.in_type_expr && name == "->" {
+            // Promoted zero-argument thunk shorthand: `-> expr` or `-> do ... end`,
+            // parsed iteratively across chained `-> -> ...` and `-> x -> ...` (`R19-A-H1`).
+            let arrow_span = cur.trees[cur.idx].span.clone();
+            let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), arrow_span);
+            self.parse_value_lambda_chain(vec![unit_pat], cur, false)
+        } else if !self.in_type_expr
+            && name == "@"
+            && matches!(cur.trees.get(cur.idx + 1).map(|t| &t.item), Some(TokenTree::Iden(s)) if s == "pub")
+        {
+            self.parse_pub(cur)
+        } else if name == "-" {
+            if spacing.is_prefix() || spacing.is_synthetic() {
+                let op_span = cur.trees[cur.idx].span.clone();
+                cur.idx += 1;
+                let operand = self.expr(cur, Prec::Field)?;
+                let span = Span::combine(&op_span, &operand.span);
+                Ok(Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span))
+            } else if spacing == OpSpacing::Spaced {
+                Err(Syntax::error(
+                    "Unary `-` must be attached directly to its operand without whitespace (write `-x` instead of `- x`)",
+                    &cur.trees[cur.idx].span,
+                ))
+            } else {
+                Err(Syntax::error(
+                    "Unexpected operator `-` without a left-hand operand",
+                    &cur.trees[cur.idx].span,
+                ))
+            }
+        } else if name == "+" {
+            if spacing.is_prefix() || spacing.is_synthetic() {
+                let op_span = cur.trees[cur.idx].span.clone();
+                cur.idx += 1;
+                let operand = self.expr(cur, Prec::Field)?;
+                let span = Span::combine(&op_span, &operand.span);
+                Ok(Spanned::new(AST::Base(Base::unary_op(UnaryOp::Pos, operand)), span))
+            } else if spacing == OpSpacing::Spaced {
+                Err(Syntax::error(
+                    "Unary `+` must be attached directly to its operand without whitespace (write `+x` instead of `+ x`)",
+                    &cur.trees[cur.idx].span,
+                ))
+            } else {
+                Err(Syntax::error(
+                    "Unexpected operator `+` without a left-hand operand",
+                    &cur.trees[cur.idx].span,
+                ))
+            }
+        } else if !self.in_type_expr && name == "." {
+            if spacing.is_prefix() || spacing.is_synthetic() {
+                self.parse_field_section(cur)
+            } else if spacing == OpSpacing::Spaced {
+                Err(Syntax::error(
+                    "Prefix field accessor `.` must be attached directly to its field name without whitespace (write `.field` instead of `. field`)",
+                    &cur.trees[cur.idx].span,
+                ))
+            } else {
+                Err(Syntax::error(
+                    "Unexpected operator `.` without a left-hand operand",
+                    &cur.trees[cur.idx].span,
+                ))
+            }
+        } else if name == "~" {
+            Err(Syntax::error(
+                "KikkoScript has no unary `~`; use `to-string x` for string conversion or `a ~ b` for string concatenation",
+                &cur.trees[cur.idx].span,
+            ))
+        } else {
+            Err(Syntax::error(
+                &format!("Unexpected operator `{}`", name),
+                &cur.trees[cur.idx].span,
+            ))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_nominal_record_prefix(&mut self, cur: &mut Cursor<'_>) -> Result<Spanned<AST>, Syntax> {
+        let rec_name = match &cur.trees[cur.idx].item {
+            TokenTree::Label(n) => n.clone(),
+            _ => unreachable!(),
+        };
+        let label_span = cur.trees[cur.idx].span.clone();
+        let brace_tok = &cur.trees[cur.idx + 1];
+        let full_span = Span::combine(&label_span, &brace_tok.span);
+        let lines = match &brace_tok.item {
+            TokenTree::Brace(lines) => lines,
+            _ => unreachable!(),
+        };
+        cur.idx += 2;
+        self.parse_nominal_record(rec_name, lines, &full_span)
+    }
+
     pub(super) fn expr_inner(
         &mut self,
         cur: &mut Cursor<'_>,
         prec: Prec,
     ) -> Result<Spanned<AST>, Syntax> {
-
-        let mut left = if let TokenTree::Op(name, spacing) = &cur.trees[cur.idx].item {
+        let left = if let TokenTree::Op(name, spacing) = &cur.trees[cur.idx].item {
             let spacing = *spacing;
-            if !self.in_type_expr && name == "->" {
-                // Promoted zero-argument thunk shorthand: `-> expr` or `-> do ... end`
-                let arrow_span = cur.trees[cur.idx].span.clone();
-                cur.idx += 1;
-                let body = self.expr(cur, Prec::Or)?;
-                let full_span = Span::combine(&arrow_span, &body.span);
-                let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), arrow_span);
-                Spanned::new(AST::Lambda(Lambda::new(unit_pat, body)), full_span)
-            } else if !self.in_type_expr
-                && name == "@"
-                && matches!(cur.trees.get(cur.idx + 1).map(|t| &t.item), Some(TokenTree::Iden(s)) if s == "pub")
-            {
-                self.parse_pub(cur)?
-            } else if name == "-" {
-                if spacing.is_prefix() || spacing.is_synthetic() {
-                    let op_span = cur.trees[cur.idx].span.clone();
-                    cur.idx += 1;
-                    let operand = self.expr(cur, Prec::Field)?;
-                    let span = Span::combine(&op_span, &operand.span);
-                    Spanned::new(AST::Base(Base::unary_op(UnaryOp::Neg, operand)), span)
-                } else if spacing == OpSpacing::Spaced {
-                    return Err(Syntax::error(
-                        "Unary `-` must be attached directly to its operand without whitespace (write `-x` instead of `- x`)",
-                        &cur.trees[cur.idx].span,
-                    ));
-                } else {
-                    return Err(Syntax::error(
-                        "Unexpected operator `-` without a left-hand operand",
-                        &cur.trees[cur.idx].span,
-                    ));
-                }
-            } else if name == "+" {
-                if spacing.is_prefix() || spacing.is_synthetic() {
-                    let op_span = cur.trees[cur.idx].span.clone();
-                    cur.idx += 1;
-                    let operand = self.expr(cur, Prec::Field)?;
-                    let span = Span::combine(&op_span, &operand.span);
-                    Spanned::new(AST::Base(Base::unary_op(UnaryOp::Pos, operand)), span)
-                } else if spacing == OpSpacing::Spaced {
-                    return Err(Syntax::error(
-                        "Unary `+` must be attached directly to its operand without whitespace (write `+x` instead of `+ x`)",
-                        &cur.trees[cur.idx].span,
-                    ));
-                } else {
-                    return Err(Syntax::error(
-                        "Unexpected operator `+` without a left-hand operand",
-                        &cur.trees[cur.idx].span,
-                    ));
-                }
-            } else if !self.in_type_expr && name == "." {
-                if spacing.is_prefix() || spacing.is_synthetic() {
-                    self.parse_field_section(cur)?
-                } else if spacing == OpSpacing::Spaced {
-                    return Err(Syntax::error(
-                        "Prefix field accessor `.` must be attached directly to its field name without whitespace (write `.field` instead of `. field`)",
-                        &cur.trees[cur.idx].span,
-                    ));
-                } else {
-                    return Err(Syntax::error(
-                        "Unexpected operator `.` without a left-hand operand",
-                        &cur.trees[cur.idx].span,
-                    ));
-                }
-            } else if name == "~" {
-                return Err(Syntax::error(
-                    "KikkoScript has no unary `~`; use `to-string x` for string conversion or `a ~ b` for string concatenation",
-                    &cur.trees[cur.idx].span,
-                ));
-            } else {
-                return Err(Syntax::error(
-                    &format!("Unexpected operator `{}`", name),
-                    &cur.trees[cur.idx].span,
-                ));
-            }
+            self.parse_op_prefix(name, spacing, cur)?
         } else if let TokenTree::Iden(iden) = &cur.trees[cur.idx].item {
             self.parse_iden_prefix(iden, cur)?
         } else if !self.in_type_expr
@@ -1811,25 +2097,23 @@ impl Parser {
                 Some(TokenTree::Brace(lines)) if Self::is_nominal_record_brace(lines)
             )
         {
-            let rec_name = match &cur.trees[cur.idx].item {
-                TokenTree::Label(n) => n.clone(),
-                _ => unreachable!(),
-            };
-            let label_span = cur.trees[cur.idx].span.clone();
-            let brace_tok = &cur.trees[cur.idx + 1];
-            let full_span = Span::combine(&label_span, &brace_tok.span);
-            let lines = match &brace_tok.item {
-                TokenTree::Brace(lines) => lines,
-                _ => unreachable!(),
-            };
-            cur.idx += 2;
-            self.parse_nominal_record(rec_name, lines, &full_span)?
+            self.parse_nominal_record_prefix(cur)?
         } else {
             let prefix = self.rule_prefix(&cur.trees[cur.idx])?;
             cur.idx += 1;
             prefix
         };
 
+        self.expr_infix_loop(left, cur, prec)
+    }
+
+    pub(super) fn expr_infix_loop(
+        &mut self,
+        mut left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+        prec: Prec,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut spine_depth = 0usize;
         while cur.idx < cur.trees.len() {
             if matches!(&cur.trees[cur.idx].item, TokenTree::Iden(kw) if kw == "then" || kw == "else")
             {
@@ -1838,10 +2122,230 @@ impl Parser {
             if self.prec(&cur.trees[cur.idx], cur.trees.get(cur.idx + 1))? < prec {
                 break;
             }
-            left = self.rule_infix(left, cur)?;
+            let op_idx = cur.idx;
+            let prev_depth = self.depth;
+            self.depth = prev_depth.saturating_add(spine_depth);
+            let next_res = self.rule_infix(left, cur);
+            self.depth = prev_depth;
+            left = next_res?;
+            let is_flat_container = matches!(
+                &left.item,
+                AST::Base(Base::Tuple(_))
+                    | AST::Sugar(
+                        Sugar::Form(_) | Sugar::TypeUnion(_) | Sugar::TypeIntersection(_)
+                    )
+            );
+            if !is_flat_container {
+                spine_depth += 1;
+                if self.depth + spine_depth >= MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            MAX_PARSE_DEPTH
+                        ),
+                        &cur.trees[op_idx].span,
+                    ));
+                }
+            }
         }
 
         Ok(left)
+    }
+
+    #[inline(never)]
+    fn parse_infix_is(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let tree_span = cur.trees[cur.idx].span.clone();
+        let prev = self.in_type_expr;
+        let has_assign_ahead = !prev
+            && cur.trees[cur.idx + 1..]
+                .iter()
+                .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="));
+        self.in_type_expr = true;
+        let res = if prev || has_assign_ahead {
+            // Top-level binding annotation (`raw :: Port -> Int = ...`,
+            // `make :: Int -> Port can Condition = ...`) or record type
+            // field (`{ f :: Int -> Int, g :: Bool }`): allow `=>`, `->`,
+            // `can`, `|`, `&` directly without mandatory outer parens.
+            cur.idx += 1;
+            if cur.idx >= cur.trees.len() {
+                Err(Syntax::error(
+                    "Expected a type expression after `::`",
+                    &tree_span,
+                ))
+            } else {
+                let right = self.expr(cur, Prec::Pair.left().unwrap_or(Prec::End));
+                right.map(|r| {
+                    let combined = Span::combine(&left.span, &r.span);
+                    Spanned::new(AST::Sugar(Sugar::is(left, r)), combined)
+                })
+            }
+        } else {
+            self.binop(left, cur, true, ResOp::Is, |l, r| AST::Sugar(Sugar::is(l, r)))
+        };
+        self.in_type_expr = prev;
+        res
+    }
+
+    #[inline(never)]
+    fn parse_infix_field(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let dot_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1;
+        if cur.idx >= cur.trees.len() {
+            return Err(Syntax::error("Expected a field name after `.`", &dot_span));
+        }
+        let field_tok = &cur.trees[cur.idx];
+        let field_name = match &field_tok.item {
+            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
+            TokenTree::Lit(Lit::Integer(idx)) if *idx >= 0 && !self.in_type_expr => idx.to_string(),
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a field identifier or tuple index after `.`, found {}",
+                        other
+                    ),
+                    &field_tok.span,
+                ))
+            }
+        };
+        let span = Span::combine(&left.span, &field_tok.span);
+        cur.idx += 1;
+        Ok(Spanned::new(AST::Base(Base::field(left, field_name)), span))
+    }
+
+    #[inline(never)]
+    fn parse_infix_opt_compose(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let synth_id = self.synth_counter;
+        self.synth_counter += 1;
+        let val_sym = self.intern_symbol(&format!("__opt_pipe#{}", synth_id));
+        let none_sym = self.intern_symbol("None");
+        let op_span = cur.trees[cur.idx].span.clone();
+        self.binop(left, cur, true, ResOp::OptCompose, |l, r| {
+            let r_span = r.span.clone();
+            let some_pat = Spanned::new(
+                Pattern::Label(
+                    "Some".to_string(),
+                    Box::new(Spanned::new(Pattern::Symbol(val_sym), op_span.clone())),
+                ),
+                op_span.clone(),
+            );
+            let some_body = Spanned::new(
+                AST::Base(Base::call(
+                    r,
+                    Spanned::new(AST::Base(Base::Symbol(val_sym)), op_span.clone()),
+                )),
+                Span::combine(&op_span, &r_span),
+            );
+            let none_pat = Spanned::new(
+                Pattern::Label(
+                    "None".to_string(),
+                    Box::new(Spanned::new(Pattern::Lit(Lit::Unit), op_span.clone())),
+                ),
+                op_span.clone(),
+            );
+            let none_body = Spanned::new(
+                AST::Base(Base::Label(none_sym, "None".to_string())),
+                op_span.clone(),
+            );
+            AST::Base(Base::match_expr(
+                l,
+                vec![
+                    crate::construct::tree::MatchArm {
+                        pattern: some_pat,
+                        guard: None,
+                        body: some_body,
+                    },
+                    crate::construct::tree::MatchArm {
+                        pattern: none_pat,
+                        guard: None,
+                        body: none_body,
+                    },
+                ],
+            ))
+        })
+    }
+
+    #[inline(never)]
+    fn parse_infix_has_fields(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        cur.idx += 1;
+        let brace_tok = &cur.trees[cur.idx];
+        let brace_span = brace_tok.span.clone();
+        let lines = match &brace_tok.item {
+            TokenTree::Brace(lines) => lines,
+            _ => unreachable!(),
+        };
+        cur.idx += 1;
+        let right = self.parse_type_record_brace(lines, &brace_span)?;
+        let combined = Span::combine(&left.span, &right.span);
+        Ok(Spanned::new(
+            AST::Sugar(Sugar::TypeHasFields(Box::new(left), Box::new(right))),
+            combined,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_infix_as(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let kw_span = cur.trees[cur.idx].span.clone();
+        cur.idx += 1;
+        if cur.idx >= cur.trees.len() {
+            return Err(Syntax::error(
+                "Expected a variable name after `as` in pattern alias (e.g. `Db-Cfg { host, .. } as cfg`)",
+                &kw_span,
+            ));
+        }
+        let rhs_tok = &cur.trees[cur.idx];
+        let right = self.rule_prefix(rhs_tok)?;
+        cur.idx += 1;
+        let combined = Span::combine(&left.span, &right.span);
+        Ok(Spanned::new(
+            AST::Sugar(Sugar::As(Box::new(left), Box::new(right))),
+            combined,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn asymmetric_binop_error(name: &str, spacing: OpSpacing, span: &Span) -> Syntax {
+        if name == "~" {
+            if spacing.is_prefix() {
+                Syntax::error(
+                    "Asymmetric whitespace around `~` (KikkoScript has no unary `~`): write `a ~ b` (or tight `a~b`) for string concatenation, or `a (to-string b)`",
+                    span,
+                )
+            } else {
+                Syntax::error(
+                    "Asymmetric whitespace around binary operator `~`: put spaces on both sides (`a ~ b`) or neither side (`a~b`)",
+                    span,
+                )
+            }
+        } else {
+            Syntax::error(
+                &format!(
+                    "Asymmetric whitespace around binary operator `{0}`: put spaces on both sides (`a {0} b`) or neither side (`a{0}b`)",
+                    name
+                ),
+                span,
+            )
+        }
     }
 
     /// Looks at the current token and parses an infix
@@ -1849,6 +2353,7 @@ impl Parser {
     /// can be used to split an expression across multiple
     /// lines, this function ignores separator tokens
     /// around the operator.
+    #[inline(never)]
     fn rule_infix(
         &mut self,
         left: Spanned<AST>,
@@ -1861,17 +2366,32 @@ impl Parser {
                 cur.idx += 1;
                 let right = self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))?;
                 let combined = Span::combine(&left.span, &right.span);
-                Ok(Spanned::new(
-                    AST::Sugar(Sugar::TypeUnion(Box::new(left), Box::new(right))),
-                    combined,
-                ))
+                let mut members = if matches!(left.item, AST::Sugar(Sugar::TypeUnion(_))) {
+                    match left.item.into_parts() {
+                        crate::construct::tree::AstParts::Sugar(Sugar::TypeUnion(ms)) => ms,
+                        _ => unreachable!(),
+                    }
+                } else {
+                    vec![left]
+                };
+                members.push(right);
+                Ok(Spanned::new(AST::Sugar(Sugar::TypeUnion(members)), combined))
             }
             TokenTree::Op(name, _) if self.in_type_expr && name == "&" => {
                 cur.idx += 1;
                 let right = self.expr(cur, Prec::Inter.left().unwrap_or(Prec::End))?;
                 let combined = Span::combine(&left.span, &right.span);
+                let mut members = if matches!(left.item, AST::Sugar(Sugar::TypeIntersection(_))) {
+                    match left.item.into_parts() {
+                        crate::construct::tree::AstParts::Sugar(Sugar::TypeIntersection(ms)) => ms,
+                        _ => unreachable!(),
+                    }
+                } else {
+                    vec![left]
+                };
+                members.push(right);
                 Ok(Spanned::new(
-                    AST::Sugar(Sugar::TypeIntersection(Box::new(left), Box::new(right))),
+                    AST::Sugar(Sugar::TypeIntersection(members)),
                     combined,
                 ))
             }
@@ -1892,38 +2412,7 @@ impl Parser {
                     Assign => self.assign(left, cur),
                     MutAssign => self.mut_assign(left, cur),
                     Lambda => self.lambda(left, cur),
-                    Is => {
-                        let prev = self.in_type_expr;
-                        let has_assign_ahead = !prev
-                            && cur.trees[cur.idx + 1..]
-                                .iter()
-                                .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="));
-                        self.in_type_expr = true;
-                        let res = if prev || has_assign_ahead {
-                            // Top-level binding annotation (`raw :: Port -> Int = ...`,
-                            // `make :: Int -> Port can Condition = ...`) or record type
-                            // field (`{ f :: Int -> Int, g :: Bool }`): allow `=>`, `->`,
-                            // `can`, `|`, `&` directly without mandatory outer parens.
-                            cur.idx += 1;
-                            if cur.idx >= cur.trees.len() {
-                                Err(Syntax::error(
-                                    "Expected a type expression after `::`",
-                                    &tree.span,
-                                ))
-                            } else {
-                                let right =
-                                    self.expr(cur, Prec::Pair.left().unwrap_or(Prec::End));
-                                right.map(|r| {
-                                    let combined = Span::combine(&left.span, &r.span);
-                                    Spanned::new(AST::Sugar(Sugar::is(left, r)), combined)
-                                })
-                            }
-                        } else {
-                            self.binop(left, cur, true, Is, |l, r| AST::Sugar(Sugar::is(l, r)))
-                        };
-                        self.in_type_expr = prev;
-                        res
-                    }
+                    Is => self.parse_infix_is(left, cur),
                     Pair => {
                         // no expressions left to build
                         // handle the trailing comma
@@ -1933,9 +2422,13 @@ impl Parser {
                         }
 
                         self.binop(left, cur, true, Pair, |l, r| {
-                            let mut tuple = match l.item {
-                                AST::Base(Base::Tuple(t)) => t,
-                                _ => vec![l],
+                            let mut tuple = if matches!(l.item, AST::Base(Base::Tuple(_))) {
+                                match l.item.into_parts() {
+                                    crate::construct::tree::AstParts::Base(Base::Tuple(t)) => t,
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                vec![l]
                             };
                             tuple.push(r);
                             AST::Base(Base::Tuple(tuple))
@@ -1972,123 +2465,18 @@ impl Parser {
                         "Unexpected space before `.` in type path; write `mod.Type` without spaces",
                         &tree.span,
                     )),
-                    Field => {
-                        let dot_span = tree.span.clone();
-                        cur.idx += 1;
-                        if cur.idx >= cur.trees.len() {
-                            return Err(Syntax::error(
-                                "Expected a field name after `.`",
-                                &dot_span,
-                            ));
-                        }
-                        let field_tok = &cur.trees[cur.idx];
-                        let field_name = match &field_tok.item {
-                            TokenTree::Iden(s) | TokenTree::Label(s) => s.clone(),
-                            TokenTree::Lit(Lit::Integer(idx))
-                                if *idx >= 0 && !self.in_type_expr =>
-                            {
-                                idx.to_string()
-                            }
-                            other => {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Expected a field identifier or tuple index after `.`, found {}",
-                                        other
-                                    ),
-                                    &field_tok.span,
-                                ))
-                            }
-                        };
-                        let span = Span::combine(&left.span, &field_tok.span);
-                        cur.idx += 1;
-                        Ok(Spanned::new(
-                            AST::Base(Base::field(left, field_name)),
-                            span,
-                        ))
-                    }
+                    Field => self.parse_infix_field(left, cur),
 
                     // Purely binary operators: accept symmetric spacing (`a op b` or `a`+`op`+`b`),
                     // reject asymmetric spacing (`a op`+`b` or `a`+`op b`) with fix-it hints.
-                    Concat if !spacing.is_symmetric() => {
-                        if spacing.is_prefix() {
-                            Err(Syntax::error(
-                                "Asymmetric whitespace around `~` (KikkoScript has no unary `~`): write `a ~ b` (or tight `a~b`) for string concatenation, or `a (to-string b)`",
-                                &tree.span,
-                            ))
-                        } else {
-                            Err(Syntax::error(
-                                "Asymmetric whitespace around binary operator `~`: put spaces on both sides (`a ~ b`) or neither side (`a~b`)",
-                                &tree.span,
-                            ))
-                        }
-                    }
-                    other_bin if !spacing.is_symmetric() => {
-                        let _ = other_bin;
-                        Err(Syntax::error(
-                            &format!(
-                                "Asymmetric whitespace around binary operator `{0}`: put spaces on both sides (`a {0} b`) or neither side (`a{0}b`)",
-                                name
-                            ),
-                            &tree.span,
-                        ))
+                    _ if !spacing.is_symmetric() => {
+                        Err(Self::asymmetric_binop_error(name, spacing, &tree.span))
                     }
 
                     Compose => self.binop(left, cur, true, Compose, |l, r| {
                         AST::Sugar(Sugar::comp(l, r))
                     }),
-                    OptCompose => {
-                        let synth_id = self.synth_counter;
-                        self.synth_counter += 1;
-                        let val_sym = self.intern_symbol(&format!("__opt_pipe#{}", synth_id));
-                        let none_sym = self.intern_symbol("None");
-                        let op_span = tree.span.clone();
-                        self.binop(left, cur, true, OptCompose, |l, r| {
-                            let r_span = r.span.clone();
-                            let some_pat = Spanned::new(
-                                Pattern::Label(
-                                    "Some".to_string(),
-                                    Box::new(Spanned::new(Pattern::Symbol(val_sym), op_span.clone())),
-                                ),
-                                op_span.clone(),
-                            );
-                            let some_body = Spanned::new(
-                                AST::Base(Base::call(
-                                    r,
-                                    Spanned::new(AST::Base(Base::Symbol(val_sym)), op_span.clone()),
-                                )),
-                                Span::combine(&op_span, &r_span),
-                            );
-                            let none_pat = Spanned::new(
-                                Pattern::Label(
-                                    "None".to_string(),
-                                    Box::new(Spanned::new(
-                                        Pattern::Lit(Lit::Unit),
-                                        op_span.clone(),
-                                    )),
-                                ),
-                                op_span.clone(),
-                            );
-                            let none_body = Spanned::new(
-                                AST::Base(Base::Label(none_sym, "None".to_string())),
-                                op_span.clone(),
-                            );
-                            AST::Base(Base::match_expr(
-                                l,
-                                vec![
-                                    crate::construct::tree::MatchArm {
-                                        pattern: some_pat,
-                                        guard: None,
-                                        body: some_body,
-                                    },
-                                    crate::construct::tree::MatchArm {
-                                        pattern: none_pat,
-                                        guard: None,
-                                        body: none_body,
-                                    },
-                                ],
-                            ))
-                        })
-                    }
+                    OptCompose => self.parse_infix_opt_compose(left, cur),
                     Concat => self.binop(left, cur, true, Concat, |l, r| {
                         AST::Base(Base::binop(BinOp::Concat, l, r))
                     }),
@@ -2108,9 +2496,7 @@ impl Parser {
                     Rem => self.binop(left, cur, true, Rem, |l, r| {
                         AST::Base(Base::binop(BinOp::Rem, l, r))
                     }),
-                    Pow => self.binop(left, cur, false, Pow, |l, r| {
-                        AST::Base(Base::binop(BinOp::Pow, l, r))
-                    }),
+                    Pow => self.parse_pow_chain(left, cur),
                     Equal => self.binop(left, cur, true, Equal, |l, r| {
                         AST::Base(Base::binop(BinOp::Equal, l, r))
                     }),
@@ -2147,39 +2533,11 @@ impl Parser {
                         Some(TokenTree::Brace(_))
                     ) =>
             {
-                cur.idx += 1;
-                let brace_tok = &cur.trees[cur.idx];
-                let brace_span = brace_tok.span.clone();
-                let lines = match &brace_tok.item {
-                    TokenTree::Brace(lines) => lines,
-                    _ => unreachable!(),
-                };
-                cur.idx += 1;
-                let right = self.parse_type_record_brace(lines, &brace_span)?;
-                let combined = Span::combine(&left.span, &right.span);
-                Ok(Spanned::new(
-                    AST::Sugar(Sugar::TypeHasFields(Box::new(left), Box::new(right))),
-                    combined,
-                ))
+                self.parse_infix_has_fields(left, cur)
             }
 
             TokenTree::Iden(name) if !self.in_type_expr && name == "as" => {
-                let kw_span = tree.span.clone();
-                cur.idx += 1;
-                if cur.idx >= cur.trees.len() {
-                    return Err(Syntax::error(
-                        "Expected a variable name after `as` in pattern alias (e.g. `Db-Cfg { host, .. } as cfg`)",
-                        &kw_span,
-                    ));
-                }
-                let rhs_tok = &cur.trees[cur.idx];
-                let right = self.rule_prefix(rhs_tok)?;
-                cur.idx += 1;
-                let combined = Span::combine(&left.span, &right.span);
-                Ok(Spanned::new(
-                    AST::Sugar(Sugar::As(Box::new(left), Box::new(right))),
-                    combined,
-                ))
+                self.parse_infix_as(left, cur)
             }
 
             TokenTree::Iden(name) if !self.in_type_expr && (name == "and" || name == "or") => {
@@ -2558,6 +2916,85 @@ impl Parser {
         }
         ResOp::try_new(name)
             .ok_or_else(|| Syntax::error(&format!("Invalid operator `{}`", name), span))
+    }
+
+    /// Iteratively collects right-associative `a ** b ** c` chains in O(1)
+    /// native stack frames while enforcing `MAX_PARSE_DEPTH` (`R19-A-H1`).
+    #[inline(never)]
+    fn parse_pow_chain(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let rhs_prec = Prec::Pow.left().unwrap_or(Prec::End);
+        let mut operands = vec![left];
+        loop {
+            if self.depth + operands.len() >= MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        MAX_PARSE_DEPTH
+                    ),
+                    &cur.trees[cur.idx].span,
+                ));
+            }
+            cur.idx += 1; // move past `**`
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(operands.len());
+            let rhs_res = self.expr(cur, rhs_prec);
+            self.depth = prev_depth;
+            operands.push(rhs_res?);
+            if cur.idx >= cur.trees.len() {
+                break;
+            }
+            match &cur.trees[cur.idx].item {
+                TokenTree::Op(op, spacing) if op == "**" => {
+                    if !spacing.is_symmetric() {
+                        return Err(Self::asymmetric_binop_error(
+                            op,
+                            *spacing,
+                            &cur.trees[cur.idx].span,
+                        ));
+                    }
+                }
+                _ => break,
+            }
+        }
+        let mut acc = operands.pop().unwrap();
+        while let Some(lhs) = operands.pop() {
+            let combined = Span::combine(&lhs.span, &acc.span);
+            acc = Spanned::new(AST::Base(Base::binop(BinOp::Pow, lhs, acc)), combined);
+        }
+        Ok(acc)
+    }
+
+    /// Finishes an already-started lambda body expression at `Prec::Or`,
+    /// optionally parsing direct `:=` mutation when `allow_mut_assign` is true.
+    pub(super) fn finish_lambda_body(
+        &mut self,
+        start_lhs: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+        allow_mut_assign: bool,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let lhs = self.expr_infix_loop(start_lhs, cur, Prec::Or)?;
+        if allow_mut_assign && cur.idx < cur.trees.len() {
+            if let TokenTree::Op(op, spacing) = &cur.trees[cur.idx].item {
+                if op == ":=" {
+                    if !spacing.is_symmetric() {
+                        return Err(Syntax::error(
+                            "Asymmetric whitespace around binary operator `:=`: put spaces on both sides (`a := b`) or neither side (`a:=b`)",
+                            &cur.trees[cur.idx].span,
+                        ));
+                    }
+                    let pat = self.ast_to_pattern(lhs)?;
+                    cur.idx += 1;
+                    let rhs = self.expr(cur, Prec::Or)?;
+                    let combined = Span::combine(&pat.span, &rhs.span);
+                    return Ok(Spanned::new(AST::Base(Base::mut_assign(pat, rhs)), combined));
+                }
+            }
+        }
+        Ok(lhs)
     }
 
     /// Parses an expression inside an `if`/`else` branch or lambda body,

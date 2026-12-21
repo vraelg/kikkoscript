@@ -6,7 +6,7 @@ use alloc::{
 };
 use crate::error::RegexCompileError;
 use super::{
-    ast::{node_has_backref, RegexFlags, RegexProgram},
+    ast::{annotate_conj_metadata, node_has_backref, RegexFlags, RegexProgram},
     matcher::{next_unit_end_budgeted, MatchSignal, Matcher, DEFAULT_MAX_RULE_DEPTH},
     parser::RxParser,
     types::{RegexMatch, RegexRuntimeError},
@@ -130,7 +130,7 @@ impl RegexProgram {
             in_bracket_group: 0,
             next_pos_slot: 0,
         };
-        let root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
+        let mut root = parser.parse_alt(None).map_err(RegexCompileError::new)?;
         parser.skip_ws_and_comments();
         if parser.pos < parser.src.len() {
             return Err(RegexCompileError::new(format!(
@@ -139,6 +139,7 @@ impl RegexProgram {
                 parser.pos
             )));
         }
+        annotate_conj_metadata(&mut root);
         let has_backrefs = node_has_backref(&root);
         Ok(RegexProgram {
             source: pattern.to_string(),

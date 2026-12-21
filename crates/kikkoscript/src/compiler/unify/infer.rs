@@ -20,303 +20,124 @@ use super::{
     Unifier,
 };
 
+struct ForwardBlockState {
+    active: bool,
+    forward_syms: HashSet<UniqueSymbol>,
+    pending_gen: Vec<(UniqueSymbol, Ty)>,
+    pending_syms: HashSet<UniqueSymbol>,
+    clamped_syms: Vec<UniqueSymbol>,
+    remaining_defs: usize,
+    wanted_len: (usize, usize),
+}
+
+struct SingleSymAssignPrep<'a> {
+    is_mut: bool,
+    non_exp: bool,
+    assign_contract_checks: Vec<(String, super::DictAccess)>,
+    ann_spec: Option<(Ty, &'a Spanned<TypeExpr>)>,
+    ann_record_snapshots: Vec<(TyVarId, BTreeSet<String>, bool, bool)>,
+    prev_givens_len: usize,
+    explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)>,
+    placeholder: Option<Ty>,
+    bidirectional_target: Option<(Ty, &'a Spanned<TypeExpr>)>,
+}
+
 impl Unifier {
     // -------------------------------------------------------------------------
     // Expression & Pattern Type Inference
     // -------------------------------------------------------------------------
 
+    #[inline(never)]
     pub(super) fn infer(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
         let span = &sst.span;
-        let res = match &sst.item {
+        if self.limits.infer_depth >= super::MAX_INFER_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum expression nesting depth ({}) exceeded during type inference",
+                    super::MAX_INFER_DEPTH
+                ),
+                span,
+            ));
+        }
+        self.limits.infer_depth += 1;
+        let res = self.infer_dispatch(sst, eff);
+        self.limits.infer_depth -= 1;
+        if let (Ok(ref ty), Some(ref mut st)) = (&res, &mut self.trackers.side_table) {
+            st.expr_types.insert(span.key(), ty.clone());
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn infer_dispatch(&mut self, sst: &Spanned<SST>, eff: &EffectRow) -> Result<Ty, Syntax> {
+        let span = &sst.span;
+        match &sst.item {
             SST::Base(base) => match base {
                 Base::Wildcard => Err(Syntax::error(
                     "`_` is a wildcard pattern and cannot be used as a value",
                     span,
                 )),
-
-                Base::Lit(lit) => Ok(match lit {
-                    Lit::Unit => Ty::Unit,
-                    Lit::Integer(_) => Ty::Int,
-                    Lit::Float(_) => Ty::Float,
-                    Lit::Rat(_) => Ty::Rat,
-                    Lit::Regex(_) => Ty::Regex,
-                    Lit::Decimal(_) => {
-                        let ty = self.fresh_ty_var(VarKind::Fractional);
-                        if let Ty::Var(id) = ty {
-                            self.trackers.decimal_lit_vars.push((span.key(), id));
-                        }
-                        ty
-                    }
-                    Lit::Boolean(_) => Ty::Bool,
-                    Lit::String(_) => Ty::String,
-                    Lit::Keyword(_) => Ty::Keyword,
-                }),
-
-                Base::Symbol(sym) => {
-                    let scheme = self.scopes.env.get(sym).cloned().ok_or_else(|| {
-                        let name = self
-                            .scopes
-                            .symbol_names
-                            .get(sym)
-                            .map(String::as_str)
-                            .unwrap_or("symbol");
-                        Syntax::error(
-                            &format!("Unbound variable `{}` during type inference", name),
-                            span,
-                        )
-                    })?;
-                    self.instantiate_at_site(*sym, &scheme, span)
-                }
-
-                // In hoisted SST, bound labels (such as `effect Write`) have
-                // already been lowered to `Base::Symbol(unique)`, so any
-                // remaining `Base::Label(_, name)` must be a declared ADT
-                // constructor. (Open condition/warning/restart tags are
-                // accepted only via `infer_open_tag_expr`.)
-                Base::Label(_, name) => {
-                    if let Some((payload_ty, adt_ty, is_nullary)) =
-                        self.instantiate_adt_ctor(name, span)?
-                    {
-                        if is_nullary {
-                            return Ok(adt_ty);
-                        } else {
-                            let fn_eff = self.fresh_effect_row();
-                            if let Some(payload_te) = self.adt_ctor_payload_type_expr(name) {
-                                let checks =
-                                    self.contract_chain_for_portable_type_expr(&payload_te, true);
-                                if !checks.is_empty() {
-                                    self.add_effect_tag(&fn_eff, EffectTag::condition(), span)?;
-                                    self.traits.trait_plan
-                                        .contract_ctor_fn_sites
-                                        .insert(span.key(), (name.clone(), checks));
-                                }
-                            }
-                            return Ok(Ty::Function {
-                                arg: Box::new(payload_ty),
-                                ret: Box::new(adt_ty),
-                                effect: fn_eff,
-                            });
-                        }
-                    }
-                    if name == "True" || name == "False" {
-                        let lower = if name == "True" { "true" } else { "false" };
-                        return Err(Syntax::error(
-                            &format!(
-                                "Unknown constructor `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
-                                name, lower
-                            ),
-                            span,
-                        ));
-                    }
-                    Err(Syntax::error(
-                        &format!(
-                            "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
-                            name, name
-                        ),
-                        span,
-                    ))
-                }
-
-                Base::Tuple(elems) => {
-                    let mut tys = Vec::with_capacity(elems.len());
-                    for elem in elems {
-                        tys.push(self.infer(elem, eff)?);
-                    }
-                    Ok(Ty::Tuple(tys))
-                }
-
-                Base::List(items) => {
-                    let mut elem_ty = self.fresh_ty_var(VarKind::Any);
-                    let mut seen_tys: Vec<(Ty, Span)> = Vec::with_capacity(items.len());
-                    for item in items {
-                        let item_ty = self.infer(item, eff)?;
-                        if seen_tys.is_empty() {
-                            elem_ty = item_ty.clone();
-                            seen_tys.push((item_ty, item.span.clone()));
-                            continue;
-                        }
-                        let mark = self.begin_trail();
-                        if let Ok(joined) = self.join_effect_types(&elem_ty, &item_ty, &item.span) {
-                            self.commit_trail(mark);
-                            elem_ty = joined;
-                            seen_tys.push((item_ty, item.span.clone()));
-                        } else {
-                            self.rollback_trail(mark);
-                            let w_elem = self.widen_set_types_deep(&elem_ty);
-                            let w_item = self.widen_set_types_deep(&item_ty);
-                            if w_elem != self.prune_ty(&elem_ty) || w_item != self.prune_ty(&item_ty) {
-                                let mut widened = w_elem;
-                                for (prev_ty, prev_sp) in &seen_tys {
-                                    let w_prev = self.widen_set_types_deep(prev_ty);
-                                    widened = self.join_effect_types(&widened, &w_prev, prev_sp)?;
-                                }
-                                widened = self.join_effect_types(&widened, &w_item, &item.span)?;
-                                elem_ty = widened;
-                                seen_tys.push((item_ty, item.span.clone()));
-                            } else {
-                                self.unify(&elem_ty, &item_ty, &item.span)?;
-                            }
-                        }
-                    }
-                    Ok(Ty::List(Box::new(elem_ty)))
-                }
-
-                Base::Record(fields) => {
-                    let mut map = BTreeMap::new();
-                    for (name, val) in fields {
-                        let val_ty = self.infer(val, eff)?;
-                        map.insert(name.clone(), val_ty);
-                    }
-                    Ok(Ty::Record(FieldRow::from_fields(map, None)))
-                }
-
+                Base::Lit(lit) => Ok(self.infer_lit(lit, span)),
+                Base::Symbol(sym) => self.infer_symbol(*sym, span),
+                Base::Label(_, name) => self.infer_label(name, span),
+                Base::Tuple(elems) => self.infer_tuple(elems, eff),
+                Base::List(items) => self.infer_list(items, eff),
+                Base::Record(fields) => self.infer_record(fields, eff),
                 Base::NominalRecord(rec_name, fields) => {
                     self.infer_nominal_record(rec_name, fields, eff, span)
                 }
-
-                Base::RecordUpdate(base, fields) => {
-                    let base_ty = self.infer(base, eff)?;
-                    let (mut result_fields, tail) =
-                        self.extract_structural_record_fields(&base_ty, &base.span)?;
-
-                    let mut updated_vals = Vec::with_capacity(fields.len());
-                    for (name, val) in fields {
-                        updated_vals.push((name.clone(), self.infer(val, eff)?));
-                    }
-
-                    // Leijen Scoped Labels: `{ ..base, k = v }` extends or shadows
-                    // `base`'s fields on the outside without requiring `k` to exist
-                    // on `base`, preserving all untouched fields in `tail`.
-                    for (name, val_ty) in updated_vals {
-                        result_fields.insert(name, val_ty);
-                    }
-                    Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
-                }
-
+                Base::RecordUpdate(base, fields) => self.infer_record_update(base, fields, eff),
                 Base::NominalRecordUpdate(rec_name, base, fields) => {
                     self.infer_nominal_record_update(rec_name, base, fields, eff, span)
                 }
-
                 Base::Field(rec, field) => self.infer_field(rec, field, eff, span),
-
                 Base::Block(stmts) => self.infer_block(stmts, eff, span),
-
                 Base::Assign(pat, expr) => {
                     self.infer_assign(pat, expr, eff)?;
                     Ok(Ty::Unit)
                 }
-
                 Base::DeclareMut(_, _) | Base::MutAssign(_, _) => {
                     unreachable!("DeclareMut and MutAssign are lowered to Assign during hoisting")
                 }
-
                 Base::Effect(sym, name) => {
-                    // May already be pre-registered by `infer_block` so `type`
-                    // aliases referencing `can Eff` resolve against the exact
-                    // same generative `EffectTag`.
                     self.register_effect_decl(*sym, name, span);
                     Ok(Ty::Unit)
                 }
-
                 Base::EffectAlias(name, row) => {
                     self.register_effect_alias(name, row, span)?;
                     Ok(Ty::Unit)
                 }
-
                 Base::Builtin(Builtin::RecordMerge) => Err(Syntax::error(
                     "`record-merge` must be applied directly to two records (`record-merge override base`)",
                     span,
                 )),
-
                 Base::Builtin(b) => Ok(self.infer_builtin(*b)),
-
-                Base::TypeDecl(td) => {
-                    self.register_type_decl(td, span)?;
-                    self.validate_type_decl(td, span)?;
-                    self.infer_contract_decl(td, eff, span)?;
-                    Ok(Ty::Unit)
-                }
-
+                Base::TypeDecl(td) => self.infer_type_decl_stmt(td, eff, span),
                 Base::Trait(decl) => {
                     self.infer_trait(decl)?;
                     Ok(Ty::Unit)
                 }
-
                 Base::Impl(impl_decl) => {
                     self.infer_impl(impl_decl, eff, span)?;
                     Ok(Ty::Unit)
                 }
-
                 Base::TypeAscribe(expr, ty_expr) => {
-                    let ann_ty = self.resolve_type_expr(ty_expr)?;
-                    let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
-                    if !checks.is_empty() {
-                        self.add_contract_condition_effect(eff, &ty_expr.span)?;
-                        self.traits.trait_plan
-                            .contract_ascribe_sites
-                            .insert(span.key(), checks);
-                    }
-                    if self.ty_needs_bidirectional(&ann_ty) {
-                        self.check_expr(expr, &ann_ty, eff)?;
-                    } else {
-                        let expr_ty = self.infer(expr, eff)?;
-                        if self.ty_needs_bidirectional(&expr_ty) {
-                            self.check_subtype(&expr_ty, &ann_ty, &ty_expr.span)?;
-                        } else {
-                            self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
-                        }
-                    }
-                    Ok(ann_ty)
+                    self.infer_type_ascribe(expr, ty_expr, eff, span)
                 }
-
-                Base::Raise(expr) => {
-                    let expr_ty = self.infer(expr, eff)?;
-                    for tag in self.infer_signal_tags(expr, &expr_ty, false) {
-                        self.add_effect_tag(eff, tag, span)?;
-                    }
-                    Ok(self.fresh_ty_var(VarKind::Any))
-                }
-
-                Base::Warn(expr) => {
-                    let expr_ty = self.infer(expr, eff)?;
-                    for tag in self.infer_signal_tags(expr, &expr_ty, true) {
-                        self.add_effect_tag(eff, tag, span)?;
-                    }
-                    Ok(Ty::Unit)
-                }
-
+                Base::Raise(expr) => self.infer_raise(expr, eff, span),
+                Base::Warn(expr) => self.infer_warn(expr, eff, span),
                 Base::Call(fun, arg) => self.infer_call(fun, arg, eff, span),
-
                 Base::BinOp(op, left, right) => self.infer_binop(*op, left, right, eff, span),
-
                 Base::UnaryOp(op @ (UnaryOp::Neg | UnaryOp::Pos), operand) => {
-                    let op_ty = self.infer(operand, eff)?;
-                    if matches!(self.prune_ty(&op_ty), Ty::Function { .. }) {
-                        let op_str = if matches!(op, UnaryOp::Neg) { "-" } else { "+" };
-                        return Err(Syntax::error(
-                            &format!(
-                                "Unary `{0}` binds tighter than function application, so `{0}f x` parses as `({0}f) x` (cannot apply `{0}` to function `{1}`); parenthesize the call as `{0}(f x)`",
-                                op_str,
-                                self.resolve_ty(&op_ty)
-                            ),
-                            span,
-                        ));
-                    }
-                    let num = self.fresh_ty_var(VarKind::Numeric);
-                    self.unify(&op_ty, &num, span)?;
-                    Ok(num)
+                    self.infer_unary_op(*op, operand, eff, span)
                 }
-
                 Base::If(cond, then_b, else_b) => {
                     self.infer_if_hybrid(cond, then_b, else_b, None, eff, span)
                 }
-
                 Base::Match(scrutinee, arms) => {
                     self.infer_match_with_expected(scrutinee, arms, None, eff, span)
                 }
-
                 Base::TypeUse(tu) => self.infer_type_use(&tu.0, &tu.1),
-
                 Base::Module(_, _)
                 | Base::Use(_)
                 | Base::Pub(_)
@@ -326,20 +147,310 @@ impl Unifier {
                     unreachable!("Lowered during hoisting before unification")
                 }
             },
-
             SST::ScopedLambda(sl) => self.infer_lambda(sl),
             SST::ScopedModule(sm) => self.infer_module(sm, eff),
             SST::ScopedHandle(sh) => self.infer_handle(sh, eff, span),
             SST::ScopedRestart(sr) => self.infer_restart(sr, eff),
-            SST::ScopedDefer(sl) => {
-                let _ = self.with_decl_scope(|u| u.infer(&sl.body, eff))?;
-                Ok(Ty::Unit)
-            }
-        };
-        if let (Ok(ref ty), Some(ref mut st)) = (&res, &mut self.trackers.side_table) {
-            st.expr_types.insert(span.key(), ty.clone());
+            SST::ScopedDefer(sl) => self.infer_defer(sl, eff),
         }
-        res
+    }
+
+    #[inline(never)]
+    fn infer_lit(&mut self, lit: &Lit, span: &Span) -> Ty {
+        match lit {
+            Lit::Unit => Ty::Unit,
+            Lit::Integer(_) => Ty::Int,
+            Lit::Float(_) => Ty::Float,
+            Lit::Rat(_) => Ty::Rat,
+            Lit::Regex(_) => Ty::Regex,
+            Lit::Decimal(_) => {
+                let ty = self.fresh_ty_var(VarKind::Fractional);
+                if let Ty::Var(id) = ty {
+                    self.trackers.decimal_lit_vars.push((span.key(), id));
+                }
+                ty
+            }
+            Lit::Boolean(_) => Ty::Bool,
+            Lit::String(_) => Ty::String,
+            Lit::Keyword(_) => Ty::Keyword,
+        }
+    }
+
+    #[inline(never)]
+    fn infer_symbol(&mut self, sym: UniqueSymbol, span: &Span) -> Result<Ty, Syntax> {
+        let scheme = self.scopes.env.get(&sym).cloned().ok_or_else(|| {
+            let name = self
+                .scopes
+                .symbol_names
+                .get(&sym)
+                .map(String::as_str)
+                .unwrap_or("symbol");
+            Syntax::error(
+                &format!("Unbound variable `{}` during type inference", name),
+                span,
+            )
+        })?;
+        self.instantiate_at_site(sym, &scheme, span)
+    }
+
+    #[inline(never)]
+    fn infer_label(&mut self, name: &str, span: &Span) -> Result<Ty, Syntax> {
+        // In hoisted SST, bound labels (such as `effect Write`) have
+        // already been lowered to `Base::Symbol(unique)`, so any
+        // remaining `Base::Label(_, name)` must be a declared ADT
+        // constructor. (Open condition/warning/restart tags are
+        // accepted only via `infer_open_tag_expr`.)
+        if let Some((payload_ty, adt_ty, is_nullary)) = self.instantiate_adt_ctor(name, span)? {
+            if is_nullary {
+                return Ok(adt_ty);
+            } else {
+                let fn_eff = self.fresh_effect_row();
+                if let Some(payload_te) = self.adt_ctor_payload_type_expr(name) {
+                    let checks = self.contract_chain_for_portable_type_expr(&payload_te, true);
+                    if !checks.is_empty() {
+                        self.add_effect_tag(&fn_eff, EffectTag::condition(), span)?;
+                        self.traits
+                            .trait_plan
+                            .contract_ctor_fn_sites
+                            .insert(span.key(), (name.to_string(), checks));
+                    }
+                }
+                return Ok(Ty::Function {
+                    arg: Box::new(payload_ty),
+                    ret: Box::new(adt_ty),
+                    effect: fn_eff,
+                });
+            }
+        }
+        if name == "True" || name == "False" {
+            let lower = if name == "True" { "true" } else { "false" };
+            return Err(Syntax::error(
+                &format!(
+                    "Unknown constructor `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
+                    name, lower
+                ),
+                span,
+            ));
+        }
+        Err(Syntax::error(
+            &format!(
+                "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
+                name, name
+            ),
+            span,
+        ))
+    }
+
+    #[inline(never)]
+    fn infer_tuple(&mut self, elems: &[Spanned<SST>], eff: &EffectRow) -> Result<Ty, Syntax> {
+        let mut tys = Vec::with_capacity(elems.len());
+        for elem in elems {
+            tys.push(self.infer(elem, eff)?);
+        }
+        Ok(Ty::Tuple(tys))
+    }
+
+    #[inline(never)]
+    fn infer_list(&mut self, items: &[Spanned<SST>], eff: &EffectRow) -> Result<Ty, Syntax> {
+        let mut elem_ty = self.fresh_ty_var(VarKind::Any);
+        let mut seen_tys: Vec<(Ty, Span)> = Vec::with_capacity(items.len());
+        for item in items {
+            let item_ty = self.infer(item, eff)?;
+            if seen_tys.is_empty() {
+                elem_ty = item_ty.clone();
+                seen_tys.push((item_ty, item.span.clone()));
+                continue;
+            }
+            let mark = self.begin_trail();
+            match self.join_effect_types(&elem_ty, &item_ty, &item.span) {
+                Ok(joined) => {
+                    self.commit_trail(mark);
+                    elem_ty = joined;
+                    seen_tys.push((item_ty, item.span.clone()));
+                }
+                Err(err) => {
+                    self.rollback_trail(mark);
+                    if err.reason().contains("exceeded") {
+                        return Err(err);
+                    }
+                    let w_elem = self.widen_set_types_deep_opt(&elem_ty);
+                    let w_item = self.widen_set_types_deep_opt(&item_ty);
+                    if w_elem.is_some() || w_item.is_some() {
+                        let mut widened = w_elem.unwrap_or_else(|| elem_ty.clone());
+                        for (prev_ty, prev_sp) in &seen_tys {
+                            let w_prev = self.widen_set_types_deep_opt(prev_ty);
+                            widened = self.join_effect_types(
+                                &widened,
+                                w_prev.as_ref().unwrap_or(prev_ty),
+                                prev_sp,
+                            )?;
+                        }
+                        widened = self.join_effect_types(
+                            &widened,
+                            w_item.as_ref().unwrap_or(&item_ty),
+                            &item.span,
+                        )?;
+                        elem_ty = widened;
+                        seen_tys.push((item_ty, item.span.clone()));
+                    } else {
+                        self.unify(&elem_ty, &item_ty, &item.span)?;
+                    }
+                }
+            }
+        }
+        Ok(Ty::List(Box::new(elem_ty)))
+    }
+
+    #[inline(never)]
+    fn infer_record(
+        &mut self,
+        fields: &[(String, Spanned<SST>)],
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        let mut map = BTreeMap::new();
+        for (name, val) in fields {
+            let val_ty = self.infer(val, eff)?;
+            map.insert(name.clone(), val_ty);
+        }
+        Ok(Ty::Record(FieldRow::from_fields(map, None)))
+    }
+
+    #[inline(never)]
+    fn infer_record_update(
+        &mut self,
+        base: &Spanned<SST>,
+        fields: &[(String, Spanned<SST>)],
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        let base_ty = self.infer(base, eff)?;
+        let (mut result_fields, tail) =
+            self.extract_structural_record_fields(&base_ty, &base.span)?;
+
+        let mut updated_vals = Vec::with_capacity(fields.len());
+        for (name, val) in fields {
+            updated_vals.push((name.clone(), self.infer(val, eff)?));
+        }
+
+        // Leijen Scoped Labels: `{ ..base, k = v }` extends or shadows
+        // `base`'s fields on the outside without requiring `k` to exist
+        // on `base`, preserving all untouched fields in `tail`.
+        for (name, val_ty) in updated_vals {
+            result_fields.insert(name, val_ty);
+        }
+        Ok(Ty::Record(FieldRow::from_fields(result_fields, tail)))
+    }
+
+    #[inline(never)]
+    fn infer_type_decl_stmt(
+        &mut self,
+        td: &crate::construct::tree::TypeDecl<Spanned<SST>, UniqueSymbol>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        self.register_type_decl(td, span)?;
+        self.validate_type_decl(td, span)?;
+        self.infer_contract_decl(td, eff, span)?;
+        Ok(Ty::Unit)
+    }
+
+    #[inline(never)]
+    fn infer_type_ascribe(
+        &mut self,
+        expr: &Spanned<SST>,
+        ty_expr: &Spanned<TypeExpr>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let ann_ty = self.resolve_type_expr(ty_expr)?;
+        let checks = self.contract_chain_for_type_expr(&ty_expr.item, true);
+        if !checks.is_empty() {
+            self.add_contract_condition_effect(eff, &ty_expr.span)?;
+            self.traits
+                .trait_plan
+                .contract_ascribe_sites
+                .insert(span.key(), checks);
+        }
+        if self.ty_needs_bidirectional(&ann_ty) {
+            self.check_expr(expr, &ann_ty, eff)?;
+        } else {
+            let expr_ty = self.infer(expr, eff)?;
+            if self.ty_needs_bidirectional(&expr_ty) {
+                self.check_subtype(&expr_ty, &ann_ty, &ty_expr.span)?;
+            } else {
+                self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
+            }
+        }
+        Ok(ann_ty)
+    }
+
+    #[inline(never)]
+    fn infer_raise(
+        &mut self,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let expr_ty = self.infer(expr, eff)?;
+        self.note_effect_escape_payload(&expr_ty);
+        self.note_ty_escape_sink_vars(&expr_ty, span)?;
+        for tag in self.infer_signal_tags(expr, &expr_ty, false) {
+            self.add_effect_tag(eff, tag, span)?;
+        }
+        Ok(self.fresh_ty_var(VarKind::Any))
+    }
+
+    #[inline(never)]
+    fn infer_warn(
+        &mut self,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let expr_ty = self.infer(expr, eff)?;
+        self.note_effect_escape_payload(&expr_ty);
+        self.note_ty_escape_sink_vars(&expr_ty, span)?;
+        for tag in self.infer_signal_tags(expr, &expr_ty, true) {
+            self.add_effect_tag(eff, tag, span)?;
+        }
+        Ok(Ty::Unit)
+    }
+
+    #[inline(never)]
+    fn infer_unary_op(
+        &mut self,
+        op: UnaryOp,
+        operand: &Spanned<SST>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let op_ty = self.infer(operand, eff)?;
+        if matches!(self.prune_ty(&op_ty), Ty::Function { .. }) {
+            let op_str = if matches!(op, UnaryOp::Neg) { "-" } else { "+" };
+            return Err(Syntax::error(
+                &format!(
+                    "Unary `{0}` binds tighter than function application, so `{0}f x` parses as `({0}f) x` (cannot apply `{0}` to function `{1}`); parenthesize the call as `{0}(f x)`",
+                    op_str,
+                    self.resolve_ty(&op_ty)
+                ),
+                span,
+            ));
+        }
+        let num = self.fresh_ty_var(VarKind::Numeric);
+        self.unify(&op_ty, &num, span)?;
+        Ok(num)
+    }
+
+    #[inline(never)]
+    fn infer_defer(
+        &mut self,
+        sl: &ScopedLambda<Spanned<SST>>,
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        self.with_decl_scope_and_effects_unit(&Ty::Unit, eff, &sl.body.span, |u| {
+            let _ = u.infer(&sl.body, eff)?;
+            Ok(())
+        })?;
+        Ok(Ty::Unit)
     }
 
     #[inline(never)]
@@ -500,79 +611,10 @@ impl Unifier {
             if scheme.trait_bounds.is_empty() {
                 return self.instantiate(&scheme, span);
             }
-            let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
-            for &(id, kind) in &scheme.ty_vars {
-                ty_subst.insert(id, self.fresh_ty_var(kind));
-            }
-            let mut row_subst: HashMap<crate::common::RowVarId, crate::common::RowVarId> =
-                HashMap::new();
-            for &rv in &scheme.row_vars {
-                let fresh = match self.arena.row_vars[rv.0] {
-                    super::RowVarState::UnboundField { .. }
-                    | super::RowVarState::LinkField(_)
-                    | super::RowVarState::SkolemField { .. } => self.fresh_field_row_var(),
-                    super::RowVarState::UnboundEffect { .. }
-                    | super::RowVarState::LinkEffect(_) => self.fresh_effect_row_var(),
-                };
-                row_subst.insert(rv, fresh);
-            }
-            let mut budget = super::MAX_RESOLVE_NODES;
-            for (rv, elem_ty) in &scheme.homogeneous_rows {
-                if let Some(&fresh_rv) = row_subst.get(rv) {
-                    let inst_elem = self
-                        .apply_subst(elem_ty, &ty_subst, &row_subst, &mut budget)
-                        .map_err(|()| {
-                            Syntax::error(
-                                "Type inference exceeded complexity limit (instantiated type too large)",
-                                span,
-                            )
-                        })?;
-                    if let super::RowVarState::UnboundField { level, lacks, .. } =
-                        self.arena.row_vars[fresh_rv.0].clone()
-                    {
-                        self.set_row_var(
-                            fresh_rv,
-                            super::RowVarState::UnboundField {
-                                level,
-                                homogeneous: Some(inst_elem),
-                                lacks,
-                            },
-                        );
-                    }
-                }
-            }
-            for (rv, lacks) in &scheme.lacks_rows {
-                if let Some(&fresh_rv) = row_subst.get(rv) {
-                    if let super::RowVarState::UnboundField {
-                        level,
-                        homogeneous,
-                        lacks: mut existing,
-                    } = self.arena.row_vars[fresh_rv.0].clone()
-                    {
-                        existing.extend(lacks.iter().cloned());
-                        self.set_row_var(
-                            fresh_rv,
-                            super::RowVarState::UnboundField {
-                                level,
-                                homogeneous,
-                                lacks: existing,
-                            },
-                        );
-                    }
-                }
-            }
-            self.instantiate_record_constraints(&scheme, &ty_subst, &row_subst, &mut budget, span)?;
-            let inst_ty = self
-                .apply_subst(&scheme.ty, &ty_subst, &row_subst, &mut budget)
-                .map_err(|()| {
-                    Syntax::error(
-                        "Type inference exceeded complexity limit (instantiated type too large)",
-                        span,
-                    )
-                })?;
+            let (inst_ty, ty_subst, row_subst) = self.instantiate_core(&scheme, span)?;
             let is_trait_method = self
-                .lookup_module_traits(rec)
-                .and_then(|mt| mt.method_to_trait.get(field).cloned());
+                .lookup_module_exports(rec)
+                .and_then(|exports| exports.traits.method_to_trait.get(field).cloned());
             let field_key = span.key();
             if let Some((trait_name, method_name)) = is_trait_method {
                 let bound = &scheme.trait_bounds[0];
@@ -584,6 +626,7 @@ impl Unifier {
                     inst_eff,
                     span.clone(),
                     Some(method_name.clone()),
+                    Some(inst_ty.clone()),
                 );
                 self.traits.trait_plan
                     .field_method_sites
@@ -599,6 +642,7 @@ impl Unifier {
                         inst_eff,
                         span.clone(),
                         None,
+                        Some(inst_ty.clone()),
                     );
                     args.push(super::DictExpr::Deferred(cid));
                 }
@@ -689,10 +733,10 @@ impl Unifier {
         }
         let rec_ty = self.infer(rec, eff)?;
         let field_ty = self.fresh_ty_var(VarKind::Any);
-        let expected = self.fresh_record_var(RecordConstraint::single(
-            field.to_string(),
-            field_ty.clone(),
-        ));
+        let expected = self.fresh_record_var_checked(
+            RecordConstraint::single(field.to_string(), field_ty.clone()),
+            span,
+        )?;
         self.unify(&rec_ty, &expected, span)?;
         self.trackers.field_access_sites
             .push((span.key(), rec_ty, field.to_string()));
@@ -749,28 +793,37 @@ impl Unifier {
     ) -> Vec<(TyVarId, BTreeSet<String>, bool, bool)> {
         let mut out = Vec::new();
         let mut visited = HashSet::new();
+        let mut visited_row = HashSet::new();
         let mut stack = vec![ty.clone()];
         for &v in explicit_has_vars {
             stack.push(Ty::Var(v));
         }
         while let Some(cur) = stack.pop() {
-            match self.prune_ty(&cur) {
+            match cur {
                 Ty::Var(id) => {
                     if !visited.insert(id) {
                         continue;
                     }
-                    if let Some(rc) = self.record_constraint_of(id) {
-                        let fields: BTreeSet<String> = rc.fields.keys().cloned().collect();
-                        out.push((
-                            id,
-                            fields,
-                            rc.homogeneous.is_some(),
-                            explicit_has_vars.contains(&id),
-                        ));
-                        stack.extend(rc.fields.values().cloned());
-                        if let Some(ref hom) = rc.homogeneous {
-                            stack.push(hom.clone());
+                    match self.arena.ty_vars.get(id.0) {
+                        Some(super::TyVarState::Link(target)) => {
+                            stack.push(target.clone());
                         }
+                        Some(super::TyVarState::Unbound {
+                            record: Some(rc), ..
+                        }) => {
+                            let fields: BTreeSet<String> = rc.fields.keys().cloned().collect();
+                            out.push((
+                                id,
+                                fields,
+                                rc.homogeneous.is_some(),
+                                explicit_has_vars.contains(&id),
+                            ));
+                            stack.extend(rc.fields.values().cloned());
+                            if let Some(ref hom) = rc.homogeneous {
+                                stack.push(hom.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ty::Tuple(xs)
@@ -787,8 +840,34 @@ impl Unifier {
                     stack.push(*ret);
                 }
                 Ty::Record(row) | Ty::Variant(row) => {
-                    let (fields, _) = self.flatten_field_row(&row);
-                    stack.extend(fields.into_values());
+                    let mut cur_row = &row;
+                    loop {
+                        match cur_row {
+                            FieldRow::Empty => break,
+                            FieldRow::Extend { ty: fty, tail, .. } => {
+                                stack.push((**fty).clone());
+                                cur_row = tail;
+                            }
+                            FieldRow::Var(rv) => {
+                                if !visited_row.insert(*rv) {
+                                    break;
+                                }
+                                match self.arena.row_vars.get(rv.0) {
+                                    Some(super::RowVarState::LinkField(next)) => {
+                                        cur_row = next;
+                                    }
+                                    Some(super::RowVarState::UnboundField {
+                                        homogeneous: Some(hom),
+                                        ..
+                                    }) => {
+                                        stack.push(hom.clone());
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -839,6 +918,28 @@ impl Unifier {
         Ok(())
     }
 
+    /// Installs `tdef` into `trait_defs[key]` with O(1) duplicate skipping (by
+    /// monotonic `origin_id`) and pre-clone `resolve_type_budget` debiting (`R19-A-C3`).
+    fn import_trait_def_budgeted(
+        &mut self,
+        key: String,
+        tdef: &super::TraitDef,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if let Some(cur) = self.traits.trait_defs.get(&key) {
+            if cur.origin_id != 0 && cur.origin_id == tdef.origin_id && cur.name == tdef.name {
+                return Ok(());
+            }
+        }
+        let cost = Self::trait_def_clone_cost_capped(
+            tdef,
+            self.limits.resolve_type_budget.saturating_add(1),
+        );
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
+        self.insert_scoped_trait_def(key, tdef.clone());
+        Ok(())
+    }
+
     #[inline(never)]
     fn infer_type_use(
         &mut self,
@@ -846,15 +947,36 @@ impl Unifier {
         imports: &[(String, String)],
     ) -> Result<Ty, Syntax> {
         let mod_path = Self::extract_module_path(&module_expr.item);
-        if let Some(mt) = self.lookup_module_traits(module_expr) {
+        if let Some(exports) = self.lookup_module_exports(module_expr).cloned() {
+            let mt = &exports.traits;
+            let span = &module_expr.span;
             for (orig_name, local_name) in imports {
                 if let Some(tdef) = mt.traits.get(orig_name) {
-                    self.insert_scoped_trait_def(local_name.clone(), tdef.clone());
+                    self.import_trait_def_budgeted(local_name.clone(), tdef, span)?;
                 }
                 if let Some(tags) = mt.effect_aliases.get(orig_name) {
+                    let cost = Self::effect_tags_clone_cost_capped(
+                        tags,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    );
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        cost,
+                        span,
+                    )?;
                     self.insert_scoped_effect_alias(local_name.clone(), tags.clone());
                 }
                 if let Some((tdef, ctors)) = mt.types.get(orig_name) {
+                    let def_cost = Self::type_def_clone_cost_capped(
+                        tdef,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    );
+                    let ctors_cost = ctors.len().saturating_mul(2);
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        def_cost.saturating_add(ctors_cost),
+                        span,
+                    )?;
                     let mut imported_def = tdef.clone();
                     if let (Some((field_name, _kind)), Some((root_sym, ref segs))) =
                         (mt.contracts.get(orig_name), &mod_path)
@@ -873,10 +995,23 @@ impl Unifier {
                             _ => {}
                         }
                     }
-                    self.insert_scoped_canonical_type_def(
-                        imported_def.qualified_name().to_string(),
-                        imported_def.clone(),
-                    );
+                    let qname = imported_def.qualified_name();
+                    let needs_canonical_update = self
+                        .scopes
+                        .canonical_type_defs
+                        .get(qname)
+                        != Some(&imported_def);
+                    if needs_canonical_update {
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            def_cost,
+                            span,
+                        )?;
+                        self.insert_scoped_canonical_type_def(
+                            qname.to_string(),
+                            imported_def.clone(),
+                        );
+                    }
                     self.insert_scoped_type_def(local_name.clone(), imported_def);
                     for (ctor, _adt) in ctors {
                         self.insert_scoped_ctor_to_adt(ctor.clone(), local_name.clone());
@@ -907,7 +1042,10 @@ impl Unifier {
         }
     }
 
-    pub(super) fn lookup_module_exports(&self, rec: &Spanned<SST>) -> Option<&super::ModuleExports> {
+    pub(super) fn lookup_module_exports(
+        &self,
+        rec: &Spanned<SST>,
+    ) -> Option<&Arc<super::ModuleExports>> {
         let (root_sym, segs) = Self::extract_module_path(&rec.item)?;
         let mut cur = self.scopes.modules.get(&root_sym)?;
         for seg in &segs {
@@ -916,27 +1054,20 @@ impl Unifier {
         Some(cur)
     }
 
-    pub(super) fn lookup_module_traits(
-        &self,
-        rec: &Spanned<SST>,
-    ) -> Option<super::ModuleTraitExports> {
-        Some(self.lookup_module_exports(rec)?.traits.clone())
-    }
-
     pub(super) fn lookup_module_field_scheme(&self, rec: &Spanned<SST>, field: &str) -> Option<Scheme> {
         self.lookup_module_exports(rec)?.schemes.get(field).cloned()
     }
 
     pub(super) fn register_effect_decl(&mut self, sym: UniqueSymbol, name: &str, span: &Span) {
         if let Some(existing) = self.scopes.env.get(&sym).cloned() {
-            if let Ty::EffectHandle { tag, .. } = &existing.ty {
-                self.insert_scoped_effect_tag_by_name(name.to_string(), tag.clone());
+            if let Ty::EffectHandle { tag, .. } = self.prune_ty(&existing.ty) {
+                self.insert_scoped_effect_tag_by_name(name.to_string(), tag);
             }
             return;
         }
         let tag = self.fresh_effect_tag(name.to_string());
         if let Some(scope) = self.effects.effect_scope_stack.last_mut() {
-            scope.push(tag.clone());
+            scope.tags.push(tag.clone());
         }
         self.insert_scoped_effect_tag_by_name(name.to_string(), tag.clone());
         let is_builtin = span.source().is_builtin_std();
@@ -971,11 +1102,11 @@ impl Unifier {
             self.effects.effect_tag_handles
                 .insert(tag.clone(), (arg.clone(), ret.clone(), span.clone()));
         }
-        let eff_ty = Ty::EffectHandle {
+        let eff_ty = self.box_mono_ty(Ty::EffectHandle {
             tag,
             arg: Box::new(arg),
             ret: Box::new(ret),
-        };
+        });
         self.scopes.env.insert(sym, Scheme::mono(eff_ty));
     }
 
@@ -989,40 +1120,46 @@ impl Unifier {
             return Ok(Ty::Unit);
         }
         let is_root = core::mem::replace(&mut self.effects.in_root_block, false);
-        let pre_mut_syms: Vec<UniqueSymbol> = if !is_root && !self.scopes.mutable_symbols.is_empty() {
-            self.scopes.mutable_symbols
-                .iter()
-                .filter(|s| self.scopes.env.contains_key(s))
-                .copied()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let pre_mut_len = self.scopes.live_mut_syms.len();
         if !is_root {
-            self.effects.effect_scope_stack.push(Vec::new());
+            self.push_effect_scope();
         }
         let res = self.infer_block_inner(stmts, eff);
-        let local_tags = if !is_root {
-            self.effects.effect_scope_stack.pop().unwrap_or_default()
+        // `do ... end` (`Base::Block`) does not close a lexical variable scope;
+        // `mut` bindings declared inside it stay live in the enclosing scope, so
+        // do not truncate `live_mut_syms` here (keep `pre_mut_len` as the outer
+        // boundary for `check_no_escaping_local_effects`).
+        let block_frame = if !is_root {
+            Some(self.pop_effect_scope())
         } else {
-            Vec::new()
+            None
         };
-        let last_ty = res?;
-        if !is_root {
-            self.check_no_escaping_local_effects(local_tags, &last_ty, eff, &pre_mut_syms, span)?;
+        let last_ty = match res {
+            Ok(ty) => ty,
+            Err(err) => {
+                self.maybe_clear_effect_mut_logs();
+                return Err(err);
+            }
+        };
+        if let Some(frame) = block_frame {
+            let prop_tags = frame.tags.clone();
+            let check_res =
+                self.check_no_escaping_local_effects(frame, &last_ty, eff, pre_mut_len, span);
+            self.maybe_clear_effect_mut_logs();
+            check_res?;
+            // `do ... end` (`Base::Block`) does not close a lexical variable
+            // scope, so local `effect` declarations remain live in the
+            // enclosing lexical scope and must stay tracked by its frame.
+            self.propagate_effect_tags_to_parent(prop_tags);
         }
         Ok(last_ty)
     }
 
-    pub(super) fn infer_block_inner(
+    #[inline(never)]
+    fn infer_block_pass1(
         &mut self,
         stmts: &[Spanned<SST>],
-        eff: &EffectRow,
-    ) -> Result<Ty, Syntax> {
-        if stmts.is_empty() {
-            return Ok(Ty::Unit);
-        }
-
+    ) -> Result<(HashMap<usize, String>, HashSet<UniqueSymbol>), Syntax> {
         // Pre-register `effect` declarations in this block BEFORE validating
         // `effect Alias = (...)` and `type` declarations so aliases resolve
         // against the exact same generative `EffectTag`.
@@ -1037,21 +1174,75 @@ impl Unifier {
             }
         }
 
-        // Pre-register all `type` declarations in this block so mutually
-        // recursive ADTs and forward type references resolve cleanly, while
-        // preserving each declaration's exact provenance-qualified name for
-        // pass 2 so no declaration ever gets re-numbered or overwrites an
-        // outer same-named nominal type.
-        let mut block_type_qnames: HashMap<crate::common::SpanKey, String> = HashMap::new();
-        for stmt in stmts {
+        // Pass 1a: Reserve provenance-qualified names (keyed by statement index
+        // so macro-generated `TypeDecl`s sharing a span never collide) and
+        // install placeholder `TypeDef` stubs for every `TypeDecl` in this
+        // block before lowering any declaration body so mutual and forward type
+        // references in the same block qualify immediately to canonical names
+        // in Pass 1b.
+        let mut block_type_qnames: HashMap<usize, String> = HashMap::new();
+        let mut pre_registered_names: HashSet<&str> = HashSet::new();
+        for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
-                let qname = self.register_type_decl(td, &stmt.span)?;
-                block_type_qnames.insert(stmt.span.key(), qname);
+                let qname = self.pre_register_type_decl_stub(
+                    td,
+                    &stmt.span,
+                    pre_registered_names.insert(td.name.as_str()),
+                )?;
+                block_type_qnames.insert(stmt_idx, qname);
             }
         }
-        for stmt in stmts {
+        // Pass 1b: Lower and register full bodies with all same-block names
+        // already present in `type_defs` and `canonical_type_defs`. Save the
+        // first-occurrence bare-name and constructor bindings so Pass 2 starts
+        // with each bare name pointing at its first declaration in the block
+        // rather than a later duplicate.
+        let mut seen_pass1b_names: HashSet<&str> = HashSet::new();
+        let mut seen_pass1b_ctors: HashSet<String> = HashSet::new();
+        let mut first_type_defs: Vec<(String, String)> = Vec::new();
+        let mut first_ctors: Vec<(String, String)> = Vec::new();
+        for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
-                self.validate_type_decl(td, &stmt.span)?;
+                if let Some(qname) = block_type_qnames.get(&stmt_idx) {
+                    let is_first_name = seen_pass1b_names.insert(td.name.as_str());
+                    self.register_type_decl_with_qname_opts(
+                        td,
+                        &stmt.span,
+                        qname,
+                        is_first_name,
+                    )?;
+                    if is_first_name {
+                        if let Some(super::TypeDef::Adt(adt)) =
+                            self.scopes.canonical_type_defs.get(qname)
+                        {
+                            for ctor in &adt.ctor_order {
+                                if seen_pass1b_ctors.insert(ctor.clone()) {
+                                    first_ctors.push((ctor.clone(), td.name.clone()));
+                                }
+                            }
+                        }
+                        first_type_defs.push((td.name.clone(), qname.clone()));
+                    }
+                }
+            }
+        }
+        for (tname, first_qname) in first_type_defs {
+            if self
+                .scopes
+                .type_defs
+                .get(&tname)
+                .map(|cur| cur.qualified_name())
+                != Some(first_qname.as_str())
+            {
+                if let Some(first_def) = self.scopes.canonical_type_defs.get(&first_qname).cloned()
+                {
+                    self.insert_scoped_type_def(tname, first_def);
+                }
+            }
+        }
+        for (ctor, adt_name) in first_ctors {
+            if self.scopes.ctor_to_adt.get(&ctor) != Some(&adt_name) {
+                self.insert_scoped_ctor_to_adt(ctor, adt_name);
             }
         }
 
@@ -1079,177 +1270,287 @@ impl Unifier {
                 }
             }
         }
+        Ok((block_type_qnames, forward_syms))
+    }
 
-        let mut forward_group_active = false;
-        let mut forward_pending_gen: Vec<(UniqueSymbol, Ty)> = Vec::new();
-        let mut forward_pending_syms: HashSet<UniqueSymbol> = HashSet::new();
-        let mut forward_clamped_syms: Vec<UniqueSymbol> = Vec::new();
-        let mut remaining_forward_defs = forward_syms.len();
-        let forward_wanted_len = (
-            self.traits.wanted_stack.last().map_or(0, Vec::len),
-            self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-        );
+    #[inline(never)]
+    fn infer_block_type_decl(
+        &mut self,
+        td: &crate::construct::tree::TypeDecl<Spanned<SST>, UniqueSymbol>,
+        qname: Option<&String>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if let Some(qname) = qname {
+            // Preserve immutability of `canonical_type_defs[qname]`:
+            // re-lower against Pass-2 `type_defs` and reuse `qname`
+            // only when structurally identical to the Pass-1b
+            // canonical definition. Whenever an intervening `use` or
+            // duplicate `type` changed a referenced type, allocate a
+            // fresh unique `qname2` so prior nominal references stay
+            // immutable and distinct.
+            let pass2_def = self.build_type_def_with_qname(td, span, qname)?;
+            let existing_matches = self
+                .scopes
+                .canonical_type_defs
+                .get(qname)
+                .is_some_and(|existing| existing.structurally_equal(&pass2_def));
+            if existing_matches {
+                self.activate_type_def(&td.name, pass2_def);
+            } else {
+                let fresh_qname = self.qualify_type_name(&td.name);
+                self.register_type_decl_with_qname(td, span, &fresh_qname)?;
+            }
+        } else {
+            let _ = self.register_type_decl(td, span)?;
+        }
+        self.validate_type_decl(td, span)?;
+        self.infer_contract_decl(td, eff, span)?;
+        Ok(())
+    }
 
-        if !forward_syms.is_empty() {
-            forward_group_active = true;
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_block_forward_assign(
+        &mut self,
+        sym: UniqueSymbol,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        stmt_span: &Span,
+        eff: &EffectRow,
+        fg: &mut ForwardBlockState,
+    ) -> Result<(), Syntax> {
+        let existing = self.scopes.env[&sym].ty.clone();
+        let rhs_ty = if let Pattern::Typed(_, ann) = &pat.item {
+            self.push_ann_scope(HashMap::new());
+            let ann_ty = self.resolve_type_expr(ann);
+            self.pop_ann_scope();
+            let ann_ty = ann_ty?;
+            let ty = if self.ty_needs_bidirectional(&ann_ty) {
+                self.check_expr(expr, &ann_ty, eff)?;
+                ann_ty
+            } else {
+                let inferred = self.infer(expr, eff)?;
+                if self.ty_needs_bidirectional(&inferred) {
+                    self.check_subtype(&inferred, &ann_ty, &ann.span)?;
+                    ann_ty
+                } else {
+                    self.unify(&inferred, &ann_ty, &ann.span)?;
+                    ann_ty
+                }
+            };
+            let checks = self.contract_chain_for_type_expr(&ann.item, true);
+            if !checks.is_empty() {
+                self.add_contract_condition_effect(eff, &pat.span)?;
+                self.traits
+                    .trait_plan
+                    .contract_assign_sites
+                    .insert(pat.span.key(), checks);
+            }
+            self.attach_fn_type_contracts(expr, &ann.item, &ty, &ann.span)?;
+            ty
+        } else {
+            self.infer(expr, eff)?
+        };
+        self.unify(&existing, &rhs_ty, stmt_span)?;
+        if pat.span.source().is_builtin_std() {
+            self.register_builtin_std_binding(sym, pat.span.source().path_str());
+        }
+        if is_non_expansive(expr, &self.scopes.mutable_symbols)
+            && !self.scopes.mutable_symbols.contains(&sym)
+        {
+            fg.pending_gen.push((sym, existing));
+            fg.pending_syms.insert(sym);
+        } else {
+            self.clamp_levels(&existing, self.arena.level - 1, stmt_span)?;
+            fg.clamped_syms.push(sym);
+        }
+        let mut rhs_bound = Vec::new();
+        collect_non_scoped_bound_syms(&expr.item, &mut rhs_bound);
+        for bsym in rhs_bound {
+            if bsym != sym
+                && !fg.pending_syms.contains(&bsym)
+                && !fg.forward_syms.contains(&bsym)
+            {
+                if let Some(sch) = self.scopes.env.get(&bsym).cloned() {
+                    self.clamp_scheme_free_levels(&sch, self.arena.level - 1, stmt_span)?;
+                }
+                fg.clamped_syms.push(bsym);
+            }
+        }
+        fg.remaining_defs -= 1;
+        if fg.remaining_defs == 0 {
+            self.arena.level -= 1;
+            fg.active = false;
+            self.clamp_wanted_from(fg.wanted_len, stmt_span)?;
+            for csym in fg.clamped_syms.drain(..) {
+                if !fg.pending_syms.contains(&csym) {
+                    if let Some(sch) = self.scopes.env.get(&csym).cloned() {
+                        self.clamp_scheme_free_levels(&sch, self.arena.level, stmt_span)?;
+                    }
+                }
+            }
+            for (gsym, gty) in fg.pending_gen.drain(..) {
+                let scheme = self.generalize_checked(&gty, stmt_span)?;
+                self.env_insert(gsym, scheme);
+            }
+            fg.pending_syms.clear();
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn infer_block_clamp_forward_stmt(
+        &mut self,
+        stmt: &Spanned<SST>,
+        fg: &mut ForwardBlockState,
+    ) -> Result<(), Syntax> {
+        let mut promoted_sym: Option<UniqueSymbol> = None;
+        if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
+            if let Some(sym) = single_pattern_sym(&pat.item) {
+                if let Some(sch) = self.scopes.env.get(&sym).cloned() {
+                    if sch.trait_bounds.is_empty()
+                        && is_non_expansive(expr, &self.scopes.mutable_symbols)
+                        && !self.scopes.mutable_symbols.contains(&sym)
+                    {
+                        fg.pending_gen.push((sym, sch.ty));
+                        fg.pending_syms.insert(sym);
+                        promoted_sym = Some(sym);
+                    }
+                }
+            }
+        }
+        let mut stmt_bound = Vec::new();
+        collect_non_scoped_bound_syms(&stmt.item, &mut stmt_bound);
+        for bsym in stmt_bound {
+            if Some(bsym) == promoted_sym
+                || fg.pending_syms.contains(&bsym)
+                || fg.forward_syms.contains(&bsym)
+            {
+                continue;
+            }
+            if let Some(sch) = self.scopes.env.get(&bsym).cloned() {
+                self.clamp_scheme_free_levels(&sch, self.arena.level - 1, &stmt.span)?;
+            }
+            fg.clamped_syms.push(bsym);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn infer_block_cleanup_forward(
+        &mut self,
+        fg: &mut ForwardBlockState,
+        fallback_span: &Span,
+    ) -> Result<(), Syntax> {
+        self.arena.level -= 1;
+        self.clamp_wanted_from(fg.wanted_len, fallback_span)?;
+        for csym in fg.clamped_syms.drain(..) {
+            if let Some(sch) = self.scopes.env.get(&csym).cloned() {
+                self.clamp_scheme_free_levels(&sch, self.arena.level, fallback_span)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(super) fn infer_block_inner(
+        &mut self,
+        stmts: &[Spanned<SST>],
+        eff: &EffectRow,
+    ) -> Result<Ty, Syntax> {
+        if stmts.is_empty() {
+            return Ok(Ty::Unit);
+        }
+
+        let (block_type_qnames, forward_syms) = self.infer_block_pass1(stmts)?;
+        let mut fg: Option<Box<ForwardBlockState>> = if !forward_syms.is_empty() {
+            let wanted_len = (
+                self.traits.wanted_stack.last().map_or(0, Vec::len),
+                self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+            );
             self.arena.level += 1;
             for &sym in &forward_syms {
                 let placeholder = self.fresh_ty_var(VarKind::Any);
-                self.scopes.env.insert(sym, Scheme::mono(placeholder));
+                self.env_insert(sym, Scheme::mono(placeholder));
             }
-        }
+            let remaining_defs = forward_syms.len();
+            Some(Box::new(ForwardBlockState {
+                active: true,
+                forward_syms,
+                pending_gen: Vec::new(),
+                pending_syms: HashSet::new(),
+                clamped_syms: Vec::new(),
+                remaining_defs,
+                wanted_len,
+            }))
+        } else {
+            None
+        };
 
         let mut last_ty = Ty::Unit;
-        for stmt in stmts {
-            if forward_group_active {
-                if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
-                    if let Some(sym) = single_pattern_sym(&pat.item) {
-                        if forward_syms.remove(&sym) {
-                            let existing = self.scopes.env[&sym].ty.clone();
-                            let rhs_ty = if let Pattern::Typed(_, ann) = &pat.item {
-                                self.push_ann_scope(HashMap::new());
-                                let ann_ty = self.resolve_type_expr(ann);
-                                self.pop_ann_scope();
-                                let ann_ty = ann_ty?;
-                                let ty = if self.ty_needs_bidirectional(&ann_ty) {
-                                    self.check_expr(expr, &ann_ty, eff)?;
-                                    ann_ty
-                                } else {
-                                    let inferred = self.infer(expr, eff)?;
-                                    if self.ty_needs_bidirectional(&inferred) {
-                                        self.check_subtype(&inferred, &ann_ty, &ann.span)?;
-                                        ann_ty
-                                    } else {
-                                        self.unify(&inferred, &ann_ty, &ann.span)?;
-                                        ann_ty
-                                    }
-                                };
-                                let checks = self.contract_chain_for_type_expr(&ann.item, true);
-                                if !checks.is_empty() {
-                                    self.add_contract_condition_effect(eff, &pat.span)?;
-                                    self.traits.trait_plan
-                                        .contract_assign_sites
-                                        .insert(pat.span.key(), checks);
+        let mut loop_err: Option<Syntax> = None;
+        for (stmt_idx, stmt) in stmts.iter().enumerate() {
+            if let Some(fg_state) = fg.as_deref_mut() {
+                if fg_state.active {
+                    if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
+                        if let Some(sym) = single_pattern_sym(&pat.item) {
+                            if fg_state.forward_syms.remove(&sym) {
+                                if let Err(err) = self.infer_block_forward_assign(
+                                    sym, pat, expr, &stmt.span, eff, fg_state,
+                                ) {
+                                    loop_err = Some(err);
+                                    break;
                                 }
-                                self.attach_fn_type_contracts(expr, &ann.item, &ty, &ann.span)?;
-                                ty
-                            } else {
-                                self.infer(expr, eff)?
-                            };
-                            self.unify(&existing, &rhs_ty, &stmt.span)?;
-                            if pat.span.source().is_builtin_std() {
-                                self.register_builtin_std_binding(sym, pat.span.source().path_str());
+                                last_ty = Ty::Unit;
+                                continue;
                             }
-                            if is_non_expansive(expr, &self.scopes.mutable_symbols)
-                                && !self.scopes.mutable_symbols.contains(&sym)
-                            {
-                                forward_pending_gen.push((sym, existing));
-                                forward_pending_syms.insert(sym);
-                            } else {
-                                self.clamp_levels(&existing, self.arena.level - 1);
-                                forward_clamped_syms.push(sym);
-                            }
-                            let mut rhs_bound = Vec::new();
-                            collect_non_scoped_bound_syms(&expr.item, &mut rhs_bound);
-                            for bsym in rhs_bound {
-                                if bsym != sym
-                                    && !forward_pending_syms.contains(&bsym)
-                                    && !forward_syms.contains(&bsym)
-                                {
-                                    if let Some(sch) = self.scopes.env.get(&bsym).cloned() {
-                                        self.clamp_scheme_free_levels(&sch, self.arena.level - 1);
-                                    }
-                                    forward_clamped_syms.push(bsym);
-                                }
-                            }
-                            remaining_forward_defs -= 1;
-                            if remaining_forward_defs == 0 {
-                                self.arena.level -= 1;
-                                forward_group_active = false;
-                                self.clamp_wanted_from(forward_wanted_len);
-                                for csym in forward_clamped_syms.drain(..) {
-                                    if !forward_pending_syms.contains(&csym) {
-                                        if let Some(sch) = self.scopes.env.get(&csym).cloned() {
-                                            self.clamp_scheme_free_levels(&sch, self.arena.level);
-                                        }
-                                    }
-                                }
-                                for (gsym, gty) in forward_pending_gen.drain(..) {
-                                    let scheme = self.generalize_checked(&gty, &stmt.span)?;
-                                    self.scopes.env.insert(gsym, scheme);
-                                }
-                                forward_pending_syms.clear();
-                            }
-                            last_ty = Ty::Unit;
-                            continue;
                         }
                     }
                 }
             }
 
             if let SST::Base(Base::TypeDecl(td)) = &stmt.item {
-                if let Some(qname) = block_type_qnames.get(&stmt.span.key()) {
-                    self.register_type_decl_with_qname(td, &stmt.span, qname)?;
-                } else {
-                    let _ = self.register_type_decl(td, &stmt.span)?;
+                if let Err(err) =
+                    self.infer_block_type_decl(td, block_type_qnames.get(&stmt_idx), eff, &stmt.span)
+                {
+                    loop_err = Some(err);
+                    break;
                 }
-                self.validate_type_decl(td, &stmt.span)?;
-                self.infer_contract_decl(td, eff, &stmt.span)?;
                 last_ty = Ty::Unit;
                 continue;
             }
 
-            last_ty = self.infer(stmt, eff)?;
-
-            // Any binding introduced while a forward-reference group is active was
-            // inferred at `level + 1` and may share placeholder type variables with
-            // `forward_syms`. Re-generalize unconstrained non-expansive single-symbol
-            // bindings alongside `forward_pending_gen` once the group closes, and clamp
-            // every other binding introduced in the enclosing block scope (including
-            // compound patterns, RHS blocks, ascriptions, conditions, scrutinees, and
-            // arbitrary subexpressions) down to `level` so no unquantified `level + 1`
-            // variable can leak and generalize unsoundly across `mut` bindings.
-            if forward_group_active {
-                let mut promoted_sym: Option<UniqueSymbol> = None;
-                if let SST::Base(Base::Assign(pat, expr)) = &stmt.item {
-                    if let Some(sym) = single_pattern_sym(&pat.item) {
-                        if let Some(sch) = self.scopes.env.get(&sym).cloned() {
-                            if sch.trait_bounds.is_empty()
-                                && is_non_expansive(expr, &self.scopes.mutable_symbols)
-                                && !self.scopes.mutable_symbols.contains(&sym)
-                            {
-                                forward_pending_gen.push((sym, sch.ty));
-                                forward_pending_syms.insert(sym);
-                                promoted_sym = Some(sym);
-                            }
-                        }
-                    }
+            match self.infer(stmt, eff) {
+                Ok(ty) => last_ty = ty,
+                Err(err) => {
+                    loop_err = Some(err);
+                    break;
                 }
-                let mut stmt_bound = Vec::new();
-                collect_non_scoped_bound_syms(&stmt.item, &mut stmt_bound);
-                for bsym in stmt_bound {
-                    if Some(bsym) == promoted_sym
-                        || forward_pending_syms.contains(&bsym)
-                        || forward_syms.contains(&bsym)
-                    {
-                        continue;
+            }
+
+            if let Some(fg_state) = fg.as_deref_mut() {
+                if fg_state.active {
+                    if let Err(err) = self.infer_block_clamp_forward_stmt(stmt, fg_state) {
+                        loop_err = Some(err);
+                        break;
                     }
-                    if let Some(sch) = self.scopes.env.get(&bsym).cloned() {
-                        self.clamp_scheme_free_levels(&sch, self.arena.level - 1);
-                    }
-                    forward_clamped_syms.push(bsym);
                 }
             }
         }
 
-        if forward_group_active {
-            self.arena.level -= 1;
-            self.clamp_wanted_from(forward_wanted_len);
-            for csym in forward_clamped_syms.drain(..) {
-                if let Some(sch) = self.scopes.env.get(&csym).cloned() {
-                    self.clamp_scheme_free_levels(&sch, self.arena.level);
+        if let Some(mut fg_state) = fg {
+            if fg_state.active {
+                let clamp_res = self.infer_block_cleanup_forward(&mut fg_state, &stmts[0].span);
+                if let Some(err) = loop_err {
+                    return Err(err);
                 }
+                clamp_res?;
+            } else if let Some(err) = loop_err {
+                return Err(err);
             }
+        } else if let Some(err) = loop_err {
+            return Err(err);
         }
 
         Ok(last_ty)
@@ -1263,7 +1564,11 @@ impl Unifier {
     /// dictionary parameters (compound pattern destructuring and forward-referenced
     /// mutually recursive groups) so constrained variables remain monomorphic and
     /// unify cleanly at downstream call sites.
-    fn clamp_wanted_from(&mut self, prev_lens: (usize, usize)) {
+    fn clamp_wanted_from(
+        &mut self,
+        prev_lens: (usize, usize),
+        span: &Span,
+    ) -> Result<(), Syntax> {
         let (prev_wanted_len, prev_sm_len) = prev_lens;
         let new_constraints: Vec<(Ty, Option<EffectRow>)> = self
             .traits
@@ -1278,7 +1583,7 @@ impl Unifier {
             })
             .unwrap_or_default();
         for (wty, weff) in new_constraints {
-            self.clamp_levels(&wty, self.arena.level);
+            self.clamp_levels(&wty, self.arena.level, span)?;
             if let Some(er) = weff {
                 let (_, tail) = self.flatten_effect_row(&er);
                 if let Some(rv) = tail {
@@ -1299,260 +1604,31 @@ impl Unifier {
             })
             .unwrap_or_default();
         for (lty, rty, er) in new_sm {
-            self.clamp_levels(&lty, self.arena.level);
-            self.clamp_levels(&rty, self.arena.level);
+            self.clamp_levels(&lty, self.arena.level, span)?;
+            self.clamp_levels(&rty, self.arena.level, span)?;
             let (_, tail) = self.flatten_effect_row(&er);
             if let Some(rv) = tail {
                 self.lower_row_var_level(rv, self.arena.level);
             }
         }
+        Ok(())
     }
 
+    #[inline(never)]
     pub(super) fn infer_assign(
         &mut self,
         pat: &Spanned<Pattern<UniqueSymbol>>,
         expr: &Spanned<SST>,
         eff: &EffectRow,
     ) -> Result<(), Syntax> {
-        // Special case: `use m.{a, b}` lowered to `Pattern::Record` over a
-        // statically known module preserves each exported symbol's polymorphic
-        // `Scheme`
         if let Pattern::Record {
             name: None,
             fields: ref field_pats,
             ..
         } = pat.item
         {
-            if let Some(mod_exports) = self.lookup_module_exports(expr).cloned() {
-                let mut all_symbol_pats = true;
-                for (field, sub_pat) in field_pats {
-                    if !matches!(sub_pat.item, Pattern::Symbol(_))
-                        || !mod_exports.schemes.contains_key(field)
-                    {
-                        all_symbol_pats = false;
-                        break;
-                    }
-                }
-                if all_symbol_pats {
-                    let mod_path = Self::extract_module_path(&expr.item);
-                    let mt = &mod_exports.traits;
-                    let mut imported_trait_names: HashSet<String> = HashSet::new();
-                    for (field, sub_pat) in field_pats {
-                        if let Pattern::Symbol(local_sym) = sub_pat.item {
-                            let scheme = mod_exports.schemes[field].clone();
-                            let bound_trait_names: Vec<String> = scheme
-                                .trait_bounds
-                                .iter()
-                                .map(|b| b.trait_name.clone())
-                                .collect();
-                            if let Ty::EffectHandle { ref tag, .. } = scheme.ty {
-                                let local_eff_name = self
-                                    .scopes
-                                    .symbol_names
-                                    .get(&local_sym)
-                                    .cloned()
-                                    .unwrap_or_else(|| field.clone());
-                                self.insert_scoped_effect_tag_by_name(local_eff_name, tag.clone());
-                            }
-                            self.scopes.env.insert(local_sym, scheme);
-                            if self.is_std_map_module_expr(expr) {
-                                match field.as_str() {
-                                    "map-get-in" | "get-in" => {
-                                        self.scopes.std_map_path_fns.insert(local_sym, 1);
-                                    }
-                                    "map-assoc-in" | "assoc-in" => {
-                                        self.scopes.std_map_path_fns.insert(local_sym, 2);
-                                    }
-                                    "map-update-in" | "update-in" => {
-                                        self.scopes.std_map_path_fns.insert(local_sym, 3);
-                                    }
-                                    "deep-merge" => {
-                                        self.scopes.std_map_path_fns.insert(local_sym, 4);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(tdef) = mt.traits.get(field) {
-                                let local_trait_name = self
-                                    .scopes
-                                    .symbol_names
-                                    .get(&local_sym)
-                                    .cloned()
-                                    .unwrap_or_else(|| field.clone());
-                                self.insert_scoped_trait_def(local_trait_name.clone(), tdef.clone());
-                                if tdef.name != local_trait_name {
-                                    self.insert_scoped_trait_def(tdef.name.clone(), tdef.clone());
-                                }
-                                imported_trait_names.insert(tdef.name.clone());
-                            }
-                            if let Some((tname, mname)) = mt.method_to_trait.get(field) {
-                                if let Some(tdef) = mt.traits.get(tname) {
-                                    self.insert_scoped_trait_def(tdef.name.clone(), tdef.clone());
-                                }
-                                self.traits.trait_method_syms
-                                    .insert(local_sym, (tname.clone(), mname.clone()));
-                                imported_trait_names.insert(tname.clone());
-                            }
-                            // When importing a constrained function (e.g. `use std.fmt.{ fmt-kv }`
-                            // or `use std.pred.{ matches }`), bring the module's impls for its
-                            // bound traits into scope so callers can use it without extra boilerplate.
-                            for bname in &bound_trait_names {
-                                if let Some(tdef) = mt.traits.get(bname) {
-                                    self.insert_scoped_trait_def(tdef.name.clone(), tdef.clone());
-                                }
-                                imported_trait_names.insert(bname.clone());
-                            }
-                            // Also bring `Accepts` impls exported by the imported module into scope
-                            // so `val ~~ pat` works immediately after `use std.pred.{ in-range }`.
-                            if mt.impls.iter().any(|i| i.trait_name == "Accepts") {
-                                imported_trait_names.insert("Accepts".to_string());
-                            }
-                            // Propagate arbitrary-depth nested submodule exports if imported.
-                            if let Some(sub_mod) = mod_exports.nested.get(field) {
-                                self.scopes.modules.insert(local_sym, sub_mod.clone());
-                            }
-                        }
-                    }
-                    // Import lexical `impl` dictionaries exported by the module,
-                    // deduplicating identical `(ModuleId, dict_field)` diamond origins
-                    // while rejecting genuinely overlapping impls from distinct modules
-                    // even when the trait name itself was not explicitly imported.
-                    let _ = &imported_trait_names;
-                    for imp in &mt.impls {
-                        let bound_local_sym = field_pats.iter().find_map(|(fname, fpat)| {
-                            if fname == &imp.dict_field_name {
-                                match fpat.item {
-                                    Pattern::Symbol(sym) => Some(sym),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        });
-                        let access = if let Some(local_sym) = bound_local_sym {
-                            super::DictAccess::Local(local_sym)
-                        } else if let Some((root_sym, ref segs)) = mod_path {
-                            super::DictAccess::with_prefix(
-                                root_sym,
-                                segs,
-                                imp.dict_field_name.clone(),
-                            )
-                        } else {
-                            imp.access.clone()
-                        };
-                        let imported_imp = super::ImplDef {
-                            access,
-                            ..imp.clone()
-                        };
-                        let same_origin = self.traits.impl_defs.iter().any(|e| {
-                            e.trait_name == imported_imp.trait_name
-                                && if imported_imp.origin.0
-                                    != crate::compiler::interface::ModuleId::LOCAL
-                                {
-                                    e.origin == imported_imp.origin
-                                } else {
-                                    e.origin.0 == crate::compiler::interface::ModuleId::LOCAL
-                                        && e.dict_field_name == imported_imp.dict_field_name
-                                        && e.target_template == imported_imp.target_template
-                                }
-                        });
-                        if same_origin {
-                            if bound_local_sym.is_some() {
-                                if let Some(reexp) = self.traits.reexported_impls_stack.last_mut() {
-                                    reexp.push(imported_imp);
-                                }
-                            }
-                            continue;
-                        }
-                        for existing in &self.traits.impl_defs {
-                            if existing.trait_name == imported_imp.trait_name
-                                && self.impl_targets_overlap(
-                                    &existing.target_template,
-                                    existing.param_count,
-                                    &imported_imp.target_template,
-                                    imported_imp.param_count,
-                                )
-                            {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Conflicting `impl` of trait `{}` for `{}` imported from distinct modules",
-                                        imported_imp.trait_name,
-                                        imported_imp.target_template
-                                    ),
-                                    &pat.span,
-                                ));
-                            }
-                        }
-                        self.traits.impl_defs.push(imported_imp);
-                    }
-                    // Propagate module-exported boundary contract access paths for
-                    // contract checker fields explicitly bound by this import,
-                    // matching by qualified provenance (covering renamed imports
-                    // like `use a.{ Pos as BigPos }`) and binding `DictAccess::Local`
-                    // whenever the checker field was destructured into a fresh local.
-                    for (cname, (field_name, _kind)) in &mt.contracts {
-                        let bound_local_sym = field_pats.iter().find_map(|(fname, fpat)| {
-                            if fname == field_name {
-                                match fpat.item {
-                                    Pattern::Symbol(sym) => Some(sym),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        });
-                        let Some(access) = bound_local_sym.map(super::DictAccess::Local).or_else(
-                            || {
-                                if field_pats.iter().any(|(fname, _)| fname == field_name) {
-                                    mod_path.as_ref().map(|(root_sym, segs)| {
-                                        super::DictAccess::with_prefix(
-                                            *root_sym,
-                                            segs,
-                                            field_name.clone(),
-                                        )
-                                    })
-                                } else {
-                                    None
-                                }
-                            },
-                        ) else {
-                            continue;
-                        };
-                        let Some((exported_tdef, _)) = mt.types.get(cname) else {
-                            continue;
-                        };
-                        let matching_locals: Vec<(String, super::TypeDef)> = self
-                            .scopes
-                            .type_defs
-                            .iter()
-                            .filter(|(_, cur_tdef)| {
-                                cur_tdef.qualified_name() == exported_tdef.qualified_name()
-                            })
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        for (local_tname, mut updated) in matching_locals {
-                            let changed = match &mut updated {
-                                super::TypeDef::Contract { check_access, .. } => {
-                                    *check_access = access.clone();
-                                    true
-                                }
-                                super::TypeDef::Record(rec) => {
-                                    if let Some((ref mut check_access, _)) = rec.contract {
-                                        *check_access = access.clone();
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                                _ => false,
-                            };
-                            if changed {
-                                self.insert_scoped_type_def(local_tname, updated);
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
+            if self.infer_assign_try_module_use(field_pats, pat, expr)? {
+                return Ok(());
             }
         }
 
@@ -1567,375 +1643,610 @@ impl Unifier {
             _ => None,
         };
         if let Some((sym, ty_ann)) = single_sym_and_ann {
-            // Re-assignment of an existing `mut` variable (`x := expr`).
-            if let Some(existing) = self.scopes.env.get(&sym).cloned() {
-                if self.ty_contains_union(&existing.ty) {
-                    self.check_expr(expr, &existing.ty, eff)?;
-                    if let Some(ann) = ty_ann {
-                        let ann_ty = self.resolve_type_expr(ann)?;
-                        self.check_subtype(&existing.ty, &ann_ty, &ann.span)?;
+            return self.infer_assign_single_sym(sym, ty_ann, pat, expr, eff);
+        }
+
+        // Case 2: Compound pattern destructuring.
+        self.infer_assign_compound_pat(pat, expr, eff)
+    }
+
+    #[inline(never)]
+    fn infer_assign_try_module_use(
+        &mut self,
+        field_pats: &[(String, Spanned<Pattern<UniqueSymbol>>)],
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+    ) -> Result<bool, Syntax> {
+        let Some(mod_exports) = self.lookup_module_exports(expr).cloned() else {
+            return Ok(false);
+        };
+        for (field, sub_pat) in field_pats {
+            if !matches!(sub_pat.item, Pattern::Symbol(_))
+                || !mod_exports.schemes.contains_key(field)
+            {
+                return Ok(false);
+            }
+        }
+        let mod_path = Self::extract_module_path(&expr.item);
+        let mt = &mod_exports.traits;
+        let mut imported_trait_names: HashSet<String> = HashSet::new();
+        for (field, sub_pat) in field_pats {
+            if let Pattern::Symbol(local_sym) = sub_pat.item {
+                let scheme = mod_exports.schemes[field].clone();
+                let bound_trait_names: Vec<String> = scheme
+                    .trait_bounds
+                    .iter()
+                    .map(|b| b.trait_name.clone())
+                    .collect();
+                if let Ty::EffectHandle { tag, .. } = self.prune_ty(&scheme.ty) {
+                    let local_eff_name = self
+                        .scopes
+                        .symbol_names
+                        .get(&local_sym)
+                        .cloned()
+                        .unwrap_or_else(|| field.clone());
+                    self.insert_scoped_effect_tag_by_name(local_eff_name, tag);
+                }
+                self.scopes.env.insert(local_sym, scheme);
+                if self.is_std_map_module_expr(expr) {
+                    match field.as_str() {
+                        "map-get-in" | "get-in" => {
+                            self.scopes.std_map_path_fns.insert(local_sym, 1);
+                        }
+                        "map-assoc-in" | "assoc-in" => {
+                            self.scopes.std_map_path_fns.insert(local_sym, 2);
+                        }
+                        "map-update-in" | "update-in" => {
+                            self.scopes.std_map_path_fns.insert(local_sym, 3);
+                        }
+                        "deep-merge" => {
+                            self.scopes.std_map_path_fns.insert(local_sym, 4);
+                        }
+                        _ => {}
                     }
-                } else {
-                    let rhs_ty = self.infer(expr, eff)?;
-                    if let Some(ann) = ty_ann {
-                        let ann_ty = self.resolve_type_expr(ann)?;
-                        self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+                }
+                if let Some(tdef) = mt.traits.get(field) {
+                    let local_trait_name = self
+                        .scopes
+                        .symbol_names
+                        .get(&local_sym)
+                        .cloned()
+                        .unwrap_or_else(|| field.clone());
+                    if imported_trait_names.insert(local_trait_name.clone()) {
+                        self.import_trait_def_budgeted(
+                            local_trait_name.clone(),
+                            tdef,
+                            &pat.span,
+                        )?;
                     }
-                    if self.ty_needs_bidirectional(&existing.ty)
-                        || self.ty_needs_bidirectional(&rhs_ty)
+                    if tdef.name != local_trait_name
+                        && imported_trait_names.insert(tdef.name.clone())
                     {
-                        self.check_subtype(&rhs_ty, &existing.ty, &pat.span)?;
-                    } else {
-                        self.unify(&existing.ty, &rhs_ty, &pat.span)?;
+                        self.import_trait_def_budgeted(tdef.name.clone(), tdef, &pat.span)?;
                     }
                 }
-                let mut checks = self
-                    .scopes
-                    .mut_sym_contracts
-                    .get(&sym)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(ann) = ty_ann {
-                    for c in self.contract_chain_for_type_expr(&ann.item, true) {
-                        if !checks.iter().any(|(n, _)| n == &c.0) {
-                            checks.push(c);
+                if let Some((tname, mname)) = mt.method_to_trait.get(field) {
+                    if imported_trait_names.insert(tname.clone()) {
+                        if let Some(tdef) = mt.traits.get(tname) {
+                            self.import_trait_def_budgeted(tdef.name.clone(), tdef, &pat.span)?;
+                        }
+                    }
+                    self.traits
+                        .trait_method_syms
+                        .insert(local_sym, (tname.clone(), mname.clone()));
+                }
+                for bname in &bound_trait_names {
+                    if imported_trait_names.insert(bname.clone()) {
+                        if let Some(tdef) = mt.traits.get(bname) {
+                            self.import_trait_def_budgeted(tdef.name.clone(), tdef, &pat.span)?;
                         }
                     }
                 }
-                if !checks.is_empty() {
-                    self.add_contract_condition_effect(eff, &pat.span)?;
-                    self.traits.trait_plan
-                        .contract_assign_sites
-                        .insert(pat.span.key(), checks);
+                if mt.impls.iter().any(|i| i.trait_name == "Accepts") {
+                    imported_trait_names.insert("Accepts".to_string());
                 }
-                return Ok(());
+                if let Some(sub_mod) = mod_exports.nested.get(field) {
+                    self.scopes.modules.insert(local_sym, sub_mod.clone());
+                    self.scopes.live_mod_syms.push(local_sym);
+                }
             }
-
-            let is_mut = self.scopes.mutable_symbols.contains(&sym);
-            // Preserve polymorphic schemes when re-binding a statically known
-            // module field (`f = m.id`, synthetic prelude/dep rebinds, or REPL
-            // wrapper `assert-eq = __repl_env.assert-eq`).
-            if !is_mut && ty_ann.is_none() {
-                if let SST::Base(Base::Field(rec, field)) = &expr.item {
-                    if let Some(mod_exports) = self.lookup_module_exports(rec).cloned() {
-                        if let Some(field_scheme) = mod_exports.schemes.get(field).cloned() {
-                            if field_scheme.trait_bounds.is_empty()
-                                || pat.span.source().is_builtin_std()
-                            {
-                                if pat.span.source().is_builtin_std() {
-                                    self.register_builtin_std_binding(
-                                        sym,
-                                        pat.span.source().path_str(),
-                                    );
-                                }
-                                if let Some((tname, mname)) =
-                                    mod_exports.traits.method_to_trait.get(field)
-                                {
-                                    self.traits.trait_method_syms
-                                        .insert(sym, (tname.clone(), mname.clone()));
-                                }
-                                if let Some(sub) = mod_exports.nested.get(field) {
-                                    self.scopes.modules.insert(sym, sub.clone());
-                                }
-                                self.scopes.env.insert(sym, field_scheme);
-                                return Ok(());
-                            }
-                        }
+        }
+        // Import lexical `impl` dictionaries exported by the module,
+        // deduplicating identical `(ModuleId, dict_field)` diamond origins
+        // BEFORE cloning while debiting `resolve_type_budget` (`R19-A-C3`)
+        // and rejecting genuinely overlapping impls from distinct modules.
+        let _ = &imported_trait_names;
+        for imp in &mt.impls {
+            let bound_local_sym = field_pats.iter().find_map(|(fname, fpat)| {
+                if fname == &imp.dict_field_name {
+                    match fpat.item {
+                        Pattern::Symbol(sym) => Some(sym),
+                        _ => None,
                     }
-                }
-            }
-            let assign_contract_checks = ty_ann
-                .map(|ann| self.contract_chain_for_type_expr(&ann.item, true))
-                .unwrap_or_default();
-            let non_exp = !is_mut
-                && assign_contract_checks.is_empty()
-                && is_non_expansive(expr, &self.scopes.mutable_symbols);
-
-            // Check for direct self-recursion (`f = pat -> ... f ...`).
-            let mut rhs_refs = HashSet::new();
-            collect_sst_refs(expr, &mut rhs_refs);
-            let is_self_rec = rhs_refs.contains(&sym);
-
-            if non_exp {
-                self.arena.level += 1;
-            }
-            self.push_ann_scope(HashMap::new());
-            let (ann_spec, explicit_bounds, ann_record_snapshots) = match ty_ann {
-                Some(ann) => {
-                    let (t, bounds, explicit_has_vars) =
-                        self.resolve_maybe_constrained_type(ann)?;
-                    let snaps = self.snapshot_record_constraint_vars(&t, &explicit_has_vars);
-                    (Some((t, ann)), bounds, snaps)
-                }
-                None => (None, Vec::new(), Vec::new()),
-            };
-            let prev_givens_len = self.traits.given_dicts.len();
-            let mut explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)> =
-                Vec::with_capacity(explicit_bounds.len());
-            for bound in &explicit_bounds {
-                let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
-                self.traits.next_synthetic_sym += 1;
-                let given_eff = if let Some(ev) = bound.eff_var {
-                    Some(EffectRow::Var(ev))
-                } else if self
-                    .traits
-                    .trait_defs
-                    .get(&bound.trait_name)
-                    .is_some_and(|td| td.has_effect_param)
-                {
-                    Some(EffectRow::Empty)
                 } else {
                     None
-                };
-                explicit_bounds_with_syms.push((bound.clone(), p_sym));
-                self.traits.given_dicts.push(super::GivenDict {
-                    trait_name: bound.trait_name.clone(),
-                    target_ty: bound.target_ty(),
-                    effect: given_eff,
-                    expr: super::DictExpr::LocalParam(p_sym),
-                });
+                }
+            });
+            let same_origin = self.traits.impl_defs.iter().any(|e| {
+                e.trait_name == imp.trait_name
+                    && if imp.origin.0 != crate::compiler::interface::ModuleId::LOCAL {
+                        e.origin == imp.origin
+                    } else {
+                        e.origin.0 == crate::compiler::interface::ModuleId::LOCAL
+                            && e.dict_field_name == imp.dict_field_name
+                            && e.target_template == imp.target_template
+                    }
+            });
+            if same_origin {
+                if let Some(local_sym) = bound_local_sym {
+                    if !self.traits.reexported_impls_stack.is_empty() {
+                        let cost = Self::impl_def_clone_cost_capped(
+                            imp,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            cost,
+                            &pat.span,
+                        )?;
+                        if let Some(reexp) = self.traits.reexported_impls_stack.last_mut() {
+                            reexp.push(super::ImplDef {
+                                access: super::DictAccess::Local(local_sym),
+                                ..imp.clone()
+                            });
+                        }
+                    }
+                }
+                continue;
             }
-            self.push_wanted_frame();
+            let access = if let Some(local_sym) = bound_local_sym {
+                super::DictAccess::Local(local_sym)
+            } else if let Some((root_sym, ref segs)) = mod_path {
+                super::DictAccess::with_prefix(root_sym, segs, imp.dict_field_name.clone())
+            } else {
+                imp.access.clone()
+            };
+            let cost = Self::impl_def_clone_cost_capped(
+                imp,
+                self.limits.resolve_type_budget.saturating_add(1),
+            );
+            Self::debit_resolve_type_budget(
+                &mut self.limits.resolve_type_budget,
+                cost,
+                &pat.span,
+            )?;
+            let imported_imp = super::ImplDef {
+                access,
+                ..imp.clone()
+            };
+            for existing in &self.traits.impl_defs {
+                if existing.trait_name == imported_imp.trait_name
+                    && self.impl_targets_overlap(
+                        &existing.target_template,
+                        existing.param_count,
+                        &imported_imp.target_template,
+                        imported_imp.param_count,
+                    )
+                {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Conflicting `impl` of trait `{}` for `{}` imported from distinct modules",
+                            imported_imp.trait_name, imported_imp.target_template
+                        ),
+                        &pat.span,
+                    ));
+                }
+            }
+            self.traits.impl_defs.push(imported_imp);
+        }
+        for (qname, field_name, kind) in &mod_exports.internal_contracts {
+            if let Some(local_sym) = field_pats.iter().find_map(|(fname, fpat)| {
+                if fname == field_name {
+                    match fpat.item {
+                        Pattern::Symbol(sym) => Some(sym),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }) {
+                self.scopes
+                    .contract_sym_to_qname
+                    .insert(local_sym, (qname.clone(), *kind));
+            }
+        }
+        for (cname, (field_name, _kind)) in &mt.contracts {
+            let bound_local_sym = field_pats.iter().find_map(|(fname, fpat)| {
+                if fname == field_name {
+                    match fpat.item {
+                        Pattern::Symbol(sym) => Some(sym),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let Some(access) = bound_local_sym.map(super::DictAccess::Local).or_else(|| {
+                if field_pats.iter().any(|(fname, _)| fname == field_name) {
+                    mod_path.as_ref().map(|(root_sym, segs)| {
+                        super::DictAccess::with_prefix(*root_sym, segs, field_name.clone())
+                    })
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some((exported_tdef, _)) = mt.types.get(cname) else {
+                continue;
+            };
+            let matching_locals: Vec<(String, super::TypeDef)> = self
+                .scopes
+                .type_defs
+                .iter()
+                .filter(|(_, cur_tdef)| cur_tdef.qualified_name() == exported_tdef.qualified_name())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (local_tname, mut updated) in matching_locals {
+                let changed = match &mut updated {
+                    super::TypeDef::Contract { check_access, .. } => {
+                        *check_access = access.clone();
+                        true
+                    }
+                    super::TypeDef::Record(rec) => {
+                        if let Some((ref mut check_access, _)) = rec.contract {
+                            *check_access = access.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if changed {
+                    self.insert_scoped_type_def(local_tname, updated);
+                }
+            }
+        }
+        Ok(true)
+    }
 
-            let placeholder = if is_self_rec {
-                let v = ann_spec
-                    .as_ref()
-                    .map(|(t, _)| t.clone())
-                    .unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
-                self.scopes.env.insert(sym, Scheme::mono(v.clone()));
-                Some(v)
+    #[inline(never)]
+    fn infer_assign_mut_reassign(
+        &mut self,
+        sym: UniqueSymbol,
+        existing: Scheme,
+        ty_ann: Option<&Spanned<TypeExpr>>,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        if self.ty_contains_union(&existing.ty) {
+            self.check_expr(expr, &existing.ty, eff)?;
+            if let Some(ann) = ty_ann {
+                let ann_ty = self.resolve_type_expr(ann)?;
+                self.check_subtype(&existing.ty, &ann_ty, &ann.span)?;
+            }
+        } else {
+            let rhs_ty = self.infer(expr, eff)?;
+            if let Some(ann) = ty_ann {
+                let ann_ty = self.resolve_type_expr(ann)?;
+                self.unify(&rhs_ty, &ann_ty, &ann.span)?;
+            }
+            if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&rhs_ty) {
+                self.check_subtype(&rhs_ty, &existing.ty, &pat.span)?;
+            } else {
+                self.unify(&existing.ty, &rhs_ty, &pat.span)?;
+            }
+        }
+        let mut checks = self
+            .scopes
+            .mut_sym_contracts
+            .get(&sym)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(ann) = ty_ann {
+            for c in self.contract_chain_for_type_expr(&ann.item, true) {
+                if !checks.iter().any(|(n, _)| n == &c.0) {
+                    checks.push(c);
+                }
+            }
+        }
+        if !checks.is_empty() {
+            self.add_contract_condition_effect(eff, &pat.span)?;
+            self.traits
+                .trait_plan
+                .contract_assign_sites
+                .insert(pat.span.key(), checks);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn infer_assign_try_mod_field_rebind(
+        &mut self,
+        sym: UniqueSymbol,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+    ) -> bool {
+        if let SST::Base(Base::Field(rec, field)) = &expr.item {
+            if let Some(mod_exports) = self.lookup_module_exports(rec).cloned() {
+                if let Some(field_scheme) = mod_exports.schemes.get(field).cloned() {
+                    if field_scheme.trait_bounds.is_empty() || pat.span.source().is_builtin_std() {
+                        if pat.span.source().is_builtin_std() {
+                            self.register_builtin_std_binding(sym, pat.span.source().path_str());
+                        }
+                        if let Some((tname, mname)) = mod_exports.traits.method_to_trait.get(field)
+                        {
+                            self.traits
+                                .trait_method_syms
+                                .insert(sym, (tname.clone(), mname.clone()));
+                        }
+                        if let Some(sub) = mod_exports.nested.get(field) {
+                            self.scopes.modules.insert(sym, sub.clone());
+                            self.scopes.live_mod_syms.push(sym);
+                        }
+                        self.env_insert(sym, field_scheme);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn infer_assign_single_sym_prepare<'a>(
+        &mut self,
+        sym: UniqueSymbol,
+        is_mut: bool,
+        ty_ann: Option<&'a Spanned<TypeExpr>>,
+        expr: &Spanned<SST>,
+    ) -> Result<Box<SingleSymAssignPrep<'a>>, Syntax> {
+        let assign_contract_checks = ty_ann
+            .map(|ann| self.contract_chain_for_type_expr(&ann.item, true))
+            .unwrap_or_default();
+        let non_exp = !is_mut
+            && assign_contract_checks.is_empty()
+            && is_non_expansive(expr, &self.scopes.mutable_symbols);
+
+        // Check for direct self-recursion (`f = pat -> ... f ...`).
+        let mut rhs_refs = HashSet::new();
+        collect_sst_refs(expr, &mut rhs_refs);
+        let is_self_rec = rhs_refs.contains(&sym);
+
+        if non_exp {
+            self.arena.level += 1;
+        }
+        self.push_ann_scope(HashMap::new());
+        let (ann_spec, explicit_bounds, ann_record_snapshots) = match ty_ann {
+            Some(ann) => {
+                let (t, bounds, explicit_has_vars) = match self.resolve_maybe_constrained_type(ann)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.pop_ann_scope();
+                        if non_exp {
+                            self.arena.level -= 1;
+                        }
+                        return Err(err);
+                    }
+                };
+                let snaps = self.snapshot_record_constraint_vars(&t, &explicit_has_vars);
+                (Some((t, ann)), bounds, snaps)
+            }
+            None => (None, Vec::new(), Vec::new()),
+        };
+        let prev_givens_len = self.traits.given_dicts.len();
+        let mut explicit_bounds_with_syms: Vec<(crate::common::TraitBound, UniqueSymbol)> =
+            Vec::with_capacity(explicit_bounds.len());
+        for bound in &explicit_bounds {
+            let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
+            self.traits.next_synthetic_sym += 1;
+            let given_eff = if let Some(ev) = bound.eff_var {
+                Some(EffectRow::Var(ev))
+            } else if self
+                .traits
+                .trait_defs
+                .get(&bound.trait_name)
+                .is_some_and(|td| td.has_effect_param)
+            {
+                Some(EffectRow::Empty)
             } else {
                 None
             };
+            explicit_bounds_with_syms.push((bound.clone(), p_sym));
+            self.traits.given_dicts.push(super::GivenDict {
+                trait_name: bound.trait_name.clone(),
+                target_ty: bound.target_ty(),
+                effect: given_eff,
+                expr: super::DictExpr::LocalParam(p_sym),
+            });
+        }
+        self.push_wanted_frame();
 
-            let bidirectional_target: Option<(Ty, &Spanned<TypeExpr>)> =
-                ann_spec.as_ref().and_then(|(t, ann)| {
-                    let needs = self.ty_needs_bidirectional(t)
-                        || (matches!(self.prune_ty(t), Ty::Int | Ty::Bool | Ty::String)
-                            && matches!(
-                                &expr.item,
-                                SST::Base(
-                                    Base::Block(_)
-                                        | Base::If(..)
-                                        | Base::Match(..)
-                                        | Base::List(_)
-                                ) | SST::ScopedHandle(_)
-                                    | SST::ScopedRestart(_)
-                            ));
-                    needs.then(|| (t.clone(), *ann))
-                });
+        let placeholder = if is_self_rec {
+            let v = ann_spec
+                .as_ref()
+                .map(|(t, _)| t.clone())
+                .unwrap_or_else(|| self.fresh_ty_var(VarKind::Any));
+            let boxed_v = self.box_mono_ty(v.clone());
+            self.env_insert(sym, Scheme::mono(boxed_v));
+            Some(v)
+        } else {
+            None
+        };
 
-            // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
-            let infer_rhs_res: Result<(Ty, Option<super::ModuleExports>), Syntax> =
-                if let Some((target_ann, ann)) = bidirectional_target.as_ref() {
-                    let prev_spans = self.trackers.pending_inter_arm_spans.take();
-                    if let TypeExpr::Intersection(arm_exprs) = &ann.item {
-                        self.trackers.pending_inter_arm_spans =
-                            Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
-                    }
-                    let res = self
-                        .check_expr(expr, target_ann, eff)
-                        .map(|()| (target_ann.clone(), None));
-                    self.trackers.pending_inter_arm_spans = prev_spans;
-                    res
-                } else {
-                    match &expr.item {
-                        SST::ScopedModule(sm) => self
-                            .infer_module_detailed(sm, eff, true)
-                            .map(|(ty, exports)| (ty, Some(exports))),
-                        SST::Base(Base::Symbol(_)) | SST::Base(Base::Field(_, _)) => {
-                            let existing_mod = self.lookup_module_exports(expr).cloned();
-                            self.infer(expr, eff).map(|ty| (ty, existing_mod))
-                        }
-                        _ => self.infer(expr, eff).map(|ty| (ty, None)),
-                    }
-                };
-            self.pop_ann_scope();
+        let bidirectional_target: Option<(Ty, &'a Spanned<TypeExpr>)> =
+            ann_spec.as_ref().and_then(|(t, ann)| {
+                let needs = self.ty_needs_bidirectional(t)
+                    || (matches!(self.prune_ty(t), Ty::Int | Ty::Bool | Ty::String)
+                        && matches!(
+                            &expr.item,
+                            SST::Base(
+                                Base::Block(_) | Base::If(..) | Base::Match(..) | Base::List(_)
+                            ) | SST::ScopedHandle(_)
+                                | SST::ScopedRestart(_)
+                        ));
+                needs.then(|| (t.clone(), *ann))
+            });
 
-            let (rhs_ty, mod_exports_out) = match infer_rhs_res {
-                Ok(v) => v,
-                Err(err) => {
-                    self.traits.given_dicts.truncate(prev_givens_len);
-                    let _ = self.pop_wanted_frame();
-                    if non_exp {
-                        self.arena.level -= 1;
-                    }
-                    return Err(err);
-                }
-            };
-            let (mut rhs_wanted, rhs_smartmatches) = self.pop_wanted_frame();
+        Ok(Box::new(SingleSymAssignPrep {
+            is_mut,
+            non_exp,
+            assign_contract_checks,
+            ann_spec,
+            ann_record_snapshots,
+            prev_givens_len,
+            explicit_bounds_with_syms,
+            placeholder,
+            bidirectional_target,
+        }))
+    }
 
-            let unify_res: Result<Ty, Syntax> = (|| {
-                let final_ty = if bidirectional_target.is_none() {
-                    if let Some((ann, ann_node)) = ann_spec {
-                        if self.ty_needs_bidirectional(&rhs_ty) {
-                            self.check_subtype(&rhs_ty, &ann, &ann_node.span)?;
-                            ann
-                        } else {
-                            self.unify(&rhs_ty, &ann, &ann_node.span)?;
-                            ann
-                        }
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_assign_single_sym_finish(
+        &mut self,
+        sym: UniqueSymbol,
+        ty_ann: Option<&Spanned<TypeExpr>>,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+        prep: Box<SingleSymAssignPrep<'_>>,
+        rhs_ty: Ty,
+        mod_exports_out: Option<Arc<super::ModuleExports>>,
+    ) -> Result<(), Syntax> {
+        let SingleSymAssignPrep {
+            is_mut,
+            non_exp,
+            assign_contract_checks,
+            ann_spec,
+            ann_record_snapshots,
+            prev_givens_len,
+            explicit_bounds_with_syms,
+            placeholder,
+            bidirectional_target,
+        } = *prep;
+
+        let (mut rhs_wanted, rhs_smartmatches) = self.pop_wanted_frame();
+
+        let unify_res: Result<Ty, Syntax> = (|| {
+            let final_ty = if bidirectional_target.is_none() {
+                if let Some((ann, ann_node)) = ann_spec {
+                    if self.ty_needs_bidirectional(&rhs_ty) {
+                        self.check_subtype(&rhs_ty, &ann, &ann_node.span)?;
+                        ann
                     } else {
-                        rhs_ty
+                        self.unify(&rhs_ty, &ann, &ann_node.span)?;
+                        ann
                     }
                 } else {
                     rhs_ty
-                };
-                if let Some(p) = placeholder {
-                    self.unify(&p, &final_ty, &pat.span)?;
                 }
-                if !ann_record_snapshots.is_empty() {
-                    let check_span = ty_ann.map(|a| &a.span).unwrap_or(&pat.span);
-                    self.verify_record_constraint_snapshots(&ann_record_snapshots, check_span)?;
-                }
-                Ok(final_ty)
-            })();
-            let final_ty = match unify_res {
-                Ok(t) => t,
-                Err(err) => {
-                    self.traits.given_dicts.truncate(prev_givens_len);
-                    if non_exp {
-                        self.arena.level -= 1;
-                    }
-                    return Err(err);
-                }
+            } else {
+                rhs_ty
             };
-
-            // Enforce boundary contracts on the binding's value or function signature.
-            let contract_res: Result<(), Syntax> = (|| {
-                if !assign_contract_checks.is_empty() {
-                    self.add_contract_condition_effect(eff, &pat.span)?;
-                    self.traits.trait_plan
-                        .contract_assign_sites
-                        .insert(pat.span.key(), assign_contract_checks.clone());
-                    if is_mut {
-                        self.scopes.mut_sym_contracts.insert(sym, assign_contract_checks);
-                    }
-                }
-                if let Some(ann) = ty_ann {
-                    self.attach_fn_type_contracts(expr, &ann.item, &final_ty, &ann.span)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = contract_res {
+            if let Some(p) = placeholder {
+                self.unify(&p, &final_ty, &pat.span)?;
+            }
+            if !ann_record_snapshots.is_empty() {
+                let check_span = ty_ann.map(|a| &a.span).unwrap_or(&pat.span);
+                self.verify_record_constraint_snapshots(&ann_record_snapshots, check_span)?;
+            }
+            Ok(final_ty)
+        })();
+        let final_ty = match unify_res {
+            Ok(t) => t,
+            Err(err) => {
                 self.traits.given_dicts.truncate(prev_givens_len);
                 if non_exp {
                     self.arena.level -= 1;
                 }
                 return Err(err);
             }
+        };
 
-            let pending_smartmatches = match self.drain_resolved_smartmatches(
-                rhs_smartmatches,
-                &mut rhs_wanted,
-                true,
-            ) {
-                Ok(pending) => pending,
-                Err(err) => {
-                    self.traits.given_dicts.truncate(prev_givens_len);
-                    if non_exp {
-                        self.arena.level -= 1;
-                    }
-                    return Err(err);
+        // Enforce boundary contracts on the binding's value or function signature.
+        let contract_res: Result<(), Syntax> = (|| {
+            if !assign_contract_checks.is_empty() {
+                self.add_contract_condition_effect(eff, &pat.span)?;
+                self.traits
+                    .trait_plan
+                    .contract_assign_sites
+                    .insert(pat.span.key(), assign_contract_checks.clone());
+                if is_mut {
+                    self.scopes
+                        .mut_sym_contracts
+                        .insert(sym, assign_contract_checks);
                 }
-            };
-
-            if let Err(err) = self.improve_wanted_slice(&rhs_wanted) {
-                self.traits.given_dicts.truncate(prev_givens_len);
-                if non_exp {
-                    self.arena.level -= 1;
-                }
-                return Err(err);
             }
-
+            if let Some(ann) = ty_ann {
+                self.attach_fn_type_contracts(expr, &ann.item, &final_ty, &ann.span)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = contract_res {
+            self.traits.given_dicts.truncate(prev_givens_len);
             if non_exp {
-                let outer_level = self.arena.level - 1;
-                let pre_gen_sm_res: Result<(), Syntax> = (|| {
-                    let mut worklist = pending_smartmatches;
-                    let mut bubble_up: Vec<super::traits::DeferredSmartMatch> = Vec::new();
-                    loop {
-                        let remaining =
-                            self.drain_resolved_smartmatches(worklist, &mut rhs_wanted, true)?;
-                        if remaining.is_empty() {
-                            break;
-                        }
-                        let mut made_progress = false;
-                        let mut next_round: Vec<super::traits::DeferredSmartMatch> = Vec::new();
-                        for sm in remaining {
-                            let pruned_rhs = self.prune_ty(&sm.rhs_ty);
-                            let pruned_lhs = self.prune_ty(&sm.lhs_ty);
-                            if !matches!(pruned_rhs, Ty::Var(_)) {
-                                // Concrete or compound RHS (e.g., ambiguous `Accepts`):
-                                // if an earlier unification in this loop made it concrete,
-                                // retry locally; otherwise bubble up clamped to `outer_level`.
-                                if !self.resolve_concrete_smartmatch_into_wanted(
-                                    &sm,
-                                    Some(&mut rhs_wanted),
-                                    true,
-                                )? {
-                                    if ty_ann.is_some()
-                                        && matches!(pruned_lhs, Ty::Var(lid) if self.is_ty_var_above_level(lid, outer_level) && self.ty_mentions_var(&final_ty, lid))
-                                    {
-                                        if let Some((_, has_eff)) =
-                                            self.accepts_trait_arity_and_eff()
-                                        {
-                                            let wanted_eff = has_eff.then(|| sm.eff.clone());
-                                            let cid = self.push_wanted_constraint_to(
-                                                "Accepts".to_string(),
-                                                Ty::Tuple(vec![pruned_rhs, pruned_lhs]),
-                                                wanted_eff,
-                                                sm.span.clone(),
-                                                Some("accepts".to_string()),
-                                                Some(&mut rhs_wanted),
-                                            );
-                                            self.record_smartmatch_site(
-                                                sm.span.key(),
-                                                super::DictExpr::Deferred(cid),
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                    bubble_up.push(sm);
-                                } else {
-                                    made_progress = true;
-                                }
-                                continue;
-                            }
-                            let Ty::Var(rhs_id) = pruned_rhs else {
-                                unreachable!();
-                            };
-                            // 1. Always bubble outer-scoped RHS variables upward
-                            //    (regardless of explicit type annotations on this inner binding).
-                            if !self.is_ty_var_above_level(rhs_id, outer_level) {
-                                bubble_up.push(sm);
-                                continue;
-                            }
-                            // 2. Local RHS variable:
-                            if let Ty::Var(lhs_id) = pruned_lhs {
-                                if lhs_id == rhs_id {
-                                    self.clear_smartmatch_site(sm.span.key());
-                                    let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
-                                    let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
-                                    self.unify(&w_lt, &w_rt, &sm.span)?;
-                                    made_progress = true;
-                                    continue;
-                                }
-                                if self.is_ty_var_above_level(lhs_id, outer_level)
-                                    && self.ty_mentions_var(&final_ty, rhs_id)
-                                    && self.ty_mentions_var(&final_ty, lhs_id)
+                self.arena.level -= 1;
+            }
+            return Err(err);
+        }
+
+        let pending_smartmatches = match self.drain_resolved_smartmatches(
+            rhs_smartmatches,
+            &mut rhs_wanted,
+            true,
+        ) {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.traits.given_dicts.truncate(prev_givens_len);
+                if non_exp {
+                    self.arena.level -= 1;
+                }
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.improve_wanted_slice(&rhs_wanted) {
+            self.traits.given_dicts.truncate(prev_givens_len);
+            if non_exp {
+                self.arena.level -= 1;
+            }
+            return Err(err);
+        }
+
+        if non_exp {
+            let outer_level = self.arena.level - 1;
+            let pre_gen_sm_res: Result<(), Syntax> = (|| {
+                let mut worklist = pending_smartmatches;
+                let mut bubble_up: Vec<super::traits::DeferredSmartMatch> = Vec::new();
+                loop {
+                    let remaining =
+                        self.drain_resolved_smartmatches(worklist, &mut rhs_wanted, true)?;
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let mut made_progress = false;
+                    let mut next_round: Vec<super::traits::DeferredSmartMatch> = Vec::new();
+                    for sm in remaining {
+                        let pruned_rhs = self.prune_ty(&sm.rhs_ty);
+                        let pruned_lhs = self.prune_ty(&sm.lhs_ty);
+                        if !matches!(pruned_rhs, Ty::Var(_)) {
+                            if !self.resolve_concrete_smartmatch_into_wanted(
+                                &sm,
+                                Some(&mut rhs_wanted),
+                                true,
+                            )? {
+                                if ty_ann.is_some()
+                                    && matches!(pruned_lhs, Ty::Var(lid) if self.is_ty_var_above_level(lid, outer_level) && self.ty_mentions_var(&final_ty, lid))
                                 {
-                                    if let Some((_, has_eff)) = self.accepts_trait_arity_and_eff()
-                                    {
-                                        // Emit `Accepts (rhs, lhs)` uniformly for both
-                                        // unannotated and explicitly annotated bindings:
-                                        // - Unannotated bindings generalize `Accepts b a => ...`
-                                        // - Explicit `Accepts b a => ...` satisfies via `given_dicts`
-                                        // - Explicit annotations omitting `Accepts` are rejected
-                                        //   uniformly by `resolve_wanted_for_scope`.
+                                    if let Some((_, has_eff)) = self.accepts_trait_arity_and_eff() {
                                         let wanted_eff = has_eff.then(|| sm.eff.clone());
                                         let cid = self.push_wanted_constraint_to(
                                             "Accepts".to_string(),
-                                            Ty::Tuple(vec![Ty::Var(rhs_id), Ty::Var(lhs_id)]),
+                                            Ty::Tuple(vec![pruned_rhs, pruned_lhs]),
                                             wanted_eff,
                                             sm.span.clone(),
                                             Some("accepts".to_string()),
@@ -1945,30 +2256,40 @@ impl Unifier {
                                             sm.span.key(),
                                             super::DictExpr::Deferred(cid),
                                         );
-                                    } else {
-                                        self.clear_smartmatch_site(sm.span.key());
-                                        let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
-                                        let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
-                                        self.unify(&w_lt, &w_rt, &sm.span)?;
-                                        made_progress = true;
+                                        continue;
                                     }
-                                    continue;
                                 }
+                                bubble_up.push(sm);
+                            } else {
+                                made_progress = true;
                             }
-                            // 3. Local RHS with concrete or outer-scope LHS (`p -> 42 ~~ p`):
-                            //    - Under an explicit type annotation mentioning `rhs_id`
-                            //      (e.g. `f :: a -> Bool; f = p -> 42 ~~ p` or
-                            //      `f :: Accepts a Int => a -> Bool`), do NOT silently clamp
-                            //      `rhs_id` to monomorphic outer level; emit `Accepts` (when
-                            //      in scope) or equality so explicit signatures are respected.
-                            //    - Without an explicit annotation, keep pending to bubble
-                            //      clamped to `outer_level` so call sites constrain `rhs_id`.
-                            if ty_ann.is_some() && self.ty_mentions_var(&final_ty, rhs_id) {
+                            continue;
+                        }
+                        let Ty::Var(rhs_id) = pruned_rhs else {
+                            unreachable!();
+                        };
+                        if !self.is_ty_var_above_level(rhs_id, outer_level) {
+                            bubble_up.push(sm);
+                            continue;
+                        }
+                        if let Ty::Var(lhs_id) = pruned_lhs {
+                            if lhs_id == rhs_id {
+                                self.clear_smartmatch_site(sm.span.key());
+                                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                                let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                                self.unify(&w_lt, &w_rt, &sm.span)?;
+                                made_progress = true;
+                                continue;
+                            }
+                            if self.is_ty_var_above_level(lhs_id, outer_level)
+                                && self.ty_mentions_var(&final_ty, rhs_id)
+                                && self.ty_mentions_var(&final_ty, lhs_id)
+                            {
                                 if let Some((_, has_eff)) = self.accepts_trait_arity_and_eff() {
                                     let wanted_eff = has_eff.then(|| sm.eff.clone());
                                     let cid = self.push_wanted_constraint_to(
                                         "Accepts".to_string(),
-                                        Ty::Tuple(vec![Ty::Var(rhs_id), pruned_lhs]),
+                                        Ty::Tuple(vec![Ty::Var(rhs_id), Ty::Var(lhs_id)]),
                                         wanted_eff,
                                         sm.span.clone(),
                                         Some("accepts".to_string()),
@@ -1987,97 +2308,200 @@ impl Unifier {
                                 }
                                 continue;
                             }
-                            next_round.push(sm);
                         }
-                        if made_progress && !next_round.is_empty() {
-                            worklist = next_round;
+                        if ty_ann.is_some() && self.ty_mentions_var(&final_ty, rhs_id) {
+                            if let Some((_, has_eff)) = self.accepts_trait_arity_and_eff() {
+                                let wanted_eff = has_eff.then(|| sm.eff.clone());
+                                let cid = self.push_wanted_constraint_to(
+                                    "Accepts".to_string(),
+                                    Ty::Tuple(vec![Ty::Var(rhs_id), pruned_lhs]),
+                                    wanted_eff,
+                                    sm.span.clone(),
+                                    Some("accepts".to_string()),
+                                    Some(&mut rhs_wanted),
+                                );
+                                self.record_smartmatch_site(
+                                    sm.span.key(),
+                                    super::DictExpr::Deferred(cid),
+                                );
+                            } else {
+                                self.clear_smartmatch_site(sm.span.key());
+                                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
+                                let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
+                                self.unify(&w_lt, &w_rt, &sm.span)?;
+                                made_progress = true;
+                            }
                             continue;
                         }
-                        bubble_up.extend(next_round);
-                        break;
+                        next_round.push(sm);
                     }
-                    // Final drain on bubble-up items in case an in-loop unification
-                    // resolved any of them locally.
-                    let to_bubble =
-                        self.drain_resolved_smartmatches(bubble_up, &mut rhs_wanted, true)?;
-                    for sm in to_bubble {
-                        self.clamp_levels(&sm.lhs_ty, outer_level);
-                        self.clamp_levels(&sm.rhs_ty, outer_level);
-                        let (_, tail) = self.flatten_effect_row(&sm.eff);
-                        if let Some(rv) = tail {
-                            self.lower_row_var_level(rv, outer_level);
-                        }
-                        self.push_deferred_smartmatch(sm);
+                    if made_progress && !next_round.is_empty() {
+                        worklist = next_round;
+                        continue;
                     }
-                    Ok(())
-                })();
-                if let Err(err) = pre_gen_sm_res {
+                    bubble_up.extend(next_round);
+                    break;
+                }
+                let to_bubble =
+                    self.drain_resolved_smartmatches(bubble_up, &mut rhs_wanted, true)?;
+                for sm in to_bubble {
+                    self.clamp_levels(&sm.lhs_ty, outer_level, &sm.span)?;
+                    self.clamp_levels(&sm.rhs_ty, outer_level, &sm.span)?;
+                    let (_, tail) = self.flatten_effect_row(&sm.eff);
+                    if let Some(rv) = tail {
+                        self.lower_row_var_level(rv, outer_level);
+                    }
+                    self.push_deferred_smartmatch(sm);
+                }
+                Ok(())
+            })();
+            if let Err(err) = pre_gen_sm_res {
+                self.traits.given_dicts.truncate(prev_givens_len);
+                self.arena.level -= 1;
+                return Err(err);
+            }
+
+            self.arena.level -= 1;
+            let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
+                Ok(s) => s,
+                Err(err) => {
                     self.traits.given_dicts.truncate(prev_givens_len);
-                    self.arena.level -= 1;
                     return Err(err);
                 }
-
-                self.arena.level -= 1;
-                let mut scheme = match self.generalize_checked(&final_ty, &pat.span) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        self.traits.given_dicts.truncate(prev_givens_len);
-                        return Err(err);
-                    }
-                };
-                let explicit_opt = if ty_ann.is_some() {
-                    Some(explicit_bounds_with_syms.as_slice())
-                } else {
-                    None
-                };
-                let abstracted = self.resolve_wanted_for_scope(
-                    rhs_wanted,
-                    Some(sym),
-                    &scheme.ty_vars,
-                    &scheme.row_vars,
-                    explicit_opt,
-                    false,
-                );
-                self.traits.given_dicts.truncate(prev_givens_len);
-                scheme.trait_bounds = abstracted?;
-                self.scopes.env.insert(sym, scheme);
+            };
+            let explicit_opt = if ty_ann.is_some() {
+                Some(explicit_bounds_with_syms.as_slice())
             } else {
-                let stored_ty = if is_mut && ty_ann.is_none() {
-                    self.open_covariant_closed_effects(&final_ty)
-                } else {
-                    final_ty
-                };
-                self.clamp_levels(&stored_ty, self.arena.level);
+                None
+            };
+            let abstracted = self.resolve_wanted_for_scope(
+                rhs_wanted,
+                Some(sym),
+                &scheme.ty_vars,
+                &scheme.row_vars,
+                explicit_opt,
+                false,
+            );
+            self.traits.given_dicts.truncate(prev_givens_len);
+            scheme.trait_bounds = abstracted?;
+            self.env_insert(sym, scheme);
+        } else {
+            let stored_ty = if is_mut && ty_ann.is_none() {
+                self.open_covariant_closed_effects(final_ty)
+            } else {
+                final_ty
+            };
+            let clamp_res = (|| -> Result<(), Syntax> {
+                self.clamp_levels(&stored_ty, self.arena.level, &pat.span)?;
                 for sm in pending_smartmatches {
-                    self.clamp_levels(&sm.lhs_ty, self.arena.level);
-                    self.clamp_levels(&sm.rhs_ty, self.arena.level);
+                    self.clamp_levels(&sm.lhs_ty, self.arena.level, &sm.span)?;
+                    self.clamp_levels(&sm.rhs_ty, self.arena.level, &sm.span)?;
                     let (_, tail) = self.flatten_effect_row(&sm.eff);
                     if let Some(rv) = tail {
                         self.lower_row_var_level(rv, self.arena.level);
                     }
                     self.push_deferred_smartmatch(sm);
                 }
-                let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
+                Ok(())
+            })();
+            if let Err(err) = clamp_res {
                 self.traits.given_dicts.truncate(prev_givens_len);
-                let _ = res?;
-                self.scopes.env.insert(sym, Scheme::mono(stored_ty));
+                return Err(err);
             }
+            let res = self.resolve_wanted_for_scope(rhs_wanted, None, &[], &[], None, false);
+            self.traits.given_dicts.truncate(prev_givens_len);
+            let _ = res?;
+            let boxed_ty = self.box_mono_ty(stored_ty);
+            self.env_insert(sym, Scheme::mono(boxed_ty));
+        }
 
-            if pat.span.source().is_builtin_std() {
-                self.register_builtin_std_binding(sym, pat.span.source().path_str());
+        if pat.span.source().is_builtin_std() {
+            self.register_builtin_std_binding(sym, pat.span.source().path_str());
+        }
+        if self.is_std_map_module_expr(expr) {
+            self.scopes.std_map_mod_syms.insert(sym);
+        }
+        if let Some(exports) = mod_exports_out {
+            if exports.has_contracts_in_subtree {
+                let mut seen_mods: HashSet<usize> = HashSet::new();
+                self.rebind_module_contracts_recursive(sym, &[], &exports, &mut seen_mods, &pat.span)?;
             }
-            if self.is_std_map_module_expr(expr) {
-                self.scopes.std_map_mod_syms.insert(sym);
-            }
-            if let Some(exports) = mod_exports_out {
-                self.rebind_module_contracts_recursive(sym, &[], &exports);
-                self.scopes.modules.insert(sym, exports);
-            }
+            self.scopes.modules.insert(sym, exports);
+            self.scopes.live_mod_syms.push(sym);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn infer_assign_single_sym(
+        &mut self,
+        sym: UniqueSymbol,
+        ty_ann: Option<&Spanned<TypeExpr>>,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        // Re-assignment of an existing `mut` variable (`x := expr`).
+        if let Some(existing) = self.scopes.env.get(&sym).cloned() {
+            return self.infer_assign_mut_reassign(sym, existing, ty_ann, pat, expr, eff);
+        }
+
+        let is_mut = self.scopes.mutable_symbols.contains(&sym);
+        if !is_mut && ty_ann.is_none() && self.infer_assign_try_mod_field_rebind(sym, pat, expr) {
             return Ok(());
         }
 
-        // Case 2: Compound pattern destructuring (`(a, b) = expr`, `(a, b): T = expr`,
-        // `(a: Int | String, b) = expr`, `[h, ..t] = xs`, etc.).
+        let prep = self.infer_assign_single_sym_prepare(sym, is_mut, ty_ann, expr)?;
+
+        // Track static module polymorphic export schemes and trait exports when `m = mod { ... }`.
+        let infer_rhs_res: Result<(Ty, Option<Arc<super::ModuleExports>>), Syntax> =
+            if let Some((target_ann, ann)) = prep.bidirectional_target.as_ref() {
+                let prev_spans = self.trackers.pending_inter_arm_spans.take();
+                if let TypeExpr::Intersection(arm_exprs) = &ann.item {
+                    self.trackers.pending_inter_arm_spans =
+                        Some(arm_exprs.iter().map(|a| a.span.clone()).collect());
+                }
+                let res = self
+                    .check_expr(expr, target_ann, eff)
+                    .map(|()| (target_ann.clone(), None));
+                self.trackers.pending_inter_arm_spans = prev_spans;
+                res
+            } else {
+                match &expr.item {
+                    SST::ScopedModule(sm) => self
+                        .infer_module_detailed(sm, eff, true)
+                        .map(|(ty, exports)| (ty, Some(exports))),
+                    SST::Base(Base::Symbol(_)) | SST::Base(Base::Field(_, _)) => {
+                        let existing_mod = self.lookup_module_exports(expr).cloned();
+                        self.infer(expr, eff).map(|ty| (ty, existing_mod))
+                    }
+                    _ => self.infer(expr, eff).map(|ty| (ty, None)),
+                }
+            };
+        self.pop_ann_scope();
+
+        let (rhs_ty, mod_exports_out) = match infer_rhs_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.traits.given_dicts.truncate(prep.prev_givens_len);
+                let _ = self.pop_wanted_frame();
+                if prep.non_exp {
+                    self.arena.level -= 1;
+                }
+                return Err(err);
+            }
+        };
+
+        self.infer_assign_single_sym_finish(sym, ty_ann, pat, expr, eff, prep, rhs_ty, mod_exports_out)
+    }
+
+    #[inline(never)]
+    fn infer_assign_compound_pat(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+        expr: &Spanned<SST>,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
         let non_exp = is_non_expansive(expr, &self.scopes.mutable_symbols)
             && !pattern_has_mut(&pat.item, &self.scopes.mutable_symbols);
         let prev_wanted_len = (
@@ -2113,14 +2537,14 @@ impl Unifier {
         };
         if non_exp {
             self.arena.level -= 1;
-            self.clamp_wanted_from(prev_wanted_len);
+            self.clamp_wanted_from(prev_wanted_len, &pat.span)?;
             for (sym, ty) in bound {
                 let scheme = self.generalize_checked(&ty, &pat.span)?;
-                self.scopes.env.insert(sym, scheme);
+                self.env_insert(sym, scheme);
             }
         } else {
             for (sym, ty) in bound {
-                self.clamp_levels(&ty, self.arena.level);
+                self.clamp_levels(&ty, self.arena.level, &pat.span)?;
                 if let Some(existing) = self.scopes.env.get(&sym).cloned() {
                     if self.ty_needs_bidirectional(&existing.ty) || self.ty_needs_bidirectional(&ty) {
                         self.check_subtype(&ty, &existing.ty, &pat.span)?;
@@ -2137,11 +2561,12 @@ impl Unifier {
                     let stored = if self.scopes.mutable_symbols.contains(&sym)
                         && !pattern_sym_has_ann(&pat.item, sym)
                     {
-                        self.open_covariant_closed_effects(&ty)
+                        self.open_covariant_closed_effects(ty)
                     } else {
                         ty
                     };
-                    self.scopes.env.insert(sym, Scheme::mono(stored));
+                    let boxed_ty = self.box_mono_ty(stored);
+                    self.env_insert(sym, Scheme::mono(boxed_ty));
                 }
             }
         }
@@ -2158,7 +2583,8 @@ impl Unifier {
             return Err(err);
         }
         for (sym, ty) in bound {
-            self.scopes.env.insert(sym, Scheme::mono(ty));
+            let boxed_ty = self.box_mono_ty(ty);
+            self.scopes.env.insert(sym, Scheme::mono(boxed_ty));
         }
 
         let body_eff = self.fresh_effect_row();
@@ -2166,9 +2592,13 @@ impl Unifier {
             self.pop_ann_scope();
             return Err(err);
         }
-        let prev_root = core::mem::replace(&mut self.effects.in_root_block, false);
-        let ret_ty = self.with_decl_scope(|u| u.infer(&sl.body, &body_eff));
-        self.effects.in_root_block = prev_root;
+        let ret_ty = self.with_decl_scope_and_effects_ty_extra(
+            &body_eff,
+            &[&arg_ty],
+            &[],
+            &sl.body.span,
+            |u| u.infer(&sl.body, &body_eff),
+        );
         self.pop_ann_scope();
         let ret_ty = ret_ty?;
 
@@ -2181,50 +2611,198 @@ impl Unifier {
 
 
 
+    fn dict_access_is_dead_or_local(&self, access: &super::DictAccess) -> bool {
+        match access {
+            super::DictAccess::Local(_) => true,
+            super::DictAccess::ModulePath(sym, _) => self.scopes.dead_mod_syms.contains_key(sym),
+        }
+    }
+
+    fn canonical_contract_needs_rebind(&self, tdef: &super::TypeDef) -> bool {
+        match tdef {
+            super::TypeDef::Contract { check_access, .. } => {
+                self.dict_access_is_dead_or_local(check_access)
+            }
+            super::TypeDef::Record(super::RecordDef {
+                contract: Some((check_access, _)),
+                ..
+            }) => self.dict_access_is_dead_or_local(check_access),
+            _ => false,
+        }
+    }
+
+    fn set_contract_access(
+        tdef: &mut super::TypeDef,
+        access: super::DictAccess,
+        field_name: &str,
+    ) -> bool {
+        match tdef {
+            super::TypeDef::Contract {
+                check_access,
+                check_field_name,
+                ..
+            } => {
+                *check_access = access;
+                *check_field_name = field_name.to_string();
+                true
+            }
+            super::TypeDef::Record(rec) => {
+                if let Some((ref mut check_access, ref mut check_field_name)) = rec.contract {
+                    *check_access = access;
+                    *check_field_name = field_name.to_string();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn rebind_module_contracts_recursive(
         &mut self,
         root_sym: UniqueSymbol,
         prefix: &[String],
-        exports: &super::ModuleExports,
-    ) {
+        exports: &Arc<super::ModuleExports>,
+        seen: &mut HashSet<usize>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if !exports.has_contracts_in_subtree {
+            return Ok(());
+        }
+        let ptr = Arc::as_ptr(exports) as usize;
+        if !seen.insert(ptr) {
+            return Ok(());
+        }
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+        if prefix.len() > 128 || self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Module contract rebinding exceeded complexity limit (possible exponential nested module re-export DAG)",
+                span,
+            ));
+        }
+        // Rebind EVERY contract owned or forwarded by this module (including
+        // `@pub`, private, and private-submodule contracts) directly in
+        // `canonical_type_defs` whenever its current `DictAccess` is local or
+        // points through an already-exited inner module symbol.
+        for (qname, field_name, _kind) in &exports.internal_contracts {
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+            if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Module contract rebinding exceeded complexity limit (possible exponential nested module re-export DAG)",
+                    span,
+                ));
+            }
+            let rebind_cost = self
+                .scopes
+                .canonical_type_defs
+                .get(qname)
+                .filter(|cur| self.canonical_contract_needs_rebind(cur))
+                .map(|cur| {
+                    Self::type_def_clone_cost_capped(
+                        cur,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    )
+                });
+            if let Some(cost) = rebind_cost {
+                Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
+                if let Some(mut updated) = self.scopes.canonical_type_defs.get(qname).cloned() {
+                    let access =
+                        super::DictAccess::with_prefix(root_sym, prefix, field_name.clone());
+                    if Self::set_contract_access(&mut updated, access, field_name) {
+                        self.insert_scoped_canonical_type_def(qname.clone(), updated);
+                    }
+                }
+            }
+        }
         for (cname, (field_name, _kind)) in &exports.traits.contracts {
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+            if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Module contract rebinding exceeded complexity limit (possible exponential nested module re-export DAG)",
+                    span,
+                ));
+            }
             let Some((exported_tdef, _)) = exports.traits.types.get(cname) else {
                 continue;
             };
-            let target_tdef = match self.scopes.type_defs.get(cname) {
-                Some(cur_tdef) if cur_tdef.qualified_name() == exported_tdef.qualified_name() => {
-                    cur_tdef.clone()
-                }
-                Some(_) => continue,
-                None if exports.expose_types_to_outer => exported_tdef.clone(),
-                None => continue,
-            };
             let access = super::DictAccess::with_prefix(root_sym, prefix, field_name.clone());
-            let mut updated = target_tdef;
-            let changed = match &mut updated {
-                super::TypeDef::Contract { check_access, .. } => {
-                    *check_access = access;
-                    true
-                }
-                super::TypeDef::Record(rec) => {
-                    if let Some((ref mut check_access, _)) = rec.contract {
-                        *check_access = access;
-                        true
-                    } else {
-                        false
+            let qname = exported_tdef.qualified_name().to_string();
+            let canon_cost = self
+                .scopes
+                .canonical_type_defs
+                .get(&qname)
+                .filter(|cur| self.canonical_contract_needs_rebind(cur))
+                .map(|cur| {
+                    Self::type_def_clone_cost_capped(
+                        cur,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    )
+                });
+            if let Some(cost) = canon_cost {
+                Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, cost, span)?;
+                if let Some(mut updated) = self.scopes.canonical_type_defs.get(&qname).cloned() {
+                    if Self::set_contract_access(&mut updated, access.clone(), field_name) {
+                        self.insert_scoped_canonical_type_def(qname.clone(), updated);
                     }
                 }
-                _ => false,
+            }
+            // Skip cloning/re-inserting `type_defs[cname]` when it already holds a live
+            // contract path, and debit `resolve_type_budget` before every clone (`R19-A-C3`).
+            enum TypeDefRebindSource {
+                FromScope(usize),
+                FromExport(usize),
+            }
+            let rebind_src = match self.scopes.type_defs.get(cname) {
+                Some(cur_tdef) if cur_tdef.qualified_name() == exported_tdef.qualified_name() => {
+                    if !self.canonical_contract_needs_rebind(cur_tdef) {
+                        continue;
+                    }
+                    TypeDefRebindSource::FromScope(Self::type_def_clone_cost_capped(
+                        cur_tdef,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    ))
+                }
+                Some(_) => continue,
+                None if exports.expose_types_to_outer => {
+                    TypeDefRebindSource::FromExport(Self::type_def_clone_cost_capped(
+                        exported_tdef,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    ))
+                }
+                None => continue,
             };
-            if changed {
+            let mut updated = match rebind_src {
+                TypeDefRebindSource::FromScope(cost) => {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        cost,
+                        span,
+                    )?;
+                    self.scopes.type_defs.get(cname).cloned().unwrap()
+                }
+                TypeDefRebindSource::FromExport(cost) => {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        cost,
+                        span,
+                    )?;
+                    exported_tdef.clone()
+                }
+            };
+            if Self::set_contract_access(&mut updated, access, field_name) {
                 self.insert_scoped_type_def(cname.clone(), updated);
             }
         }
         for (sub_name, sub_exports) in &exports.nested {
+            if !sub_exports.has_contracts_in_subtree {
+                continue;
+            }
             let mut sub_prefix = prefix.to_vec();
             sub_prefix.push(sub_name.clone());
-            self.rebind_module_contracts_recursive(root_sym, &sub_prefix, sub_exports);
+            self.rebind_module_contracts_recursive(root_sym, &sub_prefix, sub_exports, seen, span)?;
         }
+        Ok(())
     }
 
     pub(super) fn infer_module(
@@ -2236,21 +2814,44 @@ impl Unifier {
         Ok(ty)
     }
 
+    fn seal_type_def_in_place(tdef: &mut super::TypeDef) -> bool {
+        match tdef {
+            super::TypeDef::Adt(adt) if adt.is_opaque && !adt.sealed => {
+                adt.sealed = true;
+                true
+            }
+            super::TypeDef::Alias {
+                is_opaque, sealed, ..
+            } if *is_opaque && !*sealed => {
+                *sealed = true;
+                true
+            }
+            super::TypeDef::Contract {
+                is_opaque, sealed, ..
+            } if *is_opaque && !*sealed => {
+                *sealed = true;
+                true
+            }
+            super::TypeDef::Record(rec) if rec.is_opaque && !rec.sealed => {
+                rec.sealed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     #[inline(never)]
     pub(super) fn infer_module_detailed(
         &mut self,
         sm: &ScopedModule<Spanned<SST>>,
         eff: &EffectRow,
         build_record_ty: bool,
-    ) -> Result<(Ty, super::ModuleExports), Syntax> {
+    ) -> Result<(Ty, Arc<super::ModuleExports>), Syntax> {
         let is_builtin_std = sm.body.span.source().is_builtin_std();
-        let prev_traits = self.traits.trait_defs.clone();
+        for &local_sym in sm.scope.locals.as_slice() {
+            self.scopes.dead_mod_syms.remove(&local_sym);
+        }
         let prev_impls_len = self.traits.impl_defs.len();
-        let prev_type_defs = self.scopes.type_defs.clone();
-        let prev_canonical_type_defs = self.scopes.canonical_type_defs.clone();
-        let prev_ctor_to_adt = self.scopes.ctor_to_adt.clone();
-        let prev_effect_tags = self.effects.effect_tags_by_name.clone();
-        let prev_effect_aliases = self.effects.effect_aliases.clone();
         let prev_provenance = if self.scopes.module_provenance_prefix.is_empty() {
             None
         } else {
@@ -2263,20 +2864,50 @@ impl Unifier {
             ))
         };
         let ty_vars_before = self.arena.ty_vars.len();
-        self.scopes.local_declared_types_stack.push(HashSet::new());
+        let mod_undo_len = self.scopes.decl_undo_stack.len();
+        self.scopes.local_declared_types_stack.push(Vec::new());
         self.scopes.local_declared_traits_stack.push(HashSet::new());
         self.traits.reexported_impls_stack.push(Vec::new());
         self.push_wanted_frame();
         let prev_root = core::mem::replace(&mut self.effects.in_root_block, true);
-        let prev_decl_depth = core::mem::replace(&mut self.scopes.decl_scope_depth, 0);
-        let prev_decl_scope_id = core::mem::replace(&mut self.scopes.decl_scope_id, 0);
+        let pre_mod_mut_len = self.scopes.live_mut_syms.len();
+        let base_decl_depth = self.scopes.decl_scope_depth;
+        self.scopes.module_decl_base_stack.push(base_decl_depth);
+        if !is_builtin_std {
+            self.push_effect_scope();
+        }
         let body_res = self.infer(&sm.body, eff);
-        self.scopes.decl_scope_id = prev_decl_scope_id;
-        self.scopes.decl_scope_depth = prev_decl_depth;
         self.effects.in_root_block = prev_root;
         if let Some(prev) = prev_provenance {
             self.scopes.module_provenance_prefix = prev;
         }
+        self.infer_module_detailed_finish(
+            sm,
+            eff,
+            build_record_ty,
+            is_builtin_std,
+            prev_impls_len,
+            ty_vars_before,
+            mod_undo_len,
+            pre_mod_mut_len,
+            body_res,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_module_detailed_finish(
+        &mut self,
+        sm: &ScopedModule<Spanned<SST>>,
+        eff: &EffectRow,
+        build_record_ty: bool,
+        is_builtin_std: bool,
+        prev_impls_len: usize,
+        ty_vars_before: usize,
+        mod_undo_len: usize,
+        pre_mod_mut_len: usize,
+        body_res: Result<Ty, Syntax>,
+    ) -> Result<(Ty, Arc<super::ModuleExports>), Syntax> {
         let (mut mod_wanted, mod_smartmatches) = self.pop_wanted_frame();
         let local_declared_types = self.scopes.local_declared_types_stack.pop().unwrap_or_default();
         let local_declared_traits = self
@@ -2290,13 +2921,14 @@ impl Unifier {
             .pop()
             .unwrap_or_default();
         if let Err(err) = body_res {
-            self.traits.trait_defs = prev_traits;
+            if !is_builtin_std {
+                let _ = self.pop_effect_scope();
+                self.maybe_clear_effect_mut_logs();
+            }
+            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
-            self.scopes.type_defs = prev_type_defs;
-            self.scopes.canonical_type_defs = prev_canonical_type_defs;
-            self.scopes.ctor_to_adt = prev_ctor_to_adt;
-            self.effects.effect_tags_by_name = prev_effect_tags;
-            self.effects.effect_aliases = prev_effect_aliases;
+            self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
         let mod_sm_res: Result<(), Syntax> = (|| {
@@ -2316,49 +2948,205 @@ impl Unifier {
             Ok(())
         })();
         if let Err(err) = mod_sm_res {
-            self.traits.trait_defs = prev_traits;
+            if !is_builtin_std {
+                let _ = self.pop_effect_scope();
+                self.maybe_clear_effect_mut_logs();
+            }
+            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
-            self.scopes.type_defs = prev_type_defs;
-            self.scopes.canonical_type_defs = prev_canonical_type_defs;
-            self.scopes.ctor_to_adt = prev_ctor_to_adt;
-            self.effects.effect_tags_by_name = prev_effect_tags;
-            self.effects.effect_aliases = prev_effect_aliases;
+            self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
         if let Err(err) = self.resolve_wanted_for_scope(mod_wanted, None, &[], &[], None, false) {
-            self.traits.trait_defs = prev_traits;
+            if !is_builtin_std {
+                let _ = self.pop_effect_scope();
+                self.maybe_clear_effect_mut_logs();
+            }
+            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
-            self.scopes.type_defs = prev_type_defs;
-            self.scopes.canonical_type_defs = prev_canonical_type_defs;
-            self.scopes.ctor_to_adt = prev_ctor_to_adt;
-            self.effects.effect_tags_by_name = prev_effect_tags;
-            self.effects.effect_aliases = prev_effect_aliases;
+            self.replay_decl_undo_to(mod_undo_len);
             return Err(err);
         }
+        let mod_effect_frame = if !is_builtin_std {
+            Some(self.pop_effect_scope())
+        } else {
+            None
+        };
 
-        // Snapshot module-local trait and effect tables BEFORE restoring outer
-        // scopes so shadowed/renamed `@pub` traits and effect aliases resolve
-        // against this module's declarations rather than the restored parent.
-        let mod_trait_defs = core::mem::replace(&mut self.traits.trait_defs, prev_traits.clone());
-        let mod_effect_aliases =
-            core::mem::replace(&mut self.effects.effect_aliases, prev_effect_aliases.clone());
-        if !is_builtin_std {
-            self.effects.effect_tags_by_name = prev_effect_tags;
+        // Meter module exit work against `MAX_UNIFY_STEPS` before extracting exports.
+        let mod_exit_cost = 1usize
+            .saturating_add(sm.exports.len())
+            .saturating_add(local_declared_types.len())
+            .saturating_add(local_declared_traits.len());
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(mod_exit_cost);
+        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            self.maybe_clear_effect_mut_logs();
+            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.scopes.module_decl_base_stack.pop();
+            self.traits.impl_defs.truncate(prev_impls_len);
+            self.replay_decl_undo_to(mod_undo_len);
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit (module exports too large)",
+                &sm.body.span,
+            ));
         }
 
+        // Instantiate exported value schemes before modifying or unwinding
+        // declaration tables so any instantiation error restores all six
+        // declaration tables (including `canonical_type_defs`) in O(mutations).
         let mut mod_traits = super::ModuleTraitExports::default();
-        for tname in &local_declared_traits {
-            if let Some(tdef) = mod_trait_defs.get(tname) {
-                mod_traits.traits.insert(tname.clone(), tdef.clone());
+        let mut record_fields = BTreeMap::new();
+        let mut export_schemes = HashMap::new();
+        let mut nested_modules = HashMap::new();
+
+        for (name, unique) in &sm.exports {
+            let scheme = self
+                .scopes
+                .env
+                .get(unique)
+                .cloned()
+                .unwrap_or_else(|| Scheme::mono(self.fresh_ty_var(VarKind::Any)));
+            if build_record_ty {
+                let field_ty = match self.instantiate(&scheme, &sm.body.span) {
+                    Ok(ty) => ty,
+                    Err(err) => {
+                        self.maybe_clear_effect_mut_logs();
+                        self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                        self.scopes.module_decl_base_stack.pop();
+                        self.traits.impl_defs.truncate(prev_impls_len);
+                        self.replay_decl_undo_to(mod_undo_len);
+                        return Err(err);
+                    }
+                };
+                record_fields.insert(name.clone(), field_ty);
+            }
+            export_schemes.insert(name.clone(), scheme);
+            if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
+                mod_traits
+                    .method_to_trait
+                    .insert(name.clone(), (tname.clone(), mname.clone()));
+            }
+            if let Some(sub) = self.scopes.modules.get(unique) {
+                nested_modules.insert(name.clone(), sub.clone());
             }
         }
-        for (tname, tdef) in &mod_trait_defs {
-            if !prev_traits.contains_key(tname) {
-                mod_traits
-                    .traits
-                    .entry(tname.clone())
-                    .or_insert_with(|| tdef.clone());
+
+        // Seal EVERY `opaque` type declared inside this module by canonical
+        // `qualified_name` (even when its bare name was later shadowed by
+        // another `type`/`record` declaration or `use` import), and also seal
+        // any matching bare `type_defs` binding so exported types carry the
+        // sealed copy.
+        let mut any_sealed = false;
+        for (tname, qname) in &local_declared_types {
+            if let Some(cdef) = self.scopes.canonical_type_defs.get_mut(qname) {
+                if Self::seal_type_def_in_place(cdef) {
+                    any_sealed = true;
+                }
             }
+            if let Some(tdef) = self.scopes.type_defs.get_mut(tname) {
+                if tdef.qualified_name() == qname {
+                    if Self::seal_type_def_in_place(tdef) {
+                        any_sealed = true;
+                    }
+                    if sm.type_exports.is_none() {
+                        match tdef {
+                            super::TypeDef::Contract {
+                                check_field_name,
+                                kind,
+                                ..
+                            } => {
+                                mod_traits
+                                    .contracts
+                                    .insert(tname.clone(), (check_field_name.clone(), *kind));
+                            }
+                            super::TypeDef::Record(rec) => {
+                                if let Some((_, ref check_field_name)) = rec.contract {
+                                    mod_traits.contracts.insert(
+                                        tname.clone(),
+                                        (check_field_name.clone(), super::ContractKind::Fn),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if any_sealed {
+            self.bump_variance_epoch();
+        }
+
+        // Classify module-body mutations strictly from `decl_undo_stack[mod_undo_len..]`
+        // in O(mutations) with zero whole-table cloning.
+        let mut new_trait_names: Vec<String> = Vec::new();
+        let mut seen_trait_names: HashSet<String> = HashSet::new();
+        let mut new_effect_alias_names: Vec<String> = Vec::new();
+        let mut seen_effect_alias_names: HashSet<String> = HashSet::new();
+        let mut canonical_is_new: HashMap<String, bool> = HashMap::new();
+        for rec in self.scopes.decl_undo_stack.get(mod_undo_len..).unwrap_or(&[]) {
+            match &rec.entry {
+                super::DeclUndoEntry::TraitDef(name, prev) => {
+                    if seen_trait_names.insert(name.clone()) && prev.is_none() {
+                        new_trait_names.push(name.clone());
+                    }
+                }
+                super::DeclUndoEntry::EffectAlias(name, prev) => {
+                    if seen_effect_alias_names.insert(name.clone()) && prev.is_none() {
+                        new_effect_alias_names.push(name.clone());
+                    }
+                }
+                super::DeclUndoEntry::CanonicalTypeDef(qname, prev) => {
+                    canonical_is_new
+                        .entry(qname.clone())
+                        .or_insert_with(|| prev.is_none());
+                }
+                _ => {}
+            }
+        }
+
+        let trait_export_budget_res: Result<(), Syntax> = (|| {
+            for tname in &local_declared_traits {
+                if let Some(tdef) = self.traits.trait_defs.get(tname) {
+                    let cost = Self::trait_def_clone_cost_capped(
+                        tdef,
+                        self.limits.resolve_type_budget.saturating_add(1),
+                    );
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        cost,
+                        &sm.body.span,
+                    )?;
+                    mod_traits.traits.insert(tname.clone(), tdef.clone());
+                }
+            }
+            for tname in &new_trait_names {
+                if !mod_traits.traits.contains_key(tname) {
+                    if let Some(tdef) = self.traits.trait_defs.get(tname) {
+                        let cost = Self::trait_def_clone_cost_capped(
+                            tdef,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            cost,
+                            &sm.body.span,
+                        )?;
+                        mod_traits.traits.insert(tname.clone(), tdef.clone());
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = trait_export_budget_res {
+            self.maybe_clear_effect_mut_logs();
+            self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.scopes.module_decl_base_stack.pop();
+            self.traits.impl_defs.truncate(prev_impls_len);
+            self.replay_decl_undo_to(mod_undo_len);
+            return Err(err);
         }
         let exported_name_set: HashSet<&str> = sm.exports.iter().map(|(n, _)| n.as_str()).collect();
         let exported_sym_to_name: HashMap<UniqueSymbol, &str> = sm
@@ -2366,6 +3154,89 @@ impl Unifier {
             .iter()
             .map(|(n, sym)| (*sym, n.as_str()))
             .collect();
+        // Collect every hidden runtime contract checker hosted on this module's
+        // runtime record (both locally declared public/private contracts and
+        // contracts transitively imported via `use` from submodules) without
+        // exposing private contract type names in `mod_traits.types`/`contracts`.
+        let mut internal_contracts: Vec<(String, String, super::ContractKind)> = Vec::new();
+        let mut seen_internal_qnames: HashSet<String> = HashSet::new();
+        for (tname, qname) in &local_declared_types {
+            let mut found_contract: Option<(String, super::ContractKind)> = None;
+            if let Some(cdef) = self.scopes.canonical_type_defs.get_mut(qname) {
+                match cdef {
+                    super::TypeDef::Contract {
+                        check_access: super::DictAccess::Local(sym),
+                        check_field_name,
+                        kind,
+                        ..
+                    } => {
+                        if let Some(&export_field) = exported_sym_to_name.get(sym) {
+                            *check_field_name = export_field.to_string();
+                            found_contract = Some((export_field.to_string(), *kind));
+                        }
+                    }
+                    super::TypeDef::Record(rec) => {
+                        if let Some((super::DictAccess::Local(sym), ref mut check_field_name)) =
+                            rec.contract
+                        {
+                            if let Some(&export_field) = exported_sym_to_name.get(&sym) {
+                                *check_field_name = export_field.to_string();
+                                found_contract =
+                                    Some((export_field.to_string(), super::ContractKind::Fn));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((export_field, kind)) = found_contract {
+                if let Some(tdef) = self.scopes.type_defs.get_mut(tname) {
+                    if tdef.qualified_name() == qname {
+                        match tdef {
+                            super::TypeDef::Contract {
+                                check_field_name, ..
+                            } => {
+                                *check_field_name = export_field.clone();
+                            }
+                            super::TypeDef::Record(rec) => {
+                                if let Some((_, ref mut check_field_name)) = rec.contract {
+                                    *check_field_name = export_field.clone();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if sm.type_exports.is_none() {
+                    if let Some((cur_field, _)) = mod_traits.contracts.get_mut(tname) {
+                        *cur_field = export_field.clone();
+                    }
+                }
+                if seen_internal_qnames.insert(qname.clone()) {
+                    internal_contracts.push((qname.clone(), export_field, kind));
+                }
+            }
+        }
+        let mut internal_contract_map: HashMap<String, (String, super::ContractKind)> =
+            HashMap::new();
+        for (qname, export_field, kind) in &internal_contracts {
+            internal_contract_map
+                .entry(qname.clone())
+                .or_insert_with(|| (export_field.clone(), *kind));
+        }
+        for (export_field, unique) in &sm.exports {
+            if let Some((qname, kind)) = self.scopes.contract_sym_to_qname.get(unique) {
+                let effective_kind = match self.scopes.canonical_type_defs.get(qname) {
+                    Some(super::TypeDef::Contract { kind: k, .. }) => *k,
+                    _ => *kind,
+                };
+                if seen_internal_qnames.insert(qname.clone()) {
+                    internal_contracts.push((qname.clone(), export_field.clone(), effective_kind));
+                    internal_contract_map
+                        .insert(qname.clone(), (export_field.clone(), effective_kind));
+                }
+            }
+        }
         let mut seen_export_impl_syms: HashSet<UniqueSymbol> = HashSet::new();
         mod_traits.impls = self
             .traits
@@ -2386,85 +3257,8 @@ impl Unifier {
             })
             .collect();
 
-        // Seal EVERY `opaque type` declared inside this module (including names
-        // shadowing prelude or outer-scope types like `Option` / `Result`), and
-        // export boundary contract checker field names for external callers.
-        for tname in &local_declared_types {
-            let Some(tdef) = self.scopes.type_defs.get_mut(tname) else {
-                continue;
-            };
-            match tdef {
-                super::TypeDef::Adt(adt) => {
-                    if adt.is_opaque {
-                        adt.sealed = true;
-                    }
-                }
-                super::TypeDef::Alias {
-                    is_opaque, sealed, ..
-                } => {
-                    if *is_opaque {
-                        *sealed = true;
-                    }
-                }
-                super::TypeDef::Contract {
-                    is_opaque,
-                    sealed,
-                    check_field_name,
-                    kind,
-                    ..
-                } => {
-                    if *is_opaque {
-                        *sealed = true;
-                    }
-                    mod_traits
-                        .contracts
-                        .insert(tname.clone(), (check_field_name.clone(), *kind));
-                }
-                super::TypeDef::Record(rec) => {
-                    if rec.is_opaque {
-                        rec.sealed = true;
-                    }
-                    if let Some((_, ref check_field_name)) = rec.contract {
-                        mod_traits.contracts.insert(
-                            tname.clone(),
-                            (check_field_name.clone(), super::ContractKind::Fn),
-                        );
-                    }
-                }
-            }
-            let sealed_snapshot = tdef.clone();
-            self.insert_scoped_canonical_type_def(
-                sealed_snapshot.qualified_name().to_string(),
-                sealed_snapshot,
-            );
-        }
-
-        let mut record_fields = BTreeMap::new();
-        let mut export_schemes = HashMap::new();
-        let mut nested_modules = HashMap::new();
-
-        for (name, unique) in &sm.exports {
-            let scheme = self
-                .scopes
-                .env
-                .get(unique)
-                .cloned()
-                .unwrap_or_else(|| Scheme::mono(self.fresh_ty_var(VarKind::Any)));
-            if build_record_ty {
-                let field_ty = self.instantiate(&scheme, &sm.body.span)?;
-                record_fields.insert(name.clone(), field_ty);
-            }
-            export_schemes.insert(name.clone(), scheme);
-            if let Some((tname, mname)) = self.traits.trait_method_syms.get(unique) {
-                mod_traits
-                    .method_to_trait
-                    .insert(name.clone(), (tname.clone(), mname.clone()));
-            }
-            if let Some(sub) = self.scopes.modules.get(unique) {
-                nested_modules.insert(name.clone(), sub.clone());
-            }
-        }
-
+        let mut builtin_std_exported_aliases: Vec<(String, Vec<super::EffectTag>)> = Vec::new();
+        let mut expose_inline_types: Vec<(String, super::TypeDef)> = Vec::new();
         if let Some(ref type_exports) = sm.type_exports {
             // Filter exported traits to those explicitly exported via `@pub`
             // (either by trait name or via an exported trait method).
@@ -2482,120 +3276,294 @@ impl Unifier {
             // Resolve each exported contract's exact disambiguated runtime field
             // name via `UniqueSymbol` lookup in `exported_sym_to_name`.
             mod_traits.contracts.clear();
-            for (exported_name, local_name) in type_exports.iter() {
-                if let Some(tdef) = mod_trait_defs.get(local_name).cloned() {
-                    mod_traits.traits.insert(exported_name.clone(), tdef);
-                }
-                if let Some(tags) = mod_effect_aliases.get(local_name).cloned() {
-                    if is_builtin_std {
-                        self.effects
+            let export_budget_res: Result<(), Syntax> = (|| {
+                for (exported_name, local_name) in type_exports.iter() {
+                    if let Some(tdef) = self.traits.trait_defs.get(local_name) {
+                        let cost = Self::trait_def_clone_cost_capped(
+                            tdef,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            cost,
+                            &sm.body.span,
+                        )?;
+                        mod_traits.traits.insert(exported_name.clone(), tdef.clone());
+                    }
+                    if let Some(tags) = self.effects.effect_aliases.get(local_name) {
+                        let base_cost = Self::effect_tags_clone_cost_capped(
+                            tags,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        let total_cost = if is_builtin_std {
+                            base_cost.saturating_mul(2)
+                        } else {
+                            base_cost
+                        };
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            total_cost,
+                            &sm.body.span,
+                        )?;
+                        if is_builtin_std {
+                            builtin_std_exported_aliases
+                                .push((exported_name.clone(), tags.clone()));
+                        }
+                        mod_traits
                             .effect_aliases
                             .insert(exported_name.clone(), tags.clone());
                     }
-                    mod_traits
-                        .effect_aliases
-                        .insert(exported_name.clone(), tags);
-                }
-                if let Some(mut tdef) = self.scopes.type_defs.get(local_name).cloned() {
-                    let ctors: Vec<(String, String)> = match &tdef {
-                        super::TypeDef::Adt(adt) if !adt.sealed => adt
-                            .constructors
-                            .keys()
-                            .map(|c| (c.clone(), exported_name.clone()))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    match &mut tdef {
-                        super::TypeDef::Contract {
-                            check_access: super::DictAccess::Local(sym),
-                            check_field_name,
-                            kind,
-                            ..
-                        } => {
-                            if let Some(&export_field) = exported_sym_to_name.get(sym) {
-                                *check_field_name = export_field.to_string();
-                                mod_traits.contracts.insert(
-                                    exported_name.clone(),
-                                    (export_field.to_string(), *kind),
-                                );
+                    if let Some(tdef_ref) = self.scopes.type_defs.get(local_name) {
+                        let def_cost = Self::type_def_clone_cost_capped(
+                            tdef_ref,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        let ctors_cost = match tdef_ref {
+                            super::TypeDef::Adt(adt) if !adt.sealed => {
+                                adt.constructors.len().saturating_mul(2)
                             }
-                        }
-                        super::TypeDef::Record(rec) => {
-                            if let Some((
-                                super::DictAccess::Local(sym),
-                                ref mut check_field_name,
-                            )) = rec.contract
-                            {
-                                if let Some(&export_field) = exported_sym_to_name.get(&sym) {
-                                    *check_field_name = export_field.to_string();
+                            _ => 0,
+                        };
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            def_cost.saturating_add(ctors_cost),
+                            &sm.body.span,
+                        )?;
+                        let mut tdef = tdef_ref.clone();
+                        let ctors: Vec<(String, String)> = match &tdef {
+                            super::TypeDef::Adt(adt) if !adt.sealed => adt
+                                .constructors
+                                .keys()
+                                .map(|c| (c.clone(), exported_name.clone()))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        match &mut tdef {
+                            super::TypeDef::Contract {
+                                qualified_name,
+                                check_access,
+                                check_field_name,
+                                kind,
+                                ..
+                            } => {
+                                let resolved_field = match check_access {
+                                    super::DictAccess::Local(sym) => exported_sym_to_name
+                                        .get(sym)
+                                        .map(|f| ((*f).to_string(), *kind)),
+                                    _ => None,
+                                }
+                                .or_else(|| internal_contract_map.get(qualified_name).cloned());
+                                if let Some((export_field, resolved_kind)) = resolved_field {
+                                    *check_field_name = export_field.clone();
+                                    *kind = resolved_kind;
                                     mod_traits.contracts.insert(
                                         exported_name.clone(),
-                                        (export_field.to_string(), super::ContractKind::Fn),
+                                        (export_field, resolved_kind),
                                     );
                                 }
                             }
+                            super::TypeDef::Record(rec) => {
+                                if let Some((ref check_access, ref mut check_field_name)) =
+                                    rec.contract
+                                {
+                                    let resolved_field = match check_access {
+                                        super::DictAccess::Local(sym) => exported_sym_to_name
+                                            .get(sym)
+                                            .map(|f| (*f).to_string()),
+                                        _ => None,
+                                    }
+                                    .or_else(|| {
+                                        internal_contract_map
+                                            .get(&rec.qualified_name)
+                                            .map(|(f, _)| f.clone())
+                                    });
+                                    if let Some(export_field) = resolved_field {
+                                        *check_field_name = export_field.clone();
+                                        mod_traits.contracts.insert(
+                                            exported_name.clone(),
+                                            (export_field, super::ContractKind::Fn),
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                        mod_traits
+                            .types
+                            .insert(exported_name.clone(), (tdef, ctors));
                     }
-                    mod_traits
-                        .types
-                        .insert(exported_name.clone(), (tdef, ctors));
                 }
+                Ok(())
+            })();
+            if let Err(err) = export_budget_res {
+                self.maybe_clear_effect_mut_logs();
+                self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                self.scopes.module_decl_base_stack.pop();
+                self.traits.impl_defs.truncate(prev_impls_len);
+                self.replay_decl_undo_to(mod_undo_len);
+                return Err(err);
             }
-
-            // Restore outer-scope `type_defs` / `ctor_to_adt` completely for
-            // every `@pub`-encapsulated or file module so neither local types
-            // nor `use`-imported dependency types leak into the outer scope
-            // without an explicit `use <mod>.{ Type }` (matching separate
-            // `ModuleCache` compilation identically).
-            self.scopes.type_defs = prev_type_defs;
-            self.scopes.ctor_to_adt = prev_ctor_to_adt;
         } else {
             // Inline `mod do ... end` without `@pub`: export all locally declared
             // types and new effect aliases while restoring outer-scope bindings
             // and never leaking `use`-imported dependency types outward.
-            for (aname, tags) in &mod_effect_aliases {
-                if !prev_effect_aliases.contains_key(aname) {
-                    mod_traits.effect_aliases.insert(aname.clone(), tags.clone());
-                    if is_builtin_std {
-                        self.effects.effect_aliases.insert(aname.clone(), tags.clone());
+            let inline_budget_res: Result<(), Syntax> = (|| {
+                for aname in &new_effect_alias_names {
+                    if let Some(tags) = self.effects.effect_aliases.get(aname) {
+                        let base_cost = Self::effect_tags_clone_cost_capped(
+                            tags,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        let total_cost = if is_builtin_std {
+                            base_cost.saturating_mul(2)
+                        } else {
+                            base_cost
+                        };
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            total_cost,
+                            &sm.body.span,
+                        )?;
+                        mod_traits
+                            .effect_aliases
+                            .insert(aname.clone(), tags.clone());
+                        if is_builtin_std {
+                            builtin_std_exported_aliases.push((aname.clone(), tags.clone()));
+                        }
                     }
                 }
+                for (tname, qname) in &local_declared_types {
+                    if let Some(tdef) = self.scopes.type_defs.get(tname) {
+                        if tdef.qualified_name() != qname {
+                            continue;
+                        }
+                        let has_local_contract = matches!(
+                            tdef,
+                            super::TypeDef::Contract { .. }
+                                | super::TypeDef::Record(super::RecordDef {
+                                    contract: Some(_),
+                                    ..
+                                })
+                        );
+                        let def_cost = Self::type_def_clone_cost_capped(
+                            tdef,
+                            self.limits.resolve_type_budget.saturating_add(1),
+                        );
+                        let ctors_cost = match tdef {
+                            super::TypeDef::Adt(adt) if !adt.sealed => {
+                                adt.constructors.len().saturating_mul(2)
+                            }
+                            _ => 0,
+                        };
+                        let total_cost = def_cost
+                            .saturating_add(ctors_cost)
+                            .saturating_add(if has_local_contract { 0 } else { def_cost });
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            total_cost,
+                            &sm.body.span,
+                        )?;
+                        let ctors: Vec<(String, String)> = match tdef {
+                            super::TypeDef::Adt(adt) if !adt.sealed => adt
+                                .constructors
+                                .keys()
+                                .map(|c| (c.clone(), tname.clone()))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        mod_traits
+                            .types
+                            .insert(tname.clone(), (tdef.clone(), ctors));
+                        // Never expose un-rebound `DictAccess::Local` contracts into
+                        // outer `type_defs` here; `rebind_module_contracts_recursive`
+                        // inserts them with `DictAccess::ModulePath(m, ...)` upon
+                        // assignment (`m = mod do ... end`) through `insert_scoped_type_def`.
+                        if !has_local_contract {
+                            expose_inline_types.push((tname.clone(), tdef.clone()));
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = inline_budget_res {
+                self.maybe_clear_effect_mut_logs();
+                self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                self.scopes.module_decl_base_stack.pop();
+                self.traits.impl_defs.truncate(prev_impls_len);
+                self.replay_decl_undo_to(mod_undo_len);
+                return Err(err);
             }
-            let mod_type_defs = core::mem::replace(&mut self.scopes.type_defs, prev_type_defs);
-            self.scopes.ctor_to_adt = prev_ctor_to_adt;
-            for tname in &local_declared_types {
-                if let Some(tdef) = mod_type_defs.get(tname) {
-                    let ctors: Vec<(String, String)> = match tdef {
-                        super::TypeDef::Adt(adt) if !adt.sealed => adt
-                            .constructors
-                            .keys()
-                            .map(|c| (c.clone(), tname.clone()))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    mod_traits
-                        .types
-                        .insert(tname.clone(), (tdef.clone(), ctors.clone()));
-                    // Never expose un-rebound `DictAccess::Local` contracts into
-                    // outer `type_defs` here; `rebind_module_contracts_recursive`
-                    // inserts them with `DictAccess::ModulePath(m, ...)` upon
-                    // assignment (`m = mod do ... end`) through `insert_scoped_type_def`.
-                    let has_local_contract = matches!(
-                        tdef,
-                        super::TypeDef::Contract { .. }
-                            | super::TypeDef::Record(super::RecordDef {
-                                contract: Some(_),
-                                ..
-                            })
-                    );
-                    if !has_local_contract && !self.scopes.type_defs.contains_key(tname) {
-                        self.insert_scoped_type_def(tname.clone(), tdef.clone());
-                        if let super::TypeDef::Adt(adt) = tdef {
-                            for ctor in adt.constructors.keys() {
-                                if !self.scopes.ctor_to_adt.contains_key(ctor) {
-                                    self.insert_scoped_ctor_to_adt(ctor.clone(), tname.clone());
-                                }
+        }
+
+        // Restore module-body mutations in O(mutations) via `decl_undo_stack`:
+        // - Replay all `trait_defs`, `type_defs`, `ctor_to_adt`, `effect_aliases`,
+        //   and (for non-std modules) `effect_tags_by_name` mutations.
+        // - Replay every pre-existing `canonical_type_defs` key overwritten inside
+        //   the module (e.g. `use local-alias.{ Pos }`) back to its outer entry so
+        //   dead module-local `DictAccess` paths never poison outer scopes.
+        // - Keep newly declared (and sealed) `canonical_type_defs` entries live,
+        //   retaining one compacted `(qname, None)` undo record only while an
+        //   enclosing module or speculative trail remains active.
+        self.scopes.module_decl_base_stack.pop();
+        let parent_mod_depth = (!self.scopes.module_decl_base_stack.is_empty())
+            .then_some(self.scopes.module_decl_base_stack.len());
+        let keep_undo_for_enclosing = parent_mod_depth.is_some() || self.arena.trail_depth > 0;
+        let mod_records: Vec<super::DeclUndoRecord> =
+            self.scopes.decl_undo_stack.drain(mod_undo_len..).collect();
+        let mut preserved_records: Vec<super::DeclUndoRecord> = Vec::new();
+        let mut seen_new_canonical: HashSet<String> = HashSet::new();
+        for rec in mod_records.into_iter().rev() {
+            match rec.entry {
+                super::DeclUndoEntry::CanonicalTypeDef(qname, prev) => {
+                    if canonical_is_new.get(&qname).copied().unwrap_or(false) {
+                        if keep_undo_for_enclosing
+                            && self.scopes.canonical_type_defs.contains_key(&qname)
+                            && seen_new_canonical.insert(qname.clone())
+                        {
+                            preserved_records.push(super::DeclUndoRecord {
+                                entry: super::DeclUndoEntry::CanonicalTypeDef(qname, None),
+                                owner_scope_depth: None,
+                                owner_mod_depth: parent_mod_depth,
+                            });
+                        }
+                    } else {
+                        self.apply_decl_undo_entry(super::DeclUndoEntry::CanonicalTypeDef(
+                            qname, prev,
+                        ));
+                    }
+                }
+                super::DeclUndoEntry::EffectTagByName(name, prev) if is_builtin_std => {
+                    if keep_undo_for_enclosing {
+                        preserved_records.push(super::DeclUndoRecord {
+                            entry: super::DeclUndoEntry::EffectTagByName(name, prev),
+                            owner_scope_depth: None,
+                            owner_mod_depth: parent_mod_depth,
+                        });
+                    }
+                }
+                other => {
+                    self.apply_decl_undo_entry(other);
+                }
+            }
+        }
+        for rec in preserved_records.into_iter().rev() {
+            self.scopes.decl_undo_stack.push(rec);
+        }
+
+        // Re-insert built-in std exported effect aliases and non-`@pub` inline
+        // module non-contract types via scoped helpers so any enclosing scope,
+        // parent module, or speculative trail tracks them automatically.
+        for (aname, tags) in builtin_std_exported_aliases {
+            self.insert_scoped_effect_alias(aname, tags);
+        }
+        for (tname, tdef) in expose_inline_types {
+            if !self.scopes.type_defs.contains_key(&tname) {
+                self.insert_scoped_type_def(tname.clone(), tdef.clone());
+                if let super::TypeDef::Adt(adt) = &tdef {
+                    if !adt.sealed {
+                        for ctor in adt.constructors.keys() {
+                            if !self.scopes.ctor_to_adt.contains_key(ctor) {
+                                self.insert_scoped_ctor_to_adt(ctor.clone(), tname.clone());
                             }
                         }
                     }
@@ -2603,8 +3571,111 @@ impl Unifier {
             }
         }
 
+        for &local_sym in sm.scope.locals.as_slice() {
+            self.scopes.dead_mod_syms.insert(local_sym, ());
+        }
+
+        // Reject any private module-declared `effect` escaping through exported
+        // values, exported nominal record/ADT/alias/contract bodies, exported
+        // traits, exported effect aliases, exported `impl` effect tags /
+        // target templates / constraints (recursively inside `nested_modules`),
+        // mutated outer unification variables, enclosing `eff`, or outer `mut`
+        // bindings without its handle being exported alongside it.
+        if let Some(mod_frame) = mod_effect_frame {
+            if !mod_frame.tags.is_empty() {
+                let export_tys: Vec<&Ty> = export_schemes.values().map(|s| &s.ty).collect();
+                let mut tree_eff_tags_set: HashSet<u64> = HashSet::new();
+                let mut seen_mods: HashSet<usize> = HashSet::new();
+                let mut visited_named: HashSet<String> = HashSet::new();
+                let mut unify_steps = self.limits.unify_steps;
+                let tree_res = self.collect_module_tree_escaping_eff_tags(
+                    &mod_traits,
+                    &nested_modules,
+                    &mut tree_eff_tags_set,
+                    &mut seen_mods,
+                    &mut visited_named,
+                    &mut unify_steps,
+                    0,
+                    &sm.body.span,
+                );
+                self.limits.unify_steps = unify_steps;
+                if let Err(err) = tree_res {
+                    self.maybe_clear_effect_mut_logs();
+                    self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                    return Err(err);
+                }
+                let tree_eff_tags: Vec<u64> = tree_eff_tags_set.into_iter().collect();
+                let mut exported_adt_qnames: HashSet<String> = HashSet::new();
+                fn collect_exported_adts(
+                    mt: &super::ModuleTraitExports,
+                    nested: &HashMap<String, Arc<super::ModuleExports>>,
+                    out: &mut HashSet<String>,
+                    seen: &mut HashSet<usize>,
+                    depth: usize,
+                ) {
+                    if depth > super::MAX_TY_WALK_DEPTH {
+                        return;
+                    }
+                    for (tdef, _) in mt.types.values() {
+                        if let super::TypeDef::Adt(adt) = tdef {
+                            if !adt.is_opaque && !adt.sealed {
+                                out.insert(adt.qualified_name.clone());
+                            }
+                        }
+                    }
+                    for sub in nested.values() {
+                        let ptr = Arc::as_ptr(sub) as usize;
+                        if seen.insert(ptr) {
+                            collect_exported_adts(
+                                &sub.traits,
+                                &sub.nested,
+                                out,
+                                seen,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                let mut seen_export_mods: HashSet<usize> = HashSet::new();
+                collect_exported_adts(
+                    &mod_traits,
+                    &nested_modules,
+                    &mut exported_adt_qnames,
+                    &mut seen_export_mods,
+                    0,
+                );
+                let adt_vis = super::AdtEscapeVisibility::ExitingModule {
+                    exported_qnames: &exported_adt_qnames,
+                };
+                let check_res = self.check_no_escaping_local_effects_many(
+                    mod_frame,
+                    &export_tys,
+                    &[],
+                    &[],
+                    &tree_eff_tags,
+                    eff,
+                    pre_mod_mut_len,
+                    &adt_vis,
+                    &sm.body.span,
+                );
+                self.maybe_clear_effect_mut_logs();
+                if let Err(err) = check_res {
+                    self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                    return Err(err);
+                }
+            } else {
+                self.maybe_clear_effect_mut_logs();
+            }
+        }
+        self.prune_closed_mut_syms_from(pre_mod_mut_len);
+
         let is_pure_init = super::decls::is_non_expansive(&sm.body, &self.scopes.mutable_symbols)
             && nested_modules.values().all(|sub| sub.is_pure_init);
+        let has_contracts_in_subtree = !mod_traits.contracts.is_empty()
+            || !internal_contracts.is_empty()
+            || nested_modules
+                .values()
+                .any(|sub| sub.has_contracts_in_subtree);
 
         let mod_ty = if build_record_ty {
             Ty::Record(FieldRow::from_fields(record_fields, None))
@@ -2613,14 +3684,141 @@ impl Unifier {
         };
         Ok((
             mod_ty,
-            super::ModuleExports {
+            Arc::new(super::ModuleExports {
                 schemes: export_schemes,
                 traits: mod_traits,
                 nested: nested_modules,
+                internal_contracts,
                 is_pure_init,
                 expose_types_to_outer: sm.type_exports.is_none(),
-            },
+                has_contracts_in_subtree,
+            }),
         ))
+    }
+
+    /// Recursively collects concrete generative effect tag IDs escaping through
+    /// a module's exported `impl`s (`effect_tags`, `target_template`, and
+    /// `constraints`), exported `types`, exported `traits`, and exported
+    /// `effect_aliases` across the module and every reachable submodule in
+    /// `nested`, deduplicated by `Arc::as_ptr`, depth-capped at
+    /// `MAX_TY_WALK_DEPTH`, and metered against `MAX_UNIFY_STEPS` (`R18-C2`).
+    #[allow(clippy::too_many_arguments)]
+    fn collect_module_tree_escaping_eff_tags(
+        &self,
+        traits: &super::ModuleTraitExports,
+        nested: &HashMap<String, Arc<super::ModuleExports>>,
+        out_tags: &mut HashSet<u64>,
+        seen_mods: &mut HashSet<usize>,
+        visited_named: &mut HashSet<String>,
+        unify_steps: &mut usize,
+        depth: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum module nesting depth while checking local effect escape",
+                span,
+            ));
+        }
+        for imp in &traits.impls {
+            *unify_steps = unify_steps.saturating_add(1usize.saturating_add(imp.effect_tags.len()));
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            for tag in &imp.effect_tags {
+                out_tags.insert(tag.id);
+            }
+            self.collect_template_ty_effect_tags(
+                &imp.target_template,
+                out_tags,
+                visited_named,
+                depth + 1,
+                unify_steps,
+                span,
+            )?;
+            for (_, _, c_eff) in &imp.constraints {
+                if let super::ConstraintEffect::Concrete(tags) = c_eff {
+                    *unify_steps = unify_steps.saturating_add(tags.len());
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    for tag in tags {
+                        out_tags.insert(tag.id);
+                    }
+                }
+            }
+        }
+        for (tdef, _) in traits.types.values() {
+            self.collect_type_def_ref_effect_tags(
+                tdef,
+                out_tags,
+                visited_named,
+                depth + 1,
+                unify_steps,
+                span,
+            )?;
+        }
+        for tr_def in traits.traits.values() {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            for (_, m_pte) in &tr_def.methods {
+                self.collect_pte_effect_tags(
+                    m_pte,
+                    out_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+            }
+        }
+        for alias_tags in traits.effect_aliases.values() {
+            *unify_steps = unify_steps.saturating_add(1usize.saturating_add(alias_tags.len()));
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            for tag in alias_tags {
+                out_tags.insert(tag.id);
+            }
+        }
+        for sub in nested.values() {
+            let ptr = Arc::as_ptr(sub) as usize;
+            if !seen_mods.insert(ptr) {
+                continue;
+            }
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            self.collect_module_tree_escaping_eff_tags(
+                &sub.traits,
+                &sub.nested,
+                out_tags,
+                seen_mods,
+                visited_named,
+                unify_steps,
+                depth + 1,
+                span,
+            )?;
+        }
+        Ok(())
     }
 
     fn register_builtin_std_binding(&mut self, sym: UniqueSymbol, source_path: &str) {
@@ -2864,19 +4062,74 @@ impl Unifier {
         }
     }
 
-    fn portable_ty_contains_map_or_var(
+    #[allow(clippy::too_many_arguments)]
+    fn named_def_contains_map_or_var(
+        &self,
+        qname: &str,
+        body: &crate::compiler::interface::PortableTypeExpr,
+        args: &[Ty],
+        depth: usize,
+        memo: &mut HashMap<String, (bool, bool)>,
+        visiting: &mut HashSet<String>,
+        visited_ty: &mut HashMap<TyVarId, Option<(bool, bool)>>,
+        budget: &mut usize,
+        hit_limit: &mut bool,
+    ) -> (bool, bool) {
+        if args.is_empty() {
+            if let Some(&cached) = memo.get(qname) {
+                return cached;
+            }
+        }
+        if !visiting.insert(qname.to_string()) {
+            return (true, true);
+        }
+        let limit_before = *hit_limit;
+        let res = self.portable_ty_contains_map_or_var_inner(
+            body,
+            args,
+            depth,
+            memo,
+            visiting,
+            visited_ty,
+            budget,
+            hit_limit,
+        );
+        visiting.remove(qname);
+        if args.is_empty() && *hit_limit == limit_before && *budget > 0 {
+            memo.insert(qname.to_string(), res);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn portable_ty_contains_map_or_var_inner(
         &self,
         pte: &crate::compiler::interface::PortableTypeExpr,
         args: &[Ty],
         depth: usize,
+        memo: &mut HashMap<String, (bool, bool)>,
+        visiting: &mut HashSet<String>,
+        visited_ty: &mut HashMap<TyVarId, Option<(bool, bool)>>,
+        budget: &mut usize,
+        hit_limit: &mut bool,
     ) -> (bool, bool) {
         use crate::compiler::interface::PortableTypeExpr;
-        if depth > 32 {
+        if *budget == 0 || depth > 32 {
+            *hit_limit = true;
             return (true, true);
         }
+        *budget -= 1;
         match pte {
             PortableTypeExpr::Var(idx) => match args.get(*idx as usize) {
-                Some(arg) => self.ty_contains_map_or_var(arg, depth + 1),
+                Some(arg) => self.ty_contains_map_or_var_inner(
+                    arg,
+                    depth + 1,
+                    memo,
+                    visiting,
+                    visited_ty,
+                    budget,
+                    hit_limit,
+                ),
                 None => (false, true),
             },
             PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => (false, true),
@@ -2884,9 +4137,21 @@ impl Unifier {
                 let mut any_map = false;
                 let mut any_var = false;
                 for m in ms {
-                    let (hm, hv) = self.portable_ty_contains_map_or_var(m, args, depth + 1);
+                    let (hm, hv) = self.portable_ty_contains_map_or_var_inner(
+                        m,
+                        args,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        visited_ty,
+                        budget,
+                        hit_limit,
+                    );
                     any_map |= hm;
                     any_var |= hv;
+                    if any_map && any_var {
+                        break;
+                    }
                 }
                 (any_map, any_var)
             }
@@ -2894,31 +4159,89 @@ impl Unifier {
                 let mut any_map = false;
                 let mut any_var = false;
                 for m in ms {
-                    let (hm, hv) = self.portable_ty_contains_map_or_var(m, args, depth + 1);
+                    let (hm, hv) = self.portable_ty_contains_map_or_var_inner(
+                        m,
+                        args,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        visited_ty,
+                        budget,
+                        hit_limit,
+                    );
                     any_map |= hm;
                     any_var |= hv;
+                    if any_map && any_var {
+                        break;
+                    }
                 }
                 (any_map, any_var || any_map)
             }
-            PortableTypeExpr::Constrained { ty, .. } => {
-                self.portable_ty_contains_map_or_var(ty, args, depth + 1)
-            }
+            PortableTypeExpr::Constrained { ty, .. } => self.portable_ty_contains_map_or_var_inner(
+                ty,
+                args,
+                depth + 1,
+                memo,
+                visiting,
+                visited_ty,
+                budget,
+                hit_limit,
+            ),
             PortableTypeExpr::Named(n, sub_args) => {
                 if n == "Map" {
                     let has_var = sub_args
                         .get(1)
-                        .map(|v| self.portable_ty_contains_map_or_var(v, args, depth + 1).1)
+                        .map(|v| {
+                            self.portable_ty_contains_map_or_var_inner(
+                                v,
+                                args,
+                                depth + 1,
+                                memo,
+                                visiting,
+                                visited_ty,
+                                budget,
+                                hit_limit,
+                            )
+                            .1
+                        })
                         .unwrap_or(true);
                     return (true, has_var);
                 }
                 match self.lookup_canonical_type_def(n) {
-                    Some(super::TypeDef::Alias { target, .. }) => {
-                        let (hm, hv) =
-                            self.portable_ty_contains_map_or_var(target, &[], depth + 1);
+                    Some(super::TypeDef::Alias {
+                        qualified_name,
+                        target,
+                        ..
+                    }) => {
+                        let (hm, hv) = self.named_def_contains_map_or_var(
+                            qualified_name,
+                            target,
+                            &[],
+                            depth + 1,
+                            memo,
+                            visiting,
+                            visited_ty,
+                            budget,
+                            hit_limit,
+                        );
                         (hm, hv || hm || !sub_args.is_empty())
                     }
-                    Some(super::TypeDef::Contract { base, .. }) => {
-                        let (hm, hv) = self.portable_ty_contains_map_or_var(base, &[], depth + 1);
+                    Some(super::TypeDef::Contract {
+                        qualified_name,
+                        base,
+                        ..
+                    }) => {
+                        let (hm, hv) = self.named_def_contains_map_or_var(
+                            qualified_name,
+                            base,
+                            &[],
+                            depth + 1,
+                            memo,
+                            visiting,
+                            visited_ty,
+                            budget,
+                            hit_limit,
+                        );
                         (hm, hv || hm || !sub_args.is_empty())
                     }
                     _ => (false, false),
@@ -2928,49 +4251,181 @@ impl Unifier {
         }
     }
 
-    pub(super) fn ty_contains_map_or_var(&self, ty: &Ty, depth: usize) -> (bool, bool) {
-        if depth > 32 {
+    #[allow(clippy::too_many_arguments)]
+    fn ty_contains_map_or_var_inner(
+        &self,
+        ty: &Ty,
+        depth: usize,
+        memo: &mut HashMap<String, (bool, bool)>,
+        visiting: &mut HashSet<String>,
+        visited_ty: &mut HashMap<TyVarId, Option<(bool, bool)>>,
+        budget: &mut usize,
+        hit_limit: &mut bool,
+    ) -> (bool, bool) {
+        if *budget == 0 || depth > 32 {
+            *hit_limit = true;
             return (true, true);
         }
-        match self.resolve_ty(ty) {
+        *budget -= 1;
+        match ty {
+            Ty::Var(start_id) => {
+                let mut chain: Vec<TyVarId> = Vec::new();
+                let mut cur_id = *start_id;
+                let limit_before = *hit_limit;
+                let res = loop {
+                    if let Some(state) = visited_ty.get(&cur_id).copied() {
+                        break state.unwrap_or((true, true));
+                    }
+                    if *budget == 0 {
+                        *hit_limit = true;
+                        break (true, true);
+                    }
+                    *budget -= 1;
+                    match self.arena.ty_vars.get(cur_id.0) {
+                        Some(super::TyVarState::Link(Ty::Var(next_id))) => {
+                            visited_ty.insert(cur_id, None);
+                            chain.push(cur_id);
+                            cur_id = *next_id;
+                        }
+                        Some(super::TyVarState::Link(target)) => {
+                            visited_ty.insert(cur_id, None);
+                            chain.push(cur_id);
+                            break self.ty_contains_map_or_var_inner(
+                                target,
+                                depth + 1,
+                                memo,
+                                visiting,
+                                visited_ty,
+                                budget,
+                                hit_limit,
+                            );
+                        }
+                        _ => break (false, true),
+                    }
+                };
+                for id in chain {
+                    if *hit_limit == limit_before && *budget > 0 {
+                        visited_ty.insert(id, Some(res));
+                    } else {
+                        visited_ty.remove(&id);
+                    }
+                }
+                res
+            }
             Ty::Map(_, v) => {
-                let (_, has_var) = self.ty_contains_map_or_var(&v, depth + 1);
+                let (_, has_var) = self.ty_contains_map_or_var_inner(
+                    v,
+                    depth + 1,
+                    memo,
+                    visiting,
+                    visited_ty,
+                    budget,
+                    hit_limit,
+                );
                 (true, has_var)
             }
-            Ty::Var(_) | Ty::Skolem(_, _) | Ty::Neg(_) => (false, true),
+            Ty::Skolem(_, _) | Ty::Neg(_) => (false, true),
             Ty::Union(ms) => {
                 let mut any_map = false;
                 let mut any_var = false;
-                for m in &ms {
-                    let (hm, hv) = self.ty_contains_map_or_var(m, depth + 1);
+                for m in ms {
+                    let (hm, hv) = self.ty_contains_map_or_var_inner(
+                        m,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        visited_ty,
+                        budget,
+                        hit_limit,
+                    );
                     any_map |= hm;
                     any_var |= hv;
+                    if any_map && any_var {
+                        break;
+                    }
                 }
                 (any_map, any_var)
             }
             Ty::Intersection(ms) => {
                 let mut any_map = false;
                 let mut any_var = false;
-                for m in &ms {
-                    let (hm, hv) = self.ty_contains_map_or_var(m, depth + 1);
+                for m in ms {
+                    let (hm, hv) = self.ty_contains_map_or_var_inner(
+                        m,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        visited_ty,
+                        budget,
+                        hit_limit,
+                    );
                     any_map |= hm;
                     any_var |= hv;
+                    if any_map && any_var {
+                        break;
+                    }
                 }
                 (any_map, any_var || any_map)
             }
             Ty::Named(ref n, ref args) => match self.lookup_canonical_type_def(n) {
-                Some(super::TypeDef::Alias { target, .. }) => {
-                    let (hm, hv) = self.portable_ty_contains_map_or_var(target, args, depth + 1);
+                Some(super::TypeDef::Alias {
+                    qualified_name,
+                    target,
+                    ..
+                }) => {
+                    let (hm, hv) = self.named_def_contains_map_or_var(
+                        qualified_name,
+                        target,
+                        args,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        visited_ty,
+                        budget,
+                        hit_limit,
+                    );
                     (hm, hv || hm)
                 }
-                Some(super::TypeDef::Contract { base, .. }) => {
-                    let (hm, hv) = self.portable_ty_contains_map_or_var(base, args, depth + 1);
+                Some(super::TypeDef::Contract {
+                    qualified_name,
+                    base,
+                    ..
+                }) => {
+                    let (hm, hv) = self.named_def_contains_map_or_var(
+                        qualified_name,
+                        base,
+                        args,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        visited_ty,
+                        budget,
+                        hit_limit,
+                    );
                     (hm, hv || hm)
                 }
                 _ => (false, false),
             },
             _ => (false, false),
         }
+    }
+
+    pub(super) fn ty_contains_map_or_var(&self, ty: &Ty, depth: usize) -> (bool, bool) {
+        const MAX_MAP_OR_VAR_BUDGET: usize = 4_096;
+        let mut memo: HashMap<String, (bool, bool)> = HashMap::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        let mut visited_ty: HashMap<TyVarId, Option<(bool, bool)>> = HashMap::new();
+        let mut budget = MAX_MAP_OR_VAR_BUDGET;
+        let mut hit_limit = false;
+        self.ty_contains_map_or_var_inner(
+            ty,
+            depth,
+            &mut memo,
+            &mut visiting,
+            &mut visited_ty,
+            &mut budget,
+            &mut hit_limit,
+        )
     }
 
     fn deep_merge_val_ty(
@@ -3244,7 +4699,10 @@ impl Unifier {
         if let SST::Base(Base::Builtin(Builtin::RecordToMap)) = &fun.item {
             let arg_ty = self.infer(arg, eff)?;
             let val_ty = self.fresh_ty_var(VarKind::Any);
-            let req = self.fresh_record_var(RecordConstraint::homogeneous(val_ty.clone()));
+            let req = self.fresh_record_var_checked(
+                RecordConstraint::homogeneous(val_ty.clone()),
+                &arg.span,
+            )?;
             self.unify(&arg_ty, &req, &arg.span)?;
             return Ok(Ty::Map(Box::new(Ty::String), Box::new(val_ty)));
         }
@@ -3425,8 +4883,7 @@ impl Unifier {
                     self.commit_trail(mark);
                 } else {
                     self.rollback_trail(mark);
-                    let widened = self.widen_set_types_deep(&arg_ty);
-                    if widened != arg_ty {
+                    if let Some(widened) = self.widen_set_types_deep_opt(&arg_ty) {
                         self.check_subtype(&widened, &elem_ty, arg_span)?;
                     } else {
                         self.check_subtype(&arg_ty, &elem_ty, arg_span)?;
@@ -3469,8 +4926,7 @@ impl Unifier {
                     // Sound subsumption fallback: `arg_ty <: widen_set_types_deep(arg_ty)`
                     // lets singleton-typed values pass cleanly to polymorphic HM callees
                     // like `assert-eq t-str True` without losing precision on exact calls.
-                    let widened = self.widen_set_types_deep(&arg_ty);
-                    if widened != arg_ty {
+                    if let Some(widened) = self.widen_set_types_deep_opt(&arg_ty) {
                         self.check_subtype(&widened, &fn_arg, arg_span)
                     } else {
                         self.check_subtype(&arg_ty, &fn_arg, arg_span)
@@ -3546,48 +5002,128 @@ impl Unifier {
             ty: &Ty,
             target: crate::common::RowVarId,
             depth: usize,
+            visited: &mut HashSet<TyVarId>,
+            visited_row: &mut HashSet<RowVarId>,
         ) -> bool {
             if depth > 64 {
                 return true;
             }
-            match u.prune_ty(ty) {
-                Ty::Var(id) => u.record_constraint_of(id).is_some_and(|rc| {
-                    rc.fields
-                        .values()
-                        .any(|ft| ty_contains_eff_rv(u, ft, target, depth + 1))
-                        || rc
-                            .homogeneous
-                            .as_ref()
-                            .is_some_and(|h| ty_contains_eff_rv(u, h, target, depth + 1))
-                }),
+            match ty {
+                Ty::Var(id) => {
+                    let mut cur_id = *id;
+                    loop {
+                        if !visited.insert(cur_id) {
+                            return false;
+                        }
+                        match u.arena.ty_vars.get(cur_id.0) {
+                            Some(super::TyVarState::Link(Ty::Var(next))) => {
+                                cur_id = *next;
+                            }
+                            Some(super::TyVarState::Link(target_ty)) => {
+                                return ty_contains_eff_rv(
+                                    u,
+                                    target_ty,
+                                    target,
+                                    depth + 1,
+                                    visited,
+                                    visited_row,
+                                );
+                            }
+                            Some(super::TyVarState::Unbound {
+                                record: Some(rc), ..
+                            }) => {
+                                return rc.fields.values().any(|ft| {
+                                    ty_contains_eff_rv(
+                                        u,
+                                        ft,
+                                        target,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                    )
+                                }) || rc.homogeneous.as_ref().is_some_and(|h| {
+                                    ty_contains_eff_rv(
+                                        u,
+                                        h,
+                                        target,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                    )
+                                });
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
                 Ty::Function { arg, ret, effect } => {
-                    u.flatten_effect_row(&effect).1 == Some(target)
-                        || ty_contains_eff_rv(u, &arg, target, depth + 1)
-                        || ty_contains_eff_rv(u, &ret, target, depth + 1)
+                    u.flatten_effect_row(effect).1 == Some(target)
+                        || ty_contains_eff_rv(u, arg, target, depth + 1, visited, visited_row)
+                        || ty_contains_eff_rv(u, ret, target, depth + 1, visited, visited_row)
                 }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
-                    xs.iter().any(|x| ty_contains_eff_rv(u, x, target, depth + 1))
-                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => xs
+                    .iter()
+                    .any(|x| ty_contains_eff_rv(u, x, target, depth + 1, visited, visited_row)),
                 Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => {
-                    ty_contains_eff_rv(u, &e, target, depth + 1)
+                    ty_contains_eff_rv(u, e, target, depth + 1, visited, visited_row)
                 }
                 Ty::Map(k, v)
                 | Ty::EffectHandle {
                     arg: k, ret: v, ..
                 } => {
-                    ty_contains_eff_rv(u, &k, target, depth + 1)
-                        || ty_contains_eff_rv(u, &v, target, depth + 1)
+                    ty_contains_eff_rv(u, k, target, depth + 1, visited, visited_row)
+                        || ty_contains_eff_rv(u, v, target, depth + 1, visited, visited_row)
                 }
                 Ty::Record(row) | Ty::Variant(row) => {
-                    let (fields, _) = u.flatten_field_row(&row);
-                    fields
-                        .values()
-                        .any(|ft| ty_contains_eff_rv(u, ft, target, depth + 1))
+                    let mut cur_row = row;
+                    loop {
+                        match cur_row {
+                            FieldRow::Empty => return false,
+                            FieldRow::Extend { ty: ft, tail, .. } => {
+                                if ty_contains_eff_rv(
+                                    u,
+                                    ft,
+                                    target,
+                                    depth + 1,
+                                    visited,
+                                    visited_row,
+                                ) {
+                                    return true;
+                                }
+                                cur_row = tail;
+                            }
+                            FieldRow::Var(rv) => {
+                                if !visited_row.insert(*rv) {
+                                    return false;
+                                }
+                                match u.arena.row_vars.get(rv.0) {
+                                    Some(super::RowVarState::LinkField(next)) => {
+                                        cur_row = next;
+                                    }
+                                    Some(super::RowVarState::UnboundField {
+                                        homogeneous: Some(h),
+                                        ..
+                                    }) => {
+                                        return ty_contains_eff_rv(
+                                            u,
+                                            h,
+                                            target,
+                                            depth + 1,
+                                            visited,
+                                            visited_row,
+                                        );
+                                    }
+                                    _ => return false,
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => false,
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn scan_polarity(
             u: &Unifier,
             ty: &Ty,
@@ -3596,6 +5132,10 @@ impl Unifier {
             depth: usize,
             pos: &mut bool,
             non_cov: &mut bool,
+            visited_pol: &mut HashSet<(TyVarId, bool)>,
+            visited_eff: &mut HashSet<TyVarId>,
+            visited_row_pol: &mut HashSet<(RowVarId, bool)>,
+            visited_row_eff: &mut HashSet<RowVarId>,
         ) {
             if *non_cov {
                 return;
@@ -3604,9 +5144,74 @@ impl Unifier {
                 *non_cov = true;
                 return;
             }
-            match u.prune_ty(ty) {
+            match ty {
+                Ty::Var(id) => {
+                    let mut cur_id = *id;
+                    loop {
+                        if !visited_pol.insert((cur_id, covariant)) {
+                            return;
+                        }
+                        match u.arena.ty_vars.get(cur_id.0) {
+                            Some(super::TyVarState::Link(Ty::Var(next))) => {
+                                cur_id = *next;
+                            }
+                            Some(super::TyVarState::Link(target_ty)) => {
+                                scan_polarity(
+                                    u,
+                                    target_ty,
+                                    target,
+                                    covariant,
+                                    depth + 1,
+                                    pos,
+                                    non_cov,
+                                    visited_pol,
+                                    visited_eff,
+                                    visited_row_pol,
+                                    visited_row_eff,
+                                );
+                                return;
+                            }
+                            Some(super::TyVarState::Unbound {
+                                record: Some(rc), ..
+                            }) => {
+                                for ft in rc.fields.values() {
+                                    scan_polarity(
+                                        u,
+                                        ft,
+                                        target,
+                                        covariant,
+                                        depth + 1,
+                                        pos,
+                                        non_cov,
+                                        visited_pol,
+                                        visited_eff,
+                                        visited_row_pol,
+                                        visited_row_eff,
+                                    );
+                                }
+                                if let Some(ref h) = rc.homogeneous {
+                                    scan_polarity(
+                                        u,
+                                        h,
+                                        target,
+                                        covariant,
+                                        depth + 1,
+                                        pos,
+                                        non_cov,
+                                        visited_pol,
+                                        visited_eff,
+                                        visited_row_pol,
+                                        visited_row_eff,
+                                    );
+                                }
+                                return;
+                            }
+                            _ => return,
+                        }
+                    }
+                }
                 Ty::Function { arg, ret, effect } => {
-                    if u.flatten_effect_row(&effect).1 == Some(target) {
+                    if u.flatten_effect_row(effect).1 == Some(target) {
                         if covariant {
                             *pos = true;
                         } else {
@@ -3614,62 +5219,228 @@ impl Unifier {
                             return;
                         }
                     }
-                    scan_polarity(u, &arg, target, !covariant, depth + 1, pos, non_cov);
-                    scan_polarity(u, &ret, target, covariant, depth + 1, pos, non_cov);
+                    scan_polarity(
+                        u,
+                        arg,
+                        target,
+                        !covariant,
+                        depth + 1,
+                        pos,
+                        non_cov,
+                        visited_pol,
+                        visited_eff,
+                        visited_row_pol,
+                        visited_row_eff,
+                    );
+                    scan_polarity(
+                        u,
+                        ret,
+                        target,
+                        covariant,
+                        depth + 1,
+                        pos,
+                        non_cov,
+                        visited_pol,
+                        visited_eff,
+                        visited_row_pol,
+                        visited_row_eff,
+                    );
                 }
                 Ty::Neg(inner) => {
-                    scan_polarity(u, &inner, target, !covariant, depth + 1, pos, non_cov);
+                    scan_polarity(
+                        u,
+                        inner,
+                        target,
+                        !covariant,
+                        depth + 1,
+                        pos,
+                        non_cov,
+                        visited_pol,
+                        visited_eff,
+                        visited_row_pol,
+                        visited_row_eff,
+                    );
                 }
                 Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                    for x in &xs {
-                        scan_polarity(u, x, target, covariant, depth + 1, pos, non_cov);
+                    for x in xs {
+                        scan_polarity(
+                            u,
+                            x,
+                            target,
+                            covariant,
+                            depth + 1,
+                            pos,
+                            non_cov,
+                            visited_pol,
+                            visited_eff,
+                            visited_row_pol,
+                            visited_row_eff,
+                        );
                     }
                 }
                 Ty::List(e) | Ty::Set(e) => {
-                    scan_polarity(u, &e, target, covariant, depth + 1, pos, non_cov);
+                    scan_polarity(
+                        u,
+                        e,
+                        target,
+                        covariant,
+                        depth + 1,
+                        pos,
+                        non_cov,
+                        visited_pol,
+                        visited_eff,
+                        visited_row_pol,
+                        visited_row_eff,
+                    );
                 }
                 Ty::Map(k, v) => {
-                    if ty_contains_eff_rv(u, &k, target, depth + 1) {
+                    if ty_contains_eff_rv(u, k, target, depth + 1, visited_eff, visited_row_eff) {
                         *non_cov = true;
                         return;
                     }
-                    scan_polarity(u, &v, target, covariant, depth + 1, pos, non_cov);
+                    scan_polarity(
+                        u,
+                        v,
+                        target,
+                        covariant,
+                        depth + 1,
+                        pos,
+                        non_cov,
+                        visited_pol,
+                        visited_eff,
+                        visited_row_pol,
+                        visited_row_eff,
+                    );
                 }
                 Ty::Record(row) | Ty::Variant(row) => {
-                    let (fields, _) = u.flatten_field_row(&row);
-                    for ft in fields.values() {
-                        scan_polarity(u, ft, target, covariant, depth + 1, pos, non_cov);
+                    let mut cur_row = row;
+                    loop {
+                        if *non_cov {
+                            break;
+                        }
+                        match cur_row {
+                            FieldRow::Empty => break,
+                            FieldRow::Extend { ty: ft, tail, .. } => {
+                                scan_polarity(
+                                    u,
+                                    ft,
+                                    target,
+                                    covariant,
+                                    depth + 1,
+                                    pos,
+                                    non_cov,
+                                    visited_pol,
+                                    visited_eff,
+                                    visited_row_pol,
+                                    visited_row_eff,
+                                );
+                                cur_row = tail;
+                            }
+                            FieldRow::Var(rv) => {
+                                if !visited_row_pol.insert((*rv, covariant)) {
+                                    break;
+                                }
+                                match u.arena.row_vars.get(rv.0) {
+                                    Some(super::RowVarState::LinkField(next)) => {
+                                        cur_row = next;
+                                    }
+                                    Some(super::RowVarState::UnboundField {
+                                        homogeneous: Some(h),
+                                        ..
+                                    }) => {
+                                        scan_polarity(
+                                            u,
+                                            h,
+                                            target,
+                                            covariant,
+                                            depth + 1,
+                                            pos,
+                                            non_cov,
+                                            visited_pol,
+                                            visited_eff,
+                                            visited_row_pol,
+                                            visited_row_eff,
+                                        );
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
                     }
                 }
                 Ty::Named(ref name, ref args) => {
-                    let variances = u.adt_param_variances(name);
+                    let variances = u.adt_param_variances_cached(name);
                     if variances.len() == args.len() {
                         for (arg, var) in args.iter().zip(variances) {
                             match var {
                                 super::hybrid::Variance::Bivariant => {}
                                 super::hybrid::Variance::Covariant => {
-                                    scan_polarity(u, arg, target, covariant, depth + 1, pos, non_cov);
+                                    scan_polarity(
+                                        u,
+                                        arg,
+                                        target,
+                                        covariant,
+                                        depth + 1,
+                                        pos,
+                                        non_cov,
+                                        visited_pol,
+                                        visited_eff,
+                                        visited_row_pol,
+                                        visited_row_eff,
+                                    );
                                 }
                                 super::hybrid::Variance::Contravariant => {
-                                    scan_polarity(u, arg, target, !covariant, depth + 1, pos, non_cov);
+                                    scan_polarity(
+                                        u,
+                                        arg,
+                                        target,
+                                        !covariant,
+                                        depth + 1,
+                                        pos,
+                                        non_cov,
+                                        visited_pol,
+                                        visited_eff,
+                                        visited_row_pol,
+                                        visited_row_eff,
+                                    );
                                 }
                                 super::hybrid::Variance::Invariant => {
-                                    if ty_contains_eff_rv(u, arg, target, depth + 1) {
+                                    if ty_contains_eff_rv(
+                                        u,
+                                        arg,
+                                        target,
+                                        depth + 1,
+                                        visited_eff,
+                                        visited_row_eff,
+                                    ) {
                                         *non_cov = true;
                                     }
                                 }
                             }
                         }
-                    } else if args
-                        .iter()
-                        .any(|a| ty_contains_eff_rv(u, a, target, depth + 1))
-                    {
+                    } else if args.iter().any(|a| {
+                        ty_contains_eff_rv(u, a, target, depth + 1, visited_eff, visited_row_eff)
+                    }) {
                         *non_cov = true;
                     }
                 }
                 Ty::EffectHandle { arg, ret, .. }
-                    if ty_contains_eff_rv(u, &arg, target, depth + 1)
-                        || ty_contains_eff_rv(u, &ret, target, depth + 1) =>
+                    if ty_contains_eff_rv(
+                        u,
+                        arg,
+                        target,
+                        depth + 1,
+                        visited_eff,
+                        visited_row_eff,
+                    ) || ty_contains_eff_rv(
+                        u,
+                        ret,
+                        target,
+                        depth + 1,
+                        visited_eff,
+                        visited_row_eff,
+                    ) =>
                 {
                     *non_cov = true;
                 }
@@ -3677,6 +5448,9 @@ impl Unifier {
             }
         }
 
+        if !candidates.is_empty() {
+            let _ = self.ensure_variance_table();
+        }
         let mut seen = HashSet::new();
         for &rv in candidates {
             if !seen.insert(rv) {
@@ -3691,23 +5465,26 @@ impl Unifier {
             if self.flatten_effect_row(ambient_eff).1 == Some(rv) {
                 continue;
             }
-            if ty_contains_eff_rv(self, arg_ty, rv, 0) {
+            let mut visited_eff: HashSet<TyVarId> = HashSet::new();
+            let mut visited_row_eff: HashSet<RowVarId> = HashSet::new();
+            if ty_contains_eff_rv(self, arg_ty, rv, 0, &mut visited_eff, &mut visited_row_eff) {
                 continue;
             }
             let escaped_ty = (0..ty_vars_before.min(self.arena.ty_vars.len())).any(|i| {
                 match self.arena.ty_vars.get(i) {
-                    Some(super::TyVarState::Link(t)) => ty_contains_eff_rv(self, t, rv, 0),
-                    Some(super::TyVarState::Unbound {
-                        record: Some(rc), ..
-                    }) => {
-                        rc.fields
-                            .values()
-                            .any(|ft| ty_contains_eff_rv(self, ft, rv, 0))
-                            || rc
-                                .homogeneous
-                                .as_ref()
-                                .is_some_and(|h| ty_contains_eff_rv(self, h, rv, 0))
-                    }
+                    Some(
+                        super::TyVarState::Link(_)
+                        | super::TyVarState::Unbound {
+                            record: Some(_), ..
+                        },
+                    ) => ty_contains_eff_rv(
+                        self,
+                        &Ty::Var(TyVarId(i)),
+                        rv,
+                        0,
+                        &mut visited_eff,
+                        &mut visited_row_eff,
+                    ),
                     _ => false,
                 }
             });
@@ -3719,12 +5496,20 @@ impl Unifier {
                     Some(super::RowVarState::LinkEffect(er)) => {
                         self.flatten_effect_row(er).1 == Some(rv)
                     }
-                    Some(super::RowVarState::LinkField(fr)) => {
-                        let (fields, _) = self.flatten_field_row(fr);
-                        fields
-                            .values()
-                            .any(|ft| ty_contains_eff_rv(self, ft, rv, 0))
-                    }
+                    Some(
+                        super::RowVarState::LinkField(_)
+                        | super::RowVarState::UnboundField {
+                            homogeneous: Some(_),
+                            ..
+                        },
+                    ) => ty_contains_eff_rv(
+                        self,
+                        &Ty::Record(FieldRow::Var(RowVarId(i))),
+                        rv,
+                        0,
+                        &mut visited_eff,
+                        &mut visited_row_eff,
+                    ),
                     _ => false,
                 }
             });
@@ -3736,13 +5521,34 @@ impl Unifier {
                     wc.effect
                         .as_ref()
                         .is_some_and(|e| self.flatten_effect_row(e).1 == Some(rv))
-                        || ty_contains_eff_rv(self, &wc.ty, rv, 0)
+                        || ty_contains_eff_rv(
+                            self,
+                            &wc.ty,
+                            rv,
+                            0,
+                            &mut visited_eff,
+                            &mut visited_row_eff,
+                        )
                 })
             }) || self.traits.smartmatch_stack.iter().any(|frame| {
                 frame.iter().any(|sm| {
                     self.flatten_effect_row(&sm.eff).1 == Some(rv)
-                        || ty_contains_eff_rv(self, &sm.lhs_ty, rv, 0)
-                        || ty_contains_eff_rv(self, &sm.rhs_ty, rv, 0)
+                        || ty_contains_eff_rv(
+                            self,
+                            &sm.lhs_ty,
+                            rv,
+                            0,
+                            &mut visited_eff,
+                            &mut visited_row_eff,
+                        )
+                        || ty_contains_eff_rv(
+                            self,
+                            &sm.rhs_ty,
+                            rv,
+                            0,
+                            &mut visited_eff,
+                            &mut visited_row_eff,
+                        )
                 })
             });
             if in_wanted {
@@ -3750,7 +5556,21 @@ impl Unifier {
             }
             let mut pos = self.flatten_effect_row(fn_eff).1 == Some(rv);
             let mut non_cov = false;
-            scan_polarity(self, fn_ret, rv, true, 0, &mut pos, &mut non_cov);
+            let mut visited_pol: HashSet<(TyVarId, bool)> = HashSet::new();
+            let mut visited_row_pol: HashSet<(RowVarId, bool)> = HashSet::new();
+            scan_polarity(
+                self,
+                fn_ret,
+                rv,
+                true,
+                0,
+                &mut pos,
+                &mut non_cov,
+                &mut visited_pol,
+                &mut visited_eff,
+                &mut visited_row_pol,
+                &mut visited_row_eff,
+            );
             if pos && !non_cov {
                 self.set_row_var(rv, super::RowVarState::LinkEffect(EffectRow::Empty));
             }

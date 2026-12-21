@@ -490,22 +490,52 @@ impl<'a> Matcher<'a> {
             let prev_pos = pos;
             let m = self.mark();
             let mut body_succeeded = false;
+            let mut k_cut_alt = false;
             let extended = if count > 0 {
                 if let Some(sep_node) = sep {
                     self.match_with_k(sep_node, pos, depth, &mut |eng, after_sep| {
                         eng.match_with_k(body, after_sep, depth, &mut |eng2, next| {
                             body_succeeded = true;
-                            if next == prev_pos && count + 1 >= min {
-                                return eng2.match_quant_finish_k(
+                            let r = if next == prev_pos && count + 1 >= min {
+                                eng2.match_quant_finish_k(
                                     next,
                                     count + 1,
                                     sep,
                                     trailing_sep,
                                     depth,
                                     k,
-                                );
-                            }
-                            eng2.match_quant_compound_greedy(
+                                )?
+                            } else {
+                                eng2.match_quant_compound_greedy(
+                                    body,
+                                    count + 1,
+                                    min,
+                                    max,
+                                    sep,
+                                    trailing_sep,
+                                    next,
+                                    depth,
+                                    k,
+                                )?
+                            };
+                            k_cut_alt = matches!(r, MatchSignal::CutAlt);
+                            Ok(r)
+                        })
+                    })?
+                } else {
+                    self.match_with_k(body, pos, depth, &mut |eng, next| {
+                        body_succeeded = true;
+                        let r = if next == prev_pos && count + 1 >= min {
+                            eng.match_quant_finish_k(
+                                next,
+                                count + 1,
+                                sep,
+                                trailing_sep,
+                                depth,
+                                k,
+                            )?
+                        } else {
+                            eng.match_quant_compound_greedy(
                                 body,
                                 count + 1,
                                 min,
@@ -515,22 +545,25 @@ impl<'a> Matcher<'a> {
                                 next,
                                 depth,
                                 k,
-                            )
-                        })
+                            )?
+                        };
+                        k_cut_alt = matches!(r, MatchSignal::CutAlt);
+                        Ok(r)
                     })?
-                } else {
-                    self.match_with_k(body, pos, depth, &mut |eng, next| {
-                        body_succeeded = true;
-                        if next == prev_pos && count + 1 >= min {
-                            return eng.match_quant_finish_k(
-                                next,
-                                count + 1,
-                                sep,
-                                trailing_sep,
-                                depth,
-                                k,
-                            );
-                        }
+                }
+            } else {
+                self.match_with_k(body, pos, depth, &mut |eng, next| {
+                    body_succeeded = true;
+                    let r = if next == prev_pos && count + 1 >= min {
+                        eng.match_quant_finish_k(
+                            next,
+                            count + 1,
+                            sep,
+                            trailing_sep,
+                            depth,
+                            k,
+                        )?
+                    } else {
                         eng.match_quant_compound_greedy(
                             body,
                             count + 1,
@@ -541,33 +574,10 @@ impl<'a> Matcher<'a> {
                             next,
                             depth,
                             k,
-                        )
-                    })?
-                }
-            } else {
-                self.match_with_k(body, pos, depth, &mut |eng, next| {
-                    body_succeeded = true;
-                    if next == prev_pos && count + 1 >= min {
-                        return eng.match_quant_finish_k(
-                            next,
-                            count + 1,
-                            sep,
-                            trailing_sep,
-                            depth,
-                            k,
-                        );
-                    }
-                    eng.match_quant_compound_greedy(
-                        body,
-                        count + 1,
-                        min,
-                        max,
-                        sep,
-                        trailing_sep,
-                        next,
-                        depth,
-                        k,
-                    )
+                        )?
+                    };
+                    k_cut_alt = matches!(r, MatchSignal::CutAlt);
+                    Ok(r)
                 })?
             };
             match extended {
@@ -582,7 +592,7 @@ impl<'a> Matcher<'a> {
                 }
                 MatchSignal::CutAlt => {
                     self.rewind(m);
-                    if !body_succeeded {
+                    if !body_succeeded || k_cut_alt {
                         return Ok(MatchSignal::CutAlt);
                     }
                 }

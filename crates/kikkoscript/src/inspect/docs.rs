@@ -273,51 +273,203 @@ pub(super) fn is_synthetic_sym_name(name: &str) -> bool {
     }
 }
 
-pub(super) fn strip_synthetic_fields(ty: &Ty) -> Ty {
-    match ty {
-        Ty::Record(row) => {
-            let (fields, tail) = row.flatten();
-            let cleaned: BTreeMap<String, Ty> = fields
-                .into_iter()
-                .filter(|(k, _)| !is_synthetic_field_name(k))
-                .map(|(k, v)| (k, strip_synthetic_fields(&v)))
-                .collect();
-            Ty::Record(FieldRow::from_fields(cleaned, tail))
-        }
-        Ty::Variant(row) => {
-            let (fields, tail) = row.flatten();
-            let cleaned: BTreeMap<String, Ty> = fields
-                .into_iter()
-                .map(|(k, v)| (k, strip_synthetic_fields(&v)))
-                .collect();
-            Ty::Variant(FieldRow::from_fields(cleaned, tail))
-        }
-        Ty::Function { arg, ret, effect } => Ty::Function {
-            arg: Box::new(strip_synthetic_fields(arg)),
-            ret: Box::new(strip_synthetic_fields(ret)),
-            effect: effect.clone(),
+pub(super) fn strip_synthetic_fields(root: &Ty) -> Ty {
+    enum StripWork<'a> {
+        Visit(&'a Ty),
+        BuildRecord {
+            keys: Vec<String>,
+            tail: Option<crate::common::RowVarId>,
         },
-        Ty::Tuple(xs) => Ty::Tuple(xs.iter().map(strip_synthetic_fields).collect()),
-        Ty::List(inner) => Ty::List(Box::new(strip_synthetic_fields(inner))),
-        Ty::Map(k, v) => Ty::Map(
-            Box::new(strip_synthetic_fields(k)),
-            Box::new(strip_synthetic_fields(v)),
-        ),
-        Ty::Set(inner) => Ty::Set(Box::new(strip_synthetic_fields(inner))),
-        Ty::Named(name, args) => Ty::Named(
-            name.clone(),
-            args.iter().map(strip_synthetic_fields).collect(),
-        ),
-        Ty::Union(xs) => Ty::Union(xs.iter().map(strip_synthetic_fields).collect()),
-        Ty::Intersection(xs) => Ty::Intersection(xs.iter().map(strip_synthetic_fields).collect()),
-        Ty::Neg(inner) => Ty::Neg(Box::new(strip_synthetic_fields(inner))),
-        Ty::EffectHandle { tag, arg, ret } => Ty::EffectHandle {
-            tag: tag.clone(),
-            arg: Box::new(strip_synthetic_fields(arg)),
-            ret: Box::new(strip_synthetic_fields(ret)),
+        BuildVariant {
+            keys: Vec<String>,
+            tail: Option<crate::common::RowVarId>,
         },
-        other => other.clone(),
+        BuildFunction(crate::common::EffectRow),
+        BuildTuple(usize),
+        BuildList,
+        BuildMap,
+        BuildSet,
+        BuildNamed(String, usize),
+        BuildUnion(usize),
+        BuildIntersection(usize),
+        BuildNeg,
+        BuildEffectHandle(crate::common::EffectTag),
     }
+
+    let mut work: Vec<StripWork<'_>> = vec![StripWork::Visit(root)];
+    let mut vals: Vec<Ty> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            StripWork::Visit(ty) => match ty {
+                Ty::Record(row) => {
+                    let mut cur = row;
+                    let mut pairs: Vec<(&str, &Ty)> = Vec::new();
+                    let tail = loop {
+                        match cur {
+                            FieldRow::Empty => break None,
+                            FieldRow::Var(rv) => break Some(*rv),
+                            FieldRow::Extend { label, ty, tail } => {
+                                if !is_synthetic_field_name(label) {
+                                    pairs.push((label.as_str(), ty));
+                                }
+                                cur = tail;
+                            }
+                        }
+                    };
+                    let keys: Vec<String> = pairs.iter().map(|(k, _)| (*k).to_string()).collect();
+                    work.push(StripWork::BuildRecord { keys, tail });
+                    for (_, v) in pairs.into_iter().rev() {
+                        work.push(StripWork::Visit(v));
+                    }
+                }
+                Ty::Variant(row) => {
+                    let mut cur = row;
+                    let mut pairs: Vec<(&str, &Ty)> = Vec::new();
+                    let tail = loop {
+                        match cur {
+                            FieldRow::Empty => break None,
+                            FieldRow::Var(rv) => break Some(*rv),
+                            FieldRow::Extend { label, ty, tail } => {
+                                pairs.push((label.as_str(), ty));
+                                cur = tail;
+                            }
+                        }
+                    };
+                    let keys: Vec<String> = pairs.iter().map(|(k, _)| (*k).to_string()).collect();
+                    work.push(StripWork::BuildVariant { keys, tail });
+                    for (_, v) in pairs.into_iter().rev() {
+                        work.push(StripWork::Visit(v));
+                    }
+                }
+                Ty::Function { arg, ret, effect } => {
+                    work.push(StripWork::BuildFunction(effect.clone()));
+                    work.push(StripWork::Visit(ret));
+                    work.push(StripWork::Visit(arg));
+                }
+                Ty::Tuple(xs) => {
+                    work.push(StripWork::BuildTuple(xs.len()));
+                    for x in xs.iter().rev() {
+                        work.push(StripWork::Visit(x));
+                    }
+                }
+                Ty::List(inner) => {
+                    work.push(StripWork::BuildList);
+                    work.push(StripWork::Visit(inner));
+                }
+                Ty::Map(k, v) => {
+                    work.push(StripWork::BuildMap);
+                    work.push(StripWork::Visit(v));
+                    work.push(StripWork::Visit(k));
+                }
+                Ty::Set(inner) => {
+                    work.push(StripWork::BuildSet);
+                    work.push(StripWork::Visit(inner));
+                }
+                Ty::Named(name, args) => {
+                    work.push(StripWork::BuildNamed(name.clone(), args.len()));
+                    for a in args.iter().rev() {
+                        work.push(StripWork::Visit(a));
+                    }
+                }
+                Ty::Union(xs) => {
+                    work.push(StripWork::BuildUnion(xs.len()));
+                    for x in xs.iter().rev() {
+                        work.push(StripWork::Visit(x));
+                    }
+                }
+                Ty::Intersection(xs) => {
+                    work.push(StripWork::BuildIntersection(xs.len()));
+                    for x in xs.iter().rev() {
+                        work.push(StripWork::Visit(x));
+                    }
+                }
+                Ty::Neg(inner) => {
+                    work.push(StripWork::BuildNeg);
+                    work.push(StripWork::Visit(inner));
+                }
+                Ty::EffectHandle { tag, arg, ret } => {
+                    work.push(StripWork::BuildEffectHandle(tag.clone()));
+                    work.push(StripWork::Visit(ret));
+                    work.push(StripWork::Visit(arg));
+                }
+                other => vals.push(other.clone()),
+            },
+            StripWork::BuildRecord { keys, tail } => {
+                let start = vals.len().saturating_sub(keys.len());
+                let field_vals = vals.drain(start..);
+                let mut cleaned = BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(field_vals) {
+                    cleaned.entry(k).or_insert(v);
+                }
+                vals.push(Ty::Record(FieldRow::from_fields(cleaned, tail)));
+            }
+            StripWork::BuildVariant { keys, tail } => {
+                let start = vals.len().saturating_sub(keys.len());
+                let field_vals = vals.drain(start..);
+                let mut cleaned = BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(field_vals) {
+                    cleaned.entry(k).or_insert(v);
+                }
+                vals.push(Ty::Variant(FieldRow::from_fields(cleaned, tail)));
+            }
+            StripWork::BuildFunction(effect) => {
+                let ret = vals.pop().unwrap_or(Ty::Unit);
+                let arg = vals.pop().unwrap_or(Ty::Unit);
+                vals.push(Ty::Function {
+                    arg: Box::new(arg),
+                    ret: Box::new(ret),
+                    effect,
+                });
+            }
+            StripWork::BuildTuple(n) => {
+                let start = vals.len().saturating_sub(n);
+                let xs: Vec<Ty> = vals.drain(start..).collect();
+                vals.push(Ty::Tuple(xs));
+            }
+            StripWork::BuildList => {
+                let inner = vals.pop().unwrap_or(Ty::Unit);
+                vals.push(Ty::List(Box::new(inner)));
+            }
+            StripWork::BuildMap => {
+                let v = vals.pop().unwrap_or(Ty::Unit);
+                let k = vals.pop().unwrap_or(Ty::Unit);
+                vals.push(Ty::Map(Box::new(k), Box::new(v)));
+            }
+            StripWork::BuildSet => {
+                let inner = vals.pop().unwrap_or(Ty::Unit);
+                vals.push(Ty::Set(Box::new(inner)));
+            }
+            StripWork::BuildNamed(name, n) => {
+                let start = vals.len().saturating_sub(n);
+                let args: Vec<Ty> = vals.drain(start..).collect();
+                vals.push(Ty::Named(name, args));
+            }
+            StripWork::BuildUnion(n) => {
+                let start = vals.len().saturating_sub(n);
+                let xs: Vec<Ty> = vals.drain(start..).collect();
+                vals.push(Ty::Union(xs));
+            }
+            StripWork::BuildIntersection(n) => {
+                let start = vals.len().saturating_sub(n);
+                let xs: Vec<Ty> = vals.drain(start..).collect();
+                vals.push(Ty::Intersection(xs));
+            }
+            StripWork::BuildNeg => {
+                let inner = vals.pop().unwrap_or(Ty::Unit);
+                vals.push(Ty::Neg(Box::new(inner)));
+            }
+            StripWork::BuildEffectHandle(tag) => {
+                let ret = vals.pop().unwrap_or(Ty::Unit);
+                let arg = vals.pop().unwrap_or(Ty::Unit);
+                vals.push(Ty::EffectHandle {
+                    tag,
+                    arg: Box::new(arg),
+                    ret: Box::new(ret),
+                });
+            }
+        }
+    }
+    vals.pop().unwrap_or_else(|| root.clone())
 }
 
 fn clean_user_scheme(scheme: &Scheme) -> Scheme {

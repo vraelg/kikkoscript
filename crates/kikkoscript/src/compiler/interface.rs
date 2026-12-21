@@ -113,6 +113,17 @@ impl ModuleId {
         ]);
         raw | (1u64 << 63)
     }
+
+    /// Formats this module identity as a lowercase 64-character hex string.
+    pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in &self.0 {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
 }
 
 /// Portable, [`SharedSymbol`]-free effect-row tail stored in [`PortableTypeExpr`].
@@ -126,6 +137,11 @@ pub enum PortableEffectTail {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortableEffectRow {
     pub tags: Vec<String>,
+    /// Defining-site resolved generative [`EffectTag`]s (preserving exact
+    /// generative `EffectTag::id` across module boundaries, local shadowing,
+    /// effect aliases, and separate compilation). When `None`, falls back to
+    /// resolving `tags` by name in lexical scope.
+    pub resolved_tags: Option<Vec<EffectTag>>,
     pub tail: PortableEffectTail,
 }
 
@@ -238,6 +254,7 @@ impl PortableTypeExpr {
         };
         PortableEffectRow {
             tags: row.tags.clone(),
+            resolved_tags: None,
             tail,
         }
     }
@@ -431,6 +448,10 @@ pub struct PortableImplDef {
     pub constraints: Vec<(String, Vec<usize>, ConstraintEffect)>,
     pub dict_field_name: String,
     pub origin: (ModuleId, String),
+    /// `true` when any method body in this `impl` executes a dynamic escape
+    /// operation (`raise`, `warn`, `k.restart`, `k.try-restart`, or a sink
+    /// call) so call sites propagate local-effect escape tracking (`R20-B-C1`).
+    pub has_escape_sink: bool,
 }
 
 /// Portable trait, impl, contract, and type export table for a compiled module.
@@ -460,6 +481,27 @@ pub struct PortableEffectExport {
 pub struct PortableModuleShape {
     pub exports: Vec<(String, Option<PortableModuleShape>)>,
     pub type_exports: BTreeSet<String>,
+    /// Canonical provenance key per hidden `__contract_*` / `__impl_*` export
+    /// field so repeated or diamond re-exports deduplicate in O(1).
+    pub internal_origins: BTreeMap<String, String>,
+}
+
+impl PortableModuleShape {
+    /// Qualifies unit-local origin tags (`"local:<id>"`) with `module_prefix`
+    /// recursively so separately compiled diamond dependents recognize shared
+    /// hidden `__contract_*` and `__impl_*` origins without amplification.
+    pub fn qualify_local_origins(&mut self, module_prefix: &str) {
+        for origin in self.internal_origins.values_mut() {
+            if let Some(suffix) = origin.strip_prefix("local:") {
+                *origin = format!("{}:{}", module_prefix, suffix);
+            }
+        }
+        for (_, sub) in &mut self.exports {
+            if let Some(s) = sub {
+                s.qualify_local_origins(module_prefix);
+            }
+        }
+    }
 }
 
 /// Complete, [`SharedSymbol`]-free static and macro interface produced by
@@ -487,11 +529,19 @@ pub struct ModuleInterface {
     pub(crate) free_homogeneous_rows: BTreeMap<RowVarId, Ty>,
     /// Lacks constraints for any unquantified module-shared free field row vars.
     pub(crate) free_lacks_rows: BTreeMap<RowVarId, BTreeSet<String>>,
+    /// Unquantified module-shared free type variables flowing into escape sinks (`R20-B-C1`).
+    pub(crate) free_escape_sink_ty_vars: BTreeSet<TyVarId>,
+    /// Unquantified module-shared free row variables flowing into escape sinks (`R20-B-C1`).
+    pub(crate) free_escape_sink_row_vars: BTreeSet<RowVarId>,
     /// Exported top-level / `@pub` types (opaque types already `sealed: true`
     /// when compiled as a file/`@pub` module).
     pub(crate) type_exports: BTreeMap<String, (PortableTypeDef, Vec<(String, String)>)>,
     /// Exported traits, method maps, contracts, and origin-tagged impls.
     pub(crate) trait_exports: PortableTraitExports,
+    /// Hidden runtime contract definitions (keyed by canonical `qualified_name`)
+    /// needed to check exported aliases, ADTs, or derived contracts whose
+    /// underlying contract type is private to this module or a private submodule.
+    pub(crate) internal_contract_defs: BTreeMap<String, PortableTypeDef>,
     /// Exported `effect` declarations with deterministic [`EffectTag`]s.
     pub(crate) effect_exports: BTreeMap<String, PortableEffectExport>,
     /// Exported structural `effect Alias = (...)` definitions.
@@ -519,8 +569,11 @@ impl ModuleInterface {
             free_record_constraints: BTreeMap::new(),
             free_homogeneous_rows: BTreeMap::new(),
             free_lacks_rows: BTreeMap::new(),
+            free_escape_sink_ty_vars: BTreeSet::new(),
+            free_escape_sink_row_vars: BTreeSet::new(),
             type_exports: BTreeMap::new(),
             trait_exports: PortableTraitExports::default(),
+            internal_contract_defs: BTreeMap::new(),
             effect_exports: BTreeMap::new(),
             effect_aliases: BTreeMap::new(),
             nested: BTreeMap::new(),
@@ -536,6 +589,7 @@ impl ModuleInterface {
         if !self.trait_exports.traits.is_empty()
             || !self.trait_exports.impls.is_empty()
             || !self.trait_exports.contracts.is_empty()
+            || !self.internal_contract_defs.is_empty()
             || self
                 .value_schemes
                 .values()

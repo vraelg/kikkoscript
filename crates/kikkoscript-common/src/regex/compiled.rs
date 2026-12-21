@@ -1065,8 +1065,12 @@ fn scan_node_side_effects(
         RxNode::Seq(items)
         | RxNode::AltOrdered(items)
         | RxNode::AltLongest(items)
-        | RxNode::ConjOrdered(items)
-        | RxNode::ConjLongest(items) => {
+        | RxNode::ConjOrdered {
+            branches: items, ..
+        }
+        | RxNode::ConjLongest {
+            branches: items, ..
+        } => {
             let mut m = false;
             let mut c = false;
             for n in items {
@@ -1327,7 +1331,7 @@ fn compute_node_first_set(
             }
             acc
         }
-        RxNode::ConjOrdered(branches) | RxNode::ConjLongest(branches) => {
+        RxNode::ConjOrdered { branches, .. } | RxNode::ConjLongest { branches, .. } => {
             if branches.is_empty() {
                 FirstInfo::from_set(FirstSet::empty_nullable())
             } else {
@@ -1622,8 +1626,8 @@ fn collect_alt_first_sets(
         }
         RxNode::Seq(xs)
         | RxNode::AltOrdered(xs)
-        | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => {
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
             for x in xs {
                 collect_alt_first_sets(
                     x,

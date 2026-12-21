@@ -13,6 +13,7 @@ use alloc::{
     collections::{BTreeMap, BTreeMap as HashMap, BTreeSet},
     format,
     string::{String, ToString},
+    sync::Arc,
     vec::Vec,
 };
 use core::fmt::{self, Display, Formatter};
@@ -146,7 +147,6 @@ impl EffectTag {
 }
 
 /// Rémy extensible row mapping field or variant-label names to types.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldRow {
     Empty,
     Var(RowVarId),
@@ -155,6 +155,99 @@ pub enum FieldRow {
         ty: Box<Ty>,
         tail: Box<FieldRow>,
     },
+}
+
+impl Drop for FieldRow {
+    fn drop(&mut self) {
+        let mut cur = match self {
+            FieldRow::Extend { tail, .. } => core::mem::replace(tail.as_mut(), FieldRow::Empty),
+            FieldRow::Empty | FieldRow::Var(_) => return,
+        };
+        while let FieldRow::Extend { tail, .. } = &mut cur {
+            let next = core::mem::replace(tail.as_mut(), FieldRow::Empty);
+            cur = next;
+        }
+    }
+}
+
+impl Clone for FieldRow {
+    fn clone(&self) -> Self {
+        let mut items: Vec<(&str, &Ty)> = Vec::new();
+        let mut cur = self;
+        let mut acc = loop {
+            match cur {
+                FieldRow::Empty => break FieldRow::Empty,
+                FieldRow::Var(id) => break FieldRow::Var(*id),
+                FieldRow::Extend { label, ty, tail } => {
+                    items.push((label.as_str(), ty.as_ref()));
+                    cur = tail;
+                }
+            }
+        };
+        for (label, ty) in items.into_iter().rev() {
+            acc = FieldRow::Extend {
+                label: label.to_string(),
+                ty: Box::new(ty.clone()),
+                tail: Box::new(acc),
+            };
+        }
+        acc
+    }
+}
+
+impl PartialEq for FieldRow {
+    fn eq(&self, other: &Self) -> bool {
+        let mut a = self;
+        let mut b = other;
+        loop {
+            match (a, b) {
+                (FieldRow::Empty, FieldRow::Empty) => return true,
+                (FieldRow::Var(x), FieldRow::Var(y)) => return x == y,
+                (
+                    FieldRow::Extend {
+                        label: la,
+                        ty: ta,
+                        tail: tail_a,
+                    },
+                    FieldRow::Extend {
+                        label: lb,
+                        ty: tb,
+                        tail: tail_b,
+                    },
+                ) => {
+                    if la != lb || ta != tb {
+                        return false;
+                    }
+                    a = tail_a;
+                    b = tail_b;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Eq for FieldRow {}
+
+impl fmt::Debug for FieldRow {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        let mut cur = self;
+        loop {
+            match cur {
+                FieldRow::Empty => break,
+                FieldRow::Var(id) => {
+                    list.entry(id);
+                    break;
+                }
+                FieldRow::Extend { label, ty, tail } => {
+                    list.entry(&(label, ty));
+                    cur = tail;
+                }
+            }
+        }
+        list.finish()
+    }
 }
 
 impl FieldRow {
@@ -193,7 +286,6 @@ impl FieldRow {
 }
 
 /// Koka-style extensible set-based effect row `<Eff1, Eff2 | e>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectRow {
     Empty,
     Var(RowVarId),
@@ -201,6 +293,96 @@ pub enum EffectRow {
         tag: EffectTag,
         tail: Box<EffectRow>,
     },
+}
+
+impl Drop for EffectRow {
+    fn drop(&mut self) {
+        let mut cur = match self {
+            EffectRow::Extend { tail, .. } => core::mem::replace(tail.as_mut(), EffectRow::Empty),
+            EffectRow::Empty | EffectRow::Var(_) => return,
+        };
+        while let EffectRow::Extend { tail, .. } = &mut cur {
+            let next = core::mem::replace(tail.as_mut(), EffectRow::Empty);
+            cur = next;
+        }
+    }
+}
+
+impl Clone for EffectRow {
+    fn clone(&self) -> Self {
+        let mut items: Vec<&EffectTag> = Vec::new();
+        let mut cur = self;
+        let mut acc = loop {
+            match cur {
+                EffectRow::Empty => break EffectRow::Empty,
+                EffectRow::Var(id) => break EffectRow::Var(*id),
+                EffectRow::Extend { tag, tail } => {
+                    items.push(tag);
+                    cur = tail;
+                }
+            }
+        };
+        for tag in items.into_iter().rev() {
+            acc = EffectRow::Extend {
+                tag: tag.clone(),
+                tail: Box::new(acc),
+            };
+        }
+        acc
+    }
+}
+
+impl PartialEq for EffectRow {
+    fn eq(&self, other: &Self) -> bool {
+        let mut a = self;
+        let mut b = other;
+        loop {
+            match (a, b) {
+                (EffectRow::Empty, EffectRow::Empty) => return true,
+                (EffectRow::Var(x), EffectRow::Var(y)) => return x == y,
+                (
+                    EffectRow::Extend {
+                        tag: ta,
+                        tail: tail_a,
+                    },
+                    EffectRow::Extend {
+                        tag: tb,
+                        tail: tail_b,
+                    },
+                ) => {
+                    if ta != tb {
+                        return false;
+                    }
+                    a = tail_a;
+                    b = tail_b;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+impl Eq for EffectRow {}
+
+impl fmt::Debug for EffectRow {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        let mut cur = self;
+        loop {
+            match cur {
+                EffectRow::Empty => break,
+                EffectRow::Var(id) => {
+                    list.entry(id);
+                    break;
+                }
+                EffectRow::Extend { tag, tail } => {
+                    list.entry(tag);
+                    cur = tail;
+                }
+            }
+        }
+        list.finish()
+    }
 }
 
 impl EffectRow {
@@ -246,8 +428,8 @@ impl EffectRow {
 pub enum SingletonTy {
     Bool(bool),
     Int(i64),
-    String(String),
-    Keyword(String),
+    String(Arc<str>),
+    Keyword(Arc<str>),
 }
 
 impl SingletonTy {
@@ -322,7 +504,132 @@ pub enum Ty {
 /// Maximum number of union arms created while distributing `&` over `|`,
 /// preventing exponential DNF blowup on pathological annotations.
 const MAX_SET_DISTRIBUTE_TERMS: usize = 64;
+/// Cumulative cloned-node budget shared across recursive `Ty::intersection`,
+/// `Ty::subtract`, `Ty::union`, and `Ty::neg` distribution steps.
+const MAX_SET_DISTRIBUTE_NODES: usize = 1024;
 const MAX_SET_OP_DEPTH: usize = 16;
+
+/// Counts string-weighted AST nodes inside `ty` iteratively up to `cap`,
+/// covering every `Ty` variant including `FieldRow::Extend` and
+/// `EffectRow::Extend` chains and charging `1 + s.len() / 64` on every
+/// string-bearing variant so huge literal singletons, nominal names, labels,
+/// and effect tags cannot bypass set-operation distribution budgets.
+pub fn ty_node_count_capped(ty: &Ty, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut stack: Vec<&Ty> = alloc::vec![ty];
+    let mut count: usize = 0;
+    while let Some(cur) = stack.pop() {
+        count = count.saturating_add(1);
+        if count >= cap {
+            return cap;
+        }
+        match cur {
+            Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                stack.push(inner);
+            }
+            Ty::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Ty::EffectHandle { tag, arg, ret } => {
+                count = count.saturating_add(tag.name.len() / 64);
+                if count >= cap {
+                    return cap;
+                }
+                stack.push(arg);
+                stack.push(ret);
+            }
+            Ty::Function { arg, ret, effect } => {
+                stack.push(arg);
+                stack.push(ret);
+                let mut er = effect;
+                while let EffectRow::Extend { tag, tail } = er {
+                    count = count.saturating_add(1usize.saturating_add(tag.name.len() / 64));
+                    if count.saturating_add(stack.len()) >= cap {
+                        return cap;
+                    }
+                    er = tail;
+                }
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                if count.saturating_add(stack.len()).saturating_add(xs.len()) >= cap {
+                    return cap;
+                }
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            Ty::Named(name, xs) => {
+                count = count.saturating_add(name.len() / 64);
+                if count.saturating_add(stack.len()).saturating_add(xs.len()) >= cap {
+                    return cap;
+                }
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut r = row;
+                while let FieldRow::Extend {
+                    label,
+                    ty: fty,
+                    tail,
+                } = r
+                {
+                    count = count.saturating_add(1usize.saturating_add(label.len() / 64));
+                    if count.saturating_add(stack.len()) >= cap {
+                        return cap;
+                    }
+                    stack.push(fty);
+                    r = tail;
+                }
+            }
+            Ty::Singleton(SingletonTy::String(s) | SingletonTy::Keyword(s)) => {
+                count = count.saturating_add(s.len() / 64);
+                if count >= cap {
+                    return cap;
+                }
+            }
+            Ty::Skolem(_, name) => {
+                count = count.saturating_add(name.len() / 64);
+                if count >= cap {
+                    return cap;
+                }
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(SingletonTy::Bool(_) | SingletonTy::Int(_))
+            | Ty::Var(_) => {}
+        }
+    }
+    count
+}
+
+fn slice_node_count_capped(items: &[Ty], cap: usize) -> usize {
+    let mut total: usize = 0;
+    for item in items {
+        let rem = cap.saturating_sub(total);
+        if rem == 0 {
+            return cap;
+        }
+        total = total.saturating_add(ty_node_count_capped(item, rem));
+        if total >= cap {
+            return cap;
+        }
+    }
+    total
+}
 
 impl Ty {
     pub fn singleton_bool(b: bool) -> Ty {
@@ -333,22 +640,33 @@ impl Ty {
         Ty::Singleton(SingletonTy::Int(n))
     }
 
-    pub fn singleton_str(s: impl Into<String>) -> Ty {
+    pub fn singleton_str(s: impl Into<Arc<str>>) -> Ty {
         Ty::Singleton(SingletonTy::String(s.into()))
     }
 
-    pub fn singleton_keyword(k: impl Into<String>) -> Ty {
+    pub fn singleton_keyword(k: impl Into<Arc<str>>) -> Ty {
         Ty::Singleton(SingletonTy::Keyword(k.into()))
     }
 
     /// Constructs a canonical set-theoretic negation `not inner`.
     #[allow(clippy::should_implement_trait)]
     pub fn neg(inner: Ty) -> Ty {
+        let mut budget = MAX_SET_DISTRIBUTE_NODES;
+        Self::neg_depth(inner, 0, &mut budget)
+    }
+
+    fn neg_depth(inner: Ty, depth: usize, budget: &mut usize) -> Ty {
+        if depth >= MAX_SET_OP_DEPTH {
+            return Ty::Neg(Box::new(inner));
+        }
         match inner {
             Ty::Neg(x) => *x,
             Ty::Union(items) => {
-                let negated: Vec<Ty> = items.into_iter().map(Ty::neg).collect();
-                Ty::intersection(negated)
+                let negated: Vec<Ty> = items
+                    .into_iter()
+                    .map(|item| Self::neg_depth(item, depth + 1, budget))
+                    .collect();
+                Self::intersection_depth(negated, depth + 1, budget)
             }
             other => Ty::Neg(Box::new(other)),
         }
@@ -359,6 +677,11 @@ impl Ty {
     /// Drops `Never`, collapses `True | False` to `Bool`, absorbs singletons
     /// into their base type, and simplifies `X | (Base & not X)` back to `Base`.
     pub fn union(members: Vec<Ty>) -> Ty {
+        let mut budget = MAX_SET_DISTRIBUTE_NODES;
+        Self::union_depth(members, 0, &mut budget)
+    }
+
+    fn union_depth(members: Vec<Ty>, depth: usize, budget: &mut usize) -> Ty {
         let mut flat = Vec::new();
         fn push_flat(t: Ty, out: &mut Vec<Ty>) {
             match t {
@@ -368,16 +691,14 @@ impl Ty {
                         push_flat(item, out);
                     }
                 }
-                other => {
-                    if !out.contains(&other) {
-                        out.push(other);
-                    }
-                }
+                other => out.push(other),
             }
         }
         for m in members {
             push_flat(m, &mut flat);
         }
+        flat.sort_by(ty_canonical_cmp);
+        flat.dedup_by(|a, b| ty_canonical_cmp(a, b) == core::cmp::Ordering::Equal);
 
         // Simplify `X | (Base & not X & rest)` -> `Base & rest` when `X` is a singleton
         // (e.g. `"a" | (String & not "a")` -> `String`, `0 | (Int & not 0)` -> `Int`).
@@ -386,64 +707,120 @@ impl Ty {
         while changed && rounds < 16 {
             changed = false;
             rounds += 1;
-            let singletons: Vec<SingletonTy> = flat
-                .iter()
-                .filter_map(|t| match t {
-                    Ty::Singleton(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            for s in &singletons {
-                let neg_s = Ty::Neg(Box::new(Ty::Singleton(s.clone())));
-                let base = s.base_ty();
-                for slot in &mut flat {
-                    if let Ty::Intersection(parts) = slot {
-                        if parts.contains(&base) && parts.contains(&neg_s) {
-                            let reduced: Vec<Ty> =
-                                parts.iter().filter(|p| *p != &neg_s).cloned().collect();
-                            *slot = Ty::intersection(reduced);
-                            changed = true;
+            let has_intersections = flat.iter().any(|t| matches!(t, Ty::Intersection(_)));
+            if has_intersections {
+                // Collect sorted singleton set once per round so each intersection
+                // arm tests membership in O(log N) instead of O(|singletons| * |flat|).
+                let mut singletons: Vec<SingletonTy> = flat
+                    .iter()
+                    .filter_map(|t| match t {
+                        Ty::Singleton(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !singletons.is_empty() {
+                    singletons.sort();
+                    singletons.dedup();
+                    for slot in &mut flat {
+                        if let Ty::Intersection(parts) = slot {
+                            // Single O(P) scan for base-type presence eliminates both
+                            // O(P^2) `parts.contains` and `matched_neg.contains` (`R19-A-M1`).
+                            let mut p_has_bool = false;
+                            let mut p_has_int = false;
+                            let mut p_has_str = false;
+                            let mut p_has_kw = false;
+                            for part in parts.iter() {
+                                match part {
+                                    Ty::Bool => p_has_bool = true,
+                                    Ty::Int => p_has_int = true,
+                                    Ty::String => p_has_str = true,
+                                    Ty::Keyword => p_has_kw = true,
+                                    _ => {}
+                                }
+                            }
+                            if p_has_bool || p_has_int || p_has_str || p_has_kw {
+                                let before = parts.len();
+                                parts.retain(|p| match p {
+                                    Ty::Neg(inner) => match &**inner {
+                                        Ty::Singleton(s) => {
+                                            let base_present = match s {
+                                                SingletonTy::Bool(_) => p_has_bool,
+                                                SingletonTy::Int(_) => p_has_int,
+                                                SingletonTy::String(_) => p_has_str,
+                                                SingletonTy::Keyword(_) => p_has_kw,
+                                            };
+                                            !(base_present && singletons.binary_search(s).is_ok())
+                                        }
+                                        _ => true,
+                                    },
+                                    _ => true,
+                                });
+                                if parts.len() != before {
+                                    let reduced = core::mem::take(parts);
+                                    *slot = Self::intersection_depth(
+                                        reduced,
+                                        depth.saturating_add(1),
+                                        budget,
+                                    );
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
             }
+            // Single O(N) pass for base-type and Boolean-singleton presence.
+            let mut has_true = false;
+            let mut has_false = false;
+            let mut has_bool = false;
+            let mut has_int = false;
+            let mut has_str = false;
+            let mut has_kw = false;
+            for t in &flat {
+                match t {
+                    Ty::Singleton(SingletonTy::Bool(true)) => has_true = true,
+                    Ty::Singleton(SingletonTy::Bool(false)) => has_false = true,
+                    Ty::Bool => has_bool = true,
+                    Ty::Int => has_int = true,
+                    Ty::String => has_str = true,
+                    Ty::Keyword => has_kw = true,
+                    _ => {}
+                }
+            }
             // Collapse `True | False` -> `Bool`.
-            let has_true = flat.contains(&Ty::singleton_bool(true));
-            let has_false = flat.contains(&Ty::singleton_bool(false));
             if has_true && has_false {
                 flat.retain(|t| !matches!(t, Ty::Singleton(SingletonTy::Bool(_))));
-                if !flat.contains(&Ty::Bool) {
+                if !has_bool {
                     flat.push(Ty::Bool);
+                    has_bool = true;
                 }
                 changed = true;
             }
             // Absorb singletons and cofinite subsets covered by their base type.
-            let has_bool = flat.contains(&Ty::Bool);
-            let has_int = flat.contains(&Ty::Int);
-            let has_str = flat.contains(&Ty::String);
-            let has_kw = flat.contains(&Ty::Keyword);
-            let before = flat.len();
-            flat.retain(|t| match t {
-                Ty::Never => false,
-                Ty::Singleton(SingletonTy::Bool(_)) => !has_bool,
-                Ty::Singleton(SingletonTy::Int(_)) => !has_int,
-                Ty::Singleton(SingletonTy::String(_)) => !has_str,
-                Ty::Singleton(SingletonTy::Keyword(_)) => !has_kw,
-                Ty::Intersection(parts) => {
-                    !(has_bool && parts.contains(&Ty::Bool)
-                        || has_int && parts.contains(&Ty::Int)
-                        || has_str && parts.contains(&Ty::String)
-                        || has_kw && parts.contains(&Ty::Keyword))
+            if has_bool || has_int || has_str || has_kw || flat.iter().any(|t| matches!(t, Ty::Never)) {
+                let before = flat.len();
+                flat.retain(|t| match t {
+                    Ty::Never => false,
+                    Ty::Singleton(SingletonTy::Bool(_)) => !has_bool,
+                    Ty::Singleton(SingletonTy::Int(_)) => !has_int,
+                    Ty::Singleton(SingletonTy::String(_)) => !has_str,
+                    Ty::Singleton(SingletonTy::Keyword(_)) => !has_kw,
+                    Ty::Intersection(parts) => {
+                        !(has_bool && parts.contains(&Ty::Bool)
+                            || has_int && parts.contains(&Ty::Int)
+                            || has_str && parts.contains(&Ty::String)
+                            || has_kw && parts.contains(&Ty::Keyword))
+                    }
+                    _ => true,
+                });
+                if flat.len() != before {
+                    changed = true;
                 }
-                _ => true,
-            });
-            if flat.len() != before {
-                changed = true;
             }
         }
 
         flat.sort_by(ty_canonical_cmp);
-        flat.dedup();
+        flat.dedup_by(|a, b| ty_canonical_cmp(a, b) == core::cmp::Ordering::Equal);
         if flat.is_empty() {
             Ty::Never
         } else if flat.len() == 1 {
@@ -453,17 +830,42 @@ impl Ty {
         }
     }
 
+    /// Deduplicates `items` in `O(N log N)` while preserving first-seen
+    /// declaration order (required for Castagna function intersection arm order).
+    fn dedup_preserve_order(items: &mut Vec<Ty>) {
+        if items.len() <= 1 {
+            return;
+        }
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| ty_canonical_cmp(&items[a], &items[b]).then_with(|| a.cmp(&b)));
+        let mut keep = alloc::vec![true; items.len()];
+        for w in order.windows(2) {
+            if ty_canonical_cmp(&items[w[0]], &items[w[1]]) == core::cmp::Ordering::Equal {
+                keep[w[1]] = false;
+            }
+        }
+        let mut idx = 0usize;
+        items.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
+
     /// Constructs a canonical set-theoretic intersection `A & B & ...`.
     /// Simplifies disjoint base/singleton types to `Never`, absorbs redundant
     /// supertypes (`"a" & String -> "a"`), reduces `Bool & not True -> False`,
     /// and preserves declaration order for function intersection arms so
     /// diagnostics match source order.
     pub fn intersection(members: Vec<Ty>) -> Ty {
-        let mut budget = MAX_SET_DISTRIBUTE_TERMS * 4;
+        let mut budget = MAX_SET_DISTRIBUTE_NODES;
         Self::intersection_depth(members, 0, &mut budget)
     }
 
     fn intersection_depth(members: Vec<Ty>, depth: usize, budget: &mut usize) -> Ty {
+        const MAX_PAIRWISE_INTER_TERMS: usize = 128;
+        const MAX_NEG_POS_PRODUCT: usize = 4_096;
+
         let mut flat = Vec::new();
         fn push_flat(t: Ty, out: &mut Vec<Ty>) {
             match t {
@@ -472,11 +874,7 @@ impl Ty {
                         push_flat(item, out);
                     }
                 }
-                other => {
-                    if !out.contains(&other) {
-                        out.push(other);
-                    }
-                }
+                other => out.push(other),
             }
         }
         for m in members {
@@ -488,15 +886,20 @@ impl Ty {
         if flat.iter().any(|t| matches!(t, Ty::Never)) {
             return Ty::Never;
         }
+        Self::dedup_preserve_order(&mut flat);
 
-        // Bounded distributivity over unions: `(A | B) & C` -> `(A & C) | (B & C)`,
-        // capped cumulatively across recursion to stop exponential DNF blowup.
-        if depth < MAX_SET_OP_DEPTH {
+        // Node-weighted bounded distributivity over unions:
+        // `(A | B) & C` -> `(A & C) | (B & C)`, debiting the cloned AST node
+        // count of `flat` across every union arm before cloning `flat`.
+        if depth < MAX_SET_OP_DEPTH && *budget > 0 {
             if let Some(u_idx) = flat.iter().position(|t| matches!(t, Ty::Union(_))) {
                 let union_ty = flat.remove(u_idx);
                 if let Ty::Union(u_members) = union_ty {
-                    if u_members.len() <= MAX_SET_DISTRIBUTE_TERMS && u_members.len() <= *budget {
-                        *budget -= u_members.len();
+                    let cap = budget.saturating_add(1);
+                    let flat_nodes = slice_node_count_capped(&flat, cap).max(1);
+                    let clone_cost = flat_nodes.saturating_mul(u_members.len());
+                    if u_members.len() <= MAX_SET_DISTRIBUTE_TERMS && clone_cost <= *budget {
+                        *budget -= clone_cost;
                         let distributed: Vec<Ty> = u_members
                             .into_iter()
                             .map(|branch| {
@@ -506,7 +909,7 @@ impl Ty {
                                 Self::intersection_depth(next, depth + 1, budget)
                             })
                             .collect();
-                        return Ty::union(distributed);
+                        return Self::union_depth(distributed, depth + 1, budget);
                     } else {
                         flat.insert(u_idx, Ty::Union(u_members));
                     }
@@ -518,18 +921,13 @@ impl Ty {
         let mut negatives: Vec<Ty> = Vec::new();
         for item in flat {
             match item {
-                Ty::Neg(inner) => {
-                    if !negatives.contains(&inner) {
-                        negatives.push(*inner);
-                    }
-                }
-                other => {
-                    if !positives.contains(&other) {
-                        positives.push(other);
-                    }
-                }
+                Ty::Neg(inner) => negatives.push(*inner),
+                other => positives.push(other),
             }
         }
+        Self::dedup_preserve_order(&mut positives);
+        negatives.sort_by(ty_canonical_cmp);
+        negatives.dedup_by(|a, b| ty_canonical_cmp(a, b) == core::cmp::Ordering::Equal);
 
         // Any tuple containing an uninhabited slot (`Never`) is uninhabited.
         if positives
@@ -574,66 +972,130 @@ impl Ty {
             positives = other_positives;
         }
 
-        // Pairwise check among positives for disjointness and singleton absorption.
-        for i in 0..positives.len() {
-            for j in (i + 1)..positives.len() {
-                if concrete_types_disjoint(&positives[i], &positives[j]) {
+        // Pairwise check among positives for disjointness (bounded to avoid O(P^2)
+        // on huge intersections; for oversized intersections run a fast O(P)
+        // check against the first positive, which is conservatively sound).
+        if positives.len() <= MAX_PAIRWISE_INTER_TERMS {
+            for i in 0..positives.len() {
+                for j in (i + 1)..positives.len() {
+                    if concrete_types_disjoint(&positives[i], &positives[j]) {
+                        return Ty::Never;
+                    }
+                }
+            }
+        } else if let Some(first) = positives.first() {
+            for other in &positives[1..] {
+                if concrete_types_disjoint(first, other) {
                     return Ty::Never;
                 }
             }
         }
         // Drop redundant wider base types when a tighter singleton is present
         // (e.g. `String & "a"` -> `"a"`).
-        let pos_snapshot = positives.clone();
-        positives.retain(|p| {
-            !pos_snapshot
-                .iter()
-                .any(|other| other != p && concrete_strict_subtype(other, p))
-        });
+        let mut has_bool_s = false;
+        let mut has_int_s = false;
+        let mut has_str_s = false;
+        let mut has_kw_s = false;
+        let mut has_bool_base = false;
+        for p in &positives {
+            match p {
+                Ty::Singleton(SingletonTy::Bool(_)) => has_bool_s = true,
+                Ty::Singleton(SingletonTy::Int(_)) => has_int_s = true,
+                Ty::Singleton(SingletonTy::String(_)) => has_str_s = true,
+                Ty::Singleton(SingletonTy::Keyword(_)) => has_kw_s = true,
+                Ty::Bool => has_bool_base = true,
+                _ => {}
+            }
+        }
+        if has_bool_s || has_int_s || has_str_s || has_kw_s {
+            positives.retain(|p| match p {
+                Ty::Bool => !has_bool_s,
+                Ty::Int => !has_int_s,
+                Ty::String => !has_str_s,
+                Ty::Keyword => !has_kw_s,
+                _ => true,
+            });
+            if has_bool_s {
+                has_bool_base = false;
+            }
+        }
 
         // Finite-domain Boolean complement reduction:
         // `Bool & not True` -> `False`, `Bool & not False` -> `True`.
-        if positives.contains(&Ty::Bool) {
-            let neg_true = negatives.contains(&Ty::singleton_bool(true));
-            let neg_false = negatives.contains(&Ty::singleton_bool(false));
+        let mut bool_reduced = false;
+        if has_bool_base && !negatives.is_empty() {
+            let neg_true = negatives
+                .binary_search_by(|n| ty_canonical_cmp(n, &Ty::singleton_bool(true)))
+                .is_ok();
+            let neg_false = negatives
+                .binary_search_by(|n| ty_canonical_cmp(n, &Ty::singleton_bool(false)))
+                .is_ok();
             if neg_true && neg_false {
                 return Ty::Never;
             } else if neg_true {
                 positives.retain(|p| *p != Ty::Bool);
                 positives.push(Ty::singleton_bool(false));
                 negatives.retain(|n| *n != Ty::singleton_bool(true));
+                bool_reduced = true;
             } else if neg_false {
                 positives.retain(|p| *p != Ty::Bool);
                 positives.push(Ty::singleton_bool(true));
                 negatives.retain(|n| *n != Ty::singleton_bool(false));
+                bool_reduced = true;
             }
         }
 
-        // Re-check positives after Bool reduction.
-        for i in 0..positives.len() {
-            for j in (i + 1)..positives.len() {
-                if concrete_types_disjoint(&positives[i], &positives[j]) {
-                    return Ty::Never;
+        // Re-check positives after Bool reduction (bounded to avoid O(P^2)).
+        if bool_reduced {
+            if positives.len() <= MAX_PAIRWISE_INTER_TERMS {
+                for i in 0..positives.len() {
+                    for j in (i + 1)..positives.len() {
+                        if concrete_types_disjoint(&positives[i], &positives[j]) {
+                            return Ty::Never;
+                        }
+                    }
+                }
+            } else if let Some(last) = positives.last() {
+                for other in &positives[..positives.len() - 1] {
+                    if concrete_types_disjoint(other, last) {
+                        return Ty::Never;
+                    }
                 }
             }
         }
 
-        // Simplify negatives against positives.
+        // Simplify negatives against positives (negatives is already deduplicated).
         let mut kept_negatives = Vec::new();
-        for n in negatives {
-            // If any positive is guaranteed inside `n`, `p & not n` is empty.
-            if positives
-                .iter()
-                .any(|p| p == &n || concrete_strict_subtype(p, &n))
-            {
-                return Ty::Never;
-            }
-            // If some positive is already disjoint from `n`, `not n` is redundant.
-            if positives.iter().any(|p| concrete_types_disjoint(p, &n)) {
-                continue;
-            }
-            if !kept_negatives.contains(&n) {
-                kept_negatives.push(n);
+        if !negatives.is_empty() {
+            if positives.len().saturating_mul(negatives.len()) <= MAX_NEG_POS_PRODUCT {
+                for n in negatives {
+                    // If any positive is guaranteed inside `n`, `p & not n` is empty.
+                    if positives.iter().any(|p| {
+                        ty_canonical_cmp(p, &n) == core::cmp::Ordering::Equal
+                            || concrete_strict_subtype(p, &n)
+                    }) {
+                        return Ty::Never;
+                    }
+                    // If some positive is already disjoint from `n`, `not n` is redundant.
+                    if positives.iter().any(|p| concrete_types_disjoint(p, &n)) {
+                        continue;
+                    }
+                    kept_negatives.push(n);
+                }
+            } else {
+                // Linearithmic exact-match contradiction check; skip quadratic
+                // pairwise disjointness simplification (conservatively sound).
+                let mut sorted_pos: Vec<&Ty> = positives.iter().collect();
+                sorted_pos.sort_by(|a, b| ty_canonical_cmp(a, b));
+                for n in negatives {
+                    if sorted_pos
+                        .binary_search_by(|p| ty_canonical_cmp(p, &n))
+                        .is_ok()
+                    {
+                        return Ty::Never;
+                    }
+                    kept_negatives.push(n);
+                }
             }
         }
 
@@ -643,7 +1105,9 @@ impl Ty {
             kept_negatives.is_empty() && positives.iter().all(|p| matches!(p, Ty::Function { .. }));
         if !all_fns {
             positives.sort_by(ty_canonical_cmp);
+            positives.dedup_by(|a, b| ty_canonical_cmp(a, b) == core::cmp::Ordering::Equal);
             kept_negatives.sort_by(ty_canonical_cmp);
+            kept_negatives.dedup_by(|a, b| ty_canonical_cmp(a, b) == core::cmp::Ordering::Equal);
         }
 
         let mut result = positives;
@@ -660,14 +1124,24 @@ impl Ty {
     }
 
     /// Computes set-theoretic type difference `a \ b` (`a & not b`) with
-    /// De Morgan expansion and bounded recursion depth and cumulative term budget.
+    /// De Morgan expansion, bounded recursion depth, and a cumulative
+    /// cloned-node budget.
     pub fn subtract(a: &Ty, b: &Ty) -> Ty {
-        let mut budget = MAX_SET_DISTRIBUTE_TERMS * 4;
+        let mut budget = MAX_SET_DISTRIBUTE_NODES;
         Self::subtract_depth(a, b, 0, &mut budget)
     }
 
+    fn subtract_fallback(a: &Ty, b: &Ty, depth: usize) -> Ty {
+        let mut zero_budget = 0usize;
+        Self::intersection_depth(
+            alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
+            depth,
+            &mut zero_budget,
+        )
+    }
+
     fn subtract_depth(a: &Ty, b: &Ty, depth: usize, budget: &mut usize) -> Ty {
-        if matches!(a, Ty::Never) || a == b {
+        if matches!(a, Ty::Never) || ty_canonical_cmp(a, b) == core::cmp::Ordering::Equal {
             return Ty::Never;
         }
         if matches!(b, Ty::Never) {
@@ -680,24 +1154,44 @@ impl Ty {
             return a.clone();
         }
         if depth >= MAX_SET_OP_DEPTH || *budget == 0 {
-            return Ty::intersection_depth(
-                alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
-                depth,
-                budget,
-            );
+            return Self::subtract_fallback(a, b, depth);
         }
         *budget = budget.saturating_sub(1);
         match (a, b) {
             (Ty::Union(ms), _) => {
+                let cap = budget.saturating_add(1);
+                let b_nodes = ty_node_count_capped(b, cap).max(1);
+                let clone_cost = b_nodes.saturating_mul(ms.len());
+                if ms.len() > MAX_SET_DISTRIBUTE_TERMS || clone_cost > *budget {
+                    return Self::subtract_fallback(a, b, depth);
+                }
+                *budget -= clone_cost;
                 let parts: Vec<Ty> = ms
                     .iter()
                     .map(|m| Self::subtract_depth(m, b, depth + 1, budget))
                     .collect();
-                Ty::union(parts)
+                Self::union_depth(parts, depth + 1, budget)
             }
             (_, Ty::Union(ms)) => {
+                let cap = budget.saturating_add(1);
+                let a_nodes = ty_node_count_capped(a, cap).max(1);
+                if ms.len() > MAX_SET_DISTRIBUTE_TERMS
+                    || a_nodes.saturating_mul(ms.len()) > *budget
+                {
+                    return Self::subtract_fallback(a, b, depth);
+                }
                 let mut cur = a.clone();
-                for m in ms {
+                for (idx, m) in ms.iter().enumerate() {
+                    let cur_nodes = ty_node_count_capped(&cur, budget.saturating_add(1)).max(1);
+                    if cur_nodes > *budget {
+                        let rest = if idx + 1 == ms.len() {
+                            m.clone()
+                        } else {
+                            Ty::Union(ms[idx..].to_vec())
+                        };
+                        return Self::subtract_fallback(&cur, &rest, depth);
+                    }
+                    *budget -= cur_nodes;
                     cur = Self::subtract_depth(&cur, m, depth + 1, budget);
                     if matches!(cur, Ty::Never) {
                         return Ty::Never;
@@ -707,11 +1201,18 @@ impl Ty {
             }
             (_, Ty::Intersection(ms)) => {
                 // `A \ (B1 & B2) == (A \ B1) | (A \ B2)`.
+                let cap = budget.saturating_add(1);
+                let a_nodes = ty_node_count_capped(a, cap).max(1);
+                let clone_cost = a_nodes.saturating_mul(ms.len());
+                if ms.len() > MAX_SET_DISTRIBUTE_TERMS || clone_cost > *budget {
+                    return Self::subtract_fallback(a, b, depth);
+                }
+                *budget -= clone_cost;
                 let parts: Vec<Ty> = ms
                     .iter()
                     .map(|m| Self::subtract_depth(a, m, depth + 1, budget))
                     .collect();
-                Ty::union(parts)
+                Self::union_depth(parts, depth + 1, budget)
             }
             (_, Ty::Neg(inner)) => {
                 // `A \ (not X) == A & X`.
@@ -720,11 +1221,27 @@ impl Ty {
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
                 // Exact Cartesian product difference for arbitrary-arity tuples:
                 // `(A0, ..., Ak-1) \ (B0, ..., Bk-1) = U_i (A0&B0, ..., Ai\Bi, ..., Ak-1)`.
+                let cap = budget.saturating_add(1);
+                let xs_nodes = slice_node_count_capped(xs, cap);
+                let ys_nodes = slice_node_count_capped(ys, cap.saturating_sub(xs_nodes));
+                let clone_cost = xs_nodes.saturating_add(ys_nodes).max(1).saturating_mul(xs.len());
+                if xs.len() > MAX_SET_DISTRIBUTE_TERMS || clone_cost > *budget {
+                    return Self::subtract_fallback(a, b, depth);
+                }
+                *budget -= clone_cost;
                 let mut slices: Vec<Ty> = Vec::new();
                 let mut prefix: Vec<Ty> = Vec::with_capacity(xs.len());
                 for i in 0..xs.len() {
                     let diff_i = Self::subtract_depth(&xs[i], &ys[i], depth + 1, budget);
                     if !matches!(diff_i, Ty::Never) {
+                        if !prefix.is_empty() {
+                            let p_nodes =
+                                slice_node_count_capped(&prefix, budget.saturating_add(1));
+                            if p_nodes > *budget {
+                                return Self::subtract_fallback(a, b, depth);
+                            }
+                            *budget -= p_nodes;
+                        }
                         let mut tuple_slots = Vec::with_capacity(xs.len());
                         tuple_slots.extend(prefix.iter().cloned());
                         tuple_slots.push(diff_i);
@@ -743,7 +1260,7 @@ impl Ty {
                     }
                     prefix.push(inter_i);
                 }
-                Ty::union(slices)
+                Self::union_depth(slices, depth + 1, budget)
             }
             _ => Self::intersection_depth(
                 alloc::vec![a.clone(), Ty::Neg(Box::new(b.clone()))],
@@ -1124,6 +1641,15 @@ pub struct Scheme {
     /// dictionary parameters (e.g. `Describe a => a -> String` or
     /// `Render a can e => a -> String can e`).
     pub trait_bounds: Vec<TraitBound>,
+    /// Quantified `TyVarId`s whose values flow into a dynamically-typed escape
+    /// sink (`raise`, `warn`, `k.restart`, `k.try-restart`, or an effectful
+    /// trait method) so instantiation preserves escape tracking across
+    /// compilation units, pre-compiled prelude/stdlib snapshots, and REPL
+    /// turns (`R20-B-C1`).
+    pub escape_sink_ty_vars: Vec<TyVarId>,
+    /// Quantified `RowVarId`s (effect or field rows) whose contents flow into
+    /// a dynamically-typed escape sink (`R20-B-C1`).
+    pub escape_sink_row_vars: Vec<RowVarId>,
     pub ty: Ty,
 }
 
@@ -1136,6 +1662,8 @@ impl Scheme {
             lacks_rows: Vec::new(),
             record_constraints: Vec::new(),
             trait_bounds: Vec::new(),
+            escape_sink_ty_vars: Vec::new(),
+            escape_sink_row_vars: Vec::new(),
             ty,
         }
     }
@@ -1890,5 +2418,486 @@ mod tests {
         // Non-callable types remain provably disjoint from `Ty::Function`.
         assert!(concrete_types_disjoint(&fn_ty, &Ty::Int));
         assert!(concrete_types_disjoint(&fn_ty, &Ty::String));
+    }
+
+    #[test]
+    fn r5_c1_node_weighted_distribution_budget() {
+        // Verify `ty_node_count_capped` across composite variants and row chains.
+        let rec = Ty::Record(FieldRow::from_fields(
+            {
+                let mut m = BTreeMap::new();
+                m.insert("a".to_string(), Ty::Int);
+                m.insert("b".to_string(), Ty::List(Box::new(Ty::String)));
+                m
+            },
+            None,
+        ));
+        let eff = EffectRow::from_tags(
+            {
+                let mut s = BTreeSet::new();
+                s.insert(EffectTag::user(100, "Ask"));
+                s.insert(EffectTag::user(101, "Log"));
+                s
+            },
+            None,
+        );
+        let fun = Ty::Function {
+            arg: Box::new(rec),
+            ret: Box::new(Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Set(Box::new(Ty::Bool))))),
+            effect: eff,
+        };
+        assert_eq!(ty_node_count_capped(&fun, 0), 0);
+        assert_eq!(ty_node_count_capped(&fun, 5), 5);
+        let full = ty_node_count_capped(&fun, 1024);
+        assert!(full > 8 && full < 32, "unexpected full node count: {}", full);
+
+        // 3 nested 7-pair union-intersection layers must stay bounded under
+        // `MAX_SET_DISTRIBUTE_NODES` without exponential cloning.
+        let make_pairs = |base_idx: usize| -> Vec<Ty> {
+            (0..7)
+                .map(|k| {
+                    Ty::Union(alloc::vec![
+                        Ty::Var(TyVarId(base_idx + k * 2)),
+                        Ty::Var(TyVarId(base_idx + k * 2 + 1)),
+                    ])
+                })
+                .collect()
+        };
+        let mut lvl1_args = alloc::vec![Ty::List(Box::new(Ty::Int))];
+        lvl1_args.extend(make_pairs(0));
+        let lvl1 = Ty::intersection(lvl1_args);
+        let lvl1_nodes = ty_node_count_capped(&lvl1, 10_000);
+        assert!(
+            lvl1_nodes <= MAX_SET_DISTRIBUTE_NODES * 4,
+            "lvl1 exceeded bounded node budget: {}",
+            lvl1_nodes
+        );
+
+        let mut lvl2_args = alloc::vec![Ty::List(Box::new(lvl1))];
+        lvl2_args.extend(make_pairs(20));
+        let lvl2 = Ty::intersection(lvl2_args);
+        let lvl2_nodes = ty_node_count_capped(&lvl2, 10_000);
+        assert!(
+            lvl2_nodes <= MAX_SET_DISTRIBUTE_NODES * 6,
+            "lvl2 exceeded bounded node budget: {}",
+            lvl2_nodes
+        );
+
+        let mut lvl3_args = alloc::vec![Ty::List(Box::new(lvl2))];
+        lvl3_args.extend(make_pairs(40));
+        let lvl3 = Ty::intersection(lvl3_args);
+        let lvl3_nodes = ty_node_count_capped(&lvl3, 20_000);
+        assert!(
+            lvl3_nodes <= MAX_SET_DISTRIBUTE_NODES * 8,
+            "lvl3 exceeded bounded node budget: {}",
+            lvl3_nodes
+        );
+
+        // `Ty::subtract` across large `(_, Ty::Intersection)` and `(Ty::Tuple, Ty::Tuple)`
+        // must also respect the cumulative node budget.
+        let big_inter = Ty::Intersection(
+            (0..16)
+                .map(|i| Ty::Named(format!("N{}", i), Vec::new()))
+                .collect(),
+        );
+        let sub_res = Ty::subtract(&lvl3, &big_inter);
+        assert!(
+            ty_node_count_capped(&sub_res, 20_000) <= MAX_SET_DISTRIBUTE_NODES * 10,
+            "subtract over intersection exceeded node budget"
+        );
+        let big_tuple_a = Ty::Tuple((0..8).map(|_| lvl3.clone()).collect());
+        let big_tuple_b = Ty::Tuple(
+            (0..8)
+                .map(|i| Ty::Named(format!("T{}", i), Vec::new()))
+                .collect(),
+        );
+        let sub_tup = Ty::subtract(&big_tuple_a, &big_tuple_b);
+        assert!(
+            ty_node_count_capped(&sub_tup, 80_000) < 80_000,
+            "subtract over large tuple exceeded node budget"
+        );
+    }
+
+    #[test]
+    fn r17_h2_string_weighted_ty_node_count_caps_set_distribution() {
+        let huge = "a".repeat(1_048_576);
+        let huge_str = Ty::singleton_str(huge.clone());
+        let expected_weight = 1usize + huge.len() / 64;
+        assert_eq!(ty_node_count_capped(&huge_str, 100_000), expected_weight);
+        assert_eq!(
+            ty_node_count_capped(&huge_str, MAX_SET_DISTRIBUTE_NODES + 1),
+            MAX_SET_DISTRIBUTE_NODES + 1
+        );
+
+        let huge_kw = Ty::singleton_keyword(huge.clone());
+        assert_eq!(ty_node_count_capped(&huge_kw, 100_000), expected_weight);
+
+        let huge_named = Ty::Named(huge.clone(), Vec::new());
+        assert_eq!(ty_node_count_capped(&huge_named, 100_000), expected_weight);
+
+        let huge_skolem = Ty::Skolem(1, huge.clone());
+        assert_eq!(ty_node_count_capped(&huge_skolem, 100_000), expected_weight);
+
+        let huge_handle = Ty::EffectHandle {
+            tag: EffectTag::user(999, huge.clone()),
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::Unit),
+        };
+        assert_eq!(
+            ty_node_count_capped(&huge_handle, 100_000),
+            expected_weight + 2
+        );
+
+        let mut field_map = BTreeMap::new();
+        field_map.insert(huge.clone(), Ty::Int);
+        let huge_rec = Ty::Record(FieldRow::from_fields(field_map, None));
+        assert_eq!(ty_node_count_capped(&huge_rec, 100_000), 1 + expected_weight + 1);
+
+        let mut eff_tags = BTreeSet::new();
+        eff_tags.insert(EffectTag::user(1000, huge.clone()));
+        let huge_fn = Ty::Function {
+            arg: Box::new(Ty::Unit),
+            ret: Box::new(Ty::Unit),
+            effect: EffectRow::from_tags(eff_tags, None),
+        };
+        assert_eq!(ty_node_count_capped(&huge_fn, 100_000), 1 + expected_weight + 2);
+
+        // `Ty::intersection` must NOT distribute a 1 MiB negated singleton across
+        // unions (which previously cloned it 320x into hundreds of MiB).
+        let neg_huge = Ty::Neg(Box::new(huge_str.clone()));
+        let mut inter_args = alloc::vec![neg_huge.clone()];
+        for k in 0..8 {
+            inter_args.push(Ty::Union(alloc::vec![
+                Ty::Var(TyVarId(100 + k * 2)),
+                Ty::Var(TyVarId(100 + k * 2 + 1)),
+            ]));
+        }
+        let inter_res = Ty::intersection(inter_args);
+        assert!(
+            matches!(inter_res, Ty::Intersection(_)),
+            "intersection with 1 MiB string must stay undistributed, got {:?}",
+            core::mem::discriminant(&inter_res)
+        );
+
+        // `Ty::subtract` must also refuse to distribute a 1 MiB string across a
+        // 32-arm union or 32-arm intersection.
+        let wide_union = Ty::Union((0..32).map(|i| Ty::Var(TyVarId(200 + i))).collect());
+        let sub_u = Ty::subtract(&wide_union, &huge_str);
+        assert!(
+            !matches!(sub_u, Ty::Union(ref ms) if ms.len() >= 16),
+            "subtract must not clone 1 MiB string across 32 union arms"
+        );
+        let wide_inter = Ty::Intersection((0..32).map(|i| Ty::Var(TyVarId(300 + i))).collect());
+        let sub_i = Ty::subtract(&huge_str, &wide_inter);
+        assert!(
+            !matches!(sub_i, Ty::Union(ref ms) if ms.len() >= 16),
+            "subtract must not clone 1 MiB string across 32 De Morgan arms"
+        );
+    }
+
+    #[test]
+    fn r18_m1_linearithmic_union_and_intersection_dedup() {
+        const N: i64 = 20_000;
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+
+        // 20,000 distinct integer singletons plus duplicates in `Ty::union`.
+        let mut union_members: Vec<Ty> = (0..N).map(Ty::singleton_int).collect();
+        union_members.push(Ty::singleton_int(0));
+        union_members.push(Ty::singleton_int(N - 1));
+        let u = Ty::union(union_members);
+        match u {
+            Ty::Union(ms) => assert_eq!(ms.len(), N as usize),
+            other => panic!("expected Ty::Union of {N} singletons, got {:?}", other),
+        }
+
+        // 20,000 distinct negated singletons intersected with `Int`.
+        let mut neg_members: Vec<Ty> = Vec::with_capacity((N + 2) as usize);
+        neg_members.push(Ty::Int);
+        for i in 0..N {
+            neg_members.push(Ty::Neg(Box::new(Ty::singleton_int(i))));
+        }
+        neg_members.push(Ty::Neg(Box::new(Ty::singleton_int(42))));
+        let neg_inter = Ty::intersection(neg_members);
+        match neg_inter {
+            Ty::Intersection(ms) => assert_eq!(ms.len(), (N + 1) as usize),
+            other => panic!(
+                "expected Ty::Intersection with Int and {N} distinct negations, got {:?}",
+                other
+            ),
+        }
+
+        // 20,000 distinct positive function arms preserve declaration order and deduplicate.
+        let mut fn_arms: Vec<Ty> = (0..N)
+            .rev()
+            .map(|i| Ty::Function {
+                arg: Box::new(Ty::singleton_int(i)),
+                ret: Box::new(Ty::Int),
+                effect: EffectRow::Empty,
+            })
+            .collect();
+        fn_arms.push(Ty::Function {
+            arg: Box::new(Ty::singleton_int(N - 1)),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Empty,
+        });
+        let fn_inter = Ty::intersection(fn_arms);
+        match fn_inter {
+            Ty::Intersection(ms) => {
+                assert_eq!(ms.len(), N as usize);
+                // First arm remains `N - 1 -> Int` (declaration order preserved).
+                assert_eq!(
+                    ms[0],
+                    Ty::Function {
+                        arg: Box::new(Ty::singleton_int(N - 1)),
+                        ret: Box::new(Ty::Int),
+                        effect: EffectRow::Empty,
+                    }
+                );
+            }
+            other => panic!("expected Ty::Intersection of {N} fn arms, got {:?}", other),
+        }
+
+        // Disjoint positive singletons still collapse to `Ty::Never` immediately.
+        let disjoint: Vec<Ty> = (0..N).map(Ty::singleton_int).collect();
+        assert_eq!(Ty::intersection(disjoint), Ty::Never);
+
+        #[cfg(feature = "std")]
+        {
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed.as_millis() < 2_000,
+                "R18-A-M1 20k union/intersection dedup must finish linearly, took {:?}",
+                elapsed
+            );
+        }
+    }
+
+    #[test]
+    fn r19_m1_canonical_row_dedup_and_linear_union_inter_simplification() {
+        // 1. R19-B-M1: Differently-ordered equivalent `FieldRow` values must
+        //    deduplicate canonically in both `Ty::union` and `Ty::intersection`.
+        let r1 = Ty::Record(FieldRow::Extend {
+            label: "a".into(),
+            ty: Box::new(Ty::Int),
+            tail: Box::new(FieldRow::Extend {
+                label: "b".into(),
+                ty: Box::new(Ty::String),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        });
+        let r2 = Ty::Record(FieldRow::Extend {
+            label: "b".into(),
+            ty: Box::new(Ty::String),
+            tail: Box::new(FieldRow::Extend {
+                label: "a".into(),
+                ty: Box::new(Ty::Int),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        });
+        assert_ne!(r1, r2, "precondition: structural PartialEq differs by extension order");
+        assert_eq!(
+            ty_canonical_cmp(&r1, &r2),
+            core::cmp::Ordering::Equal,
+            "precondition: canonical order treats equivalent field rows as equal"
+        );
+        let u_rec = Ty::union(alloc::vec![r1.clone(), r2.clone(), r1.clone()]);
+        assert_eq!(
+            ty_canonical_cmp(&u_rec, &r1),
+            core::cmp::Ordering::Equal,
+            "Ty::union must collapse [r1, r2, r1] to a single record type, got {:?}",
+            u_rec
+        );
+        assert!(
+            !matches!(u_rec, Ty::Union(_)),
+            "Ty::union must not leave duplicate equivalent FieldRow members: {:?}",
+            u_rec
+        );
+        let i_rec = Ty::intersection(alloc::vec![r1.clone(), r2.clone(), r1.clone()]);
+        assert_eq!(
+            ty_canonical_cmp(&i_rec, &r1),
+            core::cmp::Ordering::Equal,
+            "Ty::intersection must collapse [r1, r2, r1] to a single record type, got {:?}",
+            i_rec
+        );
+        assert!(
+            !matches!(i_rec, Ty::Intersection(_)),
+            "Ty::intersection must not leave duplicate equivalent FieldRow members: {:?}",
+            i_rec
+        );
+
+        // Differently-ordered equivalent `EffectRow` function types must also
+        // deduplicate canonically in both `Ty::union` and `Ty::intersection`
+        // (exercising `dedup_preserve_order` for all-function intersections).
+        let eff_a = EffectTag::user(1001, "Alpha");
+        let eff_b = EffectTag::user(1002, "Beta");
+        let f1 = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Extend {
+                tag: eff_a.clone(),
+                tail: Box::new(EffectRow::Extend {
+                    tag: eff_b.clone(),
+                    tail: Box::new(EffectRow::Empty),
+                }),
+            },
+        };
+        let f2 = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Extend {
+                tag: eff_b,
+                tail: Box::new(EffectRow::Extend {
+                    tag: eff_a,
+                    tail: Box::new(EffectRow::Empty),
+                }),
+            },
+        };
+        assert_ne!(f1, f2, "precondition: EffectRow PartialEq differs by extension order");
+        let u_fn = Ty::union(alloc::vec![f1.clone(), f2.clone(), f1.clone()]);
+        assert!(
+            !matches!(u_fn, Ty::Union(_)),
+            "Ty::union must collapse equivalent EffectRow functions: {:?}",
+            u_fn
+        );
+        let i_fn = Ty::intersection(alloc::vec![f1.clone(), f2.clone(), f1.clone()]);
+        assert!(
+            !matches!(i_fn, Ty::Intersection(_)),
+            "Ty::intersection must collapse equivalent EffectRow functions: {:?}",
+            i_fn
+        );
+
+        // 2. R19-A-M1: `((Int & not 0 & ... & not 4999) | 0 | ... | 4999)` must
+        //    simplify to `Int` in linearithmic time without O(P^2) scans.
+        const P: i64 = 5_000;
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+        let mut inter_parts: Vec<Ty> = Vec::with_capacity((P + 1) as usize);
+        inter_parts.push(Ty::Int);
+        for i in 0..P {
+            inter_parts.push(Ty::Neg(Box::new(Ty::singleton_int(i))));
+        }
+        let cofinite = Ty::Intersection(inter_parts);
+        let mut union_members: Vec<Ty> = Vec::with_capacity((P + 1) as usize);
+        union_members.push(cofinite);
+        for i in 0..P {
+            union_members.push(Ty::singleton_int(i));
+        }
+        let simplified = Ty::union(union_members);
+        assert_eq!(
+            simplified,
+            Ty::Int,
+            "R19-A-M1 cofinite intersection unioned with all excluded singletons must collapse to Int"
+        );
+        #[cfg(feature = "std")]
+        {
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed.as_millis() < 500,
+                "R19-A-M1 5,000-negation union simplification must be linearithmic, took {:?}",
+                elapsed
+            );
+        }
+    }
+
+    #[test]
+    fn r20_m2_canonical_cmp_inter_neg_and_subtract() {
+        // Equivalent `FieldRow` records in different extension orders.
+        let r1 = Ty::Record(FieldRow::Extend {
+            label: "a".into(),
+            ty: Box::new(Ty::Int),
+            tail: Box::new(FieldRow::Extend {
+                label: "b".into(),
+                ty: Box::new(Ty::String),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        });
+        let r2 = Ty::Record(FieldRow::Extend {
+            label: "b".into(),
+            ty: Box::new(Ty::String),
+            tail: Box::new(FieldRow::Extend {
+                label: "a".into(),
+                ty: Box::new(Ty::Int),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        });
+        assert_ne!(r1, r2);
+        assert_eq!(ty_canonical_cmp(&r1, &r2), core::cmp::Ordering::Equal);
+
+        // `r1 & not r2` and `r2 & not r1` must collapse to `Ty::Never`.
+        assert_eq!(
+            Ty::intersection(alloc::vec![r1.clone(), Ty::Neg(Box::new(r2.clone()))]),
+            Ty::Never
+        );
+        assert_eq!(
+            Ty::intersection(alloc::vec![r2.clone(), Ty::Neg(Box::new(r1.clone()))]),
+            Ty::Never
+        );
+        // `r1 \ r2` and `r2 \ r1` must collapse to `Ty::Never`.
+        assert_eq!(Ty::subtract(&r1, &r2), Ty::Never);
+        assert_eq!(Ty::subtract(&r2, &r1), Ty::Never);
+        // Duplicate equivalent negations must deduplicate canonically.
+        let neg_dedup = Ty::intersection(alloc::vec![
+            Ty::Neg(Box::new(r1.clone())),
+            Ty::Neg(Box::new(r2.clone())),
+        ]);
+        assert!(
+            matches!(neg_dedup, Ty::Neg(_)),
+            "equivalent negated FieldRow types must deduplicate to a single Ty::Neg, got {:?}",
+            neg_dedup
+        );
+
+        // Equivalent `EffectRow` function types in different extension orders.
+        let eff_a = EffectTag::user(1001, "Alpha");
+        let eff_b = EffectTag::user(1002, "Beta");
+        let f1 = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Extend {
+                tag: eff_a.clone(),
+                tail: Box::new(EffectRow::Extend {
+                    tag: eff_b.clone(),
+                    tail: Box::new(EffectRow::Empty),
+                }),
+            },
+        };
+        let f2 = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Extend {
+                tag: eff_b,
+                tail: Box::new(EffectRow::Extend {
+                    tag: eff_a,
+                    tail: Box::new(EffectRow::Empty),
+                }),
+            },
+        };
+        assert_ne!(f1, f2);
+        assert_eq!(ty_canonical_cmp(&f1, &f2), core::cmp::Ordering::Equal);
+        assert_eq!(
+            Ty::intersection(alloc::vec![f1.clone(), Ty::Neg(Box::new(f2.clone()))]),
+            Ty::Never
+        );
+        assert_eq!(Ty::subtract(&f1, &f2), Ty::Never);
+        let neg_fn_dedup = Ty::intersection(alloc::vec![
+            Ty::Neg(Box::new(f1)),
+            Ty::Neg(Box::new(f2)),
+        ]);
+        assert!(
+            matches!(neg_fn_dedup, Ty::Neg(_)),
+            "equivalent negated EffectRow functions must deduplicate to a single Ty::Neg, got {:?}",
+            neg_fn_dedup
+        );
+
+        // R20-A-C2: `SingletonTy::String` / `Keyword` clones share `Arc<str>` in O(1).
+        let s_ty = Ty::singleton_str("shared-payload");
+        let s_clone = s_ty.clone();
+        match (&s_ty, &s_clone) {
+            (
+                Ty::Singleton(SingletonTy::String(a)),
+                Ty::Singleton(SingletonTy::String(b)),
+            ) => assert!(Arc::ptr_eq(a, b)),
+            other => panic!("expected Arc-backed String singletons, got {:?}", other),
+        }
     }
 }

@@ -133,10 +133,23 @@ impl Parser {
         let argument = self.expr(cur, Prec::Call.left().unwrap_or(Prec::End))?;
         let combined = Span::combine(&left.span, &argument.span);
 
-        let mut form = match left.item {
-            AST::Sugar(Sugar::Form(f)) => f,
-            _ => vec![left],
+        let mut form = if matches!(left.item, AST::Sugar(Sugar::Form(_))) {
+            match left.item.into_parts() {
+                crate::construct::tree::AstParts::Sugar(Sugar::Form(f)) => f,
+                _ => unreachable!(),
+            }
+        } else {
+            vec![left]
         };
+        if !self.in_type_expr && self.depth + form.len() >= super::MAX_PARSE_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum expression nesting depth ({}) exceeded",
+                    super::MAX_PARSE_DEPTH
+                ),
+                &argument.span,
+            ));
+        }
         form.push(argument);
         Ok(Spanned::new(AST::Sugar(Sugar::Form(form)), combined))
     }
@@ -175,38 +188,41 @@ impl Parser {
         &self,
         left: Spanned<AST>,
     ) -> Result<Vec<Spanned<Pattern<SharedSymbol>>>, Syntax> {
-        match left.item {
-            AST::Sugar(Sugar::Form(form)) => {
-                let mut pats = Vec::with_capacity(form.len());
-                let mut iter = form.into_iter();
-                while let Some(item) = iter.next() {
-                    if matches!(item.item, AST::Base(Base::Label(_, _))) {
-                        // Preserve single constructor-application patterns (`Some x`, `Some Ok x`)
-                        // while still allowing subsequent curried parameters (`(Some x) y -> ...`).
-                        let mut chain = vec![item];
-                        for next in iter.by_ref() {
-                            let is_lbl = matches!(next.item, AST::Base(Base::Label(_, _)));
-                            chain.push(next);
-                            if !is_lbl {
-                                break;
-                            }
+        if matches!(left.item, AST::Sugar(Sugar::Form(_))) {
+            let form = match left.item.into_parts() {
+                crate::construct::tree::AstParts::Sugar(Sugar::Form(f)) => f,
+                _ => unreachable!(),
+            };
+            let mut pats = Vec::with_capacity(form.len());
+            let mut iter = form.into_iter();
+            while let Some(item) = iter.next() {
+                if matches!(item.item, AST::Base(Base::Label(_, _))) {
+                    // Preserve single constructor-application patterns (`Some x`, `Some Ok x`)
+                    // while still allowing subsequent curried parameters (`(Some x) y -> ...`).
+                    let mut chain = vec![item];
+                    for next in iter.by_ref() {
+                        let is_lbl = matches!(next.item, AST::Base(Base::Label(_, _)));
+                        chain.push(next);
+                        if !is_lbl {
+                            break;
                         }
-                        if chain.len() == 1 {
-                            pats.push(self.ast_to_pattern(chain.pop().unwrap())?);
-                        } else {
-                            let sp = Spanned::build(&chain).unwrap();
-                            pats.push(self.ast_to_pattern(Spanned::new(
-                                AST::Sugar(Sugar::Form(chain)),
-                                sp,
-                            ))?);
-                        }
-                    } else {
-                        pats.push(self.ast_to_pattern(item)?);
                     }
+                    if chain.len() == 1 {
+                        pats.push(self.ast_to_pattern(chain.pop().unwrap())?);
+                    } else {
+                        let sp = Spanned::build(&chain).unwrap();
+                        pats.push(self.ast_to_pattern(Spanned::new(
+                            AST::Sugar(Sugar::Form(chain)),
+                            sp,
+                        ))?);
+                    }
+                } else {
+                    pats.push(self.ast_to_pattern(item)?);
                 }
-                Ok(pats)
             }
-            other => Ok(vec![self.ast_to_pattern(Spanned::new(other, left.span))?]),
+            Ok(pats)
+        } else {
+            Ok(vec![self.ast_to_pattern(left)?])
         }
     }
 
@@ -214,40 +230,162 @@ impl Parser {
     /// curried lambdas right-to-left into nested unary lambdas `p0 -> p1 -> ... -> body`)
     /// or a type-level function arrow (`Int -> Int -> Int`, `Map String Int -> Int`),
     /// associating right.
+    #[inline(never)]
     pub(super) fn lambda(
         &mut self,
         left: Spanned<AST>,
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         if self.in_type_expr {
-            return self.binop(left, cur, false, ResOp::Lambda, |l, r| {
-                AST::Sugar(Sugar::Arrow(Box::new(l), Box::new(r)))
-            });
+            // Iteratively collect right-associative `A -> B -> C` type arrows
+            // so deep function type chains use O(1) native stack frames.
+            let rhs_prec = Prec::Lambda.left().unwrap_or(Prec::End);
+            let mut args = vec![left];
+            loop {
+                if self.depth + args.len() >= super::MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            super::MAX_PARSE_DEPTH
+                        ),
+                        &cur.trees[cur.idx].span,
+                    ));
+                }
+                cur.idx += 1; // move past `->`
+                args.push(self.expr(cur, rhs_prec)?);
+                if cur.idx >= cur.trees.len()
+                    || !matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
+                {
+                    break;
+                }
+            }
+            let mut acc = args.pop().unwrap();
+            while let Some(lhs) = args.pop() {
+                let combined = Span::combine(&lhs.span, &acc.span);
+                acc = Spanned::new(
+                    AST::Sugar(Sugar::Arrow(Box::new(lhs), Box::new(acc))),
+                    combined,
+                );
+            }
+            return Ok(acc);
         }
         let params = self.extract_lambda_params(left)?;
-        cur.idx += 1; // move past `->`
-        // Allow boolean chains, pipelines, and direct `:=` mutations inside
-        // unparenthesized lambda bodies (`n -> n >= 1 and n <= 65535`,
-        // `x -> x |> f |> g`, `x -> cnt := cnt + x`) while still terminating
-        // before `,` (`Prec::Pair`) so `(x -> x |> f, y)` works.
-        let mut body = self.expr_in_branch_or_lambda(cur)?;
-        for pat in params.into_iter().rev() {
-            let combined = Span::combine(&pat.span, &body.span);
-            body = Spanned::new(AST::Lambda(Lambda::new(pat, body)), combined);
-        }
-        Ok(body)
+        self.parse_value_lambda_chain(params, cur, true)
     }
 
-    /// Parses an immutable lexical binding (`pattern = expr`), associates right.
+    /// Iteratively collects right-associative value lambdas (`x -> y -> ... -> body`,
+    /// curried `a b -> c -> body`, and prefix thunks `-> -> ... -> body`) in O(1)
+    /// native stack frames while enforcing `MAX_PARSE_DEPTH` (`R19-A-C1`, `R19-A-H1`).
+    #[inline(never)]
+    pub(super) fn parse_value_lambda_chain(
+        &mut self,
+        mut all_params: Vec<Spanned<Pattern<SharedSymbol>>>,
+        cur: &mut Cursor<'_>,
+        allow_mut_assign: bool,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let mut saw_named_arrow = allow_mut_assign;
+        let lhs_prec = Prec::Lambda.left().unwrap_or(Prec::End);
+        let body = loop {
+            let arrow_span = cur
+                .trees
+                .get(cur.idx)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| cur.last_span());
+            if self.depth + all_params.len() >= super::MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        super::MAX_PARSE_DEPTH
+                    ),
+                    &arrow_span,
+                ));
+            }
+            cur.idx += 1; // move past `->`
+            if cur.idx < cur.trees.len()
+                && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
+            {
+                all_params.push(Spanned::new(
+                    Pattern::Lit(crate::common::Lit::Unit),
+                    cur.trees[cur.idx].span.clone(),
+                ));
+                continue;
+            }
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(all_params.len());
+            let next_res = self.expr(cur, lhs_prec);
+            self.depth = prev_depth;
+            let next_lhs = next_res?;
+            if cur.idx < cur.trees.len()
+                && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "->")
+            {
+                let more = self.extract_lambda_params(next_lhs)?;
+                all_params.extend(more);
+                saw_named_arrow = true;
+                continue;
+            }
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(all_params.len());
+            let body_res = self.finish_lambda_body(next_lhs, cur, saw_named_arrow);
+            self.depth = prev_depth;
+            break body_res?;
+        };
+        let mut out = body;
+        for pat in all_params.into_iter().rev() {
+            let combined = Span::combine(&pat.span, &out.span);
+            out = Spanned::new(AST::Lambda(Lambda::new(pat, out)), combined);
+        }
+        Ok(out)
+    }
+
+    /// Parses an immutable lexical binding (`pattern = expr`), associates right
+    /// iteratively in O(1) native stack frames while enforcing `MAX_PARSE_DEPTH`.
+    #[inline(never)]
     pub(super) fn assign(
         &mut self,
         left: Spanned<AST>,
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let pattern = self.ast_to_pattern(left)?;
-        self.binop(pattern, cur, false, ResOp::Assign, |l, r| {
-            AST::Base(Base::assign(l, r))
-        })
+        let mut pats = vec![self.ast_to_pattern(left)?];
+        let rhs_prec = Prec::Assign.left().unwrap_or(Prec::End);
+        let rhs = loop {
+            if self.depth + pats.len() >= super::MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        super::MAX_PARSE_DEPTH
+                    ),
+                    &cur.trees[cur.idx].span,
+                ));
+            }
+            cur.idx += 1; // consume `=`
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(pats.len());
+            let next_res = self.expr(cur, rhs_prec);
+            self.depth = prev_depth;
+            let next_lhs = next_res?;
+            if cur.idx < cur.trees.len()
+                && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "=")
+            {
+                if let TokenTree::Op(_, spacing) = &cur.trees[cur.idx].item {
+                    if !spacing.is_symmetric() {
+                        return Err(Self::asymmetric_binop_error(
+                            "=",
+                            *spacing,
+                            &cur.trees[cur.idx].span,
+                        ));
+                    }
+                }
+                pats.push(self.ast_to_pattern(next_lhs)?);
+                continue;
+            }
+            break next_lhs;
+        };
+        let mut acc = rhs;
+        for pat in pats.into_iter().rev() {
+            let combined = Span::combine(&pat.span, &acc.span);
+            acc = Spanned::new(AST::Base(Base::assign(pat, acc)), combined);
+        }
+        Ok(acc)
     }
 
     /// Parses an explicit mutation (`pattern := expr`), associates right.

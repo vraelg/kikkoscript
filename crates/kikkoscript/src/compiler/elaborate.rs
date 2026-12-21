@@ -39,11 +39,286 @@ pub fn elaborate_traits(
     next_sym: &mut usize,
 ) -> (Spanned<SST>, Scope) {
     let mut rewritten = rewrite_sst(sst, plan, next_sym);
+    if !plan.contract_defs.is_empty() {
+        let mut later_contracts = HashSet::new();
+        wrap_forward_exported_contracts(
+            &mut rewritten,
+            &plan.contract_defs,
+            &mut later_contracts,
+            next_sym,
+        );
+    }
     if plan.has_record_patterns {
         optimize_lazy_record_patterns(&mut rewritten, plan, next_sym);
     }
     recompute_root_scope(&mut rewritten, &mut root_scope);
     (rewritten, root_scope)
+}
+
+/// Wraps any forwarded enclosing-module boundary contract checker exported by a
+/// nested `ScopedModule` before the enclosing `type` contract statement has
+/// executed into a lazy 1-argument closure (`v -> check_sym v`) so the nested
+/// module captures the shared upvalue cell without eagerly reading an
+/// uninitialized local slot.
+fn wrap_forward_exported_contracts(
+    sst: &mut Spanned<SST>,
+    contract_defs: &HashMap<UniqueSymbol, ContractKind>,
+    later_contracts: &mut HashSet<UniqueSymbol>,
+    next_sym: &mut usize,
+) {
+    let span = sst.span.clone();
+    match &mut sst.item {
+        SST::Base(base) => match base {
+            Base::Block(stmts) => {
+                let mut block_contracts: Vec<(usize, UniqueSymbol, bool)> = Vec::new();
+                for (idx, stmt) in stmts.iter().enumerate() {
+                    if let SST::Base(Base::Assign(pat, _)) = &stmt.item {
+                        if let Pattern::Symbol(sym) = pat.item {
+                            if contract_defs.contains_key(&sym) {
+                                block_contracts.push((idx, sym, false));
+                            }
+                        }
+                    }
+                }
+                if block_contracts.is_empty() {
+                    for stmt in stmts {
+                        wrap_forward_exported_contracts(
+                            stmt,
+                            contract_defs,
+                            later_contracts,
+                            next_sym,
+                        );
+                    }
+                } else {
+                    for &mut (_, sym, ref mut inserted) in &mut block_contracts {
+                        *inserted = later_contracts.insert(sym);
+                    }
+                    let mut next_bc = 0usize;
+                    for (i, stmt) in stmts.iter_mut().enumerate() {
+                        wrap_forward_exported_contracts(
+                            stmt,
+                            contract_defs,
+                            later_contracts,
+                            next_sym,
+                        );
+                        if let Some(&(idx, sym, inserted)) = block_contracts.get(next_bc) {
+                            if idx == i {
+                                if inserted {
+                                    later_contracts.remove(&sym);
+                                }
+                                next_bc += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Base::Assign(pat, rhs) => {
+                let self_sym = match pat.item {
+                    Pattern::Symbol(sym) if contract_defs.contains_key(&sym) => Some(sym),
+                    _ => None,
+                };
+                let inserted = self_sym.is_some_and(|sym| later_contracts.insert(sym));
+                wrap_forward_exported_contracts(rhs, contract_defs, later_contracts, next_sym);
+                if inserted {
+                    if let Some(sym) = self_sym {
+                        later_contracts.remove(&sym);
+                    }
+                }
+            }
+            Base::DeclareMut(_, rhs) | Base::MutAssign(_, rhs) => {
+                wrap_forward_exported_contracts(rhs, contract_defs, later_contracts, next_sym);
+            }
+            Base::Tuple(xs) | Base::List(xs) => {
+                for x in xs {
+                    wrap_forward_exported_contracts(x, contract_defs, later_contracts, next_sym);
+                }
+            }
+            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                for (_, v) in fs {
+                    wrap_forward_exported_contracts(v, contract_defs, later_contracts, next_sym);
+                }
+            }
+            Base::RecordUpdate(base_e, fs) | Base::NominalRecordUpdate(_, base_e, fs) => {
+                wrap_forward_exported_contracts(base_e, contract_defs, later_contracts, next_sym);
+                for (_, v) in fs {
+                    wrap_forward_exported_contracts(v, contract_defs, later_contracts, next_sym);
+                }
+            }
+            Base::Field(e, _)
+            | Base::Module(e, _)
+            | Base::UnaryOp(_, e)
+            | Base::TypeAscribe(e, _)
+            | Base::Raise(e)
+            | Base::Warn(e)
+            | Base::Defer(e) => {
+                wrap_forward_exported_contracts(e, contract_defs, later_contracts, next_sym);
+            }
+            Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                wrap_forward_exported_contracts(a, contract_defs, later_contracts, next_sym);
+                wrap_forward_exported_contracts(b, contract_defs, later_contracts, next_sym);
+            }
+            Base::If(c, t, e) => {
+                wrap_forward_exported_contracts(c, contract_defs, later_contracts, next_sym);
+                wrap_forward_exported_contracts(t, contract_defs, later_contracts, next_sym);
+                wrap_forward_exported_contracts(e, contract_defs, later_contracts, next_sym);
+            }
+            Base::Match(s, arms) => {
+                wrap_forward_exported_contracts(s, contract_defs, later_contracts, next_sym);
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        wrap_forward_exported_contracts(
+                            g,
+                            contract_defs,
+                            later_contracts,
+                            next_sym,
+                        );
+                    }
+                    wrap_forward_exported_contracts(
+                        &mut a.body,
+                        contract_defs,
+                        later_contracts,
+                        next_sym,
+                    );
+                }
+            }
+            Base::Restart { body, arms } => {
+                wrap_forward_exported_contracts(body, contract_defs, later_contracts, next_sym);
+                for a in arms {
+                    wrap_forward_exported_contracts(
+                        &mut a.body,
+                        contract_defs,
+                        later_contracts,
+                        next_sym,
+                    );
+                }
+            }
+            Base::Handle { body, arms, .. } => {
+                wrap_forward_exported_contracts(body, contract_defs, later_contracts, next_sym);
+                for a in arms {
+                    if let crate::construct::tree::HandleArmKind::Effect(e) = &mut a.kind {
+                        wrap_forward_exported_contracts(
+                            e,
+                            contract_defs,
+                            later_contracts,
+                            next_sym,
+                        );
+                    }
+                    if let Some(g) = &mut a.guard {
+                        wrap_forward_exported_contracts(
+                            g,
+                            contract_defs,
+                            later_contracts,
+                            next_sym,
+                        );
+                    }
+                    wrap_forward_exported_contracts(
+                        &mut a.body,
+                        contract_defs,
+                        later_contracts,
+                        next_sym,
+                    );
+                }
+            }
+            Base::Wildcard
+            | Base::Symbol(_)
+            | Base::Label(_, _)
+            | Base::Lit(_)
+            | Base::Builtin(_)
+            | Base::Effect(_, _)
+            | Base::EffectAlias(_, _)
+            | Base::Trait(_)
+            | Base::Impl(_)
+            | Base::TypeDecl(_)
+            | Base::Use(_)
+            | Base::Pub(_)
+            | Base::TypeUse(_) => {}
+        },
+        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => {
+            wrap_forward_exported_contracts(&mut sl.body, contract_defs, later_contracts, next_sym);
+        }
+        SST::ScopedHandle(sh) => {
+            wrap_forward_exported_contracts(&mut sh.body, contract_defs, later_contracts, next_sym);
+            for a in &mut sh.arms {
+                if let HandleArmMatch::Effect(e) = &mut a.matcher {
+                    wrap_forward_exported_contracts(e, contract_defs, later_contracts, next_sym);
+                }
+                if let Some(g) = &mut a.guard {
+                    wrap_forward_exported_contracts(g, contract_defs, later_contracts, next_sym);
+                }
+                wrap_forward_exported_contracts(
+                    &mut a.body,
+                    contract_defs,
+                    later_contracts,
+                    next_sym,
+                );
+            }
+        }
+        SST::ScopedRestart(sr) => {
+            wrap_forward_exported_contracts(&mut sr.body, contract_defs, later_contracts, next_sym);
+            for a in &mut sr.arms {
+                wrap_forward_exported_contracts(
+                    &mut a.body,
+                    contract_defs,
+                    later_contracts,
+                    next_sym,
+                );
+            }
+        }
+        SST::ScopedModule(sm) => {
+            wrap_forward_exported_contracts(&mut sm.body, contract_defs, later_contracts, next_sym);
+            if later_contracts.is_empty() {
+                return;
+            }
+            let mut wrappers: Vec<Spanned<SST>> = Vec::new();
+            for (_, sym) in &mut sm.exports {
+                if later_contracts.contains(sym) {
+                    let orig = *sym;
+                    let fwd_sym = alloc_sym(next_sym);
+                    let arg_sym = alloc_sym(next_sym);
+                    *sym = fwd_sym;
+                    let call = Spanned::new(
+                        SST::Base(Base::call(
+                            Spanned::new(SST::Base(Base::Symbol(orig)), span.clone()),
+                            Spanned::new(SST::Base(Base::Symbol(arg_sym)), span.clone()),
+                        )),
+                        span.clone(),
+                    );
+                    let thunk = Spanned::new(
+                        SST::ScopedLambda(Box::new(ScopedLambda::new(
+                            Spanned::new(Pattern::Symbol(arg_sym), span.clone()),
+                            call,
+                            Scope::new(),
+                        ))),
+                        span.clone(),
+                    );
+                    wrappers.push(Spanned::new(
+                        SST::Base(Base::assign(
+                            Spanned::new(Pattern::Symbol(fwd_sym), span.clone()),
+                            thunk,
+                        )),
+                        span.clone(),
+                    ));
+                }
+            }
+            if !wrappers.is_empty() {
+                match &mut sm.body.item {
+                    SST::Base(Base::Block(stmts)) => {
+                        stmts.extend(wrappers);
+                    }
+                    _ => {
+                        let prev_body = core::mem::replace(
+                            sm.body.as_mut(),
+                            Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                        );
+                        let mut stmts = Vec::with_capacity(1 + wrappers.len());
+                        stmts.push(prev_body);
+                        stmts.extend(wrappers);
+                        *sm.body = Spanned::new(SST::Base(Base::Block(stmts)), span);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Lowers struct-variant ADT record patterns (`Parse-Node { alias, rule }`,
@@ -53,9 +328,10 @@ fn rewrite_pattern(
     pat: Spanned<Pattern<UniqueSymbol>>,
     plan: &TraitPlan,
 ) -> Spanned<Pattern<UniqueSymbol>> {
+    use crate::construct::tree::PatternParts;
     let span = pat.span;
-    match pat.item {
-        Pattern::Record { name, fields, open } => {
+    match pat.item.into_parts() {
+        PatternParts::Record { name, fields, open } => {
             let rewritten_fields: Vec<(String, Spanned<Pattern<UniqueSymbol>>)> = fields
                 .into_iter()
                 .map(|(k, sub)| (k, rewrite_pattern(sub, plan)))
@@ -93,30 +369,32 @@ fn rewrite_pattern(
                 span,
             )
         }
-        Pattern::Label(tag, inner) => Spanned::new(
+        PatternParts::Label(tag, inner) => Spanned::new(
             Pattern::Label(tag, Box::new(rewrite_pattern(*inner, plan))),
             span,
         ),
-        Pattern::Typed(inner, ty) => Spanned::new(
+        PatternParts::Typed(inner, ty) => Spanned::new(
             Pattern::Typed(Box::new(rewrite_pattern(*inner, plan)), ty),
             span,
         ),
-        Pattern::As(alias, inner) => Spanned::new(
+        PatternParts::As(alias, inner) => Spanned::new(
             Pattern::As(alias, Box::new(rewrite_pattern(*inner, plan))),
             span,
         ),
-        Pattern::Tuple(xs) => Spanned::new(
+        PatternParts::Tuple(xs) => Spanned::new(
             Pattern::Tuple(xs.into_iter().map(|p| rewrite_pattern(p, plan)).collect()),
             span,
         ),
-        Pattern::List { head, rest } => Spanned::new(
+        PatternParts::List { head, rest } => Spanned::new(
             Pattern::List {
                 head: head.into_iter().map(|p| rewrite_pattern(p, plan)).collect(),
                 rest: rest.map(|r| Box::new(rewrite_pattern(*r, plan))),
             },
             span,
         ),
-        other => Spanned::new(other, span),
+        PatternParts::Wildcard => Spanned::new(Pattern::Wildcard, span),
+        PatternParts::Symbol(s) => Spanned::new(Pattern::Symbol(s), span),
+        PatternParts::Lit(l) => Spanned::new(Pattern::Lit(l), span),
     }
 }
 
@@ -1127,145 +1405,183 @@ fn rewrite_scoped_restart(
     )
 }
 
+#[inline(never)]
 fn rewrite_sst(sst: Spanned<SST>, plan: &TraitPlan, next_sym: &mut usize) -> Spanned<SST> {
+    use crate::construct::tree::SstParts;
     let span = sst.span;
-    match sst.item {
-        SST::Base(base) => match base {
-            Base::Trait(decl) => rewrite_trait(*decl, span),
-            Base::Impl(decl) => rewrite_impl(*decl, plan, next_sym, span),
-            Base::TypeDecl(td) => rewrite_type_decl(*td, plan, next_sym, span),
-            Base::Assign(pat, rhs) => rewrite_assign(*pat, *rhs, plan, next_sym, span),
-            Base::Symbol(sym) => rewrite_symbol(sym, plan, span),
-            Base::Field(rec, field) => rewrite_field(*rec, field, plan, next_sym, span),
-            Base::Block(xs) => Spanned::new(
-                SST::Base(Base::Block(rewrite_vec(xs, plan, next_sym))),
-                span,
-            ),
-            Base::Tuple(xs) => Spanned::new(
-                SST::Base(Base::Tuple(rewrite_vec(xs, plan, next_sym))),
-                span,
-            ),
-            Base::List(xs) => Spanned::new(
-                SST::Base(Base::List(rewrite_vec(xs, plan, next_sym))),
-                span,
-            ),
-            Base::Record(fs) => Spanned::new(
-                SST::Base(Base::Record(rewrite_field_pairs(fs, plan, next_sym))),
-                span,
-            ),
-            Base::NominalRecord(name, fs) => {
-                rewrite_nominal_record(name, fs, plan, next_sym, span)
-            }
-            Base::RecordUpdate(b, fs) => Spanned::new(
-                SST::Base(Base::RecordUpdate(
-                    Box::new(rewrite_sst(*b, plan, next_sym)),
-                    rewrite_field_pairs(fs, plan, next_sym),
-                )),
-                span,
-            ),
-            Base::NominalRecordUpdate(name, b, fs) => {
-                rewrite_nominal_record_update(name, *b, fs, plan, next_sym, span)
-            }
-            Base::Call(f, a) => rewrite_call(*f, *a, plan, next_sym, span),
-            Base::BinOp(op, l, r) => rewrite_binop(op, *l, *r, plan, next_sym, span),
-            Base::UnaryOp(op, e) => Spanned::new(
-                SST::Base(Base::unary_op(op, rewrite_sst(*e, plan, next_sym))),
-                span,
-            ),
-            Base::If(c, t, e) => rewrite_if(*c, *t, *e, plan, next_sym, span),
-            Base::Match(s, arms) => rewrite_match(*s, arms, plan, next_sym, span),
-            Base::TypeAscribe(e, ty) => rewrite_type_ascribe(*e, *ty, plan, next_sym, span),
-            Base::Raise(e) => Spanned::new(
-                SST::Base(Base::Raise(Box::new(rewrite_sst(*e, plan, next_sym)))),
-                span,
-            ),
-            Base::Warn(e) => Spanned::new(
-                SST::Base(Base::Warn(Box::new(rewrite_sst(*e, plan, next_sym)))),
-                span,
-            ),
-            Base::Defer(e) => Spanned::new(
-                SST::Base(Base::Defer(Box::new(rewrite_sst(*e, plan, next_sym)))),
-                span,
-            ),
-            Base::Module(e, private_by_default) => Spanned::new(
-                SST::Base(Base::Module(
-                    Box::new(rewrite_sst(*e, plan, next_sym)),
-                    private_by_default,
-                )),
-                span,
-            ),
-            Base::TypeUse(tu) => {
-                let (module_expr, imports) = *tu;
-                Spanned::new(
-                    SST::Base(Base::TypeUse(Box::new((
-                        rewrite_sst(module_expr, plan, next_sym),
-                        imports,
-                    )))),
-                    span,
-                )
-            }
-            Base::DeclareMut(p, e) => Spanned::new(
-                SST::Base(Base::declare_mut(
-                    rewrite_pattern(*p, plan),
-                    rewrite_sst(*e, plan, next_sym),
-                )),
-                span,
-            ),
-            Base::MutAssign(p, e) => Spanned::new(
-                SST::Base(Base::mut_assign(
-                    rewrite_pattern(*p, plan),
-                    rewrite_sst(*e, plan, next_sym),
-                )),
-                span,
-            ),
-            Base::Restart { body, arms } => rewrite_restart(*body, arms, plan, next_sym, span),
-            Base::Handle {
-                body,
-                arms,
-                cap_binding,
-            } => rewrite_handle(
-                *body,
-                arms,
-                cap_binding.map(|b| *b),
-                plan,
-                next_sym,
-                span,
-            ),
-            Base::Label(sym, name) => rewrite_label(sym, name, plan, next_sym, span),
-            other @ (Base::Wildcard
-            | Base::Lit(_)
-            | Base::Effect(_, _)
-            | Base::EffectAlias(_, _)
-            | Base::Builtin(_)
-            | Base::Use(_)
-            | Base::Pub(_)) => Spanned::new(SST::Base(other), span),
-        },
+    match sst.item.into_parts() {
+        SstParts::Base(base) => rewrite_sst_base(base, plan, next_sym, span),
+        SstParts::ScopedLambda(sl) => rewrite_lambda(*sl, plan, next_sym, span),
+        SstParts::ScopedDefer(sd) => rewrite_scoped_defer(*sd, plan, next_sym, span),
+        SstParts::ScopedModule(sm) => rewrite_scoped_module(*sm, plan, next_sym, span),
+        SstParts::ScopedHandle(sh) => rewrite_scoped_handle(*sh, plan, next_sym, span),
+        SstParts::ScopedRestart(sr) => rewrite_scoped_restart(*sr, plan, next_sym, span),
+    }
+}
 
-        SST::ScopedLambda(sl) => rewrite_lambda(*sl, plan, next_sym, span),
+#[inline(never)]
+fn rewrite_scoped_defer(
+    sd: ScopedLambda<Spanned<SST>>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
+    Spanned::new(
+        SST::ScopedDefer(Box::new(ScopedLambda {
+            arg: sd.arg,
+            extra_args: sd.extra_args,
+            body: Box::new(rewrite_sst(*sd.body, plan, next_sym)),
+            scope: sd.scope,
+        })),
+        span,
+    )
+}
 
-        SST::ScopedDefer(sd) => Spanned::new(
-            SST::ScopedDefer(Box::new(ScopedLambda {
-                arg: sd.arg,
-                extra_args: sd.extra_args,
-                body: Box::new(rewrite_sst(*sd.body, plan, next_sym)),
-                scope: sd.scope,
-            })),
+#[inline(never)]
+fn rewrite_scoped_module(
+    sm: ScopedModule<Spanned<SST>>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
+    Spanned::new(
+        SST::ScopedModule(Box::new(ScopedModule {
+            body: Box::new(rewrite_sst(*sm.body, plan, next_sym)),
+            scope: sm.scope,
+            exports: sm.exports,
+            type_exports: sm.type_exports,
+        })),
+        span,
+    )
+}
+
+#[inline(never)]
+fn rewrite_sst_base(
+    base: Base<Spanned<SST>, UniqueSymbol>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
+    match base {
+        Base::Assign(pat, rhs) => rewrite_assign(*pat, *rhs, plan, next_sym, span),
+        Base::Symbol(sym) => rewrite_symbol(sym, plan, span),
+        Base::Field(rec, field) => rewrite_field(*rec, field, plan, next_sym, span),
+        Base::Block(xs) => Spanned::new(
+            SST::Base(Base::Block(rewrite_vec(xs, plan, next_sym))),
             span,
         ),
-
-        SST::ScopedModule(sm) => Spanned::new(
-            SST::ScopedModule(Box::new(ScopedModule {
-                body: Box::new(rewrite_sst(*sm.body, plan, next_sym)),
-                scope: sm.scope,
-                exports: sm.exports,
-                type_exports: sm.type_exports,
-            })),
+        Base::Tuple(xs) => Spanned::new(
+            SST::Base(Base::Tuple(rewrite_vec(xs, plan, next_sym))),
             span,
         ),
+        Base::List(xs) => Spanned::new(
+            SST::Base(Base::List(rewrite_vec(xs, plan, next_sym))),
+            span,
+        ),
+        Base::Record(fs) => Spanned::new(
+            SST::Base(Base::Record(rewrite_field_pairs(fs, plan, next_sym))),
+            span,
+        ),
+        Base::Call(f, a) => rewrite_call(*f, *a, plan, next_sym, span),
+        Base::BinOp(op, l, r) => rewrite_binop(op, *l, *r, plan, next_sym, span),
+        Base::If(c, t, e) => rewrite_if(*c, *t, *e, plan, next_sym, span),
+        Base::Match(s, arms) => rewrite_match(*s, arms, plan, next_sym, span),
+        Base::Label(sym, name) => rewrite_label(sym, name, plan, next_sym, span),
+        other @ (Base::Wildcard
+        | Base::Lit(_)
+        | Base::Effect(_, _)
+        | Base::EffectAlias(_, _)
+        | Base::Builtin(_)
+        | Base::Use(_)
+        | Base::Pub(_)) => Spanned::new(SST::Base(other), span),
+        other => rewrite_sst_base_other(other, plan, next_sym, span),
+    }
+}
 
-        SST::ScopedHandle(sh) => rewrite_scoped_handle(*sh, plan, next_sym, span),
-
-        SST::ScopedRestart(sr) => rewrite_scoped_restart(*sr, plan, next_sym, span),
+#[inline(never)]
+fn rewrite_sst_base_other(
+    base: Base<Spanned<SST>, UniqueSymbol>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
+    match base {
+        Base::Trait(decl) => rewrite_trait(*decl, span),
+        Base::Impl(decl) => rewrite_impl(*decl, plan, next_sym, span),
+        Base::TypeDecl(td) => rewrite_type_decl(*td, plan, next_sym, span),
+        Base::NominalRecord(name, fs) => rewrite_nominal_record(name, fs, plan, next_sym, span),
+        Base::RecordUpdate(b, fs) => Spanned::new(
+            SST::Base(Base::RecordUpdate(
+                Box::new(rewrite_sst(*b, plan, next_sym)),
+                rewrite_field_pairs(fs, plan, next_sym),
+            )),
+            span,
+        ),
+        Base::NominalRecordUpdate(name, b, fs) => {
+            rewrite_nominal_record_update(name, *b, fs, plan, next_sym, span)
+        }
+        Base::UnaryOp(op, e) => Spanned::new(
+            SST::Base(Base::unary_op(op, rewrite_sst(*e, plan, next_sym))),
+            span,
+        ),
+        Base::TypeAscribe(e, ty) => rewrite_type_ascribe(*e, *ty, plan, next_sym, span),
+        Base::Raise(e) => Spanned::new(
+            SST::Base(Base::Raise(Box::new(rewrite_sst(*e, plan, next_sym)))),
+            span,
+        ),
+        Base::Warn(e) => Spanned::new(
+            SST::Base(Base::Warn(Box::new(rewrite_sst(*e, plan, next_sym)))),
+            span,
+        ),
+        Base::Defer(e) => Spanned::new(
+            SST::Base(Base::Defer(Box::new(rewrite_sst(*e, plan, next_sym)))),
+            span,
+        ),
+        Base::Module(e, private_by_default) => Spanned::new(
+            SST::Base(Base::Module(
+                Box::new(rewrite_sst(*e, plan, next_sym)),
+                private_by_default,
+            )),
+            span,
+        ),
+        Base::TypeUse(tu) => {
+            let (module_expr, imports) = *tu;
+            Spanned::new(
+                SST::Base(Base::TypeUse(Box::new((
+                    rewrite_sst(module_expr, plan, next_sym),
+                    imports,
+                )))),
+                span,
+            )
+        }
+        Base::DeclareMut(p, e) => Spanned::new(
+            SST::Base(Base::declare_mut(
+                rewrite_pattern(*p, plan),
+                rewrite_sst(*e, plan, next_sym),
+            )),
+            span,
+        ),
+        Base::MutAssign(p, e) => Spanned::new(
+            SST::Base(Base::mut_assign(
+                rewrite_pattern(*p, plan),
+                rewrite_sst(*e, plan, next_sym),
+            )),
+            span,
+        ),
+        Base::Restart { body, arms } => rewrite_restart(*body, arms, plan, next_sym, span),
+        Base::Handle {
+            body,
+            arms,
+            cap_binding,
+        } => rewrite_handle(
+            *body,
+            arms,
+            cap_binding.map(|b| *b),
+            plan,
+            next_sym,
+            span,
+        ),
+        _ => unreachable!("handled in rewrite_sst_base"),
     }
 }
 

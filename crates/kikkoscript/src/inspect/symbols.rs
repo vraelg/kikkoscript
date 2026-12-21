@@ -194,251 +194,258 @@ struct SiblingBodyIndex {
 /// (values, functions, types, records, opaque types, traits, methods, effects,
 /// and nested submodules), and workspace rename targets.
 pub(super) fn index_sibling_module_defs(
-    node: &Spanned<SST>,
+    root: &Spanned<SST>,
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
     index: &mut DefIndex,
 ) {
-    let SST::Base(Base::Block(stmts)) = &node.item else {
-        return;
-    };
-    for stmt in stmts {
-        if let SST::Base(Base::Assign(pat, rhs)) = &stmt.item {
-            if let SST::ScopedModule(sm) = &rhs.item {
-                let sib_src = sm.body.span.source();
-                if !is_sibling_module_source(sib_src, user_source) {
-                    continue;
-                }
-                let sib_path = sib_src.path_display();
-                let (_, sib_docs) = partition_doc_comments(&sib_src.contents);
-                if let Some(mod_sym) = pattern_primary_sym(&pat.item) {
-                    let mod_range = span_to_text_range(&Span::point(sib_src, 0));
-                    index.sym_defs.entry(mod_sym).or_insert(mod_range);
-                    index.sibling_mod_syms.insert(mod_sym);
-                    index
-                        .sym_def_paths
-                        .entry(mod_sym)
-                        .or_insert_with(|| sib_path.clone());
-                    index.sym_kinds.entry(mod_sym).or_insert(SymbolKindTag::Module);
-
-                    let mut body_idx = SiblingBodyIndex::default();
-                    collect_sibling_body_spans(&sm.body, sib_src, &sib_docs, &mut body_idx);
-
-                    for (sub_name, sub_sym) in &body_idx.submodules {
-                        index
-                            .module_submodules
-                            .insert((mod_sym, sub_name.clone()), *sub_sym);
+    let mut work: Vec<&Spanned<SST>> = vec![root];
+    while let Some(node) = work.pop() {
+        let SST::Base(Base::Block(stmts)) = &node.item else {
+            continue;
+        };
+        let mut nested_bodies: Vec<&Spanned<SST>> = Vec::new();
+        for stmt in stmts {
+            if let SST::Base(Base::Assign(pat, rhs)) = &stmt.item {
+                if let SST::ScopedModule(sm) = &rhs.item {
+                    let sib_src = sm.body.span.source();
+                    if !is_sibling_module_source(sib_src, user_source) {
+                        continue;
                     }
+                    let sib_path = sib_src.path_display();
+                    let (_, sib_docs) = partition_doc_comments(&sib_src.contents);
+                    if let Some(mod_sym) = pattern_primary_sym(&pat.item) {
+                        let mod_range = span_to_text_range(&Span::point(sib_src, 0));
+                        index.sym_defs.entry(mod_sym).or_insert(mod_range);
+                        index.sibling_mod_syms.insert(mod_sym);
+                        index
+                            .sym_def_paths
+                            .entry(mod_sym)
+                            .or_insert_with(|| sib_path.clone());
+                        index.sym_kinds.entry(mod_sym).or_insert(SymbolKindTag::Module);
 
-                    for (export_name, sym) in &sm.exports {
-                        if export_name.ends_with("#mh") || export_name.starts_with("__") {
-                            continue;
+                        let mut body_idx = SiblingBodyIndex::default();
+                        collect_sibling_body_spans(&sm.body, sib_src, &sib_docs, &mut body_idx);
+
+                        for (sub_name, sub_sym) in &body_idx.submodules {
+                            index
+                                .module_submodules
+                                .insert((mod_sym, sub_name.clone()), *sub_sym);
                         }
-                        let (target, doc, kind) = body_idx
-                            .value_spans
-                            .get(sym)
-                            .cloned()
-                            .unwrap_or((mod_range, None, SymbolKindTag::Value));
-                        let detail = schemes.get(sym).map(format_user_scheme);
-                        let refined_kind = if kind == SymbolKindTag::Value
-                            && detail.as_deref().is_some_and(|d| d.contains("->"))
-                        {
-                            SymbolKindTag::Function
-                        } else {
-                            kind
-                        };
-                        index.module_members.insert(
-                            (mod_sym, export_name.clone()),
-                            (target, detail, doc),
-                        );
-                        index
-                            .module_member_paths
-                            .insert((mod_sym, export_name.clone()), sib_path.clone());
-                        index
-                            .module_member_kinds
-                            .insert((mod_sym, export_name.clone()), refined_kind);
-                        if let Some(local_name) = names.get(sym) {
-                            if local_name != export_name {
-                                if let Some(alias_range) =
-                                    find_pub_alias_export_range(sib_src, local_name, export_name)
-                                {
-                                    index
-                                        .module_member_rename_anchors
-                                        .insert((mod_sym, export_name.clone()), alias_range);
+
+                        for (export_name, sym) in &sm.exports {
+                            if export_name.ends_with("#mh") || export_name.starts_with("__") {
+                                continue;
+                            }
+                            let (target, doc, kind) = body_idx
+                                .value_spans
+                                .get(sym)
+                                .cloned()
+                                .unwrap_or((mod_range, None, SymbolKindTag::Value));
+                            let detail = schemes.get(sym).map(format_user_scheme);
+                            let refined_kind = if kind == SymbolKindTag::Value
+                                && detail.as_deref().is_some_and(|d| d.contains("->"))
+                            {
+                                SymbolKindTag::Function
+                            } else {
+                                kind
+                            };
+                            index.module_members.insert(
+                                (mod_sym, export_name.clone()),
+                                (target, detail, doc),
+                            );
+                            index
+                                .module_member_paths
+                                .insert((mod_sym, export_name.clone()), sib_path.clone());
+                            index
+                                .module_member_kinds
+                                .insert((mod_sym, export_name.clone()), refined_kind);
+                            if let Some(local_name) = names.get(sym) {
+                                if local_name != export_name {
+                                    if let Some(alias_range) =
+                                        find_pub_alias_export_range(sib_src, local_name, export_name)
+                                    {
+                                        index
+                                            .module_member_rename_anchors
+                                            .insert((mod_sym, export_name.clone()), alias_range);
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    // Index exported types, records, opaque types, and non-opaque ADT constructors.
-                    let type_export_pairs: Vec<(String, String)> = match &sm.type_exports {
-                        Some(texps) => texps
-                            .iter()
-                            .map(|(exp, loc)| (exp.clone(), loc.clone()))
-                            .collect(),
-                        None => body_idx
-                            .type_defs
-                            .keys()
-                            .chain(body_idx.trait_defs.keys())
-                            .map(|n| (n.clone(), n.clone()))
-                            .collect(),
-                    };
-
-                    for (exported_name, local_name) in type_export_pairs {
-                        let alias_anchor = if exported_name != local_name {
-                            find_pub_alias_export_range(sib_src, &local_name, &exported_name)
-                        } else {
-                            None
+                        // Index exported types, records, opaque types, and non-opaque ADT constructors.
+                        let type_export_pairs: Vec<(String, String)> = match &sm.type_exports {
+                            Some(texps) => texps
+                                .iter()
+                                .map(|(exp, loc)| (exp.clone(), loc.clone()))
+                                .collect(),
+                            None => body_idx
+                                .type_defs
+                                .keys()
+                                .chain(body_idx.trait_defs.keys())
+                                .map(|n| (n.clone(), n.clone()))
+                                .collect(),
                         };
-                        if let Some((target, detail, doc, is_record, is_opaque)) =
-                            body_idx.type_defs.get(&local_name).cloned()
-                        {
-                            let kind = if is_record {
-                                SymbolKindTag::Record
+
+                        for (exported_name, local_name) in type_export_pairs {
+                            let alias_anchor = if exported_name != local_name {
+                                find_pub_alias_export_range(sib_src, &local_name, &exported_name)
                             } else {
-                                SymbolKindTag::Type
+                                None
                             };
-                            index.module_type_members.insert(
-                                (mod_sym, exported_name.clone()),
-                                (target, Some(sib_path.clone()), detail.clone(), doc.clone(), false, is_record),
-                            );
-                            if let Some(ar) = alias_anchor {
+                            if let Some((target, detail, doc, is_record, is_opaque)) =
+                                body_idx.type_defs.get(&local_name).cloned()
+                            {
+                                let kind = if is_record {
+                                    SymbolKindTag::Record
+                                } else {
+                                    SymbolKindTag::Type
+                                };
+                                index.module_type_members.insert(
+                                    (mod_sym, exported_name.clone()),
+                                    (target, Some(sib_path.clone()), detail.clone(), doc.clone(), false, is_record),
+                                );
+                                if let Some(ar) = alias_anchor {
+                                    index
+                                        .module_type_rename_anchors
+                                        .insert((mod_sym, exported_name.clone()), ar);
+                                    index
+                                        .module_member_rename_anchors
+                                        .insert((mod_sym, exported_name.clone()), ar);
+                                }
+                                index.module_members.entry((mod_sym, exported_name.clone())).or_insert((
+                                    target,
+                                    Some(detail),
+                                    doc,
+                                ));
                                 index
-                                    .module_type_rename_anchors
-                                    .insert((mod_sym, exported_name.clone()), ar);
+                                    .module_member_paths
+                                    .entry((mod_sym, exported_name.clone()))
+                                    .or_insert_with(|| sib_path.clone());
                                 index
-                                    .module_member_rename_anchors
-                                    .insert((mod_sym, exported_name.clone()), ar);
-                            }
-                            index.module_members.entry((mod_sym, exported_name.clone())).or_insert((
-                                target,
-                                Some(detail),
-                                doc,
-                            ));
-                            index
-                                .module_member_paths
-                                .entry((mod_sym, exported_name.clone()))
-                                .or_insert_with(|| sib_path.clone());
-                            index
-                                .module_member_kinds
-                                .entry((mod_sym, exported_name.clone()))
-                                .or_insert(kind);
-                            if !is_opaque {
-                                if let Some(ctors) = body_idx.ctors_by_type.get(&local_name) {
-                                    let entries: Vec<(String, CtorDefEntry)> = ctors
+                                    .module_member_kinds
+                                    .entry((mod_sym, exported_name.clone()))
+                                    .or_insert(kind);
+                                if !is_opaque {
+                                    if let Some(ctors) = body_idx.ctors_by_type.get(&local_name) {
+                                        let entries: Vec<(String, CtorDefEntry)> = ctors
+                                            .iter()
+                                            .map(|(cname, crange, cdetail, cdoc)| {
+                                                (
+                                                    cname.clone(),
+                                                    (*crange, Some(sib_path.clone()), cdetail.clone(), cdoc.clone()),
+                                                )
+                                            })
+                                            .collect();
+                                        index
+                                            .module_ctors
+                                            .insert((mod_sym, exported_name.clone()), entries);
+                                    }
+                                }
+                            } else if let Some((target, detail, doc)) =
+                                body_idx.trait_defs.get(&local_name).cloned()
+                            {
+                                index.module_type_members.insert(
+                                    (mod_sym, exported_name.clone()),
+                                    (target, Some(sib_path.clone()), detail.clone(), doc.clone(), true, false),
+                                );
+                                if let Some(ar) = alias_anchor {
+                                    index
+                                        .module_type_rename_anchors
+                                        .insert((mod_sym, exported_name.clone()), ar);
+                                    index
+                                        .module_member_rename_anchors
+                                        .insert((mod_sym, exported_name.clone()), ar);
+                                }
+                                index.module_members.insert(
+                                    (mod_sym, exported_name.clone()),
+                                    (target, Some(detail), doc),
+                                );
+                                index
+                                    .module_member_paths
+                                    .insert((mod_sym, exported_name.clone()), sib_path.clone());
+                                index
+                                    .module_member_kinds
+                                    .insert((mod_sym, exported_name.clone()), SymbolKindTag::Trait);
+                                if let Some(methods) = body_idx.trait_methods.get(&local_name) {
+                                    let m_entries: Vec<(String, TextRange, Option<String>)> = methods
                                         .iter()
-                                        .map(|(cname, crange, cdetail, cdoc)| {
-                                            (
-                                                cname.clone(),
-                                                (*crange, Some(sib_path.clone()), cdetail.clone(), cdoc.clone()),
-                                            )
+                                        .map(|(mname, _, mrange, _)| {
+                                            (mname.clone(), *mrange, Some(sib_path.clone()))
                                         })
                                         .collect();
                                     index
-                                        .module_ctors
-                                        .insert((mod_sym, exported_name.clone()), entries);
+                                        .module_trait_methods
+                                        .insert((mod_sym, exported_name.clone()), m_entries);
                                 }
                             }
-                        } else if let Some((target, detail, doc)) =
-                            body_idx.trait_defs.get(&local_name).cloned()
-                        {
-                            index.module_type_members.insert(
-                                (mod_sym, exported_name.clone()),
-                                (target, Some(sib_path.clone()), detail.clone(), doc.clone(), true, false),
-                            );
-                            if let Some(ar) = alias_anchor {
-                                index
-                                    .module_type_rename_anchors
-                                    .insert((mod_sym, exported_name.clone()), ar);
-                                index
-                                    .module_member_rename_anchors
-                                    .insert((mod_sym, exported_name.clone()), ar);
-                            }
-                            index.module_members.insert(
-                                (mod_sym, exported_name.clone()),
-                                (target, Some(detail), doc),
-                            );
-                            index
-                                .module_member_paths
-                                .insert((mod_sym, exported_name.clone()), sib_path.clone());
-                            index
-                                .module_member_kinds
-                                .insert((mod_sym, exported_name.clone()), SymbolKindTag::Trait);
-                            if let Some(methods) = body_idx.trait_methods.get(&local_name) {
-                                let m_entries: Vec<(String, TextRange, Option<String>)> = methods
-                                    .iter()
-                                    .map(|(mname, _, mrange, _)| {
-                                        (mname.clone(), *mrange, Some(sib_path.clone()))
-                                    })
-                                    .collect();
-                                index
-                                    .module_trait_methods
-                                    .insert((mod_sym, exported_name.clone()), m_entries);
-                            }
                         }
-                    }
 
-                    // Also ensure exported traits that came through runtime `sm.exports`
-                    // (since `trait Name` binds a marker symbol `Name`) register as traits,
-                    // including when aliased via `@pub { Inner-Tr as Public-Tr }`.
-                    for (exp_name, sym) in &sm.exports {
-                        if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
-                            continue;
-                        }
-                        let local_tname = names.get(sym).map(String::as_str).unwrap_or(exp_name);
-                        if let Some((target, detail, doc)) = body_idx.trait_defs.get(local_tname) {
-                            index.module_type_members.entry((mod_sym, exp_name.clone())).or_insert((
-                                *target,
-                                Some(sib_path.clone()),
-                                detail.clone(),
-                                doc.clone(),
-                                true,
-                                false,
-                            ));
-                            if local_tname != exp_name {
-                                if let Some(ar) =
-                                    find_pub_alias_export_range(sib_src, local_tname, exp_name)
-                                {
+                        // Also ensure exported traits that came through runtime `sm.exports`
+                        // (since `trait Name` binds a marker symbol `Name`) register as traits,
+                        // including when aliased via `@pub { Inner-Tr as Public-Tr }`.
+                        for (exp_name, sym) in &sm.exports {
+                            if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
+                                continue;
+                            }
+                            let local_tname = names.get(sym).map(String::as_str).unwrap_or(exp_name);
+                            if let Some((target, detail, doc)) = body_idx.trait_defs.get(local_tname) {
+                                index.module_type_members.entry((mod_sym, exp_name.clone())).or_insert((
+                                    *target,
+                                    Some(sib_path.clone()),
+                                    detail.clone(),
+                                    doc.clone(),
+                                    true,
+                                    false,
+                                ));
+                                if local_tname != exp_name {
+                                    if let Some(ar) =
+                                        find_pub_alias_export_range(sib_src, local_tname, exp_name)
+                                    {
+                                        index
+                                            .module_type_rename_anchors
+                                            .entry((mod_sym, exp_name.clone()))
+                                            .or_insert(ar);
+                                        index
+                                            .module_member_rename_anchors
+                                            .entry((mod_sym, exp_name.clone()))
+                                            .or_insert(ar);
+                                    }
+                                }
+                                index.module_members.insert(
+                                    (mod_sym, exp_name.clone()),
+                                    (*target, Some(detail.clone()), doc.clone()),
+                                );
+                                index
+                                    .module_member_paths
+                                    .insert((mod_sym, exp_name.clone()), sib_path.clone());
+                                index
+                                    .module_member_kinds
+                                    .insert((mod_sym, exp_name.clone()), SymbolKindTag::Trait);
+                                if let Some(methods) = body_idx.trait_methods.get(local_tname) {
+                                    let m_entries: Vec<(String, TextRange, Option<String>)> = methods
+                                        .iter()
+                                        .map(|(mname, _, mrange, _)| {
+                                            (mname.clone(), *mrange, Some(sib_path.clone()))
+                                        })
+                                        .collect();
                                     index
-                                        .module_type_rename_anchors
+                                        .module_trait_methods
                                         .entry((mod_sym, exp_name.clone()))
-                                        .or_insert(ar);
-                                    index
-                                        .module_member_rename_anchors
-                                        .entry((mod_sym, exp_name.clone()))
-                                        .or_insert(ar);
+                                        .or_insert(m_entries);
                                 }
                             }
-                            index.module_members.insert(
-                                (mod_sym, exp_name.clone()),
-                                (*target, Some(detail.clone()), doc.clone()),
-                            );
-                            index
-                                .module_member_paths
-                                .insert((mod_sym, exp_name.clone()), sib_path.clone());
-                            index
-                                .module_member_kinds
-                                .insert((mod_sym, exp_name.clone()), SymbolKindTag::Trait);
-                            if let Some(methods) = body_idx.trait_methods.get(local_tname) {
-                                let m_entries: Vec<(String, TextRange, Option<String>)> = methods
-                                    .iter()
-                                    .map(|(mname, _, mrange, _)| {
-                                        (mname.clone(), *mrange, Some(sib_path.clone()))
-                                    })
-                                    .collect();
-                                index
-                                    .module_trait_methods
-                                    .entry((mod_sym, exp_name.clone()))
-                                    .or_insert(m_entries);
-                            }
                         }
-                    }
 
-                    // Also index nested submodules inside `sm.body`.
-                    index_sibling_module_defs(&sm.body, user_source, names, schemes, index);
+                        // Queue nested submodules inside `sm.body`.
+                        nested_bodies.push(&sm.body);
+                    }
                 }
             }
+        }
+        for nb in nested_bodies.into_iter().rev() {
+            work.push(nb);
         }
     }
 }
@@ -586,89 +593,114 @@ pub(super) fn compact_source_snippet(span: &Span, max_chars: usize) -> String {
     }
 }
 
-fn pattern_primary_sym(pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
-    match pat {
-        Pattern::Symbol(sym) => Some(*sym),
-        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => pattern_primary_sym(&inner.item),
-        Pattern::As(alias, _) => Some(alias.item),
-        _ => None,
+fn pattern_primary_sym(mut pat: &Pattern<UniqueSymbol>) -> Option<UniqueSymbol> {
+    loop {
+        match pat {
+            Pattern::Symbol(sym) => return Some(*sym),
+            Pattern::Typed(inner, _) | Pattern::Label(_, inner) => pat = &inner.item,
+            Pattern::As(alias, _) => return Some(alias.item),
+            _ => return None,
+        }
     }
 }
 
 fn pattern_primary_sym_and_span(
-    pat: &Spanned<Pattern<UniqueSymbol>>,
+    mut pat: &Spanned<Pattern<UniqueSymbol>>,
 ) -> Option<(UniqueSymbol, &Span)> {
-    match &pat.item {
-        Pattern::Symbol(sym) => Some((*sym, &pat.span)),
-        Pattern::Typed(inner, _) | Pattern::Label(_, inner) => pattern_primary_sym_and_span(inner),
-        Pattern::As(alias, _) => Some((alias.item, &alias.span)),
-        _ => None,
+    loop {
+        match &pat.item {
+            Pattern::Symbol(sym) => return Some((*sym, &pat.span)),
+            Pattern::Typed(inner, _) | Pattern::Label(_, inner) => pat = inner,
+            Pattern::As(alias, _) => return Some((alias.item, &alias.span)),
+            _ => return None,
+        }
     }
 }
 
-pub(super) fn resolve_module_sym(expr: &Spanned<SST>, index: &DefIndex) -> Option<UniqueSymbol> {
-    match &expr.item {
-        SST::Base(Base::Symbol(sym)) => {
-            let canonical = index.module_aliases.get(sym).copied().unwrap_or(*sym);
-            let has_members = index
-                .module_members
-                .keys()
-                .any(|(m, _)| *m == canonical)
-                || index
-                    .module_type_members
-                    .keys()
-                    .any(|(m, _)| *m == canonical)
-                || index
-                    .module_submodules
-                    .keys()
-                    .any(|(m, _)| *m == canonical);
-            if has_members {
-                Some(canonical)
-            } else {
-                None
+pub(super) fn resolve_module_sym(mut expr: &Spanned<SST>, index: &DefIndex) -> Option<UniqueSymbol> {
+    let mut fields: Vec<&str> = Vec::new();
+    let root_sym = loop {
+        match &expr.item {
+            SST::Base(Base::Symbol(sym)) => break *sym,
+            SST::Base(Base::Field(parent, sub_name)) => {
+                fields.push(sub_name.as_str());
+                expr = parent;
             }
+            _ => return None,
         }
-        SST::Base(Base::Field(parent, sub_name)) => {
-            let parent_mod = resolve_module_sym(parent, index)?;
-            let sub_sym = index
-                .module_submodules
-                .get(&(parent_mod, sub_name.clone()))
-                .copied()?;
-            let canonical = index.module_aliases.get(&sub_sym).copied().unwrap_or(sub_sym);
-            Some(canonical)
-        }
-        _ => None,
+    };
+    let canonical = index.module_aliases.get(&root_sym).copied().unwrap_or(root_sym);
+    let has_members = index
+        .module_members
+        .keys()
+        .any(|(m, _)| *m == canonical)
+        || index
+            .module_type_members
+            .keys()
+            .any(|(m, _)| *m == canonical)
+        || index
+            .module_submodules
+            .keys()
+            .any(|(m, _)| *m == canonical);
+    if !has_members {
+        return None;
     }
+    let mut cur = canonical;
+    for sub_name in fields.into_iter().rev() {
+        let sub_sym = index
+            .module_submodules
+            .get(&(cur, sub_name.to_string()))
+            .copied()?;
+        cur = index.module_aliases.get(&sub_sym).copied().unwrap_or(sub_sym);
+    }
+    Some(cur)
 }
 
 
 /// Returns `true` if `pat` binds at least one symbol present in `sym_set`.
 pub(super) fn pattern_intersects_sym_set(
-    pat: &Pattern<UniqueSymbol>,
+    root: &Pattern<UniqueSymbol>,
     sym_set: &HashSet<UniqueSymbol>,
 ) -> bool {
-    match pat {
-        Pattern::Symbol(s) => sym_set.contains(s),
-        Pattern::Typed(inner, _) => pattern_intersects_sym_set(&inner.item, sym_set),
-        Pattern::As(alias, inner) => {
-            sym_set.contains(&alias.item) || pattern_intersects_sym_set(&inner.item, sym_set)
+    let mut work: Vec<&Pattern<UniqueSymbol>> = vec![root];
+    while let Some(pat) = work.pop() {
+        match pat {
+            Pattern::Symbol(s) => {
+                if sym_set.contains(s) {
+                    return true;
+                }
+            }
+            Pattern::Typed(inner, _) | Pattern::Label(_, inner) => {
+                work.push(&inner.item);
+            }
+            Pattern::As(alias, inner) => {
+                if sym_set.contains(&alias.item) {
+                    return true;
+                }
+                work.push(&inner.item);
+            }
+            Pattern::Tuple(ps) => {
+                for p in ps.iter().rev() {
+                    work.push(&p.item);
+                }
+            }
+            Pattern::List { head, rest } => {
+                if let Some(r) = rest {
+                    work.push(&r.item);
+                }
+                for p in head.iter().rev() {
+                    work.push(&p.item);
+                }
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, p) in fields.iter().rev() {
+                    work.push(&p.item);
+                }
+            }
+            Pattern::Wildcard | Pattern::Lit(_) => {}
         }
-        Pattern::Tuple(ps) => ps
-            .iter()
-            .any(|p| pattern_intersects_sym_set(&p.item, sym_set)),
-        Pattern::List { head, rest } => {
-            head.iter()
-                .any(|p| pattern_intersects_sym_set(&p.item, sym_set))
-                || rest
-                    .as_ref()
-                    .is_some_and(|r| pattern_intersects_sym_set(&r.item, sym_set))
-        }
-        Pattern::Label(_, inner) => pattern_intersects_sym_set(&inner.item, sym_set),
-        Pattern::Record { fields, .. } => fields
-            .iter()
-            .any(|(_, p)| pattern_intersects_sym_set(&p.item, sym_set)),
-        Pattern::Wildcard | Pattern::Lit(_) => false,
     }
+    false
 }
 
 pub(super) fn extract_raw_macro_symbols(
@@ -714,65 +746,75 @@ pub(super) fn extract_raw_macro_symbols(
 /// used by macros are not falsely flagged as unused bindings without suppressing
 /// unrelated bindings that happen to share a macro parameter name.
 pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) -> HashSet<String> {
-    fn collect_param_names(t: &Spanned<TokenTree>, params: &mut HashSet<String>) {
-        match &t.item {
-            TokenTree::Iden(s) => {
-                params.insert(s.clone());
-            }
-            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
-                for line in lines {
-                    for tok in &line.item {
-                        collect_param_names(tok, params);
+    fn collect_param_names(root: &Spanned<TokenTree>, params: &mut HashSet<String>) {
+        let mut work: Vec<&Spanned<TokenTree>> = vec![root];
+        while let Some(t) = work.pop() {
+            match &t.item {
+                TokenTree::Iden(s) => {
+                    params.insert(s.clone());
+                }
+                TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                    for line in lines.iter().rev() {
+                        for tok in line.item.iter().rev() {
+                            work.push(tok);
+                        }
                     }
                 }
-            }
-            TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
-                for x in xs {
-                    collect_param_names(x, params);
+                TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                    for x in xs.iter().rev() {
+                        work.push(x);
+                    }
                 }
+                TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
             }
-            TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
         }
     }
 
     fn collect_idents_in_slice(
-        slice: &[Spanned<TokenTree>],
+        root_slice: &[Spanned<TokenTree>],
         params: &HashSet<String>,
         out: &mut HashSet<String>,
     ) {
-        let mut prev_is_unquote = false;
-        for tok in slice {
-            match &tok.item {
-                TokenTree::Op(op, _) if op == "$" || op == "$$" || op == "..$" => {
-                    prev_is_unquote = true;
-                }
-                TokenTree::Iden(s) => {
-                    if !prev_is_unquote && !params.contains(s) {
-                        out.insert(s.clone());
+        let mut work: Vec<&[Spanned<TokenTree>]> = vec![root_slice];
+        while let Some(slice) = work.pop() {
+            let mut prev_is_unquote = false;
+            let mut child_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            for tok in slice {
+                match &tok.item {
+                    TokenTree::Op(op, _) if op == "$" || op == "$$" || op == "..$" => {
+                        prev_is_unquote = true;
                     }
-                    prev_is_unquote = false;
-                }
-                TokenTree::Label(s) => {
-                    if !prev_is_unquote {
-                        out.insert(s.clone());
+                    TokenTree::Iden(s) => {
+                        if !prev_is_unquote && !params.contains(s) {
+                            out.insert(s.clone());
+                        }
+                        prev_is_unquote = false;
                     }
-                    prev_is_unquote = false;
-                }
-                TokenTree::Block(lines)
-                | TokenTree::Brace(lines)
-                | TokenTree::NsBrace(_, lines) => {
-                    prev_is_unquote = false;
-                    for line in lines {
-                        collect_idents_in_slice(&line.item, params, out);
+                    TokenTree::Label(s) => {
+                        if !prev_is_unquote {
+                            out.insert(s.clone());
+                        }
+                        prev_is_unquote = false;
+                    }
+                    TokenTree::Block(lines)
+                    | TokenTree::Brace(lines)
+                    | TokenTree::NsBrace(_, lines) => {
+                        prev_is_unquote = false;
+                        for line in lines {
+                            child_slices.push(&line.item);
+                        }
+                    }
+                    TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                        prev_is_unquote = false;
+                        child_slices.push(xs);
+                    }
+                    TokenTree::Lit(_) | TokenTree::Op(_, _) => {
+                        prev_is_unquote = false;
                     }
                 }
-                TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
-                    prev_is_unquote = false;
-                    collect_idents_in_slice(xs, params, out);
-                }
-                TokenTree::Lit(_) | TokenTree::Op(_, _) => {
-                    prev_is_unquote = false;
-                }
+            }
+            for cs in child_slices.into_iter().rev() {
+                work.push(cs);
             }
         }
     }
@@ -803,33 +845,36 @@ pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) ->
         }
     }
 
-    fn walk(t: &Spanned<TokenTree>, out: &mut HashSet<String>) {
+    let mut out = HashSet::new();
+    let mut work: Vec<&Spanned<TokenTree>> = vec![tree];
+    while let Some(t) = work.pop() {
         match &t.item {
             TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                let mut children: Vec<&Spanned<TokenTree>> = Vec::new();
                 for line in lines {
                     if line.item.len() >= 4
                         && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
                         && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
                     {
-                        collect_macro_rhs(&line.item[3..], out);
+                        collect_macro_rhs(&line.item[3..], &mut out);
                     } else {
                         for tok in &line.item {
-                            walk(tok, out);
+                            children.push(tok);
                         }
                     }
                 }
+                for child in children.into_iter().rev() {
+                    work.push(child);
+                }
             }
             TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
-                for x in xs {
-                    walk(x, out);
+                for x in xs.iter().rev() {
+                    work.push(x);
                 }
             }
             TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
         }
     }
-
-    let mut out = HashSet::new();
-    walk(tree, &mut out);
     out
 }
 
@@ -883,7 +928,7 @@ pub(super) fn extract_raw_root_pub_locals(tree: &Spanned<TokenTree>) -> HashSet<
 /// cross-file `DefinitionLink`s, `HoverEntry`s, and `SymbolOccurrence`s.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_cross_module_macro_refs(
-    tree: &Spanned<TokenTree>,
+    root: &Spanned<TokenTree>,
     user_source: &Arc<Source>,
     sibling_macros: &HashMap<(String, String), (TextRange, String, Option<String>)>,
     macro_defs: &mut HashMap<String, (TextRange, Option<String>, Option<String>)>,
@@ -891,15 +936,9 @@ pub(super) fn collect_cross_module_macro_refs(
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
-    fn walk(
-        tree: &Spanned<TokenTree>,
-        user_source: &Arc<Source>,
-        sibling_macros: &HashMap<(String, String), (TextRange, String, Option<String>)>,
-        macro_defs: &mut HashMap<String, (TextRange, Option<String>, Option<String>)>,
-        hovers: &mut Vec<HoverEntry>,
-        definitions: &mut Vec<DefinitionLink>,
-        occurrences: &mut Vec<SymbolOccurrence>,
-    ) {
+    let mut work: Vec<&Spanned<TokenTree>> = vec![root];
+    while let Some(tree) = work.pop() {
+        let mut children: Vec<&Spanned<TokenTree>> = Vec::new();
         match &tree.item {
             TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
                 for line in lines {
@@ -1058,15 +1097,7 @@ pub(super) fn collect_cross_module_macro_refs(
                                 }
                             }
                         }
-                        walk(
-                            &items[i],
-                            user_source,
-                            sibling_macros,
-                            macro_defs,
-                            hovers,
-                            definitions,
-                            occurrences,
-                        );
+                        children.push(&items[i]);
                         i += 1;
                     }
                 }
@@ -1118,36 +1149,21 @@ pub(super) fn collect_cross_module_macro_refs(
                             }
                         }
                     }
-                    walk(
-                        &items[i],
-                        user_source,
-                        sibling_macros,
-                        macro_defs,
-                        hovers,
-                        definitions,
-                        occurrences,
-                    );
+                    children.push(&items[i]);
                     i += 1;
                 }
             }
             TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
         }
+        for child in children.into_iter().rev() {
+            work.push(child);
+        }
     }
-
-    walk(
-        tree,
-        user_source,
-        sibling_macros,
-        macro_defs,
-        hovers,
-        definitions,
-        occurrences,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_raw_macro_refs(
-    tree: &Spanned<TokenTree>,
+    root: &Spanned<TokenTree>,
     user_source: &Arc<Source>,
     self_path: &str,
     macro_defs: &HashMap<String, (TextRange, Option<String>, Option<String>)>,
@@ -1155,115 +1171,98 @@ pub(super) fn collect_raw_macro_refs(
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
-    match &tree.item {
-        TokenTree::Block(lines) => {
-            for line in lines {
-                let skip_decl_idx = if line.item.len() >= 3
-                    && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
-                    && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
-                {
-                    Some(1usize)
-                } else {
-                    None
-                };
-                // Skip `use mod.{ ... }` lines (already handled by `collect_cross_module_macro_refs`).
-                let is_use_line = matches!(line.item.first().map(|t| &t.item), Some(TokenTree::Iden(kw)) if kw == "use")
-                    || (matches!(line.item.first().map(|t| &t.item), Some(TokenTree::Op(op, _)) if op == "@pub")
-                        && matches!(line.item.get(1).map(|t| &t.item), Some(TokenTree::Iden(kw)) if kw == "use"));
-                if is_use_line {
-                    continue;
-                }
-                for (i, item) in line.item.iter().enumerate() {
-                    if skip_decl_idx == Some(i) {
+    let mut work: Vec<&Spanned<TokenTree>> = vec![root];
+    while let Some(tree) = work.pop() {
+        let mut children: Vec<&Spanned<TokenTree>> = Vec::new();
+        match &tree.item {
+            TokenTree::Block(lines) => {
+                for line in lines {
+                    let skip_decl_idx = if line.item.len() >= 3
+                        && matches!(&line.item[0].item, TokenTree::Iden(kw) if kw == "macro")
+                        && matches!(&line.item[2].item, TokenTree::Op(op, _) if op == "=")
+                    {
+                        Some(1usize)
+                    } else {
+                        None
+                    };
+                    // Skip `use mod.{ ... }` lines (already handled by `collect_cross_module_macro_refs`).
+                    let is_use_line = matches!(line.item.first().map(|t| &t.item), Some(TokenTree::Iden(kw)) if kw == "use")
+                        || (matches!(line.item.first().map(|t| &t.item), Some(TokenTree::Op(op, _)) if op == "@pub")
+                            && matches!(line.item.get(1).map(|t| &t.item), Some(TokenTree::Iden(kw)) if kw == "use"));
+                    if is_use_line {
                         continue;
                     }
-                    // Skip `.member` after a dot so record field names never collide with macros.
-                    if i > 0 && matches!(&line.item[i - 1].item, TokenTree::Op(op, _) if op == ".") {
+                    for (i, item) in line.item.iter().enumerate() {
+                        if skip_decl_idx == Some(i) {
+                            continue;
+                        }
+                        // Skip `.member` after a dot so record field names never collide with macros.
+                        if i > 0 && matches!(&line.item[i - 1].item, TokenTree::Op(op, _) if op == ".") {
+                            continue;
+                        }
+                        children.push(item);
+                    }
+                }
+            }
+            TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                for line in lines {
+                    for (i, item) in line.item.iter().enumerate() {
+                        if i > 0 && matches!(&line.item[i - 1].item, TokenTree::Op(op, _) if op == ".") {
+                            continue;
+                        }
+                        children.push(item);
+                    }
+                }
+            }
+            TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 && matches!(&items[i - 1].item, TokenTree::Op(op, _) if op == ".") {
                         continue;
                     }
-                    collect_raw_macro_refs(
-                        item,
-                        user_source,
-                        self_path,
-                        macro_defs,
-                        hovers,
-                        definitions,
-                        occurrences,
-                    );
+                    children.push(item);
                 }
             }
-        }
-        TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
-            for line in lines {
-                for (i, item) in line.item.iter().enumerate() {
-                    if i > 0 && matches!(&line.item[i - 1].item, TokenTree::Op(op, _) if op == ".") {
-                        continue;
-                    }
-                    collect_raw_macro_refs(
-                        item,
-                        user_source,
-                        self_path,
-                        macro_defs,
-                        hovers,
-                        definitions,
-                        occurrences,
-                    );
-                }
-            }
-        }
-        TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 && matches!(&items[i - 1].item, TokenTree::Op(op, _) if op == ".") {
-                    continue;
-                }
-                collect_raw_macro_refs(
-                    item,
-                    user_source,
-                    self_path,
-                    macro_defs,
-                    hovers,
-                    definitions,
-                    occurrences,
-                );
-            }
-        }
-        TokenTree::Iden(name) => {
-            if is_user_span(&tree.span, user_source) {
-                if let Some((target, target_path, doc)) = macro_defs.get(name) {
-                    let origin = span_to_text_range(&tree.span);
-                    if target_path.is_some() || origin != *target {
-                        definitions.push(DefinitionLink {
-                            origin,
-                            target: *target,
-                            target_path: target_path.clone(),
-                        });
-                        hovers.push(HoverEntry {
-                            range: origin,
-                            contents: format_sig_hover(name, "macro", doc.as_deref()),
-                        });
-                        let anchor_path = target_path
-                            .clone()
-                            .unwrap_or_else(|| self_path.to_string());
-                        occurrences.push(SymbolOccurrence {
-                            key: SymbolTargetKey::Anchored {
-                                path: anchor_path,
-                                start_byte: target.start_byte,
-                                end_byte: target.end_byte,
-                            },
-                            name: name.clone(),
-                            range: origin,
-                            role: OccurrenceRole::Reference,
-                            kind: SymbolKindTag::Macro,
-                            is_exported: true,
-                            is_builtin: false,
-                            target_path: target_path.clone(),
-                            target_range: Some(*target),
-                        });
+            TokenTree::Iden(name) => {
+                if is_user_span(&tree.span, user_source) {
+                    if let Some((target, target_path, doc)) = macro_defs.get(name) {
+                        let origin = span_to_text_range(&tree.span);
+                        if target_path.is_some() || origin != *target {
+                            definitions.push(DefinitionLink {
+                                origin,
+                                target: *target,
+                                target_path: target_path.clone(),
+                            });
+                            hovers.push(HoverEntry {
+                                range: origin,
+                                contents: format_sig_hover(name, "macro", doc.as_deref()),
+                            });
+                            let anchor_path = target_path
+                                .clone()
+                                .unwrap_or_else(|| self_path.to_string());
+                            occurrences.push(SymbolOccurrence {
+                                key: SymbolTargetKey::Anchored {
+                                    path: anchor_path,
+                                    start_byte: target.start_byte,
+                                    end_byte: target.end_byte,
+                                },
+                                name: name.clone(),
+                                range: origin,
+                                role: OccurrenceRole::Reference,
+                                kind: SymbolKindTag::Macro,
+                                is_exported: true,
+                                is_builtin: false,
+                                target_path: target_path.clone(),
+                                target_range: Some(*target),
+                            });
+                        }
                     }
                 }
             }
+            TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
         }
-        TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
+        for child in children.into_iter().rev() {
+            work.push(child);
+        }
     }
 }
 
@@ -1683,350 +1682,303 @@ fn find_pub_alias_export_range(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_pattern_defs(
-    pat: &Spanned<Pattern<UniqueSymbol>>,
+    root_pat: &Spanned<Pattern<UniqueSymbol>>,
     is_param: bool,
-    in_record_field: Option<&str>,
+    root_record_field: Option<&str>,
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     index: &mut DefIndex,
     mut sink: Option<&mut SymbolSink<'_>>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
-    match &pat.item {
-        Pattern::Symbol(sym) => {
-            if is_user_span(&pat.span, user_source) {
-                let sel = span_to_text_range(&pat.span);
-                let is_reassignment = index
-                    .sym_defs
-                    .get(sym)
-                    .is_some_and(|&existing| existing != sel);
-                index.sym_defs.entry(*sym).or_insert(sel);
-                let sym_kind = if index.mut_syms.contains(sym) {
-                    SymbolKindTag::Mutable
-                } else if let Some(ref s) = sink {
-                    s.sym_kind_tag
-                } else if is_param {
-                    SymbolKindTag::Parameter
-                } else {
-                    SymbolKindTag::Value
-                };
-                index.sym_kinds.entry(*sym).or_insert(sym_kind);
-                if !is_reassignment {
-                    if let Some(ref mut s) = sink {
-                        if let Some(ref doc) = s.doc {
-                            index.sym_docs.entry(*sym).or_insert_with(|| doc.clone());
-                        }
-                        if let Some(name) = s.names.get(sym) {
-                            let is_exp = s.is_exported_top
-                                && (s.owner_mod.is_some()
-                                    || !index.root_has_pub
-                                    || (index.root_pub_locals.contains(name)
-                                        && !index.root_pub_aliased_only_locals.contains(name)));
-                            if is_exp {
-                                index.sym_is_exported.insert(*sym);
-                            }
-                            if s.owner_mod.is_none() {
-                                index.top_level_syms.entry(name.clone()).or_insert(*sym);
-                            }
-                            let detail = s.schemes.get(sym).map(format_user_scheme);
-                            if let Some(mod_sym) = s.owner_mod {
-                                index.module_members.insert(
-                                    (mod_sym, name.clone()),
-                                    (sel, detail.clone(), s.doc.clone()),
-                                );
-                                index
-                                    .module_member_kinds
-                                    .insert((mod_sym, name.clone()), sym_kind);
-                                if sym_kind == SymbolKindTag::Module {
-                                    index.module_submodules.insert((mod_sym, name.clone()), *sym);
+    enum PatDefWork<'a> {
+        Visit(&'a Spanned<Pattern<UniqueSymbol>>, Option<&'a str>),
+        AfterTyped(
+            &'a Spanned<Pattern<UniqueSymbol>>,
+            &'a Spanned<Pattern<UniqueSymbol>>,
+        ),
+    }
+
+    let mut work: Vec<PatDefWork<'_>> = vec![PatDefWork::Visit(root_pat, root_record_field)];
+    while let Some(item) = work.pop() {
+        match item {
+            PatDefWork::AfterTyped(pat, inner) => {
+                // Record the standalone type-signature name (`foo :: T` above
+                // `foo = ...`) as an occurrence sharing the same key so rename
+                // keeps the signature line synchronized with the definition.
+                if is_user_span(&pat.span, user_source) && is_user_span(&inner.span, user_source) {
+                    let outer_start = pat.span.start();
+                    if outer_start < inner.span.start() {
+                        if let Pattern::Symbol(sym) = &inner.item {
+                            if let Some(name) = names.get(sym) {
+                                let sig_end = outer_start.saturating_add(name.len());
+                                if user_source.contents.get(outer_start..sig_end)
+                                    == Some(name.as_str())
+                                {
+                                    let sig_range = span_to_text_range(&Span::new(
+                                        user_source,
+                                        outer_start,
+                                        name.len(),
+                                    ));
+                                    let sym_kind = index
+                                        .sym_kinds
+                                        .get(sym)
+                                        .copied()
+                                        .unwrap_or(SymbolKindTag::Value);
+                                    let is_exported = index.sym_is_exported.contains(sym);
+                                    let key = index.key_for_sym(*sym, sym_kind);
+                                    occurrences.push(SymbolOccurrence {
+                                        key,
+                                        name: name.clone(),
+                                        range: sig_range,
+                                        role: OccurrenceRole::Reference,
+                                        kind: sym_kind,
+                                        is_exported,
+                                        is_builtin: false,
+                                        target_path: None,
+                                        target_range: index.sym_defs.get(sym).copied(),
+                                    });
                                 }
                             }
-                            s.out.push(DocumentSymbolInfo {
-                                name: name.clone(),
-                                kind: s.kind,
-                                detail,
-                                doc: s.doc.clone(),
-                                range: s.full_range,
-                                selection_range: sel,
-                                children: core::mem::take(&mut s.children),
-                                is_public: true,
-                            });
                         }
-                    }
-                    if let Some(name) = names.get(sym) {
-                        if !name.starts_with("__") && !name.contains('#') {
-                            let is_pun = in_record_field == Some(name.as_str())
-                                && user_source
-                                    .contents
-                                    .get(..pat.span.start())
-                                    .is_none_or(|before| !before.trim_end().ends_with('='));
-                            let role = if is_pun {
-                                OccurrenceRole::PunnedFieldPat
-                            } else {
-                                OccurrenceRole::Declaration
-                            };
-                            let is_exported = index.sym_is_exported.contains(sym);
-                            let key = index.key_for_sym(*sym, sym_kind);
-                            occurrences.push(SymbolOccurrence {
-                                key,
-                                name: name.clone(),
-                                range: sel,
-                                role,
-                                kind: sym_kind,
-                                is_exported,
-                                is_builtin: false,
-                                target_path: None,
-                                target_range: Some(sel),
-                            });
-                        }
-                    }
-                } else if let Some(name) = names.get(sym) {
-                    if !name.starts_with("__") && !name.contains('#') {
-                        let is_exported = index.sym_is_exported.contains(sym);
-                        let key = index.key_for_sym(*sym, sym_kind);
-                        occurrences.push(SymbolOccurrence {
-                            key,
-                            name: name.clone(),
-                            range: sel,
-                            role: OccurrenceRole::Reference,
-                            kind: sym_kind,
-                            is_exported,
-                            is_builtin: false,
-                            target_path: index.sym_def_paths.get(sym).cloned(),
-                            target_range: index.sym_defs.get(sym).copied(),
-                        });
                     }
                 }
             }
-        }
-        Pattern::Typed(inner, _) => {
-            collect_pattern_defs(
-                inner,
-                is_param,
-                None,
-                user_source,
-                names,
-                index,
-                sink,
-                occurrences,
-            );
-            // Record the standalone type-signature name (`foo :: T` above
-            // `foo = ...`) as an occurrence sharing the same key so rename
-            // keeps the signature line synchronized with the definition.
-            if is_user_span(&pat.span, user_source) && is_user_span(&inner.span, user_source) {
-                let outer_start = pat.span.start();
-                if outer_start < inner.span.start() {
-                    if let Pattern::Symbol(sym) = &inner.item {
-                        if let Some(name) = names.get(sym) {
-                            let sig_end = outer_start.saturating_add(name.len());
-                            if user_source.contents.get(outer_start..sig_end)
-                                == Some(name.as_str())
-                            {
-                                let sig_range = span_to_text_range(&Span::new(
-                                    user_source,
-                                    outer_start,
-                                    name.len(),
-                                ));
-                                let sym_kind = index
-                                    .sym_kinds
-                                    .get(sym)
-                                    .copied()
-                                    .unwrap_or(SymbolKindTag::Value);
+            PatDefWork::Visit(pat, in_record_field) => match &pat.item {
+                Pattern::Symbol(sym) => {
+                    if is_user_span(&pat.span, user_source) {
+                        let sel = span_to_text_range(&pat.span);
+                        let is_reassignment = index
+                            .sym_defs
+                            .get(sym)
+                            .is_some_and(|&existing| existing != sel);
+                        index.sym_defs.entry(*sym).or_insert(sel);
+                        let sym_kind = if index.mut_syms.contains(sym) {
+                            SymbolKindTag::Mutable
+                        } else if let Some(ref s) = sink {
+                            s.sym_kind_tag
+                        } else if is_param {
+                            SymbolKindTag::Parameter
+                        } else {
+                            SymbolKindTag::Value
+                        };
+                        index.sym_kinds.entry(*sym).or_insert(sym_kind);
+                        if !is_reassignment {
+                            if let Some(ref mut s) = sink {
+                                if let Some(ref doc) = s.doc {
+                                    index.sym_docs.entry(*sym).or_insert_with(|| doc.clone());
+                                }
+                                if let Some(name) = s.names.get(sym) {
+                                    let is_exp = s.is_exported_top
+                                        && (s.owner_mod.is_some()
+                                            || !index.root_has_pub
+                                            || (index.root_pub_locals.contains(name)
+                                                && !index.root_pub_aliased_only_locals.contains(name)));
+                                    if is_exp {
+                                        index.sym_is_exported.insert(*sym);
+                                    }
+                                    if s.owner_mod.is_none() {
+                                        index.top_level_syms.entry(name.clone()).or_insert(*sym);
+                                    }
+                                    let detail = s.schemes.get(sym).map(format_user_scheme);
+                                    if let Some(mod_sym) = s.owner_mod {
+                                        index.module_members.insert(
+                                            (mod_sym, name.clone()),
+                                            (sel, detail.clone(), s.doc.clone()),
+                                        );
+                                        index
+                                            .module_member_kinds
+                                            .insert((mod_sym, name.clone()), sym_kind);
+                                        if sym_kind == SymbolKindTag::Module {
+                                            index.module_submodules.insert((mod_sym, name.clone()), *sym);
+                                        }
+                                    }
+                                    s.out.push(DocumentSymbolInfo {
+                                        name: name.clone(),
+                                        kind: s.kind,
+                                        detail,
+                                        doc: s.doc.clone(),
+                                        range: s.full_range,
+                                        selection_range: sel,
+                                        children: core::mem::take(&mut s.children),
+                                        is_public: true,
+                                    });
+                                }
+                            }
+                            if let Some(name) = names.get(sym) {
+                                if !name.starts_with("__") && !name.contains('#') {
+                                    let is_pun = in_record_field == Some(name.as_str())
+                                        && user_source
+                                            .contents
+                                            .get(..pat.span.start())
+                                            .is_none_or(|before| !before.trim_end().ends_with('='));
+                                    let role = if is_pun {
+                                        OccurrenceRole::PunnedFieldPat
+                                    } else {
+                                        OccurrenceRole::Declaration
+                                    };
+                                    let is_exported = index.sym_is_exported.contains(sym);
+                                    let key = index.key_for_sym(*sym, sym_kind);
+                                    occurrences.push(SymbolOccurrence {
+                                        key,
+                                        name: name.clone(),
+                                        range: sel,
+                                        role,
+                                        kind: sym_kind,
+                                        is_exported,
+                                        is_builtin: false,
+                                        target_path: None,
+                                        target_range: Some(sel),
+                                    });
+                                }
+                            }
+                        } else if let Some(name) = names.get(sym) {
+                            if !name.starts_with("__") && !name.contains('#') {
                                 let is_exported = index.sym_is_exported.contains(sym);
                                 let key = index.key_for_sym(*sym, sym_kind);
                                 occurrences.push(SymbolOccurrence {
                                     key,
                                     name: name.clone(),
-                                    range: sig_range,
+                                    range: sel,
                                     role: OccurrenceRole::Reference,
                                     kind: sym_kind,
                                     is_exported,
                                     is_builtin: false,
-                                    target_path: None,
+                                    target_path: index.sym_def_paths.get(sym).cloned(),
                                     target_range: index.sym_defs.get(sym).copied(),
                                 });
                             }
                         }
                     }
                 }
-            }
-        }
-        Pattern::Label(_, inner) => {
-            collect_pattern_defs(
-                inner,
-                is_param,
-                None,
-                user_source,
-                names,
-                index,
-                sink,
-                occurrences,
-            );
-        }
-        Pattern::As(alias, inner) => {
-            if is_user_span(&alias.span, user_source) {
-                let sel = span_to_text_range(&alias.span);
-                let is_reassignment = index
-                    .sym_defs
-                    .get(&alias.item)
-                    .is_some_and(|&existing| existing != sel);
-                index.sym_defs.entry(alias.item).or_insert(sel);
-                let sym_kind = if index.mut_syms.contains(&alias.item) {
-                    SymbolKindTag::Mutable
-                } else if is_param {
-                    SymbolKindTag::Parameter
-                } else {
-                    SymbolKindTag::Value
-                };
-                index.sym_kinds.entry(alias.item).or_insert(sym_kind);
-                if !is_reassignment {
-                    if let Some(ref mut s) = sink {
-                        if let Some(ref doc) = s.doc {
-                            index
-                                .sym_docs
-                                .entry(alias.item)
-                                .or_insert_with(|| doc.clone());
-                        }
-                        if let Some(name) = s.names.get(&alias.item) {
-                            let is_exp = s.is_exported_top
-                                && (s.owner_mod.is_some()
-                                    || !index.root_has_pub
-                                    || (index.root_pub_locals.contains(name)
-                                        && !index.root_pub_aliased_only_locals.contains(name)));
-                            if is_exp {
-                                index.sym_is_exported.insert(alias.item);
+                Pattern::Typed(inner, _) => {
+                    work.push(PatDefWork::AfterTyped(pat, inner));
+                    work.push(PatDefWork::Visit(inner, None));
+                }
+                Pattern::Label(_, inner) => {
+                    work.push(PatDefWork::Visit(inner, None));
+                }
+                Pattern::As(alias, inner) => {
+                    if is_user_span(&alias.span, user_source) {
+                        let sel = span_to_text_range(&alias.span);
+                        let is_reassignment = index
+                            .sym_defs
+                            .get(&alias.item)
+                            .is_some_and(|&existing| existing != sel);
+                        index.sym_defs.entry(alias.item).or_insert(sel);
+                        let sym_kind = if index.mut_syms.contains(&alias.item) {
+                            SymbolKindTag::Mutable
+                        } else if is_param {
+                            SymbolKindTag::Parameter
+                        } else {
+                            SymbolKindTag::Value
+                        };
+                        index.sym_kinds.entry(alias.item).or_insert(sym_kind);
+                        if !is_reassignment {
+                            if let Some(ref mut s) = sink {
+                                if let Some(ref doc) = s.doc {
+                                    index
+                                        .sym_docs
+                                        .entry(alias.item)
+                                        .or_insert_with(|| doc.clone());
+                                }
+                                if let Some(name) = s.names.get(&alias.item) {
+                                    let is_exp = s.is_exported_top
+                                        && (s.owner_mod.is_some()
+                                            || !index.root_has_pub
+                                            || (index.root_pub_locals.contains(name)
+                                                && !index.root_pub_aliased_only_locals.contains(name)));
+                                    if is_exp {
+                                        index.sym_is_exported.insert(alias.item);
+                                    }
+                                    let detail = s.schemes.get(&alias.item).map(format_user_scheme);
+                                    if let Some(mod_sym) = s.owner_mod {
+                                        index.module_members.insert(
+                                            (mod_sym, name.clone()),
+                                            (sel, detail.clone(), s.doc.clone()),
+                                        );
+                                        index
+                                            .module_member_kinds
+                                            .insert((mod_sym, name.clone()), sym_kind);
+                                    }
+                                    s.out.push(DocumentSymbolInfo {
+                                        name: name.clone(),
+                                        kind: s.kind,
+                                        detail,
+                                        doc: s.doc.clone(),
+                                        range: s.full_range,
+                                        selection_range: sel,
+                                        children: core::mem::take(&mut s.children),
+                                        is_public: true,
+                                    });
+                                }
                             }
-                            let detail = s.schemes.get(&alias.item).map(format_user_scheme);
-                            if let Some(mod_sym) = s.owner_mod {
-                                index.module_members.insert(
-                                    (mod_sym, name.clone()),
-                                    (sel, detail.clone(), s.doc.clone()),
-                                );
-                                index
-                                    .module_member_kinds
-                                    .insert((mod_sym, name.clone()), sym_kind);
+                            if let Some(name) = names.get(&alias.item) {
+                                if !name.starts_with("__") && !name.contains('#') {
+                                    let is_exported = index.sym_is_exported.contains(&alias.item);
+                                    let key = index.key_for_sym(alias.item, sym_kind);
+                                    occurrences.push(SymbolOccurrence {
+                                        key,
+                                        name: name.clone(),
+                                        range: sel,
+                                        role: OccurrenceRole::Declaration,
+                                        kind: sym_kind,
+                                        is_exported,
+                                        is_builtin: false,
+                                        target_path: None,
+                                        target_range: Some(sel),
+                                    });
+                                }
                             }
-                            s.out.push(DocumentSymbolInfo {
-                                name: name.clone(),
-                                kind: s.kind,
-                                detail,
-                                doc: s.doc.clone(),
-                                range: s.full_range,
-                                selection_range: sel,
-                                children: core::mem::take(&mut s.children),
-                                is_public: true,
-                            });
+                        } else if let Some(name) = names.get(&alias.item) {
+                            if !name.starts_with("__") && !name.contains('#') {
+                                let is_exported = index.sym_is_exported.contains(&alias.item);
+                                let key = index.key_for_sym(alias.item, sym_kind);
+                                occurrences.push(SymbolOccurrence {
+                                    key,
+                                    name: name.clone(),
+                                    range: sel,
+                                    role: OccurrenceRole::Reference,
+                                    kind: sym_kind,
+                                    is_exported,
+                                    is_builtin: false,
+                                    target_path: index.sym_def_paths.get(&alias.item).cloned(),
+                                    target_range: index.sym_defs.get(&alias.item).copied(),
+                                });
+                            }
                         }
                     }
-                    if let Some(name) = names.get(&alias.item) {
-                        if !name.starts_with("__") && !name.contains('#') {
-                            let is_exported = index.sym_is_exported.contains(&alias.item);
-                            let key = index.key_for_sym(alias.item, sym_kind);
-                            occurrences.push(SymbolOccurrence {
-                                key,
-                                name: name.clone(),
-                                range: sel,
-                                role: OccurrenceRole::Declaration,
-                                kind: sym_kind,
-                                is_exported,
-                                is_builtin: false,
-                                target_path: None,
-                                target_range: Some(sel),
-                            });
-                        }
-                    }
-                } else if let Some(name) = names.get(&alias.item) {
-                    if !name.starts_with("__") && !name.contains('#') {
-                        let is_exported = index.sym_is_exported.contains(&alias.item);
-                        let key = index.key_for_sym(alias.item, sym_kind);
-                        occurrences.push(SymbolOccurrence {
-                            key,
-                            name: name.clone(),
-                            range: sel,
-                            role: OccurrenceRole::Reference,
-                            kind: sym_kind,
-                            is_exported,
-                            is_builtin: false,
-                            target_path: index.sym_def_paths.get(&alias.item).cloned(),
-                            target_range: index.sym_defs.get(&alias.item).copied(),
-                        });
+                    work.push(PatDefWork::Visit(inner, None));
+                }
+                Pattern::Tuple(items) => {
+                    for item in items.iter().rev() {
+                        work.push(PatDefWork::Visit(item, None));
                     }
                 }
-            }
-            collect_pattern_defs(
-                inner,
-                is_param,
-                None,
-                user_source,
-                names,
-                index,
-                sink,
-                occurrences,
-            );
+                Pattern::List { head, rest } => {
+                    if let Some(r) = rest {
+                        work.push(PatDefWork::Visit(r, None));
+                    }
+                    for item in head.iter().rev() {
+                        work.push(PatDefWork::Visit(item, None));
+                    }
+                }
+                Pattern::Record { fields, .. } => {
+                    for (fname, p) in fields.iter().rev() {
+                        work.push(PatDefWork::Visit(p, Some(fname.as_str())));
+                    }
+                }
+                Pattern::Wildcard | Pattern::Lit(_) => {}
+            },
         }
-        Pattern::Tuple(items) => {
-            for item in items {
-                collect_pattern_defs(
-                    item,
-                    is_param,
-                    None,
-                    user_source,
-                    names,
-                    index,
-                    sink.as_deref_mut(),
-                    occurrences,
-                );
-            }
-        }
-        Pattern::List { head, rest } => {
-            for item in head {
-                collect_pattern_defs(
-                    item,
-                    is_param,
-                    None,
-                    user_source,
-                    names,
-                    index,
-                    sink.as_deref_mut(),
-                    occurrences,
-                );
-            }
-            if let Some(r) = rest {
-                collect_pattern_defs(
-                    r,
-                    is_param,
-                    None,
-                    user_source,
-                    names,
-                    index,
-                    sink,
-                    occurrences,
-                );
-            }
-        }
-        Pattern::Record { fields, .. } => {
-            for (fname, p) in fields {
-                collect_pattern_defs(
-                    p,
-                    is_param,
-                    Some(fname.as_str()),
-                    user_source,
-                    names,
-                    index,
-                    sink.as_deref_mut(),
-                    occurrences,
-                );
-            }
-        }
-        Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_defs_and_symbols(
-    node: &Spanned<SST>,
-    is_top_level: bool,
-    owner_mod: Option<UniqueSymbol>,
+    root: &Spanned<SST>,
+    root_is_top_level: bool,
+    root_owner_mod: Option<UniqueSymbol>,
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
@@ -2036,363 +1988,76 @@ pub(super) fn collect_defs_and_symbols(
     hovers: &mut Vec<HoverEntry>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
-    match &node.item {
-        SST::Base(base) => match base {
-            Base::Block(stmts) => {
-                for stmt in stmts {
-                    collect_defs_and_symbols(
-                        stmt,
-                        is_top_level,
-                        owner_mod,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
+    enum DefWork<'a> {
+        Visit {
+            node: &'a Spanned<SST>,
+            is_top_level: bool,
+            owner_mod: Option<UniqueSymbol>,
+        },
+        PatDefs {
+            pat: &'a Spanned<Pattern<UniqueSymbol>>,
+            is_param: bool,
+        },
+        FinishScopedModule {
+            node: &'a Spanned<SST>,
+            pat: &'a Spanned<Pattern<UniqueSymbol>>,
+            sm: &'a crate::construct::tree::ScopedModule<Spanned<SST>>,
+            is_top_level: bool,
+            owner_mod: Option<UniqueSymbol>,
+            kind: DocumentSymbolKind,
+            sym_kind_tag: SymbolKindTag,
+        },
+    }
+
+    let mut work: Vec<DefWork<'_>> = vec![DefWork::Visit {
+        node: root,
+        is_top_level: root_is_top_level,
+        owner_mod: root_owner_mod,
+    }];
+    let mut nested_symbols: Vec<Vec<DocumentSymbolInfo>> = Vec::new();
+
+    while let Some(item) = work.pop() {
+        match item {
+            DefWork::PatDefs { pat, is_param } => {
+                collect_pattern_defs(
+                    pat,
+                    is_param,
+                    None,
+                    user_source,
+                    names,
+                    index,
+                    None,
+                    occurrences,
+                );
             }
-            Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
-                // Record top-level `std.*` symbols (such as `OpenTopLevel` rebinds for
-                // `Write`, `Exit`, `Read-File`, `Par-Map`, `Term-Enter-Raw`) without
-                // sweeping in `<prelude>` internals or `std = mod do ... end`.
-                if is_top_level
-                    && owner_mod.is_none()
-                    && matches!(base, Base::Assign(_, _))
-                    && !matches!(&rhs.item, SST::ScopedModule(_))
-                    && !is_user_span(&node.span, user_source)
-                    && is_std_source_path(&node.span.source().path_display())
-                {
-                    if let Some(sym) = pattern_primary_sym(&pat.item) {
-                        if names
-                            .get(&sym)
-                            .is_some_and(|n| n != "std" && !super::docs::is_synthetic_sym_name(n))
-                        {
-                            index.std_top_level_syms.insert(sym);
+            DefWork::FinishScopedModule {
+                node,
+                pat,
+                sm,
+                is_top_level,
+                owner_mod,
+                kind,
+                sym_kind_tag,
+            } => {
+                let mut mod_children = nested_symbols.pop().unwrap_or_default();
+                if let Some(ref type_exports) = sm.type_exports {
+                    let mut pub_locals: HashSet<&str> = HashSet::new();
+                    for (exp_name, sym) in &sm.exports {
+                        if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
+                            continue;
                         }
+                        if let Some(local_name) = names.get(sym) {
+                            pub_locals.insert(local_name.as_str());
+                        }
+                    }
+                    for (_, local_type) in type_exports.iter() {
+                        pub_locals.insert(local_type.as_str());
+                    }
+                    for child in &mut mod_children {
+                        child.is_public = pub_locals.contains(child.name.as_str());
                     }
                 }
-
-                // `use mod.{ a, b }` lowers to `Assign(Record { ... }, Symbol(mod_sym))`.
-                // Link imported names directly to their definitions inside the module,
-                // recording `SymbolOccurrence`s for workspace rename and surfacing
-                // `@pub use` re-exports in `symbols` for `kk doc`.
-                if is_user_span(&node.span, user_source)
-                    && pattern_intersects_sym_set(&pat.item, &index.use_import_syms)
-                {
-                    if let Some(mod_sym) = resolve_module_sym(rhs, index) {
-                        // Link the module root itself in `use mod.{ ... }` to its definition/file.
-                        if is_user_span(&rhs.span, user_source) {
-                            if let Some(&mod_target) = index.sym_defs.get(&mod_sym) {
-                                definitions.push(DefinitionLink {
-                                    origin: span_to_text_range(&rhs.span),
-                                    target: mod_target,
-                                    target_path: index.sym_def_paths.get(&mod_sym).cloned(),
-                                });
-                            }
-                        }
-                        if let Pattern::Record { fields, .. } = &pat.item {
-                            for (field_name, fpat) in fields {
-                                let local_sym_opt = pattern_primary_sym(&fpat.item);
-                                let local_name_opt =
-                                    local_sym_opt.and_then(|s| names.get(&s).cloned());
-                                let is_aliased = local_name_opt
-                                    .as_deref()
-                                    .is_some_and(|ln| ln != field_name.as_str());
-                                let is_pub_use = local_sym_opt
-                                    .is_some_and(|s| index.pub_use_import_syms.contains(&s));
-
-                                if let Some((target, detail, member_doc)) =
-                                    index.module_members.get(&(mod_sym, field_name.clone())).cloned()
-                                {
-                                    let target_path = index
-                                        .module_member_paths
-                                        .get(&(mod_sym, field_name.clone()))
-                                        .cloned();
-                                    let rename_anchor = index
-                                        .module_member_rename_anchors
-                                        .get(&(mod_sym, field_name.clone()))
-                                        .copied()
-                                        .unwrap_or(target);
-                                    let member_kind = index
-                                        .module_member_kinds
-                                        .get(&(mod_sym, field_name.clone()))
-                                        .copied()
-                                        .unwrap_or(SymbolKindTag::Value);
-                                    if is_user_span(&fpat.span, user_source) {
-                                        let origin = span_to_text_range(&fpat.span);
-                                        definitions.push(DefinitionLink {
-                                            origin,
-                                            target,
-                                            target_path: target_path.clone(),
-                                        });
-                                        let anchored = index.anchored_key(
-                                            target_path.as_deref(),
-                                            rename_anchor,
-                                            member_kind,
-                                        );
-                                        if is_aliased {
-                                            if let Some(src_range) = find_use_alias_source_range(
-                                                &node.span,
-                                                field_name,
-                                                origin,
-                                            ) {
-                                                if src_range != origin {
-                                                    definitions.push(DefinitionLink {
-                                                        origin: src_range,
-                                                        target,
-                                                        target_path: target_path.clone(),
-                                                    });
-                                                    occurrences.push(SymbolOccurrence {
-                                                        key: anchored,
-                                                        name: field_name.clone(),
-                                                        range: src_range,
-                                                        role: OccurrenceRole::UseImportSource,
-                                                        kind: member_kind,
-                                                        is_exported: true,
-                                                        is_builtin: false,
-                                                        target_path: target_path.clone(),
-                                                        target_range: Some(target),
-                                                    });
-                                                }
-                                            }
-                                            if let Some(local_sym) = local_sym_opt {
-                                                occurrences.push(SymbolOccurrence {
-                                                    key: SymbolTargetKey::Local(local_sym.0),
-                                                    name: local_name_opt
-                                                        .clone()
-                                                        .unwrap_or_else(|| field_name.clone()),
-                                                    range: origin,
-                                                    role: OccurrenceRole::UseImportAlias,
-                                                    kind: member_kind,
-                                                    is_exported: is_pub_use,
-                                                    is_builtin: false,
-                                                    target_path: None,
-                                                    target_range: Some(origin),
-                                                });
-                                            }
-                                        } else {
-                                            occurrences.push(SymbolOccurrence {
-                                                key: anchored,
-                                                name: field_name.clone(),
-                                                range: origin,
-                                                role: OccurrenceRole::UseImport,
-                                                kind: member_kind,
-                                                is_exported: true,
-                                                is_builtin: false,
-                                                target_path: target_path.clone(),
-                                                target_range: Some(target),
-                                            });
-                                        }
-                                    }
-                                    if let Some(local_sym) = local_sym_opt {
-                                        if !is_aliased {
-                                            index.sym_defs.insert(local_sym, target);
-                                            if rename_anchor != target {
-                                                index
-                                                    .sym_rename_anchors
-                                                    .insert(local_sym, rename_anchor);
-                                            }
-                                            index.sym_def_paths.insert(
-                                                local_sym,
-                                                target_path
-                                                    .clone()
-                                                    .unwrap_or_else(|| index.self_path.clone()),
-                                            );
-                                        } else if is_user_span(&fpat.span, user_source) {
-                                            index
-                                                .sym_defs
-                                                .insert(local_sym, span_to_text_range(&fpat.span));
-                                        }
-                                        index.sym_kinds.insert(local_sym, member_kind);
-                                        if let Some(ref d) = member_doc {
-                                            index.sym_docs.insert(local_sym, d.clone());
-                                        }
-                                        if let Some(&sub_mod) = index
-                                            .module_submodules
-                                            .get(&(mod_sym, field_name.clone()))
-                                        {
-                                            index.module_aliases.insert(local_sym, sub_mod);
-                                        }
-                                        // If this imported runtime symbol is a trait marker, also
-                                        // bring its trait def, rename anchor, & methods into local `DefIndex`.
-                                        if let Some((ttarget, tpath, tdetail, tdoc, true, _)) = index
-                                            .module_type_members
-                                            .get(&(mod_sym, field_name.clone()))
-                                            .cloned()
-                                        {
-                                            let bind_name = local_name_opt
-                                                .clone()
-                                                .unwrap_or_else(|| field_name.clone());
-                                            index.trait_defs.insert(
-                                                bind_name.clone(),
-                                                (ttarget, tpath.clone(), tdetail, tdoc),
-                                            );
-                                            if !is_aliased {
-                                                let tr_anchor = index
-                                                    .module_type_rename_anchors
-                                                    .get(&(mod_sym, field_name.clone()))
-                                                    .copied()
-                                                    .unwrap_or(rename_anchor);
-                                                index.trait_rename_anchors.insert(
-                                                    bind_name.clone(),
-                                                    (tpath, tr_anchor, true),
-                                                );
-                                            } else if is_user_span(&fpat.span, user_source) {
-                                                index.trait_rename_anchors.insert(
-                                                    bind_name.clone(),
-                                                    (None, span_to_text_range(&fpat.span), is_pub_use),
-                                                );
-                                            }
-                                            if let Some(methods) = index
-                                                .module_trait_methods
-                                                .get(&(mod_sym, field_name.clone()))
-                                                .cloned()
-                                            {
-                                                for (mname, mrange, mpath) in methods {
-                                                    index
-                                                        .trait_method_defs
-                                                        .insert((bind_name.clone(), mname), (mrange, mpath));
-                                                }
-                                            }
-                                        }
-                                        if is_pub_use && is_top_level && is_user_span(&fpat.span, user_source) {
-                                            let exp_name = local_name_opt
-                                                .unwrap_or_else(|| field_name.clone());
-                                            let sym_doc_kind = match member_kind {
-                                                SymbolKindTag::Function => DocumentSymbolKind::Function,
-                                                SymbolKindTag::Module => DocumentSymbolKind::Module,
-                                                SymbolKindTag::Trait => DocumentSymbolKind::Trait,
-                                                SymbolKindTag::Type | SymbolKindTag::Record => {
-                                                    DocumentSymbolKind::Type
-                                                }
-                                                SymbolKindTag::Effect => DocumentSymbolKind::Effect,
-                                                _ => DocumentSymbolKind::Variable,
-                                            };
-                                            let sel = span_to_text_range(&fpat.span);
-                                            symbols.push(DocumentSymbolInfo {
-                                                name: exp_name,
-                                                kind: sym_doc_kind,
-                                                detail: detail.or_else(|| {
-                                                    schemes.get(&local_sym).map(format_user_scheme)
-                                                }),
-                                                doc: member_doc,
-                                                range: span_to_text_range(&node.span),
-                                                selection_range: sel,
-                                                children: Vec::new(),
-                                                is_public: true,
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    collect_pattern_defs(
-                                        fpat,
-                                        false,
-                                        None,
-                                        user_source,
-                                        names,
-                                        index,
-                                        None,
-                                        occurrences,
-                                    );
-                                }
-                            }
-                            return;
-                        }
-                    }
-                    if let (Some(lhs_sym), Some(rhs_mod)) = (
-                        pattern_primary_sym(&pat.item),
-                        resolve_module_sym(rhs, index),
-                    ) {
-                        index.module_aliases.insert(lhs_sym, rhs_mod);
-                        index.sym_kinds.insert(lhs_sym, SymbolKindTag::Module);
-                        if let Some(&target) = index.sym_defs.get(&rhs_mod) {
-                            index.sym_defs.insert(lhs_sym, target);
-                        }
-                        if let Some(tpath) = index.sym_def_paths.get(&rhs_mod).cloned() {
-                            index.sym_def_paths.insert(lhs_sym, tpath);
-                        }
-                    }
-                    collect_pattern_defs(
-                        pat,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        index,
-                        None,
-                        occurrences,
-                    );
-                    return;
-                }
-
-                // Track module aliasing (`m2 = m1`) so `m2.member` also jumps to `m1`.
-                if let (Some(lhs_sym), Some(rhs_mod)) = (
-                    pattern_primary_sym(&pat.item),
-                    resolve_module_sym(rhs, index),
-                ) {
-                    index.module_aliases.insert(lhs_sym, rhs_mod);
-                }
-
-                let kind = match &rhs.item {
-                    SST::ScopedLambda(_) => DocumentSymbolKind::Function,
-                    SST::ScopedModule(_) => DocumentSymbolKind::Module,
-                    _ => DocumentSymbolKind::Variable,
-                };
-                let sym_kind_tag = match &rhs.item {
-                    SST::ScopedLambda(_) => SymbolKindTag::Function,
-                    SST::ScopedModule(_) => SymbolKindTag::Module,
-                    _ => {
-                        let is_fn_val = pattern_primary_sym(&pat.item)
-                            .and_then(|s| schemes.get(&s))
-                            .is_some_and(|sch| sch.to_string().contains("->"));
-                        if is_fn_val {
-                            SymbolKindTag::Function
-                        } else {
-                            SymbolKindTag::Value
-                        }
-                    }
-                };
-
-                // Collect nested `mod { ... }` member symbols before emitting the parent.
-                let mut mod_children = Vec::new();
-                if let SST::ScopedModule(sm) = &rhs.item {
-                    let mod_sym = pattern_primary_sym(&pat.item);
-                    collect_defs_and_symbols(
-                        &sm.body,
-                        true,
-                        mod_sym,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        &mut mod_children,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                    if let Some(ref type_exports) = sm.type_exports {
-                        let mut pub_locals: HashSet<&str> = HashSet::new();
-                        for (exp_name, sym) in &sm.exports {
-                            if exp_name.ends_with("#mh") || exp_name.starts_with("__") {
-                                continue;
-                            }
-                            if let Some(local_name) = names.get(sym) {
-                                pub_locals.insert(local_name.as_str());
-                            }
-                        }
-                        for (_, local_type) in type_exports.iter() {
-                            pub_locals.insert(local_type.as_str());
-                        }
-                        for child in &mut mod_children {
-                            child.is_public = pub_locals.contains(child.name.as_str());
-                        }
-                    }
-                }
-
+                let active_symbols = nested_symbols.last_mut().unwrap_or(symbols);
                 if is_top_level && is_user_span(&node.span, user_source) {
                     let full_range = span_to_text_range(&node.span);
                     let doc = index.doc_by_target_line.get(&full_range.start_line).cloned();
@@ -2406,7 +2071,7 @@ pub(super) fn collect_defs_and_symbols(
                         owner_mod,
                         is_exported_top: true,
                         children: mod_children,
-                        out: symbols,
+                        out: active_symbols,
                     };
                     collect_pattern_defs(
                         pat,
@@ -2430,1086 +2095,1294 @@ pub(super) fn collect_defs_and_symbols(
                         occurrences,
                     );
                 }
-
-                if !matches!(&rhs.item, SST::ScopedModule(_)) {
-                    collect_defs_and_symbols(
-                        rhs,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
             }
-            Base::TypeUse(tu) => {
-                if is_user_span(&node.span, user_source) {
-                    if let Some(mod_sym) = resolve_module_sym(&tu.0, index) {
-                        if is_user_span(&tu.0.span, user_source) {
-                            if let Some(&mod_target) = index.sym_defs.get(&mod_sym) {
-                                definitions.push(DefinitionLink {
-                                    origin: span_to_text_range(&tu.0.span),
-                                    target: mod_target,
-                                    target_path: index.sym_def_paths.get(&mod_sym).cloned(),
+            DefWork::Visit {
+                node,
+                is_top_level,
+                owner_mod,
+            } => {
+                let active_symbols = nested_symbols.last_mut().unwrap_or(symbols);
+                match &node.item {
+                    SST::Base(base) => match base {
+                        Base::Block(stmts) => {
+                            for stmt in stmts.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: stmt,
+                                    is_top_level,
+                                    owner_mod,
                                 });
                             }
                         }
-                        let is_pub_use = node
-                            .span
-                            .source()
-                            .contents
-                            .get(node.span.start()..node.span.end())
-                            .is_some_and(|s| s.trim_start().starts_with("@pub"));
-                        for (exported_name, local_name) in &tu.1 {
-                            if let Some((target, target_path, detail, doc, is_trait, is_record)) =
-                                index
-                                    .module_type_members
-                                    .get(&(mod_sym, exported_name.clone()))
-                                    .cloned()
+                        Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                            // Record top-level `std.*` symbols (such as `OpenTopLevel` rebinds for
+                            // `Write`, `Exit`, `Read-File`, `Par-Map`, `Term-Enter-Raw`) without
+                            // sweeping in `<prelude>` internals or `std = mod do ... end`.
+                            if is_top_level
+                                && owner_mod.is_none()
+                                && matches!(base, Base::Assign(_, _))
+                                && !matches!(&rhs.item, SST::ScopedModule(_))
+                                && !is_user_span(&node.span, user_source)
+                                && is_std_source_path(&node.span.source().path_display())
                             {
-                                let (origin, alias_origin) =
-                                    find_use_list_item_ranges(&node.span, exported_name, local_name);
-                                let rename_anchor = index
-                                    .module_type_rename_anchors
-                                    .get(&(mod_sym, exported_name.clone()))
-                                    .copied()
-                                    .unwrap_or(target);
-                                definitions.push(DefinitionLink {
-                                    origin,
-                                    target,
-                                    target_path: target_path.clone(),
-                                });
-                                hovers.push(HoverEntry {
-                                    range: origin,
-                                    contents: format_sig_hover(
-                                        exported_name,
-                                        &detail,
-                                        doc.as_deref(),
-                                    ),
-                                });
-                                let kind_tag = if is_trait {
-                                    SymbolKindTag::Trait
-                                } else if is_record {
-                                    SymbolKindTag::Record
-                                } else {
-                                    SymbolKindTag::Type
-                                };
-                                let anchored = index.anchored_key(
-                                    target_path.as_deref(),
-                                    rename_anchor,
-                                    kind_tag,
+                                if let Some(sym) = pattern_primary_sym(&pat.item) {
+                                    if names.get(&sym).is_some_and(|n| {
+                                        n != "std" && !super::docs::is_synthetic_sym_name(n)
+                                    }) {
+                                        index.std_top_level_syms.insert(sym);
+                                    }
+                                }
+                            }
+
+                            // `use mod.{ a, b }` lowers to `Assign(Record { ... }, Symbol(mod_sym))`.
+                            // Link imported names directly to their definitions inside the module,
+                            // recording `SymbolOccurrence`s for workspace rename and surfacing
+                            // `@pub use` re-exports in `symbols` for `kk doc`.
+                            if is_user_span(&node.span, user_source)
+                                && pattern_intersects_sym_set(&pat.item, &index.use_import_syms)
+                            {
+                                if let Some(mod_sym) = resolve_module_sym(rhs, index) {
+                                    // Link the module root itself in `use mod.{ ... }` to its definition/file.
+                                    if is_user_span(&rhs.span, user_source) {
+                                        if let Some(&mod_target) = index.sym_defs.get(&mod_sym) {
+                                            definitions.push(DefinitionLink {
+                                                origin: span_to_text_range(&rhs.span),
+                                                target: mod_target,
+                                                target_path: index
+                                                    .sym_def_paths
+                                                    .get(&mod_sym)
+                                                    .cloned(),
+                                            });
+                                        }
+                                    }
+                                    if let Pattern::Record { fields, .. } = &pat.item {
+                                        for (field_name, fpat) in fields {
+                                            let local_sym_opt = pattern_primary_sym(&fpat.item);
+                                            let local_name_opt =
+                                                local_sym_opt.and_then(|s| names.get(&s).cloned());
+                                            let is_aliased = local_name_opt
+                                                .as_deref()
+                                                .is_some_and(|ln| ln != field_name.as_str());
+                                            let is_pub_use = local_sym_opt
+                                                .is_some_and(|s| index.pub_use_import_syms.contains(&s));
+
+                                            if let Some((target, detail, member_doc)) = index
+                                                .module_members
+                                                .get(&(mod_sym, field_name.clone()))
+                                                .cloned()
+                                            {
+                                                let target_path = index
+                                                    .module_member_paths
+                                                    .get(&(mod_sym, field_name.clone()))
+                                                    .cloned();
+                                                let rename_anchor = index
+                                                    .module_member_rename_anchors
+                                                    .get(&(mod_sym, field_name.clone()))
+                                                    .copied()
+                                                    .unwrap_or(target);
+                                                let member_kind = index
+                                                    .module_member_kinds
+                                                    .get(&(mod_sym, field_name.clone()))
+                                                    .copied()
+                                                    .unwrap_or(SymbolKindTag::Value);
+                                                if is_user_span(&fpat.span, user_source) {
+                                                    let origin = span_to_text_range(&fpat.span);
+                                                    definitions.push(DefinitionLink {
+                                                        origin,
+                                                        target,
+                                                        target_path: target_path.clone(),
+                                                    });
+                                                    let anchored = index.anchored_key(
+                                                        target_path.as_deref(),
+                                                        rename_anchor,
+                                                        member_kind,
+                                                    );
+                                                    if is_aliased {
+                                                        if let Some(src_range) =
+                                                            find_use_alias_source_range(
+                                                                &node.span,
+                                                                field_name,
+                                                                origin,
+                                                            )
+                                                        {
+                                                            if src_range != origin {
+                                                                definitions.push(DefinitionLink {
+                                                                    origin: src_range,
+                                                                    target,
+                                                                    target_path: target_path.clone(),
+                                                                });
+                                                                occurrences.push(SymbolOccurrence {
+                                                                    key: anchored,
+                                                                    name: field_name.clone(),
+                                                                    range: src_range,
+                                                                    role: OccurrenceRole::UseImportSource,
+                                                                    kind: member_kind,
+                                                                    is_exported: true,
+                                                                    is_builtin: false,
+                                                                    target_path: target_path.clone(),
+                                                                    target_range: Some(target),
+                                                                });
+                                                            }
+                                                        }
+                                                        if let Some(local_sym) = local_sym_opt {
+                                                            occurrences.push(SymbolOccurrence {
+                                                                key: SymbolTargetKey::Local(local_sym.0),
+                                                                name: local_name_opt
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| {
+                                                                        field_name.clone()
+                                                                    }),
+                                                                range: origin,
+                                                                role: OccurrenceRole::UseImportAlias,
+                                                                kind: member_kind,
+                                                                is_exported: is_pub_use,
+                                                                is_builtin: false,
+                                                                target_path: None,
+                                                                target_range: Some(origin),
+                                                            });
+                                                        }
+                                                    } else {
+                                                        occurrences.push(SymbolOccurrence {
+                                                            key: anchored,
+                                                            name: field_name.clone(),
+                                                            range: origin,
+                                                            role: OccurrenceRole::UseImport,
+                                                            kind: member_kind,
+                                                            is_exported: true,
+                                                            is_builtin: false,
+                                                            target_path: target_path.clone(),
+                                                            target_range: Some(target),
+                                                        });
+                                                    }
+                                                }
+                                                if let Some(local_sym) = local_sym_opt {
+                                                    if !is_aliased {
+                                                        index.sym_defs.insert(local_sym, target);
+                                                        if rename_anchor != target {
+                                                            index
+                                                                .sym_rename_anchors
+                                                                .insert(local_sym, rename_anchor);
+                                                        }
+                                                        index.sym_def_paths.insert(
+                                                            local_sym,
+                                                            target_path.clone().unwrap_or_else(
+                                                                || index.self_path.clone(),
+                                                            ),
+                                                        );
+                                                    } else if is_user_span(&fpat.span, user_source) {
+                                                        index.sym_defs.insert(
+                                                            local_sym,
+                                                            span_to_text_range(&fpat.span),
+                                                        );
+                                                    }
+                                                    index.sym_kinds.insert(local_sym, member_kind);
+                                                    if let Some(ref d) = member_doc {
+                                                        index.sym_docs.insert(local_sym, d.clone());
+                                                    }
+                                                    if let Some(&sub_mod) = index
+                                                        .module_submodules
+                                                        .get(&(mod_sym, field_name.clone()))
+                                                    {
+                                                        index
+                                                            .module_aliases
+                                                            .insert(local_sym, sub_mod);
+                                                    }
+                                                    // If this imported runtime symbol is a trait marker, also
+                                                    // bring its trait def, rename anchor, & methods into local `DefIndex`.
+                                                    if let Some((
+                                                        ttarget,
+                                                        tpath,
+                                                        tdetail,
+                                                        tdoc,
+                                                        true,
+                                                        _,
+                                                    )) = index
+                                                        .module_type_members
+                                                        .get(&(mod_sym, field_name.clone()))
+                                                        .cloned()
+                                                    {
+                                                        let bind_name = local_name_opt
+                                                            .clone()
+                                                            .unwrap_or_else(|| field_name.clone());
+                                                        index.trait_defs.insert(
+                                                            bind_name.clone(),
+                                                            (
+                                                                ttarget,
+                                                                tpath.clone(),
+                                                                tdetail,
+                                                                tdoc,
+                                                            ),
+                                                        );
+                                                        if !is_aliased {
+                                                            let tr_anchor = index
+                                                                .module_type_rename_anchors
+                                                                .get(&(mod_sym, field_name.clone()))
+                                                                .copied()
+                                                                .unwrap_or(rename_anchor);
+                                                            index.trait_rename_anchors.insert(
+                                                                bind_name.clone(),
+                                                                (tpath, tr_anchor, true),
+                                                            );
+                                                        } else if is_user_span(
+                                                            &fpat.span,
+                                                            user_source,
+                                                        ) {
+                                                            index.trait_rename_anchors.insert(
+                                                                bind_name.clone(),
+                                                                (
+                                                                    None,
+                                                                    span_to_text_range(&fpat.span),
+                                                                    is_pub_use,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if let Some(methods) = index
+                                                            .module_trait_methods
+                                                            .get(&(mod_sym, field_name.clone()))
+                                                            .cloned()
+                                                        {
+                                                            for (mname, mrange, mpath) in methods {
+                                                                index.trait_method_defs.insert(
+                                                                    (bind_name.clone(), mname),
+                                                                    (mrange, mpath),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    if is_pub_use
+                                                        && is_top_level
+                                                        && is_user_span(&fpat.span, user_source)
+                                                    {
+                                                        let exp_name = local_name_opt
+                                                            .unwrap_or_else(|| field_name.clone());
+                                                        let sym_doc_kind = match member_kind {
+                                                            SymbolKindTag::Function => {
+                                                                DocumentSymbolKind::Function
+                                                            }
+                                                            SymbolKindTag::Module => {
+                                                                DocumentSymbolKind::Module
+                                                            }
+                                                            SymbolKindTag::Trait => {
+                                                                DocumentSymbolKind::Trait
+                                                            }
+                                                            SymbolKindTag::Type
+                                                            | SymbolKindTag::Record => {
+                                                                DocumentSymbolKind::Type
+                                                            }
+                                                            SymbolKindTag::Effect => {
+                                                                DocumentSymbolKind::Effect
+                                                            }
+                                                            _ => DocumentSymbolKind::Variable,
+                                                        };
+                                                        let sel = span_to_text_range(&fpat.span);
+                                                        active_symbols.push(DocumentSymbolInfo {
+                                                            name: exp_name,
+                                                            kind: sym_doc_kind,
+                                                            detail: detail.or_else(|| {
+                                                                schemes
+                                                                    .get(&local_sym)
+                                                                    .map(format_user_scheme)
+                                                            }),
+                                                            doc: member_doc,
+                                                            range: span_to_text_range(&node.span),
+                                                            selection_range: sel,
+                                                            children: Vec::new(),
+                                                            is_public: true,
+                                                        });
+                                                    }
+                                                }
+                                            } else {
+                                                collect_pattern_defs(
+                                                    fpat,
+                                                    false,
+                                                    None,
+                                                    user_source,
+                                                    names,
+                                                    index,
+                                                    None,
+                                                    occurrences,
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                if let (Some(lhs_sym), Some(rhs_mod)) = (
+                                    pattern_primary_sym(&pat.item),
+                                    resolve_module_sym(rhs, index),
+                                ) {
+                                    index.module_aliases.insert(lhs_sym, rhs_mod);
+                                    index.sym_kinds.insert(lhs_sym, SymbolKindTag::Module);
+                                    if let Some(&target) = index.sym_defs.get(&rhs_mod) {
+                                        index.sym_defs.insert(lhs_sym, target);
+                                    }
+                                    if let Some(tpath) = index.sym_def_paths.get(&rhs_mod).cloned() {
+                                        index.sym_def_paths.insert(lhs_sym, tpath);
+                                    }
+                                }
+                                collect_pattern_defs(
+                                    pat,
+                                    false,
+                                    None,
+                                    user_source,
+                                    names,
+                                    index,
+                                    None,
+                                    occurrences,
                                 );
-                                let is_local_alias = local_name != exported_name;
-                                occurrences.push(SymbolOccurrence {
-                                    key: anchored,
-                                    name: exported_name.clone(),
-                                    range: origin,
-                                    role: if is_local_alias {
-                                        OccurrenceRole::UseImportSource
+                                continue;
+                            }
+
+                            // Track module aliasing (`m2 = m1`) so `m2.member` also jumps to `m1`.
+                            if let (Some(lhs_sym), Some(rhs_mod)) = (
+                                pattern_primary_sym(&pat.item),
+                                resolve_module_sym(rhs, index),
+                            ) {
+                                index.module_aliases.insert(lhs_sym, rhs_mod);
+                            }
+
+                            let kind = match &rhs.item {
+                                SST::ScopedLambda(_) => DocumentSymbolKind::Function,
+                                SST::ScopedModule(_) => DocumentSymbolKind::Module,
+                                _ => DocumentSymbolKind::Variable,
+                            };
+                            let sym_kind_tag = match &rhs.item {
+                                SST::ScopedLambda(_) => SymbolKindTag::Function,
+                                SST::ScopedModule(_) => SymbolKindTag::Module,
+                                _ => {
+                                    let is_fn_val = pattern_primary_sym(&pat.item)
+                                        .and_then(|s| schemes.get(&s))
+                                        .is_some_and(|sch| sch.to_string().contains("->"));
+                                    if is_fn_val {
+                                        SymbolKindTag::Function
                                     } else {
-                                        OccurrenceRole::UseImport
-                                    },
-                                    kind: kind_tag,
-                                    is_exported: true,
-                                    is_builtin: false,
-                                    target_path: target_path.clone(),
-                                    target_range: Some(target),
+                                        SymbolKindTag::Value
+                                    }
+                                }
+                            };
+
+                            // Collect nested `mod { ... }` member symbols before emitting the parent.
+                            if let SST::ScopedModule(sm) = &rhs.item {
+                                let mod_sym = pattern_primary_sym(&pat.item);
+                                nested_symbols.push(Vec::new());
+                                work.push(DefWork::FinishScopedModule {
+                                    node,
+                                    pat,
+                                    sm,
+                                    is_top_level,
+                                    owner_mod,
+                                    kind,
+                                    sym_kind_tag,
                                 });
-                                if let Some(ar) = alias_origin {
-                                    if is_local_alias {
-                                        definitions.push(DefinitionLink {
-                                            origin: ar,
-                                            target,
-                                            target_path: target_path.clone(),
-                                        });
-                                        hovers.push(HoverEntry {
-                                            range: ar,
-                                            contents: format_sig_hover(
-                                                local_name,
-                                                &detail,
-                                                doc.as_deref(),
-                                            ),
-                                        });
-                                        occurrences.push(SymbolOccurrence {
-                                            key: index.anchored_key(None, ar, kind_tag),
-                                            name: local_name.clone(),
-                                            range: ar,
-                                            role: OccurrenceRole::UseImportAlias,
-                                            kind: kind_tag,
-                                            is_exported: is_pub_use,
-                                            is_builtin: false,
-                                            target_path: None,
-                                            target_range: Some(ar),
-                                        });
-                                    }
-                                }
-                                let local_anchor_entry = if is_local_alias {
-                                    alias_origin.map(|ar| (None, ar, is_pub_use))
-                                } else {
-                                    Some((target_path.clone(), rename_anchor, true))
-                                };
-                                if is_trait {
-                                    index.trait_defs.insert(
-                                        local_name.clone(),
-                                        (target, target_path.clone(), detail.clone(), doc.clone()),
-                                    );
-                                    if let Some(entry) = local_anchor_entry {
-                                        index
-                                            .trait_rename_anchors
-                                            .insert(local_name.clone(), entry);
-                                    }
-                                    if let Some(methods) = index
-                                        .module_trait_methods
-                                        .get(&(mod_sym, exported_name.clone()))
-                                        .cloned()
-                                    {
-                                        for (mname, mrange, mpath) in methods {
-                                            index
-                                                .trait_method_defs
-                                                .insert((local_name.clone(), mname), (mrange, mpath));
-                                        }
-                                    }
-                                } else {
-                                    index.type_defs.insert(
-                                        local_name.clone(),
-                                        (
-                                            target,
-                                            target_path.clone(),
-                                            detail.clone(),
-                                            doc.clone(),
-                                            is_record,
-                                        ),
-                                    );
-                                    if let Some(entry) = local_anchor_entry {
-                                        index
-                                            .type_rename_anchors
-                                            .insert(local_name.clone(), entry);
-                                    }
-                                    if let Some(ctors) = index
-                                        .module_ctors
-                                        .get(&(mod_sym, exported_name.clone()))
-                                        .cloned()
-                                    {
-                                        for (cname, centry) in ctors {
-                                            index.ctor_defs.insert(cname, centry);
-                                        }
-                                    }
-                                }
-                                if is_pub_use && is_top_level {
-                                    symbols.push(DocumentSymbolInfo {
-                                        name: local_name.clone(),
-                                        kind: if is_trait {
-                                            DocumentSymbolKind::Trait
-                                        } else {
-                                            DocumentSymbolKind::Type
-                                        },
-                                        detail: Some(detail),
+                                work.push(DefWork::Visit {
+                                    node: &sm.body,
+                                    is_top_level: true,
+                                    owner_mod: mod_sym,
+                                });
+                            } else {
+                                if is_top_level && is_user_span(&node.span, user_source) {
+                                    let full_range = span_to_text_range(&node.span);
+                                    let doc =
+                                        index.doc_by_target_line.get(&full_range.start_line).cloned();
+                                    let mut sink = SymbolSink {
+                                        names,
+                                        schemes,
+                                        kind,
+                                        sym_kind_tag,
+                                        full_range,
                                         doc,
-                                        range: span_to_text_range(&node.span),
-                                        selection_range: alias_origin.unwrap_or(origin),
+                                        owner_mod,
+                                        is_exported_top: true,
+                                        children: Vec::new(),
+                                        out: active_symbols,
+                                    };
+                                    collect_pattern_defs(
+                                        pat,
+                                        false,
+                                        None,
+                                        user_source,
+                                        names,
+                                        index,
+                                        Some(&mut sink),
+                                        occurrences,
+                                    );
+                                } else {
+                                    collect_pattern_defs(
+                                        pat,
+                                        false,
+                                        None,
+                                        user_source,
+                                        names,
+                                        index,
+                                        None,
+                                        occurrences,
+                                    );
+                                }
+                                work.push(DefWork::Visit {
+                                    node: rhs,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                        }
+                        Base::TypeUse(tu) => {
+                            if is_user_span(&node.span, user_source) {
+                                if let Some(mod_sym) = resolve_module_sym(&tu.0, index) {
+                                    if is_user_span(&tu.0.span, user_source) {
+                                        if let Some(&mod_target) = index.sym_defs.get(&mod_sym) {
+                                            definitions.push(DefinitionLink {
+                                                origin: span_to_text_range(&tu.0.span),
+                                                target: mod_target,
+                                                target_path: index
+                                                    .sym_def_paths
+                                                    .get(&mod_sym)
+                                                    .cloned(),
+                                            });
+                                        }
+                                    }
+                                    let is_pub_use = node
+                                        .span
+                                        .source()
+                                        .contents
+                                        .get(node.span.start()..node.span.end())
+                                        .is_some_and(|s| s.trim_start().starts_with("@pub"));
+                                    for (exported_name, local_name) in &tu.1 {
+                                        if let Some((
+                                            target,
+                                            target_path,
+                                            detail,
+                                            doc,
+                                            is_trait,
+                                            is_record,
+                                        )) = index
+                                            .module_type_members
+                                            .get(&(mod_sym, exported_name.clone()))
+                                            .cloned()
+                                        {
+                                            let (origin, alias_origin) = find_use_list_item_ranges(
+                                                &node.span,
+                                                exported_name,
+                                                local_name,
+                                            );
+                                            let rename_anchor = index
+                                                .module_type_rename_anchors
+                                                .get(&(mod_sym, exported_name.clone()))
+                                                .copied()
+                                                .unwrap_or(target);
+                                            definitions.push(DefinitionLink {
+                                                origin,
+                                                target,
+                                                target_path: target_path.clone(),
+                                            });
+                                            hovers.push(HoverEntry {
+                                                range: origin,
+                                                contents: format_sig_hover(
+                                                    exported_name,
+                                                    &detail,
+                                                    doc.as_deref(),
+                                                ),
+                                            });
+                                            let kind_tag = if is_trait {
+                                                SymbolKindTag::Trait
+                                            } else if is_record {
+                                                SymbolKindTag::Record
+                                            } else {
+                                                SymbolKindTag::Type
+                                            };
+                                            let anchored = index.anchored_key(
+                                                target_path.as_deref(),
+                                                rename_anchor,
+                                                kind_tag,
+                                            );
+                                            let is_local_alias = local_name != exported_name;
+                                            occurrences.push(SymbolOccurrence {
+                                                key: anchored,
+                                                name: exported_name.clone(),
+                                                range: origin,
+                                                role: if is_local_alias {
+                                                    OccurrenceRole::UseImportSource
+                                                } else {
+                                                    OccurrenceRole::UseImport
+                                                },
+                                                kind: kind_tag,
+                                                is_exported: true,
+                                                is_builtin: false,
+                                                target_path: target_path.clone(),
+                                                target_range: Some(target),
+                                            });
+                                            if let Some(ar) = alias_origin {
+                                                if is_local_alias {
+                                                    definitions.push(DefinitionLink {
+                                                        origin: ar,
+                                                        target,
+                                                        target_path: target_path.clone(),
+                                                    });
+                                                    hovers.push(HoverEntry {
+                                                        range: ar,
+                                                        contents: format_sig_hover(
+                                                            local_name,
+                                                            &detail,
+                                                            doc.as_deref(),
+                                                        ),
+                                                    });
+                                                    occurrences.push(SymbolOccurrence {
+                                                        key: index.anchored_key(None, ar, kind_tag),
+                                                        name: local_name.clone(),
+                                                        range: ar,
+                                                        role: OccurrenceRole::UseImportAlias,
+                                                        kind: kind_tag,
+                                                        is_exported: is_pub_use,
+                                                        is_builtin: false,
+                                                        target_path: None,
+                                                        target_range: Some(ar),
+                                                    });
+                                                }
+                                            }
+                                            let local_anchor_entry = if is_local_alias {
+                                                alias_origin.map(|ar| (None, ar, is_pub_use))
+                                            } else {
+                                                Some((target_path.clone(), rename_anchor, true))
+                                            };
+                                            if is_trait {
+                                                index.trait_defs.insert(
+                                                    local_name.clone(),
+                                                    (
+                                                        target,
+                                                        target_path.clone(),
+                                                        detail.clone(),
+                                                        doc.clone(),
+                                                    ),
+                                                );
+                                                if let Some(entry) = local_anchor_entry {
+                                                    index
+                                                        .trait_rename_anchors
+                                                        .insert(local_name.clone(), entry);
+                                                }
+                                                if let Some(methods) = index
+                                                    .module_trait_methods
+                                                    .get(&(mod_sym, exported_name.clone()))
+                                                    .cloned()
+                                                {
+                                                    for (mname, mrange, mpath) in methods {
+                                                        index.trait_method_defs.insert(
+                                                            (local_name.clone(), mname),
+                                                            (mrange, mpath),
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                index.type_defs.insert(
+                                                    local_name.clone(),
+                                                    (
+                                                        target,
+                                                        target_path.clone(),
+                                                        detail.clone(),
+                                                        doc.clone(),
+                                                        is_record,
+                                                    ),
+                                                );
+                                                if let Some(entry) = local_anchor_entry {
+                                                    index
+                                                        .type_rename_anchors
+                                                        .insert(local_name.clone(), entry);
+                                                }
+                                                if let Some(ctors) = index
+                                                    .module_ctors
+                                                    .get(&(mod_sym, exported_name.clone()))
+                                                    .cloned()
+                                                {
+                                                    for (cname, centry) in ctors {
+                                                        index.ctor_defs.insert(cname, centry);
+                                                    }
+                                                }
+                                            }
+                                            if is_pub_use && is_top_level {
+                                                active_symbols.push(DocumentSymbolInfo {
+                                                    name: local_name.clone(),
+                                                    kind: if is_trait {
+                                                        DocumentSymbolKind::Trait
+                                                    } else {
+                                                        DocumentSymbolKind::Type
+                                                    },
+                                                    detail: Some(detail),
+                                                    doc,
+                                                    range: span_to_text_range(&node.span),
+                                                    selection_range: alias_origin.unwrap_or(origin),
+                                                    children: Vec::new(),
+                                                    is_public: true,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Base::MutAssign(_, rhs) => {
+                            work.push(DefWork::Visit {
+                                node: rhs,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::Effect(sym, name) => {
+                            if is_top_level
+                                && owner_mod.is_none()
+                                && !is_user_span(&node.span, user_source)
+                                && is_std_source_path(&node.span.source().path_display())
+                            {
+                                index.std_top_level_syms.insert(*sym);
+                            }
+                            if is_user_span(&node.span, user_source) {
+                                let range = span_to_text_range(&node.span);
+                                let sel = find_ident_subrange(&node.span, name);
+                                let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                                index.sym_defs.entry(*sym).or_insert(sel);
+                                index.sym_kinds.insert(*sym, SymbolKindTag::Effect);
+                                let is_exp = is_top_level
+                                    && (owner_mod.is_some()
+                                        || !index.root_has_pub
+                                        || (index.root_pub_locals.contains(name)
+                                            && !index.root_pub_aliased_only_locals.contains(name)));
+                                if is_exp {
+                                    index.sym_is_exported.insert(*sym);
+                                }
+                                if is_top_level && owner_mod.is_none() {
+                                    index.top_level_syms.entry(name.clone()).or_insert(*sym);
+                                }
+                                if let Some(ref d) = doc {
+                                    index.sym_docs.entry(*sym).or_insert_with(|| d.clone());
+                                }
+                                let detail = schemes.get(sym).map(format_user_scheme);
+                                if let Some(mod_sym) = owner_mod {
+                                    index.module_members.insert(
+                                        (mod_sym, name.clone()),
+                                        (sel, detail.clone(), doc.clone()),
+                                    );
+                                    index
+                                        .module_member_kinds
+                                        .insert((mod_sym, name.clone()), SymbolKindTag::Effect);
+                                }
+                                let key = index.key_for_sym(*sym, SymbolKindTag::Effect);
+                                occurrences.push(SymbolOccurrence {
+                                    key,
+                                    name: name.clone(),
+                                    range: sel,
+                                    role: OccurrenceRole::Declaration,
+                                    kind: SymbolKindTag::Effect,
+                                    is_exported: is_exp,
+                                    is_builtin: false,
+                                    target_path: None,
+                                    target_range: Some(sel),
+                                });
+                                if is_top_level {
+                                    active_symbols.push(DocumentSymbolInfo {
+                                        name: name.clone(),
+                                        kind: DocumentSymbolKind::Effect,
+                                        detail,
+                                        doc,
+                                        range,
+                                        selection_range: sel,
                                         children: Vec::new(),
                                         is_public: true,
                                     });
                                 }
                             }
                         }
+                        Base::EffectAlias(name, _) => {
+                            if is_user_span(&node.span, user_source) {
+                                let range = span_to_text_range(&node.span);
+                                let sel = find_ident_subrange(&node.span, name);
+                                let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                                let detail = Some(compact_source_snippet(&node.span, 140));
+                                if let Some(mod_sym) = owner_mod {
+                                    index.module_members.insert(
+                                        (mod_sym, name.clone()),
+                                        (sel, detail.clone(), doc.clone()),
+                                    );
+                                    index
+                                        .module_member_kinds
+                                        .insert((mod_sym, name.clone()), SymbolKindTag::Effect);
+                                }
+                                let is_exp = is_top_level
+                                    && (owner_mod.is_some()
+                                        || !index.root_has_pub
+                                        || (index.root_pub_locals.contains(name)
+                                            && !index.root_pub_aliased_only_locals.contains(name)));
+                                let key = index.anchored_key(None, sel, SymbolKindTag::Effect);
+                                occurrences.push(SymbolOccurrence {
+                                    key,
+                                    name: name.clone(),
+                                    range: sel,
+                                    role: OccurrenceRole::Declaration,
+                                    kind: SymbolKindTag::Effect,
+                                    is_exported: is_exp,
+                                    is_builtin: false,
+                                    target_path: None,
+                                    target_range: Some(sel),
+                                });
+                                if is_top_level {
+                                    active_symbols.push(DocumentSymbolInfo {
+                                        name: name.clone(),
+                                        kind: DocumentSymbolKind::Effect,
+                                        detail,
+                                        doc,
+                                        range,
+                                        selection_range: sel,
+                                        children: Vec::new(),
+                                        is_public: true,
+                                    });
+                                }
+                            }
+                        }
+                        Base::TypeDecl(td) => {
+                            if is_user_span(&node.span, user_source) {
+                                let range = span_to_text_range(&node.span);
+                                let sel = find_ident_subrange(&node.span, &td.name);
+                                let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                                let snippet = compact_source_snippet(&node.span, 140);
+                                let is_record = matches!(td.body, TypeDeclBody::Record { .. });
+                                let detail = if snippet.is_empty() {
+                                    if td.is_opaque {
+                                        format!(
+                                            "opaque {} {}",
+                                            if is_record { "record" } else { "type" },
+                                            td.name
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} {}",
+                                            if is_record { "record" } else { "type" },
+                                            td.name
+                                        )
+                                    }
+                                } else {
+                                    snippet
+                                };
+                                let kind_tag = if is_record {
+                                    SymbolKindTag::Record
+                                } else {
+                                    SymbolKindTag::Type
+                                };
+                                index.type_defs.entry(td.name.clone()).or_insert((
+                                    sel,
+                                    None,
+                                    detail.clone(),
+                                    doc.clone(),
+                                    is_record,
+                                ));
+                                if let TypeDeclBody::Adt(variants) = &td.body {
+                                    let mut ctors = Vec::with_capacity(variants.len());
+                                    for v in variants {
+                                        let crange =
+                                            find_word_subrange_after(&node.span, "=", &v.name);
+                                        let centry = (crange, None, detail.clone(), doc.clone());
+                                        index
+                                            .ctor_defs
+                                            .entry(v.name.clone())
+                                            .or_insert_with(|| centry.clone());
+                                        occurrences.push(SymbolOccurrence {
+                                            key: index.anchored_key(
+                                                None,
+                                                crange,
+                                                SymbolKindTag::Constructor,
+                                            ),
+                                            name: v.name.clone(),
+                                            range: crange,
+                                            role: OccurrenceRole::Declaration,
+                                            kind: SymbolKindTag::Constructor,
+                                            is_exported: is_top_level && !td.is_opaque,
+                                            is_builtin: false,
+                                            target_path: None,
+                                            target_range: Some(crange),
+                                        });
+                                        ctors.push((v.name.clone(), centry));
+                                    }
+                                    if let Some(mod_sym) = owner_mod {
+                                        if !td.is_opaque {
+                                            index
+                                                .module_ctors
+                                                .insert((mod_sym, td.name.clone()), ctors);
+                                        }
+                                    }
+                                }
+                                if let Some(mod_sym) = owner_mod {
+                                    index.module_members.insert(
+                                        (mod_sym, td.name.clone()),
+                                        (sel, Some(detail.clone()), doc.clone()),
+                                    );
+                                    index
+                                        .module_member_kinds
+                                        .insert((mod_sym, td.name.clone()), kind_tag);
+                                    index.module_type_members.insert(
+                                        (mod_sym, td.name.clone()),
+                                        (sel, None, detail.clone(), doc.clone(), false, is_record),
+                                    );
+                                }
+                                let is_exp = is_top_level
+                                    && owner_mod.is_none()
+                                    && (!index.root_has_pub
+                                        || (index.root_pub_locals.contains(&td.name)
+                                            && !index
+                                                .root_pub_aliased_only_locals
+                                                .contains(&td.name)));
+                                occurrences.push(SymbolOccurrence {
+                                    key: index.anchored_key(None, sel, kind_tag),
+                                    name: td.name.clone(),
+                                    range: sel,
+                                    role: OccurrenceRole::Declaration,
+                                    kind: kind_tag,
+                                    is_exported: is_exp,
+                                    is_builtin: false,
+                                    target_path: None,
+                                    target_range: Some(sel),
+                                });
+                                if is_top_level {
+                                    active_symbols.push(DocumentSymbolInfo {
+                                        name: td.name.clone(),
+                                        kind: DocumentSymbolKind::Type,
+                                        detail: Some(detail),
+                                        doc,
+                                        range,
+                                        selection_range: sel,
+                                        children: Vec::new(),
+                                        is_public: true,
+                                    });
+                                }
+                            }
+                            match &td.body {
+                                TypeDeclBody::Contract { predicate, .. } => {
+                                    work.push(DefWork::Visit {
+                                        node: predicate,
+                                        is_top_level: false,
+                                        owner_mod: None,
+                                    });
+                                }
+                                TypeDeclBody::Record {
+                                    contract: Some(c), ..
+                                } => {
+                                    work.push(DefWork::Visit {
+                                        node: &c.predicate,
+                                        is_top_level: false,
+                                        owner_mod: None,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        Base::Trait(tr) => {
+                            if is_user_span(&node.span, user_source) {
+                                let range = span_to_text_range(&node.span);
+                                let sel = find_ident_subrange(&node.span, &tr.name);
+                                let doc = index.doc_by_target_line.get(&range.start_line).cloned();
+                                let snippet = compact_source_snippet(&node.span, 140);
+                                let detail = if snippet.is_empty() {
+                                    let params_str = tr
+                                        .params
+                                        .iter()
+                                        .map(|(_, n)| n.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    if let Some((_, eff_name)) = &tr.effect_param {
+                                        format!("trait {} {} can {}", tr.name, params_str, eff_name)
+                                    } else {
+                                        format!("trait {} {}", tr.name, params_str)
+                                    }
+                                } else {
+                                    snippet
+                                };
+                                let is_exp = is_top_level
+                                    && (owner_mod.is_some()
+                                        || !index.root_has_pub
+                                        || (index.root_pub_locals.contains(&tr.name)
+                                            && !index
+                                                .root_pub_aliased_only_locals
+                                                .contains(&tr.name)));
+                                let mut method_children = Vec::new();
+                                let mut mod_methods = Vec::new();
+                                for m in &tr.methods {
+                                    if is_user_span(&m.sym.span, user_source) {
+                                        let mrange = span_to_text_range(&m.sym.span);
+                                        let mdoc =
+                                            index.doc_by_target_line.get(&mrange.start_line).cloned();
+                                        index.sym_defs.entry(m.sym.item).or_insert(mrange);
+                                        index
+                                            .sym_kinds
+                                            .insert(m.sym.item, SymbolKindTag::Function);
+                                        // Always anchor trait methods so `impl` methods and
+                                        // call sites share the exact same SymbolTargetKey.
+                                        index.sym_is_exported.insert(m.sym.item);
+                                        if is_top_level && owner_mod.is_none() {
+                                            index
+                                                .top_level_syms
+                                                .entry(m.name.clone())
+                                                .or_insert(m.sym.item);
+                                        }
+                                        if let Some(ref d) = mdoc {
+                                            index
+                                                .sym_docs
+                                                .entry(m.sym.item)
+                                                .or_insert_with(|| d.clone());
+                                        }
+                                        index
+                                            .trait_method_defs
+                                            .insert((tr.name.clone(), m.name.clone()), (mrange, None));
+                                        mod_methods.push((m.name.clone(), mrange, None));
+                                        let mdetail = schemes
+                                            .get(&m.sym.item)
+                                            .map(|s| s.to_string())
+                                            .or_else(|| {
+                                                Some(compact_source_snippet(&m.ty.span, 100))
+                                            });
+                                        if let Some(mod_sym) = owner_mod {
+                                            index.module_members.insert(
+                                                (mod_sym, m.name.clone()),
+                                                (mrange, mdetail.clone(), mdoc.clone()),
+                                            );
+                                            index.module_member_kinds.insert(
+                                                (mod_sym, m.name.clone()),
+                                                SymbolKindTag::Function,
+                                            );
+                                        }
+                                        occurrences.push(SymbolOccurrence {
+                                            key: index
+                                                .key_for_sym(m.sym.item, SymbolKindTag::Function),
+                                            name: m.name.clone(),
+                                            range: mrange,
+                                            role: OccurrenceRole::Declaration,
+                                            kind: SymbolKindTag::Function,
+                                            is_exported: is_exp,
+                                            is_builtin: false,
+                                            target_path: None,
+                                            target_range: Some(mrange),
+                                        });
+                                        method_children.push(DocumentSymbolInfo {
+                                            name: m.name.clone(),
+                                            kind: DocumentSymbolKind::Function,
+                                            detail: mdetail,
+                                            doc: mdoc,
+                                            range: mrange,
+                                            selection_range: mrange,
+                                            children: Vec::new(),
+                                            is_public: true,
+                                        });
+                                    }
+                                }
+                                index.trait_defs.entry(tr.name.clone()).or_insert((
+                                    sel,
+                                    None,
+                                    detail.clone(),
+                                    doc.clone(),
+                                ));
+                                if let Some(mod_sym) = owner_mod {
+                                    index.module_members.insert(
+                                        (mod_sym, tr.name.clone()),
+                                        (sel, Some(detail.clone()), doc.clone()),
+                                    );
+                                    index
+                                        .module_member_kinds
+                                        .insert((mod_sym, tr.name.clone()), SymbolKindTag::Trait);
+                                    index.module_type_members.insert(
+                                        (mod_sym, tr.name.clone()),
+                                        (sel, None, detail.clone(), doc.clone(), true, false),
+                                    );
+                                    index
+                                        .module_trait_methods
+                                        .insert((mod_sym, tr.name.clone()), mod_methods);
+                                }
+                                occurrences.push(SymbolOccurrence {
+                                    key: index.anchored_key(None, sel, SymbolKindTag::Trait),
+                                    name: tr.name.clone(),
+                                    range: sel,
+                                    role: OccurrenceRole::Declaration,
+                                    kind: SymbolKindTag::Trait,
+                                    is_exported: is_exp,
+                                    is_builtin: false,
+                                    target_path: None,
+                                    target_range: Some(sel),
+                                });
+                                if is_top_level {
+                                    active_symbols.push(DocumentSymbolInfo {
+                                        name: tr.name.clone(),
+                                        kind: DocumentSymbolKind::Trait,
+                                        detail: Some(detail),
+                                        doc,
+                                        range,
+                                        selection_range: sel,
+                                        children: method_children,
+                                        is_public: true,
+                                    });
+                                }
+                            }
+                        }
+                        Base::Impl(imp) => {
+                            for (_, _, body) in imp.methods.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: body,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                        }
+                        Base::Tuple(xs) | Base::List(xs) => {
+                            for x in xs.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: x,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                        }
+                        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                            for (_, v) in fs.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: v,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                        }
+                        Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                            for (_, v) in fs.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: v,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                            work.push(DefWork::Visit {
+                                node: b,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::Field(r, _)
+                        | Base::UnaryOp(_, r)
+                        | Base::Module(r, _)
+                        | Base::Raise(r)
+                        | Base::Warn(r)
+                        | Base::Defer(r)
+                        | Base::TypeAscribe(r, _) => {
+                            work.push(DefWork::Visit {
+                                node: r,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::BinOp(_, l, r) | Base::Call(l, r) => {
+                            work.push(DefWork::Visit {
+                                node: r,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                            work.push(DefWork::Visit {
+                                node: l,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::If(c, t, e) => {
+                            work.push(DefWork::Visit {
+                                node: e,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                            work.push(DefWork::Visit {
+                                node: t,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                            work.push(DefWork::Visit {
+                                node: c,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::Match(s, arms) => {
+                            for arm in arms.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: &arm.body,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                                if let Some(g) = &arm.guard {
+                                    work.push(DefWork::Visit {
+                                        node: g,
+                                        is_top_level: false,
+                                        owner_mod: None,
+                                    });
+                                }
+                                work.push(DefWork::PatDefs {
+                                    pat: &arm.pattern,
+                                    is_param: false,
+                                });
+                            }
+                            work.push(DefWork::Visit {
+                                node: s,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::Handle { body, arms, .. } => {
+                            for arm in arms.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: &arm.body,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                                if let Some(g) = &arm.guard {
+                                    work.push(DefWork::Visit {
+                                        node: g,
+                                        is_top_level: false,
+                                        owner_mod: None,
+                                    });
+                                }
+                            }
+                            work.push(DefWork::Visit {
+                                node: body,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::Restart { body, arms } => {
+                            for arm in arms.iter().rev() {
+                                work.push(DefWork::Visit {
+                                    node: &arm.body,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                            work.push(DefWork::Visit {
+                                node: body,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                        }
+                        Base::Pub(items) => {
+                            if is_user_span(&node.span, user_source) {
+                                let public_items: Vec<_> = items
+                                    .iter()
+                                    .filter(|(_, exp)| !exp.item.ends_with("#mh"))
+                                    .cloned()
+                                    .collect();
+                                if !public_items.is_empty() {
+                                    index.pub_decls.push((owner_mod, public_items));
+                                }
+                            }
+                        }
+                        Base::Lit(_)
+                        | Base::Wildcard
+                        | Base::Symbol(_)
+                        | Base::Builtin(_)
+                        | Base::Label(_, _)
+                        | Base::Use(_) => {}
+                    },
+                    SST::ScopedLambda(sl) => {
+                        collect_pattern_defs(
+                            &sl.arg,
+                            true,
+                            None,
+                            user_source,
+                            names,
+                            index,
+                            None,
+                            occurrences,
+                        );
+                        work.push(DefWork::Visit {
+                            node: &sl.body,
+                            is_top_level: false,
+                            owner_mod: None,
+                        });
                     }
-                }
-            }
-            Base::MutAssign(_, rhs) => {
-                collect_defs_and_symbols(
-                    rhs,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-            }
-            Base::Effect(sym, name) => {
-                if is_top_level
-                    && owner_mod.is_none()
-                    && !is_user_span(&node.span, user_source)
-                    && is_std_source_path(&node.span.source().path_display())
-                {
-                    index.std_top_level_syms.insert(*sym);
-                }
-                if is_user_span(&node.span, user_source) {
-                    let range = span_to_text_range(&node.span);
-                    let sel = find_ident_subrange(&node.span, name);
-                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
-                    index.sym_defs.entry(*sym).or_insert(sel);
-                    index.sym_kinds.insert(*sym, SymbolKindTag::Effect);
-                    let is_exp = is_top_level
-                        && (owner_mod.is_some()
-                            || !index.root_has_pub
-                            || (index.root_pub_locals.contains(name)
-                                && !index.root_pub_aliased_only_locals.contains(name)));
-                    if is_exp {
-                        index.sym_is_exported.insert(*sym);
+                    SST::ScopedModule(sm) => {
+                        work.push(DefWork::Visit {
+                            node: &sm.body,
+                            is_top_level: false,
+                            owner_mod: None,
+                        });
                     }
-                    if is_top_level && owner_mod.is_none() {
-                        index.top_level_syms.entry(name.clone()).or_insert(*sym);
+                    SST::ScopedHandle(sh) => {
+                        if let Some(cap_sym) = sh.cap_sym {
+                            if is_user_span(&node.span, user_source) {
+                                let cap_name = names.get(&cap_sym).map(String::as_str).unwrap_or("");
+                                if !cap_name.is_empty() {
+                                    if let Some(range) = find_handle_cap_range(&node.span, cap_name) {
+                                        index.sym_defs.entry(cap_sym).or_insert(range);
+                                        index
+                                            .sym_kinds
+                                            .entry(cap_sym)
+                                            .or_insert(SymbolKindTag::Parameter);
+                                        occurrences.push(SymbolOccurrence {
+                                            key: SymbolTargetKey::Local(cap_sym.0),
+                                            name: cap_name.to_string(),
+                                            range,
+                                            role: OccurrenceRole::Declaration,
+                                            kind: SymbolKindTag::Parameter,
+                                            is_exported: false,
+                                            is_builtin: false,
+                                            target_path: None,
+                                            target_range: Some(range),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        for arm in sh.arms.iter().rev() {
+                            work.push(DefWork::Visit {
+                                node: &arm.body,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                            if let Some(g) = &arm.guard {
+                                work.push(DefWork::Visit {
+                                    node: g,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                            work.push(DefWork::PatDefs {
+                                pat: &arm.pattern,
+                                is_param: true,
+                            });
+                            if let HandleArmMatch::Effect(eff_expr) = &arm.matcher {
+                                work.push(DefWork::Visit {
+                                    node: eff_expr,
+                                    is_top_level: false,
+                                    owner_mod: None,
+                                });
+                            }
+                        }
+                        work.push(DefWork::Visit {
+                            node: &sh.body,
+                            is_top_level: false,
+                            owner_mod: None,
+                        });
                     }
-                    if let Some(ref d) = doc {
-                        index.sym_docs.entry(*sym).or_insert_with(|| d.clone());
+                    SST::ScopedRestart(sr) => {
+                        for arm in sr.arms.iter().rev() {
+                            work.push(DefWork::Visit {
+                                node: &arm.body,
+                                is_top_level: false,
+                                owner_mod: None,
+                            });
+                            work.push(DefWork::PatDefs {
+                                pat: &arm.pattern,
+                                is_param: true,
+                            });
+                        }
+                        work.push(DefWork::Visit {
+                            node: &sr.body,
+                            is_top_level: false,
+                            owner_mod: None,
+                        });
                     }
-                    let detail = schemes.get(sym).map(format_user_scheme);
-                    if let Some(mod_sym) = owner_mod {
-                        index
-                            .module_members
-                            .insert((mod_sym, name.clone()), (sel, detail.clone(), doc.clone()));
-                        index
-                            .module_member_kinds
-                            .insert((mod_sym, name.clone()), SymbolKindTag::Effect);
-                    }
-                    let key = index.key_for_sym(*sym, SymbolKindTag::Effect);
-                    occurrences.push(SymbolOccurrence {
-                        key,
-                        name: name.clone(),
-                        range: sel,
-                        role: OccurrenceRole::Declaration,
-                        kind: SymbolKindTag::Effect,
-                        is_exported: is_exp,
-                        is_builtin: false,
-                        target_path: None,
-                        target_range: Some(sel),
-                    });
-                    if is_top_level {
-                        symbols.push(DocumentSymbolInfo {
-                            name: name.clone(),
-                            kind: DocumentSymbolKind::Effect,
-                            detail,
-                            doc,
-                            range,
-                            selection_range: sel,
-                            children: Vec::new(),
-                            is_public: true,
+                    SST::ScopedDefer(sd) => {
+                        work.push(DefWork::Visit {
+                            node: &sd.body,
+                            is_top_level: false,
+                            owner_mod: None,
                         });
                     }
                 }
             }
-            Base::EffectAlias(name, _) => {
-                if is_user_span(&node.span, user_source) {
-                    let range = span_to_text_range(&node.span);
-                    let sel = find_ident_subrange(&node.span, name);
-                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
-                    let detail = Some(compact_source_snippet(&node.span, 140));
-                    if let Some(mod_sym) = owner_mod {
-                        index
-                            .module_members
-                            .insert((mod_sym, name.clone()), (sel, detail.clone(), doc.clone()));
-                        index
-                            .module_member_kinds
-                            .insert((mod_sym, name.clone()), SymbolKindTag::Effect);
-                    }
-                    let is_exp = is_top_level
-                        && (owner_mod.is_some()
-                            || !index.root_has_pub
-                            || (index.root_pub_locals.contains(name)
-                                && !index.root_pub_aliased_only_locals.contains(name)));
-                    let key = index.anchored_key(None, sel, SymbolKindTag::Effect);
-                    occurrences.push(SymbolOccurrence {
-                        key,
-                        name: name.clone(),
-                        range: sel,
-                        role: OccurrenceRole::Declaration,
-                        kind: SymbolKindTag::Effect,
-                        is_exported: is_exp,
-                        is_builtin: false,
-                        target_path: None,
-                        target_range: Some(sel),
-                    });
-                    if is_top_level {
-                        symbols.push(DocumentSymbolInfo {
-                            name: name.clone(),
-                            kind: DocumentSymbolKind::Effect,
-                            detail,
-                            doc,
-                            range,
-                            selection_range: sel,
-                            children: Vec::new(),
-                            is_public: true,
-                        });
-                    }
-                }
-            }
-            Base::TypeDecl(td) => {
-                if is_user_span(&node.span, user_source) {
-                    let range = span_to_text_range(&node.span);
-                    let sel = find_ident_subrange(&node.span, &td.name);
-                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
-                    let snippet = compact_source_snippet(&node.span, 140);
-                    let is_record = matches!(td.body, TypeDeclBody::Record { .. });
-                    let detail = if snippet.is_empty() {
-                        if td.is_opaque {
-                            format!(
-                                "opaque {} {}",
-                                if is_record { "record" } else { "type" },
-                                td.name
-                            )
-                        } else {
-                            format!("{} {}", if is_record { "record" } else { "type" }, td.name)
-                        }
-                    } else {
-                        snippet
-                    };
-                    let kind_tag = if is_record {
-                        SymbolKindTag::Record
-                    } else {
-                        SymbolKindTag::Type
-                    };
-                    index
-                        .type_defs
-                        .entry(td.name.clone())
-                        .or_insert((sel, None, detail.clone(), doc.clone(), is_record));
-                    if let TypeDeclBody::Adt(variants) = &td.body {
-                        let mut ctors = Vec::with_capacity(variants.len());
-                        for v in variants {
-                            let crange = find_word_subrange_after(&node.span, "=", &v.name);
-                            let centry = (crange, None, detail.clone(), doc.clone());
-                            index.ctor_defs.entry(v.name.clone()).or_insert_with(|| centry.clone());
-                            occurrences.push(SymbolOccurrence {
-                                key: index.anchored_key(None, crange, SymbolKindTag::Constructor),
-                                name: v.name.clone(),
-                                range: crange,
-                                role: OccurrenceRole::Declaration,
-                                kind: SymbolKindTag::Constructor,
-                                is_exported: is_top_level && !td.is_opaque,
-                                is_builtin: false,
-                                target_path: None,
-                                target_range: Some(crange),
-                            });
-                            ctors.push((v.name.clone(), centry));
-                        }
-                        if let Some(mod_sym) = owner_mod {
-                            if !td.is_opaque {
-                                index.module_ctors.insert((mod_sym, td.name.clone()), ctors);
-                            }
-                        }
-                    }
-                    if let Some(mod_sym) = owner_mod {
-                        index.module_members.insert(
-                            (mod_sym, td.name.clone()),
-                            (sel, Some(detail.clone()), doc.clone()),
-                        );
-                        index
-                            .module_member_kinds
-                            .insert((mod_sym, td.name.clone()), kind_tag);
-                        index.module_type_members.insert(
-                            (mod_sym, td.name.clone()),
-                            (sel, None, detail.clone(), doc.clone(), false, is_record),
-                        );
-                    }
-                    let is_exp = is_top_level
-                        && owner_mod.is_none()
-                        && (!index.root_has_pub
-                            || (index.root_pub_locals.contains(&td.name)
-                                && !index.root_pub_aliased_only_locals.contains(&td.name)));
-                    occurrences.push(SymbolOccurrence {
-                        key: index.anchored_key(None, sel, kind_tag),
-                        name: td.name.clone(),
-                        range: sel,
-                        role: OccurrenceRole::Declaration,
-                        kind: kind_tag,
-                        is_exported: is_exp,
-                        is_builtin: false,
-                        target_path: None,
-                        target_range: Some(sel),
-                    });
-                    if is_top_level {
-                        symbols.push(DocumentSymbolInfo {
-                            name: td.name.clone(),
-                            kind: DocumentSymbolKind::Type,
-                            detail: Some(detail),
-                            doc,
-                            range,
-                            selection_range: sel,
-                            children: Vec::new(),
-                            is_public: true,
-                        });
-                    }
-                }
-                match &td.body {
-                    TypeDeclBody::Contract { predicate, .. } => {
-                        collect_defs_and_symbols(
-                            predicate,
-                            false,
-                            None,
-                            user_source,
-                            names,
-                            schemes,
-                            index,
-                            symbols,
-                            definitions,
-                            hovers,
-                            occurrences,
-                        );
-                    }
-                    TypeDeclBody::Record {
-                        contract: Some(c), ..
-                    } => {
-                        collect_defs_and_symbols(
-                            &c.predicate,
-                            false,
-                            None,
-                            user_source,
-                            names,
-                            schemes,
-                            index,
-                            symbols,
-                            definitions,
-                            hovers,
-                            occurrences,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            Base::Trait(tr) => {
-                if is_user_span(&node.span, user_source) {
-                    let range = span_to_text_range(&node.span);
-                    let sel = find_ident_subrange(&node.span, &tr.name);
-                    let doc = index.doc_by_target_line.get(&range.start_line).cloned();
-                    let snippet = compact_source_snippet(&node.span, 140);
-                    let detail = if snippet.is_empty() {
-                        let params_str = tr
-                            .params
-                            .iter()
-                            .map(|(_, n)| n.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if let Some((_, eff_name)) = &tr.effect_param {
-                            format!("trait {} {} can {}", tr.name, params_str, eff_name)
-                        } else {
-                            format!("trait {} {}", tr.name, params_str)
-                        }
-                    } else {
-                        snippet
-                    };
-                    let is_exp = is_top_level
-                        && (owner_mod.is_some()
-                            || !index.root_has_pub
-                            || (index.root_pub_locals.contains(&tr.name)
-                                && !index.root_pub_aliased_only_locals.contains(&tr.name)));
-                    let mut method_children = Vec::new();
-                    let mut mod_methods = Vec::new();
-                    for m in &tr.methods {
-                        if is_user_span(&m.sym.span, user_source) {
-                            let mrange = span_to_text_range(&m.sym.span);
-                            let mdoc = index.doc_by_target_line.get(&mrange.start_line).cloned();
-                            index.sym_defs.entry(m.sym.item).or_insert(mrange);
-                            index.sym_kinds.insert(m.sym.item, SymbolKindTag::Function);
-                            // Always anchor trait methods so `impl` methods and
-                            // call sites share the exact same SymbolTargetKey.
-                            index.sym_is_exported.insert(m.sym.item);
-                            if is_top_level && owner_mod.is_none() {
-                                index.top_level_syms.entry(m.name.clone()).or_insert(m.sym.item);
-                            }
-                            if let Some(ref d) = mdoc {
-                                index.sym_docs.entry(m.sym.item).or_insert_with(|| d.clone());
-                            }
-                            index
-                                .trait_method_defs
-                                .insert((tr.name.clone(), m.name.clone()), (mrange, None));
-                            mod_methods.push((m.name.clone(), mrange, None));
-                            let mdetail = schemes
-                                .get(&m.sym.item)
-                                .map(|s| s.to_string())
-                                .or_else(|| Some(compact_source_snippet(&m.ty.span, 100)));
-                            if let Some(mod_sym) = owner_mod {
-                                index.module_members.insert(
-                                    (mod_sym, m.name.clone()),
-                                    (mrange, mdetail.clone(), mdoc.clone()),
-                                );
-                                index
-                                    .module_member_kinds
-                                    .insert((mod_sym, m.name.clone()), SymbolKindTag::Function);
-                            }
-                            occurrences.push(SymbolOccurrence {
-                                key: index.key_for_sym(m.sym.item, SymbolKindTag::Function),
-                                name: m.name.clone(),
-                                range: mrange,
-                                role: OccurrenceRole::Declaration,
-                                kind: SymbolKindTag::Function,
-                                is_exported: is_exp,
-                                is_builtin: false,
-                                target_path: None,
-                                target_range: Some(mrange),
-                            });
-                            method_children.push(DocumentSymbolInfo {
-                                name: m.name.clone(),
-                                kind: DocumentSymbolKind::Function,
-                                detail: mdetail,
-                                doc: mdoc,
-                                range: mrange,
-                                selection_range: mrange,
-                                children: Vec::new(),
-                                is_public: true,
-                            });
-                        }
-                    }
-                    index
-                        .trait_defs
-                        .entry(tr.name.clone())
-                        .or_insert((sel, None, detail.clone(), doc.clone()));
-                    if let Some(mod_sym) = owner_mod {
-                        index.module_members.insert(
-                            (mod_sym, tr.name.clone()),
-                            (sel, Some(detail.clone()), doc.clone()),
-                        );
-                        index
-                            .module_member_kinds
-                            .insert((mod_sym, tr.name.clone()), SymbolKindTag::Trait);
-                        index.module_type_members.insert(
-                            (mod_sym, tr.name.clone()),
-                            (sel, None, detail.clone(), doc.clone(), true, false),
-                        );
-                        index
-                            .module_trait_methods
-                            .insert((mod_sym, tr.name.clone()), mod_methods);
-                    }
-                    occurrences.push(SymbolOccurrence {
-                        key: index.anchored_key(None, sel, SymbolKindTag::Trait),
-                        name: tr.name.clone(),
-                        range: sel,
-                        role: OccurrenceRole::Declaration,
-                        kind: SymbolKindTag::Trait,
-                        is_exported: is_exp,
-                        is_builtin: false,
-                        target_path: None,
-                        target_range: Some(sel),
-                    });
-                    if is_top_level {
-                        symbols.push(DocumentSymbolInfo {
-                            name: tr.name.clone(),
-                            kind: DocumentSymbolKind::Trait,
-                            detail: Some(detail),
-                            doc,
-                            range,
-                            selection_range: sel,
-                            children: method_children,
-                            is_public: true,
-                        });
-                    }
-                }
-            }
-            Base::Impl(imp) => {
-                for (_, _, body) in &imp.methods {
-                    collect_defs_and_symbols(
-                        body,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::Tuple(xs) | Base::List(xs) => {
-                for x in xs {
-                    collect_defs_and_symbols(
-                        x,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                for (_, v) in fs {
-                    collect_defs_and_symbols(
-                        v,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
-                collect_defs_and_symbols(
-                    b,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                for (_, v) in fs {
-                    collect_defs_and_symbols(
-                        v,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::Field(r, _)
-            | Base::UnaryOp(_, r)
-            | Base::Module(r, _)
-            | Base::Raise(r)
-            | Base::Warn(r)
-            | Base::Defer(r)
-            | Base::TypeAscribe(r, _) => {
-                collect_defs_and_symbols(
-                    r,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-            }
-            Base::BinOp(_, l, r) | Base::Call(l, r) => {
-                collect_defs_and_symbols(
-                    l,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                collect_defs_and_symbols(
-                    r,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-            }
-            Base::If(c, t, e) => {
-                collect_defs_and_symbols(
-                    c,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                collect_defs_and_symbols(
-                    t,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                collect_defs_and_symbols(
-                    e,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-            }
-            Base::Match(s, arms) => {
-                collect_defs_and_symbols(
-                    s,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                for arm in arms {
-                    collect_pattern_defs(
-                        &arm.pattern,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        index,
-                        None,
-                        occurrences,
-                    );
-                    if let Some(g) = &arm.guard {
-                        collect_defs_and_symbols(
-                            g,
-                            false,
-                            None,
-                            user_source,
-                            names,
-                            schemes,
-                            index,
-                            symbols,
-                            definitions,
-                            hovers,
-                            occurrences,
-                        );
-                    }
-                    collect_defs_and_symbols(
-                        &arm.body,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::Handle { body, arms, .. } => {
-                collect_defs_and_symbols(
-                    body,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        collect_defs_and_symbols(
-                            g,
-                            false,
-                            None,
-                            user_source,
-                            names,
-                            schemes,
-                            index,
-                            symbols,
-                            definitions,
-                            hovers,
-                            occurrences,
-                        );
-                    }
-                    collect_defs_and_symbols(
-                        &arm.body,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::Restart { body, arms } => {
-                collect_defs_and_symbols(
-                    body,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-                for arm in arms {
-                    collect_defs_and_symbols(
-                        &arm.body,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-            }
-            Base::Pub(items) => {
-                if is_user_span(&node.span, user_source) {
-                    let public_items: Vec<_> = items
-                        .iter()
-                        .filter(|(_, exp)| !exp.item.ends_with("#mh"))
-                        .cloned()
-                        .collect();
-                    if !public_items.is_empty() {
-                        index.pub_decls.push((owner_mod, public_items));
-                    }
-                }
-            }
-            Base::Lit(_)
-            | Base::Wildcard
-            | Base::Symbol(_)
-            | Base::Builtin(_)
-            | Base::Label(_, _)
-            | Base::Use(_) => {}
-        },
-        SST::ScopedLambda(sl) => {
-            collect_pattern_defs(
-                &sl.arg,
-                true,
-                None,
-                user_source,
-                names,
-                index,
-                None,
-                occurrences,
-            );
-            collect_defs_and_symbols(
-                &sl.body,
-                false,
-                None,
-                user_source,
-                names,
-                schemes,
-                index,
-                symbols,
-                definitions,
-                hovers,
-                occurrences,
-            );
-        }
-        SST::ScopedModule(sm) => {
-            collect_defs_and_symbols(
-                &sm.body,
-                false,
-                None,
-                user_source,
-                names,
-                schemes,
-                index,
-                symbols,
-                definitions,
-                hovers,
-                occurrences,
-            );
-        }
-        SST::ScopedHandle(sh) => {
-            if let Some(cap_sym) = sh.cap_sym {
-                if is_user_span(&node.span, user_source) {
-                    let cap_name = names.get(&cap_sym).map(String::as_str).unwrap_or("");
-                    if !cap_name.is_empty() {
-                        if let Some(range) = find_handle_cap_range(&node.span, cap_name) {
-                            index.sym_defs.entry(cap_sym).or_insert(range);
-                            index.sym_kinds.entry(cap_sym).or_insert(SymbolKindTag::Parameter);
-                            occurrences.push(SymbolOccurrence {
-                                key: SymbolTargetKey::Local(cap_sym.0),
-                                name: cap_name.to_string(),
-                                range,
-                                role: OccurrenceRole::Declaration,
-                                kind: SymbolKindTag::Parameter,
-                                is_exported: false,
-                                is_builtin: false,
-                                target_path: None,
-                                target_range: Some(range),
-                            });
-                        }
-                    }
-                }
-            }
-            collect_defs_and_symbols(
-                &sh.body,
-                false,
-                None,
-                user_source,
-                names,
-                schemes,
-                index,
-                symbols,
-                definitions,
-                hovers,
-                occurrences,
-            );
-            for arm in &sh.arms {
-                if let HandleArmMatch::Effect(eff_expr) = &arm.matcher {
-                    collect_defs_and_symbols(
-                        eff_expr,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-                collect_pattern_defs(
-                    &arm.pattern,
-                    true,
-                    None,
-                    user_source,
-                    names,
-                    index,
-                    None,
-                    occurrences,
-                );
-                if let Some(g) = &arm.guard {
-                    collect_defs_and_symbols(
-                        g,
-                        false,
-                        None,
-                        user_source,
-                        names,
-                        schemes,
-                        index,
-                        symbols,
-                        definitions,
-                        hovers,
-                        occurrences,
-                    );
-                }
-                collect_defs_and_symbols(
-                    &arm.body,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-            }
-        }
-        SST::ScopedRestart(sr) => {
-            collect_defs_and_symbols(
-                &sr.body,
-                false,
-                None,
-                user_source,
-                names,
-                schemes,
-                index,
-                symbols,
-                definitions,
-                hovers,
-                occurrences,
-            );
-            for arm in &sr.arms {
-                collect_pattern_defs(
-                    &arm.pattern,
-                    true,
-                    None,
-                    user_source,
-                    names,
-                    index,
-                    None,
-                    occurrences,
-                );
-                collect_defs_and_symbols(
-                    &arm.body,
-                    false,
-                    None,
-                    user_source,
-                    names,
-                    schemes,
-                    index,
-                    symbols,
-                    definitions,
-                    hovers,
-                    occurrences,
-                );
-            }
-        }
-        SST::ScopedDefer(sd) => {
-            collect_defs_and_symbols(
-                &sd.body,
-                false,
-                None,
-                user_source,
-                names,
-                schemes,
-                index,
-                symbols,
-                definitions,
-                hovers,
-                occurrences,
-            );
         }
     }
 }

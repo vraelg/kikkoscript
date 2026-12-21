@@ -2,13 +2,14 @@ use crate::{
     common::{
         Lit,
         Span, Spanned,
-        EffectRow, FieldRow, Scheme, Ty, VarKind,
+        EffectRow, FieldRow, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
         exhaust::{self, ArmGuardKind},
+        interface::PortableTypeExpr,
         syntax::{Note, Syntax},
-        unify::{TypeDef, Unifier},
+        unify::{TyVarState, TypeDef, Unifier, MAX_UNIFY_STEPS},
     },
     construct::{
         symbol::UniqueSymbol,
@@ -18,8 +19,27 @@ use crate::{
 
 use super::{
     subtype::{PortableRepArg, RepWalkCtx, REP_WALK_MAX_DEPTH},
-    AtomicGuard, TypePred,
+    AtomicGuard, GuardNarrowing, TypePred,
 };
+
+/// Compact per-arm guard coverage tag storing DAG-shared union members
+/// so multi-hundred-arm union matches never flatten boxed `Ty::Var`
+/// DAG subtrees per arm while still tracking members split when an
+/// initially-unbound `Ty::Var` links to a `Ty::Union` mid-match.
+enum LocalGuardKind {
+    Normal,
+    PureTypeGuard(Vec<Ty>),
+    PartialTypeGuard(Vec<Ty>),
+}
+
+fn unwrap_exhaust_pat_wrappers(mut pat: &Pattern<UniqueSymbol>) -> &Pattern<UniqueSymbol> {
+    loop {
+        match pat {
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => pat = &inner.item,
+            other => return other,
+        }
+    }
+}
 
 impl Unifier {
     /// Applies an atomic guard `(sym, pred, negated)` to `self.scopes.env`, validating
@@ -70,8 +90,9 @@ impl Unifier {
         if target_members.is_empty() {
             return Ok(None);
         }
+        let boxed_target = self.box_mono_ty(Ty::union(target_members));
         self.scopes.env
-            .insert(guard.sym, Scheme::mono(Ty::union(target_members)));
+            .insert(guard.sym, Scheme::mono(boxed_target));
         Ok(Some((guard.sym, orig_scheme)))
     }
 
@@ -163,13 +184,14 @@ impl Unifier {
                 continue;
             }
             if let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() {
-                let orig_ty = self.resolve_ty(&orig_scheme.ty);
+                let orig_ty = self.prune_ty(&orig_scheme.ty);
                 let set_mode =
                     self.trackers.intersection_arm_ctx.is_some() || self.ty_contains_union(&orig_ty);
                 if set_mode {
                     let narrowed = self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, negated);
                     if !matches!(narrowed, Ty::Never) {
-                        if let Some(old) = self.scopes.env.insert(sym, Scheme::mono(narrowed)) {
+                        let boxed = self.box_mono_ty(narrowed);
+                        if let Some(old) = self.scopes.env.insert(sym, Scheme::mono(boxed)) {
                             saved.push((sym, old));
                         }
                     }
@@ -191,7 +213,7 @@ impl Unifier {
         eff: &EffectRow,
         in_inter: bool,
     ) -> Result<Ty, Syntax> {
-        self.with_decl_scope(|u| match expected {
+        self.with_decl_scope_and_effects_ty(eff, &expr.span, |u| match expected {
             Some(exp) => u.check_expr(expr, exp, eff).map(|()| exp.clone()),
             None if in_inter => u.refine_expr_ty_shallow(expr, eff),
             None => u.infer(expr, eff),
@@ -199,6 +221,7 @@ impl Unifier {
     }
 
     /// `x != lit` guards, plus dead-branch skipping inside Castagna intersection arms.
+    #[inline(never)]
     pub(in crate::compiler::unify) fn infer_if_hybrid(
         &mut self,
         cond: &Spanned<SST>,
@@ -211,190 +234,248 @@ impl Unifier {
         let cond_ty = self.infer(cond, eff)?;
         self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
 
-        // Singleton equality / inequality narrowing (`if s == "a" then ... else ...`).
-        // Hybrid B invariant: only introduce singleton/negation narrowing when
-        // already inside a Castagna intersection arm, checking against an explicit
-        // set-theoretic expected type, or narrowing a variable whose type already
-        // carries a set-theoretic union/intersection/singleton/negation.
         if let Some((sym, lit_ty, negated)) = self.extract_eq_literal_guard(cond) {
-            if !self.scopes.mutable_symbols.contains(&sym) {
-                if let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() {
-                    let orig_ty = self.resolve_ty(&orig_scheme.ty);
-                    let in_inter = self.trackers.intersection_arm_ctx.is_some();
-                    let set_mode = in_inter
-                        || self.ty_contains_union(&orig_ty)
-                        || expected.is_some_and(|e| self.ty_contains_union(e));
-                    if !set_mode {
-                        // Stay in pure Hindley-Milner mode so `if n == 0` never
-                        // contaminates unannotated container keys with `Int & not 0`.
-                    } else {
-                        let (then_ty_sym, else_ty_sym) = if negated {
-                            (
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
-                            )
-                        } else {
-                            (
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
-                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
-                            )
-                        };
-                        let check_then = !in_inter || !matches!(then_ty_sym, Ty::Never);
-                        let check_else = !in_inter || !matches!(else_ty_sym, Ty::Never);
-
-                        let mut then_out: Option<Ty> = None;
-                        if check_then {
-                            let prev_inp = self
-                                .trackers
-                                .intersection_arm_ctx
-                                .as_mut()
-                                .map(|c| c.active_input.replace(then_ty_sym.clone()));
-                            self.scopes.env.insert(sym, Scheme::mono(then_ty_sym));
-                            let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
-                            self.scopes.env.insert(sym, orig_scheme.clone());
-                            if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
-                                ctx.active_input = old;
-                            }
-                            then_out = Some(res?);
-                        }
-                        let mut else_out: Option<Ty> = None;
-                        if check_else {
-                            let prev_inp = self
-                                .trackers
-                                .intersection_arm_ctx
-                                .as_mut()
-                                .map(|c| c.active_input.replace(else_ty_sym.clone()));
-                            self.scopes.env.insert(sym, Scheme::mono(else_ty_sym));
-                            let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
-                            self.scopes.env.insert(sym, orig_scheme);
-                            if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
-                                ctx.active_input = old;
-                            }
-                            else_out = Some(res?);
-                        }
-                        return match (then_out, else_out) {
-                            (Some(t), Some(e)) => {
-                                if expected.is_none() {
-                                    self.join_effect_types(&t, &e, span)
-                                } else {
-                                    Ok(t)
-                                }
-                            }
-                            (Some(t), None) => Ok(t),
-                            (None, Some(e)) => Ok(e),
-                            (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
-                        };
-                    }
-                }
+            if let Some(res) = self.infer_if_eq_lit_guard(
+                sym, lit_ty, negated, then_b, else_b, expected, eff, span,
+            )? {
+                return Ok(res);
             }
         }
 
         if let Some(narrowing) = self.extract_guard_narrowing(cond) {
-            // Inside a Castagna intersection arm, handle exact set-theoretic
-            // narrowing even on non-union types (e.g. `is-string s` when `s : 0`
-            // skips the unreachable `then` branch cleanly).
-            if self.trackers.intersection_arm_ctx.is_some()
-                && narrowing.then_guards.len() == 1
-                && narrowing.else_guard.is_some()
-            {
-                let (g, _) = narrowing.then_guards[0];
-                if !self.scopes.mutable_symbols.contains(&g.sym) {
-                    if let Some(orig_scheme) = self.scopes.env.get(&g.sym).cloned() {
-                        let orig_ty = self.resolve_ty(&orig_scheme.ty);
-                        let then_sym_ty = self.narrow_set_by_pred(&orig_ty, g.pred, g.negated);
-                        let else_sym_ty = self.narrow_set_by_pred(&orig_ty, g.pred, !g.negated);
-                        let mut then_out: Option<Ty> = None;
-                        if !matches!(then_sym_ty, Ty::Never) {
-                            let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                                c.active_input.replace(then_sym_ty.clone())
-                            });
-                            self.scopes.env.insert(g.sym, Scheme::mono(then_sym_ty));
-                            let res =
-                                self.infer_or_check_scoped_branch(then_b, expected, eff, false);
-                            self.scopes.env.insert(g.sym, orig_scheme.clone());
-                            if let (Some(ctx), Some(old)) =
-                                (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                            {
-                                ctx.active_input = old;
-                            }
-                            then_out = Some(res?);
-                        }
-                        let mut else_out: Option<Ty> = None;
-                        if !matches!(else_sym_ty, Ty::Never) {
-                            let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                                c.active_input.replace(else_sym_ty.clone())
-                            });
-                            self.scopes.env.insert(g.sym, Scheme::mono(else_sym_ty));
-                            let res =
-                                self.infer_or_check_scoped_branch(else_b, expected, eff, false);
-                            self.scopes.env.insert(g.sym, orig_scheme);
-                            if let (Some(ctx), Some(old)) =
-                                (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                            {
-                                ctx.active_input = old;
-                            }
-                            else_out = Some(res?);
-                        }
-                        return match (then_out, else_out) {
-                            (Some(t), Some(e)) => {
-                                if expected.is_none() {
-                                    self.join_effect_types(&t, &e, span)
-                                } else {
-                                    Ok(t)
-                                }
-                            }
-                            (Some(t), None) => Ok(t),
-                            (None, Some(e)) => Ok(e),
-                            (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
-                        };
-                    }
-                }
-            }
-
-            let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
-            for (g, g_span) in &narrowing.then_guards {
-                match self.apply_atomic_guard(*g, g_span) {
-                    Ok(Some(prev)) => saved_then.push(prev),
-                    Ok(None) => {}
-                    Err(err) => {
-                        for (sym, old) in saved_then.into_iter().rev() {
-                            self.scopes.env.insert(sym, old);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            let then_res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
-            for (sym, old) in saved_then.into_iter().rev() {
-                self.scopes.env.insert(sym, old);
-            }
-
-            let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
-            if let Some((eg, eg_span)) = narrowing.else_guard {
-                if let Ok(Some(prev)) = self.apply_atomic_guard(eg, &eg_span) {
-                    saved_else = Some(prev);
-                }
-            }
-            let else_res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
-            if let Some((sym, old)) = saved_else {
-                self.scopes.env.insert(sym, old);
-            }
-
-            let then_ty = then_res?;
-            let else_ty = else_res?;
-            if expected.is_none() {
-                return self.join_effect_types(&then_ty, &else_ty, span);
-            }
-            return Ok(then_ty);
+            return self.infer_if_pred_guard(narrowing, then_b, else_b, expected, eff, span);
         }
 
+        self.infer_if_plain(then_b, else_b, expected, eff, span)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_if_eq_lit_guard(
+        &mut self,
+        sym: UniqueSymbol,
+        lit_ty: Ty,
+        negated: bool,
+        then_b: &Spanned<SST>,
+        else_b: &Spanned<SST>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Option<Ty>, Syntax> {
+        if self.scopes.mutable_symbols.contains(&sym) {
+            return Ok(None);
+        }
+        let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() else {
+            return Ok(None);
+        };
+        let orig_ty = self.prune_ty(&orig_scheme.ty);
+        let in_inter = self.trackers.intersection_arm_ctx.is_some();
+        let set_mode = in_inter
+            || self.ty_contains_union(&orig_ty)
+            || expected.is_some_and(|e| self.ty_contains_union(e));
+        if !set_mode {
+            // Stay in pure Hindley-Milner mode so `if n == 0` never
+            // contaminates unannotated container keys with `Int & not 0`.
+            return Ok(None);
+        }
+        let (then_ty_sym, else_ty_sym) = if negated {
+            (
+                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
+                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
+            )
+        } else {
+            (
+                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
+                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
+            )
+        };
+        let check_then = !in_inter || !matches!(then_ty_sym, Ty::Never);
+        let check_else = !in_inter || !matches!(else_ty_sym, Ty::Never);
+
+        let mut then_out: Option<Ty> = None;
+        if check_then {
+            let boxed_then = self.box_mono_ty(then_ty_sym);
+            let prev_inp = self
+                .trackers
+                .intersection_arm_ctx
+                .as_mut()
+                .map(|c| c.active_input.replace(boxed_then.clone()));
+            self.scopes.env.insert(sym, Scheme::mono(boxed_then));
+            let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
+            self.scopes.env.insert(sym, orig_scheme.clone());
+            if let (Some(ctx), Some(old)) =
+                (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+            {
+                ctx.active_input = old;
+            }
+            then_out = Some(res?);
+        }
+        let mut else_out: Option<Ty> = None;
+        if check_else {
+            let boxed_else = self.box_mono_ty(else_ty_sym);
+            let prev_inp = self
+                .trackers
+                .intersection_arm_ctx
+                .as_mut()
+                .map(|c| c.active_input.replace(boxed_else.clone()));
+            self.scopes.env.insert(sym, Scheme::mono(boxed_else));
+            let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
+            self.scopes.env.insert(sym, orig_scheme);
+            if let (Some(ctx), Some(old)) =
+                (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+            {
+                ctx.active_input = old;
+            }
+            else_out = Some(res?);
+        }
+        let out = match (then_out, else_out) {
+            (Some(t), Some(e)) => {
+                if expected.is_none() {
+                    self.join_effect_types(&t, &e, span)?
+                } else {
+                    t
+                }
+            }
+            (Some(t), None) => t,
+            (None, Some(e)) => e,
+            (None, None) => expected.cloned().unwrap_or(Ty::Never),
+        };
+        Ok(Some(out))
+    }
+
+    #[inline(never)]
+    fn infer_if_pred_guard(
+        &mut self,
+        narrowing: GuardNarrowing,
+        then_b: &Spanned<SST>,
+        else_b: &Spanned<SST>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        if self.trackers.intersection_arm_ctx.is_some()
+            && narrowing.then_guards.len() == 1
+            && narrowing.else_guard.is_some()
+        {
+            let (g, _) = narrowing.then_guards[0];
+            if !self.scopes.mutable_symbols.contains(&g.sym) {
+                if let Some(orig_scheme) = self.scopes.env.get(&g.sym).cloned() {
+                    let orig_ty = self.prune_ty(&orig_scheme.ty);
+                    let then_sym_ty = self.narrow_set_by_pred(&orig_ty, g.pred, g.negated);
+                    let else_sym_ty = self.narrow_set_by_pred(&orig_ty, g.pred, !g.negated);
+                    let mut then_out: Option<Ty> = None;
+                    if !matches!(then_sym_ty, Ty::Never) {
+                        let boxed_then = self.box_mono_ty(then_sym_ty);
+                        let prev_inp = self
+                            .trackers
+                            .intersection_arm_ctx
+                            .as_mut()
+                            .map(|c| c.active_input.replace(boxed_then.clone()));
+                        self.scopes.env.insert(g.sym, Scheme::mono(boxed_then));
+                        let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
+                        self.scopes.env.insert(g.sym, orig_scheme.clone());
+                        if let (Some(ctx), Some(old)) =
+                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+                        {
+                            ctx.active_input = old;
+                        }
+                        then_out = Some(res?);
+                    }
+                    let mut else_out: Option<Ty> = None;
+                    if !matches!(else_sym_ty, Ty::Never) {
+                        let boxed_else = self.box_mono_ty(else_sym_ty);
+                        let prev_inp = self
+                            .trackers
+                            .intersection_arm_ctx
+                            .as_mut()
+                            .map(|c| c.active_input.replace(boxed_else.clone()));
+                        self.scopes.env.insert(g.sym, Scheme::mono(boxed_else));
+                        let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
+                        self.scopes.env.insert(g.sym, orig_scheme);
+                        if let (Some(ctx), Some(old)) =
+                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+                        {
+                            ctx.active_input = old;
+                        }
+                        else_out = Some(res?);
+                    }
+                    return match (then_out, else_out) {
+                        (Some(t), Some(e)) => {
+                            if expected.is_none() {
+                                self.join_effect_types(&t, &e, span)
+                            } else {
+                                Ok(t)
+                            }
+                        }
+                        (Some(t), None) => Ok(t),
+                        (None, Some(e)) => Ok(e),
+                        (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
+                    };
+                }
+            }
+        }
+
+        let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
+        for (g, g_span) in &narrowing.then_guards {
+            match self.apply_atomic_guard(*g, g_span) {
+                Ok(Some(prev)) => saved_then.push(prev),
+                Ok(None) => {}
+                Err(err) => {
+                    for (sym, old) in saved_then.into_iter().rev() {
+                        self.scopes.env.insert(sym, old);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let then_res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
+        for (sym, old) in saved_then.into_iter().rev() {
+            self.scopes.env.insert(sym, old);
+        }
+
+        let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
+        if let Some((eg, eg_span)) = narrowing.else_guard {
+            if let Ok(Some(prev)) = self.apply_atomic_guard(eg, &eg_span) {
+                saved_else = Some(prev);
+            }
+        }
+        let else_res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
+        if let Some((sym, old)) = saved_else {
+            self.scopes.env.insert(sym, old);
+        }
+
+        let then_ty = then_res?;
+        let else_ty = else_res?;
+        if expected.is_none() {
+            return self.join_effect_types(&then_ty, &else_ty, span);
+        }
+        Ok(then_ty)
+    }
+
+    #[inline(never)]
+    fn infer_if_plain(
+        &mut self,
+        then_b: &Spanned<SST>,
+        else_b: &Spanned<SST>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
         if let Some(exp) = expected {
-            self.with_decl_scope(|u| u.check_expr(then_b, exp, eff))?;
-            self.with_decl_scope(|u| u.check_expr(else_b, exp, eff))?;
+            self.with_decl_scope_and_effects_unit(exp, eff, &then_b.span, |u| {
+                u.check_expr(then_b, exp, eff)
+            })?;
+            self.with_decl_scope_and_effects_unit(exp, eff, &else_b.span, |u| {
+                u.check_expr(else_b, exp, eff)
+            })?;
             Ok(exp.clone())
         } else {
-            let then_ty = self.with_decl_scope(|u| u.infer(then_b, eff))?;
-            let else_ty = self.with_decl_scope(|u| u.infer(else_b, eff))?;
+            let then_ty = self.with_decl_scope_and_effects_ty(eff, &then_b.span, |u| {
+                u.infer(then_b, eff)
+            })?;
+            let else_ty = self.with_decl_scope_and_effects_ty(eff, &else_b.span, |u| {
+                u.infer(else_b, eff)
+            })?;
             self.join_effect_types(&then_ty, &else_ty, span).map_err(|err| {
                 let t_res = self.resolve_ty(&then_ty);
                 let e_res = self.resolve_ty(&else_ty);
@@ -422,17 +503,55 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        let initial_resolved: Vec<Ty> = scrut_members.iter().map(|m| self.resolve_ty(m)).collect();
-        let mut remaining = scrut_members;
+        // Keep union members DAG-preserved via shallow union expansion instead of
+        // eagerly flattening boxed `Ty::Var` subtrees through `resolve_ty`.
+        let mut initial_members: Vec<Ty> = Vec::with_capacity(scrut_members.len());
+        let mut init_visited: HashSet<TyVarId> = HashSet::new();
+        for m in &scrut_members {
+            self.push_shallow_union_members(&mut initial_members, m, 0, &mut init_visited, span)?;
+        }
+        let mut remaining = initial_members.clone();
         let mut result_ty: Option<Ty> = expected.cloned();
 
-        let mut guard_kinds: Vec<ArmGuardKind> = Vec::with_capacity(arms.len());
+        let mut guard_kinds: Vec<LocalGuardKind> = Vec::with_capacity(arms.len());
         let mut covered_arm_indices: Vec<usize> = Vec::new();
 
         for (arm_idx, arm) in arms.iter().enumerate() {
+            // Expand any top-level `Ty::Var` that linked to a `Ty::Union` during
+            // an earlier arm while keeping non-union compound `Ty::Var`s boxed.
+            let mut expanded_rem: Vec<Ty> = Vec::with_capacity(remaining.len());
+            let mut arm_visited: HashSet<TyVarId> = HashSet::new();
+            for m in &remaining {
+                self.push_shallow_union_members(
+                    &mut expanded_rem,
+                    m,
+                    0,
+                    &mut arm_visited,
+                    &arm.pattern.span,
+                )?;
+            }
+            remaining = expanded_rem;
             if remaining.is_empty() {
                 return Err(Syntax::error(
                     "Unreachable match arm: all union members have already been covered",
+                    &arm.pattern.span,
+                ));
+            }
+            let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+            let mut rem_cost = 1usize;
+            for m in &remaining {
+                rem_cost = rem_cost.saturating_add(crate::common::ty_node_count_capped(
+                    m,
+                    step_rem.saturating_add(1).saturating_sub(rem_cost),
+                ));
+                if rem_cost > step_rem {
+                    break;
+                }
+            }
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(rem_cost);
+            if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
                     &arm.pattern.span,
                 ));
             }
@@ -482,16 +601,21 @@ impl Unifier {
                         // Typecheck the guard with `sym` bound to `remaining` so
                         // `and (is-string s) (str-len s > 0)` narrows naturally inside
                         // `infer_if_hybrid`, then bind `sym` to `cur_matched` for the body.
-                        let orig_for_guard = Ty::union(remaining.clone());
+                        let orig_for_guard = self.box_mono_ty(Ty::union(remaining.clone()));
                         let prev = self.scopes.env.insert(*sym, Scheme::mono(orig_for_guard));
-                        let body_res = self.with_decl_scope(|u| {
-                            let g_ty = u.infer(guard, eff)?;
-                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                            u.scopes
-                                .env
-                                .insert(*sym, Scheme::mono(Ty::union(cur_matched.clone())));
-                            u.infer_or_check_scoped_branch(&arm.body, expected, eff, false)
-                        });
+                        let body_res = self.with_decl_scope_and_effects_ty(
+                            eff,
+                            &arm.body.span,
+                            |u| {
+                                let g_ty = u.infer(guard, eff)?;
+                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                                let boxed_matched = u.box_mono_ty(Ty::union(cur_matched.clone()));
+                                u.scopes
+                                    .env
+                                    .insert(*sym, Scheme::mono(boxed_matched));
+                                u.infer_or_check_scoped_branch(&arm.body, expected, eff, false)
+                            },
+                        );
                         match prev {
                             Some(old) => {
                                 self.scopes.env.insert(*sym, old);
@@ -509,22 +633,18 @@ impl Unifier {
                                 None => body_ty,
                             });
                         }
-                        let resolved_matched: Vec<Ty> =
-                            cur_matched.iter().map(|m| self.resolve_ty(m)).collect();
-                        let resolved_def_covered: Vec<Ty> =
-                            def_covered.iter().map(|m| self.resolve_ty(m)).collect();
-                        if is_pure_type_guard && !resolved_def_covered.is_empty() {
-                            guard_kinds.push(ArmGuardKind::PureTypeGuard(resolved_def_covered));
+                        if is_pure_type_guard && !def_covered.is_empty() {
+                            guard_kinds.push(LocalGuardKind::PureTypeGuard(def_covered));
                             covered_arm_indices.push(arm_idx);
                             remaining = self.recompute_remaining_union(
-                                &initial_resolved,
+                                &initial_members,
                                 arms,
                                 &guard_kinds,
                                 &covered_arm_indices,
                                 span,
                             )?;
                         } else {
-                            guard_kinds.push(ArmGuardKind::PartialTypeGuard(resolved_matched));
+                            guard_kinds.push(LocalGuardKind::PartialTypeGuard(cur_matched));
                         }
                         continue;
                     }
@@ -545,13 +665,13 @@ impl Unifier {
                                 None => body_ty,
                             });
                         }
-                        guard_kinds.push(ArmGuardKind::Normal);
+                        guard_kinds.push(LocalGuardKind::Normal);
                         covered_arm_indices.push(arm_idx);
                         remaining.clear();
                         continue;
                     }
                     Pattern::Symbol(sym) => {
-                        let cur_ty = Ty::union(remaining.clone());
+                        let cur_ty = self.box_mono_ty(Ty::union(remaining.clone()));
                         let prev = self.scopes.env.insert(*sym, Scheme::mono(cur_ty));
                         let body_res =
                             self.infer_or_check_scoped_branch(&arm.body, expected, eff, false);
@@ -572,7 +692,7 @@ impl Unifier {
                                 None => body_ty,
                             });
                         }
-                        guard_kinds.push(ArmGuardKind::Normal);
+                        guard_kinds.push(LocalGuardKind::Normal);
                         covered_arm_indices.push(arm_idx);
                         remaining.clear();
                         continue;
@@ -614,21 +734,26 @@ impl Unifier {
             self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
+                let boxed = self.box_mono_ty(ty);
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
             }
-            let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
-                if let Some(guard) = &arm.guard {
-                    let g_ty = u.infer(guard, eff)?;
-                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                }
-                match expected {
-                    Some(exp) => {
-                        u.check_expr(&arm.body, exp, eff)?;
-                        Ok(exp.clone())
+            let arm_res = self.with_decl_scope_and_effects_ty(
+                eff,
+                &arm.body.span,
+                |u| -> Result<Ty, Syntax> {
+                    if let Some(guard) = &arm.guard {
+                        let g_ty = u.infer(guard, eff)?;
+                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                     }
-                    None => u.infer(&arm.body, eff),
-                }
-            });
+                    match expected {
+                        Some(exp) => {
+                            u.check_expr(&arm.body, exp, eff)?;
+                            Ok(exp.clone())
+                        }
+                        None => u.infer(&arm.body, eff),
+                    }
+                },
+            );
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
@@ -653,20 +778,20 @@ impl Unifier {
                         .iter()
                         .all(|m| self.is_irrefutable_for_ty(&arm.pattern.item, m));
                 if irrefutable {
-                    ArmGuardKind::PureTypeGuard(opaque_ms)
+                    LocalGuardKind::PureTypeGuard(opaque_ms)
                 } else {
-                    ArmGuardKind::Normal
+                    LocalGuardKind::Normal
                 }
             } else {
-                ArmGuardKind::Normal
+                LocalGuardKind::Normal
             };
-            let contributes = matches!(arm_kind, ArmGuardKind::PureTypeGuard(_))
-                || (matches!(arm_kind, ArmGuardKind::Normal) && arm.guard.is_none());
+            let contributes = matches!(arm_kind, LocalGuardKind::PureTypeGuard(_))
+                || (matches!(arm_kind, LocalGuardKind::Normal) && arm.guard.is_none());
             guard_kinds.push(arm_kind);
             if contributes {
                 covered_arm_indices.push(arm_idx);
                 remaining = self.recompute_remaining_union(
-                    &initial_resolved,
+                    &initial_members,
                     arms,
                     &guard_kinds,
                     &covered_arm_indices,
@@ -676,51 +801,306 @@ impl Unifier {
         }
 
         // Run unified Maranget redundancy and exhaustiveness verification over
-        // the resolved union scrutinee and all recorded arm guard kinds.
-        let resolved_scrut = Ty::union(initial_resolved.iter().map(|m| self.resolve_ty(m)).collect());
-        let sv_ctors = self.struct_variant_ctor_names();
-        let rec_qnames = self.nominal_record_qnames();
+        // the pattern-guided pruned union scrutinee and recorded arm guard kinds.
+        let normal_pats: Vec<&Pattern<UniqueSymbol>> = arms
+            .iter()
+            .zip(guard_kinds.iter())
+            .filter_map(|(arm, kind)| {
+                matches!(kind, LocalGuardKind::Normal).then_some(&arm.pattern.item)
+            })
+            .collect();
+        let mut effective_members: Vec<Ty> = Vec::with_capacity(initial_members.len());
+        let mut eff_visited: HashSet<TyVarId> = HashSet::new();
+        for m in &initial_members {
+            self.push_shallow_union_members(&mut effective_members, m, 0, &mut eff_visited, span)?;
+        }
+        let mut pruned_members: Vec<Ty> = Vec::with_capacity(effective_members.len());
+        for m in &effective_members {
+            pruned_members.push(self.prune_ty_for_exhaust_patterns(m, &normal_pats, span)?);
+        }
+        let mut exhaust_guard_kinds: Vec<ArmGuardKind> = Vec::with_capacity(guard_kinds.len());
+        for k in &guard_kinds {
+            exhaust_guard_kinds.push(self.materialize_guard_kind(
+                k,
+                &effective_members,
+                &pruned_members,
+                &normal_pats,
+                span,
+            )?);
+        }
+        let mut flat_scrut_members: Vec<Ty> = Vec::with_capacity(pruned_members.len());
+        for pm in pruned_members {
+            Self::push_flattened_union_members(&mut flat_scrut_members, pm);
+        }
+        let resolved_scrut = Ty::union(flat_scrut_members);
+        let mut lookup = self.exhaust_lookup();
         exhaust::check_match_with_guards(
             arms,
-            &guard_kinds,
+            &exhaust_guard_kinds,
             &resolved_scrut,
             span,
-            &sv_ctors,
-            &rec_qnames,
-            &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
+            &mut lookup,
         )?;
+        if lookup.budget_hit {
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit during pattern exhaustiveness checking",
+                span,
+            ));
+        }
 
         Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+    }
+
+    /// Expands only top-level `Ty::Var` links that resolved to `Ty::Union` or
+    /// `Ty::Never`, keeping non-union compound `Ty::Var` boxes untouched in O(1),
+    /// memoized across shared DAG variables and metered against `MAX_UNIFY_STEPS`.
+    fn push_shallow_union_members(
+        &mut self,
+        out: &mut Vec<Ty>,
+        ty: &Ty,
+        depth: usize,
+        visited: &mut HashSet<TyVarId>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        Self::push_shallow_union_members_inner(
+            &self.arena.ty_vars,
+            &mut self.limits.unify_steps,
+            out,
+            ty,
+            depth,
+            visited,
+            span,
+        )
+    }
+
+    fn push_shallow_union_members_inner(
+        ty_vars: &[TyVarState],
+        unify_steps: &mut usize,
+        out: &mut Vec<Ty>,
+        ty: &Ty,
+        depth: usize,
+        visited: &mut HashSet<TyVarId>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                span,
+            ));
+        }
+        if depth > 64 {
+            if !out.contains(ty) {
+                out.push(ty.clone());
+            }
+            return Ok(());
+        }
+        let mut cur = ty;
+        let mut hops = 0usize;
+        while let Ty::Var(id) = cur {
+            if !visited.insert(*id) {
+                return Ok(());
+            }
+            hops += 1;
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                    span,
+                ));
+            }
+            if hops > 256 {
+                break;
+            }
+            match ty_vars.get(id.0) {
+                Some(TyVarState::Link(next)) => cur = next,
+                _ => break,
+            }
+        }
+        match cur {
+            Ty::Never => {}
+            Ty::Union(ms) => {
+                for m in ms {
+                    Self::push_shallow_union_members_inner(
+                        ty_vars,
+                        unify_steps,
+                        out,
+                        m,
+                        depth + 1,
+                        visited,
+                        span,
+                    )?;
+                }
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Singleton(_) => {
+                if !out.contains(cur) {
+                    out.push(cur.clone());
+                }
+            }
+            _ => {
+                if !out.contains(ty) {
+                    out.push(ty.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_flattened_union_members(out: &mut Vec<Ty>, ty: Ty) {
+        match ty {
+            Ty::Never => {}
+            Ty::Union(ms) => {
+                for m in ms {
+                    Self::push_flattened_union_members(out, m);
+                }
+            }
+            other => {
+                if !out.contains(&other) {
+                    out.push(other);
+                }
+            }
+        }
+    }
+
+    fn materialize_guard_members(
+        &mut self,
+        tys: &[Ty],
+        effective_members: &[Ty],
+        pruned_members: &[Ty],
+        normal_pats: &[&Pattern<UniqueSymbol>],
+        span: &Span,
+    ) -> Result<Vec<Ty>, Syntax> {
+        let mut matched = Vec::with_capacity(tys.len());
+        let mut visited: HashSet<TyVarId> = HashSet::new();
+        for t in tys {
+            if let Some(idx) = effective_members.iter().position(|orig| orig == t) {
+                Self::push_flattened_union_members(&mut matched, pruned_members[idx].clone());
+                continue;
+            }
+            let mut sub_parts = Vec::new();
+            self.push_shallow_union_members(&mut sub_parts, t, 0, &mut visited, span)?;
+            for sub in sub_parts {
+                if let Some(idx) = effective_members.iter().position(|orig| orig == &sub) {
+                    Self::push_flattened_union_members(&mut matched, pruned_members[idx].clone());
+                } else {
+                    let pruned = self.prune_ty_for_exhaust_patterns(&sub, normal_pats, span)?;
+                    Self::push_flattened_union_members(&mut matched, pruned);
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    fn materialize_guard_kind(
+        &mut self,
+        kind: &LocalGuardKind,
+        effective_members: &[Ty],
+        pruned_members: &[Ty],
+        normal_pats: &[&Pattern<UniqueSymbol>],
+        span: &Span,
+    ) -> Result<ArmGuardKind, Syntax> {
+        match kind {
+            LocalGuardKind::Normal => Ok(ArmGuardKind::Normal),
+            LocalGuardKind::PureTypeGuard(tys) => Ok(ArmGuardKind::PureTypeGuard(
+                self.materialize_guard_members(
+                    tys,
+                    effective_members,
+                    pruned_members,
+                    normal_pats,
+                    span,
+                )?,
+            )),
+            LocalGuardKind::PartialTypeGuard(tys) => Ok(ArmGuardKind::PartialTypeGuard(
+                self.materialize_guard_members(
+                    tys,
+                    effective_members,
+                    pruned_members,
+                    normal_pats,
+                    span,
+                )?,
+            )),
+        }
     }
 
     fn recompute_remaining_union(
         &mut self,
         initial_members: &[Ty],
         arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
-        guard_kinds: &[ArmGuardKind],
+        guard_kinds: &[LocalGuardKind],
         covered_arm_indices: &[usize],
         span: &Span,
     ) -> Result<Vec<Ty>, Syntax> {
-        let resolved_members: Vec<Ty> = initial_members.iter().map(|m| self.resolve_ty(m)).collect();
+        let normal_pats: Vec<&Pattern<UniqueSymbol>> = covered_arm_indices
+            .iter()
+            .filter_map(|&idx| {
+                matches!(guard_kinds[idx], LocalGuardKind::Normal).then_some(&arms[idx].pattern.item)
+            })
+            .collect();
+        let mut effective_members: Vec<Ty> = Vec::with_capacity(initial_members.len());
+        let mut rem_visited: HashSet<TyVarId> = HashSet::new();
+        for m in initial_members {
+            self.push_shallow_union_members(&mut effective_members, m, 0, &mut rem_visited, span)?;
+        }
+        let mut pruned_members: Vec<Ty> = Vec::with_capacity(effective_members.len());
+        for m in &effective_members {
+            pruned_members.push(self.prune_ty_for_exhaust_patterns(m, &normal_pats, span)?);
+        }
+        let mut flat_members: Vec<Ty> = Vec::with_capacity(pruned_members.len());
+        for pm in &pruned_members {
+            Self::push_flattened_union_members(&mut flat_members, pm.clone());
+        }
+        let mut materialized: Vec<ArmGuardKind> = Vec::with_capacity(covered_arm_indices.len());
+        for &idx in covered_arm_indices {
+            materialized.push(self.materialize_guard_kind(
+                &guard_kinds[idx],
+                &effective_members,
+                &pruned_members,
+                &normal_pats,
+                span,
+            )?);
+        }
         let covered_pairs: Vec<(&Pattern<UniqueSymbol>, &ArmGuardKind)> = covered_arm_indices
             .iter()
-            .map(|&idx| (&arms[idx].pattern.item, &guard_kinds[idx]))
+            .zip(materialized.iter())
+            .map(|(&idx, gk)| (&arms[idx].pattern.item, gk))
             .collect();
-        let sv_ctors = self.struct_variant_ctor_names();
-        let rec_qnames = self.nominal_record_qnames();
-        exhaust::uncovered_union_members(
-            &covered_pairs,
-            &resolved_members,
-            &sv_ctors,
-            &rec_qnames,
-            &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
-        )
-        .map_err(|()| {
-            Syntax::error(
-                "Match exhaustiveness/redundancy check exceeded complexity limit",
+        let mut lookup = self.exhaust_lookup();
+        let uncovered = exhaust::uncovered_union_members(&covered_pairs, &flat_members, &mut lookup)
+            .map_err(|()| {
+                Syntax::error(
+                    "Match exhaustiveness/redundancy check exceeded complexity limit",
+                    span,
+                )
+            })?;
+        if lookup.budget_hit {
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit during pattern exhaustiveness checking",
                 span,
-            )
-        })
+            ));
+        }
+        // Keep the DAG-shared `effective_members` entries for every member that
+        // still has at least one uncovered component; top-level union-linked
+        // `Ty::Var`s were already split into `effective_members` so covered
+        // sub-members are dropped accurately.
+        let mut still_remaining = Vec::new();
+        for (orig, pm) in effective_members.iter().zip(pruned_members.iter()) {
+            let mut parts = Vec::new();
+            Self::push_flattened_union_members(&mut parts, pm.clone());
+            if parts.iter().any(|p| uncovered.contains(p)) {
+                still_remaining.push(orig.clone());
+            }
+        }
+        Ok(still_remaining)
     }
 
     pub(in crate::compiler::unify) fn check_untagged_record_union_overlap_for_pat(
@@ -1303,7 +1683,7 @@ impl Unifier {
                             })
                         )
                 }
-                Ty::Skolem(_, _) | Ty::Neg(_) => true,
+                Ty::Skolem(_, _) | Ty::Neg(_) | Ty::Function { .. } => true,
                 _ => false,
             },
             Pattern::Record {
@@ -1377,7 +1757,7 @@ impl Unifier {
                             })
                         )
                 }
-                Ty::Skolem(_, _) | Ty::Neg(_) => true,
+                Ty::Skolem(_, _) | Ty::Neg(_) | Ty::Function { .. } => true,
                 _ => false,
             },
             Pattern::Record { fields, .. } => {
@@ -1585,7 +1965,9 @@ impl Unifier {
                 PortableTypeExpr::Constrained { ty, .. } => {
                     self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
                 }
-                PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => true,
+                PortableTypeExpr::Wildcard
+                | PortableTypeExpr::Neg(_)
+                | PortableTypeExpr::Function { .. } => true,
                 _ => false,
             },
             Pattern::Record {
@@ -1684,7 +2066,9 @@ impl Unifier {
                 PortableTypeExpr::Constrained { ty, .. } => {
                     self.portable_pat_can_match(pat, ty, args, depth + 1, ctx)
                 }
-                PortableTypeExpr::Wildcard | PortableTypeExpr::Neg(_) => true,
+                PortableTypeExpr::Wildcard
+                | PortableTypeExpr::Neg(_)
+                | PortableTypeExpr::Function { .. } => true,
                 _ => false,
             },
             Pattern::Record { fields, .. } => {
@@ -2654,6 +3038,9 @@ impl Unifier {
                             projected.push(rec_fields);
                         }
                         Ty::Named(n, args) => {
+                            if self.limits.resolve_type_budget == 0 {
+                                return Ty::union(matched.to_vec());
+                            }
                             if let Ok(Some((rec_fields, false))) =
                                 self.resolve_named_record_fields(&n, &args, &dummy_span)
                             {
@@ -2714,6 +3101,790 @@ impl Unifier {
         }
     }
 
+    fn prune_ty_for_pattern(&self, ty: &Ty, pat: &Pattern<UniqueSymbol>) -> Ty {
+        match pat {
+            Pattern::Wildcard | Pattern::Symbol(_) => ty.clone(),
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                self.prune_ty_for_pattern(ty, &inner.item)
+            }
+            Pattern::Tuple(elems) => match self.prune_ty(ty) {
+                Ty::Union(ms) => Ty::union(
+                    ms.iter()
+                        .map(|m| self.prune_ty_for_pattern(m, pat))
+                        .collect(),
+                ),
+                Ty::Tuple(ts) if ts.len() == elems.len() => Ty::Tuple(
+                    ts.iter()
+                        .zip(elems.iter())
+                        .map(|(t, e)| self.prune_ty_for_pattern(t, &e.item))
+                        .collect(),
+                ),
+                other => other,
+            },
+            _ => self.prune_ty(ty),
+        }
+    }
+
+    /// Pattern-guided, step-budgeted structural pruning for Maranget
+    /// exhaustiveness checking: follows `TyVarState::Link` chains and
+    /// `FieldRow` links strictly along positions actually destructured by
+    /// `pats` (tuples, records, variants, lists, literals, nominal ADTs and
+    /// records, plus `HasFields` constraints), leaving wildcard/binder leaf
+    /// positions boxed in `O(1)` so deep `Ty::Var` DAGs never flatten.
+    pub(in crate::compiler::unify) fn prune_ty_for_exhaust_patterns(
+        &mut self,
+        ty: &Ty,
+        pats: &[&Pattern<UniqueSymbol>],
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let mut active: Vec<&Pattern<UniqueSymbol>> = Vec::with_capacity(pats.len());
+        for &p in pats {
+            let inner = unwrap_exhaust_pat_wrappers(p);
+            if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                active.push(inner);
+            }
+        }
+        let mut memo: HashMap<(usize, usize), Vec<Vec<&Pattern<UniqueSymbol>>>> = HashMap::new();
+        self.prune_ty_for_exhaust_inner(ty, &active, 0, &mut memo, span)
+    }
+
+    fn is_pruned_never(&self, ty: &Ty) -> bool {
+        let mut cur = ty;
+        for _ in 0..1024 {
+            match cur {
+                Ty::Never => return true,
+                Ty::Var(id) => match self.arena.ty_vars.get(id.0) {
+                    Some(TyVarState::Link(next)) => cur = next,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn prune_ty_checked(&mut self, ty: &Ty, span: &Span) -> Result<Ty, Syntax> {
+        let mut cur = ty;
+        for _ in 0..1024 {
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+            if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Match exhaustiveness/redundancy check exceeded complexity limit",
+                    span,
+                ));
+            }
+            match cur {
+                Ty::Var(id) => match self.arena.ty_vars.get(id.0) {
+                    Some(TyVarState::Link(next)) => cur = next,
+                    _ => return Ok(Ty::Var(*id)),
+                },
+                other => return Ok(other.clone()),
+            }
+        }
+        Err(Syntax::error(
+            "Match exhaustiveness/redundancy check exceeded complexity limit",
+            span,
+        ))
+    }
+
+    fn prune_ty_for_exhaust_inner<'p>(
+        &mut self,
+        ty: &Ty,
+        active: &[&'p Pattern<UniqueSymbol>],
+        depth: usize,
+        memo: &mut HashMap<(usize, usize), Vec<Vec<&'p Pattern<UniqueSymbol>>>>,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+        if self.limits.unify_steps > MAX_UNIFY_STEPS || depth > 128 {
+            return Err(Syntax::error(
+                "Match exhaustiveness/redundancy check exceeded complexity limit",
+                span,
+            ));
+        }
+        if active.is_empty() {
+            if self.is_pruned_never(ty) {
+                return Ok(Ty::Never);
+            }
+            return Ok(ty.clone());
+        }
+        let pruned = self.prune_ty_checked(ty, span)?;
+        if let Ty::Var(id) = pruned {
+            if let Some(rc) = self.record_constraint_of(id).cloned() {
+                let mut out_fields = BTreeMap::new();
+                for (fname, fty) in rc.fields {
+                    let mut sub_active = Vec::new();
+                    for &p in active {
+                        if let Pattern::Record { fields: pfs, .. } = p {
+                            for (pf_name, pf_pat) in pfs {
+                                if pf_name == &fname {
+                                    let inner = unwrap_exhaust_pat_wrappers(&pf_pat.item);
+                                    if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                        sub_active.push(inner);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let pruned_fty =
+                        self.prune_ty_for_exhaust_inner(&fty, &sub_active, depth + 1, memo, span)?;
+                    out_fields.insert(fname, pruned_fty);
+                }
+                return Ok(Ty::Record(FieldRow::from_fields(
+                    out_fields,
+                    Some(RowVarId(0)),
+                )));
+            }
+            return Ok(Ty::Var(id));
+        }
+        match pruned {
+            Ty::Union(members) => {
+                let mut out = Vec::with_capacity(members.len());
+                for m in &members {
+                    out.push(self.prune_ty_for_exhaust_inner(m, active, depth + 1, memo, span)?);
+                }
+                Ok(Ty::union(out))
+            }
+            Ty::Intersection(members) => {
+                let mut out = Vec::with_capacity(members.len());
+                for m in &members {
+                    out.push(self.prune_ty_for_exhaust_inner(m, active, depth + 1, memo, span)?);
+                }
+                Ok(Ty::intersection(out))
+            }
+            Ty::Neg(inner) => {
+                let pruned_inner =
+                    self.prune_ty_for_exhaust_inner(&inner, active, depth + 1, memo, span)?;
+                Ok(Ty::Neg(Box::new(pruned_inner)))
+            }
+            Ty::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for (idx, elem) in elems.iter().enumerate() {
+                    let mut sub_active = Vec::new();
+                    for &p in active {
+                        if let Pattern::Tuple(ps) = p {
+                            if ps.len() == elems.len() {
+                                let inner = unwrap_exhaust_pat_wrappers(&ps[idx].item);
+                                if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                    sub_active.push(inner);
+                                }
+                            }
+                        }
+                    }
+                    out.push(self.prune_ty_for_exhaust_inner(
+                        elem,
+                        &sub_active,
+                        depth + 1,
+                        memo,
+                        span,
+                    )?);
+                }
+                Ok(Ty::Tuple(out))
+            }
+            Ty::List(elem) => {
+                let mut elem_active = Vec::new();
+                for &p in active {
+                    let mut cur = p;
+                    let mut hops = 0usize;
+                    while let Pattern::List { head, rest } = cur {
+                        hops += 1;
+                        if hops > 128 {
+                            break;
+                        }
+                        for h in head {
+                            let inner = unwrap_exhaust_pat_wrappers(&h.item);
+                            if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                elem_active.push(inner);
+                            }
+                        }
+                        match rest {
+                            Some(r) => cur = unwrap_exhaust_pat_wrappers(&r.item),
+                            None => break,
+                        }
+                    }
+                }
+                let pruned_elem =
+                    self.prune_ty_for_exhaust_inner(&elem, &elem_active, depth + 1, memo, span)?;
+                Ok(Ty::List(Box::new(pruned_elem)))
+            }
+            Ty::Record(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                let mut out_fields = BTreeMap::new();
+                for (fname, fty) in fields {
+                    let mut sub_active = Vec::new();
+                    for &p in active {
+                        if let Pattern::Record { fields: pfs, .. } = p {
+                            for (pf_name, pf_pat) in pfs {
+                                if pf_name == &fname {
+                                    let inner = unwrap_exhaust_pat_wrappers(&pf_pat.item);
+                                    if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                        sub_active.push(inner);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let pruned_fty =
+                        self.prune_ty_for_exhaust_inner(&fty, &sub_active, depth + 1, memo, span)?;
+                    out_fields.insert(fname, pruned_fty);
+                }
+                Ok(Ty::Record(FieldRow::from_fields(out_fields, tail)))
+            }
+            Ty::Variant(row) => {
+                let (fields, tail) = self.flatten_field_row(&row);
+                let mut out_fields = BTreeMap::new();
+                for (tag, payload_ty) in fields {
+                    let mut sub_active = Vec::new();
+                    for &p in active {
+                        if let Pattern::Label(ptag, inner_pat) = p {
+                            if ptag == &tag {
+                                let inner = unwrap_exhaust_pat_wrappers(&inner_pat.item);
+                                if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                    sub_active.push(inner);
+                                }
+                            }
+                        }
+                    }
+                    let pruned_payload = self.prune_ty_for_exhaust_inner(
+                        &payload_ty,
+                        &sub_active,
+                        depth + 1,
+                        memo,
+                        span,
+                    )?;
+                    out_fields.insert(tag, pruned_payload);
+                }
+                Ok(Ty::Variant(FieldRow::from_fields(out_fields, tail)))
+            }
+            Ty::Named(name, args) => {
+                let unsealed_target = if self.limits.resolve_type_budget > 0 {
+                    let budget = self.limits.resolve_type_budget;
+                    match self.lookup_canonical_type_def(&name) {
+                        Some(
+                            TypeDef::Alias {
+                                param_count,
+                                target,
+                                is_opaque: true,
+                                sealed: false,
+                                ..
+                            }
+                            | TypeDef::Contract {
+                                param_count,
+                                base: target,
+                                is_opaque: true,
+                                sealed: false,
+                                ..
+                            },
+                        ) if *param_count == args.len() => {
+                            let cost = Self::portable_type_expr_clone_cost_capped(
+                                target,
+                                budget.saturating_add(1),
+                            );
+                            if cost <= budget {
+                                Some((target.clone(), cost))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let unsealed_expanded = unsealed_target.and_then(|(target, cost)| {
+                    self.limits.resolve_type_budget =
+                        self.limits.resolve_type_budget.saturating_sub(cost);
+                    self.resolve_portable_type_expr(&target, &args, None, span)
+                        .ok()
+                });
+                if let Some(inner_ty) = unsealed_expanded {
+                    return self.prune_ty_for_exhaust_inner(
+                        &inner_ty,
+                        active,
+                        depth + 1,
+                        memo,
+                        span,
+                    );
+                }
+                if args.is_empty() {
+                    return Ok(Ty::Named(name, args));
+                }
+                let Some(param_pats) =
+                    self.collect_named_param_pats(&name, args.len(), active, memo, span)?
+                else {
+                    return Ok(Ty::Named(name, args));
+                };
+                let mut new_args = Vec::with_capacity(args.len());
+                for (arg, sub_pats) in args.iter().zip(param_pats.iter()) {
+                    new_args.push(self.prune_ty_for_exhaust_inner(
+                        arg,
+                        sub_pats,
+                        depth + 1,
+                        memo,
+                        span,
+                    )?);
+                }
+                Ok(Ty::Named(name, new_args))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn collect_named_param_pats<'p>(
+        &mut self,
+        name: &str,
+        arity: usize,
+        active: &[&'p Pattern<UniqueSymbol>],
+        memo: &mut HashMap<(usize, usize), Vec<Vec<&'p Pattern<UniqueSymbol>>>>,
+        span: &Span,
+    ) -> Result<Option<Vec<Vec<&'p Pattern<UniqueSymbol>>>>, Syntax> {
+        let mut steps = self.limits.unify_steps;
+        let res = (|| -> Result<Option<Vec<Vec<&'p Pattern<UniqueSymbol>>>>, Syntax> {
+            let def = match self.lookup_canonical_type_def(name) {
+                Some(d) => d,
+                None => return Ok(None),
+            };
+            let mut param_pats: Vec<Vec<&'p Pattern<UniqueSymbol>>> = vec![Vec::new(); arity];
+            let mut seen_scope: HashSet<(usize, usize)> = HashSet::new();
+            let mut active_named: HashSet<(usize, usize)> = HashSet::new();
+            let mut truncated = false;
+            match def {
+                TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) && adt.param_count == arity => {
+                    for &p in active {
+                        match p {
+                            Pattern::Label(tag, inner_pat) => {
+                                let inner = unwrap_exhaust_pat_wrappers(&inner_pat.item);
+                                if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                    if let Some(Some(payload_te)) = adt.constructors.get(tag) {
+                                        self.collect_pats_for_portable_params(
+                                            payload_te,
+                                            inner,
+                                            &mut param_pats,
+                                            0,
+                                            &mut steps,
+                                            &mut seen_scope,
+                                            memo,
+                                            &mut active_named,
+                                            &mut truncated,
+                                            span,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Pattern::Record {
+                                name: Some(tag), ..
+                            } => {
+                                if let Some(Some(payload_te)) = adt.constructors.get(tag) {
+                                    self.collect_pats_for_portable_params(
+                                        payload_te,
+                                        p,
+                                        &mut param_pats,
+                                        0,
+                                        &mut steps,
+                                        &mut seen_scope,
+                                        memo,
+                                        &mut active_named,
+                                        &mut truncated,
+                                        span,
+                                    )?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TypeDef::Record(rec)
+                    if !(rec.is_opaque && rec.sealed) && rec.param_count == arity =>
+                {
+                    for &p in active {
+                        if let Pattern::Record { fields: pfs, .. } = p {
+                            for (pf_name, pf_pat) in pfs {
+                                let inner = unwrap_exhaust_pat_wrappers(&pf_pat.item);
+                                if !matches!(inner, Pattern::Wildcard | Pattern::Symbol(_)) {
+                                    if let Some((_, fte)) =
+                                        rec.fields.iter().find(|(n, _)| n == pf_name)
+                                    {
+                                        self.collect_pats_for_portable_params(
+                                            fte,
+                                            inner,
+                                            &mut param_pats,
+                                            0,
+                                            &mut steps,
+                                            &mut seen_scope,
+                                            memo,
+                                            &mut active_named,
+                                            &mut truncated,
+                                            span,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                TypeDef::Alias {
+                    param_count,
+                    target,
+                    is_opaque,
+                    sealed,
+                    ..
+                }
+                | TypeDef::Contract {
+                    param_count,
+                    base: target,
+                    is_opaque,
+                    sealed,
+                    ..
+                } if !(*is_opaque && *sealed) && *param_count == arity => {
+                    for &p in active {
+                        self.collect_pats_for_portable_params(
+                            target,
+                            p,
+                            &mut param_pats,
+                            0,
+                            &mut steps,
+                            &mut seen_scope,
+                            memo,
+                            &mut active_named,
+                            &mut truncated,
+                            span,
+                        )?;
+                    }
+                }
+                _ => return Ok(None),
+            }
+            Ok(Some(param_pats))
+        })();
+        self.limits.unify_steps = steps;
+        res
+    }
+
+    #[inline]
+    fn push_unique_pat<'p>(
+        slot: &mut Vec<&'p Pattern<UniqueSymbol>>,
+        pat: &'p Pattern<UniqueSymbol>,
+    ) {
+        if !slot.iter().any(|&existing| core::ptr::eq(existing, pat)) {
+            slot.push(pat);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_pats_for_portable_params<'p>(
+        &self,
+        te: &PortableTypeExpr,
+        pat: &'p Pattern<UniqueSymbol>,
+        out: &mut [Vec<&'p Pattern<UniqueSymbol>>],
+        depth: usize,
+        steps: &mut usize,
+        seen_scope: &mut HashSet<(usize, usize)>,
+        memo: &mut HashMap<(usize, usize), Vec<Vec<&'p Pattern<UniqueSymbol>>>>,
+        active_named: &mut HashSet<(usize, usize)>,
+        truncated: &mut bool,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        *steps = steps.saturating_add(1);
+        if *steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Match exhaustiveness/redundancy check exceeded complexity limit",
+                span,
+            ));
+        }
+        if depth > 32 {
+            *truncated = true;
+            return Ok(());
+        }
+        let pat = unwrap_exhaust_pat_wrappers(pat);
+        if matches!(pat, Pattern::Wildcard | Pattern::Symbol(_)) {
+            return Ok(());
+        }
+        let scope_key = (
+            te as *const PortableTypeExpr as usize,
+            pat as *const Pattern<UniqueSymbol> as usize,
+        );
+        if !seen_scope.insert(scope_key) {
+            return Ok(());
+        }
+        match te {
+            PortableTypeExpr::Var(idx) => {
+                if let Some(slot) = out.get_mut(*idx as usize) {
+                    Self::push_unique_pat(slot, pat);
+                }
+            }
+            PortableTypeExpr::Constrained { ty, .. } | PortableTypeExpr::Neg(ty) => {
+                self.collect_pats_for_portable_params(
+                    ty,
+                    pat,
+                    out,
+                    depth + 1,
+                    steps,
+                    seen_scope,
+                    memo,
+                    active_named,
+                    truncated,
+                    span,
+                )?;
+            }
+            PortableTypeExpr::Union(ms) | PortableTypeExpr::Intersection(ms) => {
+                for m in ms {
+                    self.collect_pats_for_portable_params(
+                        m,
+                        pat,
+                        out,
+                        depth + 1,
+                        steps,
+                        seen_scope,
+                        memo,
+                        active_named,
+                        truncated,
+                        span,
+                    )?;
+                }
+            }
+            PortableTypeExpr::Tuple(tes) => {
+                if let Pattern::Tuple(ps) = pat {
+                    if ps.len() == tes.len() {
+                        for (t, p) in tes.iter().zip(ps.iter()) {
+                            self.collect_pats_for_portable_params(
+                                t,
+                                &p.item,
+                                out,
+                                depth + 1,
+                                steps,
+                                seen_scope,
+                                memo,
+                                active_named,
+                                truncated,
+                                span,
+                            )?;
+                        }
+                    }
+                }
+            }
+            PortableTypeExpr::List(elem_te) => {
+                let mut cur = pat;
+                let mut hops = 0usize;
+                while let Pattern::List { head, rest } = cur {
+                    *steps = steps.saturating_add(1);
+                    if *steps > MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Match exhaustiveness/redundancy check exceeded complexity limit",
+                            span,
+                        ));
+                    }
+                    hops += 1;
+                    if hops > 64 {
+                        *truncated = true;
+                        break;
+                    }
+                    for h in head {
+                        self.collect_pats_for_portable_params(
+                            elem_te,
+                            &h.item,
+                            out,
+                            depth + 1,
+                            steps,
+                            seen_scope,
+                            memo,
+                            active_named,
+                            truncated,
+                            span,
+                        )?;
+                    }
+                    match rest {
+                        Some(r) => cur = unwrap_exhaust_pat_wrappers(&r.item),
+                        None => break,
+                    }
+                }
+            }
+            PortableTypeExpr::Record { fields: tfs, .. } => {
+                if let Pattern::Record { fields: pfs, .. } = pat {
+                    for (pf_name, pf_pat) in pfs {
+                        *steps = steps.saturating_add(1);
+                        if *steps > MAX_UNIFY_STEPS {
+                            return Err(Syntax::error(
+                                "Match exhaustiveness/redundancy check exceeded complexity limit",
+                                span,
+                            ));
+                        }
+                        if let Some((_, fte)) = tfs.iter().find(|(n, _)| n == pf_name) {
+                            self.collect_pats_for_portable_params(
+                                fte,
+                                &pf_pat.item,
+                                out,
+                                depth + 1,
+                                steps,
+                                seen_scope,
+                                memo,
+                                active_named,
+                                truncated,
+                                span,
+                            )?;
+                        }
+                    }
+                }
+            }
+            PortableTypeExpr::Named(sub_name, sub_args) => {
+                if sub_args.is_empty() {
+                    return Ok(());
+                }
+                let Some(def) = self
+                    .scopes
+                    .canonical_type_defs
+                    .get(sub_name)
+                    .or_else(|| self.scopes.type_defs.get(sub_name))
+                else {
+                    return Ok(());
+                };
+                let memo_key = (
+                    def as *const TypeDef as usize,
+                    pat as *const Pattern<UniqueSymbol> as usize,
+                );
+                let sub_pats: Vec<Vec<&'p Pattern<UniqueSymbol>>> =
+                    if let Some(cached) = memo.get(&memo_key) {
+                        cached.clone()
+                    } else {
+                        if !active_named.insert(memo_key) {
+                            *truncated = true;
+                            return Ok(());
+                        }
+                        let mut computed: Vec<Vec<&'p Pattern<UniqueSymbol>>> =
+                            vec![Vec::new(); sub_args.len()];
+                        let mut sub_seen: HashSet<(usize, usize)> = HashSet::new();
+                        let mut sub_truncated = false;
+                        let body_res: Result<bool, Syntax> = match def {
+                            TypeDef::Adt(adt)
+                                if !(adt.is_opaque && adt.sealed)
+                                    && adt.param_count == sub_args.len() =>
+                            {
+                                match pat {
+                                    Pattern::Label(tag, inner_pat) => {
+                                        if let Some(Some(payload_te)) = adt.constructors.get(tag) {
+                                            self.collect_pats_for_portable_params(
+                                                payload_te,
+                                                &inner_pat.item,
+                                                &mut computed,
+                                                depth + 1,
+                                                steps,
+                                                &mut sub_seen,
+                                                memo,
+                                                active_named,
+                                                &mut sub_truncated,
+                                                span,
+                                            )?;
+                                        }
+                                    }
+                                    Pattern::Record {
+                                        name: Some(tag), ..
+                                    } => {
+                                        if let Some(Some(payload_te)) = adt.constructors.get(tag) {
+                                            self.collect_pats_for_portable_params(
+                                                payload_te,
+                                                pat,
+                                                &mut computed,
+                                                depth + 1,
+                                                steps,
+                                                &mut sub_seen,
+                                                memo,
+                                                active_named,
+                                                &mut sub_truncated,
+                                                span,
+                                            )?;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                Ok(true)
+                            }
+                            TypeDef::Record(rec)
+                                if !(rec.is_opaque && rec.sealed)
+                                    && rec.param_count == sub_args.len() =>
+                            {
+                                if let Pattern::Record { fields: pfs, .. } = pat {
+                                    for (pf_name, pf_pat) in pfs {
+                                        if let Some((_, fte)) =
+                                            rec.fields.iter().find(|(n, _)| n == pf_name)
+                                        {
+                                            self.collect_pats_for_portable_params(
+                                                fte,
+                                                &pf_pat.item,
+                                                &mut computed,
+                                                depth + 1,
+                                                steps,
+                                                &mut sub_seen,
+                                                memo,
+                                                active_named,
+                                                &mut sub_truncated,
+                                                span,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                Ok(true)
+                            }
+                            TypeDef::Alias {
+                                param_count,
+                                target,
+                                is_opaque,
+                                sealed,
+                                ..
+                            }
+                            | TypeDef::Contract {
+                                param_count,
+                                base: target,
+                                is_opaque,
+                                sealed,
+                                ..
+                            } if !(*is_opaque && *sealed) && *param_count == sub_args.len() => {
+                                self.collect_pats_for_portable_params(
+                                    target,
+                                    pat,
+                                    &mut computed,
+                                    depth + 1,
+                                    steps,
+                                    &mut sub_seen,
+                                    memo,
+                                    active_named,
+                                    &mut sub_truncated,
+                                    span,
+                                )?;
+                                Ok(true)
+                            }
+                            _ => Ok(false),
+                        };
+                        active_named.remove(&memo_key);
+                        if !body_res? {
+                            return Ok(());
+                        }
+                        if sub_truncated {
+                            *truncated = true;
+                        } else {
+                            memo.insert(memo_key, computed.clone());
+                        }
+                        computed
+                    };
+                for (sub_arg_te, pats_for_arg) in sub_args.iter().zip(sub_pats.iter()) {
+                    for &sp in pats_for_arg {
+                        self.collect_pats_for_portable_params(
+                            sub_arg_te,
+                            sp,
+                            out,
+                            depth + 1,
+                            steps,
+                            seen_scope,
+                            memo,
+                            active_named,
+                            truncated,
+                            span,
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn narrow_set_by_pred(&self, ty: &Ty, pred: TypePred, negated: bool) -> Ty {
         let members = match self.prune_ty(ty) {
             Ty::Union(ms) => ms,
@@ -2723,7 +3894,7 @@ impl Unifier {
         let mut kept = Vec::new();
         for m in &members {
             let pruned = self.prune_ty(m);
-            if !self.ty_contains_named_or_var(&pruned) {
+            if !ty_has_direct_var(&pruned) && !self.ty_contains_named_or_var(&pruned) {
                 if let Some(ref prim_ty) = prim {
                     let narrowed = if negated {
                         Ty::subtract(&pruned, prim_ty)
@@ -2760,7 +3931,7 @@ impl Unifier {
         let mut kept = Vec::new();
         for m in &members {
             let pruned = self.prune_ty(m);
-            if !self.ty_contains_named_or_var(&pruned) {
+            if !ty_has_direct_var(&pruned) && !self.ty_contains_named_or_var(&pruned) {
                 let narrowed = if negated {
                     Ty::subtract(&pruned, lit_ty)
                 } else {
@@ -2796,7 +3967,10 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        let mut remaining = self.resolve_ty(&scrut_ty);
+        // Prune only the top-level link chain so boxed `Ty::Var` DAG nodes
+        // inside compound scrutinees stay shared instead of flattening through
+        // lossy `resolve_ty`.
+        let mut remaining = self.prune_ty(&scrut_ty);
         let mut result_ty: Option<Ty> = expected.cloned();
         let in_inter = self.trackers.intersection_arm_ctx.is_some();
         let mut inter_inferred_outputs: Vec<Ty> = Vec::new();
@@ -2809,6 +3983,19 @@ impl Unifier {
                 }
                 return Err(Syntax::error(
                     "Unreachable match arm: all input values have already been covered",
+                    &arm.pattern.span,
+                ));
+            }
+            let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+            let rem_cost = crate::common::ty_node_count_capped(
+                &remaining,
+                step_rem.saturating_add(1),
+            )
+            .max(1);
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(rem_cost);
+            if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
                     &arm.pattern.span,
                 ));
             }
@@ -2836,22 +4023,29 @@ impl Unifier {
                                 &guard.span,
                             ));
                         }
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
-                        let body_res = self.with_decl_scope(|u| {
-                            let g_ty = u.infer(guard, eff)?;
-                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                            let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                                c.active_input.replace(matched.clone())
-                            });
-                            u.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
-                            let res = u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
-                            if let (Some(ctx), Some(old)) =
-                                (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                            {
-                                ctx.active_input = old;
-                            }
-                            res
-                        });
+                        let boxed_rem = self.box_mono_ty(remaining.clone());
+                        let boxed_matched = self.box_mono_ty(matched);
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(boxed_rem));
+                        let body_res = self.with_decl_scope_and_effects_ty(
+                            eff,
+                            &arm.body.span,
+                            |u| {
+                                let g_ty = u.infer(guard, eff)?;
+                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                                let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
+                                    c.active_input.replace(boxed_matched.clone())
+                                });
+                                u.scopes.env.insert(*sym, Scheme::mono(boxed_matched));
+                                let res =
+                                    u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
+                                if let (Some(ctx), Some(old)) =
+                                    (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+                                {
+                                    ctx.active_input = old;
+                                }
+                                res
+                            },
+                        );
                         match prev {
                             Some(old) => {
                                 self.scopes.env.insert(*sym, old);
@@ -2895,22 +4089,29 @@ impl Unifier {
                                 &guard.span,
                             ));
                         }
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
-                        let body_res = self.with_decl_scope(|u| {
-                            let g_ty = u.infer(guard, eff)?;
-                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                            let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                                c.active_input.replace(matched.clone())
-                            });
-                            u.scopes.env.insert(*sym, Scheme::mono(matched.clone()));
-                            let res = u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
-                            if let (Some(ctx), Some(old)) =
-                                (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                            {
-                                ctx.active_input = old;
-                            }
-                            res
-                        });
+                        let boxed_rem = self.box_mono_ty(remaining.clone());
+                        let boxed_matched = self.box_mono_ty(matched);
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(boxed_rem));
+                        let body_res = self.with_decl_scope_and_effects_ty(
+                            eff,
+                            &arm.body.span,
+                            |u| {
+                                let g_ty = u.infer(guard, eff)?;
+                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                                let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
+                                    c.active_input.replace(boxed_matched.clone())
+                                });
+                                u.scopes.env.insert(*sym, Scheme::mono(boxed_matched));
+                                let res =
+                                    u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
+                                if let (Some(ctx), Some(old)) =
+                                    (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+                                {
+                                    ctx.active_input = old;
+                                }
+                                res
+                            },
+                        );
                         match prev {
                             Some(old) => {
                                 self.scopes.env.insert(*sym, old);
@@ -2942,9 +4143,10 @@ impl Unifier {
             if arm.guard.is_none() {
                 match &arm.pattern.item {
                     Pattern::Wildcard => {
+                        let boxed_rem = self.box_mono_ty(remaining.clone());
                         let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                             (
-                                c.active_input.replace(remaining.clone()),
+                                c.active_input.replace(boxed_rem),
                                 c.catchall_pat_span.replace(arm.pattern.span.clone()),
                             )
                         });
@@ -2973,10 +4175,11 @@ impl Unifier {
                         continue;
                     }
                     Pattern::Symbol(sym) => {
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(remaining.clone()));
+                        let boxed_rem = self.box_mono_ty(remaining.clone());
+                        let prev = self.scopes.env.insert(*sym, Scheme::mono(boxed_rem.clone()));
                         let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
                             (
-                                c.active_input.replace(remaining.clone()),
+                                c.active_input.replace(boxed_rem),
                                 c.catchall_pat_span.replace(arm.pattern.span.clone()),
                             )
                         });
@@ -3027,7 +4230,8 @@ impl Unifier {
                     return Err(Syntax::error(
                         &format!(
                             "Pattern `{}` cannot match any remaining value of type `{}`",
-                            pat_ty, remaining
+                            pat_ty,
+                            self.resolve_ty(&remaining)
                         ),
                         &arm.pattern.span,
                     ));
@@ -3036,25 +4240,31 @@ impl Unifier {
                 self.bind_pattern(&arm.pattern, &matched, &mut bound, true)?;
                 let mut saved = Vec::with_capacity(bound.len());
                 for (sym, ty) in bound {
-                    saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
+                    let boxed = self.box_mono_ty(ty);
+                    saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
                 }
+                let boxed_matched = self.box_mono_ty(matched);
                 let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                    c.active_input.replace(matched.clone())
+                    c.active_input.replace(boxed_matched)
                 });
-                let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
-                    if let Some(guard) = &arm.guard {
-                        let g_ty = u.infer(guard, eff)?;
-                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                    }
-                    match expected {
-                        Some(exp) => {
-                            u.check_expr(&arm.body, exp, eff)?;
-                            Ok(exp.clone())
+                let arm_res = self.with_decl_scope_and_effects_ty(
+                    eff,
+                    &arm.body.span,
+                    |u| -> Result<Ty, Syntax> {
+                        if let Some(guard) = &arm.guard {
+                            let g_ty = u.infer(guard, eff)?;
+                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                         }
-                        None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
-                        None => u.infer(&arm.body, eff),
-                    }
-                });
+                        match expected {
+                            Some(exp) => {
+                                u.check_expr(&arm.body, exp, eff)?;
+                                Ok(exp.clone())
+                            }
+                            None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
+                            None => u.infer(&arm.body, eff),
+                        }
+                    },
+                );
                 if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                     ctx.active_input = old;
                 }
@@ -3088,8 +4298,9 @@ impl Unifier {
             // Case 5: Exact arbitrary-arity tuple pattern with literal / wildcard / symbol slots
             // (enabling exact Castagna Cartesian subtraction across k-argument multi-dispatch).
             if let Pattern::Tuple(_) = &arm.pattern.item {
-                if let Some(pat_dom) = self.pattern_domain_against(&arm.pattern.item, &remaining) {
-                    let matched = Ty::intersection(vec![remaining.clone(), pat_dom.clone()]);
+                let rem_for_pat = self.prune_ty_for_pattern(&remaining, &arm.pattern.item);
+                if let Some(pat_dom) = self.pattern_domain_against(&arm.pattern.item, &rem_for_pat) {
+                    let matched = Ty::intersection(vec![rem_for_pat.clone(), pat_dom.clone()]);
                     if matches!(matched, Ty::Never) {
                         if in_inter {
                             continue;
@@ -3097,7 +4308,8 @@ impl Unifier {
                         return Err(Syntax::error(
                             &format!(
                                 "Tuple pattern `{}` cannot match any remaining value of type `{}`",
-                                pat_dom, remaining
+                                pat_dom,
+                                self.resolve_ty(&remaining)
                             ),
                             &arm.pattern.span,
                         ));
@@ -3110,25 +4322,31 @@ impl Unifier {
                     self.bind_pattern(&arm.pattern, &bind_target, &mut bound, true)?;
                     let mut saved = Vec::with_capacity(bound.len());
                     for (sym, ty) in bound {
-                        saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
+                        let boxed = self.box_mono_ty(ty);
+                        saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
                     }
+                    let boxed_matched = self.box_mono_ty(matched);
                     let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                        c.active_input.replace(matched.clone())
+                        c.active_input.replace(boxed_matched)
                     });
-                    let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
-                        if let Some(guard) = &arm.guard {
-                            let g_ty = u.infer(guard, eff)?;
-                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                        }
-                        match expected {
-                            Some(exp) => {
-                                u.check_expr(&arm.body, exp, eff)?;
-                                Ok(exp.clone())
+                    let arm_res = self.with_decl_scope_and_effects_ty(
+                        eff,
+                        &arm.body.span,
+                        |u| -> Result<Ty, Syntax> {
+                            if let Some(guard) = &arm.guard {
+                                let g_ty = u.infer(guard, eff)?;
+                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                             }
-                            None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
-                            None => u.infer(&arm.body, eff),
-                        }
-                    });
+                            match expected {
+                                Some(exp) => {
+                                    u.check_expr(&arm.body, exp, eff)?;
+                                    Ok(exp.clone())
+                                }
+                                None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
+                                None => u.infer(&arm.body, eff),
+                            }
+                        },
+                    );
                     if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                         ctx.active_input = old;
                     }
@@ -3156,7 +4374,7 @@ impl Unifier {
                         }
                     }
                     if arm.guard.is_none() {
-                        remaining = Ty::subtract(&remaining, &pat_dom);
+                        remaining = Ty::subtract(&rem_for_pat, &pat_dom);
                     }
                     continue;
                 }
@@ -3192,25 +4410,31 @@ impl Unifier {
             self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
+                let boxed = self.box_mono_ty(ty);
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
             }
+            let boxed_target = self.box_mono_ty(target_ty.clone());
             let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                c.active_input.replace(target_ty.clone())
+                c.active_input.replace(boxed_target)
             });
-            let arm_res = self.with_decl_scope(|u| -> Result<Ty, Syntax> {
-                if let Some(guard) = &arm.guard {
-                    let g_ty = u.infer(guard, eff)?;
-                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                }
-                match expected {
-                    Some(exp) => {
-                        u.check_expr(&arm.body, exp, eff)?;
-                        Ok(exp.clone())
+            let arm_res = self.with_decl_scope_and_effects_ty(
+                eff,
+                &arm.body.span,
+                |u| -> Result<Ty, Syntax> {
+                    if let Some(guard) = &arm.guard {
+                        let g_ty = u.infer(guard, eff)?;
+                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
                     }
-                    None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
-                    None => u.infer(&arm.body, eff),
-                }
-            });
+                    match expected {
+                        Some(exp) => {
+                            u.check_expr(&arm.body, exp, eff)?;
+                            Ok(exp.clone())
+                        }
+                        None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
+                        None => u.infer(&arm.body, eff),
+                    }
+                },
+            );
             if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
                 ctx.active_input = old;
             }
@@ -3237,7 +4461,9 @@ impl Unifier {
             }
             if arm.guard.is_none() {
                 if self.is_irrefutable_for_ty(&arm.pattern.item, &target_ty) {
-                    if !self.ty_contains_named_or_var(&remaining)
+                    if !ty_has_direct_var(&remaining)
+                        && !ty_has_direct_var(&target_ty)
+                        && !self.ty_contains_named_or_var(&remaining)
                         && !self.ty_contains_named_or_var(&target_ty)
                     {
                         remaining = Ty::subtract(&remaining, &target_ty);
@@ -3268,21 +4494,34 @@ impl Unifier {
                         Ty::Union(ms) => ms.clone(),
                         other => vec![other.clone()],
                     };
+                    let cov_pats: Vec<&Pattern<UniqueSymbol>> = covered_structural
+                        .iter()
+                        .map(|&idx| &arms[idx].pattern.item)
+                        .collect();
+                    let mut pruned_rem_members = Vec::with_capacity(rem_members.len());
+                    for m in &rem_members {
+                        let pm = self.prune_ty_for_exhaust_patterns(m, &cov_pats, span)?;
+                        Self::push_flattened_union_members(&mut pruned_rem_members, pm);
+                    }
                     let normal_kind = ArmGuardKind::Normal;
                     let covered_pairs: Vec<(&Pattern<UniqueSymbol>, &ArmGuardKind)> =
                         covered_structural
                             .iter()
                             .map(|&idx| (&arms[idx].pattern.item, &normal_kind))
                             .collect();
-                    let sv_ctors = self.struct_variant_ctor_names();
-                    let rec_qnames = self.nominal_record_qnames();
-                    if let Ok(uncovered) = exhaust::uncovered_union_members(
+                    let mut lookup = self.exhaust_lookup();
+                    let uncovered_res = exhaust::uncovered_union_members(
                         &covered_pairs,
-                        &rem_members,
-                        &sv_ctors,
-                        &rec_qnames,
-                        &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
-                    ) {
+                        &pruned_rem_members,
+                        &mut lookup,
+                    );
+                    if lookup.budget_hit {
+                        return Err(Syntax::error(
+                            "Type inference exceeded complexity limit during pattern exhaustiveness checking",
+                            span,
+                        ));
+                    }
+                    if let Ok(uncovered) = uncovered_res {
                         remaining = if uncovered.is_empty() {
                             Ty::Never
                         } else {
@@ -3333,11 +4572,11 @@ impl Unifier {
             return Ok(if inter_inferred_outputs.is_empty() {
                 Ty::Never
             } else {
-                let resolved: Vec<Ty> = inter_inferred_outputs
+                let pruned: Vec<Ty> = inter_inferred_outputs
                     .iter()
-                    .map(|t| self.resolve_ty(t))
+                    .map(|t| self.prune_ty(t))
                     .collect();
-                Ty::union(resolved)
+                Ty::union(pruned)
             });
         }
         Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
@@ -3399,6 +4638,9 @@ impl Unifier {
                                 .iter()
                                 .all(|(_, p)| matches!(p.item, Pattern::Symbol(_) | Pattern::Wildcard));
                         }
+                    }
+                    if self.limits.resolve_type_budget == 0 {
+                        return false;
                     }
                     let dummy_span = Span::point(&crate::common::Source::source(""), 0);
                     if let Ok(Some((rec_fields, is_sealed))) =
@@ -3464,7 +4706,7 @@ impl Unifier {
             return Some(Ty::union(slices));
         }
         match pat {
-            Pattern::Wildcard | Pattern::Symbol(_) => Some(pruned),
+            Pattern::Wildcard | Pattern::Symbol(_) => Some(ty.clone()),
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
                 self.pattern_domain_against(&inner.item, &pruned)
             }
@@ -3474,7 +4716,8 @@ impl Unifier {
                     for (e, t) in elems.iter().zip(ts.iter()) {
                         let slot_dom = self.pattern_domain_against(&e.item, t)?;
                         if matches!(slot_dom, Ty::Never)
-                            || (!self.ty_contains_named_or_var(t)
+                            || (!ty_has_direct_var(t)
+                                && !self.ty_contains_named_or_var(t)
                                 && matches!(
                                     Ty::intersection(vec![t.clone(), slot_dom.clone()]),
                                     Ty::Never
@@ -3497,7 +4740,7 @@ impl Unifier {
             },
             other => {
                 let ex = pattern_exact_ty(other)?;
-                if !self.ty_contains_named_or_var(&pruned) {
+                if !ty_has_direct_var(&pruned) && !self.ty_contains_named_or_var(&pruned) {
                     Some(ex)
                 } else if self.ty_exact_lit_outcome(&pruned, &ex).0 {
                     None
@@ -3507,6 +4750,52 @@ impl Unifier {
             }
         }
     }
+}
+
+/// Returns `true` when `ty` contains any syntactic `Ty::Var(_)` node without
+/// dereferencing arena links (capped at 256 visited nodes, returning `true`
+/// conservatively on cap exhaustion so raw `Ty::subtract`/`Ty::intersection`
+/// never run on unexpanded boxed DAGs).
+fn ty_has_direct_var(ty: &Ty) -> bool {
+    let mut stack = vec![ty];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 256 {
+            return true;
+        }
+        match cur {
+            Ty::Var(_) => return true,
+            Ty::Union(ms) | Ty::Intersection(ms) | Ty::Tuple(ms) | Ty::Named(_, ms) => {
+                stack.extend(ms.iter());
+            }
+            Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => stack.push(inner),
+            Ty::Map(k, v)
+            | Ty::EffectHandle {
+                arg: k, ret: v, ..
+            } => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Ty::Function { arg, ret, .. } => {
+                stack.push(arg);
+                stack.push(ret);
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut r = row;
+                while let FieldRow::Extend { ty: ft, tail, .. } = r {
+                    visited += 1;
+                    if visited > 256 {
+                        return true;
+                    }
+                    stack.push(ft);
+                    r = tail;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(super) fn is_bool_lit(sst: &SST, expected: bool) -> bool {

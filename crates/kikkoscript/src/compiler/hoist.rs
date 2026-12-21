@@ -27,12 +27,15 @@ type ModulePubExports = (Vec<(String, UniqueSymbol)>, Vec<(String, String)>);
 /// lexical scoping.
 #[derive(Debug, Clone)]
 struct ModuleShape {
-    exports: Vec<(String, SharedSymbol, Option<ModuleShape>)>,
+    exports: Vec<(String, SharedSymbol, Option<Arc<ModuleShape>>)>,
     type_exports: BTreeSet<String>,
+    /// Canonical monotonic origin ID per hidden `__contract_*` / `__impl_*`
+    /// export field so repeated or diamond imports deduplicate in O(1).
+    internal_origins: HashMap<String, u64>,
 }
 
 impl ModuleShape {
-    fn find_field(&self, name: &str) -> Option<ModuleShape> {
+    fn find_field(&self, name: &str) -> Option<Arc<ModuleShape>> {
         self.exports
             .iter()
             .find(|(field, _, _)| field == name)
@@ -47,15 +50,80 @@ impl ModuleShape {
         self.type_exports.contains(name)
     }
 
-    fn to_portable(&self) -> PortableModuleShape {
-        PortableModuleShape {
-            exports: self
-                .exports
-                .iter()
-                .map(|(name, _, sub)| (name.clone(), sub.as_ref().map(|s| s.to_portable())))
-                .collect(),
-            type_exports: self.type_exports.clone(),
+    fn str_export_cost(s: &str) -> usize {
+        1usize.saturating_add(s.len() / 64)
+    }
+
+    fn to_portable_bounded(
+        &self,
+        origin_id_to_portable: &HashMap<u64, String>,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<PortableModuleShape, Syntax> {
+        const LIMIT_MSG: &str =
+            "Module export shape exceeded complexity limit (possible exponential nested module re-export DAG)";
+        if depth > 128 || *budget == 0 {
+            return Err(Syntax::error(LIMIT_MSG, span));
         }
+        let mut base_cost = 1usize;
+        for (name, _, _) in &self.exports {
+            base_cost = base_cost.saturating_add(Self::str_export_cost(name));
+            if base_cost > *budget {
+                *budget = 0;
+                return Err(Syntax::error(LIMIT_MSG, span));
+            }
+        }
+        for tname in &self.type_exports {
+            base_cost = base_cost.saturating_add(Self::str_export_cost(tname));
+            if base_cost > *budget {
+                *budget = 0;
+                return Err(Syntax::error(LIMIT_MSG, span));
+            }
+        }
+        for (fname, oid) in &self.internal_origins {
+            let tag_cost = origin_id_to_portable
+                .get(oid)
+                .map_or(1, |s| Self::str_export_cost(s));
+            base_cost = base_cost
+                .saturating_add(Self::str_export_cost(fname))
+                .saturating_add(tag_cost);
+            if base_cost > *budget {
+                *budget = 0;
+                return Err(Syntax::error(LIMIT_MSG, span));
+            }
+        }
+        if base_cost > *budget {
+            *budget = 0;
+            return Err(Syntax::error(LIMIT_MSG, span));
+        }
+        *budget -= base_cost;
+        let mut exports = Vec::with_capacity(self.exports.len());
+        for (name, _, sub) in &self.exports {
+            let portable_sub = match sub {
+                Some(s) => Some(s.to_portable_bounded(
+                    origin_id_to_portable,
+                    depth + 1,
+                    budget,
+                    span,
+                )?),
+                None => None,
+            };
+            exports.push((name.clone(), portable_sub));
+        }
+        let mut internal_origins = BTreeMap::new();
+        for (fname, oid) in &self.internal_origins {
+            let tag = origin_id_to_portable
+                .get(oid)
+                .cloned()
+                .unwrap_or_else(|| format!("local:{}", oid));
+            internal_origins.insert(fname.clone(), tag);
+        }
+        Ok(PortableModuleShape {
+            exports,
+            type_exports: self.type_exports.clone(),
+            internal_origins,
+        })
     }
 }
 
@@ -63,13 +131,28 @@ impl ModuleShape {
 #[derive(Debug, Clone, Default)]
 struct ModulePubContext {
     scope_depth: usize,
+    is_file_module: bool,
     has_pub: bool,
     pub_entries: Vec<(Spanned<String>, Spanned<String>)>,
     declared_types: BTreeSet<String>,
     imported_types: HashMap<String, String>,
-    contract_fields: HashMap<String, (String, UniqueSymbol)>,
+    contract_fields: Vec<(String, UniqueSymbol)>,
+    /// Top-level contracts declared later in this module's block whose runtime
+    /// checker symbols were pre-allocated so earlier nested submodules can
+    /// forward them cleanly, indexed by deterministic insertion sequence for
+    /// O(log C) removal without tombstones (`R14-L1`).
+    upcoming_contracts: BTreeMap<usize, (String, UniqueSymbol)>,
+    upcoming_contracts_index: HashMap<UniqueSymbol, usize>,
+    next_upcoming_seq: usize,
     imported_contracts: Vec<(String, UniqueSymbol)>,
     impl_dicts: Vec<(String, UniqueSymbol)>,
+    /// Deduplication maps by canonical origin ID (`R13-C3`):
+    seen_contract_origins: HashMap<u64, UniqueSymbol>,
+    seen_pub_impl_origins: HashMap<u64, UniqueSymbol>,
+    seen_local_impl_origins: HashMap<u64, UniqueSymbol>,
+    /// O(1) amortized internal impl name disambiguation state.
+    used_impl_names: HashSet<String>,
+    next_impl_suffix: HashMap<String, usize>,
 }
 
 /// Metadata produced alongside a hoisted [`SST`] for downstream static
@@ -196,7 +279,7 @@ pub struct Hoister {
     /// resolve hidden `<name>#mod` sibling module bindings in `use` statements).
     name_to_shared: HashMap<String, SharedSymbol>,
     /// Static export layouts of known module bindings (used for `use m.{..}`).
-    module_shapes: HashMap<UniqueSymbol, ModuleShape>,
+    module_shapes: HashMap<UniqueSymbol, Arc<ModuleShape>>,
     /// Pre-compiled external dependency module shapes keyed by synthetic wrapper
     /// parameter name (`__kikko_dep_*` / `<name>#mod`).
     external_shapes: HashMap<String, PortableModuleShape>,
@@ -228,7 +311,23 @@ pub struct Hoister {
     /// forward-reference resolution.
     arm_id_stack: Vec<(usize, u64)>,
     next_arm_id: u64,
+    /// Monotonic canonical origin ID counter for `__contract_*` / `__impl_*`
+    /// hidden exports so repeated or diamond re-exports deduplicate in O(1).
+    next_internal_origin_id: u64,
+    /// Maps each internal `__contract_*` / `__impl_*` symbol to its origin ID.
+    sym_internal_origins: HashMap<UniqueSymbol, u64>,
+    /// Preserves portable origin tags imported from external `PortableModuleShape`s.
+    origin_id_to_portable: HashMap<u64, String>,
+    /// Deterministic reverse index from portable/fallback origin tag to origin ID.
+    portable_to_origin_id: HashMap<String, u64>,
+    /// Pre-allocated `(check_unique, origin_id)` handed from `Hoister::block` to
+    /// `hoist_type_decl` for top-level contract declarations.
+    preallocated_contract_sym: Option<(UniqueSymbol, u64)>,
+    /// Current expression-tree recursion depth in `Hoister::walk`.
+    hoist_depth: usize,
 }
+
+const MAX_HOIST_DEPTH: usize = 128;
 
 impl Hoister {
     /// Creates a new hoister in a root scope.
@@ -260,7 +359,37 @@ impl Hoister {
             unresolved_hoists: HashMap::new(),
             arm_id_stack: Vec::new(),
             next_arm_id: 0,
+            next_internal_origin_id: 1,
+            sym_internal_origins: HashMap::new(),
+            origin_id_to_portable: HashMap::new(),
+            portable_to_origin_id: HashMap::new(),
+            preallocated_contract_sym: None,
+            hoist_depth: 0,
         }
+    }
+
+    fn alloc_internal_origin_id(&mut self) -> u64 {
+        let id = self.next_internal_origin_id;
+        self.next_internal_origin_id = self.next_internal_origin_id.saturating_add(1);
+        id
+    }
+
+    fn intern_portable_origin(&mut self, tag: String) -> u64 {
+        if let Some(&existing) = self.portable_to_origin_id.get(&tag) {
+            return existing;
+        }
+        let id = self.alloc_internal_origin_id();
+        self.portable_to_origin_id.insert(tag.clone(), id);
+        self.origin_id_to_portable.insert(id, tag);
+        id
+    }
+
+    fn shape_field_origin(&mut self, shape: &Arc<ModuleShape>, field_name: &str) -> u64 {
+        if let Some(&oid) = shape.internal_origins.get(field_name) {
+            return oid;
+        }
+        let fallback_key = format!("shape:{:x}::{}", Arc::as_ptr(shape) as usize, field_name);
+        self.intern_portable_origin(fallback_key)
     }
 
     /// Hoists `tree` into a scoped syntax tree (`SST`), returning its root
@@ -300,7 +429,7 @@ impl Hoister {
         if !hoister.unresolved_hoists.is_empty() {
             Err(hoister.format_unresolved_hoists_error(&scope, &hoister.unresolved_hoists))
         } else {
-            let exported_shape = hoister.extract_root_module_shape(&sst);
+            let exported_shape = hoister.extract_root_module_shape(&sst)?;
             let mut symbol_names = HashMap::new();
             for (unique, shared) in hoister.symbol_table.iter() {
                 if let Some(name) = hoister.shared_names.get(shared) {
@@ -443,20 +572,38 @@ impl Hoister {
         error
     }
 
-    fn portable_to_shape(&mut self, p: &PortableModuleShape) -> ModuleShape {
+    fn portable_to_shape(
+        &mut self,
+        p: &PortableModuleShape,
+        path_prefix: &str,
+    ) -> Arc<ModuleShape> {
+        let mut internal_origins = HashMap::new();
         let exports = p
             .exports
             .iter()
             .map(|(name, sub)| {
                 let shared = self.intern_shared_name(name);
-                let sub_shape = sub.as_ref().map(|s| self.portable_to_shape(s));
+                if name.starts_with("__contract_") || name.starts_with("__impl_") {
+                    let tag = p
+                        .internal_origins
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| format!("ext:{}::{}", path_prefix, name));
+                    let oid = self.intern_portable_origin(tag);
+                    internal_origins.insert(name.clone(), oid);
+                }
+                let sub_shape = sub.as_ref().map(|s| {
+                    let sub_prefix = format!("{}.{}", path_prefix, name);
+                    self.portable_to_shape(s, &sub_prefix)
+                });
                 (name.clone(), shared, sub_shape)
             })
             .collect();
-        ModuleShape {
+        Arc::new(ModuleShape {
             exports,
             type_exports: p.type_exports.clone(),
-        }
+            internal_origins,
+        })
     }
 
     fn bind_external_wrapper_shapes(&mut self, pat: &Pattern<UniqueSymbol>) {
@@ -466,7 +613,7 @@ impl Hoister {
                 let name = self.shared_names.get(&shared).cloned();
                 if let Some(name) = name {
                     if let Some(p_shape) = self.external_shapes.get(&name).cloned() {
-                        let shape = self.portable_to_shape(&p_shape);
+                        let shape = self.portable_to_shape(&p_shape, &name);
                         self.module_shapes.insert(*unique, shape);
                     }
                 }
@@ -485,14 +632,29 @@ impl Hoister {
         }
     }
 
-    fn extract_root_module_shape(&self, sst: &Spanned<SST>) -> Option<PortableModuleShape> {
+    fn extract_root_module_shape(
+        &self,
+        sst: &Spanned<SST>,
+    ) -> Result<Option<PortableModuleShape>, Syntax> {
         match &sst.item {
-            SST::ScopedModule(_) => self.shape_of_sst(&sst.item).map(|s| s.to_portable()),
+            SST::ScopedModule(_) => match self.shape_of_sst(&sst.item) {
+                Some(s) => {
+                    let mut budget = 50_000usize;
+                    Ok(Some(s.to_portable_bounded(
+                        &self.origin_id_to_portable,
+                        0,
+                        &mut budget,
+                        &sst.span,
+                    )?))
+                }
+                None => Ok(None),
+            },
             SST::ScopedLambda(sl) => self.extract_root_module_shape(&sl.body),
-            SST::Base(Base::Block(stmts)) => stmts
-                .last()
-                .and_then(|last| self.extract_root_module_shape(last)),
-            _ => None,
+            SST::Base(Base::Block(stmts)) => match stmts.last() {
+                Some(last) => self.extract_root_module_shape(last),
+                None => Ok(None),
+            },
+            _ => Ok(None),
         }
     }
 
@@ -509,6 +671,18 @@ impl Hoister {
             .rev()
             .find(|(d, _)| *d == depth)
             .copied()
+    }
+
+    /// Returns `true` when the current walk position is directly at the
+    /// unconditional top level of the innermost enclosing module (not nested
+    /// inside an `if`, `match`, `handle`, or `restart` arm).
+    #[inline]
+    fn at_module_top_level(&self) -> bool {
+        !self.scopes.last().is_some_and(Scope::is_in_arm)
+            && self
+                .module_pub_stack
+                .last()
+                .is_some_and(|ctx| self.scopes.len() == ctx.scope_depth)
     }
 
     fn enter_arm(&mut self) {
@@ -594,110 +768,128 @@ impl Hoister {
     /// Walks a `CST` to produce an `SST`.
     /// This is fairly standard - hoisting happens in
     /// `self.assign`, `self.lambda`, and `self.symbol`.
+    #[inline(never)]
     fn walk(&mut self, tree: Spanned<CST>) -> Result<Spanned<SST>, Syntax> {
-        let sst: SST = match tree.item {
-            CST::Base(Base::Wildcard) => {
-                return Err(Syntax::error(
-                    "`_` is only valid as a wildcard pattern (e.g. `_ -> ...` or `| _ -> ...`) and cannot be read as a value",
-                    &tree.span,
-                ));
+        if self.hoist_depth >= MAX_HOIST_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Maximum expression nesting depth ({}) exceeded during scope analysis",
+                    MAX_HOIST_DEPTH
+                ),
+                &tree.span,
+            ));
+        }
+        self.hoist_depth += 1;
+        let res = match tree.item.into_parts() {
+            crate::construct::tree::CstParts::Lambda(Lambda { arg, body }) => {
+                self.lambda_chain(arg, *body, tree.span)
             }
-            CST::Base(Base::Lit(data)) => SST::Base(Base::Lit(data)),
-            CST::Base(Base::Symbol(name)) => self.symbol(name, tree.span.clone()),
-            CST::Base(Base::Block(block)) => self.block(block)?,
-            // A capitalized `Label` resolves to a lexical binding if declared
-            // in scope (such as `effect Write`); otherwise it remains an
-            // unbound structural nominal tag (such as `Some`, `None`, `Ok`).
-            CST::Base(Base::Label(sym, name)) => {
-                let cur_depth = self.scopes.len() - 1;
-                let cur_arm = self.current_arm_at_depth(cur_depth);
-                if let Some(unresolved_u) = self.unresolved_hoists.get(&sym).map(|e| e.spanned.item)
-                {
-                    if let Some(bound) = self.try_resolve_excluding(sym, Some(unresolved_u)) {
-                        SST::Base(Base::Symbol(bound))
-                    } else {
-                        let entry = self.unresolved_hoists.get_mut(&sym).unwrap();
-                        let unique = entry.spanned.item;
-                        if entry.max_def_depth > cur_depth {
-                            entry.max_def_depth = cur_depth;
-                            entry.origin_arm = cur_arm;
-                        }
-                        self.capture_all(sym, unique);
-                        self.bind_local_current(sym, unique);
-                        SST::Base(Base::Symbol(unique))
-                    }
-                } else if let Some(unique) = self.try_resolve(sym) {
-                    SST::Base(Base::Symbol(unique))
-                } else {
-                    SST::Base(Base::Label(UniqueSymbol(0), name))
+            crate::construct::tree::CstParts::Base(base) => {
+                self.walk_base(base, &tree.span).map(|sst| Spanned::new(sst, tree.span))
+            }
+        };
+        self.hoist_depth -= 1;
+        res
+    }
+
+    #[inline(never)]
+    fn hoist_label(&mut self, sym: SharedSymbol, name: String) -> SST {
+        let cur_depth = self.scopes.len() - 1;
+        let cur_arm = self.current_arm_at_depth(cur_depth);
+        if let Some(unresolved_u) = self.unresolved_hoists.get(&sym).map(|e| e.spanned.item) {
+            if let Some(bound) = self.try_resolve_excluding(sym, Some(unresolved_u)) {
+                SST::Base(Base::Symbol(bound))
+            } else {
+                let entry = self.unresolved_hoists.get_mut(&sym).unwrap();
+                let unique = entry.spanned.item;
+                if entry.max_def_depth > cur_depth {
+                    entry.max_def_depth = cur_depth;
+                    entry.origin_arm = cur_arm;
                 }
+                self.capture_all(sym, unique);
+                self.bind_local_current(sym, unique);
+                SST::Base(Base::Symbol(unique))
             }
-            CST::Base(Base::Tuple(tuple)) => self.tuple(tuple)?,
-            CST::Base(Base::List(items)) => self.hoist_list(items)?,
-            CST::Base(Base::Record(fields)) => self.hoist_record(fields)?,
-            CST::Base(Base::NominalRecord(name, fields)) => {
-                self.hoist_nominal_record(name, fields)?
+        } else if let Some(unique) = self.try_resolve(sym) {
+            SST::Base(Base::Symbol(unique))
+        } else {
+            SST::Base(Base::Label(UniqueSymbol(0), name))
+        }
+    }
+
+    #[inline(never)]
+    fn walk_base(&mut self, base: Base<Spanned<CST>, SharedSymbol>, span: &Span) -> Result<SST, Syntax> {
+        match base {
+            Base::Lit(data) => Ok(SST::Base(Base::Lit(data))),
+            Base::Symbol(name) => Ok(self.symbol(name, span.clone())),
+            Base::Block(block) => self.block(block),
+            Base::Label(sym, name) => Ok(self.hoist_label(sym, name)),
+            Base::Tuple(tuple) => self.tuple(tuple),
+            Base::List(items) => self.hoist_list(items),
+            Base::Call(fun, arg) => self.call(*fun, *arg),
+            Base::BinOp(op, left, right) => self.hoist_binop(op, *left, *right),
+            Base::Assign(pattern, expression) => self.assign(*pattern, *expression, false),
+            Base::If(cond, then_branch, else_branch) => {
+                self.hoist_if(*cond, *then_branch, *else_branch)
             }
-            CST::Base(Base::RecordUpdate(base, fields)) => {
-                self.hoist_record_update(*base, fields)?
-            }
-            CST::Base(Base::NominalRecordUpdate(name, base, fields)) => {
-                self.hoist_nominal_record_update(name, *base, fields)?
-            }
-            CST::Base(Base::Field(rec, name)) => self.hoist_field(*rec, name)?,
-            CST::Base(Base::Assign(pattern, expression)) => {
-                self.assign(*pattern, *expression, false)?
-            }
-            CST::Base(Base::DeclareMut(pattern, expression)) => {
-                self.assign(*pattern, *expression, true)?
-            }
-            CST::Base(Base::MutAssign(pattern, expression)) => {
-                self.mut_assign(*pattern, *expression)?
-            }
-            CST::Lambda(Lambda { arg, body }) => self.lambda(arg, *body)?,
-            CST::Base(Base::Call(fun, arg)) => self.call(*fun, *arg)?,
-            CST::Base(Base::BinOp(op, left, right)) => self.hoist_binop(op, *left, *right)?,
-            CST::Base(Base::UnaryOp(op, expr)) => self.hoist_unary_op(op, *expr)?,
-            CST::Base(Base::If(cond, then_branch, else_branch)) => {
-                self.hoist_if(*cond, *then_branch, *else_branch)?
-            }
-            CST::Base(Base::Match(scrutinee, arms)) => self.match_expr(*scrutinee, arms)?,
-            CST::Base(Base::Module(body, visibility)) => {
-                self.module(*body, visibility)?
-            }
-            CST::Base(Base::Use(spec)) => self.use_import(*spec, tree.span.clone())?,
-            CST::Base(Base::Pub(entries)) => self.pub_decl(*entries, tree.span.clone())?,
-            CST::Base(Base::TypeUse(tu)) => self.hoist_type_use(*tu)?,
-            CST::Base(Base::Effect(symbol, name)) => {
-                let unique = self.resolve_bind(symbol, false, false);
-                SST::Base(Base::Effect(unique, name))
-            }
-            CST::Base(Base::EffectAlias(name, row)) => {
-                let depth = self.scopes.len();
-                if let Some(ctx) = self.module_pub_stack.last_mut() {
-                    if depth == ctx.scope_depth {
-                        ctx.declared_types.insert(name.clone());
-                    }
-                }
-                SST::Base(Base::EffectAlias(name, row))
-            }
-            CST::Base(Base::Builtin(b)) => SST::Base(Base::Builtin(b)),
-            CST::Base(Base::TypeDecl(td)) => self.hoist_type_decl(*td)?,
-            CST::Base(Base::Trait(decl)) => self.hoist_trait(*decl),
-            CST::Base(Base::Impl(decl)) => self.hoist_impl(*decl)?,
-            CST::Base(Base::TypeAscribe(expr, ty)) => self.hoist_type_ascribe(*expr, *ty)?,
-            CST::Base(Base::Raise(expr)) => self.hoist_raise(*expr)?,
-            CST::Base(Base::Warn(expr)) => self.hoist_warn(*expr)?,
-            CST::Base(Base::Defer(expr)) => self.hoist_defer(*expr)?,
-            CST::Base(Base::Restart { body, arms }) => self.restart_expr(*body, arms)?,
-            CST::Base(Base::Handle {
+            Base::Match(scrutinee, arms) => self.match_expr(*scrutinee, arms),
+            Base::Module(body, visibility) => self.module(*body, visibility),
+            Base::Handle {
                 body,
                 arms,
                 cap_binding,
-            }) => self.handle_expr(*body, arms, cap_binding.map(|b| *b))?,
-        };
+            } => self.handle_expr(*body, arms, cap_binding.map(|b| *b)),
+            Base::Builtin(b) => Ok(SST::Base(Base::Builtin(b))),
+            other => self.walk_base_control_or_decl(other, span),
+        }
+    }
 
-        Ok(Spanned::new(sst, tree.span))
+    #[inline(never)]
+    fn walk_base_control_or_decl(
+        &mut self,
+        base: Base<Spanned<CST>, SharedSymbol>,
+        span: &Span,
+    ) -> Result<SST, Syntax> {
+        match base {
+            Base::Wildcard => Err(Syntax::error(
+                "`_` is only valid as a wildcard pattern (e.g. `_ -> ...` or `| _ -> ...`) and cannot be read as a value",
+                span,
+            )),
+            Base::Record(fields) => self.hoist_record(fields),
+            Base::NominalRecord(name, fields) => self.hoist_nominal_record(name, fields),
+            Base::RecordUpdate(base, fields) => self.hoist_record_update(*base, fields),
+            Base::NominalRecordUpdate(name, base, fields) => {
+                self.hoist_nominal_record_update(name, *base, fields)
+            }
+            Base::Field(rec, name) => self.hoist_field(*rec, name),
+            Base::UnaryOp(op, expr) => self.hoist_unary_op(op, *expr),
+            Base::DeclareMut(pattern, expression) => self.assign(*pattern, *expression, true),
+            Base::MutAssign(pattern, expression) => self.mut_assign(*pattern, *expression),
+            Base::Use(spec) => self.use_import(*spec, span.clone()),
+            Base::Pub(entries) => self.pub_decl(*entries, span.clone()),
+            Base::TypeUse(tu) => self.hoist_type_use(*tu),
+            Base::Effect(symbol, name) => {
+                let unique = self.resolve_bind(symbol, false, false);
+                Ok(SST::Base(Base::Effect(unique, name)))
+            }
+            Base::EffectAlias(name, row) => {
+                if self.at_module_top_level() {
+                    if let Some(ctx) = self.module_pub_stack.last_mut() {
+                        ctx.declared_types.insert(name.clone());
+                    }
+                }
+                Ok(SST::Base(Base::EffectAlias(name, row)))
+            }
+            Base::TypeDecl(td) => self.hoist_type_decl(*td),
+            Base::Trait(decl) => Ok(self.hoist_trait(*decl)),
+            Base::Impl(decl) => self.hoist_impl(*decl),
+            Base::TypeAscribe(expr, ty) => self.hoist_type_ascribe(*expr, *ty),
+            Base::Raise(expr) => self.hoist_raise(*expr),
+            Base::Warn(expr) => self.hoist_warn(*expr),
+            Base::Defer(expr) => self.hoist_defer(*expr),
+            Base::Restart { body, arms } => self.restart_expr(*body, arms),
+            _ => unreachable!("handled in walk_base"),
+        }
     }
 
     #[inline(never)]
@@ -832,7 +1024,21 @@ impl Hoister {
         &mut self,
         td: TypeDecl<Spanned<CST>, SharedSymbol>,
     ) -> Result<SST, Syntax> {
-        let mut contract_entry: Option<(String, UniqueSymbol)> = None;
+        let pre_contract = self.preallocated_contract_sym.take();
+        // Remove any pre-allocated `check_sym` from `upcoming_contracts` BEFORE
+        // walking the contract's own `where` predicate (`R14-H2`, `R14-L1`) so
+        // an inline `mod do ... end` inside that predicate cannot capture and
+        // eagerly read this contract's own uninitialized `check_sym`.
+        if let Some((pre_unique, _)) = pre_contract {
+            if self.at_module_top_level() {
+                if let Some(ctx) = self.module_pub_stack.last_mut() {
+                    if let Some(seq) = ctx.upcoming_contracts_index.remove(&pre_unique) {
+                        ctx.upcoming_contracts.remove(&seq);
+                    }
+                }
+            }
+        }
+        let mut contract_entry: Option<(String, UniqueSymbol, u64)> = None;
         let body = match td.body {
             TypeDeclBody::Adt(vs) => TypeDeclBody::Adt(vs),
             TypeDeclBody::Alias(te) => TypeDeclBody::Alias(te),
@@ -842,9 +1048,20 @@ impl Hoister {
                 check_sym,
                 check_field_name,
             } => {
-                let pred_sst = self.walk(*predicate)?;
-                let check_unique = self.resolve_bind(check_sym, false, false);
-                contract_entry = Some((check_field_name.clone(), check_unique));
+                self.enter_arm();
+                let pred_res = self.walk(*predicate);
+                self.exit_arm();
+                let pred_sst = pred_res?;
+                let (check_unique, origin_id) = match pre_contract {
+                    Some((u, oid)) => (u, oid),
+                    None => {
+                        let u = self.resolve_bind(check_sym, false, false);
+                        let oid = self.alloc_internal_origin_id();
+                        self.sym_internal_origins.insert(u, oid);
+                        (u, oid)
+                    }
+                };
+                contract_entry = Some((check_field_name.clone(), check_unique, origin_id));
                 TypeDeclBody::Contract {
                     base,
                     predicate: Box::new(pred_sst),
@@ -855,9 +1072,21 @@ impl Hoister {
             TypeDeclBody::Record { fields, contract } => {
                 let contract = match contract {
                     Some(c) => {
-                        let pred_sst = self.walk(*c.predicate)?;
-                        let check_unique = self.resolve_bind(c.check_sym, false, false);
-                        contract_entry = Some((c.check_field_name.clone(), check_unique));
+                        self.enter_arm();
+                        let pred_res = self.walk(*c.predicate);
+                        self.exit_arm();
+                        let pred_sst = pred_res?;
+                        let (check_unique, origin_id) = match pre_contract {
+                            Some((u, oid)) => (u, oid),
+                            None => {
+                                let u = self.resolve_bind(c.check_sym, false, false);
+                                let oid = self.alloc_internal_origin_id();
+                                self.sym_internal_origins.insert(u, oid);
+                                (u, oid)
+                            }
+                        };
+                        contract_entry =
+                            Some((c.check_field_name.clone(), check_unique, origin_id));
                         Some(Box::new(crate::construct::tree::RecordContract {
                             predicate: Box::new(pred_sst),
                             check_sym: check_unique,
@@ -869,12 +1098,15 @@ impl Hoister {
                 TypeDeclBody::Record { fields, contract }
             }
         };
-        let depth = self.scopes.len();
-        if let Some(ctx) = self.module_pub_stack.last_mut() {
-            if depth == ctx.scope_depth {
+        if self.at_module_top_level() {
+            if let Some(ctx) = self.module_pub_stack.last_mut() {
                 ctx.declared_types.insert(td.name.clone());
-                if let Some(ce) = contract_entry {
-                    ctx.contract_fields.insert(td.name.clone(), ce);
+                if let Some((cfield, cunique, oid)) = contract_entry {
+                    if let Some(seq) = ctx.upcoming_contracts_index.remove(&cunique) {
+                        ctx.upcoming_contracts.remove(&seq);
+                    }
+                    ctx.contract_fields.push((cfield, cunique));
+                    ctx.seen_contract_origins.insert(oid, cunique);
                 }
             }
         }
@@ -889,9 +1121,8 @@ impl Hoister {
     #[inline(never)]
     fn hoist_trait(&mut self, decl: TraitDecl<SharedSymbol>) -> SST {
         let trait_unique = self.resolve_bind(decl.sym.item, false, false);
-        let depth = self.scopes.len();
-        if let Some(ctx) = self.module_pub_stack.last_mut() {
-            if depth == ctx.scope_depth {
+        if self.at_module_top_level() {
+            if let Some(ctx) = self.module_pub_stack.last_mut() {
                 ctx.declared_types.insert(decl.name.clone());
             }
         }
@@ -916,28 +1147,33 @@ impl Hoister {
     #[inline(never)]
     fn hoist_impl(&mut self, mut decl: ImplDecl<Spanned<CST>, SharedSymbol>) -> Result<SST, Syntax> {
         let dict_unique = self.resolve_bind(decl.dict_sym, false, false);
-        let depth = self.scopes.len();
-        if let Some(ctx) = self.module_pub_stack.last_mut() {
-            if depth == ctx.scope_depth {
-                if ctx.impl_dicts.iter().any(|(n, _)| n == &decl.dict_field_name) {
+        let origin_id = self.alloc_internal_origin_id();
+        self.sym_internal_origins.insert(dict_unique, origin_id);
+        if self.at_module_top_level() {
+            if let Some(ctx) = self.module_pub_stack.last_mut() {
+                if !ctx.used_impl_names.insert(decl.dict_field_name.clone()) {
                     let base = decl.dict_field_name.clone();
-                    let mut suffix = 1usize;
-                    while ctx
-                        .impl_dicts
-                        .iter()
-                        .any(|(n, _)| *n == format!("{}_{}", base, suffix))
-                    {
-                        suffix += 1;
+                    let next = ctx.next_impl_suffix.entry(base.clone()).or_insert(1);
+                    let mut candidate = format!("{}_{}", base, *next);
+                    while !ctx.used_impl_names.insert(candidate.clone()) {
+                        *next += 1;
+                        candidate = format!("{}_{}", base, *next);
                     }
-                    decl.dict_field_name = format!("{}_{}", base, suffix);
+                    *next += 1;
+                    decl.dict_field_name = candidate;
                 }
                 ctx.impl_dicts
                     .push((decl.dict_field_name.clone(), dict_unique));
+                ctx.seen_pub_impl_origins.insert(origin_id, dict_unique);
+                ctx.seen_local_impl_origins.insert(origin_id, dict_unique);
             }
         }
         let mut sst_methods = Vec::with_capacity(decl.methods.len());
         for (m_name, m_span, m_expr) in decl.methods {
-            sst_methods.push((m_name, m_span, self.walk(m_expr)?));
+            self.enter_arm();
+            let walked = self.walk(m_expr);
+            self.exit_arm();
+            sst_methods.push((m_name, m_span, walked?));
         }
         Ok(SST::Base(Base::Impl(Box::new(ImplDecl {
             constraints: decl.constraints,
@@ -1003,26 +1239,27 @@ impl Hoister {
         always_fresh: bool,
         forbid_shadowing_mut: bool,
     ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        use crate::construct::tree::PatternParts;
         let span = pattern.span;
-        let item = match pattern.item {
-            Pattern::Wildcard => Pattern::Wildcard,
-            Pattern::Symbol(name) => {
+        let item = match pattern.item.into_parts() {
+            PatternParts::Wildcard => Pattern::Wildcard,
+            PatternParts::Symbol(name) => {
                 if forbid_shadowing_mut {
                     self.check_not_shadowing_mut(name, &span)?;
                 }
                 Pattern::Symbol(self.resolve_bind(name, is_mut, always_fresh))
             }
-            Pattern::Lit(l) => Pattern::Lit(l),
-            Pattern::Label(name, p) => Pattern::Label(
+            PatternParts::Lit(l) => Pattern::Lit(l),
+            PatternParts::Label(name, p) => Pattern::Label(
                 name,
                 Box::new(self.walk_pattern(*p, is_mut, always_fresh, forbid_shadowing_mut)?),
             ),
-            Pattern::Tuple(t) => Pattern::Tuple(
+            PatternParts::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
                     .map(|c| self.walk_pattern(c, is_mut, always_fresh, forbid_shadowing_mut))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
-            Pattern::List { head, rest } => Pattern::List {
+            PatternParts::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
                     .map(|c| self.walk_pattern(c, is_mut, always_fresh, forbid_shadowing_mut))
@@ -1037,7 +1274,7 @@ impl Hoister {
                     None => None,
                 },
             },
-            Pattern::Record { name, fields, open } => Pattern::Record {
+            PatternParts::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
@@ -1050,7 +1287,7 @@ impl Hoister {
                     .collect::<Result<Vec<_>, Syntax>>()?,
                 open,
             },
-            Pattern::Typed(inner, ty) => Pattern::Typed(
+            PatternParts::Typed(inner, ty) => Pattern::Typed(
                 Box::new(self.walk_pattern(
                     *inner,
                     is_mut,
@@ -1059,7 +1296,7 @@ impl Hoister {
                 )?),
                 ty,
             ),
-            Pattern::As(alias, inner) => {
+            PatternParts::As(alias, inner) => {
                 if forbid_shadowing_mut {
                     self.check_not_shadowing_mut(alias.item, &alias.span)?;
                 }
@@ -1085,10 +1322,11 @@ impl Hoister {
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
     ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        use crate::construct::tree::PatternParts;
         let span = pattern.span;
-        let item = match pattern.item {
-            Pattern::Wildcard => Pattern::Wildcard,
-            Pattern::Symbol(shared) => {
+        let item = match pattern.item.into_parts() {
+            PatternParts::Wildcard => Pattern::Wildcard,
+            PatternParts::Symbol(shared) => {
                 let name = self
                     .shared_names
                     .get(&shared)
@@ -1119,16 +1357,16 @@ impl Hoister {
                     }
                 }
             }
-            Pattern::Lit(l) => Pattern::Lit(l),
-            Pattern::Label(name, p) => {
+            PatternParts::Lit(l) => Pattern::Lit(l),
+            PatternParts::Label(name, p) => {
                 Pattern::Label(name, Box::new(self.walk_mut_pattern(*p)?))
             }
-            Pattern::Tuple(t) => Pattern::Tuple(
+            PatternParts::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
                     .map(|c| self.walk_mut_pattern(c))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
-            Pattern::List { head, rest } => Pattern::List {
+            PatternParts::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
                     .map(|c| self.walk_mut_pattern(c))
@@ -1138,7 +1376,7 @@ impl Hoister {
                     None => None,
                 },
             },
-            Pattern::Record { name, fields, open } => Pattern::Record {
+            PatternParts::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
@@ -1146,10 +1384,10 @@ impl Hoister {
                     .collect::<Result<Vec<_>, Syntax>>()?,
                 open,
             },
-            Pattern::Typed(inner, ty) => {
+            PatternParts::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_mut_pattern(*inner)?), ty)
             }
-            Pattern::As(alias, inner) => {
+            PatternParts::As(alias, inner) => {
                 let shared = alias.item;
                 let name = self
                     .shared_names
@@ -1194,30 +1432,31 @@ impl Hoister {
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
     ) -> Spanned<Pattern<UniqueSymbol>> {
-        let item = match pattern.item {
-            Pattern::Wildcard => Pattern::Wildcard,
-            Pattern::Symbol(shared) => {
+        use crate::construct::tree::PatternParts;
+        let item = match pattern.item.into_parts() {
+            PatternParts::Wildcard => Pattern::Wildcard,
+            PatternParts::Symbol(shared) => {
                 let unique = self.symbol_table.push(shared);
                 self.local_scope().bind_arm_local(shared, unique);
                 Pattern::Symbol(unique)
             }
-            Pattern::Lit(l) => Pattern::Lit(l),
-            Pattern::Label(name, p) => {
+            PatternParts::Lit(l) => Pattern::Lit(l),
+            PatternParts::Label(name, p) => {
                 Pattern::Label(name, Box::new(self.walk_match_pattern(*p)))
             }
-            Pattern::Tuple(t) => Pattern::Tuple(
+            PatternParts::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
                     .map(|c| self.walk_match_pattern(c))
                     .collect::<Vec<_>>(),
             ),
-            Pattern::List { head, rest } => Pattern::List {
+            PatternParts::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
                     .map(|c| self.walk_match_pattern(c))
                     .collect(),
                 rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
             },
-            Pattern::Record { name, fields, open } => Pattern::Record {
+            PatternParts::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
@@ -1225,10 +1464,10 @@ impl Hoister {
                     .collect(),
                 open,
             },
-            Pattern::Typed(inner, ty) => {
+            PatternParts::Typed(inner, ty) => {
                 Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
             }
-            Pattern::As(alias, inner) => {
+            PatternParts::As(alias, inner) => {
                 let bound = self.resolve_bind(alias.item, false, true);
                 Pattern::As(
                     Spanned::new(bound, alias.span),
@@ -1303,15 +1542,19 @@ impl Hoister {
     /// it refers to a statically known `mod do ... end` or file module
     /// (directly, via an alias, or via nested field projections such as
     /// `outer.inner`).
-    fn shape_of_sst(&self, sst: &SST) -> Option<ModuleShape> {
+    fn shape_of_sst(&self, sst: &SST) -> Option<Arc<ModuleShape>> {
         match sst {
             SST::ScopedModule(module) => {
+                let mut internal_origins = HashMap::new();
                 let exports = module
                     .exports
                     .iter()
                     .map(|(name, unique)| {
                         let shared = self.symbol_table.name(unique);
                         let sub = self.module_shapes.get(unique).cloned();
+                        if let Some(&oid) = self.sym_internal_origins.get(unique) {
+                            internal_origins.insert(name.clone(), oid);
+                        }
                         (name.clone(), shared, sub)
                     })
                     .collect();
@@ -1320,10 +1563,11 @@ impl Hoister {
                     .as_ref()
                     .map(|ts| ts.iter().map(|(exp, _)| exp.clone()).collect())
                     .unwrap_or_default();
-                Some(ModuleShape {
+                Some(Arc::new(ModuleShape {
                     exports,
                     type_exports,
-                })
+                    internal_origins,
+                }))
             }
             SST::Base(Base::Symbol(unique)) => self.module_shapes.get(unique).cloned(),
             SST::Base(Base::Field(rec, field)) => {
@@ -1369,16 +1613,15 @@ impl Hoister {
         entries: Vec<(Spanned<String>, Spanned<String>)>,
         span: Span,
     ) -> Result<SST, Syntax> {
-        let depth = self.scopes.len();
-        let ctx = self.module_pub_stack.last_mut().ok_or_else(|| {
-            Syntax::error("`@pub` export directives are only allowed at module top level", &span)
-        })?;
-        if depth != ctx.scope_depth {
+        if !self.at_module_top_level() {
             return Err(Syntax::error(
                 "`@pub` export directives are only allowed at module top level",
                 &span,
             ));
         }
+        let ctx = self.module_pub_stack.last_mut().ok_or_else(|| {
+            Syntax::error("`@pub` export directives are only allowed at module top level", &span)
+        })?;
         ctx.has_pub = true;
         ctx.pub_entries.extend(entries);
         Ok(SST::Base(Base::Lit(crate::common::Lit::Unit)))
@@ -1388,13 +1631,9 @@ impl Hoister {
     /// structural record destructuring, and/or compile-time [`Base::TypeUse`].
     #[inline(never)]
     fn use_import(&mut self, spec: UseImport<SharedSymbol>, span: Span) -> Result<SST, Syntax> {
+        let at_mod_top = self.at_module_top_level();
         if spec.is_pub {
-            let depth = self.scopes.len();
-            let valid_depth = self
-                .module_pub_stack
-                .last()
-                .is_some_and(|ctx| ctx.scope_depth == depth);
-            if !valid_depth {
+            if !at_mod_top {
                 return Err(Syntax::error(
                     "`@pub use` is only allowed at module top level",
                     &span,
@@ -1413,7 +1652,6 @@ impl Hoister {
         }
 
         let target_shape = self.shape_of_sst(&target.item);
-        let depth = self.scopes.len();
 
         match spec.items {
             UseItems::Whole(local_sym) => {
@@ -1518,8 +1756,8 @@ impl Hoister {
                         }
                         if is_type {
                             type_imports.push((field_name.clone(), local_name.clone()));
-                            if let Some(ctx) = self.module_pub_stack.last_mut() {
-                                if depth == ctx.scope_depth {
+                            if at_mod_top {
+                                if let Some(ctx) = self.module_pub_stack.last_mut() {
                                     ctx.imported_types
                                         .insert(local_name.clone(), field_name.clone());
                                 }
@@ -1554,32 +1792,57 @@ impl Hoister {
                     }
                 }
                 if let Some(ref shape) = target_shape {
-                    let at_mod_top = self
-                        .module_pub_stack
-                        .last()
-                        .is_some_and(|ctx| depth == ctx.scope_depth);
                     let bind_contracts = spec.is_pub || (at_mod_top && !type_imports.is_empty());
                     if spec.is_pub || bind_contracts {
+                        let mut existing_pat_fields: HashSet<String> =
+                            record_pats.iter().map(|(f, _)| f.clone()).collect();
                         for (field_name, _, _) in &shape.exports {
                             let is_impl = field_name.starts_with("__impl_");
                             let is_contract = field_name.starts_with("__contract_");
-                            if ((spec.is_pub && is_impl) || (bind_contracts && is_contract))
-                                && !record_pats.iter().any(|(f, _)| f == field_name)
-                            {
-                                let shared = self.intern_shared_name(field_name);
-                                let unique = self.resolve_bind(shared, false, true);
-                                record_pats.push((
-                                    field_name.clone(),
-                                    Spanned::new(Pattern::Symbol(unique), span.clone()),
-                                ));
+                            if !((spec.is_pub && is_impl) || (bind_contracts && is_contract)) {
+                                continue;
+                            }
+                            if existing_pat_fields.contains(field_name) {
+                                continue;
+                            }
+                            let origin_id = self.shape_field_origin(shape, field_name);
+                            if at_mod_top {
+                                if let Some(ctx) = self.module_pub_stack.last() {
+                                    if is_contract
+                                        && ctx.seen_contract_origins.contains_key(&origin_id)
+                                    {
+                                        continue;
+                                    }
+                                    if is_impl
+                                        && spec.is_pub
+                                        && ctx.seen_pub_impl_origins.contains_key(&origin_id)
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let shared = self.intern_shared_name(field_name);
+                            let unique = self.resolve_bind(shared, false, true);
+                            self.sym_internal_origins.insert(unique, origin_id);
+                            existing_pat_fields.insert(field_name.clone());
+                            record_pats.push((
+                                field_name.clone(),
+                                Spanned::new(Pattern::Symbol(unique), span.clone()),
+                            ));
+                            if at_mod_top {
                                 if let Some(ctx) = self.module_pub_stack.last_mut() {
-                                    if depth == ctx.scope_depth {
+                                    if is_contract {
+                                        ctx.seen_contract_origins.insert(origin_id, unique);
                                         if spec.is_pub {
                                             ctx.impl_dicts.push((field_name.clone(), unique));
-                                        } else if is_contract {
+                                        } else {
                                             ctx.imported_contracts
                                                 .push((field_name.clone(), unique));
                                         }
+                                    } else if spec.is_pub {
+                                        ctx.seen_pub_impl_origins.insert(origin_id, unique);
+                                        ctx.seen_local_impl_origins.insert(origin_id, unique);
+                                        ctx.impl_dicts.push((field_name.clone(), unique));
                                     }
                                 }
                             }
@@ -1623,15 +1886,15 @@ impl Hoister {
                 let mut type_imports: Vec<(String, String)> = Vec::new();
                 for tname in &shape.type_exports {
                     type_imports.push((tname.clone(), tname.clone()));
-                    if let Some(ctx) = self.module_pub_stack.last_mut() {
-                        if depth == ctx.scope_depth {
+                    if at_mod_top {
+                        if let Some(ctx) = self.module_pub_stack.last_mut() {
                             ctx.imported_types.insert(tname.clone(), tname.clone());
-                        }
-                        if spec.is_pub {
-                            ctx.pub_entries.push((
-                                Spanned::new(tname.clone(), span.clone()),
-                                Spanned::new(tname.clone(), span.clone()),
-                            ));
+                            if spec.is_pub {
+                                ctx.pub_entries.push((
+                                    Spanned::new(tname.clone(), span.clone()),
+                                    Spanned::new(tname.clone(), span.clone()),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1647,31 +1910,66 @@ impl Hoister {
                 }
 
                 let mut record_pats = Vec::with_capacity(shape.exports.len());
-                for (field_name, _orig_shared, sub) in shape.exports {
-                    if crate::compiler::interface::is_reserved_compiler_ident(&field_name)
+                for (field_name, _orig_shared, sub) in &shape.exports {
+                    if crate::compiler::interface::is_reserved_compiler_ident(field_name)
                         || field_name.ends_with("#mh")
                     {
                         continue;
                     }
-                    let is_internal_dict = field_name.starts_with("__impl_")
-                        || field_name.starts_with("__contract_");
-                    let shared = self.intern_shared_name(&field_name);
+                    let is_impl = field_name.starts_with("__impl_");
+                    let is_contract = field_name.starts_with("__contract_");
+                    let is_internal_dict = is_impl || is_contract;
+                    let origin_id = if is_internal_dict {
+                        let oid = self.shape_field_origin(&shape, field_name);
+                        if at_mod_top {
+                            if let Some(ctx) = self.module_pub_stack.last() {
+                                if is_contract && ctx.seen_contract_origins.contains_key(&oid) {
+                                    continue;
+                                }
+                                if is_impl {
+                                    if spec.is_pub && ctx.seen_pub_impl_origins.contains_key(&oid) {
+                                        continue;
+                                    }
+                                    if !spec.is_pub
+                                        && ctx.seen_local_impl_origins.contains_key(&oid)
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Some(oid)
+                    } else {
+                        None
+                    };
+                    let shared = self.intern_shared_name(field_name);
                     let unique = self.resolve_bind(shared, false, is_internal_dict);
+                    if let Some(oid) = origin_id {
+                        self.sym_internal_origins.insert(unique, oid);
+                    }
                     self.use_import_syms.insert(unique);
                     if spec.is_pub {
                         self.pub_use_import_syms.insert(unique);
                     }
                     if let Some(sub_shape) = sub {
-                        self.module_shapes.insert(unique, sub_shape);
+                        self.module_shapes.insert(unique, Arc::clone(sub_shape));
                     }
                     if spec.is_pub {
                         if is_internal_dict {
-                            if let Some(ctx) = self.module_pub_stack.last_mut() {
-                                if depth == ctx.scope_depth {
+                            if at_mod_top {
+                                if let Some(ctx) = self.module_pub_stack.last_mut() {
+                                    if let Some(oid) = origin_id {
+                                        if is_contract {
+                                            ctx.seen_contract_origins.insert(oid, unique);
+                                        } else {
+                                            ctx.seen_pub_impl_origins.insert(oid, unique);
+                                            ctx.seen_local_impl_origins.insert(oid, unique);
+                                        }
+                                    }
                                     ctx.impl_dicts.push((field_name.clone(), unique));
                                 }
                             }
-                        } else if !shape.type_exports.contains(&field_name) {
+                        } else if !shape.type_exports.contains(field_name) {
                             if let Some(ctx) = self.module_pub_stack.last_mut() {
                                 ctx.pub_entries.push((
                                     Spanned::new(field_name.clone(), span.clone()),
@@ -1679,17 +1977,27 @@ impl Hoister {
                                 ));
                             }
                         }
-                    } else if field_name.starts_with("__contract_") {
+                    } else if is_contract && at_mod_top {
                         if let Some(ctx) = self.module_pub_stack.last_mut() {
-                            if depth == ctx.scope_depth {
-                                ctx.imported_contracts.push((field_name.clone(), unique));
+                            if let Some(oid) = origin_id {
+                                ctx.seen_contract_origins.insert(oid, unique);
+                            }
+                            ctx.imported_contracts.push((field_name.clone(), unique));
+                        }
+                    } else if is_impl && at_mod_top {
+                        if let Some(ctx) = self.module_pub_stack.last_mut() {
+                            if let Some(oid) = origin_id {
+                                ctx.seen_local_impl_origins.insert(oid, unique);
                             }
                         }
                     }
                     record_pats.push((
-                        field_name,
+                        field_name.clone(),
                         Spanned::new(Pattern::Symbol(unique), span.clone()),
                     ));
+                }
+                if record_pats.is_empty() && !type_imports.is_empty() {
+                    return Ok(SST::Base(Base::TypeUse(Box::new((target, type_imports)))));
                 }
                 let assign = SST::Base(Base::assign(
                     Spanned::new(
@@ -1735,29 +2043,9 @@ impl Hoister {
             }
         }
 
-        let push_disambiguated_internal =
-            |exports: &mut Vec<(String, UniqueSymbol)>, base_name: &str, unique: UniqueSymbol| {
-                if exports.iter().any(|(_, u)| *u == unique) {
-                    return;
-                }
-                let mut export_name = base_name.to_string();
-                if exports.iter().any(|(n, _)| n == &export_name) {
-                    let mut suffix = 1usize;
-                    while exports
-                        .iter()
-                        .any(|(n, _)| *n == format!("{}_{}", base_name, suffix))
-                    {
-                        suffix += 1;
-                    }
-                    export_name = format!("{}_{}", base_name, suffix);
-                }
-                exports.push((export_name, unique));
-            };
-
         let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
         let mut type_exports: Vec<(String, String)> = Vec::new();
         let mut seen_exported: HashSet<String> = HashSet::new();
-        let mut exported_any_imported_type = false;
 
         for (local_spanned, exported_spanned) in &ctx.pub_entries {
             let local_name = &local_spanned.item;
@@ -1799,12 +2087,6 @@ impl Hoister {
                 || is_outer_builtin_export
             {
                 type_exports.push((exported_name.clone(), local_name.clone()));
-                if ctx.imported_types.contains_key(local_name) {
-                    exported_any_imported_type = true;
-                }
-                if let Some((cfield, cunique)) = ctx.contract_fields.get(local_name) {
-                    push_disambiguated_internal(&mut exports, cfield, *cunique);
-                }
                 found = true;
             }
             if !found {
@@ -1815,11 +2097,45 @@ impl Hoister {
             }
         }
 
+        let mut used_names: HashSet<String> = exports.iter().map(|(n, _)| n.clone()).collect();
+        let mut seen_uniques: HashSet<UniqueSymbol> = exports.iter().map(|(_, u)| *u).collect();
+        let mut next_suffix: HashMap<String, usize> = HashMap::new();
+        let mut push_disambiguated_internal =
+            |exports: &mut Vec<(String, UniqueSymbol)>, base_name: &str, unique: UniqueSymbol| {
+                if !seen_uniques.insert(unique) {
+                    return;
+                }
+                let export_name = if used_names.insert(base_name.to_string()) {
+                    base_name.to_string()
+                } else {
+                    let next = next_suffix.entry(base_name.to_string()).or_insert(1);
+                    let mut candidate = format!("{}_{}", base_name, *next);
+                    while !used_names.insert(candidate.clone()) {
+                        *next += 1;
+                        candidate = format!("{}_{}", base_name, *next);
+                    }
+                    *next += 1;
+                    candidate
+                };
+                exports.push((export_name, unique));
+            };
+
         for (dict_field, dict_unique) in &ctx.impl_dicts {
-            push_disambiguated_internal(&mut exports, dict_field, *dict_unique);
+            if !scope.is_expired_arm_local(*dict_unique) {
+                push_disambiguated_internal(&mut exports, dict_field, *dict_unique);
+            }
         }
-        if exported_any_imported_type {
-            for (cfield, cunique) in &ctx.imported_contracts {
+        // Always include every module-local and transitively imported hidden
+        // `__contract_*` runtime checker field so exported aliases, ADTs, and
+        // derived contracts referencing private or private-submodule contracts
+        // can project live checkers without exposing private type names.
+        for (cfield, cunique) in &ctx.contract_fields {
+            if !scope.is_expired_arm_local(*cunique) {
+                push_disambiguated_internal(&mut exports, cfield, *cunique);
+            }
+        }
+        for (cfield, cunique) in &ctx.imported_contracts {
+            if !scope.is_expired_arm_local(*cunique) {
                 push_disambiguated_internal(&mut exports, cfield, *cunique);
             }
         }
@@ -1855,6 +2171,7 @@ impl Hoister {
         }
         self.module_pub_stack.push(ModulePubContext {
             scope_depth: depth,
+            is_file_module,
             ..ModulePubContext::default()
         });
         let saved_unresolved = if is_file_module {
@@ -1863,6 +2180,70 @@ impl Hoister {
             None
         };
         let walk_res = self.walk(body);
+        // For nested inline `mod do ... end` blocks, forward deduplicated
+        // hidden `__contract_*` runtime checkers from enclosing modules in the
+        // same compilation unit so aliases, ADTs, or derived contracts inside
+        // this submodule remain live even if the enclosing module is private
+        // and re-exports only this submodule (`use outer.{ sub }` or
+        // `sub = outer.sub`).
+        if !is_file_module && walk_res.is_ok() {
+            let floor = self.hidden_mod_visible_floor();
+            let top_scope_idx = self.scopes.len() - 1;
+            let stack_len = self.module_pub_stack.len();
+            let mut to_forward: Vec<(usize, String, UniqueSymbol, u64)> = Vec::new();
+            if stack_len > 1 {
+                let mut batch_seen = self.module_pub_stack[stack_len - 1]
+                    .seen_contract_origins
+                    .clone();
+                for enc in self.module_pub_stack[..stack_len - 1].iter().rev() {
+                    if enc.scope_depth <= floor {
+                        break;
+                    }
+                    let enc_contracts = enc
+                        .contract_fields
+                        .iter()
+                        .chain(enc.imported_contracts.iter())
+                        .chain(enc.upcoming_contracts.values())
+                        .chain(
+                            enc.impl_dicts
+                                .iter()
+                                .filter(|(n, _)| n.starts_with("__contract_")),
+                        );
+                    let enc_scope = &self.scopes[enc.scope_depth - 1];
+                    for (cfield, cunique) in enc_contracts {
+                        if enc_scope.is_expired_arm_local(*cunique) {
+                            continue;
+                        }
+                        let Some(&oid) = self.sym_internal_origins.get(cunique) else {
+                            continue;
+                        };
+                        if batch_seen.contains_key(&oid) {
+                            continue;
+                        }
+                        batch_seen.insert(oid, *cunique);
+                        to_forward.push((enc.scope_depth, cfield.clone(), *cunique, oid));
+                    }
+                    if enc.is_file_module {
+                        break;
+                    }
+                }
+            }
+            for (enc_depth, cfield, cunique, oid) in to_forward {
+                let shared = self.symbol_table.name(&cunique);
+                for inner in enc_depth..=top_scope_idx {
+                    if !self.scopes[inner].locals.contains(&cunique)
+                        && !self.scopes[inner].nonlocals.contains(&cunique)
+                    {
+                        self.scopes[inner].nonlocals.push(cunique);
+                        self.scope_indices[inner].insert_nonlocal(shared, cunique);
+                    }
+                }
+                if let Some(sub_ctx) = self.module_pub_stack.last_mut() {
+                    sub_ctx.seen_contract_origins.insert(oid, cunique);
+                    sub_ctx.imported_contracts.push((cfield, cunique));
+                }
+            }
+        }
         let pub_ctx = self.module_pub_stack.pop().unwrap();
         if is_isolated {
             self.isolated_mod_floor.pop();
@@ -1888,6 +2269,33 @@ impl Hoister {
             (exp, Some(Box::new(texp)))
         } else {
             let mut exports: Vec<(String, UniqueSymbol)> = Vec::new();
+            let mut used_names: HashSet<String> = HashSet::new();
+            let mut seen_uniques: HashSet<UniqueSymbol> = HashSet::new();
+            let mut next_suffix: HashMap<String, usize> = HashMap::new();
+            let mut non_internal_idx: HashMap<String, usize> = HashMap::new();
+            let push_internal = |exports: &mut Vec<(String, UniqueSymbol)>,
+                                 used_names: &mut HashSet<String>,
+                                 seen_uniques: &mut HashSet<UniqueSymbol>,
+                                 next_suffix: &mut HashMap<String, usize>,
+                                 base_name: &str,
+                                 unique: UniqueSymbol| {
+                if !seen_uniques.insert(unique) {
+                    return;
+                }
+                let export_name = if used_names.insert(base_name.to_string()) {
+                    base_name.to_string()
+                } else {
+                    let next = next_suffix.entry(base_name.to_string()).or_insert(1);
+                    let mut candidate = format!("{}_{}", base_name, *next);
+                    while !used_names.insert(candidate.clone()) {
+                        *next += 1;
+                        candidate = format!("{}_{}", base_name, *next);
+                    }
+                    *next += 1;
+                    candidate
+                };
+                exports.push((export_name, unique));
+            };
             for &local in scope.locals.as_slice() {
                 if scope.is_expired_arm_local(local) {
                     continue;
@@ -1897,11 +2305,37 @@ impl Hoister {
                     if name.ends_with("#mod") || name.ends_with("#mh") {
                         continue;
                     }
-                    if let Some(existing) = exports.iter_mut().find(|(n, _)| n == name) {
-                        existing.1 = local;
+                    if name.starts_with("__contract_") || name.starts_with("__impl_") {
+                        push_internal(
+                            &mut exports,
+                            &mut used_names,
+                            &mut seen_uniques,
+                            &mut next_suffix,
+                            name,
+                            local,
+                        );
+                    } else if let Some(&idx) = non_internal_idx.get(name) {
+                        exports[idx].1 = local;
+                        seen_uniques.insert(local);
                     } else {
+                        let idx = exports.len();
+                        non_internal_idx.insert(name.clone(), idx);
+                        used_names.insert(name.clone());
+                        seen_uniques.insert(local);
                         exports.push((name.clone(), local));
                     }
+                }
+            }
+            for (cfield, cunique) in &pub_ctx.imported_contracts {
+                if !scope.is_expired_arm_local(*cunique) {
+                    push_internal(
+                        &mut exports,
+                        &mut used_names,
+                        &mut seen_uniques,
+                        &mut next_suffix,
+                        cfield,
+                        *cunique,
+                    );
                 }
             }
             (exports, None)
@@ -1945,6 +2379,30 @@ impl Hoister {
     /// 2. A dispatch closure scope binding `(raised_eff, payload, [cap_record],
     ///    internal_decline)` and hoisting each handler arm with arm-isolated
     ///    pattern shadowing.
+    #[inline(never)]
+    fn hoist_handle_arm(
+        &mut self,
+        arm: HandleArm<Spanned<CST>, SharedSymbol>,
+    ) -> Result<ScopedHandleArm<Spanned<SST>>, Syntax> {
+        let matcher = match arm.kind {
+            HandleArmKind::Effect(eff) => HandleArmMatch::Effect(self.walk(eff)?),
+            HandleArmKind::Raise => HandleArmMatch::Raise,
+            HandleArmKind::Warn => HandleArmMatch::Warn,
+        };
+        self.enter_arm();
+        let pattern = self.walk_match_pattern(arm.pattern);
+        let guard = arm.guard.map(|g| self.walk(g));
+        let arm_body = self.walk(arm.body);
+        self.exit_arm();
+        Ok(ScopedHandleArm {
+            matcher,
+            pattern,
+            guard: guard.transpose()?,
+            body: arm_body?,
+        })
+    }
+
+    #[inline(never)]
     fn handle_expr(
         &mut self,
         body: Spanned<CST>,
@@ -1968,22 +2426,7 @@ impl Hoister {
 
         let mut sst_arms = Vec::with_capacity(arms.len());
         for arm in arms {
-            let matcher = match arm.kind {
-                HandleArmKind::Effect(eff) => HandleArmMatch::Effect(self.walk(eff)?),
-                HandleArmKind::Raise => HandleArmMatch::Raise,
-                HandleArmKind::Warn => HandleArmMatch::Warn,
-            };
-            self.enter_arm();
-            let pattern = self.walk_match_pattern(arm.pattern);
-            let guard = arm.guard.map(|g| self.walk(g));
-            let arm_body = self.walk(arm.body);
-            self.exit_arm();
-            sst_arms.push(ScopedHandleArm {
-                matcher,
-                pattern,
-                guard: guard.transpose()?,
-                body: arm_body?,
-            });
+            sst_arms.push(self.hoist_handle_arm(arm)?);
         }
         let dispatch_scope = self.exit_eager_scope().unwrap();
 
@@ -2252,11 +2695,49 @@ impl Hoister {
         SST::Base(Base::Symbol(self.resolve_symbol(name, span)))
     }
 
-    /// Walks a block, nothing fancy here.
+    /// Walks a block, pre-allocating module-top-level boundary contract checker
+    /// symbols so nested submodules declared earlier in the same module can
+    /// forward them cleanly.
     fn block(&mut self, block: Vec<Spanned<CST>>) -> Result<SST, Syntax> {
-        let mut expressions = vec![];
-        for expression in block {
-            expressions.push(self.walk(expression)?)
+        let is_mod_top_block = self.at_module_top_level();
+        let mut pre_contract_syms: HashMap<usize, (UniqueSymbol, u64)> = HashMap::new();
+        if is_mod_top_block {
+            for (idx, stmt) in block.iter().enumerate() {
+                if let CST::Base(Base::TypeDecl(td)) = &stmt.item {
+                    let info = match &td.body {
+                        TypeDeclBody::Contract {
+                            check_sym,
+                            check_field_name,
+                            ..
+                        } => Some((*check_sym, check_field_name.clone())),
+                        TypeDeclBody::Record {
+                            contract: Some(c), ..
+                        } => Some((c.check_sym, c.check_field_name.clone())),
+                        _ => None,
+                    };
+                    if let Some((check_sym, check_field_name)) = info {
+                        let pre_unique = self.resolve_bind(check_sym, false, true);
+                        let oid = self.alloc_internal_origin_id();
+                        self.sym_internal_origins.insert(pre_unique, oid);
+                        if let Some(ctx) = self.module_pub_stack.last_mut() {
+                            let seq = ctx.next_upcoming_seq;
+                            ctx.next_upcoming_seq += 1;
+                            ctx.upcoming_contracts
+                                .insert(seq, (check_field_name, pre_unique));
+                            ctx.upcoming_contracts_index.insert(pre_unique, seq);
+                            ctx.seen_contract_origins.insert(oid, pre_unique);
+                        }
+                        pre_contract_syms.insert(idx, (pre_unique, oid));
+                    }
+                }
+            }
+        }
+        let mut expressions = Vec::with_capacity(block.len());
+        for (idx, expression) in block.into_iter().enumerate() {
+            self.preallocated_contract_sym = pre_contract_syms.remove(&idx);
+            let res = self.walk(expression);
+            self.preallocated_contract_sym = None;
+            expressions.push(res?);
         }
 
         Ok(SST::Base(Base::Block(expressions)))
@@ -2324,53 +2805,119 @@ impl Hoister {
         }
     }
 
-    fn lambda(
+    /// Iteratively hoists a chain of nested lambdas (`x -> y -> ... -> body` or
+    /// `-> -> ... -> body`) in O(1) native stack frames (`R19-A-H1`).
+    #[inline(never)]
+    fn lambda_chain(
         &mut self,
-        pattern: Spanned<Pattern<SharedSymbol>>,
-        expression: Spanned<CST>,
-    ) -> Result<SST, Syntax> {
-        let is_top_wrapper = self.scopes.len() == 1
-            && self.has_synthetic_outer_lambda
-            && self.is_synthetic_wrapper_pattern(&pattern.item);
-        self.enter_scope();
-        if is_top_wrapper {
-            let depth = self.scopes.len();
-            self.module_pub_stack.push(ModulePubContext {
-                scope_depth: depth,
-                ..ModulePubContext::default()
-            });
-        }
-        let arg = self.walk_pattern(pattern, false, true, false)?;
-        if is_top_wrapper && !self.external_shapes.is_empty() {
-            self.bind_external_wrapper_shapes(&arg.item);
-        }
-        let walk_res = self.walk(expression);
-        let pub_ctx = if is_top_wrapper {
-            self.module_pub_stack.pop()
-        } else {
-            None
-        };
-        let scope = self.exit_scope().unwrap();
-        let body = Box::new(walk_res?);
-        if let Some(ctx) = pub_ctx {
-            if ctx.has_pub {
-                self.validate_module_pub_entries(&scope, &ctx)?;
-                self.wrapper_root_has_pub = true;
-                for (local, exported) in ctx.pub_entries {
-                    if !exported.item.ends_with("#mh") {
-                        self.wrapper_root_pub_locals.insert(local.item.clone());
-                        self.wrapper_root_pub_entries.push((local, exported));
+        first_pat: Spanned<Pattern<SharedSymbol>>,
+        first_body: Spanned<CST>,
+        first_span: Span,
+    ) -> Result<Spanned<SST>, Syntax> {
+        let mut frames: Vec<(Spanned<Pattern<UniqueSymbol>>, bool, Span)> = Vec::new();
+        let mut cur_pat = first_pat;
+        let mut cur_body = first_body;
+        let mut cur_span = first_span;
+
+        loop {
+            let is_top_wrapper = self.scopes.len() == 1
+                && self.has_synthetic_outer_lambda
+                && self.is_synthetic_wrapper_pattern(&cur_pat.item);
+            self.enter_scope();
+            if is_top_wrapper {
+                let depth = self.scopes.len();
+                self.module_pub_stack.push(ModulePubContext {
+                    scope_depth: depth,
+                    ..ModulePubContext::default()
+                });
+            }
+            let arg = match self.walk_pattern(cur_pat, false, true, false) {
+                Ok(a) => a,
+                Err(err) => {
+                    if is_top_wrapper {
+                        self.module_pub_stack.pop();
                     }
+                    self.exit_scope();
+                    for (_, was_top, _) in frames.into_iter().rev() {
+                        if was_top {
+                            self.module_pub_stack.pop();
+                        }
+                        self.exit_scope();
+                    }
+                    return Err(err);
                 }
+            };
+            if is_top_wrapper && !self.external_shapes.is_empty() {
+                self.bind_external_wrapper_shapes(&arg.item);
+            }
+            frames.push((arg, is_top_wrapper, cur_span));
+
+            if matches!(cur_body.item, CST::Lambda(_)) {
+                if self.hoist_depth + frames.len() >= MAX_HOIST_DEPTH {
+                    for (_, was_top, _) in frames.into_iter().rev() {
+                        if was_top {
+                            self.module_pub_stack.pop();
+                        }
+                        self.exit_scope();
+                    }
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded during scope analysis",
+                            MAX_HOIST_DEPTH
+                        ),
+                        &cur_body.span,
+                    ));
+                }
+                cur_span = cur_body.span;
+                match cur_body.item.into_parts() {
+                    crate::construct::tree::CstParts::Lambda(Lambda { arg, body }) => {
+                        cur_pat = arg;
+                        cur_body = *body;
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                break;
             }
         }
 
-        Ok(SST::ScopedLambda(Box::new(ScopedLambda {
-            arg,
-            extra_args: Vec::new(),
-            body,
-            scope,
-        })))
+        let walk_res = self.walk(cur_body);
+        let mut acc_res: Result<Spanned<SST>, Syntax> = walk_res;
+        for (arg, is_top_wrapper, lam_span) in frames.into_iter().rev() {
+            let pub_ctx = if is_top_wrapper {
+                self.module_pub_stack.pop()
+            } else {
+                None
+            };
+            let scope = self.exit_scope().unwrap();
+            if let Ok(body_node) = acc_res {
+                if let Some(ctx) = pub_ctx {
+                    if ctx.has_pub {
+                        if let Err(err) = self.validate_module_pub_entries(&scope, &ctx) {
+                            acc_res = Err(err);
+                            continue;
+                        }
+                        self.wrapper_root_has_pub = true;
+                        for (local, exported) in ctx.pub_entries {
+                            if !exported.item.ends_with("#mh") {
+                                self.wrapper_root_pub_locals.insert(local.item.clone());
+                                self.wrapper_root_pub_entries.push((local, exported));
+                            }
+                        }
+                    }
+                }
+                acc_res = Ok(Spanned::new(
+                    SST::ScopedLambda(Box::new(ScopedLambda {
+                        arg,
+                        extra_args: Vec::new(),
+                        body: Box::new(body_node),
+                        scope,
+                    })),
+                    lam_span,
+                ));
+            }
+        }
+        acc_res
     }
 
     /// Walks a function call.

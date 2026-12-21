@@ -287,9 +287,21 @@ struct LtmScore {
     decl_len: usize,
     lit_prefix: usize,
     still_lit: bool,
-    /// `true` once probing hits a procedural barrier (`::`, `:::`, lazy quant,
-    /// `||`, or a backtracking sub-construct) so outer `Seq` probing stops here.
+    /// `true` once probing hits a true procedural barrier (`::`, `:::`, lazy
+    /// quant, `||`, `&&`, `~` goal, unset backref) where declarative prefix
+    /// probing must stop without probing following atoms.
     terminated: bool,
+    /// `true` once probing hits a local alternation cut (`::`) that aborts
+    /// sibling alternatives of the innermost enclosing alternation (`|` / `||` / `<*>`).
+    cut_alt: bool,
+    /// `true` once probing hits a rule-wide cut (`:::`) that aborts backtracking
+    /// within the enclosing rule (stopping at subrule boundaries).
+    cut_rule: bool,
+    /// `true` when probing encountered purely declarative multi-match ambiguity
+    /// (`AltLongest` / `ProtoDispatch` with >1 matching branches, `Quant` with
+    /// multiple valid lengths, or unequal-end `ConjLongest`) where sequential
+    /// continuation cannot assume a single unique endpoint.
+    ambiguous: bool,
 }
 
 impl LtmScore {
@@ -299,7 +311,20 @@ impl LtmScore {
             lit_prefix: 0,
             still_lit: true,
             terminated: false,
+            cut_alt: false,
+            cut_rule: false,
+            ambiguous: false,
         }
+    }
+
+    #[inline]
+    pub(super) fn has_cut(self) -> bool {
+        self.cut_alt || self.cut_rule
+    }
+
+    #[inline]
+    fn stops_seq(self) -> bool {
+        self.terminated || self.ambiguous
     }
 
     fn key(self) -> (usize, usize) {
@@ -645,14 +670,31 @@ impl<'a> Matcher<'a> {
         (s, e)
     }
 
-    /// Collects all `<current_rule>:sym<...>` candidate rule names in the grammar.
-    pub(super) fn proto_candidates(&self) -> Vec<String> {
+    /// Collects all `<current_rule>:sym<...>` candidate rule names in the grammar
+    /// using a bounded `BTreeMap::range` scan with step and allocation metering.
+    pub(super) fn proto_candidates(&mut self) -> Result<Vec<&'a str>, RegexRuntimeError> {
         let prefix = format!("{}:sym<", self.current_rule);
-        self.grammar
-            .keys()
-            .filter(|k| k.starts_with(&prefix) && k.ends_with('>'))
-            .cloned()
-            .collect()
+        let mut out: Vec<&'a str> = Vec::new();
+        for (scanned, (k, _)) in self
+            .grammar
+            .range::<str, _>((
+                core::ops::Bound::Included(prefix.as_str()),
+                core::ops::Bound::Unbounded,
+            ))
+            .enumerate()
+        {
+            if scanned & 63 == 0 {
+                self.tick()?;
+            }
+            if !k.starts_with(prefix.as_str()) {
+                break;
+            }
+            if k.ends_with('>') {
+                self.charge_alloc(core::mem::size_of::<&str>())?;
+                out.push(k.as_str());
+            }
+        }
+        Ok(out)
     }
 
     #[inline]

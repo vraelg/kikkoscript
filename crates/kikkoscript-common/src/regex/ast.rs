@@ -489,12 +489,25 @@ pub enum RxNode {
     /// Raku S05 sequential conjunction (`&&`): evaluates branches strictly left
     /// to right, requiring every branch to match the exact same `[pos..end]` span
     /// (rightmost branch varies fastest during backtracking).
-    ConjOrdered(Vec<RxNode>),
+    ConjOrdered {
+        branches: Vec<RxNode>,
+        /// Precomputed at compile time (`pure_span_preds[i]` is `true` when
+        /// `branches[i]` cannot emit captures, traces, goals, subrules, or cuts)
+        /// so `match_conj_exact` never walks ASTs at runtime.
+        pure_span_preds: Vec<bool>,
+    },
     /// Raku S05 declarative / LTM conjunction (`&`): participates in outer LTM
     /// declarative prefix scoring and requires every branch to match the exact
     /// same `[pos..end]` span, selecting the tightest declarative driver and
     /// preserving left-to-right capture order.
-    ConjLongest(Vec<RxNode>),
+    ConjLongest {
+        branches: Vec<RxNode>,
+        /// Precomputed per-branch span-predicate purity flags.
+        pure_span_preds: Vec<bool>,
+        /// Precomputed fallback driver index (first greedy branch, or `0` if
+        /// none) used when all declarative prefixes are terminated.
+        fallback_driver_idx: usize,
+    },
     /// Raku S05 goal matching (`open ~ goal inner`): matches `open`, then
     /// `inner`, then `goal` (inserting `<ws>` around `inner` when `:sigspace`
     /// whitespace is present). When `open` and `inner` match but `goal` cannot
@@ -567,8 +580,8 @@ pub(super) fn max_backref_index(node: &RxNode) -> Option<usize> {
         RxNode::Seq(xs)
         | RxNode::AltOrdered(xs)
         | RxNode::AltLongest(xs)
-        | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => xs.iter().filter_map(max_backref_index).max(),
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => xs.iter().filter_map(max_backref_index).max(),
         RxNode::Goal {
             open, goal, inner, ..
         } => [open, goal, inner]
@@ -598,8 +611,8 @@ pub(super) fn node_contains_proto_dispatch(node: &RxNode) -> bool {
         RxNode::Seq(xs)
         | RxNode::AltOrdered(xs)
         | RxNode::AltLongest(xs)
-        | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => xs.iter().any(node_contains_proto_dispatch),
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => xs.iter().any(node_contains_proto_dispatch),
         RxNode::Goal {
             open, goal, inner, ..
         } => {
@@ -667,7 +680,7 @@ pub(super) fn node_has_internal_backtracking(node: &RxNode, flags: RegexFlags) -
                 true
             }
         }
-        RxNode::ConjOrdered(branches) | RxNode::ConjLongest(branches) => {
+        RxNode::ConjOrdered { branches, .. } | RxNode::ConjLongest { branches, .. } => {
             if flags.ratchet {
                 branches
                     .iter()
@@ -700,31 +713,117 @@ pub(super) fn node_has_internal_backtracking(node: &RxNode, flags: RegexFlags) -
     }
 }
 
-pub(super) fn node_is_non_greedy_driver(node: &RxNode) -> bool {
+/// Single linear bottom-up pass precomputing `pure_span_preds` and
+/// `fallback_driver_idx` on every `ConjOrdered` and `ConjLongest` node so
+/// runtime matching never walks ASTs to inspect branch purity or greediness.
+///
+/// Returns `(is_pure_conj_span_pred, is_non_greedy_driver)` for `node`.
+pub(super) fn annotate_conj_metadata(node: &mut RxNode) -> (bool, bool) {
     match node {
-        RxNode::AltOrdered(_) => true,
-        RxNode::Quant {
-            mode, body, sep, ..
-        } => {
-            *mode == QuantMode::Lazy
-                || node_is_non_greedy_driver(body)
-                || sep.as_deref().is_some_and(node_is_non_greedy_driver)
+        RxNode::Empty
+        | RxNode::Literal(_)
+        | RxNode::ParamRef(_)
+        | RxNode::ParamEq { .. }
+        | RxNode::Backref(_)
+        | RxNode::AnyChar
+        | RxNode::LogicalNewline
+        | RxNode::NotNewline
+        | RxNode::CharBuiltin(_)
+        | RxNode::NegBuiltin(_)
+        | RxNode::Class(_)
+        | RxNode::CompositeClass(_)
+        | RxNode::Anchor(_)
+        | RxNode::SigSpace => (true, false),
+        RxNode::Commit
+        | RxNode::CommitRule
+        | RxNode::CaptureStart
+        | RxNode::CaptureEnd
+        | RxNode::Subrule { .. }
+        | RxNode::Builtin(_)
+        | RxNode::ProtoDispatch => (false, false),
+        RxNode::WithFlags { body, .. } => annotate_conj_metadata(body),
+        RxNode::PosCapture(_, inner) | RxNode::NamedCapture(_, inner) => {
+            let (_, ng) = annotate_conj_metadata(inner);
+            (false, ng)
+        }
+        RxNode::Lookahead { body, .. } | RxNode::Lookbehind { body, .. } => {
+            let _ = annotate_conj_metadata(body);
+            (false, false)
         }
         RxNode::Goal {
             open, goal, inner, ..
         } => {
-            node_is_non_greedy_driver(open)
-                || node_is_non_greedy_driver(inner)
-                || node_is_non_greedy_driver(goal)
+            let (_, ng_o) = annotate_conj_metadata(open);
+            let (_, ng_i) = annotate_conj_metadata(inner);
+            let (_, ng_g) = annotate_conj_metadata(goal);
+            (false, ng_o || ng_i || ng_g)
         }
-        RxNode::PosCapture(_, inner)
-        | RxNode::NamedCapture(_, inner)
-        | RxNode::WithFlags { body: inner, .. } => node_is_non_greedy_driver(inner),
-        RxNode::Seq(xs)
-        | RxNode::AltLongest(xs)
-        | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => xs.iter().any(node_is_non_greedy_driver),
-        _ => false,
+        RxNode::Quant {
+            body, sep, mode, ..
+        } => {
+            let (p_b, ng_b) = annotate_conj_metadata(body);
+            let (p_s, ng_s) = match sep.as_deref_mut() {
+                Some(s) => annotate_conj_metadata(s),
+                None => (true, false),
+            };
+            (p_b && p_s, *mode == QuantMode::Lazy || ng_b || ng_s)
+        }
+        RxNode::Seq(xs) | RxNode::AltLongest(xs) => {
+            let mut all_pure = true;
+            let mut any_ng = false;
+            for x in xs {
+                let (p, ng) = annotate_conj_metadata(x);
+                all_pure &= p;
+                any_ng |= ng;
+            }
+            (all_pure, any_ng)
+        }
+        RxNode::AltOrdered(xs) => {
+            let mut all_pure = true;
+            for x in xs {
+                let (p, _) = annotate_conj_metadata(x);
+                all_pure &= p;
+            }
+            (all_pure, true)
+        }
+        RxNode::ConjOrdered {
+            branches,
+            pure_span_preds,
+        } => {
+            pure_span_preds.clear();
+            pure_span_preds.reserve(branches.len());
+            let mut all_pure = true;
+            let mut any_ng = false;
+            for b in branches {
+                let (p, ng) = annotate_conj_metadata(b);
+                pure_span_preds.push(p);
+                all_pure &= p;
+                any_ng |= ng;
+            }
+            (all_pure, any_ng)
+        }
+        RxNode::ConjLongest {
+            branches,
+            pure_span_preds,
+            fallback_driver_idx,
+        } => {
+            pure_span_preds.clear();
+            pure_span_preds.reserve(branches.len());
+            let mut all_pure = true;
+            let mut any_ng = false;
+            let mut fallback = None;
+            for (i, b) in branches.iter_mut().enumerate() {
+                let (p, ng) = annotate_conj_metadata(b);
+                pure_span_preds.push(p);
+                all_pure &= p;
+                any_ng |= ng;
+                if !ng && fallback.is_none() {
+                    fallback = Some(i);
+                }
+            }
+            *fallback_driver_idx = fallback.unwrap_or(0);
+            (all_pure, any_ng)
+        }
     }
 }
 
@@ -1105,7 +1204,9 @@ fn extract_node_schema(
             }
             inner_acc
         }
-        RxNode::Seq(xs) | RxNode::ConjOrdered(xs) | RxNode::ConjLongest(xs) => {
+        RxNode::Seq(xs)
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
             let mut acc = SchemaAcc::default();
             for x in xs {
                 acc.merge_seq(extract_node_schema(x, grammar_rules));

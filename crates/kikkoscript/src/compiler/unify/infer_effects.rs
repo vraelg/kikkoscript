@@ -14,6 +14,14 @@ use crate::{
 
 use super::Unifier;
 
+struct HandleArmSetup {
+    arm_skolems: HashSet<u64>,
+    entered_skolem_level: bool,
+    saved: Vec<(UniqueSymbol, Option<Scheme>)>,
+    saved_cap_schemes: Option<(UniqueSymbol, Option<Arc<super::ModuleExports>>)>,
+    arm_non_handle_tys: Vec<Ty>,
+}
+
 impl Unifier {
     pub(super) fn infer_match_with_expected(
         &mut self,
@@ -64,47 +72,49 @@ impl Unifier {
             let mut bound = Vec::new();
             self.bind_pattern(&arm.pattern, &scrut_ty, &mut bound, true)?;
             for (sym, ty) in bound {
-                self.scopes.env.insert(sym, Scheme::mono(ty));
+                let boxed = self.box_mono_ty(ty);
+                self.scopes.env.insert(sym, Scheme::mono(boxed));
             }
-            let arm_res: Result<(), Syntax> = self.with_decl_scope(|u| {
-                let mut narrowed = Vec::new();
-                if let Some(guard) = &arm.guard {
-                    let g_ty = u.infer(guard, eff)?;
-                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                    narrowed = u.apply_guard_narrowing_for_arm(guard)?;
-                }
-                let body_res = (|| -> Result<(), Syntax> {
-                    if let Some(exp) = expected {
-                        u.check_expr(&arm.body, exp, eff)
-                    } else {
-                        let body_ty = u.infer(&arm.body, eff)?;
-                        let joined = match result_ty.take() {
-                            Some(prev) => u.join_effect_types(&prev, &body_ty, &arm.body.span)?,
-                            None => body_ty,
-                        };
-                        result_ty = Some(joined);
-                        Ok(())
+            let arm_res: Result<Ty, Syntax> = self.with_decl_scope_and_effects_ty(
+                eff,
+                &arm.body.span,
+                |u| {
+                    let mut narrowed = Vec::new();
+                    if let Some(guard) = &arm.guard {
+                        let g_ty = u.infer(guard, eff)?;
+                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                        narrowed = u.apply_guard_narrowing_for_arm(guard)?;
                     }
-                })();
-                for (sym, old) in narrowed.into_iter().rev() {
-                    u.scopes.env.insert(sym, old);
-                }
-                body_res
-            });
-            arm_res?;
+                    let body_res = match expected {
+                        Some(exp) => u.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                        None => u.infer(&arm.body, eff),
+                    };
+                    for (sym, old) in narrowed.into_iter().rev() {
+                        u.scopes.env.insert(sym, old);
+                    }
+                    body_res
+                },
+            );
+            let body_ty = arm_res?;
+            if expected.is_none() {
+                let joined = match result_ty.take() {
+                    Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
+                    None => body_ty,
+                };
+                result_ty = Some(joined);
+            }
         }
 
-        let resolved_scrut = self.resolve_ty_for_exhaust(&scrut_ty);
-        let sv_ctors = self.struct_variant_ctor_names();
-        let rec_qnames = self.nominal_record_qnames();
-        exhaust::check_match(
-            arms,
-            &resolved_scrut,
-            span,
-            &sv_ctors,
-            &rec_qnames,
-            &mut |name, args| self.resolve_adt_ctors_for_exhaust(name, args),
-        )?;
+        let arm_pats: Vec<&Pattern<UniqueSymbol>> = arms.iter().map(|a| &a.pattern.item).collect();
+        let resolved_scrut = self.prune_ty_for_exhaust_patterns(&scrut_ty, &arm_pats, span)?;
+        let mut lookup = self.exhaust_lookup();
+        exhaust::check_match(arms, &resolved_scrut, span, &mut lookup)?;
+        if lookup.budget_hit {
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit during pattern exhaustiveness checking",
+                span,
+            ));
+        }
 
         Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
     }
@@ -123,25 +133,36 @@ impl Unifier {
         expected: Option<&Ty>,
         eff: &EffectRow,
     ) -> Result<Ty, Syntax> {
-        let mut body_ty = self.with_decl_scope(|u| match expected {
-            Some(exp) => {
-                u.check_expr(&sr.body, exp, eff)?;
-                Ok(exp.clone())
-            }
-            None => u.infer(&sr.body, eff),
-        })?;
+        let mut body_ty = self.with_decl_scope_and_effects_ty(
+            eff,
+            &sr.body.span,
+            |u| match expected {
+                Some(exp) => {
+                    u.check_expr(&sr.body, exp, eff)?;
+                    Ok(exp.clone())
+                }
+                None => u.infer(&sr.body, eff),
+            },
+        )?;
         for arm in &sr.arms {
             let arg_ty = self.fresh_ty_var(VarKind::Any);
             let mut bound = Vec::new();
             self.bind_pattern(&arm.pattern, &arg_ty, &mut bound, true)?;
             let mut saved = Vec::with_capacity(bound.len());
             for (sym, ty) in bound {
-                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
+                let boxed = self.box_mono_ty(ty);
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
             }
-            let arm_res = self.with_decl_scope(|u| match expected {
-                Some(exp) => u.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
-                None => u.infer(&arm.body, eff),
-            });
+            let arm_res = self.with_decl_scope_and_effects_ty_extra(
+                eff,
+                &[&arg_ty],
+                &[],
+                &arm.body.span,
+                |u| match expected {
+                    Some(exp) => u.check_expr(&arm.body, exp, eff).map(|()| exp.clone()),
+                    None => u.infer(&arm.body, eff),
+                },
+            );
             for (sym, prev) in saved {
                 match prev {
                     Some(old) => {
@@ -216,6 +237,7 @@ impl Unifier {
         vec![make_broad()]
     }
 
+    #[inline(never)]
     pub(super) fn infer_handle_with_expected(
         &mut self,
         sh: &ScopedHandle<Spanned<SST>>,
@@ -224,20 +246,175 @@ impl Unifier {
         span: &Span,
     ) -> Result<Ty, Syntax> {
         let body_eff = self.fresh_effect_row();
-        let handle_ret = self.with_decl_scope(|u| match expected {
-            Some(exp) => {
-                u.check_expr(&sh.body, exp, &body_eff)?;
-                Ok(exp.clone())
-            }
-            None => u.infer(&sh.body, &body_eff),
-        })?;
+        let handle_ret = self.with_decl_scope_and_effects_ty(
+            &body_eff,
+            &sh.body.span,
+            |u| match expected {
+                Some(exp) => {
+                    u.check_expr(&sh.body, exp, &body_eff)?;
+                    Ok(exp.clone())
+                }
+                None => u.infer(&sh.body, &body_eff),
+            },
+        )?;
+        self.infer_handle_arms_and_discharge(sh, handle_ret, body_eff, expected, outer_eff, span)
+    }
+
+    #[inline(never)]
+    fn infer_handle_arms_and_discharge(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        handle_ret: Ty,
+        body_eff: EffectRow,
+        expected: Option<&Ty>,
+        outer_eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        // Box `handle_ret` once before cloning it across the 8 `cap` record /
+        // scheme slots per arm so nested `handle ... with cap do` chains stay
+        // linear in arena size instead of blowing up as `8^N`.
+        let handle_ret = self.box_mono_ty(handle_ret);
 
         let mut discharged: BTreeSet<EffectTag> = BTreeSet::new();
 
         for arm in &sh.arms {
-            let mut arm_skolems: HashSet<u64> = HashSet::new();
-            let mut entered_skolem_level = false;
-            let (resume_arg_ty, decline_eff, bound) = match &arm.matcher {
+            self.infer_single_handle_arm(
+                sh,
+                arm,
+                &handle_ret,
+                &body_eff,
+                expected,
+                outer_eff,
+                &mut discharged,
+            )?;
+        }
+
+        // Discharge all fully handled effects from `body_eff` and forward any
+        // remaining effects into `outer_eff`:
+        //   body_eff ~ <discharged... | outer_eff>
+        let mut expected_body_eff = outer_eff.clone();
+        for tag in discharged.into_iter().rev() {
+            expected_body_eff = EffectRow::Extend {
+                tag,
+                tail: Box::new(expected_body_eff),
+            };
+        }
+        self.unify_effect_row(&body_eff, &expected_body_eff, span)?;
+
+        Ok(handle_ret)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn infer_single_handle_arm(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        arm: &crate::construct::tree::ScopedHandleArm<Spanned<SST>>,
+        handle_ret: &Ty,
+        body_eff: &EffectRow,
+        expected: Option<&Ty>,
+        outer_eff: &EffectRow,
+        discharged: &mut BTreeSet<EffectTag>,
+    ) -> Result<(), Syntax> {
+        let mut setup = self.setup_handle_arm(sh, arm, handle_ret, outer_eff, discharged)?;
+        let arm_non_handle_refs: Vec<&Ty> = setup.arm_non_handle_tys.iter().collect();
+        let arm_res = self.with_decl_scope_and_effects_ty_extra(
+            outer_eff,
+            &arm_non_handle_refs,
+            &[body_eff],
+            &arm.body.span,
+            |u| -> Result<Ty, Syntax> {
+                let mut narrowed = Vec::new();
+                if let Some(guard) = &arm.guard {
+                    let g_ty = u.infer(guard, outer_eff)?;
+                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
+                    narrowed = u.apply_guard_narrowing_for_arm(guard)?;
+                }
+                let res = match expected {
+                    Some(exp) => u.check_expr(&arm.body, exp, outer_eff).map(|()| exp.clone()),
+                    None => u.infer(&arm.body, outer_eff),
+                };
+                for (sym, old) in narrowed.into_iter().rev() {
+                    u.scopes.env.insert(sym, old);
+                }
+                res
+            },
+        );
+        self.finish_handle_arm(&mut setup, arm, handle_ret, expected, arm_res)
+    }
+
+    #[inline(never)]
+    fn finish_handle_arm(
+        &mut self,
+        setup: &mut HandleArmSetup,
+        arm: &crate::construct::tree::ScopedHandleArm<Spanned<SST>>,
+        handle_ret: &Ty,
+        expected: Option<&Ty>,
+        arm_res: Result<Ty, Syntax>,
+    ) -> Result<(), Syntax> {
+        let arm_skolems = core::mem::take(&mut setup.arm_skolems);
+        let entered_skolem_level = setup.entered_skolem_level;
+        let saved = core::mem::take(&mut setup.saved);
+        let saved_cap_schemes = setup.saved_cap_schemes.take();
+        if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
+            match prev_schemes {
+                Some(old) => {
+                    self.scopes.modules.insert(cap_sym, old);
+                }
+                None => {
+                    self.scopes.modules.remove(&cap_sym);
+                }
+            }
+        }
+        for (sym, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.scopes.env.insert(sym, old);
+                }
+                None => {
+                    self.scopes.env.remove(&sym);
+                }
+            }
+        }
+        let unify_arm_res = match arm_res {
+            Ok(arm_ty) => {
+                if expected.is_none() {
+                    self.unify(handle_ret, &arm_ty, &arm.body.span)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if entered_skolem_level {
+            self.arena.level -= 1;
+        }
+        unify_arm_res?;
+        if let Some(escaped) = self.find_escaped_skolem(handle_ret, &arm_skolems) {
+            return Err(Syntax::error(
+                &format!(
+                    "Rigid polymorphic type variable `{}` cannot escape its `handle` arm into the handler return type",
+                    escaped
+                ),
+                &arm.body.span,
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn setup_handle_arm(
+        &mut self,
+        sh: &ScopedHandle<Spanned<SST>>,
+        arm: &crate::construct::tree::ScopedHandleArm<Spanned<SST>>,
+        handle_ret: &Ty,
+        outer_eff: &EffectRow,
+        discharged: &mut BTreeSet<EffectTag>,
+    ) -> Result<Box<HandleArmSetup>, Syntax> {
+        let mut arm_skolems: HashSet<u64> = HashSet::new();
+        let mut entered_skolem_level = false;
+        let (resume_arg_ty, decline_eff, bound) = match &arm.matcher {
                 HandleArmMatch::Effect(eff_expr) => {
                     let raw_handle_ty = self.infer(eff_expr, outer_eff)?;
                     // Soundness: look up polymorphic effect schemes by generative
@@ -377,10 +554,13 @@ impl Unifier {
 
             let mut saved = Vec::with_capacity(bound.len() + 1);
             for (sym, ty) in bound {
-                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(ty))));
+                let boxed = self.box_mono_ty(ty);
+                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
             }
 
-            let mut saved_cap_schemes: Option<(UniqueSymbol, Option<super::ModuleExports>)> = None;
+            let mut saved_cap_schemes: Option<(UniqueSymbol, Option<Arc<super::ModuleExports>>)> =
+                None;
+            let mut arm_non_handle_tys: Vec<Ty> = vec![resume_arg_ty.clone()];
             if let Some(cap_sym) = sh.cap_sym {
                 let mut cap_fields = BTreeMap::new();
                 let mut cap_schemes = HashMap::new();
@@ -401,6 +581,10 @@ impl Unifier {
                     },
                 );
                 let restart_arg_ty = self.fresh_ty_var(VarKind::Any);
+                if let Ty::Var(id) = restart_arg_ty {
+                    self.effects.escape_sink_ty_vars.insert(id, ());
+                }
+                arm_non_handle_tys.push(restart_arg_ty.clone());
                 cap_fields.insert(
                     "restart".to_string(),
                     Ty::Function {
@@ -417,6 +601,7 @@ impl Unifier {
                     Ty::Var(id) => id,
                     _ => unreachable!(),
                 };
+                self.effects.escape_sink_ty_vars.insert(poly_restart_arg_id, ());
                 let poly_restart_eff_id = self.fresh_effect_row_var();
                 cap_schemes.insert(
                     "restart".to_string(),
@@ -427,6 +612,8 @@ impl Unifier {
                         lacks_rows: Vec::new(),
                         record_constraints: Vec::new(),
                         trait_bounds: Vec::new(),
+                        escape_sink_ty_vars: vec![poly_restart_arg_id],
+                        escape_sink_row_vars: Vec::new(),
                         ty: Ty::Function {
                             arg: Box::new(Ty::Keyword),
                             ret: Box::new(Ty::Function {
@@ -442,12 +629,16 @@ impl Unifier {
                 cap_fields.insert(
                     "resume".to_string(),
                     Ty::Function {
-                        arg: Box::new(resume_arg_ty),
+                        arg: Box::new(resume_arg_ty.clone()),
                         ret: Box::new(handle_ret.clone()),
                         effect: self.fresh_effect_row(),
                     },
                 );
                 let try_restart_arg_ty = self.fresh_ty_var(VarKind::Any);
+                if let Ty::Var(id) = try_restart_arg_ty {
+                    self.effects.escape_sink_ty_vars.insert(id, ());
+                }
+                arm_non_handle_tys.push(try_restart_arg_ty.clone());
                 cap_fields.insert(
                     "try-restart".to_string(),
                     Ty::Function {
@@ -468,6 +659,7 @@ impl Unifier {
                     Ty::Var(id) => id,
                     _ => unreachable!(),
                 };
+                self.effects.escape_sink_ty_vars.insert(poly_try_arg_id, ());
                 let poly_try_eff1 = self.fresh_effect_row_var();
                 let poly_try_eff2 = self.fresh_effect_row_var();
                 cap_schemes.insert(
@@ -479,6 +671,8 @@ impl Unifier {
                         lacks_rows: Vec::new(),
                         record_constraints: Vec::new(),
                         trait_bounds: Vec::new(),
+                        escape_sink_ty_vars: vec![poly_try_arg_id],
+                        escape_sink_row_vars: Vec::new(),
                         ty: Ty::Function {
                             arg: Box::new(Ty::Keyword),
                             ret: Box::new(Ty::Function {
@@ -494,89 +688,66 @@ impl Unifier {
                         },
                     },
                 );
-                let cap_record = Ty::Record(FieldRow::from_fields(cap_fields, None));
+                let cap_record = self.box_mono_ty(Ty::Record(FieldRow::from_fields(cap_fields, None)));
                 saved.push((cap_sym, self.scopes.env.insert(cap_sym, Scheme::mono(cap_record))));
                 saved_cap_schemes = Some((
                     cap_sym,
                     self.scopes.modules.insert(
                         cap_sym,
-                        super::ModuleExports {
+                        Arc::new(super::ModuleExports {
                             schemes: cap_schemes,
                             ..super::ModuleExports::default()
-                        },
+                        }),
                     ),
                 ));
             }
 
-            let arm_res = self.with_decl_scope(|u| -> Result<(), Syntax> {
-                let mut narrowed = Vec::new();
-                if let Some(guard) = &arm.guard {
-                    let g_ty = u.infer(guard, outer_eff)?;
-                    u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                    narrowed = u.apply_guard_narrowing_for_arm(guard)?;
-                }
-                let res = match expected {
-                    Some(exp) => u.check_expr(&arm.body, exp, outer_eff),
-                    None => {
-                        let arm_ty = u.infer(&arm.body, outer_eff)?;
-                        u.unify(&handle_ret, &arm_ty, &arm.body.span)
-                    }
-                };
-                for (sym, old) in narrowed.into_iter().rev() {
-                    u.scopes.env.insert(sym, old);
-                }
-                res
-            });
+        Ok(Box::new(HandleArmSetup {
+            arm_skolems,
+            entered_skolem_level,
+            saved,
+            saved_cap_schemes,
+            arm_non_handle_tys,
+        }))
+    }
 
-            if let Some((cap_sym, prev_schemes)) = saved_cap_schemes {
-                match prev_schemes {
-                    Some(old) => {
-                        self.scopes.modules.insert(cap_sym, old);
-                    }
-                    None => {
-                        self.scopes.modules.remove(&cap_sym);
-                    }
-                }
-            }
+    fn check_subtype_speculative(&mut self, actual: &Ty, expected: &Ty, span: &Span) -> bool {
+        let mark = self.begin_trail();
+        let ok = self.check_subtype(actual, expected, span).is_ok();
+        self.rollback_trail(mark);
+        ok
+    }
 
-            for (sym, prev) in saved.into_iter().rev() {
-                match prev {
-                    Some(old) => {
-                        self.scopes.env.insert(sym, old);
-                    }
-                    None => {
-                        self.scopes.env.remove(&sym);
-                    }
-                }
-            }
-            if entered_skolem_level {
-                self.arena.level -= 1;
-            }
-            arm_res?;
-            if let Some(escaped) = self.find_escaped_skolem(&handle_ret, &arm_skolems) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Rigid polymorphic type variable `{}` cannot escape its `handle` arm into the handler return type",
-                        escaped
-                    ),
-                    &arm.body.span,
-                ));
-            }
+    /// Returns `true` if matching exact literal singleton `ex` against `ty`
+    /// would pierce a sealed opaque alias/contract whose runtime representation
+    /// overlaps `ex` (including undistributed unions inside intersections such
+    /// as `(Secret | Int) & not "x"`).
+    fn lit_pierces_sealed_opaque(
+        &mut self,
+        ty: &Ty,
+        ex: &Ty,
+        span: &Span,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return true;
         }
-
-        // Discharge all fully handled effects from `body_eff` and forward any
-        // remaining effects into `outer_eff`:
-        //   body_eff ~ <discharged... | outer_eff>
-        let mut expected_body_eff = outer_eff.clone();
-        for tag in discharged.into_iter().rev() {
-            expected_body_eff = EffectRow::Extend {
-                tag,
-                tail: Box::new(expected_body_eff),
-            };
+        match self.prune_ty(ty) {
+            Ty::Union(ms) => ms
+                .iter()
+                .any(|m| self.lit_pierces_sealed_opaque(m, ex, span, depth + 1)),
+            Ty::Intersection(ms) => {
+                self.ty_exact_lit_outcome(ty, ex).0
+                    && ms.iter().any(|m| {
+                        !matches!(self.prune_ty(m), Ty::Neg(_))
+                            && self.lit_pierces_sealed_opaque(m, ex, span, depth + 1)
+                    })
+            }
+            Ty::Named(_, _) => {
+                self.ty_exact_lit_outcome(ty, ex).0 && !self.check_subtype_speculative(ex, ty, span)
+            }
+            _ => false,
         }
-        self.unify_effect_row(&body_eff, &expected_body_eff, span)?;
-
-        Ok(handle_ret)
     }
 
     pub(super) fn bind_pattern(
@@ -626,8 +797,8 @@ impl Unifier {
                     Lit::Unit => Some(Ty::Unit),
                     Lit::Integer(n) => Some(Ty::singleton_int(*n)),
                     Lit::Boolean(b) => Some(Ty::singleton_bool(*b)),
-                    Lit::String(s) => Some(Ty::singleton_str(s.clone())),
-                    Lit::Keyword(k) => Some(Ty::singleton_keyword(k.clone())),
+                    Lit::String(s) => Some(Ty::singleton_str(s.as_str())),
+                    Lit::Keyword(k) => Some(Ty::singleton_keyword(k.as_str())),
                     _ => None,
                 };
                 if let Some(ex) = exact_ty {
@@ -636,7 +807,9 @@ impl Unifier {
                         Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
                     ) {
                         let res_exp = self.resolve_ty(expected);
-                        if self.ty_exact_lit_outcome(&res_exp, &ex).0 {
+                        if self.check_subtype_speculative(&ex, &res_exp, span)
+                            && !self.lit_pierces_sealed_opaque(&res_exp, &ex, span, 0)
+                        {
                             return Ok(());
                         }
                         return Err(Syntax::error(
@@ -813,7 +986,8 @@ impl Unifier {
                     ));
                     pairs.push((sub, fty));
                 }
-                let rec_ty = self.fresh_record_var(RecordConstraint::from_fields(field_tys));
+                let rec_ty =
+                    self.fresh_record_var_checked(RecordConstraint::from_fields(field_tys), span)?;
                 self.unify(expected, &rec_ty, span)?;
                 for (sub, ty) in pairs {
                     self.bind_pattern(sub, &ty, out, allow_open_label)?;
@@ -941,12 +1115,18 @@ impl Unifier {
                         self.add_contract_condition_effect(eff, &ty_expr.span)?;
                         self.push_param_contract_checks(sym, &checks);
                         if self.scopes.mutable_symbols.contains(&sym) {
-                            let entry = self.scopes.mut_sym_contracts.entry(sym).or_default();
+                            let mut entry = self
+                                .scopes
+                                .mut_sym_contracts
+                                .get(&sym)
+                                .cloned()
+                                .unwrap_or_default();
                             for c in &checks {
                                 if !entry.iter().any(|(n, _)| n == &c.0) {
                                     entry.push(c.clone());
                                 }
                             }
+                            self.scopes.mut_sym_contracts.insert(sym, entry);
                         }
                     }
                 }

@@ -1,36 +1,64 @@
 use crate::{
     common::{
         Span, Spanned,
-        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, Ty, VarKind,
+        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
-        interface::{PortableEffectTail, PortableTypeExpr},
+        interface::{PortableEffectRow, PortableEffectTail, PortableTypeExpr},
         syntax::Syntax,
     },
     construct::{
-        symbol::UniqueSymbol,
+        symbol::{SharedSymbol, UniqueSymbol},
         tree::{Base, HandleArmMatch, Pattern, TypeDecl, TypeDeclBody, TypeEffectTail, TypeExpr, SST},
     },
 };
 
-use super::{AdtDef, ContractKind, DictAccess, TypeDef, Unifier};
+use super::{AdtDef, ContractKind, DictAccess, TyVarState, TypeDef, Unifier};
 
 type InstantiatedRecord = (BTreeMap<String, Ty>, Ty, Ty, Vec<(String, DictAccess)>);
 type ResolvedNamedRecord = (BTreeMap<String, Ty>, bool);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamDelivery {
+    UnconditionalProduct,
+    CoLocatedBranch,
+    None,
+}
+
 impl Unifier {
+    #[inline]
+    pub(super) fn debit_resolve_type_budget(budget: &mut usize, cost: usize, span: &Span) -> Result<(), Syntax> {
+        if cost > *budget {
+            *budget = 0;
+            return Err(Syntax::error(
+                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                span,
+            ));
+        }
+        *budget -= cost;
+        Ok(())
+    }
+
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
     /// sharing lowercase type variables (`a`, `b`) within the current lexical
     /// annotation scope.
     pub(super) fn resolve_type_expr(&mut self, te: &Spanned<TypeExpr>) -> Result<Ty, Syntax> {
-        if self.limits.resolve_type_budget == 0 {
+        self.resolve_type_expr_inner(te, 0)
+    }
+
+    fn resolve_type_expr_inner(
+        &mut self,
+        te: &Spanned<TypeExpr>,
+        depth: usize,
+    ) -> Result<Ty, Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
             return Err(Syntax::error(
-                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                "Type annotation exceeded maximum nesting depth",
                 &te.span,
             ));
         }
-        self.limits.resolve_type_budget -= 1;
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, 1, &te.span)?;
         match &te.item {
             TypeExpr::Unit => Ok(Ty::Unit),
             TypeExpr::Int => Ok(Ty::Int),
@@ -40,9 +68,27 @@ impl Unifier {
             TypeExpr::Never => Ok(Ty::Never),
             TypeExpr::LitBool(b) => Ok(Ty::singleton_bool(*b)),
             TypeExpr::LitInt(n) => Ok(Ty::singleton_int(*n)),
-            TypeExpr::LitString(s) => Ok(Ty::singleton_str(s.clone())),
-            TypeExpr::LitKeyword(k) => Ok(Ty::singleton_keyword(k.clone())),
-            TypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_type_expr(inner)?)),
+            TypeExpr::LitString(s) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(s),
+                    &te.span,
+                )?;
+                Ok(Ty::singleton_str(s.as_str()))
+            }
+            TypeExpr::LitKeyword(k) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(k),
+                    &te.span,
+                )?;
+                Ok(Ty::singleton_keyword(k.as_str()))
+            }
+            TypeExpr::Neg(inner) => {
+                let res = Ty::neg(self.resolve_type_expr_inner(inner, depth + 1)?);
+                self.charge_ty_nodes(&res, &te.span)?;
+                Ok(res)
+            }
             TypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             TypeExpr::Var(sym) => {
                 if let Some(ty) = self
@@ -53,32 +99,63 @@ impl Unifier {
                 {
                     Self::charge_ty_nodes_budget(
                         ty,
+                        &self.arena.ty_vars,
+                        &self.arena.row_vars,
                         &mut self.limits.resolve_type_budget,
                         &te.span,
                     )?;
                     return Ok(ty.clone());
                 }
                 let fresh = self.fresh_ty_var(VarKind::Any);
-                if let Some(scope) = self.scopes.ann_var_scopes.last_mut() {
-                    scope.insert(*sym, fresh.clone());
-                }
+                self.insert_ann_var(*sym, fresh.clone());
                 Ok(fresh)
             }
             TypeExpr::Tuple(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
                 for elem in elems {
-                    out.push(self.resolve_type_expr(elem)?);
+                    out.push(self.resolve_type_expr_inner(elem, depth + 1)?);
                 }
                 Ok(Ty::Tuple(out))
             }
-            TypeExpr::List(inner) => Ok(Ty::List(Box::new(self.resolve_type_expr(inner)?))),
+            TypeExpr::List(inner) => {
+                let mut cur = inner.as_ref();
+                let mut list_count = 1usize;
+                let mut cur_depth = depth + 1;
+                while let TypeExpr::List(next) = &cur.item {
+                    if cur_depth > super::MAX_TY_WALK_DEPTH {
+                        return Err(Syntax::error(
+                            "Type annotation exceeded maximum nesting depth",
+                            &cur.span,
+                        ));
+                    }
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        1,
+                        &cur.span,
+                    )?;
+                    cur = next.as_ref();
+                    list_count += 1;
+                    cur_depth += 1;
+                }
+                let mut ty = self.resolve_type_expr_inner(cur, cur_depth)?;
+                for _ in 0..list_count {
+                    ty = Ty::List(Box::new(ty));
+                }
+                Ok(ty)
+            }
             TypeExpr::Record { fields, open } => {
                 let mut map = BTreeMap::new();
                 for (name, fty) in fields {
-                    map.insert(name.clone(), self.resolve_type_expr(fty)?);
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(name),
+                        &te.span,
+                    )?;
+                    map.insert(name.clone(), self.resolve_type_expr_inner(fty, depth + 1)?);
                 }
                 if *open && !self.limits.resolve_open_record_as_row {
-                    return Ok(self.fresh_record_var(RecordConstraint::from_fields(map)));
+                    return self
+                        .fresh_record_var_checked(RecordConstraint::from_fields(map), &te.span);
                 }
                 let tail = if *open {
                     Some(self.fresh_field_row_var())
@@ -88,14 +165,15 @@ impl Unifier {
                 Ok(Ty::Record(FieldRow::from_fields(map, tail)))
             }
             TypeExpr::Function { arg, ret, effects } => {
-                let arg_ty = self.resolve_type_expr(arg)?;
-                let ret_ty = self.resolve_type_expr(ret)?;
+                let arg_ty = self.resolve_type_expr_inner(arg, depth + 1)?;
+                let ret_ty = self.resolve_type_expr_inner(ret, depth + 1)?;
                 let eff_row = match effects {
                     // Design 3: annotated function arrows `A -> B` with no `can`
                     // clause are strictly pure (`EffectRow::Empty`). Unannotated
                     // functions remain freely inferred and effect-polymorphic.
                     None => EffectRow::Empty,
                     Some(eff_spec) => {
+                        self.debit_effect_tag_names_cost(&eff_spec.tags, &te.span)?;
                         let tags = self.resolve_effect_tag_names(&eff_spec.tags, &te.span)?;
                         let tail = match eff_spec.tail {
                             TypeEffectTail::Closed => None,
@@ -109,9 +187,7 @@ impl Unifier {
                                     Some(existing)
                                 } else {
                                     let fresh = self.fresh_effect_row_var();
-                                    if let Some(scope) = self.scopes.ann_eff_scopes.last_mut() {
-                                        scope.insert(sym, fresh);
-                                    }
+                                    self.insert_ann_eff(sym, fresh);
                                     Some(fresh)
                                 }
                             }
@@ -128,6 +204,11 @@ impl Unifier {
             TypeExpr::Named(name, args)
                 if crate::common::builtin_type_arity(name).is_some() =>
             {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(name),
+                    &te.span,
+                )?;
                 let expected = crate::common::builtin_type_arity(name).unwrap_or(0);
                 if args.len() != expected {
                     return Err(Syntax::error(
@@ -142,162 +223,151 @@ impl Unifier {
                 }
                 let mut resolved = Vec::with_capacity(args.len());
                 for a in args {
-                    resolved.push(self.resolve_type_expr(a)?);
+                    resolved.push(self.resolve_type_expr_inner(a, depth + 1)?);
                 }
                 crate::common::builtin_type_from_name(name, resolved).ok_or_else(|| {
                     Syntax::error(&format!("Unknown built-in type `{}`", name), &te.span)
                 })
             }
             TypeExpr::Named(name, args) => {
-                let def = self.scopes.type_defs.get(name).cloned().ok_or_else(|| {
-                    if name == "True" || name == "False" {
-                        let lower = if name == "True" { "true" } else { "false" };
-                        Syntax::error(
+                enum NamedAction {
+                    Nominal(String),
+                    TransparentAlias { is_contract: bool },
+                }
+                let (qname_cost, action) = {
+                    let Some(def) = self.scopes.type_defs.get(name) else {
+                        return Err(if name == "True" || name == "False" {
+                            let lower = if name == "True" { "true" } else { "false" };
+                            Syntax::error(
+                                &format!(
+                                    "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
+                                    name, lower
+                                ),
+                                &te.span,
+                            )
+                        } else {
+                            Syntax::error(
+                                &format!(
+                                    "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                    name, name, name
+                                ),
+                                &te.span,
+                            )
+                        });
+                    };
+                    let (kind_label, param_count, is_transparent, is_contract) = match def {
+                        TypeDef::Adt(adt) => ("Type", adt.param_count, false, false),
+                        TypeDef::Record(rec) => ("Record", rec.param_count, false, false),
+                        TypeDef::Alias {
+                            param_count,
+                            is_opaque,
+                            ..
+                        } => ("Type alias", *param_count, !*is_opaque, false),
+                        TypeDef::Contract {
+                            param_count,
+                            is_opaque,
+                            ..
+                        } => ("Contract type", *param_count, !*is_opaque, true),
+                    };
+                    let cost = Self::ty_str_cost(def.qualified_name());
+                    if args.len() != param_count {
+                        return Err(Syntax::error(
                             &format!(
-                                "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
-                                name, lower
+                                "{} `{}` expects {} type argument(s), found {}",
+                                kind_label,
+                                name,
+                                param_count,
+                                args.len()
                             ),
                             &te.span,
-                        )
+                        ));
+                    }
+                    let act = if is_transparent {
+                        NamedAction::TransparentAlias { is_contract }
                     } else {
-                        Syntax::error(
-                            &format!(
-                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
-                                name, name, name
-                            ),
+                        NamedAction::Nominal(def.qualified_name().to_string())
+                    };
+                    (cost, act)
+                };
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    qname_cost,
+                    &te.span,
+                )?;
+                let mut resolved = Vec::with_capacity(args.len());
+                for arg in args {
+                    resolved.push(self.resolve_type_expr_inner(arg, depth + 1)?);
+                }
+                match action {
+                    NamedAction::Nominal(qualified_name) => Ok(Ty::Named(qualified_name, resolved)),
+                    NamedAction::TransparentAlias { is_contract } => {
+                        if self.limits.alias_depth >= 32 {
+                            return Err(if is_contract {
+                                Syntax::error(
+                                    &format!("Cyclic contract type `{}` detected", name),
+                                    &te.span,
+                                )
+                            } else {
+                                Syntax::error(
+                                    &format!(
+                                        "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                                        name, name
+                                    ),
+                                    &te.span,
+                                )
+                            });
+                        }
+                        if depth + 1 > super::MAX_TY_WALK_DEPTH {
+                            return Err(Syntax::error(
+                                "Type annotation exceeded maximum nesting depth",
+                                &te.span,
+                            ));
+                        }
+                        let target = match self.scopes.type_defs.get(name) {
+                            Some(TypeDef::Alias { target, .. }) => target.clone(),
+                            Some(TypeDef::Contract { base, .. }) => base.clone(),
+                            _ => unreachable!("transparent alias disappeared mid-resolution"),
+                        };
+                        self.limits.alias_depth += 1;
+                        let res = self.resolve_portable_type_expr_at_depth(
+                            &target,
+                            &resolved,
+                            None,
                             &te.span,
-                        )
-                    }
-                })?;
-                match def {
-                    TypeDef::Adt(adt) => {
-                        if args.len() != adt.param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Type `{}` expects {} type argument(s), found {}",
-                                    name,
-                                    adt.param_count,
-                                    args.len()
-                                ),
-                                &te.span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_type_expr(arg)?);
-                        }
-                        Ok(Ty::Named(adt.qualified_name.clone(), resolved))
-                    }
-                    TypeDef::Record(rec) => {
-                        if args.len() != rec.param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Record `{}` expects {} type argument(s), found {}",
-                                    name,
-                                    rec.param_count,
-                                    args.len()
-                                ),
-                                &te.span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_type_expr(arg)?);
-                        }
-                        Ok(Ty::Named(rec.qualified_name.clone(), resolved))
-                    }
-                    TypeDef::Alias {
-                        qualified_name,
-                        param_count,
-                        target,
-                        is_opaque,
-                        ..
-                    } => {
-                        if args.len() != param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Type alias `{}` expects {} type argument(s), found {}",
-                                    name,
-                                    param_count,
-                                    args.len()
-                                ),
-                                &te.span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_type_expr(arg)?);
-                        }
-                        if is_opaque {
-                            return Ok(Ty::Named(qualified_name, resolved));
-                        }
-                        if self.limits.alias_depth >= 32 {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
-                                    name, name
-                                ),
-                                &te.span,
-                            ));
-                        }
-                        self.limits.alias_depth += 1;
-                        let res =
-                            self.resolve_portable_type_expr(&target, &resolved, None, &te.span);
-                        self.limits.alias_depth -= 1;
-                        res
-                    }
-                    TypeDef::Contract {
-                        qualified_name,
-                        param_count,
-                        base,
-                        is_opaque,
-                        ..
-                    } => {
-                        if args.len() != param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Contract type `{}` expects {} type argument(s), found {}",
-                                    name,
-                                    param_count,
-                                    args.len()
-                                ),
-                                &te.span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_type_expr(arg)?);
-                        }
-                        if is_opaque {
-                            return Ok(Ty::Named(qualified_name, resolved));
-                        }
-                        if self.limits.alias_depth >= 32 {
-                            return Err(Syntax::error(
-                                &format!("Cyclic contract type `{}` detected", name),
-                                &te.span,
-                            ));
-                        }
-                        self.limits.alias_depth += 1;
-                        let res =
-                            self.resolve_portable_type_expr(&base, &resolved, None, &te.span);
+                            depth + 1,
+                        );
                         self.limits.alias_depth -= 1;
                         res
                     }
                 }
             }
             TypeExpr::Union(members) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    members.len(),
+                    &te.span,
+                )?;
                 let mut resolved = Vec::with_capacity(members.len());
                 for m in members {
-                    resolved.push(self.resolve_type_expr(m)?);
+                    resolved.push(self.resolve_type_expr_inner(m, depth + 1)?);
                 }
-                Ok(Ty::union(resolved))
+                let res = Ty::union(resolved);
+                self.charge_ty_nodes(&res, &te.span)?;
+                Ok(res)
             }
             TypeExpr::Intersection(members) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    members.len(),
+                    &te.span,
+                )?;
                 let mut resolved = Vec::with_capacity(members.len());
                 for m in members {
-                    resolved.push(self.resolve_type_expr(m)?);
+                    resolved.push(self.resolve_type_expr_inner(m, depth + 1)?);
                 }
-                Ok(Ty::intersection(resolved))
+                let res = Ty::intersection(resolved);
+                self.charge_ty_nodes(&res, &te.span)?;
+                Ok(res)
             }
             TypeExpr::Constrained {
                 constraints,
@@ -305,38 +375,62 @@ impl Unifier {
                 ty,
             } => {
                 for c in constraints {
-                    let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(&c.trait_name),
+                        &c.span,
+                    )?;
+                    if let Some(ref eff_spec) = c.effect {
+                        for tag_name in &eff_spec.tags {
+                            Self::debit_resolve_type_budget(
+                                &mut self.limits.resolve_type_budget,
+                                Self::ty_str_cost(tag_name),
+                                &c.span,
+                            )?;
+                        }
+                    }
+                    let Some(param_count) = self
+                        .traits
+                        .trait_defs
+                        .get(&c.trait_name)
+                        .map(|t| t.param_count)
+                    else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             &c.span,
                         ));
                     };
-                    if c.type_vars.len() != tdef.param_count {
+                    if c.type_vars.len() != param_count {
                         return Err(Syntax::error(
                             &format!(
                                 "Trait `{}` takes {} type parameter(s), found {}",
                                 c.trait_name,
-                                tdef.param_count,
+                                param_count,
                                 c.type_vars.len()
                             ),
                             &c.span,
                         ));
                     }
                     for &tv in &c.type_vars {
-                        let _ = self.resolve_type_expr(&Spanned::new(
-                            TypeExpr::Var(tv),
-                            c.span.clone(),
-                        ))?;
+                        let _ = self.resolve_type_expr_inner(
+                            &Spanned::new(TypeExpr::Var(tv), c.span.clone()),
+                            depth + 1,
+                        )?;
                     }
                 }
                 for hf in has_fields {
-                    let var_ty = self.resolve_type_expr(&Spanned::new(
-                        TypeExpr::Var(hf.var),
-                        hf.span.clone(),
-                    ))?;
+                    let var_ty = self.resolve_type_expr_inner(
+                        &Spanned::new(TypeExpr::Var(hf.var), hf.span.clone()),
+                        depth + 1,
+                    )?;
                     let mut fields = BTreeMap::new();
                     for (fname, fte) in &hf.fields {
-                        fields.insert(fname.clone(), self.resolve_type_expr(fte)?);
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            Self::ty_str_cost(fname),
+                            &hf.span,
+                        )?;
+                        fields.insert(fname.clone(), self.resolve_type_expr_inner(fte, depth + 1)?);
                     }
                     self.attach_record_constraint(
                         &var_ty,
@@ -344,53 +438,133 @@ impl Unifier {
                         &hf.span,
                     )?;
                 }
-                self.resolve_type_expr(ty)
+                self.resolve_type_expr_inner(ty, depth + 1)
             }
         }
     }
 
-    /// Charges `budget` once per AST node inside `ty` before cloning an
-    /// already-expanded type argument during parametric alias substitution,
-    /// preventing exponential DAG aliases (`A1 -> A2 -> ... -> An`) from
-    /// cloning millions of nodes for a handful of recursive calls.
-    fn charge_ty_nodes_budget(ty: &Ty, budget: &mut usize, span: &Span) -> Result<(), Syntax> {
-        let mut stack: Vec<&Ty> = vec![ty];
-        while let Some(cur) = stack.pop() {
-            if *budget == 0 {
-                return Err(Syntax::error(
-                    "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
-                    span,
-                ));
-            }
-            *budget -= 1;
+    /// Charges `budget` using string-weighted AST cost across `ty` (including
+    /// `RecordConstraint` field labels/lacks/homogeneous types, `Named`,
+    /// `Skolem`, `Singleton`, `EffectHandle`, `FieldRow::Extend` labels,
+    /// `EffectRow::Extend` tags, and `Link` targets behind `Ty::Var(id)` with
+    /// an active-var cycle guard) before cloning an already-expanded type
+    /// argument or after materializing set-theoretic `Neg`/`Union`/`Intersection`
+    /// outputs.
+    fn charge_ty_nodes_budget(
+        ty: &Ty,
+        ty_vars: &[TyVarState],
+        row_vars: &[super::RowVarState],
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        enum Work<'a> {
+            Visit(&'a Ty),
+            ExitVar(TyVarId),
+        }
+        let mut stack: Vec<Work<'_>> = vec![Work::Visit(ty)];
+        let mut active_vars: HashSet<TyVarId> = HashSet::new();
+        let mut seen_rows: HashSet<RowVarId> = HashSet::new();
+        while let Some(item) = stack.pop() {
+            let cur = match item {
+                Work::ExitVar(id) => {
+                    active_vars.remove(&id);
+                    continue;
+                }
+                Work::Visit(t) => t,
+            };
+            Self::debit_resolve_type_budget(budget, 1, span)?;
             match cur {
-                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
-                    stack.push(inner);
-                }
-                Ty::Map(k, v) => {
-                    stack.push(k);
-                    stack.push(v);
-                }
-                Ty::Function { arg, ret, effect } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                    let mut er = effect;
-                    while let EffectRow::Extend { tail, .. } = er {
-                        if *budget == 0 {
-                            return Err(Syntax::error(
-                                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
-                                span,
-                            ));
+                Ty::Var(id) => {
+                    if active_vars.insert(*id) {
+                        match ty_vars.get(id.0) {
+                            Some(TyVarState::Link(next)) => {
+                                stack.push(Work::ExitVar(*id));
+                                stack.push(Work::Visit(next));
+                            }
+                            Some(TyVarState::Unbound {
+                                record: Some(rc), ..
+                            }) => {
+                                for label in rc.fields.keys() {
+                                    Self::debit_resolve_type_budget(
+                                        budget,
+                                        Self::ty_str_cost(label),
+                                        span,
+                                    )?;
+                                }
+                                let child_count =
+                                    rc.fields.len() + usize::from(rc.homogeneous.is_some());
+                                if child_count > *budget {
+                                    *budget = 0;
+                                    return Err(Syntax::error(
+                                        "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                                        span,
+                                    ));
+                                }
+                                stack.push(Work::ExitVar(*id));
+                                if let Some(ref hom) = rc.homogeneous {
+                                    stack.push(Work::Visit(hom));
+                                }
+                                for fty in rc.fields.values() {
+                                    stack.push(Work::Visit(fty));
+                                }
+                            }
+                            _ => {
+                                active_vars.remove(id);
+                            }
                         }
-                        *budget -= 1;
-                        er = tail;
                     }
                 }
-                Ty::EffectHandle { arg, ret, .. } => {
-                    stack.push(arg);
-                    stack.push(ret);
+                Ty::Singleton(
+                    crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
+                ) => {
+                    Self::debit_resolve_type_budget(budget, Self::ty_str_cost(s), span)?;
                 }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                Ty::Skolem(_, name) => {
+                    Self::debit_resolve_type_budget(budget, Self::ty_str_cost(name), span)?;
+                }
+                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                    stack.push(Work::Visit(inner));
+                }
+                Ty::Map(k, v) => {
+                    stack.push(Work::Visit(k));
+                    stack.push(Work::Visit(v));
+                }
+                Ty::Function { arg, ret, effect } => {
+                    stack.push(Work::Visit(arg));
+                    stack.push(Work::Visit(ret));
+                    let mut er = effect;
+                    loop {
+                        match er {
+                            EffectRow::Empty => break,
+                            EffectRow::Extend { tag, tail } => {
+                                Self::debit_resolve_type_budget(
+                                    budget,
+                                    Self::ty_str_cost(&tag.name),
+                                    span,
+                                )?;
+                                er = tail;
+                            }
+                            EffectRow::Var(rv) => {
+                                if !seen_rows.insert(*rv) {
+                                    break;
+                                }
+                                if let Some(super::RowVarState::LinkEffect(next)) =
+                                    row_vars.get(rv.0)
+                                {
+                                    er = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::EffectHandle { tag, arg, ret } => {
+                    Self::debit_resolve_type_budget(budget, Self::ty_str_cost(&tag.name), span)?;
+                    stack.push(Work::Visit(arg));
+                    stack.push(Work::Visit(ret));
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
                     if xs.len() > *budget {
                         *budget = 0;
                         return Err(Syntax::error(
@@ -399,21 +573,75 @@ impl Unifier {
                         ));
                     }
                     for x in xs {
-                        stack.push(x);
+                        stack.push(Work::Visit(x));
+                    }
+                }
+                Ty::Named(name, xs) => {
+                    Self::debit_resolve_type_budget(budget, Self::ty_str_cost(name), span)?;
+                    if xs.len() > *budget {
+                        *budget = 0;
+                        return Err(Syntax::error(
+                            "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                            span,
+                        ));
+                    }
+                    for x in xs {
+                        stack.push(Work::Visit(x));
                     }
                 }
                 Ty::Record(row) | Ty::Variant(row) => {
                     let mut r = row;
-                    while let FieldRow::Extend { ty: fty, tail, .. } = r {
-                        if *budget == 0 {
-                            return Err(Syntax::error(
-                                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
-                                span,
-                            ));
+                    loop {
+                        match r {
+                            FieldRow::Empty => break,
+                            FieldRow::Extend {
+                                label,
+                                ty: fty,
+                                tail,
+                            } => {
+                                Self::debit_resolve_type_budget(
+                                    budget,
+                                    Self::ty_str_cost(label),
+                                    span,
+                                )?;
+                                stack.push(Work::Visit(fty));
+                                r = tail;
+                            }
+                            FieldRow::Var(rv) => {
+                                if !seen_rows.insert(*rv) {
+                                    break;
+                                }
+                                match row_vars.get(rv.0) {
+                                    Some(super::RowVarState::LinkField(next)) => r = next,
+                                    Some(super::RowVarState::UnboundField {
+                                        lacks,
+                                        homogeneous,
+                                        ..
+                                    }) => {
+                                        for lack in lacks {
+                                            Self::debit_resolve_type_budget(
+                                                budget,
+                                                Self::ty_str_cost(lack),
+                                                span,
+                                            )?;
+                                        }
+                                        if let Some(ref hom) = homogeneous {
+                                            stack.push(Work::Visit(hom));
+                                        }
+                                        break;
+                                    }
+                                    Some(super::RowVarState::SkolemField { name, .. }) => {
+                                        Self::debit_resolve_type_budget(
+                                            budget,
+                                            Self::ty_str_cost(name),
+                                            span,
+                                        )?;
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
                         }
-                        *budget -= 1;
-                        stack.push(fty);
-                        r = tail;
                     }
                 }
                 _ => {}
@@ -423,7 +651,13 @@ impl Unifier {
     }
 
     fn charge_ty_nodes(&mut self, ty: &Ty, span: &Span) -> Result<(), Syntax> {
-        Self::charge_ty_nodes_budget(ty, &mut self.limits.resolve_type_budget, span)
+        Self::charge_ty_nodes_budget(
+            ty,
+            &self.arena.ty_vars,
+            &self.arena.row_vars,
+            &mut self.limits.resolve_type_budget,
+            span,
+        )
     }
 
     /// Lowers a [`SharedSymbol`]-free [`PortableTypeExpr`] (stored inside
@@ -437,6 +671,17 @@ impl Unifier {
         eff_rv: Option<RowVarId>,
         span: &Span,
     ) -> Result<Ty, Syntax> {
+        self.resolve_portable_type_expr_at_depth(te, param_tys, eff_rv, span, 0)
+    }
+
+    fn resolve_portable_type_expr_at_depth(
+        &mut self,
+        te: &PortableTypeExpr,
+        param_tys: &[Ty],
+        eff_rv: Option<RowVarId>,
+        span: &Span,
+        depth: usize,
+    ) -> Result<Ty, Syntax> {
         let mut extra_vars: HashMap<u32, Ty> = HashMap::new();
         let mut extra_effs: HashMap<u32, RowVarId> = HashMap::new();
         if let Some(rv) = eff_rv {
@@ -448,6 +693,7 @@ impl Unifier {
             &mut extra_vars,
             &mut extra_effs,
             span,
+            depth,
         )
     }
 
@@ -458,14 +704,15 @@ impl Unifier {
         extra_vars: &mut HashMap<u32, Ty>,
         extra_effs: &mut HashMap<u32, RowVarId>,
         span: &Span,
+        depth: usize,
     ) -> Result<Ty, Syntax> {
-        if self.limits.resolve_type_budget == 0 {
+        if depth > super::MAX_TY_WALK_DEPTH {
             return Err(Syntax::error(
-                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
+                "Type annotation exceeded maximum nesting depth",
                 span,
             ));
         }
-        self.limits.resolve_type_budget -= 1;
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, 1, span)?;
         match te {
             PortableTypeExpr::Unit => Ok(Ty::Unit),
             PortableTypeExpr::Int => Ok(Ty::Int),
@@ -475,11 +722,34 @@ impl Unifier {
             PortableTypeExpr::Never => Ok(Ty::Never),
             PortableTypeExpr::LitBool(b) => Ok(Ty::singleton_bool(*b)),
             PortableTypeExpr::LitInt(n) => Ok(Ty::singleton_int(*n)),
-            PortableTypeExpr::LitString(s) => Ok(Ty::singleton_str(s.clone())),
-            PortableTypeExpr::LitKeyword(k) => Ok(Ty::singleton_keyword(k.clone())),
-            PortableTypeExpr::Neg(inner) => Ok(Ty::neg(self.resolve_portable_type_expr_inner(
-                inner, param_tys, extra_vars, extra_effs, span,
-            )?)),
+            PortableTypeExpr::LitString(s) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(s),
+                    span,
+                )?;
+                Ok(Ty::singleton_str(s.as_str()))
+            }
+            PortableTypeExpr::LitKeyword(k) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(k),
+                    span,
+                )?;
+                Ok(Ty::singleton_keyword(k.as_str()))
+            }
+            PortableTypeExpr::Neg(inner) => {
+                let res = Ty::neg(self.resolve_portable_type_expr_inner(
+                    inner,
+                    param_tys,
+                    extra_vars,
+                    extra_effs,
+                    span,
+                    depth + 1,
+                )?);
+                self.charge_ty_nodes(&res, span)?;
+                Ok(res)
+            }
             PortableTypeExpr::Wildcard => Ok(self.fresh_ty_var(VarKind::Any)),
             PortableTypeExpr::Var(idx) => {
                 if let Some(ty) = param_tys.get(*idx as usize) {
@@ -489,35 +759,84 @@ impl Unifier {
                 let ty = extra_vars
                     .entry(*idx)
                     .or_insert_with(|| self.fresh_ty_var(VarKind::Any));
-                Self::charge_ty_nodes_budget(ty, &mut self.limits.resolve_type_budget, span)?;
+                Self::charge_ty_nodes_budget(
+                    ty,
+                    &self.arena.ty_vars,
+                    &self.arena.row_vars,
+                    &mut self.limits.resolve_type_budget,
+                    span,
+                )?;
                 Ok(ty.clone())
             }
             PortableTypeExpr::Tuple(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
                 for elem in elems {
                     out.push(self.resolve_portable_type_expr_inner(
-                        elem, param_tys, extra_vars, extra_effs, span,
+                        elem,
+                        param_tys,
+                        extra_vars,
+                        extra_effs,
+                        span,
+                        depth + 1,
                     )?);
                 }
                 Ok(Ty::Tuple(out))
             }
-            PortableTypeExpr::List(inner) => Ok(Ty::List(Box::new(
-                self.resolve_portable_type_expr_inner(
-                    inner, param_tys, extra_vars, extra_effs, span,
-                )?,
-            ))),
+            PortableTypeExpr::List(inner) => {
+                let mut cur = inner.as_ref();
+                let mut list_count = 1usize;
+                let mut cur_depth = depth + 1;
+                while let PortableTypeExpr::List(next) = cur {
+                    if cur_depth > super::MAX_TY_WALK_DEPTH {
+                        return Err(Syntax::error(
+                            "Type annotation exceeded maximum nesting depth",
+                            span,
+                        ));
+                    }
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        1,
+                        span,
+                    )?;
+                    cur = next.as_ref();
+                    list_count += 1;
+                    cur_depth += 1;
+                }
+                let mut ty = self.resolve_portable_type_expr_inner(
+                    cur,
+                    param_tys,
+                    extra_vars,
+                    extra_effs,
+                    span,
+                    cur_depth,
+                )?;
+                for _ in 0..list_count {
+                    ty = Ty::List(Box::new(ty));
+                }
+                Ok(ty)
+            }
             PortableTypeExpr::Record { fields, open } => {
                 let mut map = BTreeMap::new();
                 for (name, fty) in fields {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(name),
+                        span,
+                    )?;
                     map.insert(
                         name.clone(),
                         self.resolve_portable_type_expr_inner(
-                            fty, param_tys, extra_vars, extra_effs, span,
+                            fty,
+                            param_tys,
+                            extra_vars,
+                            extra_effs,
+                            span,
+                            depth + 1,
                         )?,
                     );
                 }
                 if *open && !self.limits.resolve_open_record_as_row {
-                    return Ok(self.fresh_record_var(RecordConstraint::from_fields(map)));
+                    return self.fresh_record_var_checked(RecordConstraint::from_fields(map), span);
                 }
                 let tail = if *open {
                     Some(self.fresh_field_row_var())
@@ -528,15 +847,38 @@ impl Unifier {
             }
             PortableTypeExpr::Function { arg, ret, effects } => {
                 let arg_ty = self.resolve_portable_type_expr_inner(
-                    arg, param_tys, extra_vars, extra_effs, span,
+                    arg,
+                    param_tys,
+                    extra_vars,
+                    extra_effs,
+                    span,
+                    depth + 1,
                 )?;
                 let ret_ty = self.resolve_portable_type_expr_inner(
-                    ret, param_tys, extra_vars, extra_effs, span,
+                    ret,
+                    param_tys,
+                    extra_vars,
+                    extra_effs,
+                    span,
+                    depth + 1,
                 )?;
                 let eff_row = match effects {
                     None => EffectRow::Empty,
                     Some(eff_spec) => {
-                        let tags = self.resolve_effect_tag_names(&eff_spec.tags, span)?;
+                        let tags: BTreeSet<EffectTag> =
+                            if let Some(ref resolved) = eff_spec.resolved_tags {
+                                for tag in resolved {
+                                    Self::debit_resolve_type_budget(
+                                        &mut self.limits.resolve_type_budget,
+                                        Self::ty_str_cost(&tag.name),
+                                        span,
+                                    )?;
+                                }
+                                resolved.iter().cloned().collect()
+                            } else {
+                                self.debit_effect_tag_names_cost(&eff_spec.tags, span)?;
+                                self.resolve_effect_tag_names(&eff_spec.tags, span)?
+                            };
                         let tail = match eff_spec.tail {
                             PortableEffectTail::Closed => None,
                             PortableEffectTail::OpenVar(eidx) => {
@@ -558,6 +900,11 @@ impl Unifier {
             PortableTypeExpr::Named(name, args)
                 if crate::common::builtin_type_arity(name).is_some() =>
             {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(name),
+                    span,
+                )?;
                 let expected = crate::common::builtin_type_arity(name).unwrap_or(0);
                 if args.len() != expected {
                     return Err(Syntax::error(
@@ -573,7 +920,12 @@ impl Unifier {
                 let mut resolved = Vec::with_capacity(args.len());
                 for a in args {
                     resolved.push(self.resolve_portable_type_expr_inner(
-                        a, param_tys, extra_vars, extra_effs, span,
+                        a,
+                        param_tys,
+                        extra_vars,
+                        extra_effs,
+                        span,
+                        depth + 1,
                     )?);
                 }
                 crate::common::builtin_type_from_name(name, resolved).ok_or_else(|| {
@@ -581,15 +933,22 @@ impl Unifier {
                 })
             }
             PortableTypeExpr::Named(name, args) => {
-                let def = self
-                    .scopes
-                    .canonical_type_defs
-                    .get(name)
-                    .or_else(|| self.scopes.type_defs.get(name))
-                    .cloned()
-                    .ok_or_else(|| {
+                enum PortableNamedAction {
+                    Nominal(String),
+                    TransparentAlias {
+                        display_name: String,
+                        is_contract: bool,
+                    },
+                }
+                let (qname_cost, action) = {
+                    let Some(def) = self
+                        .scopes
+                        .canonical_type_defs
+                        .get(name)
+                        .or_else(|| self.scopes.type_defs.get(name))
+                    else {
                         let display = crate::common::nominal_display_name(name);
-                        if display == "True" || display == "False" {
+                        return Err(if display == "True" || display == "False" {
                             let lower = if display == "True" { "true" } else { "false" };
                             Syntax::error(
                                 &format!(
@@ -606,149 +965,158 @@ impl Unifier {
                                 ),
                                 span,
                             )
-                        }
-                    })?;
-                match def {
-                    TypeDef::Adt(adt) => {
-                        if args.len() != adt.param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Type `{}` expects {} type argument(s), found {}",
-                                    adt.name,
-                                    adt.param_count,
-                                    args.len()
-                                ),
-                                span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_portable_type_expr_inner(
-                                arg, param_tys, extra_vars, extra_effs, span,
-                            )?);
-                        }
-                        Ok(Ty::Named(adt.qualified_name.clone(), resolved))
+                        });
+                    };
+                    let (kind_label, disp_name, param_count, is_transparent, is_contract) =
+                        match def {
+                            TypeDef::Adt(adt) => ("Type", adt.name.as_str(), adt.param_count, false, false),
+                            TypeDef::Record(rec) => ("Record", rec.name.as_str(), rec.param_count, false, false),
+                            TypeDef::Alias {
+                                name: alias_name,
+                                param_count,
+                                is_opaque,
+                                ..
+                            } => ("Type alias", alias_name.as_str(), *param_count, !*is_opaque, false),
+                            TypeDef::Contract {
+                                name: contract_name,
+                                param_count,
+                                is_opaque,
+                                ..
+                            } => ("Contract type", contract_name.as_str(), *param_count, !*is_opaque, true),
+                        };
+                    let cost = Self::ty_str_cost(def.qualified_name());
+                    if args.len() != param_count {
+                        return Err(Syntax::error(
+                            &format!(
+                                "{} `{}` expects {} type argument(s), found {}",
+                                kind_label,
+                                disp_name,
+                                param_count,
+                                args.len()
+                            ),
+                            span,
+                        ));
                     }
-                    TypeDef::Record(rec) => {
-                        if args.len() != rec.param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Record `{}` expects {} type argument(s), found {}",
-                                    rec.name,
-                                    rec.param_count,
-                                    args.len()
-                                ),
-                                span,
-                            ));
+                    let act = if is_transparent {
+                        PortableNamedAction::TransparentAlias {
+                            display_name: String::from(disp_name),
+                            is_contract,
                         }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_portable_type_expr_inner(
-                                arg, param_tys, extra_vars, extra_effs, span,
-                            )?);
-                        }
-                        Ok(Ty::Named(rec.qualified_name.clone(), resolved))
+                    } else {
+                        PortableNamedAction::Nominal(def.qualified_name().to_string())
+                    };
+                    (cost, act)
+                };
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    qname_cost,
+                    span,
+                )?;
+                let mut resolved = Vec::with_capacity(args.len());
+                for arg in args {
+                    resolved.push(self.resolve_portable_type_expr_inner(
+                        arg,
+                        param_tys,
+                        extra_vars,
+                        extra_effs,
+                        span,
+                        depth + 1,
+                    )?);
+                }
+                match action {
+                    PortableNamedAction::Nominal(qualified_name) => {
+                        Ok(Ty::Named(qualified_name, resolved))
                     }
-                    TypeDef::Alias {
-                        name: alias_name,
-                        qualified_name,
-                        param_count,
-                        target,
-                        is_opaque,
-                        ..
+                    PortableNamedAction::TransparentAlias {
+                        display_name,
+                        is_contract,
                     } => {
-                        if args.len() != param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Type alias `{}` expects {} type argument(s), found {}",
-                                    alias_name,
-                                    param_count,
-                                    args.len()
-                                ),
-                                span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_portable_type_expr_inner(
-                                arg, param_tys, extra_vars, extra_effs, span,
-                            )?);
-                        }
-                        if is_opaque {
-                            return Ok(Ty::Named(qualified_name, resolved));
-                        }
                         if self.limits.alias_depth >= 32 {
+                            return Err(if is_contract {
+                                Syntax::error(
+                                    &format!("Cyclic contract type `{}` detected", display_name),
+                                    span,
+                                )
+                            } else {
+                                Syntax::error(
+                                    &format!(
+                                        "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
+                                        display_name, display_name
+                                    ),
+                                    span,
+                                )
+                            });
+                        }
+                        if depth + 1 > super::MAX_TY_WALK_DEPTH {
                             return Err(Syntax::error(
-                                &format!(
-                                    "Cyclic type alias `{}` detected (use `type {} = | Ctor ...` for recursive data types)",
-                                    alias_name, alias_name
-                                ),
+                                "Type annotation exceeded maximum nesting depth",
                                 span,
                             ));
                         }
+                        let target = match self
+                            .scopes
+                            .canonical_type_defs
+                            .get(name)
+                            .or_else(|| self.scopes.type_defs.get(name))
+                        {
+                            Some(TypeDef::Alias { target, .. }) => target.clone(),
+                            Some(TypeDef::Contract { base, .. }) => base.clone(),
+                            _ => unreachable!("transparent alias disappeared mid-resolution"),
+                        };
                         self.limits.alias_depth += 1;
-                        let res = self.resolve_portable_type_expr(&target, &resolved, None, span);
-                        self.limits.alias_depth -= 1;
-                        res
-                    }
-                    TypeDef::Contract {
-                        name: contract_name,
-                        qualified_name,
-                        param_count,
-                        base,
-                        is_opaque,
-                        ..
-                    } => {
-                        if args.len() != param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Contract type `{}` expects {} type argument(s), found {}",
-                                    contract_name,
-                                    param_count,
-                                    args.len()
-                                ),
-                                span,
-                            ));
-                        }
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in args {
-                            resolved.push(self.resolve_portable_type_expr_inner(
-                                arg, param_tys, extra_vars, extra_effs, span,
-                            )?);
-                        }
-                        if is_opaque {
-                            return Ok(Ty::Named(qualified_name, resolved));
-                        }
-                        if self.limits.alias_depth >= 32 {
-                            return Err(Syntax::error(
-                                &format!("Cyclic contract type `{}` detected", contract_name),
-                                span,
-                            ));
-                        }
-                        self.limits.alias_depth += 1;
-                        let res = self.resolve_portable_type_expr(&base, &resolved, None, span);
+                        let res = self.resolve_portable_type_expr_at_depth(
+                            &target,
+                            &resolved,
+                            None,
+                            span,
+                            depth + 1,
+                        );
                         self.limits.alias_depth -= 1;
                         res
                     }
                 }
             }
             PortableTypeExpr::Union(members) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    members.len(),
+                    span,
+                )?;
                 let mut resolved = Vec::with_capacity(members.len());
                 for m in members {
                     resolved.push(self.resolve_portable_type_expr_inner(
-                        m, param_tys, extra_vars, extra_effs, span,
+                        m,
+                        param_tys,
+                        extra_vars,
+                        extra_effs,
+                        span,
+                        depth + 1,
                     )?);
                 }
-                Ok(Ty::union(resolved))
+                let res = Ty::union(resolved);
+                self.charge_ty_nodes(&res, span)?;
+                Ok(res)
             }
             PortableTypeExpr::Intersection(members) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    members.len(),
+                    span,
+                )?;
                 let mut resolved = Vec::with_capacity(members.len());
                 for m in members {
                     resolved.push(self.resolve_portable_type_expr_inner(
-                        m, param_tys, extra_vars, extra_effs, span,
+                        m,
+                        param_tys,
+                        extra_vars,
+                        extra_effs,
+                        span,
+                        depth + 1,
                     )?);
                 }
-                Ok(Ty::intersection(resolved))
+                let res = Ty::intersection(resolved);
+                self.charge_ty_nodes(&res, span)?;
+                Ok(res)
             }
             PortableTypeExpr::Constrained {
                 constraints,
@@ -756,18 +1124,47 @@ impl Unifier {
                 ty,
             } => {
                 for c in constraints {
-                    let Some(tdef) = self.traits.trait_defs.get(&c.trait_name).cloned() else {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(&c.trait_name),
+                        span,
+                    )?;
+                    if let Some(ref eff_spec) = c.effect {
+                        if let Some(ref resolved) = eff_spec.resolved_tags {
+                            for tag in resolved {
+                                Self::debit_resolve_type_budget(
+                                    &mut self.limits.resolve_type_budget,
+                                    Self::ty_str_cost(&tag.name),
+                                    span,
+                                )?;
+                            }
+                        } else {
+                            for tag_name in &eff_spec.tags {
+                                Self::debit_resolve_type_budget(
+                                    &mut self.limits.resolve_type_budget,
+                                    Self::ty_str_cost(tag_name),
+                                    span,
+                                )?;
+                            }
+                        }
+                    }
+                    let Some(param_count) = self
+                        .traits
+                        .trait_defs
+                        .get(&c.trait_name)
+                        .map(|t| t.param_count)
+                    else {
                         return Err(Syntax::error(
                             &format!("Unknown trait `{}` in type constraint", c.trait_name),
                             span,
                         ));
                     };
-                    if c.type_vars.len() != tdef.param_count {
+                    if c.type_vars.len() != param_count {
                         return Err(Syntax::error(
                             &format!(
                                 "Trait `{}` takes {} type parameter(s), found {}",
                                 c.trait_name,
-                                tdef.param_count,
+                                param_count,
                                 c.type_vars.len()
                             ),
                             span,
@@ -780,6 +1177,7 @@ impl Unifier {
                             extra_vars,
                             extra_effs,
                             span,
+                            depth + 1,
                         )?;
                     }
                 }
@@ -790,13 +1188,24 @@ impl Unifier {
                         extra_vars,
                         extra_effs,
                         span,
+                        depth + 1,
                     )?;
                     let mut fields = BTreeMap::new();
                     for (fname, fte) in &hf.fields {
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            Self::ty_str_cost(fname),
+                            span,
+                        )?;
                         fields.insert(
                             fname.clone(),
                             self.resolve_portable_type_expr_inner(
-                                fte, param_tys, extra_vars, extra_effs, span,
+                                fte,
+                                param_tys,
+                                extra_vars,
+                                extra_effs,
+                                span,
+                                depth + 1,
                             )?,
                         );
                     }
@@ -806,7 +1215,14 @@ impl Unifier {
                         span,
                     )?;
                 }
-                self.resolve_portable_type_expr_inner(ty, param_tys, extra_vars, extra_effs, span)
+                self.resolve_portable_type_expr_inner(
+                    ty,
+                    param_tys,
+                    extra_vars,
+                    extra_effs,
+                    span,
+                    depth + 1,
+                )
             }
         }
     }
@@ -818,7 +1234,7 @@ impl Unifier {
     /// disambiguating any same-scope redeclaration already present in
     /// `canonical_type_defs`.
     pub(super) fn qualify_type_name(&self, name: &str) -> String {
-        let base = if self.scopes.decl_scope_depth > 0 {
+        let base = if self.local_decl_scope_depth() > 0 {
             let prefix = if self.scopes.module_provenance_prefix.is_empty() {
                 "root"
             } else {
@@ -1031,35 +1447,294 @@ impl Unifier {
     /// unsealed `opaque` alias or contract inside its defining module, resolves
     /// and returns its underlying representation type. Returns `None` for
     /// nominal `record`s, ADTs, and sealed `opaque` types outside their defining `mod`.
-    pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
-        let def = self.lookup_canonical_type_def(name)?.clone();
-        if !self.can_unseal_type_def(&def) {
-            return None;
+    /// Computes string-weighted clone cost of a slice of [`EffectTag`]s,
+    /// capped at `cap` to prevent unbounded OOM during `@pub` / `use` copying (`R18-A-C3`).
+    pub(super) fn effect_tags_clone_cost_capped(tags: &[EffectTag], cap: usize) -> usize {
+        let mut cost = 1usize;
+        for tag in tags {
+            cost = cost.saturating_add(Self::ty_str_cost(&tag.name));
+            if cost >= cap {
+                return cap;
+            }
         }
-        let dummy_span = Span::point(&crate::common::Source::source(""), 0);
-        match def {
+        cost
+    }
+
+    /// Computes string-weighted clone cost of a [`PortableTypeExpr`] iteratively,
+    /// capped at `cap` (`R18-A-C3`, `R18-A-H2`).
+    pub(super) fn portable_type_expr_clone_cost_capped(
+        root: &PortableTypeExpr,
+        cap: usize,
+    ) -> usize {
+        let mut cost = 0usize;
+        let mut stack: Vec<&PortableTypeExpr> = vec![root];
+        while let Some(cur) = stack.pop() {
+            cost = cost.saturating_add(1);
+            match cur {
+                PortableTypeExpr::LitString(s) | PortableTypeExpr::LitKeyword(s) => {
+                    cost = cost.saturating_add(Self::ty_str_cost(s));
+                }
+                PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                    stack.push(inner);
+                }
+                PortableTypeExpr::Tuple(xs)
+                | PortableTypeExpr::Union(xs)
+                | PortableTypeExpr::Intersection(xs) => {
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                PortableTypeExpr::Record { fields, .. } => {
+                    for (k, v) in fields {
+                        cost = cost.saturating_add(Self::ty_str_cost(k));
+                        stack.push(v);
+                    }
+                }
+                PortableTypeExpr::Named(name, args) => {
+                    cost = cost.saturating_add(Self::ty_str_cost(name));
+                    for a in args {
+                        stack.push(a);
+                    }
+                }
+                PortableTypeExpr::Function { arg, ret, effects } => {
+                    if let Some(ref eff) = effects {
+                        if let Some(ref resolved) = eff.resolved_tags {
+                            cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
+                                resolved,
+                                cap.saturating_sub(cost),
+                            ));
+                        } else {
+                            for name in &eff.tags {
+                                cost = cost.saturating_add(Self::ty_str_cost(name));
+                                if cost >= cap {
+                                    return cap;
+                                }
+                            }
+                        }
+                    }
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                PortableTypeExpr::Constrained {
+                    constraints,
+                    has_fields,
+                    ty,
+                } => {
+                    for c in constraints {
+                        cost = cost.saturating_add(Self::ty_str_cost(&c.trait_name));
+                        if let Some(ref eff) = c.effect {
+                            if let Some(ref resolved) = eff.resolved_tags {
+                                cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
+                                    resolved,
+                                    cap.saturating_sub(cost),
+                                ));
+                            } else {
+                                for name in &eff.tags {
+                                    cost = cost.saturating_add(Self::ty_str_cost(name));
+                                    if cost >= cap {
+                                        return cap;
+                                    }
+                                }
+                            }
+                        }
+                        if cost >= cap {
+                            return cap;
+                        }
+                    }
+                    for hf in has_fields {
+                        for (k, v) in &hf.fields {
+                            cost = cost.saturating_add(Self::ty_str_cost(k));
+                            stack.push(v);
+                        }
+                    }
+                    stack.push(ty);
+                }
+                _ => {}
+            }
+            if cost >= cap {
+                return cap;
+            }
+        }
+        cost.max(1)
+    }
+
+    /// Computes string-weighted clone cost of a [`TypeDef`] capped at `cap` (`R18-A-C3`).
+    pub(super) fn type_def_clone_cost_capped(tdef: &TypeDef, cap: usize) -> usize {
+        let mut cost = 1usize;
+        match tdef {
+            TypeDef::Adt(adt) => {
+                cost = cost
+                    .saturating_add(Self::ty_str_cost(&adt.name))
+                    .saturating_add(Self::ty_str_cost(&adt.qualified_name))
+                    .saturating_add(adt.ctor_order.len());
+                if cost >= cap {
+                    return cap;
+                }
+                for (cname, payload_opt) in &adt.constructors {
+                    cost = cost.saturating_add(Self::ty_str_cost(cname));
+                    if let Some(pte) = payload_opt {
+                        cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
+                            pte,
+                            cap.saturating_sub(cost),
+                        ));
+                    }
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+            }
+            TypeDef::Record(rec) => {
+                cost = cost
+                    .saturating_add(Self::ty_str_cost(&rec.name))
+                    .saturating_add(Self::ty_str_cost(&rec.qualified_name));
+                if cost >= cap {
+                    return cap;
+                }
+                for (fname, fte) in &rec.fields {
+                    cost = cost.saturating_add(Self::ty_str_cost(fname));
+                    cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
+                        fte,
+                        cap.saturating_sub(cost),
+                    ));
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+            }
             TypeDef::Alias {
-                param_count,
+                name,
+                qualified_name,
                 target,
                 ..
+            } => {
+                cost = cost
+                    .saturating_add(Self::ty_str_cost(name))
+                    .saturating_add(Self::ty_str_cost(qualified_name));
+                cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
+                    target,
+                    cap.saturating_sub(cost),
+                ));
             }
-            | TypeDef::Contract {
-                param_count,
-                base: target,
+            TypeDef::Contract {
+                name,
+                qualified_name,
+                base,
+                check_field_name,
                 ..
             } => {
-                if param_count != args.len() || self.limits.alias_depth >= 32 {
-                    return None;
-                }
-                self.limits.alias_depth += 1;
-                let res = self
-                    .resolve_portable_type_expr(&target, args, None, &dummy_span)
-                    .ok();
-                self.limits.alias_depth -= 1;
-                res
+                cost = cost
+                    .saturating_add(Self::ty_str_cost(name))
+                    .saturating_add(Self::ty_str_cost(qualified_name))
+                    .saturating_add(Self::ty_str_cost(check_field_name));
+                cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
+                    base,
+                    cap.saturating_sub(cost),
+                ));
             }
-            TypeDef::Record(_) | TypeDef::Adt(_) => None,
         }
+        cost.min(cap)
+    }
+
+    /// Computes string-weighted clone cost of a [`TraitDef`] capped at `cap` (`R18-A-C3`).
+    pub(super) fn trait_def_clone_cost_capped(tdef: &super::TraitDef, cap: usize) -> usize {
+        let mut cost = Self::ty_str_cost(&tdef.name);
+        if cost >= cap {
+            return cap;
+        }
+        for (mname, pte) in &tdef.methods {
+            cost = cost.saturating_add(Self::ty_str_cost(mname));
+            cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
+                pte,
+                cap.saturating_sub(cost),
+            ));
+            if cost >= cap {
+                return cap;
+            }
+        }
+        cost.min(cap)
+    }
+
+    /// Computes string-weighted clone cost of an [`ImplDef`] capped at `cap` (`R19-A-C3`).
+    pub(super) fn impl_def_clone_cost_capped(imp: &super::ImplDef, cap: usize) -> usize {
+        let mut cost = 1usize
+            .saturating_add(Self::ty_str_cost(&imp.trait_name))
+            .saturating_add(Self::ty_str_cost(&imp.dict_field_name))
+            .saturating_add(Self::ty_str_cost(&imp.origin.1));
+        if cost >= cap {
+            return cap;
+        }
+        cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
+            &imp.effect_tags,
+            cap.saturating_sub(cost),
+        ));
+        if cost >= cap {
+            return cap;
+        }
+        for (cname, vars, ceff) in &imp.constraints {
+            cost = cost
+                .saturating_add(Self::ty_str_cost(cname))
+                .saturating_add(vars.len());
+            if let super::ConstraintEffect::Concrete(tags) = ceff {
+                cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
+                    tags,
+                    cap.saturating_sub(cost),
+                ));
+            }
+            if cost >= cap {
+                return cap;
+            }
+        }
+        cost = cost.saturating_add(Self::ty_instantiate_cost_capped(
+            &imp.target_template,
+            cap.saturating_sub(cost),
+        ));
+        cost.min(cap)
+    }
+
+    pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
+        if self.limits.resolve_type_budget == 0 || self.limits.alias_depth >= 32 {
+            return None;
+        }
+        let budget = self.limits.resolve_type_budget;
+        let (target, cost) = {
+            let def = self.lookup_canonical_type_def(name)?;
+            if !self.can_unseal_type_def(def) {
+                return None;
+            }
+            match def {
+                TypeDef::Alias {
+                    param_count,
+                    target,
+                    ..
+                }
+                | TypeDef::Contract {
+                    param_count,
+                    base: target,
+                    ..
+                } => {
+                    if *param_count != args.len() {
+                        return None;
+                    }
+                    let cost = Self::portable_type_expr_clone_cost_capped(
+                        target,
+                        budget.saturating_add(1),
+                    );
+                    if cost > budget {
+                        return None;
+                    }
+                    (target.clone(), cost)
+                }
+                TypeDef::Record(_) | TypeDef::Adt(_) => return None,
+            }
+        };
+        self.limits.resolve_type_budget = self.limits.resolve_type_budget.saturating_sub(cost);
+        let dummy_span = Span::point(&crate::common::Source::source(""), 0);
+        self.limits.alias_depth += 1;
+        let res = self
+            .resolve_portable_type_expr(&target, args, None, &dummy_span)
+            .ok();
+        self.limits.alias_depth -= 1;
+        res
     }
 
     /// Resolves the declared fields of a nominal `TypeDef::Record` instantiated
@@ -1071,15 +1746,27 @@ impl Unifier {
         args: &[Ty],
         span: &Span,
     ) -> Result<Option<ResolvedNamedRecord>, Syntax> {
-        let Some(TypeDef::Record(rdef)) = self.lookup_canonical_type_def(name).cloned() else {
-            return Ok(None);
+        let (clone_cost, record_fields, is_sealed) = {
+            let Some(def) = self.lookup_canonical_type_def(name) else {
+                return Ok(None);
+            };
+            let TypeDef::Record(rdef) = def else {
+                return Ok(None);
+            };
+            if rdef.param_count != args.len() {
+                return Ok(None);
+            }
+            let budget = self.limits.resolve_type_budget;
+            let cost = Self::type_def_clone_cost_capped(def, budget.saturating_add(1));
+            if cost > budget {
+                (cost, Vec::new(), false)
+            } else {
+                (cost, rdef.fields.clone(), rdef.is_opaque && rdef.sealed)
+            }
         };
-        if rdef.param_count != args.len() {
-            return Ok(None);
-        }
-        let is_sealed = rdef.is_opaque && rdef.sealed;
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, clone_cost, span)?;
         let mut fields = BTreeMap::new();
-        for (fname, fte) in &rdef.fields {
+        for (fname, fte) in &record_fields {
             fields.insert(
                 fname.clone(),
                 self.resolve_portable_type_expr(fte, args, None, span)?,
@@ -1167,12 +1854,26 @@ impl Unifier {
         check_opaque: bool,
     ) -> Vec<(String, DictAccess)> {
         let mut out = Vec::new();
+        let mut seen_qnames = HashSet::new();
         match te {
             TypeExpr::Constrained { ty, .. } => {
                 return self.contract_chain_for_type_expr(&ty.item, check_opaque);
             }
             TypeExpr::Named(name, _) => {
-                self.collect_contract_chain_by_name(name, check_opaque, 0, &mut out);
+                if let Some(def) = self
+                    .scopes
+                    .type_defs
+                    .get(name)
+                    .or_else(|| self.scopes.canonical_type_defs.get(name))
+                {
+                    self.collect_contract_chain_for_def(
+                        def,
+                        check_opaque,
+                        0,
+                        &mut seen_qnames,
+                        &mut out,
+                    );
+                }
             }
             _ => {}
         }
@@ -1186,7 +1887,8 @@ impl Unifier {
         check_opaque: bool,
     ) -> Vec<(String, DictAccess)> {
         let mut out = Vec::new();
-        self.collect_contract_chain_portable(te, check_opaque, 0, &mut out);
+        let mut seen_qnames = HashSet::new();
+        self.collect_contract_chain_portable(te, check_opaque, 0, &mut seen_qnames, &mut out);
         out
     }
 
@@ -1195,17 +1897,18 @@ impl Unifier {
         te: &PortableTypeExpr,
         check_opaque: bool,
         depth: usize,
+        seen_qnames: &mut HashSet<String>,
         out: &mut Vec<(String, DictAccess)>,
     ) {
-        if depth >= 8 {
+        if depth >= 64 {
             return;
         }
         match te {
             PortableTypeExpr::Constrained { ty, .. } => {
-                self.collect_contract_chain_portable(ty, check_opaque, depth + 1, out);
+                self.collect_contract_chain_portable(ty, check_opaque, depth + 1, seen_qnames, out);
             }
             PortableTypeExpr::Named(name, _) => {
-                self.collect_contract_chain_by_name(name, check_opaque, depth, out);
+                self.collect_contract_chain_by_name(name, check_opaque, depth, seen_qnames, out);
             }
             _ => {}
         }
@@ -1216,44 +1919,80 @@ impl Unifier {
         name: &str,
         check_opaque: bool,
         depth: usize,
+        seen_qnames: &mut HashSet<String>,
         out: &mut Vec<(String, DictAccess)>,
     ) {
-        if depth >= 8 {
+        if depth >= 64 {
             return;
         }
-        match self
+        if let Some(def) = self
             .scopes
             .canonical_type_defs
             .get(name)
             .or_else(|| self.scopes.type_defs.get(name))
         {
-            Some(TypeDef::Alias {
-                is_opaque: false,
+            self.collect_contract_chain_for_def(def, check_opaque, depth, seen_qnames, out);
+        }
+    }
+
+    fn collect_contract_chain_for_def(
+        &self,
+        def: &TypeDef,
+        check_opaque: bool,
+        depth: usize,
+        seen_qnames: &mut HashSet<String>,
+        out: &mut Vec<(String, DictAccess)>,
+    ) {
+        if depth >= 64 {
+            return;
+        }
+        match def {
+            TypeDef::Alias {
+                is_opaque,
+                sealed,
                 target,
                 ..
-            }) => self.collect_contract_chain_portable(target, check_opaque, depth + 1, out),
-            Some(TypeDef::Contract {
+            } => {
+                if *is_opaque && (!check_opaque || *sealed) {
+                    return;
+                }
+                self.collect_contract_chain_portable(
+                    target,
+                    check_opaque,
+                    depth + 1,
+                    seen_qnames,
+                    out,
+                );
+            }
+            TypeDef::Contract {
                 name: contract_name,
+                qualified_name,
                 base,
                 is_opaque,
                 sealed,
                 check_access,
                 ..
-            }) => {
+            } => {
                 if *is_opaque && (!check_opaque || *sealed) {
                     return;
                 }
-                self.collect_contract_chain_portable(base, check_opaque, depth + 1, out);
-                if !out.iter().any(|(n, _)| n == contract_name) {
+                self.collect_contract_chain_portable(
+                    base,
+                    check_opaque,
+                    depth + 1,
+                    seen_qnames,
+                    out,
+                );
+                if seen_qnames.insert(qualified_name.clone()) {
                     out.push((contract_name.clone(), check_access.clone()));
                 }
             }
-            Some(TypeDef::Record(rec)) => {
+            TypeDef::Record(rec) => {
                 if let Some((ref check_access, _)) = rec.contract {
                     if rec.is_opaque && (!check_opaque || rec.sealed) {
                         return;
                     }
-                    if !out.iter().any(|(n, _)| n == &rec.name) {
+                    if seen_qnames.insert(rec.qualified_name.clone()) {
                         out.push((rec.name.clone(), check_access.clone()));
                     }
                 }
@@ -1272,80 +2011,291 @@ impl Unifier {
         }
     }
 
-    fn qualify_portable_type_expr(
-        &self,
+    /// Debits the string-weighted expansion cost of `names` (including every
+    /// expanded `EffectTag` inside any referenced `effect_aliases`) against
+    /// `self.limits.resolve_type_budget` BEFORE allocating resolved tag sets or
+    /// vectors.
+    pub(super) fn debit_effect_tag_names_cost(
+        &mut self,
+        names: &[String],
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        for name in names {
+            Self::debit_resolve_type_budget(
+                &mut self.limits.resolve_type_budget,
+                Self::ty_str_cost(name),
+                span,
+            )?;
+            if let Some(tag) = self.effects.effect_tags_by_name.get(name) {
+                let cost = Self::ty_str_cost(&tag.name);
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    cost,
+                    span,
+                )?;
+            } else if let Some(expanded) = self.effects.effect_aliases.get(name) {
+                let mut total_cost = 0usize;
+                for tag in expanded {
+                    total_cost = total_cost.saturating_add(Self::ty_str_cost(&tag.name));
+                    if total_cost > self.limits.resolve_type_budget {
+                        return Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            total_cost,
+                            span,
+                        );
+                    }
+                }
+                if total_cost > 0 {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        total_cost,
+                        span,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn qualify_portable_effect_row(
+        &mut self,
+        mut row: PortableEffectRow,
+        span: &Span,
+    ) -> Result<PortableEffectRow, Syntax> {
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, 1, span)?;
+        if let Some(ref resolved) = row.resolved_tags {
+            for tag in resolved {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(&tag.name),
+                    span,
+                )?;
+            }
+        } else {
+            self.debit_effect_tag_names_cost(&row.tags, span)?;
+            if let Ok(tags) = self.resolve_effect_tag_names(&row.tags, span) {
+                row.resolved_tags = Some(tags.into_iter().collect());
+            }
+        }
+        Ok(row)
+    }
+
+    pub(super) fn qualify_portable_type_expr(
+        &mut self,
         pte: PortableTypeExpr,
         self_decl: (&str, &str),
-    ) -> PortableTypeExpr {
+        span: &Span,
+    ) -> Result<PortableTypeExpr, Syntax> {
+        self.qualify_portable_type_expr_inner(pte, self_decl, span, 0)
+    }
+
+    fn qualify_portable_type_expr_inner(
+        &mut self,
+        pte: PortableTypeExpr,
+        self_decl: (&str, &str),
+        span: &Span,
+        depth: usize,
+    ) -> Result<PortableTypeExpr, Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type declaration exceeded maximum nesting depth",
+                span,
+            ));
+        }
+        Self::debit_resolve_type_budget(&mut self.limits.resolve_type_budget, 1, span)?;
         match pte {
+            PortableTypeExpr::LitString(s) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(&s),
+                    span,
+                )?;
+                Ok(PortableTypeExpr::LitString(s))
+            }
+            PortableTypeExpr::LitKeyword(k) => {
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(&k),
+                    span,
+                )?;
+                Ok(PortableTypeExpr::LitKeyword(k))
+            }
             PortableTypeExpr::Named(name, args) => {
-                let qargs = args
-                    .into_iter()
-                    .map(|a| self.qualify_portable_type_expr(a, self_decl))
-                    .collect();
-                let qname = if name == self_decl.0 {
+                let mut qargs = Vec::with_capacity(args.len());
+                for a in args {
+                    qargs.push(self.qualify_portable_type_expr_inner(
+                        a,
+                        self_decl,
+                        span,
+                        depth + 1,
+                    )?);
+                }
+                let qname = if !self_decl.0.is_empty() && name == self_decl.0 {
                     String::from(self_decl.1)
                 } else if let Some(def) = self.scopes.type_defs.get(&name) {
                     def.qualified_name().to_string()
                 } else {
                     name
                 };
-                PortableTypeExpr::Named(qname, qargs)
+                Self::debit_resolve_type_budget(
+                    &mut self.limits.resolve_type_budget,
+                    Self::ty_str_cost(&qname),
+                    span,
+                )?;
+                Ok(PortableTypeExpr::Named(qname, qargs))
             }
-            PortableTypeExpr::List(inner) => {
-                PortableTypeExpr::List(Box::new(self.qualify_portable_type_expr(*inner, self_decl)))
+            PortableTypeExpr::List(inner) => Ok(PortableTypeExpr::List(Box::new(
+                self.qualify_portable_type_expr_inner(*inner, self_decl, span, depth + 1)?,
+            ))),
+            PortableTypeExpr::Tuple(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.qualify_portable_type_expr_inner(
+                        x,
+                        self_decl,
+                        span,
+                        depth + 1,
+                    )?);
+                }
+                Ok(PortableTypeExpr::Tuple(out))
             }
-            PortableTypeExpr::Tuple(xs) => PortableTypeExpr::Tuple(
-                xs.into_iter()
-                    .map(|x| self.qualify_portable_type_expr(x, self_decl))
-                    .collect(),
-            ),
-            PortableTypeExpr::Record { fields, open } => PortableTypeExpr::Record {
-                fields: fields
-                    .into_iter()
-                    .map(|(k, v)| (k, self.qualify_portable_type_expr(v, self_decl)))
-                    .collect(),
-                open,
-            },
-            PortableTypeExpr::Function { arg, ret, effects } => PortableTypeExpr::Function {
-                arg: Box::new(self.qualify_portable_type_expr(*arg, self_decl)),
-                ret: Box::new(self.qualify_portable_type_expr(*ret, self_decl)),
-                effects,
-            },
-            PortableTypeExpr::Union(xs) => PortableTypeExpr::Union(
-                xs.into_iter()
-                    .map(|x| self.qualify_portable_type_expr(x, self_decl))
-                    .collect(),
-            ),
-            PortableTypeExpr::Intersection(xs) => PortableTypeExpr::Intersection(
-                xs.into_iter()
-                    .map(|x| self.qualify_portable_type_expr(x, self_decl))
-                    .collect(),
-            ),
-            PortableTypeExpr::Neg(inner) => {
-                PortableTypeExpr::Neg(Box::new(self.qualify_portable_type_expr(*inner, self_decl)))
+            PortableTypeExpr::Record { fields, open } => {
+                let mut qfields = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(&k),
+                        span,
+                    )?;
+                    qfields.push((
+                        k,
+                        self.qualify_portable_type_expr_inner(v, self_decl, span, depth + 1)?,
+                    ));
+                }
+                Ok(PortableTypeExpr::Record {
+                    fields: qfields,
+                    open,
+                })
             }
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                let qarg = self.qualify_portable_type_expr_inner(*arg, self_decl, span, depth + 1)?;
+                let qret = self.qualify_portable_type_expr_inner(*ret, self_decl, span, depth + 1)?;
+                let qeff = match effects {
+                    Some(er) => Some(self.qualify_portable_effect_row(er, span)?),
+                    None => None,
+                };
+                Ok(PortableTypeExpr::Function {
+                    arg: Box::new(qarg),
+                    ret: Box::new(qret),
+                    effects: qeff,
+                })
+            }
+            PortableTypeExpr::Union(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.qualify_portable_type_expr_inner(
+                        x,
+                        self_decl,
+                        span,
+                        depth + 1,
+                    )?);
+                }
+                Ok(PortableTypeExpr::Union(out))
+            }
+            PortableTypeExpr::Intersection(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.qualify_portable_type_expr_inner(
+                        x,
+                        self_decl,
+                        span,
+                        depth + 1,
+                    )?);
+                }
+                Ok(PortableTypeExpr::Intersection(out))
+            }
+            PortableTypeExpr::Neg(inner) => Ok(PortableTypeExpr::Neg(Box::new(
+                self.qualify_portable_type_expr_inner(*inner, self_decl, span, depth + 1)?,
+            ))),
             PortableTypeExpr::Constrained {
                 constraints,
                 has_fields,
                 ty,
-            } => PortableTypeExpr::Constrained {
-                constraints,
-                has_fields: has_fields
-                    .into_iter()
-                    .map(|hf| crate::compiler::interface::PortableHasFieldsConstraint {
+            } => {
+                let mut qconstraints = Vec::with_capacity(constraints.len());
+                for mut c in constraints {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(&c.trait_name),
+                        span,
+                    )?;
+                    c.effect = match c.effect {
+                        Some(er) => Some(self.qualify_portable_effect_row(er, span)?),
+                        None => None,
+                    };
+                    qconstraints.push(c);
+                }
+                let mut qhas_fields = Vec::with_capacity(has_fields.len());
+                for hf in has_fields {
+                    let mut qf = Vec::with_capacity(hf.fields.len());
+                    for (k, v) in hf.fields {
+                        Self::debit_resolve_type_budget(
+                            &mut self.limits.resolve_type_budget,
+                            Self::ty_str_cost(&k),
+                            span,
+                        )?;
+                        qf.push((
+                            k,
+                            self.qualify_portable_type_expr_inner(v, self_decl, span, depth + 1)?,
+                        ));
+                    }
+                    qhas_fields.push(crate::compiler::interface::PortableHasFieldsConstraint {
                         var: hf.var,
-                        fields: hf
-                            .fields
-                            .into_iter()
-                            .map(|(k, v)| (k, self.qualify_portable_type_expr(v, self_decl)))
-                            .collect(),
-                    })
-                    .collect(),
-                ty: Box::new(self.qualify_portable_type_expr(*ty, self_decl)),
-            },
-            other => other,
+                        fields: qf,
+                    });
+                }
+                let qty = self.qualify_portable_type_expr_inner(*ty, self_decl, span, depth + 1)?;
+                Ok(PortableTypeExpr::Constrained {
+                    constraints: qconstraints,
+                    has_fields: qhas_fields,
+                    ty: Box::new(qty),
+                })
+            }
+            other => Ok(other),
         }
+    }
+
+    /// Pre-registers a placeholder [`TypeDef`] stub for a block-level `TypeDecl`
+    /// before Pass 1b lowers declaration bodies so mutual and forward type
+    /// references in the same block resolve immediately to canonical qualified
+    /// names.
+    pub(super) fn pre_register_type_decl_stub(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        span: &Span,
+        bind_bare_name: bool,
+    ) -> Result<String, Syntax> {
+        if crate::common::is_reserved_builtin_type_name(&td.name) {
+            return Err(Syntax::error(
+                &format!("Cannot redefine built-in primitive type `{}`", td.name),
+                span,
+            ));
+        }
+        let qualified_name = self.qualify_type_name(&td.name);
+        let stub = TypeDef::Adt(AdtDef {
+            name: td.name.clone(),
+            qualified_name: qualified_name.clone(),
+            param_count: td.params.len(),
+            constructors: BTreeMap::new(),
+            ctor_order: Vec::new(),
+            is_opaque: td.is_opaque,
+            sealed: false,
+        });
+        self.insert_scoped_canonical_type_def(qualified_name.clone(), stub.clone());
+        if bind_bare_name {
+            self.insert_scoped_type_def(td.name.clone(), stub);
+        }
+        Ok(qualified_name)
     }
 
     pub(super) fn register_type_decl(
@@ -1358,43 +2308,49 @@ impl Unifier {
         Ok(qualified_name)
     }
 
-    pub(super) fn register_type_decl_with_qname(
+    pub(super) fn build_type_def_with_qname(
         &mut self,
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
         qualified_name: &str,
-    ) -> Result<(), Syntax> {
+    ) -> Result<TypeDef, Syntax> {
         if crate::common::is_reserved_builtin_type_name(&td.name) {
             return Err(Syntax::error(
                 &format!("Cannot redefine built-in primitive type `{}`", td.name),
                 span,
             ));
         }
-        if self.scopes.decl_scope_depth == 0 {
-            if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
-                frame.insert(td.name.clone());
-            }
-        }
-        let qualified_name = String::from(qualified_name);
-        let self_decl = (td.name.as_str(), qualified_name.as_str());
+        Self::debit_resolve_type_budget(
+            &mut self.limits.resolve_type_budget,
+            Self::ty_str_cost(qualified_name),
+            span,
+        )?;
+        let self_decl = (td.name.as_str(), qualified_name);
+        let qualified_name_owned = String::from(qualified_name);
         let def = match &td.body {
             TypeDeclBody::Adt(variants) => {
                 let mut constructors = BTreeMap::new();
                 let mut ctor_order = Vec::with_capacity(variants.len());
                 for v in variants {
-                    let portable = v.payload.as_ref().map(|p| {
-                        self.qualify_portable_type_expr(
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(&v.name),
+                        &v.span,
+                    )?;
+                    let portable = match &v.payload {
+                        Some(p) => Some(self.qualify_portable_type_expr(
                             PortableTypeExpr::from_spanned(p, &td.params),
                             self_decl,
-                        )
-                    });
+                            &p.span,
+                        )?),
+                        None => None,
+                    };
                     constructors.insert(v.name.clone(), portable);
                     ctor_order.push(v.name.clone());
-                    self.insert_scoped_ctor_to_adt(v.name.clone(), td.name.clone());
                 }
                 TypeDef::Adt(AdtDef {
                     name: td.name.clone(),
-                    qualified_name: qualified_name.clone(),
+                    qualified_name: qualified_name_owned,
                     param_count: td.params.len(),
                     constructors,
                     ctor_order,
@@ -1404,12 +2360,13 @@ impl Unifier {
             }
             TypeDeclBody::Alias(target) => TypeDef::Alias {
                 name: td.name.clone(),
-                qualified_name: qualified_name.clone(),
+                qualified_name: qualified_name_owned,
                 param_count: td.params.len(),
                 target: self.qualify_portable_type_expr(
                     PortableTypeExpr::from_spanned(target, &td.params),
                     self_decl,
-                ),
+                    &target.span,
+                )?,
                 is_opaque: td.is_opaque,
                 sealed: false,
             },
@@ -1420,12 +2377,13 @@ impl Unifier {
                 ..
             } => TypeDef::Contract {
                 name: td.name.clone(),
-                qualified_name: qualified_name.clone(),
+                qualified_name: qualified_name_owned,
                 param_count: td.params.len(),
                 base: self.qualify_portable_type_expr(
                     PortableTypeExpr::from_spanned(base, &td.params),
                     self_decl,
-                ),
+                    &base.span,
+                )?,
                 is_opaque: td.is_opaque,
                 sealed: false,
                 check_access: DictAccess::Local(*check_sym),
@@ -1433,21 +2391,25 @@ impl Unifier {
                 kind: ContractKind::Fn,
             },
             TypeDeclBody::Record { fields, contract } => {
-                let portable_fields = fields
-                    .iter()
-                    .map(|(k, fte)| {
-                        (
-                            k.clone(),
-                            self.qualify_portable_type_expr(
-                                PortableTypeExpr::from_spanned(fte, &td.params),
-                                self_decl,
-                            ),
-                        )
-                    })
-                    .collect();
+                let mut portable_fields = Vec::with_capacity(fields.len());
+                for (k, fte) in fields {
+                    Self::debit_resolve_type_budget(
+                        &mut self.limits.resolve_type_budget,
+                        Self::ty_str_cost(k),
+                        &fte.span,
+                    )?;
+                    portable_fields.push((
+                        k.clone(),
+                        self.qualify_portable_type_expr(
+                            PortableTypeExpr::from_spanned(fte, &td.params),
+                            self_decl,
+                            &fte.span,
+                        )?,
+                    ));
+                }
                 TypeDef::Record(super::RecordDef {
                     name: td.name.clone(),
-                    qualified_name: qualified_name.clone(),
+                    qualified_name: qualified_name_owned,
                     param_count: td.params.len(),
                     fields: portable_fields,
                     is_opaque: td.is_opaque,
@@ -1458,7 +2420,85 @@ impl Unifier {
                 })
             }
         };
-        self.insert_scoped_canonical_type_def(qualified_name, def.clone());
+        Ok(def)
+    }
+
+    fn register_local_contract_sym_mapping(&mut self, def: &TypeDef) {
+        match def {
+            TypeDef::Contract {
+                qualified_name,
+                check_access: DictAccess::Local(sym),
+                kind,
+                ..
+            } => {
+                self.scopes
+                    .contract_sym_to_qname
+                    .insert(*sym, (qualified_name.clone(), *kind));
+            }
+            TypeDef::Record(rec) => {
+                if let Some((DictAccess::Local(sym), _)) = &rec.contract {
+                    self.scopes.contract_sym_to_qname.insert(
+                        *sym,
+                        (rec.qualified_name.clone(), ContractKind::Fn),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn activate_type_def(&mut self, bare_name: &str, def: TypeDef) {
+        if self.local_decl_scope_depth() == 0 {
+            if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
+                let entry = (String::from(bare_name), String::from(def.qualified_name()));
+                if !frame.contains(&entry) {
+                    frame.push(entry);
+                }
+            }
+        }
+        if let TypeDef::Adt(adt) = &def {
+            for ctor in &adt.ctor_order {
+                self.insert_scoped_ctor_to_adt(ctor.clone(), String::from(bare_name));
+            }
+        }
+        self.register_local_contract_sym_mapping(&def);
+        self.insert_scoped_type_def(String::from(bare_name), def);
+    }
+
+    pub(super) fn register_type_decl_with_qname(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        span: &Span,
+        qualified_name: &str,
+    ) -> Result<(), Syntax> {
+        self.register_type_decl_with_qname_opts(td, span, qualified_name, true)
+    }
+
+    pub(super) fn register_type_decl_with_qname_opts(
+        &mut self,
+        td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
+        span: &Span,
+        qualified_name: &str,
+        register_ctors: bool,
+    ) -> Result<(), Syntax> {
+        let def = self.build_type_def_with_qname(td, span, qualified_name)?;
+        if self.local_decl_scope_depth() == 0 {
+            if let Some(frame) = self.scopes.local_declared_types_stack.last_mut() {
+                let entry = (td.name.clone(), String::from(qualified_name));
+                if !frame.contains(&entry) {
+                    frame.push(entry);
+                }
+            }
+        }
+        if register_ctors {
+            if let TypeDef::Adt(adt) = &def {
+                for ctor in &adt.ctor_order {
+                    self.insert_scoped_ctor_to_adt(ctor.clone(), td.name.clone());
+                }
+            }
+        }
+        self.register_local_contract_sym_mapping(&def);
+        self.insert_scoped_canonical_type_def(String::from(qualified_name), def.clone());
         self.insert_scoped_type_def(td.name.clone(), def);
         Ok(())
     }
@@ -1469,9 +2509,17 @@ impl Unifier {
         visiting: &mut HashSet<String>,
         acyclic: &mut HashSet<String>,
         budget: &mut usize,
-    ) -> bool {
+        depth: usize,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type alias declaration exceeded maximum nesting depth",
+                span,
+            ));
+        }
         if *budget == 0 {
-            return true;
+            return Ok(true);
         }
         *budget -= 1;
         match te {
@@ -1498,45 +2546,632 @@ impl Unifier {
                 ) = def
                 {
                     if visiting.contains(qualified_name) {
-                        return true;
+                        return Ok(true);
                     }
                     if !acyclic.contains(qualified_name) {
                         visiting.insert(qualified_name.clone());
-                        let has_cycle =
-                            self.portable_alias_has_cycle(target, visiting, acyclic, budget);
+                        let has_cycle = self.portable_alias_has_cycle(
+                            target,
+                            visiting,
+                            acyclic,
+                            budget,
+                            depth + 1,
+                            span,
+                        );
                         visiting.remove(qualified_name);
-                        if has_cycle {
-                            return true;
+                        if has_cycle? {
+                            return Ok(true);
                         }
                         acyclic.insert(qualified_name.clone());
                     }
                 }
-                args.iter()
-                    .any(|arg| self.portable_alias_has_cycle(arg, visiting, acyclic, budget))
+                for arg in args {
+                    if self.portable_alias_has_cycle(
+                        arg,
+                        visiting,
+                        acyclic,
+                        budget,
+                        depth + 1,
+                        span,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
             PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                self.portable_alias_has_cycle(inner, visiting, acyclic, budget)
+                let mut cur = inner.as_ref();
+                let mut cur_depth = depth + 1;
+                loop {
+                    if cur_depth > super::MAX_TY_WALK_DEPTH {
+                        return Err(Syntax::error(
+                            "Type alias declaration exceeded maximum nesting depth",
+                            span,
+                        ));
+                    }
+                    match cur {
+                        PortableTypeExpr::List(next) | PortableTypeExpr::Neg(next) => {
+                            if *budget == 0 {
+                                return Ok(true);
+                            }
+                            *budget -= 1;
+                            cur = next.as_ref();
+                            cur_depth += 1;
+                        }
+                        _ => {
+                            return self.portable_alias_has_cycle(
+                                cur,
+                                visiting,
+                                acyclic,
+                                budget,
+                                cur_depth,
+                                span,
+                            );
+                        }
+                    }
+                }
             }
             PortableTypeExpr::Tuple(xs)
             | PortableTypeExpr::Union(xs)
-            | PortableTypeExpr::Intersection(xs) => xs
-                .iter()
-                .any(|x| self.portable_alias_has_cycle(x, visiting, acyclic, budget)),
-            PortableTypeExpr::Record { fields, .. } => fields
-                .iter()
-                .any(|(_, v)| self.portable_alias_has_cycle(v, visiting, acyclic, budget)),
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    if self.portable_alias_has_cycle(
+                        x,
+                        visiting,
+                        acyclic,
+                        budget,
+                        depth + 1,
+                        span,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, v) in fields {
+                    if self.portable_alias_has_cycle(
+                        v,
+                        visiting,
+                        acyclic,
+                        budget,
+                        depth + 1,
+                        span,
+                    )? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             PortableTypeExpr::Function { arg, ret, .. } => {
-                self.portable_alias_has_cycle(arg, visiting, acyclic, budget)
-                    || self.portable_alias_has_cycle(ret, visiting, acyclic, budget)
+                if self.portable_alias_has_cycle(arg, visiting, acyclic, budget, depth + 1, span)? {
+                    return Ok(true);
+                }
+                self.portable_alias_has_cycle(ret, visiting, acyclic, budget, depth + 1, span)
             }
             PortableTypeExpr::Constrained { ty, has_fields, .. } => {
-                has_fields.iter().any(|hf| {
-                    hf.fields
-                        .iter()
-                        .any(|(_, v)| self.portable_alias_has_cycle(v, visiting, acyclic, budget))
-                }) || self.portable_alias_has_cycle(ty, visiting, acyclic, budget)
+                for hf in has_fields {
+                    for (_, v) in &hf.fields {
+                        if self.portable_alias_has_cycle(
+                            v,
+                            visiting,
+                            acyclic,
+                            budget,
+                            depth + 1,
+                            span,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                self.portable_alias_has_cycle(ty, visiting, acyclic, budget, depth + 1, span)
             }
-            _ => false,
+            _ => Ok(false),
+        }
+    }
+
+    /// Validates that a nominal type declaration (`record`, `type` ADT, or
+    /// `opaque` alias/contract) contains no undeclared type variables,
+    /// wildcards (`_`), open structural records (`{ .. }`), or unbound effect
+    /// variables (`can e`), including through any referenced transparent type
+    /// aliases or contracts.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_nominal_type_expr_closed(
+        &self,
+        te: &Spanned<TypeExpr>,
+        decl_name: &str,
+        bound_vars: &mut HashSet<SharedSymbol>,
+        visiting_aliases: &mut HashSet<String>,
+        depth: usize,
+        unify_steps: &mut usize,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type declaration exceeded maximum nesting depth",
+                &te.span,
+            ));
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type declaration exceeded complexity limit during validation",
+                &te.span,
+            ));
+        }
+        match &te.item {
+            TypeExpr::Var(sym) => {
+                if !bound_vars.contains(sym) {
+                    let vname = te.span.as_str().unwrap_or("_");
+                    return Err(Syntax::error(
+                        &format!(
+                            "Undeclared type variable `{}` in nominal type declaration `{}`",
+                            vname, decl_name
+                        ),
+                        &te.span,
+                    ));
+                }
+                Ok(())
+            }
+            TypeExpr::Wildcard => Err(Syntax::error(
+                &format!(
+                    "Wildcard type `_` is not allowed in nominal type declaration `{}`",
+                    decl_name
+                ),
+                &te.span,
+            )),
+            TypeExpr::Record { fields, open } => {
+                if *open {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Open structural record `{{ .. }}` is not allowed in nominal type declaration `{}`",
+                            decl_name
+                        ),
+                        &te.span,
+                    ));
+                }
+                for (_, fte) in fields {
+                    self.validate_nominal_type_expr_closed(
+                        fte,
+                        decl_name,
+                        bound_vars,
+                        visiting_aliases,
+                        depth + 1,
+                        unify_steps,
+                    )?;
+                }
+                Ok(())
+            }
+            TypeExpr::Function { arg, ret, effects } => {
+                if let Some(ref eff_row) = effects {
+                    if matches!(eff_row.tail, TypeEffectTail::OpenVar(_)) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unbound effect variable in nominal type declaration `{}`",
+                                decl_name
+                            ),
+                            &te.span,
+                        ));
+                    }
+                }
+                self.validate_nominal_type_expr_closed(
+                    arg,
+                    decl_name,
+                    bound_vars,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                )?;
+                self.validate_nominal_type_expr_closed(
+                    ret,
+                    decl_name,
+                    bound_vars,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                )
+            }
+            TypeExpr::List(inner) | TypeExpr::Neg(inner) => self
+                .validate_nominal_type_expr_closed(
+                    inner,
+                    decl_name,
+                    bound_vars,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                ),
+            TypeExpr::Tuple(xs) | TypeExpr::Union(xs) | TypeExpr::Intersection(xs) => {
+                for x in xs {
+                    self.validate_nominal_type_expr_closed(
+                        x,
+                        decl_name,
+                        bound_vars,
+                        visiting_aliases,
+                        depth + 1,
+                        unify_steps,
+                    )?;
+                }
+                Ok(())
+            }
+            TypeExpr::Named(name, args) => {
+                for arg in args {
+                    self.validate_nominal_type_expr_closed(
+                        arg,
+                        decl_name,
+                        bound_vars,
+                        visiting_aliases,
+                        depth + 1,
+                        unify_steps,
+                    )?;
+                }
+                if crate::common::builtin_type_arity(name).is_none() {
+                    if let Some(
+                        TypeDef::Alias {
+                            qualified_name,
+                            param_count,
+                            target,
+                            is_opaque: false,
+                            ..
+                        }
+                        | TypeDef::Contract {
+                            qualified_name,
+                            param_count,
+                            base: target,
+                            is_opaque: false,
+                            ..
+                        },
+                    ) = self.scopes.type_defs.get(name)
+                    {
+                        if visiting_aliases.insert(qualified_name.clone()) {
+                            let mut local_bound = HashSet::new();
+                            let res = self.validate_nominal_portable_type_expr_closed(
+                                target,
+                                *param_count,
+                                decl_name,
+                                &mut local_bound,
+                                visiting_aliases,
+                                depth + 1,
+                                unify_steps,
+                                &te.span,
+                            );
+                            visiting_aliases.remove(qualified_name);
+                            res?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            TypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                for hf in has_fields {
+                    if !bound_vars.contains(&hf.var) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Undeclared type variable in record field constraint `has` of nominal type declaration `{}`",
+                                decl_name
+                            ),
+                            &hf.span,
+                        ));
+                    }
+                }
+                for c in constraints {
+                    for &tv in &c.type_vars {
+                        if !bound_vars.contains(&tv) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Undeclared type variable in trait constraint `{}` of nominal type declaration `{}`",
+                                    c.trait_name, decl_name
+                                ),
+                                &c.span,
+                            ));
+                        }
+                    }
+                    if let Some(ref eff_row) = c.effect {
+                        if matches!(eff_row.tail, TypeEffectTail::OpenVar(_)) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unbound effect variable in trait constraint `{}` of nominal type declaration `{}`",
+                                    c.trait_name, decl_name
+                                ),
+                                &c.span,
+                            ));
+                        }
+                    }
+                }
+                for hf in has_fields {
+                    for (_, fte) in &hf.fields {
+                        self.validate_nominal_type_expr_closed(
+                            fte,
+                            decl_name,
+                            bound_vars,
+                            visiting_aliases,
+                            depth + 1,
+                            unify_steps,
+                        )?;
+                    }
+                }
+                self.validate_nominal_type_expr_closed(
+                    ty,
+                    decl_name,
+                    bound_vars,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                )
+            }
+            TypeExpr::Unit
+            | TypeExpr::Int
+            | TypeExpr::Float
+            | TypeExpr::Bool
+            | TypeExpr::String
+            | TypeExpr::Never
+            | TypeExpr::LitBool(_)
+            | TypeExpr::LitInt(_)
+            | TypeExpr::LitString(_)
+            | TypeExpr::LitKeyword(_) => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_nominal_portable_type_expr_closed(
+        &self,
+        pte: &PortableTypeExpr,
+        param_count: usize,
+        decl_name: &str,
+        bound_local: &mut HashSet<u32>,
+        visiting_aliases: &mut HashSet<String>,
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type declaration exceeded maximum nesting depth",
+                span,
+            ));
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type declaration exceeded complexity limit during validation",
+                span,
+            ));
+        }
+        match pte {
+            PortableTypeExpr::Var(idx) => {
+                if (*idx as usize) >= param_count && !bound_local.contains(idx) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Undeclared type variable in transparent alias referenced by nominal type declaration `{}`",
+                            decl_name
+                        ),
+                        span,
+                    ));
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Wildcard => Err(Syntax::error(
+                &format!(
+                    "Wildcard type `_` is not allowed in nominal type declaration `{}`",
+                    decl_name
+                ),
+                span,
+            )),
+            PortableTypeExpr::Record { fields, open } => {
+                if *open {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Open structural record `{{ .. }}` is not allowed in nominal type declaration `{}`",
+                            decl_name
+                        ),
+                        span,
+                    ));
+                }
+                for (_, fte) in fields {
+                    self.validate_nominal_portable_type_expr_closed(
+                        fte,
+                        param_count,
+                        decl_name,
+                        bound_local,
+                        visiting_aliases,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                if let Some(ref eff_row) = effects {
+                    if matches!(eff_row.tail, PortableEffectTail::OpenVar(_)) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unbound effect variable in nominal type declaration `{}`",
+                                decl_name
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                self.validate_nominal_portable_type_expr_closed(
+                    arg,
+                    param_count,
+                    decl_name,
+                    bound_local,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                self.validate_nominal_portable_type_expr_closed(
+                    ret,
+                    param_count,
+                    decl_name,
+                    bound_local,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
+            }
+            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => self
+                .validate_nominal_portable_type_expr_closed(
+                    inner,
+                    param_count,
+                    decl_name,
+                    bound_local,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                ),
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    self.validate_nominal_portable_type_expr_closed(
+                        x,
+                        param_count,
+                        decl_name,
+                        bound_local,
+                        visiting_aliases,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Named(sub_name, sub_args) => {
+                for arg in sub_args {
+                    self.validate_nominal_portable_type_expr_closed(
+                        arg,
+                        param_count,
+                        decl_name,
+                        bound_local,
+                        visiting_aliases,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                if crate::common::builtin_type_arity(sub_name).is_none() {
+                    let sub_def = self
+                        .lookup_canonical_type_def(sub_name)
+                        .or_else(|| self.scopes.type_defs.get(sub_name));
+                    if let Some(
+                        TypeDef::Alias {
+                            qualified_name,
+                            param_count: sub_param_count,
+                            target,
+                            is_opaque: false,
+                            ..
+                        }
+                        | TypeDef::Contract {
+                            qualified_name,
+                            param_count: sub_param_count,
+                            base: target,
+                            is_opaque: false,
+                            ..
+                        },
+                    ) = sub_def
+                    {
+                        if visiting_aliases.insert(qualified_name.clone()) {
+                            let mut sub_bound = HashSet::new();
+                            let res = self.validate_nominal_portable_type_expr_closed(
+                                target,
+                                *sub_param_count,
+                                decl_name,
+                                &mut sub_bound,
+                                visiting_aliases,
+                                depth + 1,
+                                unify_steps,
+                                span,
+                            );
+                            visiting_aliases.remove(qualified_name);
+                            res?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                for hf in has_fields {
+                    if (hf.var as usize) >= param_count {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Undeclared type variable in record field constraint `has` of nominal type declaration `{}`",
+                                decl_name
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                for c in constraints {
+                    for &tv in &c.type_vars {
+                        if (tv as usize) >= param_count {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Undeclared type variable in trait constraint `{}` of nominal type declaration `{}`",
+                                    c.trait_name, decl_name
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                    if let Some(ref eff_row) = c.effect {
+                        if matches!(eff_row.tail, PortableEffectTail::OpenVar(_)) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unbound effect variable in trait constraint `{}` of nominal type declaration `{}`",
+                                    c.trait_name, decl_name
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                for hf in has_fields {
+                    for (_, fte) in &hf.fields {
+                        self.validate_nominal_portable_type_expr_closed(
+                            fte,
+                            param_count,
+                            decl_name,
+                            bound_local,
+                            visiting_aliases,
+                            depth + 1,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                }
+                self.validate_nominal_portable_type_expr_closed(
+                    ty,
+                    param_count,
+                    decl_name,
+                    bound_local,
+                    visiting_aliases,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
+            }
+            PortableTypeExpr::Unit
+            | PortableTypeExpr::Int
+            | PortableTypeExpr::Float
+            | PortableTypeExpr::Bool
+            | PortableTypeExpr::String
+            | PortableTypeExpr::Never
+            | PortableTypeExpr::LitBool(_)
+            | PortableTypeExpr::LitInt(_)
+            | PortableTypeExpr::LitString(_)
+            | PortableTypeExpr::LitKeyword(_) => Ok(()),
         }
     }
 
@@ -1545,6 +3180,73 @@ impl Unifier {
         td: &TypeDecl<Spanned<SST>, UniqueSymbol>,
         span: &Span,
     ) -> Result<(), Syntax> {
+        let is_nominal = td.is_opaque
+            || matches!(
+                &td.body,
+                TypeDeclBody::Record { .. } | TypeDeclBody::Adt(_)
+            );
+        if is_nominal {
+            let mut bound_vars: HashSet<SharedSymbol> = td.params.iter().copied().collect();
+            let mut visiting_aliases: HashSet<String> = HashSet::new();
+            let mut unify_steps = self.limits.unify_steps;
+            let closed_res = match &td.body {
+                TypeDeclBody::Adt(variants) => {
+                    let mut out = Ok(());
+                    for v in variants {
+                        if let Some(payload_te) = &v.payload {
+                            if let Err(err) = self.validate_nominal_type_expr_closed(
+                                payload_te,
+                                &td.name,
+                                &mut bound_vars,
+                                &mut visiting_aliases,
+                                0,
+                                &mut unify_steps,
+                            ) {
+                                out = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    out
+                }
+                TypeDeclBody::Record { fields, .. } => {
+                    let mut out = Ok(());
+                    for (_, fte) in fields {
+                        if let Err(err) = self.validate_nominal_type_expr_closed(
+                            fte,
+                            &td.name,
+                            &mut bound_vars,
+                            &mut visiting_aliases,
+                            0,
+                            &mut unify_steps,
+                        ) {
+                            out = Err(err);
+                            break;
+                        }
+                    }
+                    out
+                }
+                TypeDeclBody::Alias(target) => self.validate_nominal_type_expr_closed(
+                    target,
+                    &td.name,
+                    &mut bound_vars,
+                    &mut visiting_aliases,
+                    0,
+                    &mut unify_steps,
+                ),
+                TypeDeclBody::Contract { base, .. } => self.validate_nominal_type_expr_closed(
+                    base,
+                    &td.name,
+                    &mut bound_vars,
+                    &mut visiting_aliases,
+                    0,
+                    &mut unify_steps,
+                ),
+            };
+            self.limits.unify_steps = unify_steps;
+            closed_res?;
+        }
+
         let mut scope = HashMap::new();
         for &p in &td.params {
             scope.insert(p, self.fresh_ty_var(VarKind::Any));
@@ -1599,7 +3301,14 @@ impl Unifier {
                 visiting.insert(qualified_name.clone());
                 let mut acyclic = HashSet::new();
                 let mut budget = 1024usize;
-                if self.portable_alias_has_cycle(target, &mut visiting, &mut acyclic, &mut budget) {
+                if self.portable_alias_has_cycle(
+                    target,
+                    &mut visiting,
+                    &mut acyclic,
+                    &mut budget,
+                    0,
+                    span,
+                )? {
                     if matches!(&td.body, TypeDeclBody::Contract { .. }) {
                         return Err(Syntax::error(
                             &format!("Cyclic contract type `{}` detected", td.name),
@@ -1673,6 +3382,12 @@ impl Unifier {
                 span,
             ));
         }
+        Self::debit_resolve_type_budget(
+            &mut self.limits.resolve_type_budget,
+            Self::ty_str_cost(name),
+            span,
+        )?;
+        self.debit_effect_tag_names_cost(&row.tags, span)?;
         let expanded: Vec<EffectTag> = self
             .resolve_effect_tag_names(&row.tags, span)?
             .into_iter()
@@ -1682,116 +3397,815 @@ impl Unifier {
     }
 
     /// Rejects any generative `effect` owned by a non-root local block scope
-    /// that escapes in `eff`, in a returned value/closure type `result_ty`, or
-    /// through a captured outer `mut` binding without its `Ty::EffectHandle`
-    /// escaping alongside it (preventing uncatchable closure-private aborts).
-    /// Any local effect whose handle IS returned transfers ownership up to the
-    /// enclosing block scope so dropping the handle later is still caught.
+    /// that escapes in `eff`, in a returned value/closure type `result_ty`, in
+    /// any mutated pre-existing outer unification variable (`TyVarId` /
+    /// `RowVarId`), or through a captured outer `mut` binding without its
+    /// `Ty::EffectHandle` escaping alongside it (preventing uncatchable
+    /// closure-private aborts). Any local effect whose handle IS returned
+    /// transfers ownership up to the enclosing block scope so dropping the
+    /// handle later is still caught.
     pub(super) fn check_no_escaping_local_effects(
         &mut self,
-        local_tags: Vec<EffectTag>,
+        frame: super::EffectScopeFrame,
         result_ty: &Ty,
         eff: &EffectRow,
-        pre_mut_syms: &[UniqueSymbol],
+        pre_mut_len: usize,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if local_tags.is_empty() {
+        self.check_no_escaping_local_effects_many(
+            frame,
+            &[result_ty],
+            &[],
+            &[],
+            &[],
+            eff,
+            pre_mut_len,
+            &super::AdtEscapeVisibility::ActiveScope,
+            span,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_field_row_non_handle_tags(
+        &self,
+        start_row: &FieldRow,
+        escaping_tags: &mut HashSet<u64>,
+        depth: usize,
+        visited: &mut HashSet<(TyVarId, bool)>,
+        visited_row: &mut HashSet<(RowVarId, bool)>,
+        visited_named: &mut HashSet<String>,
+        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut cur = start_row;
+        loop {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            match cur {
+                FieldRow::Empty => return Ok(()),
+                FieldRow::Extend { ty, tail, .. } => {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        ty,
+                        None,
+                        None,
+                        escaping_tags,
+                        depth + 1,
+                        visited,
+                        visited_row,
+                        visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                    cur = tail;
+                }
+                FieldRow::Var(rv) => {
+                    if !visited_row.insert((*rv, false)) {
+                        return Ok(());
+                    }
+                    match self.arena.row_vars.get(rv.0) {
+                        Some(super::RowVarState::LinkField(next)) => cur = next,
+                        Some(super::RowVarState::UnboundField {
+                            homogeneous: Some(hom),
+                            ..
+                        }) => {
+                            return self.collect_effect_handles_and_fn_tags_inner(
+                                hom,
+                                None,
+                                None,
+                                escaping_tags,
+                                depth + 1,
+                                visited,
+                                visited_row,
+                                visited_named,
+                                delivery_memo,
+                                adt_vis,
+                                unify_steps,
+                                span,
+                            );
+                        }
+                        _ => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_local_effect_escape_channels(
+        &self,
+        frame: &super::EffectScopeFrame,
+        result_tys: &[&Ty],
+        non_handle_tys: &[&Ty],
+        extra_eff_rows: &[&EffectRow],
+        eff: &EffectRow,
+        mut_bound: usize,
+        pending_smartmatches: Option<&[super::traits::DeferredSmartMatch]>,
+        returned_handles: &mut HashSet<u64>,
+        co_located_handles: &mut HashSet<u64>,
+        result_fn_tags: &mut HashSet<u64>,
+        side_channel_tags: &mut HashSet<u64>,
+        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut visited: HashSet<(TyVarId, bool)> = HashSet::new();
+        let mut visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
+        let mut visited_named: HashSet<String> = HashSet::new();
+
+        self.collect_effect_row_tag_ids(
+            eff,
+            side_channel_tags,
+            &mut visited_row,
+            unify_steps,
+            span,
+        )?;
+        for extra_eff in extra_eff_rows {
+            self.collect_effect_row_tag_ids(
+                extra_eff,
+                side_channel_tags,
+                &mut visited_row,
+                unify_steps,
+                span,
+            )?;
+        }
+
+        if let Some(sms) = pending_smartmatches {
+            for sm in sms {
+                self.collect_effect_row_tag_ids(
+                    &sm.eff,
+                    side_channel_tags,
+                    &mut visited_row,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_effect_handles_and_fn_tags_inner(
+                    &sm.lhs_ty,
+                    None,
+                    None,
+                    side_channel_tags,
+                    0,
+                    &mut visited,
+                    &mut visited_row,
+                    &mut visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_effect_handles_and_fn_tags_inner(
+                    &sm.rhs_ty,
+                    None,
+                    None,
+                    side_channel_tags,
+                    0,
+                    &mut visited,
+                    &mut visited_row,
+                    &mut visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+            }
+        } else {
+            for sm_frame in &self.traits.smartmatch_stack {
+                for sm in sm_frame {
+                    self.collect_effect_row_tag_ids(
+                        &sm.eff,
+                        side_channel_tags,
+                        &mut visited_row,
+                        unify_steps,
+                        span,
+                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        &sm.lhs_ty,
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        &sm.rhs_ty,
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+            }
+        }
+
+        // Scan the scope's direct return value(s) into `result_fn_tags` with its
+        // own `visited_named` / `visited` maps so `result_ty` cannot poison the
+        // side-channel walk (and vice versa).
+        {
+            let mut res_visited: HashSet<(TyVarId, bool)> = HashSet::new();
+            let mut res_visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
+            let mut res_visited_named: HashSet<String> = HashSet::new();
+            for result_ty in result_tys {
+                self.collect_effect_handles_and_fn_tags_inner(
+                    result_ty,
+                    Some(returned_handles),
+                    Some(co_located_handles),
+                    result_fn_tags,
+                    0,
+                    &mut res_visited,
+                    &mut res_visited_row,
+                    &mut res_visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+            }
+        }
+
+        for non_handle_ty in non_handle_tys {
+            self.collect_effect_handles_and_fn_tags_inner(
+                non_handle_ty,
+                None,
+                None,
+                side_channel_tags,
+                0,
+                &mut visited,
+                &mut visited_row,
+                &mut visited_named,
+                delivery_memo,
+                adt_vis,
+                unify_steps,
+                span,
+            )?;
+        }
+
+        for &(sym, _) in &self.scopes.live_mut_syms[..mut_bound] {
+            if let Some(sch) = self.scopes.env.get(&sym) {
+                self.collect_effect_handles_and_fn_tags_inner(
+                    &sch.ty,
+                    None,
+                    None,
+                    side_channel_tags,
+                    0,
+                    &mut visited,
+                    &mut visited_row,
+                    &mut visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+            }
+        }
+
+        // Scan every pre-existing outer `RowVarId` mutated during this scope
+        // (`R18-C1`, metered unconditionally per entry per `R19-A-L1`). Bare
+        // outer row variables never deliver an `EffectHandle`.
+        let mut seen_mut_row: HashSet<RowVarId> = HashSet::new();
+        let row_log_start = frame
+            .pre_mut_row_log_len
+            .min(self.effects.mutated_row_vars.len());
+        for &rv in &self.effects.mutated_row_vars[row_log_start..] {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            if rv.0 >= frame.pre_row_vars_len || !seen_mut_row.insert(rv) {
+                continue;
+            }
+            match self.arena.row_vars.get(rv.0) {
+                Some(super::RowVarState::LinkEffect(erow)) => {
+                    self.collect_effect_row_tag_ids(
+                        erow,
+                        side_channel_tags,
+                        &mut visited_row,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Some(super::RowVarState::LinkField(frow)) => {
+                    self.scan_field_row_non_handle_tags(
+                        frow,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Some(super::RowVarState::UnboundField {
+                    homogeneous: Some(hom),
+                    ..
+                }) => {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        hom,
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+
+        // Scan every pre-existing outer `TyVarId` mutated during this scope
+        // (`R18-C1`, `R19-B-C1`, `R19-A-L1`), deduplicated by pruned root.
+        // Mutated outer unification variables are non-handle-delivering side
+        // channels (including sealed `opaque` box setters and outer
+        // `EffectHandle` payloads) and MUST NEVER use `run_colocated_branch_scan`
+        // or be excused by `returned_handles` (`set-and-return` soundness).
+        let mut seen_mut_ty: HashSet<TyVarId> = HashSet::new();
+        let ty_log_start = frame
+            .pre_mut_ty_log_len
+            .min(self.effects.mutated_ty_vars.len());
+        for &tv in &self.effects.mutated_ty_vars[ty_log_start..] {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            if tv.0 >= frame.pre_ty_vars_len {
+                continue;
+            }
+            let mut cur_id = tv;
+            let mut chain_seen = false;
+            loop {
+                if !seen_mut_ty.insert(cur_id) {
+                    chain_seen = true;
+                    break;
+                }
+                *unify_steps = unify_steps.saturating_add(1);
+                if *unify_steps > super::MAX_UNIFY_STEPS {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while checking local effect escape",
+                        span,
+                    ));
+                }
+                match self.arena.ty_vars.get(cur_id.0) {
+                    Some(super::TyVarState::Link(Ty::Var(next_id))) => {
+                        cur_id = *next_id;
+                    }
+                    _ => break,
+                }
+            }
+            if chain_seen {
+                continue;
+            }
+            match self.arena.ty_vars.get(cur_id.0) {
+                Some(super::TyVarState::Unbound {
+                    record: Some(_), ..
+                }) => {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        &Ty::Var(cur_id),
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Some(super::TyVarState::Link(target)) => {
+                    if matches!(
+                        target,
+                        Ty::Unit
+                            | Ty::Bool
+                            | Ty::Int
+                            | Ty::Float
+                            | Ty::Rat
+                            | Ty::String
+                            | Ty::Keyword
+                            | Ty::Bytes
+                            | Ty::FloatArray
+                            | Ty::Regex
+                            | Ty::Never
+                            | Ty::Skolem(_, _)
+                            | Ty::Singleton(_)
+                    ) {
+                        continue;
+                    }
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        target,
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+
+        // Scan every dynamically-dispatched escape payload (`raise`, `warn`,
+        // `k.restart`, `k.try-restart`, instantiated/linked sink type/row vars,
+        // and solved sink trait constraints) observed inside this scope
+        // (`R19-B-C2`, `R20-B-C1`, `R20-A-C1`).
+        let payload_log_start = frame
+            .pre_payload_log_len
+            .min(self.effects.escape_payloads.len());
+        for payload in &self.effects.escape_payloads[payload_log_start..] {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            match payload {
+                super::EscapePayload::Ty(payload_ty) => {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        payload_ty,
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                super::EscapePayload::EffectRow(erow) => {
+                    self.collect_effect_row_tag_ids(
+                        erow,
+                        side_channel_tags,
+                        &mut visited_row,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                super::EscapePayload::FieldRow(frow) => {
+                    self.scan_field_row_non_handle_tags(
+                        frow,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+            }
+        }
+
+        // Scan any still-pending trait constraint that may resolve to an
+        // escape-sink `impl` or local given dictionary (`R20-B-C1`).
+        for wc_frame in &self.traits.wanted_stack {
+            for wc in wc_frame {
+                *unify_steps = unify_steps.saturating_add(1);
+                if *unify_steps > super::MAX_UNIFY_STEPS {
+                    return Err(Syntax::error(
+                        "Type inference exceeded unification complexity limit while checking local effect escape",
+                        span,
+                    ));
+                }
+                if !self.wanted_may_hit_escape_sink_impl(wc) {
+                    continue;
+                }
+                self.collect_effect_handles_and_fn_tags_inner(
+                    &wc.ty,
+                    None,
+                    None,
+                    side_channel_tags,
+                    0,
+                    &mut visited,
+                    &mut visited_row,
+                    &mut visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+                if let Some(ref mty) = wc.method_ty {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        mty,
+                        None,
+                        None,
+                        side_channel_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                if let Some(ref weff) = wc.effect {
+                    self.collect_effect_row_tag_ids(
+                        weff,
+                        side_channel_tags,
+                        &mut visited_row,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_no_escaping_local_effects_many(
+        &mut self,
+        frame: super::EffectScopeFrame,
+        result_tys: &[&Ty],
+        non_handle_tys: &[&Ty],
+        extra_eff_rows: &[&EffectRow],
+        extra_escaping_tag_ids: &[u64],
+        eff: &EffectRow,
+        pre_mut_len: usize,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if frame.tags.is_empty() {
             return Ok(());
         }
         let mut returned_handles: HashSet<u64> = HashSet::new();
-        let mut escaping_tags: Vec<EffectTag> = Vec::new();
-        let mut dummy_handles: HashSet<u64> = HashSet::new();
+        let mut co_located_handles: HashSet<u64> = HashSet::new();
+        let mut result_fn_tags: HashSet<u64> = extra_escaping_tag_ids.iter().copied().collect();
+        let mut side_channel_tags: HashSet<u64> = HashSet::new();
+        let mut delivery_memo: HashMap<String, Vec<ParamDelivery>> = HashMap::new();
+        let mut_bound = pre_mut_len.min(self.scopes.live_mut_syms.len());
 
         // Propagate effects from concrete deferred smartmatches without ever
         // mutating outer `smartmatch_stack` frames while inside speculative
         // backtracking (`trail_depth > 0`), so rollback cannot lose deferred `~~`.
         if self.arena.trail_depth == 0 {
-            self.drain_all_concrete_smartmatches()?;
-            let (eff_tags, _) = self.flatten_effect_row(eff);
-            escaping_tags.extend(eff_tags);
-            for frame in &self.traits.smartmatch_stack {
-                for sm in frame {
-                    let (sm_tags, _) = self.flatten_effect_row(&sm.eff);
-                    escaping_tags.extend(sm_tags);
-                    self.collect_effect_handles_and_fn_tags(
-                        &sm.lhs_ty,
-                        &mut dummy_handles,
-                        &mut escaping_tags,
-                        0,
-                    );
-                    self.collect_effect_handles_and_fn_tags(
-                        &sm.rhs_ty,
-                        &mut dummy_handles,
-                        &mut escaping_tags,
-                        0,
-                    );
-                }
-            }
+            self.drain_all_concrete_smartmatches(span)?;
+            let mut unify_steps = self.limits.unify_steps;
+            let scan_res = self.scan_local_effect_escape_channels(
+                &frame,
+                result_tys,
+                non_handle_tys,
+                extra_eff_rows,
+                eff,
+                mut_bound,
+                None,
+                &mut returned_handles,
+                &mut co_located_handles,
+                &mut result_fn_tags,
+                &mut side_channel_tags,
+                &mut delivery_memo,
+                adt_vis,
+                &mut unify_steps,
+                span,
+            );
+            self.limits.unify_steps = unify_steps;
+            scan_res?;
         } else {
-            let all_pending: Vec<super::traits::DeferredSmartMatch> = self
-                .traits
-                .smartmatch_stack
-                .iter()
-                .flat_map(|frame| frame.iter().cloned())
-                .collect();
-            let probe_mark = self.begin_trail();
-            let mut probe_wanted = Vec::new();
-            let probe_res =
-                self.drain_resolved_smartmatches(all_pending, &mut probe_wanted, true);
-            match probe_res {
-                Ok(still_pending) => {
-                    let (eff_tags, _) = self.flatten_effect_row(eff);
-                    escaping_tags.extend(eff_tags);
-                    for sm in &still_pending {
-                        let (sm_tags, _) = self.flatten_effect_row(&sm.eff);
-                        escaping_tags.extend(sm_tags);
-                        self.collect_effect_handles_and_fn_tags(
-                            &sm.lhs_ty,
-                            &mut dummy_handles,
-                            &mut escaping_tags,
-                            0,
+            let total_pending: usize = self.traits.smartmatch_stack.iter().map(Vec::len).sum();
+            if total_pending == 0 {
+                let mut unify_steps = self.limits.unify_steps;
+                let scan_res = self.scan_local_effect_escape_channels(
+                    &frame,
+                    result_tys,
+                    non_handle_tys,
+                    extra_eff_rows,
+                    eff,
+                    mut_bound,
+                    Some(&[]),
+                    &mut returned_handles,
+                    &mut co_located_handles,
+                    &mut result_fn_tags,
+                    &mut side_channel_tags,
+                    &mut delivery_memo,
+                    adt_vis,
+                    &mut unify_steps,
+                    span,
+                );
+                self.limits.unify_steps = unify_steps;
+                scan_res?;
+            } else {
+                self.charge_pending_smartmatches_cost(span)?;
+                let all_pending: Vec<super::traits::DeferredSmartMatch> = self
+                    .traits
+                    .smartmatch_stack
+                    .iter()
+                    .flat_map(|sm_frame| sm_frame.iter().cloned())
+                    .collect();
+                let probe_mark = self.begin_trail();
+                let mut probe_wanted = Vec::new();
+                let probe_res =
+                    self.drain_resolved_smartmatches(all_pending, &mut probe_wanted, true);
+                match probe_res {
+                    Ok(still_pending) => {
+                        let mut unify_steps = self.limits.unify_steps;
+                        // Scan every escaping channel BEFORE rolling back `probe_mark`
+                        // so links resolved by `drain_resolved_smartmatches` are observed.
+                        let collect_res = self.scan_local_effect_escape_channels(
+                            &frame,
+                            result_tys,
+                            non_handle_tys,
+                            extra_eff_rows,
+                            eff,
+                            mut_bound,
+                            Some(&still_pending),
+                            &mut returned_handles,
+                            &mut co_located_handles,
+                            &mut result_fn_tags,
+                            &mut side_channel_tags,
+                            &mut delivery_memo,
+                            adt_vis,
+                            &mut unify_steps,
+                            span,
                         );
-                        self.collect_effect_handles_and_fn_tags(
-                            &sm.rhs_ty,
-                            &mut dummy_handles,
-                            &mut escaping_tags,
-                            0,
-                        );
+                        self.limits.unify_steps = unify_steps;
+                        self.rollback_trail(probe_mark);
+                        collect_res?;
                     }
-                    self.rollback_trail(probe_mark);
-                }
-                Err(err) => {
-                    self.rollback_trail(probe_mark);
-                    return Err(err);
+                    Err(err) => {
+                        self.rollback_trail(probe_mark);
+                        return Err(err);
+                    }
                 }
             }
         }
 
-        self.collect_effect_handles_and_fn_tags(
-            result_ty,
-            &mut returned_handles,
-            &mut escaping_tags,
-            0,
-        );
-        for sym in pre_mut_syms {
-            if let Some(sch) = self.scopes.env.get(sym) {
-                self.collect_effect_handles_and_fn_tags(
-                    &sch.ty,
-                    &mut dummy_handles,
-                    &mut escaping_tags,
-                    0,
-                );
-            }
-        }
-        for tag in local_tags {
-            if returned_handles.contains(&tag.id) {
-                if let Some(parent) = self.effects.effect_scope_stack.last_mut() {
-                    parent.push(tag);
-                }
-            } else if escaping_tags.iter().any(|t| t.id == tag.id) {
+        for tag in frame.tags {
+            if side_channel_tags.contains(&tag.id) {
                 return Err(Syntax::error(
                     &format!(
                         "Local effect `{}` escapes its declaring scope without its handle and can never be handled by callers; handle it inside this scope, return its handle, or declare it at top level",
+                        tag.name
+                    ),
+                    span,
+                ));
+            } else if returned_handles.contains(&tag.id) {
+                if let Some(parent) = self.effects.effect_scope_stack.last_mut() {
+                    Self::push_effect_tag_dedup(&mut parent.tags, tag);
+                }
+            } else if result_fn_tags.contains(&tag.id) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Local effect `{}` escapes its declaring scope without its handle and can never be handled by callers; handle it inside this scope, return its handle, or declare it at top level",
+                        tag.name
+                    ),
+                    span,
+                ));
+            } else if co_located_handles.contains(&tag.id) {
+                if let Some(parent) = self.effects.effect_scope_stack.last_mut() {
+                    Self::push_effect_tag_dedup(&mut parent.tags, tag);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Defense-in-depth escape check for rigid `impl` / contract effect-parameter
+    /// Skolem tags across the enclosing `eff`, pre-existing outer `mut` bindings,
+    /// and outer deferred smartmatches.
+    pub(super) fn check_no_escaping_impl_effect_skolems(
+        &mut self,
+        skolem_eff_tags: &[EffectTag],
+        eff: &EffectRow,
+        pre_mut_len: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if skolem_eff_tags.is_empty() {
+            return Ok(());
+        }
+        let mut leaked_tags: HashSet<u64> = HashSet::new();
+        let mut visited: HashSet<(TyVarId, bool)> = HashSet::new();
+        let mut visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
+        let mut visited_named: HashSet<String> = HashSet::new();
+        let mut delivery_memo: HashMap<String, Vec<ParamDelivery>> = HashMap::new();
+        let mut unify_steps = self.limits.unify_steps;
+        let mut_bound = pre_mut_len.min(self.scopes.live_mut_syms.len());
+        let scan_res: Result<(), Syntax> = (|| {
+            self.collect_effect_row_tag_ids(
+                eff,
+                &mut leaked_tags,
+                &mut visited_row,
+                &mut unify_steps,
+                span,
+            )?;
+            let adt_vis = super::AdtEscapeVisibility::ActiveScope;
+            for &(sym, _) in &self.scopes.live_mut_syms[..mut_bound] {
+                if let Some(sch) = self.scopes.env.get(&sym) {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        &sch.ty,
+                        None,
+                        None,
+                        &mut leaked_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        &mut delivery_memo,
+                        &adt_vis,
+                        &mut unify_steps,
+                        span,
+                    )?;
+                }
+            }
+            for frame in &self.traits.smartmatch_stack {
+                for sm in frame {
+                    self.collect_effect_row_tag_ids(
+                        &sm.eff,
+                        &mut leaked_tags,
+                        &mut visited_row,
+                        &mut unify_steps,
+                        span,
+                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        &sm.lhs_ty,
+                        None,
+                        None,
+                        &mut leaked_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        &mut delivery_memo,
+                        &adt_vis,
+                        &mut unify_steps,
+                        span,
+                    )?;
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        &sm.rhs_ty,
+                        None,
+                        None,
+                        &mut leaked_tags,
+                        0,
+                        &mut visited,
+                        &mut visited_row,
+                        &mut visited_named,
+                        &mut delivery_memo,
+                        &adt_vis,
+                        &mut unify_steps,
+                        span,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        self.limits.unify_steps = unify_steps;
+        scan_res?;
+        for tag in skolem_eff_tags {
+            if leaked_tags.contains(&tag.id) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Rigid polymorphic effect variable `{}` cannot escape its `impl` or contract scope",
                         tag.name
                     ),
                     span,
@@ -1801,47 +4215,2285 @@ impl Unifier {
         Ok(())
     }
 
-    fn collect_effect_handles_and_fn_tags(
+    fn collect_effect_row_tag_ids(
+        &self,
+        row: &EffectRow,
+        tag_ids: &mut HashSet<u64>,
+        visited_row: &mut HashSet<(RowVarId, bool)>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut cur = row;
+        loop {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            match cur {
+                EffectRow::Empty => return Ok(()),
+                EffectRow::Extend { tag, tail } => {
+                    tag_ids.insert(tag.id);
+                    cur = tail;
+                }
+                EffectRow::Var(id) => {
+                    if !visited_row.insert((*id, false)) {
+                        return Ok(());
+                    }
+                    match self.arena.row_vars.get(id.0) {
+                        Some(super::RowVarState::LinkEffect(next)) => cur = next,
+                        _ => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `exports` (or any transitively nested exported
+    /// submodule) publicly exports a non-opaque, unsealed `TypeDef::Adt` with
+    /// canonical name `qname` (`R20-B-C2`).
+    fn module_exports_adt_qname(
+        exports: &super::ModuleExports,
+        qname: &str,
+        seen_mods: &mut HashSet<usize>,
+        unify_steps: &mut usize,
+        depth: usize,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Ok(false);
+        }
+        let ptr = exports as *const super::ModuleExports as usize;
+        if !seen_mods.insert(ptr) {
+            return Ok(false);
+        }
+        for (tdef, _) in exports.traits.types.values() {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            if matches!(
+                tdef,
+                TypeDef::Adt(a) if a.qualified_name == qname && !a.is_opaque && !a.sealed
+            ) {
+                return Ok(true);
+            }
+        }
+        for sub in exports.nested.values() {
+            if Self::module_exports_adt_qname(sub, qname, seen_mods, unify_steps, depth + 1, span)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn adt_visible_in_outer_modules(
+        &self,
+        qname: &str,
+        excluded_mod_syms: Option<&HashSet<UniqueSymbol>>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        let mut seen_mods: HashSet<usize> = HashSet::new();
+        for (sym, exports) in self.scopes.modules.iter() {
+            *unify_steps = unify_steps.saturating_add(1);
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            if self.scopes.dead_mod_syms.contains_key(sym) {
+                continue;
+            }
+            if excluded_mod_syms.is_some_and(|ex| ex.contains(sym)) {
+                continue;
+            }
+            if Self::module_exports_adt_qname(
+                exports,
+                qname,
+                &mut seen_mods,
+                unify_steps,
+                0,
+                span,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `true` iff callers outside the exiting scope/module can
+    /// legally import or pattern-match `adt`'s constructors (`R20-B-C2`).
+    /// Private/out-of-scope non-opaque ADTs MUST NOT deliver handles because
+    /// callers cannot destructure them to obtain the wrapped `EffectHandle`.
+    fn is_adt_accessible_for_escape(
+        &self,
+        adt: &super::AdtDef,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        if adt.is_opaque || adt.sealed {
+            return Ok(false);
+        }
+        let qname = adt.qualified_name.as_str();
+        match adt_vis {
+            super::AdtEscapeVisibility::ActiveScope => {
+                if self.scopes.type_defs.values().any(|d| {
+                    matches!(
+                        d,
+                        TypeDef::Adt(a) if a.qualified_name == qname && !a.is_opaque && !a.sealed
+                    )
+                }) {
+                    return Ok(true);
+                }
+                self.adt_visible_in_outer_modules(qname, None, unify_steps, span)
+            }
+            super::AdtEscapeVisibility::ExitingLexicalScope {
+                exiting_qnames,
+                excluded_type_def_keys,
+                restored_qnames,
+                excluded_mod_syms,
+            } => {
+                if exiting_qnames.contains(qname) {
+                    return Ok(false);
+                }
+                if restored_qnames.contains(qname) {
+                    return Ok(true);
+                }
+                if self.scopes.type_defs.iter().any(|(k, d)| {
+                    !excluded_type_def_keys.contains(k)
+                        && matches!(
+                            d,
+                            TypeDef::Adt(a)
+                                if a.qualified_name == qname && !a.is_opaque && !a.sealed
+                        )
+                }) {
+                    return Ok(true);
+                }
+                self.adt_visible_in_outer_modules(
+                    qname,
+                    Some(excluded_mod_syms),
+                    unify_steps,
+                    span,
+                )
+            }
+            super::AdtEscapeVisibility::ExitingModule { exported_qnames } => {
+                if exported_qnames.contains(qname) {
+                    return Ok(true);
+                }
+                if self.scopes.type_defs.values().any(|d| {
+                    matches!(
+                        d,
+                        TypeDef::Adt(a) if a.qualified_name == qname && !a.is_opaque && !a.sealed
+                    )
+                }) {
+                    return Ok(true);
+                }
+                self.adt_visible_in_outer_modules(qname, None, unify_steps, span)
+            }
+        }
+    }
+
+    /// Computes monotone handle-delivery modes for each type parameter of a
+    /// nominal `TypeDef` (`UnconditionalProduct`, `CoLocatedBranch`, or `None`),
+    /// distinct from algebraic subtyping variance so double-negated callbacks,
+    /// double-negated types, opaque wrappers, and private/out-of-scope ADTs
+    /// (`R20-B-C2`) never forge handle ownership.
+    ///
+    /// Threads cumulative `depth` across all mutual recursion with
+    /// `scan_pte_handle_delivery` and `mark_pte_vars_disallowed`, failing closed
+    /// conservatively to `ParamDelivery::None` whenever `depth > MAX_TY_WALK_DEPTH`.
+    #[allow(clippy::too_many_arguments)]
+    fn type_def_handle_delivery_modes(
+        &self,
+        name: &str,
+        memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        visiting: &mut HashSet<String>,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(Vec<ParamDelivery>, bool), Syntax> {
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        let Some(def) = self.lookup_canonical_type_def(name) else {
+            return Ok((Vec::new(), false));
+        };
+        let qname = def.qualified_name();
+        if let Some(cached) = memo.get(qname) {
+            return Ok((cached.clone(), false));
+        }
+        let (param_count, is_blocked) = match def {
+            TypeDef::Adt(adt) => (
+                adt.param_count,
+                !self.is_adt_accessible_for_escape(adt, adt_vis, unify_steps, span)?,
+            ),
+            TypeDef::Record(rec) => (rec.param_count, rec.is_opaque || rec.sealed),
+            TypeDef::Alias {
+                param_count,
+                is_opaque,
+                sealed,
+                ..
+            }
+            | TypeDef::Contract {
+                param_count,
+                is_opaque,
+                sealed,
+                ..
+            } => (*param_count, *is_opaque || *sealed),
+        };
+        if param_count == 0 || is_blocked {
+            let res = vec![ParamDelivery::None; param_count];
+            memo.insert(qname.to_string(), res.clone());
+            return Ok((res, false));
+        }
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Ok((vec![ParamDelivery::None; param_count], true));
+        }
+        if !visiting.insert(qname.to_string()) {
+            return Ok((vec![ParamDelivery::None; param_count], true));
+        }
+        let mut uncond = vec![false; param_count];
+        let mut data_pos = vec![false; param_count];
+        let mut disallowed = vec![false; param_count];
+        let mut hit_cycle = false;
+        let scan_res: Result<(), Syntax> = match def {
+            TypeDef::Record(rec) => {
+                for (_, fty) in &rec.fields {
+                    self.scan_pte_handle_delivery(
+                        fty,
+                        qname,
+                        param_count,
+                        true,
+                        &mut uncond,
+                        &mut data_pos,
+                        &mut disallowed,
+                        memo,
+                        visiting,
+                        adt_vis,
+                        &mut hit_cycle,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            TypeDef::Alias { target, .. } => self.scan_pte_handle_delivery(
+                target,
+                qname,
+                param_count,
+                true,
+                &mut uncond,
+                &mut data_pos,
+                &mut disallowed,
+                memo,
+                visiting,
+                adt_vis,
+                &mut hit_cycle,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
+            TypeDef::Contract { base, .. } => self.scan_pte_handle_delivery(
+                base,
+                qname,
+                param_count,
+                true,
+                &mut uncond,
+                &mut data_pos,
+                &mut disallowed,
+                memo,
+                visiting,
+                adt_vis,
+                &mut hit_cycle,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
+            TypeDef::Adt(adt) => {
+                let single_ctor = adt.constructors.len() == 1;
+                for payload in adt.constructors.values().flatten() {
+                    self.scan_pte_handle_delivery(
+                        payload,
+                        qname,
+                        param_count,
+                        single_ctor,
+                        &mut uncond,
+                        &mut data_pos,
+                        &mut disallowed,
+                        memo,
+                        visiting,
+                        adt_vis,
+                        &mut hit_cycle,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+        };
+        visiting.remove(qname);
+        scan_res?;
+        let mut modes = Vec::with_capacity(param_count);
+        for i in 0..param_count {
+            let mode = if uncond[i] {
+                ParamDelivery::UnconditionalProduct
+            } else if data_pos[i] && !disallowed[i] {
+                ParamDelivery::CoLocatedBranch
+            } else {
+                ParamDelivery::None
+            };
+            modes.push(mode);
+        }
+        if !hit_cycle {
+            memo.insert(qname.to_string(), modes.clone());
+        }
+        Ok((modes, hit_cycle))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_pte_vars_disallowed(
+        &self,
+        pte: &PortableTypeExpr,
+        param_count: usize,
+        disallowed: &mut [bool],
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            disallowed.fill(true);
+            return Ok(());
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        match pte {
+            PortableTypeExpr::Var(idx) => {
+                if (*idx as usize) < param_count {
+                    disallowed[*idx as usize] = true;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                self.mark_pte_vars_disallowed(inner, param_count, disallowed, depth + 1, unify_steps, span)
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs)
+            | PortableTypeExpr::Named(_, xs) => {
+                for x in xs {
+                    self.mark_pte_vars_disallowed(x, param_count, disallowed, depth + 1, unify_steps, span)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.mark_pte_vars_disallowed(fty, param_count, disallowed, depth + 1, unify_steps, span)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Function { arg, ret, .. } => {
+                self.mark_pte_vars_disallowed(arg, param_count, disallowed, depth + 1, unify_steps, span)?;
+                self.mark_pte_vars_disallowed(ret, param_count, disallowed, depth + 1, unify_steps, span)
+            }
+            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                for hf in has_fields {
+                    for (_, fty) in &hf.fields {
+                        self.mark_pte_vars_disallowed(
+                            fty,
+                            param_count,
+                            disallowed,
+                            depth + 1,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                }
+                self.mark_pte_vars_disallowed(ty, param_count, disallowed, depth + 1, unify_steps, span)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_pte_handle_delivery(
+        &self,
+        pte: &PortableTypeExpr,
+        current_qname: &str,
+        param_count: usize,
+        in_uncond: bool,
+        uncond: &mut [bool],
+        data_pos: &mut [bool],
+        disallowed: &mut [bool],
+        memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        visiting: &mut HashSet<String>,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        hit_cycle: &mut bool,
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            uncond.fill(false);
+            disallowed.fill(true);
+            *hit_cycle = true;
+            return Ok(());
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        match pte {
+            PortableTypeExpr::Var(idx) => {
+                let i = *idx as usize;
+                if i < param_count {
+                    if in_uncond {
+                        uncond[i] = true;
+                    }
+                    data_pos[i] = true;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Tuple(xs) => {
+                for x in xs {
+                    self.scan_pte_handle_delivery(
+                        x,
+                        current_qname,
+                        param_count,
+                        in_uncond,
+                        uncond,
+                        data_pos,
+                        disallowed,
+                        memo,
+                        visiting,
+                        adt_vis,
+                        hit_cycle,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.scan_pte_handle_delivery(
+                        fty,
+                        current_qname,
+                        param_count,
+                        in_uncond,
+                        uncond,
+                        data_pos,
+                        disallowed,
+                        memo,
+                        visiting,
+                        adt_vis,
+                        hit_cycle,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::List(inner) => self.scan_pte_handle_delivery(
+                inner,
+                current_qname,
+                param_count,
+                false,
+                uncond,
+                data_pos,
+                disallowed,
+                memo,
+                visiting,
+                adt_vis,
+                hit_cycle,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
+            PortableTypeExpr::Union(xs) => {
+                for x in xs {
+                    self.scan_pte_handle_delivery(
+                        x,
+                        current_qname,
+                        param_count,
+                        false,
+                        uncond,
+                        data_pos,
+                        disallowed,
+                        memo,
+                        visiting,
+                        adt_vis,
+                        hit_cycle,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Named(sub_name, sub_args)
+                if (sub_name == "Set" || sub_name == "List") && sub_args.len() == 1 =>
+            {
+                self.scan_pte_handle_delivery(
+                    &sub_args[0],
+                    current_qname,
+                    param_count,
+                    false,
+                    uncond,
+                    data_pos,
+                    disallowed,
+                    memo,
+                    visiting,
+                    adt_vis,
+                    hit_cycle,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
+            }
+            PortableTypeExpr::Named(sub_name, sub_args)
+                if sub_name == "Map" && sub_args.len() == 2 =>
+            {
+                self.mark_pte_vars_disallowed(
+                    &sub_args[0],
+                    param_count,
+                    disallowed,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                self.scan_pte_handle_delivery(
+                    &sub_args[1],
+                    current_qname,
+                    param_count,
+                    false,
+                    uncond,
+                    data_pos,
+                    disallowed,
+                    memo,
+                    visiting,
+                    adt_vis,
+                    hit_cycle,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
+            }
+            PortableTypeExpr::Named(sub_name, sub_args) => {
+                if crate::common::builtin_type_arity(sub_name).is_some() {
+                    for sub_arg in sub_args {
+                        self.mark_pte_vars_disallowed(
+                            sub_arg,
+                            param_count,
+                            disallowed,
+                            depth + 1,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                if let Some(sub_def) = self.lookup_canonical_type_def(sub_name) {
+                    let sub_qname = sub_def.qualified_name();
+                    if visiting.contains(sub_qname) {
+                        *hit_cycle = true;
+                        // Only identity self-recursion (`T a b` -> `T a b`)
+                        // preserves parameter delivery indices; any permuted
+                        // parameter (`Bad b a`), nested wrapper, or mutual cycle
+                        // fails closed by marking all referenced vars disallowed.
+                        for (j, sub_arg) in sub_args.iter().enumerate() {
+                            let is_identity_self_rec = sub_qname == current_qname
+                                && matches!(sub_arg, PortableTypeExpr::Var(idx) if *idx as usize == j);
+                            if !is_identity_self_rec {
+                                self.mark_pte_vars_disallowed(
+                                    sub_arg,
+                                    param_count,
+                                    disallowed,
+                                    depth + 1,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                let (sub_modes, sub_cycle) = self.type_def_handle_delivery_modes(
+                    sub_name,
+                    memo,
+                    visiting,
+                    adt_vis,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                if sub_cycle {
+                    *hit_cycle = true;
+                }
+                if sub_modes.len() == sub_args.len() {
+                    for (j, sub_arg) in sub_args.iter().enumerate() {
+                        match sub_modes[j] {
+                            ParamDelivery::UnconditionalProduct => {
+                                self.scan_pte_handle_delivery(
+                                    sub_arg,
+                                    current_qname,
+                                    param_count,
+                                    in_uncond,
+                                    uncond,
+                                    data_pos,
+                                    disallowed,
+                                    memo,
+                                    visiting,
+                                    adt_vis,
+                                    hit_cycle,
+                                    depth + 1,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                            ParamDelivery::CoLocatedBranch => {
+                                self.scan_pte_handle_delivery(
+                                    sub_arg,
+                                    current_qname,
+                                    param_count,
+                                    false,
+                                    uncond,
+                                    data_pos,
+                                    disallowed,
+                                    memo,
+                                    visiting,
+                                    adt_vis,
+                                    hit_cycle,
+                                    depth + 1,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                            ParamDelivery::None => {
+                                self.mark_pte_vars_disallowed(
+                                    sub_arg,
+                                    param_count,
+                                    disallowed,
+                                    depth + 1,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                        }
+                    }
+                } else {
+                    for sub_arg in sub_args {
+                        self.mark_pte_vars_disallowed(
+                            sub_arg,
+                            param_count,
+                            disallowed,
+                            depth + 1,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Function { .. }
+            | PortableTypeExpr::Neg(_)
+            | PortableTypeExpr::Intersection(_)
+            | PortableTypeExpr::Constrained { .. } => self.mark_pte_vars_disallowed(
+                pte,
+                param_count,
+                disallowed,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    fn collect_portable_effect_row_tag_ids(
+        &self,
+        row: &PortableEffectRow,
+        fn_tags: &mut HashSet<u64>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if let Some(ref resolved) = row.resolved_tags {
+            *unify_steps = unify_steps.saturating_add(resolved.len());
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            for tag in resolved {
+                fn_tags.insert(tag.id);
+            }
+        } else {
+            *unify_steps = unify_steps.saturating_add(row.tags.len());
+            if *unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking local effect escape",
+                    span,
+                ));
+            }
+            for name in &row.tags {
+                if let Some(tag) = self.effects.effect_tags_by_name.get(name) {
+                    fn_tags.insert(tag.id);
+                } else if let Some(expanded) = self.effects.effect_aliases.get(name) {
+                    *unify_steps = unify_steps.saturating_add(expanded.len());
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    for tag in expanded {
+                        fn_tags.insert(tag.id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_pte_effect_tags(
+        &self,
+        pte: &PortableTypeExpr,
+        fn_tags: &mut HashSet<u64>,
+        visited_named: &mut HashSet<String>,
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum type nesting depth while checking local effect escape",
+                span,
+            ));
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        match pte {
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                if let Some(ref eff_row) = effects {
+                    self.collect_portable_effect_row_tag_ids(eff_row, fn_tags, unify_steps, span)?;
+                }
+                self.collect_pte_effect_tags(arg, fn_tags, visited_named, depth + 1, unify_steps, span)?;
+                self.collect_pte_effect_tags(ret, fn_tags, visited_named, depth + 1, unify_steps, span)
+            }
+            PortableTypeExpr::Named(sub_name, sub_args) => {
+                self.collect_type_def_effect_tags(
+                    sub_name,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                for arg in sub_args {
+                    self.collect_pte_effect_tags(
+                        arg,
+                        fn_tags,
+                        visited_named,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                self.collect_pte_effect_tags(inner, fn_tags, visited_named, depth + 1, unify_steps, span)
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    self.collect_pte_effect_tags(x, fn_tags, visited_named, depth + 1, unify_steps, span)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, fty) in fields {
+                    self.collect_pte_effect_tags(fty, fn_tags, visited_named, depth + 1, unify_steps, span)?;
+                }
+                Ok(())
+            }
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                for c in constraints {
+                    if let Some(ref eff_row) = c.effect {
+                        self.collect_portable_effect_row_tag_ids(
+                            eff_row,
+                            fn_tags,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                }
+                for hf in has_fields {
+                    for (_, fty) in &hf.fields {
+                        self.collect_pte_effect_tags(
+                            fty,
+                            fn_tags,
+                            visited_named,
+                            depth + 1,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                }
+                self.collect_pte_effect_tags(ty, fn_tags, visited_named, depth + 1, unify_steps, span)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn collect_type_def_effect_tags(
+        &self,
+        name: &str,
+        fn_tags: &mut HashSet<u64>,
+        visited_named: &mut HashSet<String>,
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum type nesting depth while checking local effect escape",
+                span,
+            ));
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        let Some(def) = self.lookup_canonical_type_def(name) else {
+            return Ok(());
+        };
+        self.collect_type_def_ref_effect_tags(
+            def,
+            fn_tags,
+            visited_named,
+            depth,
+            unify_steps,
+            span,
+        )
+    }
+
+    /// Scans a borrowed [`TypeDef`] body (and any transitively referenced
+    /// nominal types) for concrete generative effect tag IDs (`R18-C2`).
+    pub(super) fn collect_type_def_ref_effect_tags(
+        &self,
+        def: &TypeDef,
+        fn_tags: &mut HashSet<u64>,
+        visited_named: &mut HashSet<String>,
+        depth: usize,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum type nesting depth while checking local effect escape",
+                span,
+            ));
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        let qname = def.qualified_name();
+        if !visited_named.insert(qname.to_string()) {
+            return Ok(());
+        }
+        match def {
+            TypeDef::Record(rec) => {
+                for (_, fty) in &rec.fields {
+                    self.collect_pte_effect_tags(
+                        fty,
+                        fn_tags,
+                        visited_named,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            TypeDef::Adt(adt) => {
+                for payload in adt.constructors.values().flatten() {
+                    self.collect_pte_effect_tags(
+                        payload,
+                        fn_tags,
+                        visited_named,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            TypeDef::Alias { target, .. } => self.collect_pte_effect_tags(
+                target,
+                fn_tags,
+                visited_named,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
+            TypeDef::Contract { base, .. } => self.collect_pte_effect_tags(
+                base,
+                fn_tags,
+                visited_named,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
+        }
+    }
+
+    /// Walks a normalized `ImplDef::target_template` (whose `Ty::Var` /
+    /// `RowVarId` slots are template parameter indices rather than arena IDs)
+    /// to collect every concrete generative `EffectTag` ID reachable directly
+    /// or inside referenced `Ty::Named` bodies (`R18-C2`).
+    pub(super) fn collect_template_ty_effect_tags(
         &self,
         ty: &Ty,
-        handles: &mut HashSet<u64>,
-        fn_tags: &mut Vec<EffectTag>,
+        fn_tags: &mut HashSet<u64>,
+        visited_named: &mut HashSet<String>,
         depth: usize,
-    ) {
-        if depth > 64 {
-            return;
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum type nesting depth while checking local effect escape",
+                span,
+            ));
         }
-        match self.prune_ty(ty) {
-            Ty::EffectHandle { tag, arg, ret } => {
-                handles.insert(tag.id);
-                self.collect_effect_handles_and_fn_tags(&arg, handles, fn_tags, depth + 1);
-                self.collect_effect_handles_and_fn_tags(&ret, handles, fn_tags, depth + 1);
-            }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        match ty {
             Ty::Function { arg, ret, effect } => {
-                let (tags, _) = self.flatten_effect_row(&effect);
-                fn_tags.extend(tags);
-                self.collect_effect_handles_and_fn_tags(&arg, handles, fn_tags, depth + 1);
-                self.collect_effect_handles_and_fn_tags(&ret, handles, fn_tags, depth + 1);
-            }
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
-                for x in &xs {
-                    self.collect_effect_handles_and_fn_tags(x, handles, fn_tags, depth + 1);
+                let mut er = effect;
+                loop {
+                    *unify_steps = unify_steps.saturating_add(1);
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    match er {
+                        EffectRow::Empty | EffectRow::Var(_) => break,
+                        EffectRow::Extend { tag, tail } => {
+                            fn_tags.insert(tag.id);
+                            er = tail;
+                        }
+                    }
                 }
+                self.collect_template_ty_effect_tags(
+                    arg,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_template_ty_effect_tags(
+                    ret,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
             }
-            Ty::List(x) | Ty::Set(x) | Ty::Neg(x) => {
-                self.collect_effect_handles_and_fn_tags(&x, handles, fn_tags, depth + 1);
+            Ty::EffectHandle { tag, arg, ret } => {
+                fn_tags.insert(tag.id);
+                self.collect_template_ty_effect_tags(
+                    arg,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_template_ty_effect_tags(
+                    ret,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
             }
+            Ty::Named(name, args) => {
+                self.collect_type_def_effect_tags(
+                    name,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                for a in args {
+                    self.collect_template_ty_effect_tags(
+                        a,
+                        fn_tags,
+                        visited_named,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                for x in xs {
+                    self.collect_template_ty_effect_tags(
+                        x,
+                        fn_tags,
+                        visited_named,
+                        depth + 1,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::List(x) | Ty::Set(x) | Ty::Neg(x) => self.collect_template_ty_effect_tags(
+                x,
+                fn_tags,
+                visited_named,
+                depth + 1,
+                unify_steps,
+                span,
+            ),
             Ty::Map(k, v) => {
-                self.collect_effect_handles_and_fn_tags(&k, handles, fn_tags, depth + 1);
-                self.collect_effect_handles_and_fn_tags(&v, handles, fn_tags, depth + 1);
+                self.collect_template_ty_effect_tags(
+                    k,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_template_ty_effect_tags(
+                    v,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )
             }
             Ty::Record(row) | Ty::Variant(row) => {
-                let (fields, _) = self.flatten_field_row(&row);
-                for v in fields.values() {
-                    self.collect_effect_handles_and_fn_tags(v, handles, fn_tags, depth + 1);
+                let mut cur = row;
+                loop {
+                    *unify_steps = unify_steps.saturating_add(1);
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    match cur {
+                        FieldRow::Empty | FieldRow::Var(_) => return Ok(()),
+                        FieldRow::Extend { ty: fty, tail, .. } => {
+                            self.collect_template_ty_effect_tags(
+                                fty,
+                                fn_tags,
+                                visited_named,
+                                depth + 1,
+                                unify_steps,
+                                span,
+                            )?;
+                            cur = tail;
+                        }
+                    }
                 }
             }
-            _ => {}
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs a branch-local scan on a sum/optional/collection payload so handles
+    /// and thunks co-located inside the same branch cancel each other locally
+    /// without ever promoting handles to outer siblings or leaking branch-local
+    /// `visited` entries back into the parent product walk.
+    #[allow(clippy::too_many_arguments)]
+    fn run_colocated_branch_scan(
+        &self,
+        branch_ty: &Ty,
+        co_located_handles: &mut HashSet<u64>,
+        parent_fn_tags: &mut HashSet<u64>,
+        depth: usize,
+        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut local_handles: HashSet<u64> = HashSet::new();
+        let mut local_fn_tags: HashSet<u64> = HashSet::new();
+        let mut local_visited: HashSet<(TyVarId, bool)> = HashSet::new();
+        let mut local_visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
+        let mut local_visited_named: HashSet<String> = HashSet::new();
+        self.collect_effect_handles_and_fn_tags_inner(
+            branch_ty,
+            Some(&mut local_handles),
+            Some(co_located_handles),
+            &mut local_fn_tags,
+            depth,
+            &mut local_visited,
+            &mut local_visited_row,
+            &mut local_visited_named,
+            delivery_memo,
+            adt_vis,
+            unify_steps,
+            span,
+        )?;
+        co_located_handles.extend(local_handles.iter().copied());
+        for tag_id in local_fn_tags {
+            if !local_handles.contains(&tag_id) {
+                parent_fn_tags.insert(tag_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Walks `ty` to collect escaping function effect tag IDs (under all
+    /// polarities, including concrete effect rows inside `Ty::Named`
+    /// declaration bodies) and strictly unconditional-product `Ty::EffectHandle`
+    /// tag IDs.
+    ///
+    /// Soundness rules:
+    /// - Only unconditional product positions (`Ty::Tuple`, concrete `Ty::Record`
+    ///   fields, and non-opaque single-constructor `UnconditionalProduct` params
+    ///   of `Ty::Named`) deliver handles into `handles`.
+    /// - Functions (`arg` and `ret`), negations, intersections, open
+    ///   `RecordConstraint`s, open `homogeneous` row tails, `Map` keys, and
+    ///   opaque/sealed types permanently drop both `handles` and
+    ///   `co_located_handles` to `None`.
+    /// - Sum/optional/collection containers (`Ty::List`, `Ty::Set`, `Ty::Map`
+    ///   values, `Ty::Union`, `Ty::Variant`, and `CoLocatedBranch` params of
+    ///   non-opaque `Ty::Named` such as `Option` and `Result`) run a branch-local
+    ///   scan cancelling co-located thunks without promoting handles to siblings,
+    ///   ONLY when both `handles` and `co_located_handles` are `Some`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_effect_handles_and_fn_tags_inner(
+        &self,
+        ty: &Ty,
+        mut handles: Option<&mut HashSet<u64>>,
+        mut co_located_handles: Option<&mut HashSet<u64>>,
+        fn_tags: &mut HashSet<u64>,
+        depth: usize,
+        visited: &mut HashSet<(TyVarId, bool)>,
+        visited_row: &mut HashSet<(RowVarId, bool)>,
+        visited_named: &mut HashSet<String>,
+        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum type nesting depth while checking local effect escape",
+                span,
+            ));
+        }
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
+        let positive = handles.is_some();
+        match ty {
+            Ty::Var(start_id) => {
+                let mut cur_id = *start_id;
+                let mut first = true;
+                loop {
+                    if !visited.insert((cur_id, positive)) {
+                        return Ok(());
+                    }
+                    if !first {
+                        *unify_steps = unify_steps.saturating_add(1);
+                        if *unify_steps > super::MAX_UNIFY_STEPS {
+                            return Err(Syntax::error(
+                                "Type inference exceeded unification complexity limit while checking local effect escape",
+                                span,
+                            ));
+                        }
+                    }
+                    first = false;
+                    match self.arena.ty_vars.get(cur_id.0) {
+                        Some(super::TyVarState::Link(Ty::Var(next_id))) => {
+                            cur_id = *next_id;
+                        }
+                        Some(super::TyVarState::Link(target)) => {
+                            return self.collect_effect_handles_and_fn_tags_inner(
+                                target,
+                                handles,
+                                co_located_handles,
+                                fn_tags,
+                                depth + 1,
+                                visited,
+                                visited_row,
+                                visited_named,
+                                delivery_memo,
+                                adt_vis,
+                                unify_steps,
+                                span,
+                            );
+                        }
+                        Some(super::TyVarState::Unbound {
+                            record: Some(rc), ..
+                        }) => {
+                            for fty in rc.fields.values() {
+                                self.collect_effect_handles_and_fn_tags_inner(
+                                    fty,
+                                    None,
+                                    None,
+                                    fn_tags,
+                                    depth + 1,
+                                    visited,
+                                    visited_row,
+                                    visited_named,
+                                    delivery_memo,
+                                    adt_vis,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                            if let Some(ref hom) = rc.homogeneous {
+                                self.collect_effect_handles_and_fn_tags_inner(
+                                    hom,
+                                    None,
+                                    None,
+                                    fn_tags,
+                                    depth + 1,
+                                    visited,
+                                    visited_row,
+                                    visited_named,
+                                    delivery_memo,
+                                    adt_vis,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    }
+                }
+            }
+            Ty::EffectHandle { tag, arg, ret } => {
+                if let Some(h) = handles.as_deref_mut() {
+                    h.insert(tag.id);
+                    if let Some(co) = co_located_handles.as_deref_mut() {
+                        co.insert(tag.id);
+                    }
+                }
+                self.collect_effect_handles_and_fn_tags_inner(
+                    arg,
+                    None,
+                    None,
+                    fn_tags,
+                    depth + 1,
+                    visited,
+                    visited_row,
+                    visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_effect_handles_and_fn_tags_inner(
+                    ret,
+                    None,
+                    None,
+                    fn_tags,
+                    depth + 1,
+                    visited,
+                    visited_row,
+                    visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )
+            }
+            Ty::Function { arg, ret, effect } => {
+                self.collect_effect_row_tag_ids(
+                    effect,
+                    fn_tags,
+                    visited_row,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_effect_handles_and_fn_tags_inner(
+                    arg,
+                    None,
+                    None,
+                    fn_tags,
+                    depth + 1,
+                    visited,
+                    visited_row,
+                    visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+                self.collect_effect_handles_and_fn_tags_inner(
+                    ret,
+                    None,
+                    None,
+                    fn_tags,
+                    depth + 1,
+                    visited,
+                    visited_row,
+                    visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )
+            }
+            Ty::Named(name, xs) => {
+                self.collect_type_def_effect_tags(
+                    name,
+                    fn_tags,
+                    visited_named,
+                    depth + 1,
+                    unify_steps,
+                    span,
+                )?;
+                if !xs.is_empty() {
+                    if positive {
+                        let mut visiting = HashSet::new();
+                        let (modes, _) = self.type_def_handle_delivery_modes(
+                            name,
+                            delivery_memo,
+                            &mut visiting,
+                            adt_vis,
+                            depth + 1,
+                            unify_steps,
+                            span,
+                        )?;
+                        let has_modes = modes.len() == xs.len();
+                        for (idx, x) in xs.iter().enumerate() {
+                            let mode = if has_modes {
+                                modes[idx]
+                            } else {
+                                ParamDelivery::None
+                            };
+                            match mode {
+                                ParamDelivery::UnconditionalProduct => {
+                                    self.collect_effect_handles_and_fn_tags_inner(
+                                        x,
+                                        handles.as_deref_mut(),
+                                        co_located_handles.as_deref_mut(),
+                                        fn_tags,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                        visited_named,
+                                        delivery_memo,
+                                        adt_vis,
+                                        unify_steps,
+                                        span,
+                                    )?;
+                                }
+                                ParamDelivery::CoLocatedBranch => {
+                                    if let Some(co) = co_located_handles.as_deref_mut() {
+                                        self.run_colocated_branch_scan(
+                                            x,
+                                            co,
+                                            fn_tags,
+                                            depth + 1,
+                                            delivery_memo,
+                                            adt_vis,
+                                            unify_steps,
+                                            span,
+                                        )?;
+                                    } else {
+                                        self.collect_effect_handles_and_fn_tags_inner(
+                                            x,
+                                            None,
+                                            None,
+                                            fn_tags,
+                                            depth + 1,
+                                            visited,
+                                            visited_row,
+                                            visited_named,
+                                            delivery_memo,
+                                            adt_vis,
+                                            unify_steps,
+                                            span,
+                                        )?;
+                                    }
+                                }
+                                ParamDelivery::None => {
+                                    self.collect_effect_handles_and_fn_tags_inner(
+                                        x,
+                                        None,
+                                        None,
+                                        fn_tags,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                        visited_named,
+                                        delivery_memo,
+                                        adt_vis,
+                                        unify_steps,
+                                        span,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else {
+                        for x in xs {
+                            self.collect_effect_handles_and_fn_tags_inner(
+                                x,
+                                None,
+                                None,
+                                fn_tags,
+                                depth + 1,
+                                visited,
+                                visited_row,
+                                visited_named,
+                                delivery_memo,
+                                adt_vis,
+                                unify_steps,
+                                span,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Tuple(xs) => {
+                for x in xs {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        x,
+                        handles.as_deref_mut(),
+                        co_located_handles.as_deref_mut(),
+                        fn_tags,
+                        depth + 1,
+                        visited,
+                        visited_row,
+                        visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Union(xs) => {
+                for x in xs {
+                    if positive {
+                        if let Some(co) = co_located_handles.as_deref_mut() {
+                            self.run_colocated_branch_scan(
+                                x,
+                                co,
+                                fn_tags,
+                                depth + 1,
+                                delivery_memo,
+                                adt_vis,
+                                unify_steps,
+                                span,
+                            )?;
+                        } else {
+                            self.collect_effect_handles_and_fn_tags_inner(
+                                x,
+                                None,
+                                None,
+                                fn_tags,
+                                depth + 1,
+                                visited,
+                                visited_row,
+                                visited_named,
+                                delivery_memo,
+                                adt_vis,
+                                unify_steps,
+                                span,
+                            )?;
+                        }
+                    } else {
+                        self.collect_effect_handles_and_fn_tags_inner(
+                            x,
+                            None,
+                            None,
+                            fn_tags,
+                            depth + 1,
+                            visited,
+                            visited_row,
+                            visited_named,
+                            delivery_memo,
+                            adt_vis,
+                            unify_steps,
+                            span,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Intersection(xs) => {
+                for x in xs {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        x,
+                        None,
+                        None,
+                        fn_tags,
+                        depth + 1,
+                        visited,
+                        visited_row,
+                        visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::List(x) | Ty::Set(x) => {
+                if positive {
+                    if let Some(co) = co_located_handles.as_deref_mut() {
+                        self.run_colocated_branch_scan(
+                            x,
+                            co,
+                            fn_tags,
+                            depth + 1,
+                            delivery_memo,
+                            adt_vis,
+                            unify_steps,
+                            span,
+                        )
+                    } else {
+                        self.collect_effect_handles_and_fn_tags_inner(
+                            x,
+                            None,
+                            None,
+                            fn_tags,
+                            depth + 1,
+                            visited,
+                            visited_row,
+                            visited_named,
+                            delivery_memo,
+                            adt_vis,
+                            unify_steps,
+                            span,
+                        )
+                    }
+                } else {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        x,
+                        None,
+                        None,
+                        fn_tags,
+                        depth + 1,
+                        visited,
+                        visited_row,
+                        visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )
+                }
+            }
+            Ty::Neg(x) => self.collect_effect_handles_and_fn_tags_inner(
+                x,
+                None,
+                None,
+                fn_tags,
+                depth + 1,
+                visited,
+                visited_row,
+                visited_named,
+                delivery_memo,
+                adt_vis,
+                unify_steps,
+                span,
+            ),
+            Ty::Map(k, v) => {
+                self.collect_effect_handles_and_fn_tags_inner(
+                    k,
+                    None,
+                    None,
+                    fn_tags,
+                    depth + 1,
+                    visited,
+                    visited_row,
+                    visited_named,
+                    delivery_memo,
+                    adt_vis,
+                    unify_steps,
+                    span,
+                )?;
+                if positive {
+                    if let Some(co) = co_located_handles.as_deref_mut() {
+                        self.run_colocated_branch_scan(
+                            v,
+                            co,
+                            fn_tags,
+                            depth + 1,
+                            delivery_memo,
+                            adt_vis,
+                            unify_steps,
+                            span,
+                        )
+                    } else {
+                        self.collect_effect_handles_and_fn_tags_inner(
+                            v,
+                            None,
+                            None,
+                            fn_tags,
+                            depth + 1,
+                            visited,
+                            visited_row,
+                            visited_named,
+                            delivery_memo,
+                            adt_vis,
+                            unify_steps,
+                            span,
+                        )
+                    }
+                } else {
+                    self.collect_effect_handles_and_fn_tags_inner(
+                        v,
+                        None,
+                        None,
+                        fn_tags,
+                        depth + 1,
+                        visited,
+                        visited_row,
+                        visited_named,
+                        delivery_memo,
+                        adt_vis,
+                        unify_steps,
+                        span,
+                    )
+                }
+            }
+            Ty::Record(row) => {
+                let mut cur_row = row;
+                let mut first = true;
+                loop {
+                    if !first {
+                        *unify_steps = unify_steps.saturating_add(1);
+                        if *unify_steps > super::MAX_UNIFY_STEPS {
+                            return Err(Syntax::error(
+                                "Type inference exceeded unification complexity limit while checking local effect escape",
+                                span,
+                            ));
+                        }
+                    }
+                    first = false;
+                    match cur_row {
+                        FieldRow::Empty => break,
+                        FieldRow::Extend { ty: v, tail, .. } => {
+                            self.collect_effect_handles_and_fn_tags_inner(
+                                v,
+                                handles.as_deref_mut(),
+                                co_located_handles.as_deref_mut(),
+                                fn_tags,
+                                depth + 1,
+                                visited,
+                                visited_row,
+                                visited_named,
+                                delivery_memo,
+                                adt_vis,
+                                unify_steps,
+                                span,
+                            )?;
+                            cur_row = tail;
+                        }
+                        FieldRow::Var(rv) => {
+                            if !visited_row.insert((*rv, positive)) {
+                                break;
+                            }
+                            match self.arena.row_vars.get(rv.0) {
+                                Some(super::RowVarState::LinkField(next)) => {
+                                    cur_row = next;
+                                }
+                                Some(super::RowVarState::UnboundField {
+                                    homogeneous: Some(hom),
+                                    ..
+                                }) => {
+                                    self.collect_effect_handles_and_fn_tags_inner(
+                                        hom,
+                                        None,
+                                        None,
+                                        fn_tags,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                        visited_named,
+                                        delivery_memo,
+                                        adt_vis,
+                                        unify_steps,
+                                        span,
+                                    )?;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Variant(row) => {
+                let mut cur_row = row;
+                let mut first = true;
+                loop {
+                    if !first {
+                        *unify_steps = unify_steps.saturating_add(1);
+                        if *unify_steps > super::MAX_UNIFY_STEPS {
+                            return Err(Syntax::error(
+                                "Type inference exceeded unification complexity limit while checking local effect escape",
+                                span,
+                            ));
+                        }
+                    }
+                    first = false;
+                    match cur_row {
+                        FieldRow::Empty => break,
+                        FieldRow::Extend { ty: v, tail, .. } => {
+                            if positive {
+                                if let Some(co) = co_located_handles.as_deref_mut() {
+                                    self.run_colocated_branch_scan(
+                                        v,
+                                        co,
+                                        fn_tags,
+                                        depth + 1,
+                                        delivery_memo,
+                                        adt_vis,
+                                        unify_steps,
+                                        span,
+                                    )?;
+                                } else {
+                                    self.collect_effect_handles_and_fn_tags_inner(
+                                        v,
+                                        None,
+                                        None,
+                                        fn_tags,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                        visited_named,
+                                        delivery_memo,
+                                        adt_vis,
+                                        unify_steps,
+                                        span,
+                                    )?;
+                                }
+                            } else {
+                                self.collect_effect_handles_and_fn_tags_inner(
+                                    v,
+                                    None,
+                                    None,
+                                    fn_tags,
+                                    depth + 1,
+                                    visited,
+                                    visited_row,
+                                    visited_named,
+                                    delivery_memo,
+                                    adt_vis,
+                                    unify_steps,
+                                    span,
+                                )?;
+                            }
+                            cur_row = tail;
+                        }
+                        FieldRow::Var(rv) => {
+                            if !visited_row.insert((*rv, positive)) {
+                                break;
+                            }
+                            match self.arena.row_vars.get(rv.0) {
+                                Some(super::RowVarState::LinkField(next)) => {
+                                    cur_row = next;
+                                }
+                                Some(super::RowVarState::UnboundField {
+                                    homogeneous: Some(hom),
+                                    ..
+                                }) => {
+                                    self.collect_effect_handles_and_fn_tags_inner(
+                                        hom,
+                                        None,
+                                        None,
+                                        fn_tags,
+                                        depth + 1,
+                                        visited,
+                                        visited_row,
+                                        visited_named,
+                                        delivery_memo,
+                                        adt_vis,
+                                        unify_steps,
+                                        span,
+                                    )?;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Rigidly skolemizes every freshly allocated (`>= pre_ty_vars` /
+    /// `>= pre_row_vars`) unbound type variable (including `HasFields`
+    /// `RecordConstraint` vars), open field row variable (`UnboundField`), and
+    /// open effect row variable (`UnboundEffect`) reachable inside `ty` at the
+    /// active `self.arena.level`, registering every new skolem in
+    /// `skolem_levels`, `skolem_row_levels`, `skolem_effect_levels`, and
+    /// `skolem_eff_tags`.
+    pub(super) fn skolemize_fresh_vars_in_ty(
+        &mut self,
+        ty: &Ty,
+        pre_ty_vars: usize,
+        pre_row_vars: usize,
+        prefix: &str,
+        skolem_eff_tags: &mut Vec<EffectTag>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut visited_ty: HashSet<TyVarId> = HashSet::new();
+        let mut visited_row: HashSet<RowVarId> = HashSet::new();
+        let mut next_ty_idx = 0usize;
+        let mut next_row_idx = 0usize;
+        let mut next_eff_idx = 0usize;
+        self.skolemize_fresh_vars_in_ty_inner(
+            ty,
+            pre_ty_vars,
+            pre_row_vars,
+            prefix,
+            &mut next_ty_idx,
+            &mut next_row_idx,
+            &mut next_eff_idx,
+            skolem_eff_tags,
+            &mut visited_ty,
+            &mut visited_row,
+            0,
+            span,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn skolemize_fresh_vars_in_ty_inner(
+        &mut self,
+        ty: &Ty,
+        pre_ty_vars: usize,
+        pre_row_vars: usize,
+        prefix: &str,
+        next_ty_idx: &mut usize,
+        next_row_idx: &mut usize,
+        next_eff_idx: &mut usize,
+        skolem_eff_tags: &mut Vec<EffectTag>,
+        visited_ty: &mut HashSet<TyVarId>,
+        visited_row: &mut HashSet<RowVarId>,
+        depth: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > super::MAX_TY_WALK_DEPTH {
+            return Err(Syntax::error(
+                "Type inference exceeded maximum type nesting depth while skolemizing signature",
+                span,
+            ));
+        }
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while skolemizing signature",
+                span,
+            ));
+        }
+        match ty {
+            Ty::Var(start_id) => {
+                let mut cur_id = *start_id;
+                loop {
+                    if !visited_ty.insert(cur_id) {
+                        return Ok(());
+                    }
+                    let state = self.arena.ty_vars.get(cur_id.0).cloned();
+                    match state {
+                        Some(TyVarState::Link(Ty::Var(next_id))) => {
+                            cur_id = next_id;
+                        }
+                        Some(TyVarState::Link(target)) => {
+                            return self.skolemize_fresh_vars_in_ty_inner(
+                                &target,
+                                pre_ty_vars,
+                                pre_row_vars,
+                                prefix,
+                                next_ty_idx,
+                                next_row_idx,
+                                next_eff_idx,
+                                skolem_eff_tags,
+                                visited_ty,
+                                visited_row,
+                                depth + 1,
+                                span,
+                            );
+                        }
+                        Some(TyVarState::Unbound {
+                            record: Some(rc), ..
+                        }) => {
+                            for fty in rc.fields.values() {
+                                self.skolemize_fresh_vars_in_ty_inner(
+                                    fty,
+                                    pre_ty_vars,
+                                    pre_row_vars,
+                                    prefix,
+                                    next_ty_idx,
+                                    next_row_idx,
+                                    next_eff_idx,
+                                    skolem_eff_tags,
+                                    visited_ty,
+                                    visited_row,
+                                    depth + 1,
+                                    span,
+                                )?;
+                            }
+                            if let Some(ref hom) = rc.homogeneous {
+                                self.skolemize_fresh_vars_in_ty_inner(
+                                    hom,
+                                    pre_ty_vars,
+                                    pre_row_vars,
+                                    prefix,
+                                    next_ty_idx,
+                                    next_row_idx,
+                                    next_eff_idx,
+                                    skolem_eff_tags,
+                                    visited_ty,
+                                    visited_row,
+                                    depth + 1,
+                                    span,
+                                )?;
+                            }
+                            if cur_id.0 >= pre_ty_vars {
+                                let row_name = format!("{}r{}", prefix, *next_row_idx);
+                                *next_row_idx += 1;
+                                let sk_tail = self.fresh_skolem_field_row(&row_name);
+                                let sk_rv = match sk_tail {
+                                    FieldRow::Var(rv) => rv,
+                                    _ => unreachable!(),
+                                };
+                                let sk_rec =
+                                    Ty::Record(FieldRow::from_fields(rc.fields, Some(sk_rv)));
+                                self.set_ty_var_checked(cur_id, TyVarState::Link(sk_rec), span)?;
+                            }
+                            return Ok(());
+                        }
+                        Some(TyVarState::Unbound { record: None, .. }) => {
+                            if cur_id.0 >= pre_ty_vars {
+                                let name = format!("{}{}", prefix, *next_ty_idx);
+                                *next_ty_idx += 1;
+                                let sk = self.fresh_skolem(&name);
+                                self.set_ty_var_checked(cur_id, TyVarState::Link(sk), span)?;
+                            }
+                            return Ok(());
+                        }
+                        None => return Ok(()),
+                    }
+                }
+            }
+            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
+                for x in xs {
+                    self.skolemize_fresh_vars_in_ty_inner(
+                        x,
+                        pre_ty_vars,
+                        pre_row_vars,
+                        prefix,
+                        next_ty_idx,
+                        next_row_idx,
+                        next_eff_idx,
+                        skolem_eff_tags,
+                        visited_ty,
+                        visited_row,
+                        depth + 1,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => self
+                .skolemize_fresh_vars_in_ty_inner(
+                    inner,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                ),
+            Ty::Map(k, v) => {
+                self.skolemize_fresh_vars_in_ty_inner(
+                    k,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                )?;
+                self.skolemize_fresh_vars_in_ty_inner(
+                    v,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                )
+            }
+            Ty::EffectHandle { arg, ret, .. } => {
+                self.skolemize_fresh_vars_in_ty_inner(
+                    arg,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                )?;
+                self.skolemize_fresh_vars_in_ty_inner(
+                    ret,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                )
+            }
+            Ty::Function { arg, ret, effect } => {
+                self.skolemize_fresh_vars_in_ty_inner(
+                    arg,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                )?;
+                self.skolemize_fresh_vars_in_ty_inner(
+                    ret,
+                    pre_ty_vars,
+                    pre_row_vars,
+                    prefix,
+                    next_ty_idx,
+                    next_row_idx,
+                    next_eff_idx,
+                    skolem_eff_tags,
+                    visited_ty,
+                    visited_row,
+                    depth + 1,
+                    span,
+                )?;
+                let mut owned_eff: Option<EffectRow>;
+                let mut cur_eff: &EffectRow = effect;
+                loop {
+                    match cur_eff {
+                        EffectRow::Empty => break,
+                        EffectRow::Extend { tail, .. } => cur_eff = tail,
+                        EffectRow::Var(rv) => {
+                            let rv = *rv;
+                            if !visited_row.insert(rv) {
+                                break;
+                            }
+                            let state = self.arena.row_vars.get(rv.0).cloned();
+                            match state {
+                                Some(super::RowVarState::LinkEffect(next)) => {
+                                    owned_eff = Some(next);
+                                    cur_eff = owned_eff.as_ref().unwrap();
+                                }
+                                Some(super::RowVarState::UnboundEffect { .. }) => {
+                                    if rv.0 >= pre_row_vars {
+                                        let sk_tag = self.fresh_effect_tag(format!(
+                                            "{}e{}",
+                                            prefix, *next_eff_idx
+                                        ));
+                                        *next_eff_idx += 1;
+                                        self.effects
+                                            .skolem_effect_levels
+                                            .insert(sk_tag.id, self.arena.level);
+                                        skolem_eff_tags.push(sk_tag.clone());
+                                        let sk_row = EffectRow::from_tags(
+                                            core::iter::once(sk_tag).collect(),
+                                            None,
+                                        );
+                                        self.set_row_var_checked(
+                                            rv,
+                                            super::RowVarState::LinkEffect(sk_row),
+                                            span,
+                                        )?;
+                                    }
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut owned_row: Option<FieldRow>;
+                let mut cur_row: &FieldRow = row;
+                loop {
+                    match cur_row {
+                        FieldRow::Empty => break,
+                        FieldRow::Extend { ty: fty, tail, .. } => {
+                            self.skolemize_fresh_vars_in_ty_inner(
+                                fty,
+                                pre_ty_vars,
+                                pre_row_vars,
+                                prefix,
+                                next_ty_idx,
+                                next_row_idx,
+                                next_eff_idx,
+                                skolem_eff_tags,
+                                visited_ty,
+                                visited_row,
+                                depth + 1,
+                                span,
+                            )?;
+                            cur_row = tail;
+                        }
+                        FieldRow::Var(rv) => {
+                            let rv = *rv;
+                            if !visited_row.insert(rv) {
+                                break;
+                            }
+                            let state = self.arena.row_vars.get(rv.0).cloned();
+                            match state {
+                                Some(super::RowVarState::LinkField(next)) => {
+                                    owned_row = Some(next);
+                                    cur_row = owned_row.as_ref().unwrap();
+                                }
+                                Some(super::RowVarState::UnboundField { homogeneous, .. }) => {
+                                    if let Some(ref hom) = homogeneous {
+                                        self.skolemize_fresh_vars_in_ty_inner(
+                                            hom,
+                                            pre_ty_vars,
+                                            pre_row_vars,
+                                            prefix,
+                                            next_ty_idx,
+                                            next_row_idx,
+                                            next_eff_idx,
+                                            skolem_eff_tags,
+                                            visited_ty,
+                                            visited_row,
+                                            depth + 1,
+                                            span,
+                                        )?;
+                                    }
+                                    if rv.0 >= pre_row_vars {
+                                        let name = format!("{}r{}", prefix, *next_row_idx);
+                                        *next_row_idx += 1;
+                                        let level = self.arena.level;
+                                        self.set_row_var_checked(
+                                            rv,
+                                            super::RowVarState::SkolemField { name, level },
+                                            span,
+                                        )?;
+                                        self.effects.skolem_row_levels.insert(rv, level);
+                                    }
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1857,28 +6509,38 @@ impl Unifier {
             contract: Some(c), ..
         } = &td.body
         {
-            let mut skolem_args = Vec::with_capacity(td.params.len());
-            for idx in 0..td.params.len() {
-                skolem_args.push(self.fresh_skolem(&format!("c{}", idx)));
-            }
-            let qname = self
-                .scopes
-                .type_defs
-                .get(&td.name)
-                .map(|def| def.qualified_name().to_string())
-                .unwrap_or_else(|| td.name.clone());
-            let rec_ty = Ty::Named(qname, skolem_args);
-            let pred_ty = self.infer(&c.predicate, eff)?;
-            let allowed_eff = EffectRow::Extend {
-                tag: EffectTag::condition(),
-                tail: Box::new(EffectRow::Empty),
-            };
-            let expected_pred = Ty::Function {
-                arg: Box::new(rec_ty),
-                ret: Box::new(Ty::Bool),
-                effect: allowed_eff,
-            };
-            self.check_subtype(&pred_ty, &expected_pred, &c.predicate.span)?;
+            self.arena.level += 1;
+            let check_res = self.with_decl_scope_and_effects_unit(
+                &Ty::Unit,
+                eff,
+                &c.predicate.span,
+                |u| {
+                    let mut skolem_args = Vec::with_capacity(td.params.len());
+                    for idx in 0..td.params.len() {
+                        skolem_args.push(u.fresh_skolem(&format!("c{}", idx)));
+                    }
+                    let qname = u
+                        .scopes
+                        .type_defs
+                        .get(&td.name)
+                        .map(|def| def.qualified_name().to_string())
+                        .unwrap_or_else(|| td.name.clone());
+                    let rec_ty = Ty::Named(qname, skolem_args);
+                    let pred_ty = u.infer(&c.predicate, eff)?;
+                    let allowed_eff = EffectRow::Extend {
+                        tag: EffectTag::condition(),
+                        tail: Box::new(EffectRow::Empty),
+                    };
+                    let expected_pred = Ty::Function {
+                        arg: Box::new(rec_ty),
+                        ret: Box::new(Ty::Bool),
+                        effect: allowed_eff,
+                    };
+                    u.check_subtype(&pred_ty, &expected_pred, &c.predicate.span)
+                },
+            );
+            self.arena.level -= 1;
+            check_res?;
             self.traits.trait_plan.contract_defs.insert(c.check_sym, ContractKind::Fn);
             self.scopes.env.insert(c.check_sym, Scheme::mono(Ty::Unit));
             return Ok(());
@@ -1893,40 +6555,86 @@ impl Unifier {
             return Ok(());
         };
 
-        let mut scope = HashMap::new();
-        for (idx, &p) in td.params.iter().enumerate() {
-            scope.insert(p, self.fresh_skolem(&format!("c{}", idx)));
-        }
-        self.push_ann_scope(scope);
-        let base_ty_res = self.resolve_type_expr(base);
-        self.pop_ann_scope();
-        let base_ty = base_ty_res?;
-
-        let pred_ty = self.infer(predicate, eff)?;
-        let kind = if matches!(self.prune_ty(&pred_ty), Ty::Regex) {
-            if self.unify(&base_ty, &Ty::String, &base.span).is_err() {
-                return Err(Syntax::error(
-                    &format!(
-                        "Regex boundary contract for `{}` requires base type `String`, found `{}`",
-                        td.name,
-                        self.resolve_ty(&base_ty)
-                    ),
-                    &base.span,
-                ));
+        self.arena.level += 1;
+        let pre_mut_len = self.scopes.live_mut_syms.len();
+        let decl_mark = self.push_decl_scope();
+        self.push_effect_scope();
+        let check_kind_res: Result<ContractKind, Syntax> = (|| {
+            let mut scope = HashMap::new();
+            for (idx, &p) in td.params.iter().enumerate() {
+                scope.insert(p, self.fresh_skolem(&format!("c{}", idx)));
             }
-            ContractKind::Regex
-        } else {
-            let allowed_eff = EffectRow::Extend {
-                tag: EffectTag::condition(),
-                tail: Box::new(EffectRow::Empty),
+            let pre_ty_vars = self.arena.ty_vars.len();
+            let pre_row_vars = self.arena.row_vars.len();
+            let prev_open_as_row = self.limits.resolve_open_record_as_row;
+            self.limits.resolve_open_record_as_row = true;
+            self.push_ann_scope(scope);
+            let base_ty_res = self.resolve_type_expr(base);
+            self.pop_ann_scope();
+            self.limits.resolve_open_record_as_row = prev_open_as_row;
+            let base_ty_raw = base_ty_res?;
+            let mut contract_skolem_effs: Vec<EffectTag> = Vec::new();
+            self.skolemize_fresh_vars_in_ty(
+                &base_ty_raw,
+                pre_ty_vars,
+                pre_row_vars,
+                "c",
+                &mut contract_skolem_effs,
+                &base.span,
+            )?;
+            let base_ty = self.resolve_ty(&base_ty_raw);
+
+            let pred_ty = self.infer(predicate, eff)?;
+            let kind = if matches!(self.prune_ty_ref(&pred_ty), Ty::Regex) {
+                if self.unify(&base_ty, &Ty::String, &base.span).is_err() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Regex boundary contract for `{}` requires base type `String`, found `{}`",
+                            td.name,
+                            self.resolve_ty(&base_ty)
+                        ),
+                        &base.span,
+                    ));
+                }
+                ContractKind::Regex
+            } else {
+                let allowed_eff = EffectRow::Extend {
+                    tag: EffectTag::condition(),
+                    tail: Box::new(EffectRow::Empty),
+                };
+                let expected_pred = Ty::Function {
+                    arg: Box::new(base_ty),
+                    ret: Box::new(Ty::Bool),
+                    effect: allowed_eff,
+                };
+                self.check_subtype(&pred_ty, &expected_pred, &predicate.span)?;
+                ContractKind::Fn
             };
-            let expected_pred = Ty::Function {
-                arg: Box::new(base_ty),
-                ret: Box::new(Ty::Bool),
-                effect: allowed_eff,
-            };
-            self.check_subtype(&pred_ty, &expected_pred, &predicate.span)?;
-            ContractKind::Fn
+            self.check_no_escaping_impl_effect_skolems(
+                &contract_skolem_effs,
+                eff,
+                pre_mut_len,
+                &predicate.span,
+            )?;
+            Ok(kind)
+        })();
+        let contract_frame = self.pop_effect_scope();
+        let kind = match check_kind_res {
+            Ok(kind) => {
+                let pop_res = self.pop_decl_scope(
+                    decl_mark,
+                    true,
+                    Some((contract_frame, &Ty::Unit, &[], &[], eff, &predicate.span)),
+                );
+                self.arena.level -= 1;
+                pop_res?;
+                kind
+            }
+            Err(err) => {
+                let _ = self.pop_decl_scope(decl_mark, false, None);
+                self.arena.level -= 1;
+                return Err(err);
+            }
         };
 
         self.traits.trait_plan.contract_defs.insert(*check_sym, kind);
@@ -1946,6 +6654,10 @@ impl Unifier {
             {
                 *k = kind;
             }
+            self.scopes
+                .contract_sym_to_qname
+                .insert(*check_sym, (qname, kind));
+            self.bump_variance_epoch();
         }
         // Bind `check_sym` so module export records include `__contract_*` cleanly.
         self.scopes.env.insert(*check_sym, Scheme::mono(Ty::Unit));
@@ -2063,30 +6775,15 @@ impl Unifier {
         ))
     }
 
-    /// Returns the set of ADT variant constructor names in the active lexical
-    /// scope (used by Maranget exhaustiveness to lower struct-variant record
-    /// patterns like `Circle { radius }` to `Label("Circle", Record(...))`).
-    pub(super) fn struct_variant_ctor_names(&self) -> HashSet<String> {
-        self.scopes
-            .ctor_to_adt
-            .keys()
-            .filter(|name| self.is_struct_variant_ctor(name))
-            .cloned()
-            .collect()
-    }
-
-    /// Maps in-scope nominal `record` surface names to their canonical
-    /// qualified names so Maranget exhaustiveness preserves nominal record
-    /// identity (including aliased imports) without erasing `A { .. }` to `{ .. }`.
-    pub(super) fn nominal_record_qnames(&self) -> HashMap<String, String> {
-        self.scopes
-            .type_defs
-            .iter()
-            .filter_map(|(local_name, def)| match def {
-                TypeDef::Record(rdef) => Some((local_name.clone(), rdef.qualified_name.clone())),
-                _ => None,
-            })
-            .collect()
+    /// Looks up the canonical qualified name of an in-scope nominal `record`
+    /// in O(1) with zero allocation (`R20-A-H1`) so Maranget exhaustiveness
+    /// preserves nominal record identity (including aliased imports) without
+    /// copying all declared records per match.
+    pub(super) fn nominal_record_qname(&self, name: &str) -> Option<&str> {
+        match self.scopes.type_defs.get(name) {
+            Some(TypeDef::Record(rdef)) => Some(rdef.qualified_name.as_str()),
+            _ => None,
+        }
     }
 
     /// Returns `true` when `name` refers to an ADT variant constructor (not a
@@ -2094,6 +6791,16 @@ impl Unifier {
     pub(super) fn is_struct_variant_ctor(&self, name: &str) -> bool {
         !matches!(self.scopes.type_defs.get(name), Some(TypeDef::Record(_)))
             && self.scopes.ctor_to_adt.contains_key(name)
+    }
+
+    /// Builds a zero-allocation [`crate::compiler::exhaust::ExhaustLookup`]
+    /// adapter borrowing `self` for Maranget pattern lowering and ADT
+    /// constructor resolution (`R20-A-H1`).
+    pub(super) fn exhaust_lookup(&mut self) -> UnifierExhaustLookup<'_> {
+        UnifierExhaustLookup {
+            unifier: self,
+            budget_hit: false,
+        }
     }
 
     /// Instantiates a declared ADT constructor with fresh type parameters,
@@ -2109,24 +6816,30 @@ impl Unifier {
             Some(name) => name.clone(),
             None => return Ok(None),
         };
-        let adt = match self.scopes.type_defs.get(&adt_name) {
-            Some(TypeDef::Adt(def)) => def.clone(),
+        let (param_count, qualified_name, payload_opt) = match self.scopes.type_defs.get(&adt_name)
+        {
+            Some(TypeDef::Adt(def)) => {
+                if def.is_opaque && def.sealed {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot construct or pattern-match opaque type `{}` outside its defining module",
+                            def.name
+                        ),
+                        span,
+                    ));
+                }
+                (
+                    def.param_count,
+                    def.qualified_name.clone(),
+                    def.constructors.get(tag).cloned().flatten(),
+                )
+            }
             _ => return Ok(None),
         };
-        if adt.is_opaque && adt.sealed {
-            return Err(Syntax::error(
-                &format!(
-                    "Cannot construct or pattern-match opaque type `{}` outside its defining module",
-                    adt.name
-                ),
-                span,
-            ));
-        }
-        let mut param_tys = Vec::with_capacity(adt.param_count);
-        for _ in 0..adt.param_count {
+        let mut param_tys = Vec::with_capacity(param_count);
+        for _ in 0..param_count {
             param_tys.push(self.fresh_ty_var(VarKind::Any));
         }
-        let payload_opt = adt.constructors.get(tag).cloned().flatten();
         let is_nullary = payload_opt.is_none();
         let payload_ty = match payload_opt {
             Some(te) => self.resolve_portable_type_expr(&te, &param_tys, None, span)?,
@@ -2134,7 +6847,7 @@ impl Unifier {
         };
         Ok(Some((
             payload_ty,
-            Ty::Named(adt.qualified_name, param_tys),
+            Ty::Named(qualified_name, param_tys),
             is_nullary,
         )))
     }
@@ -2143,70 +6856,172 @@ impl Unifier {
     /// `record` for Maranget exhaustiveness checking (`exhaust::check_match`).
     /// Sealed `opaque` ADTs and records return `None` so external `match`
     /// expressions treat them as opaque without leaking internal structure.
-    pub(super) fn resolve_adt_ctors_for_exhaust(
+    /// Unwraps unsealed module-local `opaque` aliases/contracts into their
+    /// underlying representation strictly for pattern exhaustiveness inside the
+    /// defining module; once `sealed == true`, opaque types stay abstract.
+    pub(super) fn unwrap_unsealed_opaque_for_exhaust(
+        &mut self,
+        ty: &Ty,
+        span: &Span,
+        depth: usize,
+    ) -> Ty {
+        let pruned = self.prune_ty(ty);
+        if depth >= 16 || self.limits.resolve_type_budget == 0 {
+            return pruned;
+        }
+        if let Ty::Named(ref qname, ref args) = pruned {
+            let budget = self.limits.resolve_type_budget;
+            let mut budget_hit = false;
+            let target_opt = match self.lookup_canonical_type_def(qname) {
+                Some(
+                    TypeDef::Alias {
+                        param_count,
+                        target,
+                        is_opaque: true,
+                        sealed: false,
+                        ..
+                    }
+                    | TypeDef::Contract {
+                        param_count,
+                        base: target,
+                        is_opaque: true,
+                        sealed: false,
+                        ..
+                    },
+                ) if *param_count == args.len() => {
+                    let cost = Self::portable_type_expr_clone_cost_capped(
+                        target,
+                        budget.saturating_add(1),
+                    );
+                    if cost > budget {
+                        budget_hit = true;
+                        None
+                    } else {
+                        Some((target.clone(), cost))
+                    }
+                }
+                _ => None,
+            };
+            if budget_hit {
+                self.limits.resolve_type_budget = 0;
+                return pruned;
+            }
+            if let Some((target, cost)) = target_opt {
+                self.limits.resolve_type_budget =
+                    self.limits.resolve_type_budget.saturating_sub(cost);
+                if let Ok(inner) = self.resolve_portable_type_expr(&target, args, None, span) {
+                    return self.unwrap_unsealed_opaque_for_exhaust(&inner, span, depth + 1);
+                }
+            }
+        }
+        pruned
+    }
+
+    /// Resolves ADT constructors or nominal record fields for pattern
+    /// exhaustiveness and dead-arm checking, returning `(info, budget_exhausted)`.
+    /// Sealed opaque types return `(None, false)` so external callers cannot
+    /// pattern-match on them, while budget exhaustion returns `(None, true)`
+    /// BEFORE cloning large declarations (`R19-A-H2`).
+    pub(super) fn resolve_adt_ctors_for_exhaust_checked(
         &mut self,
         type_name: &str,
         type_args: &[Ty],
-    ) -> Option<crate::compiler::exhaust::ExhaustTypeInfo> {
+    ) -> (Option<crate::compiler::exhaust::ExhaustTypeInfo>, bool) {
+        let budget = self.limits.resolve_type_budget;
+        if budget == 0 {
+            return (None, true);
+        }
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
-        match self.lookup_canonical_type_def(type_name).cloned()? {
-            TypeDef::Adt(adt) => {
-                if (adt.is_opaque && adt.sealed) || adt.param_count != type_args.len() {
-                    return None;
+        enum ExhaustTarget {
+            Adt(Vec<(String, Option<PortableTypeExpr>)>),
+            Record(Vec<(String, PortableTypeExpr)>),
+        }
+        let mut budget_hit = false;
+        let extracted = {
+            let Some(def) = self.lookup_canonical_type_def(type_name) else {
+                return (None, false);
+            };
+            let cost = Self::type_def_clone_cost_capped(def, budget.saturating_add(1));
+            match def {
+                TypeDef::Adt(adt) => {
+                    if (adt.is_opaque && adt.sealed) || adt.param_count != type_args.len() {
+                        None
+                    } else if cost > budget {
+                        budget_hit = true;
+                        None
+                    } else {
+                        let mut ctors = Vec::with_capacity(adt.ctor_order.len());
+                        for ctor_name in &adt.ctor_order {
+                            let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
+                            ctors.push((ctor_name.clone(), payload_opt));
+                        }
+                        Some((cost, ExhaustTarget::Adt(ctors)))
+                    }
                 }
-                let mut out = Vec::with_capacity(adt.ctor_order.len());
-                for ctor_name in &adt.ctor_order {
-                    let payload_opt = adt.constructors.get(ctor_name).cloned().flatten();
+                TypeDef::Record(rec) => {
+                    if (rec.is_opaque && rec.sealed) || rec.param_count != type_args.len() {
+                        None
+                    } else if cost > budget {
+                        budget_hit = true;
+                        None
+                    } else {
+                        Some((cost, ExhaustTarget::Record(rec.fields.clone())))
+                    }
+                }
+                _ => None,
+            }
+        };
+        if budget_hit {
+            self.limits.resolve_type_budget = 0;
+            return (None, true);
+        }
+        let Some((clone_cost, target)) = extracted else {
+            return (None, false);
+        };
+        if Self::debit_resolve_type_budget(
+            &mut self.limits.resolve_type_budget,
+            clone_cost,
+            &dummy_span,
+        )
+        .is_err()
+        {
+            return (None, true);
+        }
+        match target {
+            ExhaustTarget::Adt(ctors) => {
+                let mut out = Vec::with_capacity(ctors.len());
+                for (ctor_name, payload_opt) in ctors {
                     let is_nullary = payload_opt.is_none();
                     let payload_ty = match payload_opt {
                         Some(te) => match self
                             .resolve_portable_type_expr(&te, type_args, None, &dummy_span)
                         {
-                            Ok(t) => self.resolve_ty(&t),
-                            Err(_) => return None,
+                            Ok(t) => self.unwrap_unsealed_opaque_for_exhaust(&t, &dummy_span, 0),
+                            Err(_) => return (None, self.limits.resolve_type_budget == 0),
                         },
                         None => Ty::Unit,
                     };
-                    out.push((ctor_name.clone(), payload_ty, is_nullary));
+                    out.push((ctor_name, payload_ty, is_nullary));
                 }
-                Some(crate::compiler::exhaust::ExhaustTypeInfo::Adt(out))
+                (Some(crate::compiler::exhaust::ExhaustTypeInfo::Adt(out)), false)
             }
-            TypeDef::Record(rec) => {
-                if (rec.is_opaque && rec.sealed) || rec.param_count != type_args.len() {
-                    return None;
-                }
+            ExhaustTarget::Record(rec_fields) => {
                 let mut fields = BTreeMap::new();
-                for (fname, fte) in &rec.fields {
+                for (fname, fte) in &rec_fields {
                     let fty = match self
                         .resolve_portable_type_expr(fte, type_args, None, &dummy_span)
                     {
-                        Ok(t) => self.resolve_ty(&t),
-                        Err(_) => return None,
+                        Ok(t) => self.unwrap_unsealed_opaque_for_exhaust(&t, &dummy_span, 0),
+                        Err(_) => return (None, self.limits.resolve_type_budget == 0),
                     };
                     fields.insert(fname.clone(), fty);
                 }
-                Some(crate::compiler::exhaust::ExhaustTypeInfo::Record(fields))
-            }
-            _ => None,
-        }
-    }
-
-    /// Resolves `ty` for Maranget exhaustiveness checking, projecting any
-    /// unbound `HasFields`-constrained type variable to an open structural
-    /// `Ty::Record` so polymorphic record matches stay exhaustively checked.
-    pub(super) fn resolve_ty_for_exhaust(&self, ty: &Ty) -> Ty {
-        let resolved = self.resolve_ty(ty);
-        if let Ty::Var(id) = resolved {
-            if let Some(rc) = self.record_constraint_of(id) {
-                let fields: BTreeMap<String, Ty> = rc
-                    .fields
-                    .iter()
-                    .map(|(k, v)| (k.clone(), self.resolve_ty(v)))
-                    .collect();
-                return Ty::Record(FieldRow::from_fields(fields, Some(RowVarId(0))));
+                (
+                    Some(crate::compiler::exhaust::ExhaustTypeInfo::Record(fields)),
+                    false,
+                )
             }
         }
-        resolved
     }
 
 }
@@ -2320,119 +7135,150 @@ pub(super) fn pattern_sym_has_ann(pat: &Pattern<UniqueSymbol>, target: UniqueSym
 }
 
 pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymbol>) {
-    match &sst.item {
-        SST::Base(base) => match base {
-            Base::Wildcard
-            | Base::Lit(_)
-            | Base::Label(_, _)
-            | Base::Effect(_, _)
-            | Base::EffectAlias(_, _)
-            | Base::Builtin(_)
-            | Base::Trait(_)
-            | Base::Use(_)
-            | Base::Pub(_)
-            | Base::TypeUse(_) => {}
-            Base::TypeDecl(td) => match &td.body {
-                TypeDeclBody::Contract { predicate, .. } => {
-                    collect_sst_refs(predicate, refs);
+    let mut stack: Vec<&Spanned<SST>> = Vec::with_capacity(16);
+    stack.push(sst);
+    while let Some(cur) = stack.pop() {
+        match &cur.item {
+            SST::Base(base) => match base {
+                Base::Wildcard
+                | Base::Lit(_)
+                | Base::Label(_, _)
+                | Base::Effect(_, _)
+                | Base::EffectAlias(_, _)
+                | Base::Builtin(_)
+                | Base::Trait(_)
+                | Base::Use(_)
+                | Base::Pub(_)
+                | Base::TypeUse(_) => {}
+                Base::TypeDecl(td) => match &td.body {
+                    TypeDeclBody::Contract { predicate, .. } => {
+                        stack.push(predicate);
+                    }
+                    TypeDeclBody::Record {
+                        contract: Some(c), ..
+                    } => {
+                        stack.push(&c.predicate);
+                    }
+                    _ => {}
+                },
+                Base::Impl(impl_decl) => {
+                    for (_, _, expr) in &impl_decl.methods {
+                        stack.push(expr);
+                    }
                 }
-                TypeDeclBody::Record {
-                    contract: Some(c), ..
-                } => {
-                    collect_sst_refs(&c.predicate, refs);
+                Base::Symbol(sym) => {
+                    refs.insert(*sym);
                 }
-                _ => {}
+                Base::Tuple(xs) | Base::List(xs) | Base::Block(xs) => {
+                    for x in xs {
+                        stack.push(x);
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs {
+                        stack.push(v);
+                    }
+                }
+                Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
+                    stack.push(base);
+                    for (_, v) in fs {
+                        stack.push(v);
+                    }
+                }
+                Base::Field(r, _)
+                | Base::Module(r, _)
+                | Base::UnaryOp(_, r)
+                | Base::TypeAscribe(r, _)
+                | Base::Raise(r)
+                | Base::Warn(r)
+                | Base::Defer(r)
+                | Base::Assign(_, r)
+                | Base::DeclareMut(_, r)
+                | Base::MutAssign(_, r) => stack.push(r),
+                Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                Base::If(c, t, e) => {
+                    stack.push(c);
+                    stack.push(t);
+                    stack.push(e);
+                }
+                Base::Match(s, arms) => {
+                    stack.push(s);
+                    for a in arms {
+                        if let Some(g) = &a.guard {
+                            stack.push(g);
+                        }
+                        stack.push(&a.body);
+                    }
+                }
+                Base::Restart { body, arms } => {
+                    stack.push(body);
+                    for a in arms {
+                        stack.push(&a.body);
+                    }
+                }
+                Base::Handle { body, arms, .. } => {
+                    stack.push(body);
+                    for a in arms {
+                        if let crate::construct::tree::HandleArmKind::Effect(eff) = &a.kind {
+                            stack.push(eff);
+                        }
+                        if let Some(g) = &a.guard {
+                            stack.push(g);
+                        }
+                        stack.push(&a.body);
+                    }
+                }
             },
-            Base::Impl(impl_decl) => {
-                for (_, _, expr) in &impl_decl.methods {
-                    collect_sst_refs(expr, refs);
-                }
-            }
-            Base::Symbol(sym) => {
-                refs.insert(*sym);
-            }
-            Base::Tuple(xs) | Base::List(xs) | Base::Block(xs) => {
-                for x in xs {
-                    collect_sst_refs(x, refs);
-                }
-            }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
-                for (_, v) in fs {
-                    collect_sst_refs(v, refs);
-                }
-            }
-            Base::RecordUpdate(base, fs) | Base::NominalRecordUpdate(_, base, fs) => {
-                collect_sst_refs(base, refs);
-                for (_, v) in fs {
-                    collect_sst_refs(v, refs);
-                }
-            }
-            Base::Field(r, _)
-            | Base::Module(r, _)
-            | Base::UnaryOp(_, r)
-            | Base::TypeAscribe(r, _)
-            | Base::Raise(r)
-            | Base::Warn(r)
-            | Base::Defer(r)
-            | Base::Assign(_, r)
-            | Base::DeclareMut(_, r)
-            | Base::MutAssign(_, r) => collect_sst_refs(r, refs),
-            Base::Call(a, b) | Base::BinOp(_, a, b) => {
-                collect_sst_refs(a, refs);
-                collect_sst_refs(b, refs);
-            }
-            Base::If(c, t, e) => {
-                collect_sst_refs(c, refs);
-                collect_sst_refs(t, refs);
-                collect_sst_refs(e, refs);
-            }
-            Base::Match(s, arms) => {
-                collect_sst_refs(s, refs);
-                for a in arms {
-                    if let Some(g) = &a.guard {
-                        collect_sst_refs(g, refs);
-                    }
-                    collect_sst_refs(&a.body, refs);
-                }
-            }
-            Base::Restart { body, arms } => {
-                collect_sst_refs(body, refs);
-                for a in arms {
-                    collect_sst_refs(&a.body, refs);
-                }
-            }
-            Base::Handle { body, arms, .. } => {
-                collect_sst_refs(body, refs);
-                for a in arms {
-                    if let crate::construct::tree::HandleArmKind::Effect(eff) = &a.kind {
-                        collect_sst_refs(eff, refs);
+            SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => stack.push(&sl.body),
+            SST::ScopedModule(sm) => stack.push(&sm.body),
+            SST::ScopedHandle(sh) => {
+                stack.push(&sh.body);
+                for a in &sh.arms {
+                    if let HandleArmMatch::Effect(eff) = &a.matcher {
+                        stack.push(eff);
                     }
                     if let Some(g) = &a.guard {
-                        collect_sst_refs(g, refs);
+                        stack.push(g);
                     }
-                    collect_sst_refs(&a.body, refs);
+                    stack.push(&a.body);
                 }
             }
-        },
-        SST::ScopedLambda(sl) | SST::ScopedDefer(sl) => collect_sst_refs(&sl.body, refs),
-        SST::ScopedModule(sm) => collect_sst_refs(&sm.body, refs),
-        SST::ScopedHandle(sh) => {
-            collect_sst_refs(&sh.body, refs);
-            for a in &sh.arms {
-                if let HandleArmMatch::Effect(eff) = &a.matcher {
-                    collect_sst_refs(eff, refs);
+            SST::ScopedRestart(sr) => {
+                stack.push(&sr.body);
+                for a in &sr.arms {
+                    stack.push(&a.body);
                 }
-                if let Some(g) = &a.guard {
-                    collect_sst_refs(g, refs);
-                }
-                collect_sst_refs(&a.body, refs);
             }
         }
-        SST::ScopedRestart(sr) => {
-            collect_sst_refs(&sr.body, refs);
-            for a in &sr.arms {
-                collect_sst_refs(&a.body, refs);
-            }
+    }
+}
+
+pub(super) struct UnifierExhaustLookup<'a> {
+    unifier: &'a mut Unifier,
+    pub(super) budget_hit: bool,
+}
+
+impl crate::compiler::exhaust::ExhaustLookup for UnifierExhaustLookup<'_> {
+    fn is_struct_variant_ctor(&self, name: &str) -> bool {
+        self.unifier.is_struct_variant_ctor(name)
+    }
+
+    fn nominal_record_qname(&self, name: &str) -> Option<&str> {
+        self.unifier.nominal_record_qname(name)
+    }
+
+    fn resolve_adt_ctors(
+        &mut self,
+        name: &str,
+        args: &[Ty],
+    ) -> Option<crate::compiler::exhaust::ExhaustTypeInfo> {
+        let (info, hit) = self.unifier.resolve_adt_ctors_for_exhaust_checked(name, args);
+        if hit {
+            self.budget_hit = true;
         }
+        info
     }
 }

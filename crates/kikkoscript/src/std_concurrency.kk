@@ -36,29 +36,48 @@ std = mod do
     concurrency = mod do
         @pub {
             scope, sub-scope, fork, await, await-all, yield, cancel-task,
-            race, race-all, make-queue, try-send, try-recv,
+            race, race-all, make-queue, try-send, try-recv, protocol,
         }
 
-        type Coop-Sig =
+        ;;; Exported protocol submodule hosting the internal cooperative scheduler
+        ;;; effect handles (`Coop-Yield`..`Coop-Wake`) required in inferred effect
+        ;;; rows. Direct external calls are blocked statically by the private
+        ;;; `opaque type Scope-Token` capability and dynamically by each scope's
+        ;;; write-to-private-cell identity probe.
+        protocol = mod do
+            @pub {
+                Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
+                Coop-Protocol,
+            }
+            effect Coop-Yield
+            effect Coop-Fork
+            effect Coop-Wait
+            effect Coop-Cancel
+            effect Coop-Park
+            effect Coop-Wake
+            effect Coop-Protocol = (
+                Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
+            )
+        end
+
+        opaque type Scope-Token =
+            | Scope-Token (Int -> () can ())
+
+        opaque type Coop-Sig =
             | Coop-Continue
         | Coop-Abort
+        | Coop-Foreign
+
+        opaque type Coop-Fork-Res =
+            | Coop-Fork-Ok Int
+        | Coop-Fork-Abort
+        | Coop-Fork-Foreign
 
         type Task-State a e =
             | Task-Pending
         | Task-Done a
         | Task-Cancelled-State
         | Task-Failed e
-
-        type Coop-Step t e =
-            | Coop-Step-Done
-        | Coop-Step-Aborted
-        | Coop-Step-Fail e
-        | Coop-Step-Yield (Coop-Sig -> Coop-Step t e)
-        | Coop-Step-Fork (t, Int -> Coop-Step t e)
-        | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step t e)
-        | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step t e)
-        | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e)
-        | Coop-Step-Wake (Int, Bool, () -> Coop-Step t e)
 
         ;;; Yields control to sibling tasks inside `s` (also a cancellation checkpoint
         ;;; that unwinds nested `defer` cleanups in LIFO order when cancelled).
@@ -111,12 +130,53 @@ std = mod do
         cancel-task = s task -> s.cancel task.id
 
         scope-core = (is-sub, on-tick, body) -> do
-            effect Coop-Yield
-            effect Coop-Fork
-            effect Coop-Wait
-            effect Coop-Cancel
-            effect Coop-Park
-            effect Coop-Wake
+            type Coop-Step t e =
+                | Coop-Step-Done
+            | Coop-Step-Aborted
+            | Coop-Step-Fail e
+            | Coop-Step-Yield (Coop-Sig -> Coop-Step t e can Coop-Protocol)
+            | Coop-Step-Fork (t, Coop-Fork-Res -> Coop-Step t e can Coop-Protocol)
+            | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step t e can Coop-Protocol)
+            | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step t e can Coop-Protocol)
+            | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e can Coop-Protocol)
+            | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step t e can Coop-Protocol)
+
+            ; Call-local unspoofable write-to-private-cell scope identity probe
+            ; (zero module-level `mut` so `Host::par_call` remains pure and
+            ; bit-for-bit deterministic) wrapped in private `opaque Scope-Token`
+            ; and paired with a `defer`-armed closed flag rejecting any post-exit
+            ; leaked handle use. Only `my-probe` closes over lexical `scope-marker`.
+            mut scope-marker = 0
+            my-probe :: Int -> () can ()
+            my-probe = v -> do
+                scope-marker := v
+                ()
+            end
+            my-token = Scope-Token my-probe
+            is-my-scope :: Scope-Token -> Bool can ()
+            is-my-scope = tok -> match tok do
+                | Scope-Token probe -> do
+                    scope-marker := 0
+                    probe 1
+                    a = scope-marker
+                    probe 2
+                    b = scope-marker
+                    scope-marker := 0
+                    a == 1 and b == 2
+                end
+            end
+            mut scope-closed = false
+            defer do
+                scope-closed := true
+            end
+            ensure-open = -> when scope-closed do
+                raise :std/scope-closed (Cond-Msg {
+                    message = "Cannot use a `std.concurrency` scope handle after its `scope` has exited",
+                })
+            end
+            raise-foreign-scope = -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
 
             run-task = thunk -> handle do
                 handle do
@@ -127,47 +187,121 @@ std = mod do
                     | raise err -> Coop-Step-Fail err
                 end
             end with k do
-                | Coop-Yield () -> Coop-Step-Yield (sig -> k.resume sig)
-                | Coop-Fork child -> Coop-Step-Fork (child, tid -> k.resume tid)
-                | Coop-Wait tid -> Coop-Step-Wait (tid, sig -> k.resume sig)
-                | Coop-Cancel tid -> Coop-Step-Cancel (tid, sig -> k.resume sig)
-                | Coop-Park key -> Coop-Step-Park (key, sig -> k.resume sig)
-                | Coop-Wake (key, all) -> Coop-Step-Wake (key, all, -> k.resume ())
+                | protocol.Coop-Yield probe -> if is-my-scope probe then do
+                    Coop-Step-Yield (sig -> k.resume sig)
+                end else if is-sub then do
+                    k.decline ()
+                end else do
+                    k.resume Coop-Foreign
+                end
+                | protocol.Coop-Fork (probe, child) -> if is-my-scope probe then do
+                    Coop-Step-Fork (child, res -> k.resume res)
+                end else if is-sub then do
+                    k.decline ()
+                end else do
+                    k.resume Coop-Fork-Foreign
+                end
+                | protocol.Coop-Wait (probe, tid) -> if is-my-scope probe then do
+                    Coop-Step-Wait (tid, sig -> k.resume sig)
+                end else if is-sub then do
+                    k.decline ()
+                end else do
+                    k.resume Coop-Foreign
+                end
+                | protocol.Coop-Cancel (probe, tid) -> if is-my-scope probe then do
+                    Coop-Step-Cancel (tid, sig -> k.resume sig)
+                end else if is-sub then do
+                    k.decline ()
+                end else do
+                    k.resume Coop-Foreign
+                end
+                | protocol.Coop-Park (probe, key) -> if is-my-scope probe then do
+                    Coop-Step-Park (key, sig -> k.resume sig)
+                end else if is-sub then do
+                    k.decline ()
+                end else do
+                    k.resume Coop-Foreign
+                end
+                | protocol.Coop-Wake (probe, key, all) -> if is-my-scope probe then do
+                    Coop-Step-Wake (key, all, sig -> k.resume sig)
+                end else if is-sub then do
+                    k.decline ()
+                end else do
+                    k.resume Coop-Foreign
+                end
             end
 
             mut next-sig = -2
             do-yield :: () -> () can (Coop-Yield, Condition)
-            do-yield = -> match Coop-Yield () do
-                | Coop-Continue -> ()
-                | Coop-Abort -> raise :std/task-cancelled
+            do-yield = -> do
+                ensure-open ()
+                match protocol.Coop-Yield my-token do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
             end
             do-wait :: Int -> () can (Coop-Wait, Condition)
-            do-wait = tid -> match Coop-Wait tid do
-                | Coop-Continue -> ()
-                | Coop-Abort -> raise :std/task-cancelled
+            do-wait = tid -> do
+                ensure-open ()
+                match protocol.Coop-Wait (my-token, tid) do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
             end
             do-cancel :: Int -> () can (Coop-Cancel, Condition)
-            do-cancel = tid -> match Coop-Cancel tid do
-                | Coop-Continue -> ()
-                | Coop-Abort -> raise :std/task-cancelled
+            do-cancel = tid -> do
+                ensure-open ()
+                match protocol.Coop-Cancel (my-token, tid) do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
             end
-            do-new-signal :: () -> Int can ()
+            do-new-signal :: () -> Int can Condition
             do-new-signal = -> do
+                ensure-open ()
                 sig-id = next-sig
                 next-sig := next-sig - 1
                 sig-id
             end
             do-park :: Int -> () can (Coop-Park, Coop-Wake, Condition)
-            do-park = key -> match Coop-Park key do
-                | Coop-Continue -> ()
-                | Coop-Abort -> raise :std/task-cancelled
+            do-park = key -> do
+                ensure-open ()
+                match protocol.Coop-Park (my-token, key) do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
             end
             do-wake :: Int -> () can (Coop-Park, Coop-Wake, Condition)
-            do-wake = key -> Coop-Wake (key, false)
+            do-wake = key -> do
+                ensure-open ()
+                match protocol.Coop-Wake (my-token, key, false) do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
+            end
             do-wake-all :: Int -> () can (Coop-Park, Coop-Wake, Condition)
-            do-wake-all = key -> Coop-Wake (key, true)
+            do-wake-all = key -> do
+                ensure-open ()
+                match protocol.Coop-Wake (my-token, key, true) do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
+            end
             s = Scope-Handle {
-                spawn = child -> Coop-Fork child,
+                spawn = child -> do
+                    ensure-open ()
+                    match protocol.Coop-Fork (my-token, child) do
+                        | Coop-Fork-Ok tid -> tid
+                        | Coop-Fork-Abort -> raise :std/task-cancelled
+                        | Coop-Fork-Foreign -> raise-foreign-scope ()
+                    end
+                end,
                 yield = do-yield,
                 wait = do-wait,
                 cancel = do-cancel,
@@ -189,6 +323,7 @@ std = mod do
             mut ready-front = [(0, sig -> match sig do
                 | Coop-Continue -> run-task root-thunk
                 | Coop-Abort -> Coop-Step-Aborted
+                | Coop-Foreign -> Coop-Step-Aborted
             end)]
             mut ready-back = []
             ; Separate waiter namespaces prevent task-ID (`>= 0`) and signal (`<= -2`) collisions.
@@ -275,11 +410,11 @@ std = mod do
                 | Coop-Step-Yield k -> drain-cancel-loop (k Coop-Abort)
                 | Coop-Step-Wait (_, k) -> drain-cancel-loop (k Coop-Abort)
                 | Coop-Step-Park (_, k) -> drain-cancel-loop (k Coop-Abort)
-                | Coop-Step-Fork (_, k) -> drain-cancel-loop (k (-1))
+                | Coop-Step-Fork (_, k) -> drain-cancel-loop (k Coop-Fork-Abort)
                 | Coop-Step-Cancel (_, k) -> drain-cancel-loop (k Coop-Abort)
                 | Coop-Step-Wake (key, all, k) -> do
                     wake-signal (key, all)
-                    drain-cancel-loop (k ())
+                    drain-cancel-loop (k Coop-Continue)
                 end
             end
             drain-cancel = step -> handle (drain-cancel-loop step) with do
@@ -395,8 +530,9 @@ std = mod do
                     push-ready (child-id, sig -> match sig do
                         | Coop-Continue -> run-task child-thunk
                         | Coop-Abort -> Coop-Step-Aborted
+                        | Coop-Foreign -> Coop-Step-Aborted
                     end)
-                    handle-step (cur-id, k-id child-id)
+                    handle-step (cur-id, k-id (Coop-Fork-Ok child-id))
                 end
                 | Coop-Step-Wait (target-id, k) -> if not (set-has target-id live-ids) then do
                     handle-step (cur-id, k Coop-Continue)
@@ -437,7 +573,7 @@ std = mod do
                 end
                 | Coop-Step-Wake (key, wake-all-flag, k-unit) -> do
                     wake-signal (key, wake-all-flag)
-                    handle-step (cur-id, k-unit ())
+                    handle-step (cur-id, k-unit Coop-Continue)
                 end
             end
 
@@ -459,6 +595,11 @@ std = mod do
                                 cancel-all ()
                                 k-sub.decline ()
                             end
+                            | raise _ -> do
+                                push-ready (cur-id, k)
+                                cancel-all ()
+                                k-sub.decline ()
+                            end
                         end
                     end
                     handle-step (cur-id, k Coop-Continue)
@@ -467,6 +608,7 @@ std = mod do
             end
 
             sched-loop ()
+            scope-closed := true
 
             match first-err do
                 | Some err -> raise err
@@ -488,7 +630,26 @@ std = mod do
         ;;; - If any task raises an unhandled condition, all remaining siblings are
         ;;;   cancelled (running their `defer` cleanups LIFO) before re-raising the error.
         ;;; - Mutual `await` or empty-queue cycles raise `:std/scope-deadlock` after running all `defer`s.
-        scope = body -> scope-core (false, -> (), body)
+        scope = body -> handle (scope-core (false, -> (), body)) with do
+            | protocol.Coop-Yield _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+            | protocol.Coop-Fork _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+            | protocol.Coop-Wait _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+            | protocol.Coop-Cancel _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+            | protocol.Coop-Park _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+            | protocol.Coop-Wake _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+        end
 
         ;;; Nested child nursery inside `parent-s`: interleaves cooperatively with
         ;;; sibling tasks in `parent-s` and cancels its entire child subtree LIFO
@@ -667,6 +828,10 @@ std = mod do
                                 end
                                 k.decline ()
                             end
+                            | raise :std/scope-closed -> do
+                                waiters-send := waiters-send - 1
+                                k.decline ()
+                            end
                         end
                         go ()
                     end
@@ -694,6 +859,10 @@ std = mod do
                                     when (len > 0) do
                                         wake-one-recv ()
                                     end
+                                    k.decline ()
+                                end
+                                | raise :std/scope-closed -> do
+                                    waiters-recv := waiters-recv - 1
                                     k.decline ()
                                 end
                             end

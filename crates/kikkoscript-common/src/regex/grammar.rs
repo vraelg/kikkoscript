@@ -182,8 +182,8 @@ fn node_has_empty_arg(node: &RxNode, step_budget: &mut usize) -> Result<bool, Re
         RxNode::Seq(xs)
         | RxNode::AltOrdered(xs)
         | RxNode::AltLongest(xs)
-        | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => {
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
             for x in xs {
                 if node_has_empty_arg(x, step_budget)? {
                     return Ok(true);
@@ -294,7 +294,7 @@ fn node_nullable(
             }
             false
         }
-        RxNode::ConjOrdered(xs) | RxNode::ConjLongest(xs) => {
+        RxNode::ConjOrdered { branches: xs, .. } | RxNode::ConjLongest { branches: xs, .. } => {
             for x in xs {
                 if !node_nullable(
                     current_rule,
@@ -485,8 +485,8 @@ fn collect_left_calls(
         }
         RxNode::AltOrdered(xs)
         | RxNode::AltLongest(xs)
-        | RxNode::ConjOrdered(xs)
-        | RxNode::ConjLongest(xs) => {
+        | RxNode::ConjOrdered { branches: xs, .. }
+        | RxNode::ConjLongest { branches: xs, .. } => {
             for x in xs {
                 collect_left_calls(
                     current_rule,

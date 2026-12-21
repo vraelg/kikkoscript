@@ -594,8 +594,8 @@ impl Reader {
             Delim::Curly => self.block(true)?,
             Delim::NsCurly(ns) => {
                 let inner = self.block(true)?;
-                let lines = match inner.item {
-                    TokenTree::Brace(lines) => lines,
+                let lines = match inner.item.into_parts() {
+                    crate::construct::token::TokenTreeParts::Brace(lines) => lines,
                     _ => unreachable!(),
                 };
                 Spanned::new(TokenTree::NsBrace(ns, lines), inner.span)
@@ -719,7 +719,7 @@ mod test {
             let tokens = Lexer::lex(Source::source(&buffer)).unwrap();
             let token_tree = Reader::read(tokens);
             prop_assert!(token_tree.is_ok());
-            if let TokenTree::Block(block) = token_tree.unwrap().item {
+            if let TokenTree::Block(ref block) = token_tree.unwrap().item {
                 prop_assert_eq!(block.len(), 1);
             }
         }
@@ -771,7 +771,7 @@ mod test {
         );
         let tokens = Lexer::lex(src).unwrap();
         let tree = Reader::read(tokens).unwrap();
-        assert!(matches!(tree.item, TokenTree::Block(lines) if lines.len() == 2));
+        assert!(matches!(tree.item, TokenTree::Block(ref lines) if lines.len() == 2));
 
         // Mismatched `do { end }` must fail.
         let bad = Lexer::lex(Source::source("do\n  {\n  end\n}")).unwrap();
@@ -807,13 +807,13 @@ mod test {
         let tokens = Lexer::lex(Source::source("2\n+ 2")).unwrap();
         let token_tree = Reader::read(tokens);
         assert!(token_tree.is_ok());
-        if let TokenTree::Block(block) = token_tree.unwrap().item {
+        if let TokenTree::Block(ref block) = token_tree.unwrap().item {
             assert_eq!(block.len(), 1);
         }
         // Attached prefix `+2` / `-2` on a new line begins a distinct statement.
         let unary_tokens = Lexer::lex(Source::source("2\n+2\n-3")).unwrap();
         let unary_tree = Reader::read(unary_tokens).unwrap();
-        if let TokenTree::Block(block) = unary_tree.item {
+        if let TokenTree::Block(ref block) = unary_tree.item {
             assert_eq!(block.len(), 3);
         }
     }
