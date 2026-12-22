@@ -643,72 +643,9 @@ impl Unifier {
         }
         if let Ok(tuple_idx) = field.parse::<usize>() {
             let rec_ty = self.infer(rec, eff)?;
-            let elem_ty = match self.prune_ty(&rec_ty) {
-                Ty::Tuple(elems) => {
-                    if let Some(elem) = elems.get(tuple_idx) {
-                        elem.clone()
-                    } else {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Tuple index `.{}` is out of bounds for {}-element tuple `{}`",
-                                tuple_idx,
-                                elems.len(),
-                                self.resolve_ty(&rec_ty)
-                            ),
-                            span,
-                        ));
-                    }
-                }
-                Ty::Union(members) => {
-                    let mut proj_members = Vec::with_capacity(members.len());
-                    let mut has_unresolved_var = false;
-                    for m in &members {
-                        match self.prune_ty(m) {
-                            Ty::Tuple(elems) => {
-                                if let Some(elem) = elems.get(tuple_idx) {
-                                    proj_members.push(elem.clone());
-                                } else {
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "Tuple index `.{}` is out of bounds for union member `{}`",
-                                            tuple_idx,
-                                            self.resolve_ty(m)
-                                        ),
-                                        span,
-                                    ));
-                                }
-                            }
-                            Ty::Var(id) => {
-                                self.check_tuple_index_var_compatible(id, tuple_idx, span)?;
-                                has_unresolved_var = true;
-                            }
-                            _ => {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Cannot apply tuple index `.{}` to non-tuple union member `{}`",
-                                        tuple_idx,
-                                        self.resolve_ty(m)
-                                    ),
-                                    span,
-                                ));
-                            }
-                        }
-                    }
-                    if has_unresolved_var {
-                        let elem_ty = self.fresh_ty_var(VarKind::Any);
-                        self.push_deferred_tuple_index(
-                            rec_ty,
-                            tuple_idx,
-                            elem_ty.clone(),
-                            span.clone(),
-                        )?;
-                        elem_ty
-                    } else {
-                        Ty::union(proj_members)
-                    }
-                }
-                Ty::Var(id) => {
-                    self.check_tuple_index_var_compatible(id, tuple_idx, span)?;
+            let elem_ty = match self.project_tuple_index_ty(&rec_ty, tuple_idx, span)? {
+                Some(projected) => projected,
+                None => {
                     let elem_ty = self.fresh_ty_var(VarKind::Any);
                     self.push_deferred_tuple_index(
                         rec_ty,
@@ -717,16 +654,6 @@ impl Unifier {
                         span.clone(),
                     )?;
                     elem_ty
-                }
-                _ => {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Cannot apply tuple index `.{}` to non-tuple type `{}`",
-                            tuple_idx,
-                            self.resolve_ty(&rec_ty)
-                        ),
-                        span,
-                    ));
                 }
             };
             if let Some(ref mut st) = self.trackers.side_table {

@@ -4538,3 +4538,491 @@ type Big = (T8, T8)
         "(7, -1)"
     );
 }
+
+#[test]
+fn r12_h1_h2_h3_h4_dag_bind_or_pattern_cow_prune_domain_budget_and_tuple_idx() {
+    let big_chain_9k = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0, T0, T0)
+type T2 = (T1, T1, T1, T1)
+type T3 = (T2, T2, T2, T2)
+type T4 = (T3, T3, T3, T3)
+type Big = (T4, T4)
+";
+    let ints_48 = vec!["Int"; 48].join(", ");
+    let big_chain_18k = format!(
+        "type T0 = ({ints_48})\n\
+         type T1 = (T0, T0, T0, T0)\n\
+         type T2 = (T1, T1, T1, T1)\n\
+         type T3 = (T2, T2, T2, T2)\n\
+         type Big18k = (T3, T3, T3, T3)\n"
+    );
+
+    // 1. R12-A-H1 vector 1: large union `0 | 1 | ... | 2000` matched by
+    //    `| (_ :: (0 | Big18k)) | (_ :: (Int & not 0)) -> 0` meters symmetric
+    //    `expected_len * covered_cost` rapidly against `MAX_UNIFY_STEPS`.
+    let union_2001 = (0..=2000usize)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_h1_v1 = format!(
+        "{big_chain_18k}\
+         f1 :: ({union_2001}) -> Int\n\
+         f1 = v -> match v do\n\
+             | (_ :: (0 | Big18k)) | (_ :: (Int & not 0)) -> 0\n\
+         end\n\
+         f1 0\n"
+    );
+    let t0 = Instant::now();
+    let err_h1_v1 = compile_err(&src_h1_v1);
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "R12-A-H1 vector 1 took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        err_h1_v1.contains("unification complexity limit"),
+        "R12-A-H1 vector 1 must fail closed on MAX_UNIFY_STEPS in bind_or_pattern, got: {err_h1_v1}"
+    );
+
+    // 2. R12-A-H1 / R12-B-H1 vector 2: 15-level monomorphic pair-doubling DAG
+    //    joined with `:ok` via or-pattern and matched by 15,000 `(_ :: Keyword)`
+    //    alternatives completes rapidly via `ty_tree_cost_capped` +
+    //    `silent_mismatch_depth` with zero diagnostic formatting churn.
+    let typed_kw_15k = vec!["(_ :: Keyword)"; 15_000].join(" | ");
+    let mut dag_bindings = String::from("id = x -> x\na0 = id (1, 1)\n");
+    for lvl in 1..=14usize {
+        dag_bindings.push_str(&format!("a{lvl} = id (a{}, a{})\n", lvl - 1, lvl - 1));
+    }
+    let src_h1_v2 = format!(
+        "{dag_bindings}\
+         r = if true do Ok a14 else Err :ok end\n\
+         match r do\n\
+             | Ok v | Err v -> match v do\n\
+                 | {typed_kw_15k} | _ -> 0\n\
+             end\n\
+         end\n"
+    );
+    let t1 = Instant::now();
+    let err_h1_v2 = compile_err(&src_h1_v2);
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "R12-A-H1/R12-B-H1 DAG vector took too long: {:?}",
+        t1.elapsed()
+    );
+    assert!(
+        err_h1_v2.contains("unification complexity limit"),
+        "R12-A-H1/R12-B-H1 DAG vector must fail closed on MAX_UNIFY_STEPS, got: {err_h1_v2}"
+    );
+
+    // 3a. R12-A-H2 / R12-B-H2 vector 1: `((Big, Int) | 0)` with 15,000 nested
+    //     `((1, 2) | ... , 1)` completes rapidly via COW `prune_ty_for_pattern_cow`
+    //     and nested `should_attempt_exact_pattern_domain`.
+    let pair_15k = vec!["(1, 2)"; 15_000].join(" | ");
+    let src_h2_a = format!(
+        "{big_chain_9k}\
+         h2a :: ((Big, Int) | 0) -> Int\n\
+         h2a = v -> match v do\n\
+             | ({pair_15k}, 1) -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         h2a 0\n"
+    );
+    let t2a = Instant::now();
+    let _res_h2_a = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_h2_a, Path::new("r12_h2_nested_15k.kk")));
+    assert!(
+        t2a.elapsed().as_secs() < 5,
+        "R12-A-H2 nested 15k tuple or-pattern took too long: {:?}",
+        t2a.elapsed()
+    );
+
+    // 3b. R12-A-H2 / R12-B-H2 vector 2: `Big | (1, 1)` with 16 guarded arms of
+    //     500x `(1, 1)` completes rapidly via COW pruning + nested budget guard.
+    let pair_500 = vec!["(1, 1)"; 500].join(" | ");
+    let mut src_h2_b = format!(
+        "{big_chain_9k}\
+         h2b :: ((Big | (1, 1)) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h2b = v flag -> match v do\n"
+    );
+    for i in 0..16usize {
+        src_h2_b.push_str(&format!("    | {pair_500} if flag == {i} -> {i}\n"));
+    }
+    src_h2_b.push_str("    | _ -> -1\nend\n(h2b (1, 1) 7, h2b 0 7)\n");
+    let t2b = Instant::now();
+    let res_h2_b = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_h2_b, Path::new("r12_h2_16x500.kk")));
+    assert!(
+        t2b.elapsed().as_secs() < 5,
+        "R12-A-H2 16x500 guarded tuple arms took too long: {:?}",
+        t2b.elapsed()
+    );
+    match res_h2_b {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R12-A-H2 16x500 guarded match")
+                ),
+                "(7, -1)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R12-A-H2 16x500 guarded arms must succeed or fail closed on unify budget, got: {msg}"
+            );
+        }
+    }
+
+    // 3c. R12-A-H2 / R12-B-H2 vector 3: single-arm nested
+    //     `(((1, 1) | ... 500x) as a) | ...` completes rapidly via nested
+    //     `should_attempt_exact_pattern_domain` and COW pruning.
+    let nested_as_4 = vec![format!("(({pair_500}) as a)"); 4].join(" | ");
+    let src_h2_c = format!(
+        "{big_chain_9k}\
+         h2c :: (Big | (1, 1) | 0) -> Int\n\
+         h2c = v -> match v do\n\
+             | {nested_as_4} -> a.0\n\
+             | _ -> 0\n\
+         end\n\
+         (h2c (1, 1), h2c 0)\n"
+    );
+    let t2c = Instant::now();
+    let res_h2_c = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_h2_c, Path::new("r12_h2_nested_as.kk")));
+    assert!(
+        t2c.elapsed().as_secs() < 5,
+        "R12-A-H2 nested-as single arm took too long: {:?}",
+        t2c.elapsed()
+    );
+    match res_h2_c {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R12-A-H2 nested-as match")
+                ),
+                "(1, 0)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R12-A-H2 nested-as arm must succeed or fail closed on unify budget, got: {msg}"
+            );
+        }
+    }
+
+    // 4. R12-A-H3 + R12-B-L2: `(Big, 1)` with 20 guarded arms of 1,000x `_`
+    //    and 20 guarded arms of 300x `(_, 1)` completes rapidly via wildcard
+    //    short-circuit and `ty_node_count_capped` budget debit, plus 10-arm
+    //    positive controls that compile and evaluate end-to-end.
+    let wild_1000 = vec!["_"; 1_000].join(" | ");
+    let mut src_h3_wild = format!(
+        "{big_chain_9k}\
+         h3w :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3w = v flag -> match v do\n"
+    );
+    for i in 0..20usize {
+        src_h3_wild.push_str(&format!("    | {wild_1000} if flag == {i} -> {i}\n"));
+    }
+    src_h3_wild.push_str("    | _ -> -1\nend\n(h3w 0 5, h3w 0 99)\n");
+    let t3a = Instant::now();
+    let res_h3_wild = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_h3_wild, Path::new("r12_h3_wild_1000.kk")));
+    assert!(
+        t3a.elapsed().as_secs() < 5,
+        "R12-A-H3 20x1000 wildcard arms took too long: {:?}",
+        t3a.elapsed()
+    );
+    match res_h3_wild {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R12-A-H3 20x1000 wildcard match")
+                ),
+                "(5, -1)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R12-A-H3 20x1000 wildcard arms must succeed or fail closed on unify budget, got: {msg}"
+            );
+        }
+    }
+
+    let mut src_h3_wild_pos = format!(
+        "{big_chain_9k}\
+         h3wp :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3wp = v flag -> match v do\n"
+    );
+    for i in 0..10usize {
+        src_h3_wild_pos.push_str(&format!("    | {wild_1000} if flag == {i} -> {i}\n"));
+    }
+    src_h3_wild_pos.push_str("    | _ -> -1\nend\n(h3wp 0 5, h3wp 0 99)\n");
+    let t3ap = Instant::now();
+    let bc_h3_wild_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_h3_wild_pos,
+            Path::new("r12_h3_wild_10x1000.kk"),
+        ))
+        .expect("R12-A-H3 10x1000 guarded wildcard arms must compile cleanly");
+    assert!(
+        t3ap.elapsed().as_secs() < 5,
+        "R12-A-H3 10x1000 wildcard arms took too long: {:?}",
+        t3ap.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h3_wild_pos)
+                .expect("evaluate R12-A-H3 10x1000 wildcard match")
+        ),
+        "(5, -1)"
+    );
+
+    let tup_wild_300 = vec!["(_, 1)"; 300].join(" | ");
+    let mut src_h3_tup = format!(
+        "{big_chain_9k}\
+         h3t :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3t = v flag -> match v do\n"
+    );
+    for i in 0..20usize {
+        src_h3_tup.push_str(&format!("    | {tup_wild_300} if flag == {i} -> {i}\n"));
+    }
+    src_h3_tup.push_str("    | _ -> -1\nend\n(h3t 0 5, h3t 0 99)\n");
+    let t3b = Instant::now();
+    let res_h3_tup = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_h3_tup, Path::new("r12_h3_tup_300.kk")));
+    assert!(
+        t3b.elapsed().as_secs() < 5,
+        "R12-A-H3 20x300 (_, 1) arms took too long: {:?}",
+        t3b.elapsed()
+    );
+    match res_h3_tup {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R12-A-H3 20x300 (_, 1) match")
+                ),
+                "(-1, -1)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R12-A-H3 20x300 (_, 1) arms must succeed or fail closed on unify budget, got: {msg}"
+            );
+        }
+    }
+
+    let mut src_h3_tup_pos = format!(
+        "{big_chain_9k}\
+         t0 = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)\n\
+         t1 = (t0, t0, t0, t0)\n\
+         t2 = (t1, t1, t1, t1)\n\
+         t3 = (t2, t2, t2, t2)\n\
+         t4 = (t3, t3, t3, t3)\n\
+         big = (t4, t4)\n\
+         h3tp :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3tp = v flag -> match v do\n"
+    );
+    for i in 0..10usize {
+        src_h3_tup_pos.push_str(&format!("    | {tup_wild_300} if flag == {i} -> {i}\n"));
+    }
+    src_h3_tup_pos.push_str("    | _ -> -1\nend\n(h3tp (big, 1) 5, h3tp 0 5)\n");
+    let t3bp = Instant::now();
+    let bc_h3_tup_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_h3_tup_pos,
+            Path::new("r12_h3_tup_10x300.kk"),
+        ))
+        .expect("R12-A-H3 10x300 guarded (_, 1) arms must compile cleanly");
+    assert!(
+        t3bp.elapsed().as_secs() < 5,
+        "R12-A-H3 10x300 (_, 1) arms took too long: {:?}",
+        t3bp.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h3_tup_pos)
+                .expect("evaluate R12-A-H3 10x300 (_, 1) match")
+        ),
+        "(5, -1)"
+    );
+
+    // 5. R12-A-H4: 10 sequential applications of
+    //    `(p -> p.1 + p.1 + ... (1,000x)) (big18k, 1)` complete rapidly via
+    //    borrow-only `prune_ty_ref` in `try_solve_single_tuple_index`.
+    fn balanced_add(term: &str, count: usize) -> String {
+        if count == 1 {
+            term.to_string()
+        } else {
+            let left = count / 2;
+            let right = count - left;
+            format!(
+                "({} + {})",
+                balanced_add(term, left),
+                balanced_add(term, right)
+            )
+        }
+    }
+    let p1_sum_1000 = balanced_add("p.1", 1_000);
+    let zeros_48 = vec!["0"; 48].join(", ");
+    let mut src_h4 = format!(
+        "{big_chain_18k}\
+         t0 = ({zeros_48})\n\
+         t1 = (t0, t0, t0, t0)\n\
+         t2 = (t1, t1, t1, t1)\n\
+         t3 = (t2, t2, t2, t2)\n\
+         big18k = (t3, t3, t3, t3)\n\
+         run-proj :: Big18k -> Int\n\
+         run-proj = b -> do\n"
+    );
+    for i in 0..10usize {
+        src_h4.push_str(&format!("    s{i} = (p -> {p1_sum_1000}) (b, 1)\n"));
+    }
+    src_h4.push_str("    s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9\nend\nrun-proj big18k\n");
+    let t4 = Instant::now();
+    let res_h4 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_h4, Path::new("r12_h4_tuple_idx.kk")));
+    assert!(
+        t4.elapsed().as_secs() < 5,
+        "R12-A-H4 10x1000 Big18k deferred tuple projections took too long: {:?}",
+        t4.elapsed()
+    );
+    match res_h4 {
+        Ok(bc) => {
+            assert_eq!(
+                Host::sandbox(5_000_000)
+                    .run_bytecode(bc)
+                    .expect("evaluate R12-A-H4 Big18k deferred tuple projections"),
+                Data::Integer(10_000)
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R12-A-H4 10x1000 Big18k projections must succeed or fail closed on unify budget, got: {msg}"
+            );
+        }
+    }
+
+    let mut src_h4_pos = format!(
+        "{big_chain_9k}\
+         t0 = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)\n\
+         t1 = (t0, t0, t0, t0)\n\
+         t2 = (t1, t1, t1, t1)\n\
+         t3 = (t2, t2, t2, t2)\n\
+         t4 = (t3, t3, t3, t3)\n\
+         big = (t4, t4)\n\
+         run-proj :: Big -> Int\n\
+         run-proj = b -> do\n"
+    );
+    for i in 0..10usize {
+        src_h4_pos.push_str(&format!("    s{i} = (p -> {p1_sum_1000}) (b, 1)\n"));
+    }
+    src_h4_pos.push_str("    s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9\nend\nrun-proj big\n");
+    let t4p = Instant::now();
+    let bc_h4_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_h4_pos,
+            Path::new("r12_h4_tuple_idx_pos.kk"),
+        ))
+        .expect("R12-A-H4 10x1000 Big deferred tuple projections must compile cleanly");
+    assert!(
+        t4p.elapsed().as_secs() < 5,
+        "R12-A-H4 10x1000 Big deferred tuple projections took too long: {:?}",
+        t4p.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h4_pos)
+            .expect("evaluate R12-A-H4 Big deferred tuple projections"),
+        Data::Integer(10_000)
+    );
+
+    // 6. R12-A-L1 / R12-B-L1: `check_untagged_record_union_overlap_flat`
+    //    skips non-record tuple slots (so `(T4, R1) | (T4, R2)` where `T4` is
+    //    4,437 nodes >> `REP_WALK_BUDGET` with `(_, do b end)` compiles and
+    //    runs cleanly) while charging generic `Ty::Named` args via
+    //    `rep_args_from_tys` (failing closed cleanly on `Wrap[Big18k]` record
+    //    overlap descent).
+    let src_l1_pos = format!(
+        "{big_chain_9k}\
+         record R1 = {{ a :: Int, b :: Int }}\n\
+         record R2 = {{ a :: Int, c :: String }}\n\
+         t0 = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)\n\
+         t1 = (t0, t0, t0, t0)\n\
+         t2 = (t1, t1, t1, t1)\n\
+         t3 = (t2, t2, t2, t2)\n\
+         t4 = (t3, t3, t3, t3)\n\
+         pick-b :: (T4, R1) | (T4, R2) -> Int\n\
+         pick-b = v -> match v do\n\
+             | (_, do b end) -> b\n\
+             | _ -> 0\n\
+         end\n\
+         (pick-b (t4, R1 {{ a = 1, b = 42 }}), pick-b (t4, R2 {{ a = 1, c = \"ok\" }}))\n"
+    );
+    let t5a = Instant::now();
+    let bc_l1_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_l1_pos, Path::new("r12_l1_pos.kk")))
+        .expect("R12-A-L1 non-record tuple slot skip must compile cleanly");
+    assert!(
+        t5a.elapsed().as_secs() < 5,
+        "R12-A-L1 positive control took too long: {:?}",
+        t5a.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_l1_pos)
+                .expect("evaluate R12-A-L1 positive control")
+        ),
+        "(42, 0)"
+    );
+
+    let src_l1_fail = format!(
+        "{big_chain_18k}\
+         record R1 = {{ a :: Int }}\n\
+         type Wrap[a] = | Wrap a\n\
+         check-wrap :: Wrap[Big18k] | Wrap[R1] -> Int\n\
+         check-wrap = v -> match v do\n\
+             | Wrap (do a end) -> a\n\
+             | _ -> 0\n\
+         end\n\
+         check-wrap (Wrap (R1 {{ a = 1 }}))\n"
+    );
+    let t5b = Instant::now();
+    let err_l1_fail = compile_err(&src_l1_fail);
+    assert!(
+        t5b.elapsed().as_secs() < 5,
+        "R12-A-L1 fail-closed overlap check took too long: {:?}",
+        t5b.elapsed()
+    );
+    assert!(
+        err_l1_fail.contains("Match overlap check exceeded complexity limit"),
+        "R12-A-L1 huge generic ADT argument must fail closed via rep_args_from_tys, got: {err_l1_fail}"
+    );
+}

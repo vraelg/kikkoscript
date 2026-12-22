@@ -249,6 +249,9 @@ impl Unifier {
 
     #[inline(never)]
     fn unify_tuple_len_err(&self, xs: Vec<Ty>, ys: Vec<Ty>, span: &Span) -> Result<(), Syntax> {
+        if self.limits.silent_mismatch_depth > 0 {
+            return Err(Syntax::error("Type mismatch", span));
+        }
         Err(Syntax::error(
             &format!(
                 "Type mismatch: expected {}-element tuple `{}`, found {}-element tuple `{}`",
@@ -291,6 +294,9 @@ impl Unifier {
         if let Ty::Variant(ref row) = other {
             return self.unify_named_with_variant(&n, &args, row, span);
         }
+        if self.limits.silent_mismatch_depth > 0 {
+            return Err(Syntax::error("Type mismatch", span));
+        }
         Err(Syntax::error(
             &format!(
                 "Type mismatch: cannot unify `{}` with `{}`",
@@ -311,6 +317,9 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         if let Ty::Variant(ref row) = other {
             return self.unify_named_with_variant(&n, &args, row, span);
+        }
+        if self.limits.silent_mismatch_depth > 0 {
+            return Err(Syntax::error("Type mismatch", span));
         }
         Err(Syntax::error(
             &format!(
@@ -394,6 +403,9 @@ impl Unifier {
 
     #[inline(never)]
     fn unify_mismatch_err(&self, left: Ty, right: Ty, span: &Span) -> Result<(), Syntax> {
+        if self.limits.silent_mismatch_depth > 0 {
+            return Err(Syntax::error("Type mismatch", span));
+        }
         Err(Syntax::error(
             &format!(
                 "Type mismatch: cannot unify `{}` with `{}`",

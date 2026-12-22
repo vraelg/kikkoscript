@@ -751,6 +751,11 @@ struct CheckLimits {
     /// `{ field :: T, .. }` to structural `Ty::Record(FieldRow::from_fields(..., Some(rv)))`
     /// instead of a `HasFields`-constrained type variable.
     resolve_open_record_as_row: bool,
+    /// Nesting depth of speculative mismatch probes (`check_subtype_speculative`,
+    /// `bind_or_pattern` probes, `check_subtype_right_union` candidate retries).
+    /// While `> 0`, mismatch error formatters skip expensive `resolve_ty` +
+    /// `format` diagnostic rendering and return lightweight `"Type mismatch"`.
+    pub(in crate::compiler::unify) silent_mismatch_depth: usize,
 }
 
 impl Default for CheckLimits {
@@ -766,6 +771,7 @@ impl Default for CheckLimits {
             resolve_type_budget: MAX_TYPE_EXPR_NODES,
             instantiate_node_budget: MAX_INSTANTIATE_NODES,
             resolve_open_record_as_row: false,
+            silent_mismatch_depth: 0,
         }
     }
 }
@@ -1159,6 +1165,21 @@ pub(in crate::compiler::unify) type LocalEffectCheck<'a> = (
 );
 
 impl Unifier {
+    /// Runs `f` while `self.limits.silent_mismatch_depth` is incremented so
+    /// speculative mismatch probes skip `resolve_ty` + diagnostic formatting
+    /// while propagating complexity-limit errors, restoring the counter on
+    /// both `Ok` and `Err`.
+    #[inline]
+    pub(in crate::compiler::unify) fn with_silent_mismatch<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.limits.silent_mismatch_depth += 1;
+        let res = f(self);
+        self.limits.silent_mismatch_depth -= 1;
+        res
+    }
+
     fn new(meta: &HoistMeta) -> Self {
         Unifier {
             arena: InferArena::default(),

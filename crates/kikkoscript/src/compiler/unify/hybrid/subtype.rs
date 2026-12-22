@@ -3056,6 +3056,9 @@ impl Unifier {
     /// failing arm index/signature, active narrowed input domain, and returned
     /// vs. expected type so the mistake is immediately actionable.
     pub(in crate::compiler::unify) fn format_set_mismatch(&self, actual: &Ty, expected: &Ty, span: &Span) -> Syntax {
+        if self.limits.silent_mismatch_depth > 0 {
+            return Syntax::error("Type mismatch", span);
+        }
         let act_res = self.resolve_ty(actual);
         let exp_res = self.resolve_ty(expected);
         let precision_hint = match (&act_res, &exp_res) {
@@ -3418,6 +3421,9 @@ impl Unifier {
             self.note_ty_escape_sink_vars(lhs, span)?;
             Ok(())
         } else {
+            if self.limits.silent_mismatch_depth > 0 {
+                return Err(Syntax::error("Type mismatch", span));
+            }
             let overlap = Ty::intersection(vec![res_lhs.clone(), res_inner.clone()]);
             let detail = if matches!(overlap, Ty::Never) {
                 format!(
@@ -3553,26 +3559,28 @@ impl Unifier {
         let mut budget_err: Option<Syntax> = None;
 
         let passes: &[bool] = if prev_strict { &[true] } else { &[true, false] };
-        'passes: for &strict_pass in passes {
-            self.effects.strict_effect_match = strict_pass;
-            for candidate in &rhs_members {
-                let mark = self.begin_trail();
-                match self.check_subtype(&lhs, candidate, span) {
-                    Ok(()) => {
-                        self.commit_trail(mark);
-                        matched = true;
-                        break 'passes;
-                    }
-                    Err(err) => {
-                        self.rollback_trail(mark);
-                        if err.reason().contains("exceeded") {
-                            budget_err = Some(err);
+        self.with_silent_mismatch(|u| {
+            'passes: for &strict_pass in passes {
+                u.effects.strict_effect_match = strict_pass;
+                for candidate in &rhs_members {
+                    let mark = u.begin_trail();
+                    match u.check_subtype(&lhs, candidate, span) {
+                        Ok(()) => {
+                            u.commit_trail(mark);
+                            matched = true;
                             break 'passes;
+                        }
+                        Err(err) => {
+                            u.rollback_trail(mark);
+                            if err.reason().contains("exceeded") {
+                                budget_err = Some(err);
+                                break 'passes;
+                            }
                         }
                     }
                 }
             }
-        }
+        });
         self.effects.strict_effect_match = prev_strict;
         self.limits.hybrid_backtrack_depth -= 1;
         if let Some(err) = budget_err {
@@ -3619,6 +3627,9 @@ impl Unifier {
                     self.note_ty_escape_sink_vars(&lhs, span)?;
                 }
                 return Ok(());
+            }
+            if self.limits.silent_mismatch_depth > 0 {
+                return Err(Syntax::error("Type mismatch", span));
             }
             if self.trackers.intersection_arm_ctx.is_some() {
                 return Err(self.format_set_mismatch(&res_lhs, &res_rhs, span));

@@ -3,7 +3,7 @@
 //! interface exporter.
 
 use crate::{
-    common::{EffectRow, EffectTag, Scheme, Span, Ty, ty_node_count_capped},
+    common::{EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Span, Ty, ty_node_count_capped},
     compat::*,
     compiler::{
         interface::{PortableEffectRow, PortableTypeExpr},
@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    ConstraintEffect, DeferredSmartMatch, DeferredTupleIndex, ImplDef, MAX_UNIFY_STEPS, TraitDef,
-    TypeDef, Unifier,
+    ConstraintEffect, DeferredSmartMatch, DeferredTupleIndex, ImplDef, MAX_UNIFY_STEPS,
+    RowVarState, TraitDef, TyVarState, TypeDef, Unifier,
 };
 
 /// String-weighted complexity cost (`1 + s.len() / 64`) shared across all
@@ -537,6 +537,155 @@ impl Unifier {
     #[inline]
     pub(super) fn ty_instantiate_cost_capped(ty: &Ty, cap: usize) -> usize {
         ty_cost_capped(ty, cap)
+    }
+
+    /// Computes string-weighted expanded tree cost of `ty` iteratively up to
+    /// `cap`, following `TyVarState::Link`, `RowVarState::LinkField`, and
+    /// `RowVarState::LinkEffect` chains without memoization so shared arena
+    /// DAGs are billed by their expanded tree size while always terminating in
+    /// at most `cap` steps.
+    pub(in crate::compiler::unify) fn ty_tree_cost_capped(&self, ty: &Ty, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let mut stack: Vec<&Ty> = vec![ty];
+        let mut cost = 0usize;
+        while let Some(cur) = stack.pop() {
+            cost = cost.saturating_add(1);
+            if cost >= cap {
+                return cap;
+            }
+            match cur {
+                Ty::Var(id) => {
+                    if let Some(TyVarState::Link(target)) = self.arena.ty_vars.get(id.0) {
+                        if cost.saturating_add(stack.len()) >= cap {
+                            return cap;
+                        }
+                        stack.push(target);
+                    }
+                }
+                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                    if cost.saturating_add(stack.len()) >= cap {
+                        return cap;
+                    }
+                    stack.push(inner);
+                }
+                Ty::Map(k, v) => {
+                    if cost.saturating_add(stack.len()).saturating_add(2) > cap {
+                        return cap;
+                    }
+                    stack.push(k);
+                    stack.push(v);
+                }
+                Ty::EffectHandle { tag, arg, ret } => {
+                    cost = cost.saturating_add(tag.name.len() / 64);
+                    if cost.saturating_add(stack.len()).saturating_add(2) > cap {
+                        return cap;
+                    }
+                    stack.push(arg);
+                    stack.push(ret);
+                }
+                Ty::Function { arg, ret, effect } => {
+                    if cost.saturating_add(stack.len()).saturating_add(2) > cap {
+                        return cap;
+                    }
+                    stack.push(arg);
+                    stack.push(ret);
+                    let mut er = effect;
+                    loop {
+                        match er {
+                            EffectRow::Empty => break,
+                            EffectRow::Extend { tag, tail } => {
+                                cost = cost.saturating_add(str_cost(&tag.name));
+                                if cost.saturating_add(stack.len()) >= cap {
+                                    return cap;
+                                }
+                                er = tail;
+                            }
+                            EffectRow::Var(rv) => match self.arena.row_vars.get(rv.0) {
+                                Some(RowVarState::LinkEffect(next)) => {
+                                    cost = cost.saturating_add(1);
+                                    if cost.saturating_add(stack.len()) >= cap {
+                                        return cap;
+                                    }
+                                    er = next;
+                                }
+                                _ => break,
+                            },
+                        }
+                    }
+                }
+                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                    if cost.saturating_add(stack.len()).saturating_add(xs.len()) >= cap {
+                        return cap;
+                    }
+                    stack.extend(xs.iter());
+                }
+                Ty::Named(name, xs) => {
+                    cost = cost.saturating_add(name.len() / 64);
+                    if cost.saturating_add(stack.len()).saturating_add(xs.len()) >= cap {
+                        return cap;
+                    }
+                    stack.extend(xs.iter());
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let mut r = row;
+                    loop {
+                        match r {
+                            FieldRow::Empty => break,
+                            FieldRow::Extend {
+                                label,
+                                ty: fty,
+                                tail,
+                            } => {
+                                cost = cost.saturating_add(str_cost(label));
+                                if cost.saturating_add(stack.len()) >= cap {
+                                    return cap;
+                                }
+                                stack.push(fty);
+                                r = tail;
+                            }
+                            FieldRow::Var(rv) => match self.arena.row_vars.get(rv.0) {
+                                Some(RowVarState::LinkField(next)) => {
+                                    cost = cost.saturating_add(1);
+                                    if cost.saturating_add(stack.len()) >= cap {
+                                        return cap;
+                                    }
+                                    r = next;
+                                }
+                                _ => break,
+                            },
+                        }
+                    }
+                }
+                Ty::Singleton(SingletonTy::String(s) | SingletonTy::Keyword(s)) => {
+                    cost = cost.saturating_add(s.len() / 64);
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+                Ty::Skolem(_, name) => {
+                    cost = cost.saturating_add(name.len() / 64);
+                    if cost >= cap {
+                        return cap;
+                    }
+                }
+                Ty::Unit
+                | Ty::Int
+                | Ty::Float
+                | Ty::Rat
+                | Ty::Bool
+                | Ty::String
+                | Ty::Keyword
+                | Ty::Bytes
+                | Ty::FloatArray
+                | Ty::Regex
+                | Ty::Never
+                | Ty::Singleton(SingletonTy::Bool(_) | SingletonTy::Int(_))
+                | _ => {}
+            }
+        }
+        cost.min(cap)
     }
 
     #[inline]

@@ -742,7 +742,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<bool, Syntax> {
         let mark = self.begin_trail();
-        let res = self.check_subtype(actual, expected, span);
+        let res = self.with_silent_mismatch(|u| u.check_subtype(actual, expected, span));
         self.rollback_trail(mark);
         match res {
             Ok(()) => Ok(true),
@@ -941,6 +941,45 @@ impl Unifier {
                 }
             }
             Pattern::Tuple(elems) => {
+                if matches!(self.prune_ty_ref(expected), Ty::Tuple(ts) if ts.len() == elems.len()) {
+                    const TUP_LIMIT_MSG: &str =
+                        "Type inference exceeded unification complexity limit while binding tuple pattern";
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1,
+                        TUP_LIMIT_MSG,
+                        span,
+                    )?;
+                    for (idx, sub) in elems.iter().enumerate() {
+                        if matches!(sub.item, Pattern::Wildcard) {
+                            continue;
+                        }
+                        let slot_cost = match self.prune_ty_ref(expected) {
+                            Ty::Tuple(ts) => ts.get(idx).map(|t| {
+                                let rem =
+                                    super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                                super::cost::ty_cost_capped(t, rem.saturating_add(1))
+                            }),
+                            _ => None,
+                        };
+                        if let Some(cost) = slot_cost {
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                cost,
+                                TUP_LIMIT_MSG,
+                                &sub.span,
+                            )?;
+                        }
+                        let slot_ty = match self.prune_ty_ref(expected) {
+                            Ty::Tuple(ts) => ts.get(idx).cloned(),
+                            _ => None,
+                        };
+                        if let Some(ty) = slot_ty {
+                            self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                        }
+                    }
+                    return Ok(());
+                }
                 let mut elem_tys = Vec::with_capacity(elems.len());
                 for _ in elems {
                     elem_tys.push(self.fresh_ty_var(VarKind::Any));
@@ -1180,12 +1219,10 @@ impl Unifier {
                     let mut has_match = false;
                     for m in members {
                         let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                        let step_cost = 1usize
-                            .saturating_add(super::cost::ty_cost_capped(self.prune_ty_ref(m), rem))
-                            .saturating_add(super::cost::ty_cost_capped(
-                                self.prune_ty_ref(&ann_ty),
-                                rem,
-                            ));
+                        let cap = rem.saturating_add(1);
+                        let m_cost = self.ty_tree_cost_capped(m, cap);
+                        let ann_cost = self.ty_tree_cost_capped(&ann_ty, cap.saturating_sub(m_cost));
+                        let step_cost = 1usize.saturating_add(m_cost).saturating_add(ann_cost);
                         super::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
                             step_cost,
@@ -1294,8 +1331,23 @@ impl Unifier {
                         Some(matched) => Ty::union(matched),
                         None => expected_ref.clone(),
                     };
+                let narrowed_len = match self.prune_ty_ref(&runtime_narrowed) {
+                    Ty::Union(ms) => ms.len(),
+                    _ => 1,
+                };
+                let rem_sub = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let ann_cost = self.ty_tree_cost_capped(&ann_ty, rem_sub.saturating_add(1));
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    narrowed_len.saturating_mul(ann_cost),
+                    "Type inference exceeded unification complexity limit while checking typed or-pattern",
+                    &ty_expr.span,
+                )?;
                 let sub_mark = self.begin_trail();
-                match self.check_subtype(&runtime_narrowed, &ann_ty, &ty_expr.span) {
+                let sub_res = self.with_silent_mismatch(|u| {
+                    u.check_subtype(&runtime_narrowed, &ann_ty, &ty_expr.span)
+                });
+                match sub_res {
                     Ok(()) => {
                         self.commit_trail(sub_mark);
                     }
@@ -1398,10 +1450,7 @@ impl Unifier {
             for d in matched_typed_domains {
                 if matches!(d, Ty::Var(_)) {
                     let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                    let c = super::cost::ty_cost_capped(
-                        self.prune_ty_ref(&d),
-                        65usize.min(rem.saturating_add(1)),
-                    );
+                    let c = self.ty_tree_cost_capped(&d, 65usize.min(rem.saturating_add(1)));
                     if c <= 64 {
                         super::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
@@ -1420,19 +1469,41 @@ impl Unifier {
                 Ty::Union(ms) => ms.len(),
                 _ => 1,
             };
+            let expected_len = match self.prune_ty_ref(expected_ref) {
+                Ty::Union(ms) => ms.len(),
+                _ => 1,
+            };
             let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-            let expected_cost = super::cost::ty_cost_capped(
-                self.prune_ty_ref(expected_ref),
-                rem.saturating_add(1),
-            );
+            let cap = rem.saturating_add(1);
+            let expected_cost = self.ty_tree_cost_capped(expected_ref, cap);
+            let covered_cost = match &covered {
+                Ty::Union(ms) => {
+                    let mut total = 0usize;
+                    for cm in ms {
+                        let c = self.ty_tree_cost_capped(cm, cap.saturating_sub(total));
+                        total = total.saturating_add(c);
+                        if total >= cap {
+                            total = cap;
+                            break;
+                        }
+                    }
+                    total
+                }
+                other => self.ty_tree_cost_capped(other, cap),
+            };
+            let cov_charge = expected_cost
+                .saturating_mul(covered_len)
+                .saturating_add(expected_len.saturating_mul(covered_cost));
             super::cost::charge_unify_steps(
                 &mut self.limits.unify_steps,
-                expected_cost.saturating_mul(covered_len),
+                cov_charge,
                 "Type inference exceeded unification complexity limit while checking typed or-pattern coverage",
                 span,
             )?;
             let cov_mark = self.begin_trail();
-            match self.check_subtype(expected_ref, &covered, span) {
+            let cov_res =
+                self.with_silent_mismatch(|u| u.check_subtype(expected_ref, &covered, span));
+            match cov_res {
                 Ok(()) => {
                     self.commit_trail(cov_mark);
                 }

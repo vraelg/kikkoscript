@@ -661,6 +661,166 @@ impl Unifier {
         Ok(())
     }
 
+    /// Projects slot `index` from `target_ty` (a tuple or union of tuples)
+    /// using borrow-only `prune_ty_ref` so non-projected tuple slots are never
+    /// cloned, metering every cloned projected element against
+    /// `self.limits.unify_steps`.
+    ///
+    /// Returns `Ok(Some(projected))` when concrete, `Ok(None)` when `target_ty`
+    /// (or any union member) is still an unconstrained `Ty::Var`, or `Err(_)`
+    /// on out-of-bounds, non-tuple, or complexity-limit exhaustion.
+    pub(super) fn project_tuple_index_ty(
+        &mut self,
+        target_ty: &Ty,
+        index: usize,
+        span: &Span,
+    ) -> Result<Option<Ty>, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while resolving tuple indices";
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, 1, LIMIT_MSG, span)?;
+        enum TupleIndexAction {
+            Single { elem: Ty, cost: usize },
+            Union { members: Vec<Ty>, cost: usize },
+            Unresolved { cost: usize },
+        }
+        let action = match self.prune_ty_ref(target_ty) {
+            Ty::Tuple(elems) => {
+                if let Some(elem) = elems.get(index) {
+                    let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cost = self.ty_tree_cost_capped(elem, rem.saturating_add(1));
+                    if cost > rem {
+                        TupleIndexAction::Single {
+                            elem: Ty::Never,
+                            cost,
+                        }
+                    } else {
+                        TupleIndexAction::Single {
+                            elem: elem.clone(),
+                            cost,
+                        }
+                    }
+                } else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Tuple index `.{}` is out of bounds for {}-element tuple `{}`",
+                            index,
+                            elems.len(),
+                            self.resolve_ty(target_ty)
+                        ),
+                        span,
+                    ));
+                }
+            }
+            Ty::Union(members) => {
+                let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let cap = rem.saturating_add(1);
+                let mut total_cost = 1usize;
+                let mut proj_members = Vec::with_capacity(members.len().min(cap));
+                let mut has_unresolved_var = false;
+                let mut budget_exceeded = false;
+                for m in members {
+                    match self.prune_ty_ref(m) {
+                        Ty::Tuple(elems) => {
+                            if let Some(elem) = elems.get(index) {
+                                let c =
+                                    self.ty_tree_cost_capped(elem, cap.saturating_sub(total_cost));
+                                total_cost = total_cost.saturating_add(c);
+                                if total_cost > rem {
+                                    budget_exceeded = true;
+                                    break;
+                                }
+                                if !has_unresolved_var {
+                                    proj_members.push(elem.clone());
+                                }
+                            } else {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Tuple index `.{}` is out of bounds for union member `{}`",
+                                        index,
+                                        self.resolve_ty(m)
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        Ty::Var(id) => {
+                            self.check_tuple_index_var_compatible(*id, index, span)?;
+                            has_unresolved_var = true;
+                        }
+                        _ => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot apply tuple index `.{}` to non-tuple union member `{}`",
+                                    index,
+                                    self.resolve_ty(m)
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                if budget_exceeded {
+                    TupleIndexAction::Union {
+                        members: Vec::new(),
+                        cost: total_cost,
+                    }
+                } else if has_unresolved_var {
+                    TupleIndexAction::Unresolved { cost: total_cost }
+                } else {
+                    TupleIndexAction::Union {
+                        members: proj_members,
+                        cost: total_cost,
+                    }
+                }
+            }
+            Ty::Var(id) => {
+                self.check_tuple_index_var_compatible(*id, index, span)?;
+                TupleIndexAction::Unresolved { cost: 0 }
+            }
+            _ => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot apply tuple index `.{}` to non-tuple type `{}`",
+                        index,
+                        self.resolve_ty(target_ty)
+                    ),
+                    span,
+                ));
+            }
+        };
+        match action {
+            TupleIndexAction::Single { elem, cost } => {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    cost,
+                    LIMIT_MSG,
+                    span,
+                )?;
+                Ok(Some(elem))
+            }
+            TupleIndexAction::Union { members, cost } => {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    cost,
+                    LIMIT_MSG,
+                    span,
+                )?;
+                Ok(Some(Ty::union(members)))
+            }
+            TupleIndexAction::Unresolved { cost } => {
+                if cost > 0 {
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        cost,
+                        LIMIT_MSG,
+                        span,
+                    )?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Attempts to discharge one [`DeferredTupleIndex`] constraint.
     ///
     /// Returns:
@@ -674,84 +834,12 @@ impl Unifier {
         &mut self,
         ti: &DeferredTupleIndex,
     ) -> Result<bool, Syntax> {
-        self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
-        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit while resolving tuple indices",
-                &ti.span,
-            ));
-        }
-        match self.prune_ty(&ti.target_ty) {
-            Ty::Tuple(elems) => {
-                if let Some(elem) = elems.get(ti.index) {
-                    self.unify(&ti.elem_ty, elem, &ti.span)?;
-                    Ok(true)
-                } else {
-                    Err(Syntax::error(
-                        &format!(
-                            "Tuple index `.{}` is out of bounds for {}-element tuple `{}`",
-                            ti.index,
-                            elems.len(),
-                            self.resolve_ty(&ti.target_ty)
-                        ),
-                        &ti.span,
-                    ))
-                }
-            }
-            Ty::Union(members) => {
-                let mut proj_members = Vec::with_capacity(members.len());
-                let mut has_unresolved_var = false;
-                for m in &members {
-                    match self.prune_ty(m) {
-                        Ty::Tuple(elems) => {
-                            if let Some(elem) = elems.get(ti.index) {
-                                proj_members.push(elem.clone());
-                            } else {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Tuple index `.{}` is out of bounds for union member `{}`",
-                                        ti.index,
-                                        self.resolve_ty(m)
-                                    ),
-                                    &ti.span,
-                                ));
-                            }
-                        }
-                        Ty::Var(id) => {
-                            self.check_tuple_index_var_compatible(id, ti.index, &ti.span)?;
-                            has_unresolved_var = true;
-                        }
-                        _ => {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Cannot apply tuple index `.{}` to non-tuple union member `{}`",
-                                    ti.index,
-                                    self.resolve_ty(m)
-                                ),
-                                &ti.span,
-                            ));
-                        }
-                    }
-                }
-                if has_unresolved_var {
-                    return Ok(false);
-                }
-                let projected = Ty::union(proj_members);
+        match self.project_tuple_index_ty(&ti.target_ty, ti.index, &ti.span)? {
+            Some(projected) => {
                 self.unify(&ti.elem_ty, &projected, &ti.span)?;
                 Ok(true)
             }
-            Ty::Var(id) => {
-                self.check_tuple_index_var_compatible(id, ti.index, &ti.span)?;
-                Ok(false)
-            }
-            _ => Err(Syntax::error(
-                &format!(
-                    "Cannot apply tuple index `.{}` to non-tuple type `{}`",
-                    ti.index,
-                    self.resolve_ty(&ti.target_ty)
-                ),
-                &ti.span,
-            )),
+            None => Ok(false),
         }
     }
 
