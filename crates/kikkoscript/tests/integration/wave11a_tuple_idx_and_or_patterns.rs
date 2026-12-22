@@ -3322,3 +3322,303 @@ fn r7_a_h2_exhaust_pat_iterative_drop_and_depth_cap_on_2mib_stack() {
         .join()
         .expect("R7-A-H2 2 MiB stack thread must complete without stack overflow");
 }
+
+#[test]
+fn r8_a_h1_exhaust_zero_clone_field_row_and_metered_ctor_arg_types() {
+    let t9_aliases = "\
+type T0 = (Int, Int)
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type T9 = (T8, T8)
+type R = { a :: Int, b :: T9, c :: T9, d :: T9, e :: T9 }
+";
+
+    // 1. Alias-chain large record `R` in `g :: (Bool, R | Int) -> Int` with
+    //    6,000-way `true | ...` and `do a end` must complete rapidly without
+    //    cloning `b..e` (`T9`) across rows in `filter_matrix_for_member` or
+    //    `complete_ctors`.
+    let true_6k = vec!["true"; 6_000].join(" | ");
+    let src_union_2col = format!(
+        "{t9_aliases}\
+         g :: (Bool, R | Int) -> Int\n\
+         g = p -> match p do\n\
+             | ({true_6k}, do a end) -> a\n\
+             | (true, _) -> 0\n\
+             | (false, _) -> 1\n\
+         end\n\
+         g (true, 7)\n"
+    );
+    let t0 = Instant::now();
+    let res_union_2col = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_union_2col,
+        Path::new("r8_a_h1_union_2col.kk"),
+    ));
+    let dt_union_2col = t0.elapsed();
+    assert!(
+        dt_union_2col.as_secs() < 5,
+        "R8-A-H1 2-col (Bool, R | Int) with 6,000 true alts took too long: {dt_union_2col:?}"
+    );
+    match res_union_2col {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R8-A-H1 2-col match");
+            assert_eq!(out, Data::Integer(0));
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+                "R8-A-H1 2-col case must succeed or fail closed in exhaustiveness checker, got: {msg}"
+            );
+        }
+    }
+
+    // 2a. 1-column `R | Int` with 20,000 `do a end | ...` alts must complete
+    //     rapidly via precomputed `MemberFilterInfo` without per-alt `row.flatten()`.
+    let rec_a_20k = vec!["do a end"; 20_000].join(" | ");
+    let src_union_1col = format!(
+        "{t9_aliases}\
+         h :: (R | Int) -> Int\n\
+         h = v -> match v do\n\
+             | {rec_a_20k} -> a\n\
+             | n -> n\n\
+         end\n\
+         h 42\n"
+    );
+    let t1 = Instant::now();
+    let res_union_1col = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_union_1col,
+        Path::new("r8_a_h1_union_1col.kk"),
+    ));
+    let dt_union_1col = t1.elapsed();
+    assert!(
+        dt_union_1col.as_secs() < 5,
+        "R8-A-H1 1-col (R | Int) with 20,000 record alts took too long: {dt_union_1col:?}"
+    );
+    match res_union_1col {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R8-A-H1 1-col union match");
+            assert_eq!(out, Data::Integer(42));
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+                    || msg.contains("Type inference exceeded unification complexity limit"),
+                "R8-A-H1 1-col union case must succeed or fail closed on complexity limit, got: {msg}"
+            );
+        }
+    }
+
+    // 2b. Non-union `R` with 4,000 redundant `do a end` alts must complete
+    //     rapidly with zero clones of unused `b..e` (`T9`) fields.
+    let rec_a_4k = vec!["do a end"; 4_000].join(" | ");
+    let src_non_union = format!(
+        "{t9_aliases}\
+         k :: R -> Int\n\
+         k = r -> match r do\n\
+             | {rec_a_4k} -> a\n\
+         end\n\
+         0\n"
+    );
+    let t2 = Instant::now();
+    let res_non_union = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_non_union,
+        Path::new("r8_a_h1_non_union.kk"),
+    ));
+    let dt_non_union = t2.elapsed();
+    assert!(
+        dt_non_union.as_secs() < 5,
+        "R8-A-H1 non-union R with 4,000 record alts took too long: {dt_non_union:?}"
+    );
+    match res_non_union {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R8-A-H1 non-union match");
+            assert_eq!(out, Data::Integer(0));
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+                    || msg.contains("Type inference exceeded unification complexity limit"),
+                "R8-A-H1 non-union case must succeed or fail closed on complexity limit, got: {msg}"
+            );
+        }
+    }
+
+    // 3. Open `Ty::Variant` column with large `T9` payload: `complete_ctors`
+    //    must return `Ok(None)` immediately on `has_tail == true` without cloning
+    //    the large payload `Ty`.
+    struct OpenHugeVariant;
+    impl kikkoscript::common::Inject for OpenHugeVariant {
+        fn serialize(_: Self) -> Data {
+            Data::label("SmallTag", Data::Integer(9))
+        }
+        fn deserialize(_: Data) -> Option<Self> {
+            Some(OpenHugeVariant)
+        }
+        fn ty() -> kikkoscript::common::Ty {
+            use kikkoscript::common::{FieldRow, RowVarId, Ty};
+            let mut huge = Ty::Tuple(vec![Ty::Int, Ty::Int]);
+            for _ in 0..9 {
+                huge = Ty::Tuple(vec![huge.clone(), huge]);
+            }
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("BigTag".to_string(), huge);
+            fields.insert("SmallTag".to_string(), Ty::Int);
+            Ty::Variant(FieldRow::from_fields(fields, Some(RowVarId(0))))
+        }
+    }
+
+    let true_2k = vec!["true"; 2_000].join(" | ");
+    let src_open_variant = format!(
+        "match (true, open-var) do\n\
+             | ({true_2k}, _) -> 1\n\
+             | (false, _) -> 2\n\
+         end\n"
+    );
+    let t3 = Instant::now();
+    let mut host_ov = Host::sandbox(2_000_000).with_value("open-var", OpenHugeVariant);
+    let bc_ov = host_ov
+        .compile_bytecode(Source::new(
+            &src_open_variant,
+            Path::new("r8_a_h1_open_variant.kk"),
+        ))
+        .expect("R8-A-H1 open Ty::Variant with large payload must compile cleanly");
+    let dt_open_variant = t3.elapsed();
+    assert!(
+        dt_open_variant.as_secs() < 5,
+        "R8-A-H1 open Ty::Variant with large payload took too long: {dt_open_variant:?}"
+    );
+    let out_ov = host_ov
+        .run_bytecode(bc_ov)
+        .expect("evaluate R8-A-H1 open variant match");
+    assert_eq!(out_ov, Data::Integer(1));
+}
+
+#[test]
+fn r8_a_h2_b_m1_exhaust_plan_wildcard_and_specialize_dedup_large_string_ctors() {
+    let big_256k_a = format!("{}a", "x".repeat(262_143));
+    let big_256k_b = format!("{}b", "x".repeat(262_143));
+
+    // 1. `f :: (Bool, String) -> Int` with 5,000 `true | ...` and a 256 KB
+    //    string literal: `plan_wildcard_col` must short-circuit on open `String`
+    //    before scanning `col_pats`, avoiding 5,000 x 256 KB string clones.
+    let true_5k = vec!["true"; 5_000].join(" | ");
+    let src_plan_wildcard = format!(
+        "f :: (Bool, String) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_5k}, \"{big_256k_a}\") -> 0\n\
+             | (true, _) -> 1\n\
+             | (false, _) -> 2\n\
+         end\n\
+         (f (true, \"other\"), f (false, \"other\"))\n"
+    );
+    let t0 = Instant::now();
+    let res_pw = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_plan_wildcard,
+        Path::new("r8_a_h2_plan_wildcard.kk"),
+    ));
+    let dt_pw = t0.elapsed();
+    assert!(
+        dt_pw.as_secs() < 5,
+        "R8-A-H2 plan_wildcard_col with 256 KB string took too long: {dt_pw:?}"
+    );
+    match res_pw {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R8-A-H2 plan_wildcard_col match");
+            assert_eq!(format!("{out}"), "(1, 2)");
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+                "R8-A-H2 plan_wildcard_col case must succeed or fail closed in exhaustiveness checker, got: {msg}"
+            );
+        }
+    }
+
+    // 1b. Positive control within MAX_EXHAUST_STEPS: 2,000 `true | ...` with a
+    //     256 KB string literal compiles and evaluates cleanly with zero multi-hundred-MB
+    //     string cloning in `plan_wildcard_col`.
+    let true_2k = vec!["true"; 2_000].join(" | ");
+    let src_pw_pos = format!(
+        "f :: (Bool, String) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_2k}, \"{big_256k_a}\") -> 0\n\
+             | (true, \"{big_256k_b}\") -> 1\n\
+             | (true, _) -> 2\n\
+             | (false, _) -> 3\n\
+         end\n\
+         (f (true, \"other\"), f (false, \"other\"))\n"
+    );
+    let t0b = Instant::now();
+    let bc_pw_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_pw_pos,
+            Path::new("r8_a_h2_plan_wildcard_pos.kk"),
+        ))
+        .expect("R8-A-H2 2,000-way Bool with two 256 KB strings must compile cleanly");
+    assert!(
+        t0b.elapsed().as_secs() < 5,
+        "R8-A-H2 positive control took too long: {:?}",
+        t0b.elapsed()
+    );
+    let out_pw_pos = Host::sandbox(5_000_000)
+        .run_bytecode(bc_pw_pos)
+        .expect("evaluate R8-A-H2 positive control");
+    assert_eq!(format!("{out_pw_pos}"), "(2, 3)");
+
+    // 2. Twin `specialize_matrix` vector: 10,000 `true | ...` with two 256 KB
+    //    string literals differing only at the last byte must evaluate the
+    //    256 KB comparison ONCE via `ctor_eq_memo` rather than 10,000 times.
+    let true_10k = vec!["true"; 10_000].join(" | ");
+    let src_spec_dedup = format!(
+        "f :: (Bool, String) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_10k}, \"{big_256k_a}\") -> 0\n\
+             | (true, \"{big_256k_b}\") -> 1\n\
+             | (true, _) -> 2\n\
+             | (false, _) -> 3\n\
+         end\n\
+         (f (true, \"other\"), f (false, \"other\"))\n"
+    );
+    let t1 = Instant::now();
+    let res_spec = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_spec_dedup,
+        Path::new("r8_a_h2_specialize_dedup.kk"),
+    ));
+    let dt_spec = t1.elapsed();
+    assert!(
+        dt_spec.as_secs() < 5,
+        "R8-A-H2/B-M1 specialize_matrix with 10,000 shared 256 KB strings took too long: {dt_spec:?}"
+    );
+    match res_spec {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R8-A-H2/B-M1 specialize_matrix match");
+            assert_eq!(format!("{out}"), "(2, 3)");
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+                "R8-A-H2/B-M1 specialize_matrix case must succeed or fail closed in exhaustiveness checker, got: {msg}"
+            );
+        }
+    }
+}
