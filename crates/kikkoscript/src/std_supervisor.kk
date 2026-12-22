@@ -73,14 +73,6 @@ std = mod do
             start = start,
         }
 
-        list-nth-opt = (idx, xs) -> do
-            go = (i, rem) -> match rem do
-                | [] -> None
-                | [x, ..more] -> if i == 0 do Some x else go (i - 1, more) end
-            end
-            if idx < 0 do None else go (idx, xs) end
-        end
-
         list-set-at = (idx, val, xs) -> do
             go = (i, rem, acc) -> match rem do
                 | [] -> list-reverse acc
@@ -227,11 +219,11 @@ std = mod do
                             intensity-exceeded = false,
                         }
                         | Some (Sup-Child-Exited (idx, ev-gen, outcome)) ->
-                            match list-nth-opt (idx, slots) do
+                            match list-get idx slots do
                                 | Some (Slot-Running (cur-gen, _)) if cur-gen == ev-gen -> do
                                     next-tick = tick + 1
                                     updated-slots = list-set-at (idx, Slot-Finished outcome, slots)
-                                    match list-nth-opt (idx, specs) do
+                                    match list-get idx specs do
                                         | Some sp if should-restart (sp.policy, outcome) -> do
                                             recent = filter (t -> next-tick - t < win) restart-ticks
                                             if count recent >= max-r do

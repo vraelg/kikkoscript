@@ -497,6 +497,10 @@ pub(super) fn format_user_scheme(scheme: &Scheme) -> String {
     clean_user_scheme(scheme).to_string()
 }
 
+pub(super) fn format_user_scheme_capped(scheme: &Scheme, max_bytes: usize) -> String {
+    clean_user_scheme(scheme).format_capped(max_bytes)
+}
+
 pub(super) fn format_user_inferred(inferred: &crate::common::InferredType) -> String {
     crate::common::InferredType {
         scheme: clean_user_scheme(&inferred.scheme),

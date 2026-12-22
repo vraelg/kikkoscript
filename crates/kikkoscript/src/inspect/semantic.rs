@@ -12,23 +12,24 @@ use super::{OccurrenceRole, SymbolKindTag, SymbolOccurrence};
 
 /// Ordered LSP semantic token type legend advertised in `initialize`.
 pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
-    "keyword",    // 0
-    "type",       // 1
-    "struct",     // 2
-    "interface",  // 3
-    "enumMember", // 4
-    "event",      // 5
-    "namespace",  // 6
-    "function",   // 7
-    "parameter",  // 8
-    "variable",   // 9
-    "property",   // 10
-    "macro",      // 11
-    "string",     // 12
-    "regexp",     // 13
-    "number",     // 14
-    "operator",   // 15
-    "comment",    // 16
+    "keyword",       // 0
+    "type",          // 1
+    "struct",        // 2
+    "interface",     // 3
+    "enumMember",    // 4
+    "event",         // 5
+    "namespace",     // 6
+    "function",      // 7
+    "parameter",     // 8
+    "variable",      // 9
+    "property",      // 10
+    "macro",         // 11
+    "string",        // 12
+    "regexp",        // 13
+    "number",        // 14
+    "operator",      // 15
+    "comment",       // 16
+    "typeParameter", // 17
 ];
 
 /// Ordered LSP semantic token modifier legend advertised in `initialize`.
@@ -58,6 +59,7 @@ pub const TOK_REGEXP: u32 = 13;
 pub const TOK_NUMBER: u32 = 14;
 pub const TOK_OPERATOR: u32 = 15;
 pub const TOK_COMMENT: u32 = 16;
+pub const TOK_TYPE_PARAMETER: u32 = 17;
 
 pub const MOD_DECLARATION: u32 = 1 << 0;
 pub const MOD_DEFINITION: u32 = 1 << 1;
@@ -285,6 +287,510 @@ impl<'a> LineIndex<'a> {
     }
 }
 
+struct TypeContextMap {
+    /// Byte start offset -> semantic modifiers (`MOD_DECLARATION | MOD_DEFINITION`
+    /// for declared generic/effect parameters, `0` for type-variable references).
+    type_params: HashMap<usize, u32>,
+    /// Byte start offsets of field labels inside type-mode record braces
+    /// (`{ host :: String }`, `record Pair[a, b] = { first :: a, second :: b }`)
+    /// so they classify as `TOK_PROPERTY` rather than `TOK_TYPE_PARAMETER`.
+    type_record_fields: HashSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeStopMode {
+    ColonColon {
+        in_bar_pattern: bool,
+    },
+    ImplHeader,
+    TypeAliasOrContract,
+    AdtBody {
+        in_do_end: bool,
+    },
+}
+
+fn is_type_var_ident(name: &str) -> bool {
+    name != "_" && name != "has" && !is_keyword_ident(name)
+}
+
+fn is_module_path_seg(tokens: &[Spanned<Token>], idx: usize) -> bool {
+    let prev_is_dot = idx > 0
+        && matches!(&tokens[idx - 1].item, Token::Op(op, _) if op == ".");
+    let next_is_dot = tokens
+        .get(idx + 1)
+        .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "."));
+    prev_is_dot || next_is_dot
+}
+
+fn next_non_sep_idx(tokens: &[Spanned<Token>], mut i: usize) -> Option<usize> {
+    while i < tokens.len() {
+        if !matches!(tokens[i].item, Token::Sep) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_decl_type_params(
+    tokens: &[Spanned<Token>],
+    open_sq_idx: usize,
+    source: &Arc<Source>,
+    out: &mut TypeContextMap,
+) -> usize {
+    let mut i = open_sq_idx + 1;
+    let mut depth = 1usize;
+    while i < tokens.len() {
+        match &tokens[i].item {
+            Token::Open(Delim::Square) => depth += 1,
+            Token::Close(Delim::Square) => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            Token::Iden(name)
+                if depth == 1
+                    && is_type_var_ident(name)
+                    && Arc::ptr_eq(tokens[i].span.source(), source) =>
+            {
+                out.type_params
+                    .insert(tokens[i].span.start(), MOD_DECLARATION | MOD_DEFINITION);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn scan_record_type_brace(
+    tokens: &[Spanned<Token>],
+    open_curly_idx: usize,
+    source: &Arc<Source>,
+    out: &mut TypeContextMap,
+) -> usize {
+    let mut i = open_curly_idx + 1;
+    while i < tokens.len() {
+        match &tokens[i].item {
+            Token::Sep => {
+                i += 1;
+            }
+            Token::Op(op, _) if op == "," || op == ".." => {
+                i += 1;
+            }
+            Token::Close(Delim::Curly) => {
+                return i + 1;
+            }
+            Token::Iden(_) | Token::Label(_)
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "::")) =>
+            {
+                if matches!(tokens[i].item, Token::Iden(_))
+                    && Arc::ptr_eq(tokens[i].span.source(), source)
+                {
+                    out.type_record_fields.insert(tokens[i].span.start());
+                }
+                i = scan_type_expr_region(
+                    tokens,
+                    i + 2,
+                    TypeStopMode::ColonColon {
+                        in_bar_pattern: false,
+                    },
+                    source,
+                    out,
+                );
+            }
+            Token::Open(Delim::Curly) => {
+                i = scan_record_type_brace(tokens, i, source, out);
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    i
+}
+
+fn scan_type_expr_region(
+    tokens: &[Spanned<Token>],
+    start: usize,
+    mode: TypeStopMode,
+    source: &Arc<Source>,
+    out: &mut TypeContextMap,
+) -> usize {
+    let mut i = start;
+    let mut paren_depth = 0usize;
+    let mut square_depth = 0usize;
+    let mut after_cont_op = true;
+
+    while i < tokens.len() {
+        let at_top = paren_depth == 0 && square_depth == 0;
+        if at_top {
+            match &tokens[i].item {
+                Token::Close(Delim::DoEnd) => {
+                    return if matches!(mode, TypeStopMode::AdtBody { in_do_end: true }) {
+                        i + 1
+                    } else {
+                        i
+                    };
+                }
+                Token::Iden(s) if s == "end" => {
+                    return if matches!(mode, TypeStopMode::AdtBody { in_do_end: true }) {
+                        i + 1
+                    } else {
+                        i
+                    };
+                }
+                Token::Close(_) => return i,
+                Token::Open(Delim::DoEnd) => return i,
+                Token::Iden(s) if s == "do" => return i,
+                Token::Op(op, _) if op == "=" || op == ":=" => return i,
+                Token::Op(op, _) if op == "," && matches!(mode, TypeStopMode::ColonColon { .. }) => {
+                    return i;
+                }
+                Token::Op(op, _)
+                    if op == "->"
+                        && matches!(
+                            mode,
+                            TypeStopMode::ColonColon {
+                                in_bar_pattern: true,
+                                ..
+                            }
+                        ) =>
+                {
+                    return i;
+                }
+                Token::Iden(s)
+                    if s == "if"
+                        && matches!(
+                            mode,
+                            TypeStopMode::ColonColon {
+                                in_bar_pattern: true,
+                                ..
+                            }
+                        ) =>
+                {
+                    return i;
+                }
+                Token::Iden(s)
+                    if s == "where"
+                        && matches!(
+                            mode,
+                            TypeStopMode::TypeAliasOrContract | TypeStopMode::ColonColon { .. }
+                        ) =>
+                {
+                    return i;
+                }
+                Token::Sep => {
+                    match mode {
+                        TypeStopMode::AdtBody { in_do_end: true } => {
+                            i += 1;
+                            continue;
+                        }
+                        TypeStopMode::AdtBody { in_do_end: false } => {
+                            if after_cont_op {
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(next_i) = next_non_sep_idx(tokens, i + 1) {
+                                let continues = match &tokens[next_i].item {
+                                    Token::Op(op, _) => {
+                                        matches!(op.as_str(), "|" | "->" | "=>" | "&")
+                                    }
+                                    Token::Iden(kw) => kw == "can",
+                                    _ => false,
+                                };
+                                if continues {
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            return i + 1;
+                        }
+                        TypeStopMode::ImplHeader => {
+                            if let Some(next_i) = next_non_sep_idx(tokens, i + 1) {
+                                if matches!(
+                                    &tokens[next_i].item,
+                                    Token::Iden(kw)
+                                        if matches!(
+                                            kw.as_str(),
+                                            "type"
+                                                | "record"
+                                                | "opaque"
+                                                | "trait"
+                                                | "impl"
+                                                | "effect"
+                                                | "macro"
+                                                | "use"
+                                        )
+                                ) {
+                                    return i + 1;
+                                }
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        TypeStopMode::ColonColon { .. }
+                        | TypeStopMode::TypeAliasOrContract => {
+                            let is_bar = matches!(
+                                mode,
+                                TypeStopMode::ColonColon {
+                                    in_bar_pattern: true,
+                                }
+                            );
+                            if after_cont_op {
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(next_i) = next_non_sep_idx(tokens, i + 1) {
+                                let continues = match &tokens[next_i].item {
+                                    Token::Op(op, _) => {
+                                        matches!(op.as_str(), "->" | "=>" | "&")
+                                            || (op == "|" && !is_bar)
+                                    }
+                                    Token::Iden(kw) => kw == "can",
+                                    _ => false,
+                                };
+                                if continues {
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            return i + 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match &tokens[i].item {
+            Token::Open(Delim::Curly) => {
+                i = scan_record_type_brace(tokens, i, source, out);
+                after_cont_op = false;
+                continue;
+            }
+            Token::Open(Delim::Paren) => {
+                paren_depth += 1;
+                after_cont_op = false;
+            }
+            Token::Close(Delim::Paren) => {
+                paren_depth = paren_depth.saturating_sub(1);
+                after_cont_op = false;
+            }
+            Token::Open(Delim::Square) => {
+                square_depth += 1;
+                after_cont_op = false;
+            }
+            Token::Close(Delim::Square) => {
+                square_depth = square_depth.saturating_sub(1);
+                after_cont_op = false;
+            }
+            Token::Iden(name) => {
+                let next_is_curly = tokens
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(t.item, Token::Open(Delim::Curly)));
+                if (name == "has" && next_is_curly)
+                    || matches!(
+                        name.as_str(),
+                        "can" | "not" | "for" | "where" | "raise" | "warn"
+                    )
+                {
+                    after_cont_op = true;
+                } else if is_type_var_ident(name)
+                    && !is_module_path_seg(tokens, i)
+                    && Arc::ptr_eq(tokens[i].span.source(), source)
+                {
+                    out.type_params.entry(tokens[i].span.start()).or_insert(0);
+                    after_cont_op = false;
+                } else {
+                    after_cont_op = false;
+                }
+            }
+            Token::Op(op, _) => {
+                after_cont_op = matches!(op.as_str(), "->" | "=>" | "|" | "&" | "::" | "," | "..");
+            }
+            Token::Label(_) | Token::Lit(_) => {
+                after_cont_op = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> TypeContextMap {
+    let mut out = TypeContextMap {
+        type_params: HashMap::new(),
+        type_record_fields: HashSet::new(),
+    };
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut line_started_with_bar = false;
+    while i < tokens.len() {
+        let prev_is_dot = i > 0
+            && matches!(&tokens[i - 1].item, Token::Op(op, _) if op == ".");
+        match &tokens[i].item {
+            Token::Sep => {
+                at_line_start = true;
+                line_started_with_bar = false;
+                i += 1;
+                continue;
+            }
+            Token::Open(_) | Token::Close(_) => {
+                at_line_start = true;
+                line_started_with_bar = false;
+                i += 1;
+                continue;
+            }
+            Token::Op(op, _) if op == "|" && at_line_start => {
+                line_started_with_bar = true;
+                at_line_start = false;
+                i += 1;
+                continue;
+            }
+            Token::Op(op, _) if op == "->" => {
+                line_started_with_bar = false;
+                at_line_start = false;
+                i += 1;
+                continue;
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && kw == "type"
+                    && matches!(tokens.get(i + 1).map(|t| &t.item), Some(Token::Label(_))) =>
+            {
+                at_line_start = false;
+                let mut j = i + 2;
+                if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Open(Delim::Square))) {
+                    j = scan_decl_type_params(tokens, j, source, &mut out);
+                }
+                if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Op(op, _)) if op == "=") {
+                    j += 1;
+                    if let Some(body_start) = next_non_sep_idx(tokens, j) {
+                        j = match &tokens[body_start].item {
+                            Token::Open(Delim::DoEnd) => scan_type_expr_region(
+                                tokens,
+                                body_start + 1,
+                                TypeStopMode::AdtBody { in_do_end: true },
+                                source,
+                                &mut out,
+                            ),
+                            Token::Iden(s) if s == "do" => scan_type_expr_region(
+                                tokens,
+                                body_start + 1,
+                                TypeStopMode::AdtBody { in_do_end: true },
+                                source,
+                                &mut out,
+                            ),
+                            Token::Op(op, _) if op == "|" => scan_type_expr_region(
+                                tokens,
+                                body_start,
+                                TypeStopMode::AdtBody { in_do_end: false },
+                                source,
+                                &mut out,
+                            ),
+                            _ => scan_type_expr_region(
+                                tokens,
+                                body_start,
+                                TypeStopMode::TypeAliasOrContract,
+                                source,
+                                &mut out,
+                            ),
+                        };
+                    }
+                }
+                i = j;
+                continue;
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && kw == "record"
+                    && matches!(tokens.get(i + 1).map(|t| &t.item), Some(Token::Label(_)))
+                    && matches!(
+                        tokens.get(i + 2).map(|t| &t.item),
+                        Some(Token::Open(Delim::Square))
+                            | Some(Token::Op(_, _))
+                    ) =>
+            {
+                let is_decl = match tokens.get(i + 2).map(|t| &t.item) {
+                    Some(Token::Op(op, _)) if op == "=" => true,
+                    Some(Token::Open(Delim::Square)) => true,
+                    _ => false,
+                };
+                if is_decl {
+                    at_line_start = false;
+                    let mut j = i + 2;
+                    if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Open(Delim::Square))) {
+                        j = scan_decl_type_params(tokens, j, source, &mut out);
+                    }
+                    if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Op(op, _)) if op == "=") {
+                        j += 1;
+                        if let Some(brace_start) = next_non_sep_idx(tokens, j) {
+                            if matches!(tokens[brace_start].item, Token::Open(Delim::Curly)) {
+                                j = scan_record_type_brace(tokens, brace_start, source, &mut out);
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && kw == "trait"
+                    && matches!(tokens.get(i + 1).map(|t| &t.item), Some(Token::Label(_))) =>
+            {
+                at_line_start = false;
+                let mut j = i + 2;
+                if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Open(Delim::Square))) {
+                    j = scan_decl_type_params(tokens, j, source, &mut out);
+                }
+                if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Iden(s)) if s == "can") {
+                    if let Some(ep_tok) = tokens.get(j + 1) {
+                        if let Token::Iden(ep_name) = &ep_tok.item {
+                            if is_type_var_ident(ep_name)
+                                && Arc::ptr_eq(ep_tok.span.source(), source)
+                            {
+                                out.type_params
+                                    .insert(ep_tok.span.start(), MOD_DECLARATION | MOD_DEFINITION);
+                                j += 2;
+                            }
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+            Token::Iden(kw) if !prev_is_dot && kw == "impl" => {
+                at_line_start = false;
+                i = scan_type_expr_region(tokens, i + 1, TypeStopMode::ImplHeader, source, &mut out);
+                continue;
+            }
+            Token::Op(op, _) if op == "::" => {
+                at_line_start = false;
+                i = scan_type_expr_region(
+                    tokens,
+                    i + 1,
+                    TypeStopMode::ColonColon {
+                        in_bar_pattern: line_started_with_bar,
+                    },
+                    source,
+                    &mut out,
+                );
+                continue;
+            }
+            _ => {}
+        }
+        at_line_start = false;
+        i += 1;
+    }
+    out
+}
+
 /// Builds a sorted, non-overlapping, single-line semantic token stream for
 /// `source` from its lexed `tokens` and resolved `occurrences`.
 pub(super) fn build_semantic_tokens(
@@ -294,6 +800,7 @@ pub(super) fn build_semantic_tokens(
 ) -> Vec<SemanticTokenInfo> {
     let contents = &source.contents;
     let line_idx = LineIndex::new(contents);
+    let type_ctx = classify_type_context(&tokens.item, source);
     let mut occ_by_start: HashMap<usize, &SymbolOccurrence> = HashMap::new();
     for occ in occurrences {
         occ_by_start
@@ -494,6 +1001,16 @@ pub(super) fn build_semantic_tokens(
                     if let Some(occ) = occ_by_start.get(&b_start) {
                         let (ty, mods) = classify_occurrence(occ);
                         line_idx.push_byte_range_tokens(b_start, b_end, ty, mods, &mut raw);
+                    } else if type_ctx.type_record_fields.contains(&b_start) {
+                        line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
+                    } else if let Some(&tp_mods) = type_ctx.type_params.get(&b_start) {
+                        line_idx.push_byte_range_tokens(
+                            b_start,
+                            b_end,
+                            TOK_TYPE_PARAMETER,
+                            tp_mods,
+                            &mut raw,
+                        );
                     } else if is_do_or_end_field_or_var {
                         line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
                     } else if name.contains(":sym<") {

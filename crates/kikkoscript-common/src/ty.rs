@@ -1697,6 +1697,42 @@ impl Display for InferredType {
     }
 }
 
+impl Scheme {
+    /// Formats this type scheme with a strict byte/node budget so pathological
+    /// deeply nested or oversized inferred types cannot allocate unbounded
+    /// strings during IDE hover inspection. Truncated output ends with `...`.
+    pub fn format_capped(&self, max_bytes: usize) -> String {
+        let mut printer = PrettyPrinter::new_capped(
+            &self.ty_vars,
+            &self.record_constraints,
+            &self.trait_bounds,
+            &self.ty,
+            max_bytes.saturating_mul(2).max(256),
+        );
+        let body = printer.fmt_ty(&self.ty, false);
+        printer.visit_constraint_vars();
+        let rendered = if printer.has_constraints() {
+            let constraints = printer.format_constraints();
+            format!("{} => {}", constraints, body)
+        } else {
+            body
+        };
+        if rendered.len() <= max_bytes {
+            rendered
+        } else {
+            let keep = max_bytes.saturating_sub(3);
+            let mut cut = keep.min(rendered.len());
+            while cut > 0 && !rendered.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let mut out = String::with_capacity(cut + 3);
+            out.push_str(&rendered[..cut]);
+            out.push_str("...");
+            out
+        }
+    }
+}
+
 impl Display for Scheme {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut printer = PrettyPrinter::new(
@@ -1753,6 +1789,9 @@ struct PrettyPrinter {
     next_ty: usize,
     next_row: usize,
     next_eff: usize,
+    byte_budget: Option<usize>,
+    depth: usize,
+    max_depth: Option<usize>,
 }
 
 impl PrettyPrinter {
@@ -1761,6 +1800,34 @@ impl PrettyPrinter {
         record_constraints: &[(TyVarId, RecordConstraint)],
         trait_bounds: &[TraitBound],
         root: &Ty,
+    ) -> Self {
+        Self::new_inner(ty_vars, record_constraints, trait_bounds, root, None, None)
+    }
+
+    fn new_capped(
+        ty_vars: &[(TyVarId, VarKind)],
+        record_constraints: &[(TyVarId, RecordConstraint)],
+        trait_bounds: &[TraitBound],
+        root: &Ty,
+        byte_budget: usize,
+    ) -> Self {
+        Self::new_inner(
+            ty_vars,
+            record_constraints,
+            trait_bounds,
+            root,
+            Some(byte_budget),
+            Some(48),
+        )
+    }
+
+    fn new_inner(
+        ty_vars: &[(TyVarId, VarKind)],
+        record_constraints: &[(TyVarId, RecordConstraint)],
+        trait_bounds: &[TraitBound],
+        root: &Ty,
+        byte_budget: Option<usize>,
+        max_depth: Option<usize>,
     ) -> Self {
         let mut eff_var_counts = HashMap::new();
         count_eff_vars_in_ty(root, &mut eff_var_counts);
@@ -1821,7 +1888,26 @@ impl PrettyPrinter {
             next_ty: 0,
             next_row: 0,
             next_eff: 0,
+            byte_budget,
+            depth: 0,
+            max_depth,
         }
+    }
+
+    #[inline]
+    fn budget_exhausted(&self) -> bool {
+        self.byte_budget == Some(0)
+    }
+
+    #[inline]
+    fn charge_fmt(&mut self, cost: usize) -> bool {
+        if let Some(ref mut rem) = self.byte_budget {
+            if *rem == 0 {
+                return false;
+            }
+            *rem = rem.saturating_sub(cost.max(1));
+        }
+        true
     }
 
     /// Ensures every type variable appearing inside non-inlined `RecordConstraint`
@@ -1955,6 +2041,17 @@ impl PrettyPrinter {
     }
 
     fn fmt_ty(&mut self, ty: &Ty, parens_for_fn: bool) -> String {
+        if self.max_depth.is_some_and(|max_d| self.depth >= max_d) || !self.charge_fmt(4) {
+            return "...".to_string();
+        }
+        self.depth += 1;
+        let out = self.fmt_ty_inner(ty, parens_for_fn);
+        self.depth -= 1;
+        let _ = self.charge_fmt(out.len());
+        out
+    }
+
+    fn fmt_ty_inner(&mut self, ty: &Ty, parens_for_fn: bool) -> String {
         match ty {
             Ty::Unit => "()".to_string(),
             Ty::Int => "Int".to_string(),
@@ -1992,13 +2089,17 @@ impl PrettyPrinter {
                 }
             }
             Ty::Intersection(members) => {
-                let parts: Vec<String> = members
-                    .iter()
-                    .map(|m| match m {
+                let mut parts = Vec::with_capacity(members.len().min(64));
+                for m in members {
+                    if self.budget_exhausted() {
+                        parts.push("...".to_string());
+                        break;
+                    }
+                    parts.push(match m {
                         Ty::Neg(_) => self.fmt_ty(m, false),
                         _ => self.fmt_ty(m, true),
-                    })
-                    .collect();
+                    });
+                }
                 let rendered = parts.join(" & ");
                 if parens_for_fn {
                     format!("({})", rendered)
@@ -2012,11 +2113,14 @@ impl PrettyPrinter {
                         if rc.fields.is_empty() {
                             "{ .. }".to_string()
                         } else {
-                            let parts: Vec<String> = rc
-                                .fields
-                                .iter()
-                                .map(|(k, v)| format!("{} :: {}", k, self.fmt_ty(v, false)))
-                                .collect();
+                            let mut parts = Vec::with_capacity(rc.fields.len().min(64));
+                            for (k, v) in &rc.fields {
+                                if self.budget_exhausted() {
+                                    parts.push("...".to_string());
+                                    break;
+                                }
+                                parts.push(format!("{} :: {}", k, self.fmt_ty(v, false)));
+                            }
                             format!("{{ {}, .. }}", parts.join(", "))
                         }
                     } else {
@@ -2029,7 +2133,14 @@ impl PrettyPrinter {
                 }
             }
             Ty::Tuple(elems) => {
-                let parts: Vec<String> = elems.iter().map(|t| self.fmt_ty(t, false)).collect();
+                let mut parts = Vec::with_capacity(elems.len().min(64));
+                for t in elems {
+                    if self.budget_exhausted() {
+                        parts.push("...".to_string());
+                        break;
+                    }
+                    parts.push(self.fmt_ty(t, false));
+                }
                 format!("({})", parts.join(", "))
             }
             Ty::List(elem) => format!("List[{}]", self.fmt_ty(elem, false)),
@@ -2059,10 +2170,14 @@ impl PrettyPrinter {
             }
             Ty::Record(row) => {
                 let (fields, tail) = row.flatten();
-                let mut parts: Vec<String> = fields
-                    .iter()
-                    .map(|(k, v)| format!("{} :: {}", k, self.fmt_ty(v, false)))
-                    .collect();
+                let mut parts = Vec::with_capacity(fields.len().min(64));
+                for (k, v) in &fields {
+                    if self.budget_exhausted() {
+                        parts.push("...".to_string());
+                        break;
+                    }
+                    parts.push(format!("{} :: {}", k, self.fmt_ty(v, false)));
+                }
                 match tail {
                     Some(v) => {
                         let tail_name = self.name_row_var(v);
@@ -2084,16 +2199,18 @@ impl PrettyPrinter {
             }
             Ty::Variant(row) => {
                 let (fields, tail) = row.flatten();
-                let parts: Vec<String> = fields
-                    .iter()
-                    .map(|(k, v)| {
-                        if matches!(v, Ty::Unit) {
-                            k.clone()
-                        } else {
-                            format!("{} {}", k, self.fmt_ty(v, true))
-                        }
-                    })
-                    .collect();
+                let mut parts = Vec::with_capacity(fields.len().min(64));
+                for (k, v) in &fields {
+                    if self.budget_exhausted() {
+                        parts.push("...".to_string());
+                        break;
+                    }
+                    parts.push(if matches!(v, Ty::Unit) {
+                        k.clone()
+                    } else {
+                        format!("{} {}", k, self.fmt_ty(v, true))
+                    });
+                }
                 match tail {
                     Some(v) => {
                         let tail_name = self.name_row_var(v);
@@ -2111,8 +2228,14 @@ impl PrettyPrinter {
                 if args.is_empty() {
                     String::from(display)
                 } else {
-                    let parts: Vec<String> =
-                        args.iter().map(|a| self.fmt_ty(a, false)).collect();
+                    let mut parts = Vec::with_capacity(args.len().min(64));
+                    for a in args {
+                        if self.budget_exhausted() {
+                            parts.push("...".to_string());
+                            break;
+                        }
+                        parts.push(self.fmt_ty(a, false));
+                    }
                     format!("{}[{}]", display, parts.join(", "))
                 }
             }
@@ -2126,10 +2249,14 @@ impl PrettyPrinter {
             }
             Ty::Skolem(_, name) => name.clone(),
             Ty::Union(members) => {
-                let parts: Vec<String> = members
-                    .iter()
-                    .map(|m| self.fmt_ty(m, true))
-                    .collect();
+                let mut parts = Vec::with_capacity(members.len().min(64));
+                for m in members {
+                    if self.budget_exhausted() {
+                        parts.push("...".to_string());
+                        break;
+                    }
+                    parts.push(self.fmt_ty(m, true));
+                }
                 let rendered = parts.join(" | ");
                 if parens_for_fn {
                     format!("({})", rendered)

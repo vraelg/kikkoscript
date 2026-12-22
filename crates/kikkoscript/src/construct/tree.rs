@@ -1232,6 +1232,36 @@ impl Pattern<SharedSymbol> {
                         ));
                     }
                     let tail_ast = tail.into_iter().next().unwrap();
+                    if label_chain.len() == 1
+                        && matches!(
+                            &tail_ast.item,
+                            AST::Base(Base::Call(outer_fn, empty_arg))
+                                if matches!(
+                                    &outer_fn.item,
+                                    AST::Base(Base::Call(merge_fn, _))
+                                        if matches!(
+                                            &merge_fn.item,
+                                            AST::Base(Base::Builtin(crate::common::Builtin::MapMerge))
+                                        )
+                                ) && matches!(
+                                    &empty_arg.item,
+                                    AST::Base(Base::Call(empty_fn, _))
+                                        if matches!(
+                                            &empty_fn.item,
+                                            AST::Base(Base::Builtin(crate::common::Builtin::MapEmpty))
+                                        )
+                                )
+                        )
+                    {
+                        let rec_name = &label_chain[0].0;
+                        return Err((
+                            format!(
+                                "Nominal record `{0}` does not support `..rest` sub-record capture; use `{0} {{ field, .. }}` to ignore remaining fields, or use an open `{{ :key val }}` map with `map-dissoc` / `std.map.select-map`",
+                                rec_name
+                            ),
+                            tail_ast.span,
+                        ));
+                    }
                     let mut inner = Pattern::try_from_spanned_depth(
                         tail_ast,
                         resolve_name,

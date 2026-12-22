@@ -146,6 +146,30 @@ fn parse_restart_choice(
     Ok(Some(ResumeSignal::InvokeRestart(name.clone(), arg)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufferStatus {
+    Continue,
+    CanceledPendingSignature,
+    Ready,
+}
+
+/// Appends one interactive REPL `line` into `buffer`, returning whether more
+/// continuation lines are required (unclosed delimiters or a trailing
+/// standalone `f :: T` type signature awaiting its binding), whether an empty
+/// line canceled a buffered pending signature, or whether `buffer` is ready to
+/// evaluate.
+fn push_repl_line(buffer: &mut String, line: &str, session: &Session) -> BufferStatus {
+    if !buffer.is_empty() && line.trim().is_empty() && is_balanced(buffer) {
+        buffer.clear();
+        return BufferStatus::CanceledPendingSignature;
+    }
+    buffer.push_str(line);
+    if !is_balanced(buffer) || session.needs_signature_continuation(buffer) {
+        return BufferStatus::Continue;
+    }
+    BufferStatus::Ready
+}
+
 pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
     let mode_note = if sandbox {
         "sandbox mode (bounded steps/memory, no shell, no user macros)"
@@ -227,9 +251,15 @@ pub fn repl(sandbox: bool, allow_shell: bool) -> Result<(), String> {
             }
         }
 
-        buffer.push_str(&line);
-        if !is_balanced(&buffer) {
-            continue;
+        match push_repl_line(&mut buffer, &line, &session.session) {
+            BufferStatus::Continue => continue,
+            BufferStatus::CanceledPendingSignature => {
+                eprintln!(
+                    "Canceled incomplete type signature (enter the binding on the next line or use `name :: Type = expr`)."
+                );
+                continue;
+            }
+            BufferStatus::Ready => {}
         }
 
         let eval_res = session.eval_interactive(&buffer, &mut stdout, |eff, snap| {
@@ -531,6 +561,159 @@ mod tests {
                 .eval("use std.os.{ cmd }\nmatch cmd [\"echo\", \"ok\"] do | Ok o -> unwrap (bytes-to-str o.stdout) | Err _ -> \"err\" end", &mut out)
                 .expect("std.os.cmd Exec-Proc must succeed under --allow-shell");
             assert_eq!(res, Some(Data::string("ok\n")));
+        }
+    }
+
+    #[test]
+    fn repl_buffers_standalone_type_signatures_and_evaluates_inline_forms_immediately() {
+        let mut repl = ReplSession::new(false, false).unwrap();
+        let mut out = Vec::new();
+        let mut buffer = String::new();
+
+        // 1. Standalone function signature buffers until the binding arrives.
+        assert_eq!(
+            push_repl_line(&mut buffer, "combine :: Int -> Int -> Int\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "combine = x y -> x + y\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+        assert_eq!(
+            repl.eval("combine 20 22", &mut out).unwrap(),
+            Some(Data::Integer(42))
+        );
+        assert_eq!(repl.type_of("combine").unwrap(), "Int -> Int -> Int");
+
+        // 2. Redefining an already-bound function via standalone `combine :: ...` also buffers.
+        assert_eq!(
+            push_repl_line(&mut buffer, "combine :: Int -> Int -> Int\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "combine = x y -> x * y\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+        assert_eq!(
+            repl.eval("combine 6 7", &mut out).unwrap(),
+            Some(Data::Integer(42))
+        );
+
+        // 3. Multi-line standalone signature buffers across continuation lines and completes on binding.
+        assert_eq!(
+            push_repl_line(&mut buffer, "greet ::\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "    r has { name :: String } =>\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "    r -> String\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "greet = r -> \"hi \" ~ r.name\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+        assert_eq!(
+            repl.eval("record Person = { name :: String }", &mut out).unwrap(),
+            None
+        );
+        assert_eq!(
+            repl.eval("greet Person { name = \"Ada\" }", &mut out).unwrap(),
+            Some(Data::string("hi Ada"))
+        );
+
+        // 4. Unbound simple value signature buffers, then binds cleanly.
+        assert_eq!(
+            push_repl_line(&mut buffer, "port :: Int\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "port = 8080\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+        assert_eq!(
+            repl.eval("port", &mut out).unwrap(),
+            Some(Data::Integer(8080))
+        );
+
+        // 5. Pressing Enter on a blank line cancels a pending standalone signature cleanly,
+        //    while blank lines inside unclosed `do ... end` blocks continue buffering.
+        assert_eq!(
+            push_repl_line(&mut buffer, "oops :: Int -> Int\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "\n", &repl.session),
+            BufferStatus::CanceledPendingSignature
+        );
+        assert!(buffer.is_empty());
+
+        assert_eq!(
+            push_repl_line(&mut buffer, "block-fn :: Int -> Int\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "block-fn = x -> do\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "    x + 1\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "end\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+        assert_eq!(
+            repl.eval("block-fn 41", &mut out).unwrap(),
+            Some(Data::Integer(42))
+        );
+
+        // 6. Inline typed binding (`x :: Int = 42`) executes immediately.
+        assert_eq!(
+            push_repl_line(&mut buffer, "x :: Int = 42\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+
+        // 7. Inline expression ascriptions (`(1 + 2) :: Int`, `x + 1 :: Int`, and
+        //    `x :: Int` for an already-bound `x`) and typed lambdas execute immediately.
+        for immediate in [
+            "(1 + 2) :: Int\n",
+            "x + 1 :: Int\n",
+            "x :: Int\n",
+            "y :: Int -> y + 1\n",
+        ] {
+            assert_eq!(
+                push_repl_line(&mut buffer, immediate, &repl.session),
+                BufferStatus::Ready,
+                "expected immediate execution for `{}`",
+                immediate.trim()
+            );
+            assert!(
+                repl.eval(&buffer, &mut out).is_ok(),
+                "expected `{}` to evaluate cleanly",
+                immediate.trim()
+            );
+            buffer.clear();
         }
     }
 }

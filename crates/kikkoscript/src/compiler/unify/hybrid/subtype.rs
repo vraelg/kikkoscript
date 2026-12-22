@@ -3647,6 +3647,12 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (f1, t1) = self.flatten_field_row(r1);
         let (f2, t2) = self.flatten_field_row(r2);
+        for k in f1.keys() {
+            self.charge_ty_str_unify_steps(k, span)?;
+        }
+        for k in f2.keys() {
+            self.charge_ty_str_unify_steps(k, span)?;
+        }
         for (k, exp_ty) in &f2 {
             match f1.get(k) {
                 Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
@@ -3675,6 +3681,12 @@ impl Unifier {
             Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
             None => (BTreeMap::new(), None),
         };
+        for k in extra1.keys() {
+            self.charge_ty_str_unify_steps(k, span)?;
+        }
+        for k in extra2.keys() {
+            self.charge_ty_str_unify_steps(k, span)?;
+        }
         let mut all_f1 = f1;
         for (k, v) in extra1 {
             all_f1.entry(k).or_insert(v);
@@ -3743,6 +3755,12 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (f1, t1) = self.flatten_field_row(r1);
         let (f2, t2) = self.flatten_field_row(r2);
+        for tag in f1.keys() {
+            self.charge_ty_str_unify_steps(tag, span)?;
+        }
+        for tag in f2.keys() {
+            self.charge_ty_str_unify_steps(tag, span)?;
+        }
         let mut extra_f1: BTreeMap<String, Ty> = BTreeMap::new();
         for (tag, act_ty) in &f1 {
             match f2.get(tag) {
@@ -3772,6 +3790,12 @@ impl Unifier {
             Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
             None => (BTreeMap::new(), None),
         };
+        for tag in more1.keys() {
+            self.charge_ty_str_unify_steps(tag, span)?;
+        }
+        for tag in more2.keys() {
+            self.charge_ty_str_unify_steps(tag, span)?;
+        }
         let mut all_f2 = f2;
         for (k, v) in more2 {
             all_f2.entry(k).or_insert(v);
@@ -4576,5 +4600,81 @@ impl Unifier {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod r22_r23_subtype_metering_tests {
+    use super::*;
+    use crate::common::Source;
+
+    #[test]
+    fn shared_long_labels_meter_unify_steps_in_record_and_variant_subtyping() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let long_label = "f".repeat(64 * 100);
+        let mut fields = BTreeMap::new();
+        fields.insert(long_label, Ty::Int);
+        let row = FieldRow::from_fields(fields, None);
+
+        let meta = crate::compiler::hoist::HoistMeta::default();
+
+        // 1. Shared record field labels are strictly metered.
+        let mut u_rec = Unifier::new(&meta);
+        let before = u_rec.limits.unify_steps;
+        u_rec
+            .check_subtype_record_record(&row, &row, &span)
+            .expect("single check fits within MAX_UNIFY_STEPS");
+        let rec_delta = u_rec.limits.unify_steps - before;
+        assert!(
+            rec_delta >= 190,
+            "expected shared long record label to charge string-weighted steps, got delta {}",
+            rec_delta
+        );
+
+        let mut u_rec_exhaust = Unifier::new(&meta);
+        let mut hit_rec_limit = false;
+        for _ in 0..(MAX_UNIFY_STEPS / rec_delta + 5) {
+            if u_rec_exhaust
+                .check_subtype_record_record(&row, &row, &span)
+                .is_err()
+            {
+                hit_rec_limit = true;
+                break;
+            }
+        }
+        assert!(
+            hit_rec_limit,
+            "repeated shared-label record subtyping must trip MAX_UNIFY_STEPS"
+        );
+
+        // 2. Shared variant tag labels are strictly metered.
+        let mut u_var = Unifier::new(&meta);
+        let before_v = u_var.limits.unify_steps;
+        u_var
+            .check_subtype_variant_variant(&row, &row, &span)
+            .expect("single variant check fits within MAX_UNIFY_STEPS");
+        let var_delta = u_var.limits.unify_steps - before_v;
+        assert!(
+            var_delta >= 190,
+            "expected shared long variant tag to charge string-weighted steps, got delta {}",
+            var_delta
+        );
+
+        let mut u_var_exhaust = Unifier::new(&meta);
+        let mut hit_var_limit = false;
+        for _ in 0..(MAX_UNIFY_STEPS / var_delta + 5) {
+            if u_var_exhaust
+                .check_subtype_variant_variant(&row, &row, &span)
+                .is_err()
+            {
+                hit_var_limit = true;
+                break;
+            }
+        }
+        assert!(
+            hit_var_limit,
+            "repeated shared-label variant subtyping must trip MAX_UNIFY_STEPS"
+        );
     }
 }

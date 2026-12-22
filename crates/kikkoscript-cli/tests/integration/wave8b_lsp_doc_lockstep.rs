@@ -1673,3 +1673,109 @@ end
         "multi-file completions must not leak sibling `secret-val`"
     );
 }
+
+#[test]
+fn wave11a_lsp_semantic_tokens_advertises_and_emits_type_parameter() {
+    let uri = "file:///mem/type_params_lsp.kk";
+    let src = r#"type Boxed[a] =
+    | Boxed a
+
+record Entry[k, v] = { key :: k, val :: v }
+
+trait Render[a] can e = do
+    render :: a -> String can e
+end
+
+impl Render for Boxed[a] where To-String[a] do
+    render = b -> match b do
+        | Boxed x -> to-string x
+    end
+end
+
+get-host :: r has { host :: String } => r -> String
+get-host = r -> r.host
+"#;
+
+    let msgs = run_lsp_requests(&[
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"text":{}}}}}}}"#,
+            json_str(uri),
+            json_str(src)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"textDocument/semanticTokens/full","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+            json_str(uri)
+        ),
+    ]);
+
+    // 1. Initialize legend advertises `"typeParameter"`.
+    let legend_types: Vec<&str> = response_by_id(&msgs, 0)
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .and_then(|c| c.get("semanticTokensProvider"))
+        .and_then(|s| s.get("legend"))
+        .and_then(|l| l.get("tokenTypes"))
+        .and_then(Json::as_array)
+        .expect("semanticTokensProvider.legend.tokenTypes must exist")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert!(
+        legend_types.contains(&"typeParameter"),
+        "LSP legend must advertise `typeParameter`, got {:?}",
+        legend_types
+    );
+
+    let diags = diagnostics_for_uri(&msgs, uri);
+    let errors: Vec<&Json> = diags
+        .iter()
+        .filter(|d| d.get("severity").and_then(json_i64) == Some(1))
+        .collect();
+    assert!(errors.is_empty(), "expected zero errors, got {:?}", errors);
+
+    let sem_data = response_by_id(&msgs, 1)
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(Json::as_array)
+        .expect("semantic tokens data");
+    let tokens = decode_semantic_tokens_with_types(sem_data);
+
+    let assert_tok = |needle: &str, offset: usize, len: u32, expected_ty: &str| {
+        let (line, col) = find_pos(src, needle);
+        let target_col = col + offset;
+        assert!(
+            tokens.iter().any(|&(l, c, ln, ty, _)| {
+                l as usize == line && c as usize == target_col && ln == len && ty == expected_ty
+            }),
+            "expected `{}` (+{}) at {}:{} (len {}) to be `{}`, line tokens: {:?}",
+            needle,
+            offset,
+            line,
+            target_col,
+            len,
+            expected_ty,
+            tokens
+                .iter()
+                .filter(|t| t.0 as usize == line)
+                .collect::<Vec<_>>()
+        );
+    };
+
+    assert_tok("Boxed[a]", 6, 1, "typeParameter");
+    assert_tok("| Boxed a", 8, 1, "typeParameter");
+    assert_tok("Entry[k, v]", 6, 1, "typeParameter");
+    assert_tok("Entry[k, v]", 9, 1, "typeParameter");
+    assert_tok("key :: k", 0, 3, "property");
+    assert_tok("key :: k", 7, 1, "typeParameter");
+    assert_tok("val :: v", 0, 3, "property");
+    assert_tok("val :: v", 7, 1, "typeParameter");
+    assert_tok("Render[a] can e", 7, 1, "typeParameter");
+    assert_tok("Render[a] can e", 14, 1, "typeParameter");
+    assert_tok("render :: a -> String can e", 10, 1, "typeParameter");
+    assert_tok("render :: a -> String can e", 26, 1, "typeParameter");
+    assert_tok("impl Render for Boxed[a]", 22, 1, "typeParameter");
+    assert_tok("where To-String[a]", 16, 1, "typeParameter");
+    assert_tok("r has { host :: String }", 0, 1, "typeParameter");
+    assert_tok("r has { host :: String }", 8, 4, "property");
+    assert_tok("get-host = r -> r.host", 11, 1, "parameter");
+}

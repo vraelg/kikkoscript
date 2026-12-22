@@ -31,6 +31,7 @@ mod signature;
 mod symbols;
 
 pub use docs::{builtin_condition_hover, static_completion_entries, static_signature_entries};
+pub use hover::{MAX_HOVER_ENTRY_BYTES, MAX_TOTAL_HOVER_BYTES};
 pub use lint::lint_module_with_prelude;
 pub use quickfix::{QuickFix, QuickFixEdit};
 pub use semantic::{
@@ -40,7 +41,7 @@ pub use semantic::{
 use docs::{
     build_completion_entries, build_signature_entries, format_sig_hover, partition_doc_comments,
 };
-use hover::collect_hovers_and_refs;
+use hover::{collect_hovers_and_refs, enforce_hover_budgets};
 use lint::collect_unused_binding_warnings_for_source;
 use quickfix::compute_quick_fixes;
 use semantic::build_semantic_tokens;
@@ -477,6 +478,7 @@ pub fn analyze_document(source: Arc<Source>) -> DocumentAnalysis {
     let pipeline = match pipeline_res {
         Ok(out) => out,
         Err(err) => {
+            enforce_hover_budgets(&mut analysis.hovers);
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
@@ -693,6 +695,7 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
     let (ast, symbols) = match build_module_ast_with_options(module, true, &[]) {
         Ok(pair) => pair,
         Err(err) => {
+            enforce_hover_budgets(&mut analysis.hovers);
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
@@ -704,6 +707,7 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
     let cst = match Desugarer::desugar(ast) {
         Ok(c) => c,
         Err(err) => {
+            enforce_hover_budgets(&mut analysis.hovers);
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();
@@ -715,6 +719,7 @@ pub fn analyze_module_document(module: &Module) -> DocumentAnalysis {
     let (sst, _scope, meta) = match Hoister::hoist_with_meta(cst, symbols) {
         Ok(triple) => triple,
         Err(err) => {
+            enforce_hover_budgets(&mut analysis.hovers);
             analysis.diagnostics = syntax_to_diagnostics(&err, &source);
             analysis.completions = static_completion_entries();
             analysis.signatures = static_signature_entries();

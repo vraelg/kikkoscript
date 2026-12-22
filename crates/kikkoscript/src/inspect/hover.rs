@@ -1,5 +1,5 @@
 use crate::{
-    common::{Scheme, Source, Span, Spanned},
+    common::{Scheme, Source, Span, Spanned, Ty},
     compat::*,
     compiler::Unifier,
     construct::{
@@ -9,11 +9,154 @@ use crate::{
 };
 
 use super::{
-    docs::{builtin_condition_hover, format_sig_hover, format_user_scheme},
+    docs::{builtin_condition_hover, format_sig_hover, format_user_scheme_capped},
     is_user_span, span_to_text_range,
     symbols::{compact_source_snippet, find_ident_subrange, resolve_module_sym, DefIndex},
     DefinitionLink, HoverEntry, OccurrenceRole, SymbolKindTag, SymbolOccurrence, SymbolTargetKey,
+    TextRange,
 };
+
+/// Maximum rendered byte length of a single hover entry (`HoverEntry::contents`).
+pub const MAX_HOVER_ENTRY_BYTES: usize = 4096;
+
+/// Maximum cumulative byte budget across all `HoverEntry::contents` in a single
+/// [`DocumentAnalysis`](super::DocumentAnalysis).
+pub const MAX_TOTAL_HOVER_BYTES: usize = 512 * 1024;
+
+fn is_function_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Function { .. } => true,
+        Ty::Intersection(members) => members.iter().any(is_function_ty),
+        _ => false,
+    }
+}
+
+/// Truncates a rendered hover Markdown string to at most `max_bytes` UTF-8
+/// bytes, appending a clear `...` marker and closing any open triple-backtick
+/// code fence cleanly.
+pub(super) fn truncate_hover_contents(contents: String, max_bytes: usize) -> String {
+    if contents.len() <= max_bytes {
+        return contents;
+    }
+    if max_bytes < 8 {
+        let mut cut = max_bytes.min(contents.len());
+        while cut > 0 && !contents.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return contents[..cut].to_string();
+    }
+    let fence_suffix = "...\n```";
+    let plain_suffix = "...";
+    let mut cut = max_bytes.saturating_sub(plain_suffix.len()).min(contents.len());
+    while cut > 0 && !contents.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let prefix = &contents[..cut];
+    if prefix.matches("```").count() % 2 == 1 {
+        let mut fcut = max_bytes
+            .saturating_sub(fence_suffix.len())
+            .min(contents.len());
+        while fcut > 0 && !contents.is_char_boundary(fcut) {
+            fcut -= 1;
+        }
+        let fprefix = contents[..fcut].trim_end_matches([' ', '\t', '\r', '\n']);
+        let mut out = String::with_capacity(fprefix.len() + fence_suffix.len());
+        out.push_str(fprefix);
+        out.push_str(fence_suffix);
+        return out;
+    }
+    let clean = prefix.trim_end_matches([' ', '\t', '\r', '\n']);
+    let mut out = String::with_capacity(clean.len() + plain_suffix.len());
+    out.push_str(clean);
+    out.push_str(plain_suffix);
+    out
+}
+
+/// Enforces both per-entry (`max_entry_bytes`) and cumulative (`max_total_bytes`)
+/// byte budgets across an existing hover list in-place, returning `(used_bytes, exhausted)`.
+pub(super) fn enforce_hover_budgets_with(
+    hovers: &mut Vec<HoverEntry>,
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
+) -> (usize, bool) {
+    let mut used = 0usize;
+    let mut keep = 0usize;
+    let mut exhausted = false;
+    for entry in hovers.iter_mut() {
+        let truncated = truncate_hover_contents(core::mem::take(&mut entry.contents), max_entry_bytes);
+        if used.saturating_add(truncated.len()) > max_total_bytes {
+            exhausted = true;
+            break;
+        }
+        used = used.saturating_add(truncated.len());
+        entry.contents = truncated;
+        keep += 1;
+    }
+    hovers.truncate(keep);
+    (used, exhausted || used >= max_total_bytes)
+}
+
+pub(super) fn enforce_hover_budgets(hovers: &mut Vec<HoverEntry>) {
+    let _ = enforce_hover_budgets_with(hovers, MAX_HOVER_ENTRY_BYTES, MAX_TOTAL_HOVER_BYTES);
+}
+
+struct HoverSink<'a> {
+    entries: &'a mut Vec<HoverEntry>,
+    used_bytes: usize,
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
+    exhausted: bool,
+    scheme_cache: HashMap<UniqueSymbol, String>,
+}
+
+impl<'a> HoverSink<'a> {
+    fn new(
+        entries: &'a mut Vec<HoverEntry>,
+        max_entry_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Self {
+        let (used_bytes, exhausted) =
+            enforce_hover_budgets_with(entries, max_entry_bytes, max_total_bytes);
+        Self {
+            entries,
+            used_bytes,
+            max_entry_bytes,
+            max_total_bytes,
+            exhausted,
+            scheme_cache: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn is_exhausted(&self) -> bool {
+        self.exhausted || self.used_bytes >= self.max_total_bytes
+    }
+
+    fn push(&mut self, range: TextRange, contents: String) {
+        if self.is_exhausted() {
+            return;
+        }
+        let capped = truncate_hover_contents(contents, self.max_entry_bytes);
+        if self.used_bytes.saturating_add(capped.len()) > self.max_total_bytes {
+            self.exhausted = true;
+            return;
+        }
+        self.used_bytes = self.used_bytes.saturating_add(capped.len());
+        self.entries.push(HoverEntry {
+            range,
+            contents: capped,
+        });
+    }
+
+    fn format_cached_scheme(&mut self, sym: UniqueSymbol, scheme: &Scheme) -> String {
+        if let Some(cached) = self.scheme_cache.get(&sym) {
+            return cached.clone();
+        }
+        let formatted = format_user_scheme_capped(scheme, self.max_entry_bytes);
+        self.scheme_cache.insert(sym, formatted.clone());
+        formatted
+    }
+}
 
 fn sym_kind_for(
     sym: UniqueSymbol,
@@ -27,7 +170,7 @@ fn sym_kind_for(
         return SymbolKindTag::Mutable;
     }
     if let Some(sch) = schemes.get(&sym) {
-        if sch.to_string().contains("->") {
+        if is_function_ty(&sch.ty) {
             return SymbolKindTag::Function;
         }
     }
@@ -41,9 +184,9 @@ fn push_symbol_hover(
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
     index: &DefIndex,
-    hovers: &mut Vec<HoverEntry>,
+    hovers: &mut HoverSink<'_>,
 ) {
-    if !is_user_span(span, user_source) {
+    if hovers.is_exhausted() || !is_user_span(span, user_source) {
         return;
     }
     let raw_name = names.get(&sym).map(String::as_str).unwrap_or("_");
@@ -64,25 +207,26 @@ fn push_symbol_hover(
     }
     let name = display_name;
     let doc = index.sym_docs.get(&sym).map(String::as_str);
+    let max_sig_bytes = hovers.max_entry_bytes;
     let detail = if let Some(scheme) = schemes.get(&sym) {
         if scheme.ty_vars.is_empty() && scheme.trait_bounds.is_empty() {
             if let Some(narrowed) = index.side_table.expr_types.get(&span.key()) {
-                format_user_scheme(&Scheme::mono(narrowed.clone()))
+                format_user_scheme_capped(&Scheme::mono(narrowed.clone()), max_sig_bytes)
             } else {
-                format_user_scheme(scheme)
+                hovers.format_cached_scheme(sym, scheme)
             }
         } else {
-            format_user_scheme(scheme)
+            hovers.format_cached_scheme(sym, scheme)
         }
     } else if let Some(ty) = index.side_table.expr_types.get(&span.key()) {
-        format_user_scheme(&Scheme::mono(ty.clone()))
+        format_user_scheme_capped(&Scheme::mono(ty.clone()), max_sig_bytes)
     } else {
         return;
     };
-    hovers.push(HoverEntry {
-        range: span_to_text_range(span),
-        contents: format_sig_hover(name, &detail, doc),
-    });
+    hovers.push(
+        span_to_text_range(span),
+        format_sig_hover(name, &detail, doc),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +272,7 @@ fn collect_type_expr_refs(
     root: &Spanned<TypeExpr>,
     user_source: &Arc<Source>,
     index: &DefIndex,
-    hovers: &mut Vec<HoverEntry>,
+    hovers: &mut HoverSink<'_>,
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
@@ -146,10 +290,7 @@ fn collect_type_expr_refs(
                             target: *target,
                             target_path: target_path.clone(),
                         });
-                        hovers.push(HoverEntry {
-                            range: origin,
-                            contents: format_sig_hover(name, summary, doc.as_deref()),
-                        });
+                        hovers.push(origin, format_sig_hover(name, summary, doc.as_deref()));
                         let kind = if *is_record {
                             SymbolKindTag::Record
                         } else {
@@ -207,10 +348,10 @@ fn collect_type_expr_refs(
                                 target: *target,
                                 target_path: target_path.clone(),
                             });
-                            hovers.push(HoverEntry {
-                                range: origin,
-                                contents: format_sig_hover(&c.trait_name, summary, doc.as_deref()),
-                            });
+                            hovers.push(
+                                origin,
+                                format_sig_hover(&c.trait_name, summary, doc.as_deref()),
+                            );
                             let (key, is_exp) = index.trait_rename_key(
                                 &c.trait_name,
                                 target_path.as_deref(),
@@ -261,7 +402,7 @@ fn collect_pattern_hovers(
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
     index: &DefIndex,
-    hovers: &mut Vec<HoverEntry>,
+    hovers: &mut HoverSink<'_>,
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
@@ -315,10 +456,7 @@ fn collect_pattern_hovers(
                 if is_user_span(&pat.span, user_source) {
                     let full = format!(":{}", kw);
                     if let Some(doc) = builtin_condition_hover(&full) {
-                        hovers.push(HoverEntry {
-                            range: span_to_text_range(&pat.span),
-                            contents: doc,
-                        });
+                        hovers.push(span_to_text_range(&pat.span), doc);
                     }
                 }
             }
@@ -327,10 +465,7 @@ fn collect_pattern_hovers(
                     if let Some(doc) = builtin_condition_hover(label_name) {
                         let label_len = label_name.len().min(pat.span.len());
                         let label_span = Span::new(pat.span.source(), pat.span.start(), label_len);
-                        hovers.push(HoverEntry {
-                            range: span_to_text_range(&label_span),
-                            contents: doc,
-                        });
+                        hovers.push(span_to_text_range(&label_span), doc);
                     } else if let Some((target, target_path, summary, doc)) =
                         index.ctor_defs.get(label_name)
                     {
@@ -340,10 +475,7 @@ fn collect_pattern_hovers(
                             target: *target,
                             target_path: target_path.clone(),
                         });
-                        hovers.push(HoverEntry {
-                            range: origin,
-                            contents: format_sig_hover(label_name, summary, doc.as_deref()),
-                        });
+                        hovers.push(origin, format_sig_hover(label_name, summary, doc.as_deref()));
                         occurrences.push(SymbolOccurrence {
                             key: index.anchored_key(
                                 target_path.as_deref(),
@@ -432,10 +564,7 @@ fn collect_pattern_hovers(
                                 target: *target,
                                 target_path: target_path.clone(),
                             });
-                            hovers.push(HoverEntry {
-                                range: origin,
-                                contents: format_sig_hover(rn, summary, doc.as_deref()),
-                            });
+                            hovers.push(origin, format_sig_hover(rn, summary, doc.as_deref()));
                             let kind = if *is_record {
                                 SymbolKindTag::Record
                             } else {
@@ -463,10 +592,7 @@ fn collect_pattern_hovers(
                                 target: *target,
                                 target_path: target_path.clone(),
                             });
-                            hovers.push(HoverEntry {
-                                range: origin,
-                                contents: format_sig_hover(rn, summary, doc.as_deref()),
-                            });
+                            hovers.push(origin, format_sig_hover(rn, summary, doc.as_deref()));
                             occurrences.push(SymbolOccurrence {
                                 key: index.anchored_key(
                                     target_path.as_deref(),
@@ -530,7 +656,7 @@ fn push_nominal_record_ref(
     node_span: &Span,
     user_source: &Arc<Source>,
     index: &DefIndex,
-    hovers: &mut Vec<HoverEntry>,
+    hovers: &mut HoverSink<'_>,
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
@@ -539,10 +665,7 @@ fn push_nominal_record_ref(
     }
     if let Some((target, target_path, summary, doc, is_record)) = index.type_defs.get(rec_name) {
         let range = find_ident_subrange(node_span, rec_name);
-        hovers.push(HoverEntry {
-            range,
-            contents: format_sig_hover(rec_name, summary, doc.as_deref()),
-        });
+        hovers.push(range, format_sig_hover(rec_name, summary, doc.as_deref()));
         if target_path.is_some() || range != *target {
             definitions.push(DefinitionLink {
                 origin: range,
@@ -569,10 +692,7 @@ fn push_nominal_record_ref(
         });
     } else if let Some((target, target_path, summary, doc)) = index.ctor_defs.get(rec_name) {
         let range = find_ident_subrange(node_span, rec_name);
-        hovers.push(HoverEntry {
-            range,
-            contents: format_sig_hover(rec_name, summary, doc.as_deref()),
-        });
+        hovers.push(range, format_sig_hover(rec_name, summary, doc.as_deref()));
         if target_path.is_some() || range != *target {
             definitions.push(DefinitionLink {
                 origin: range,
@@ -602,7 +722,7 @@ fn push_field_tail_hover(
     user_source: &Arc<Source>,
     names: &HashMap<UniqueSymbol, String>,
     index: &DefIndex,
-    hovers: &mut Vec<HoverEntry>,
+    hovers: &mut HoverSink<'_>,
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
@@ -651,15 +771,17 @@ fn push_field_tail_hover(
             });
             emitted_occ = true;
             if let Some(ref d) = detail {
-                let mod_name = names.get(&mod_sym).map(String::as_str).unwrap_or("mod");
-                hovers.push(HoverEntry {
-                    range: origin,
-                    contents: format_sig_hover(
-                        &format!("{}.{}", mod_name, field_name),
-                        d,
-                        doc.as_deref(),
-                    ),
-                });
+                if !hovers.is_exhausted() {
+                    let mod_name = names.get(&mod_sym).map(String::as_str).unwrap_or("mod");
+                    hovers.push(
+                        origin,
+                        format_sig_hover(
+                            &format!("{}.{}", mod_name, field_name),
+                            d,
+                            doc.as_deref(),
+                        ),
+                    );
+                }
                 emitted_hover = true;
             }
         }
@@ -668,13 +790,12 @@ fn push_field_tail_hover(
         if let Some(res) = index.side_table.field_resolutions.get(&node_span.key()) {
             match res {
                 crate::compiler::unify::FieldResolution::ModuleExport { field, scheme } => {
-                    let sig = format_user_scheme(scheme);
-                    hovers.push(HoverEntry {
-                        range: origin,
-                        contents: format_sig_hover(field, &sig, None),
-                    });
+                    if !hovers.is_exhausted() {
+                        let sig = format_user_scheme_capped(scheme, hovers.max_entry_bytes);
+                        hovers.push(origin, format_sig_hover(field, &sig, None));
+                    }
                     if !emitted_occ {
-                        let kind = if sig.contains("->") {
+                        let kind = if is_function_ty(&scheme.ty) {
                             SymbolKindTag::Function
                         } else {
                             SymbolKindTag::Value
@@ -694,20 +815,17 @@ fn push_field_tail_hover(
                     }
                 }
                 crate::compiler::unify::FieldResolution::RecordField { field, ty } => {
-                    let field_scheme = Scheme::mono(ty.clone());
-                    let label = if !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()) {
-                        format!(".{}", field)
-                    } else {
-                        field.clone()
-                    };
-                    hovers.push(HoverEntry {
-                        range: origin,
-                        contents: format_sig_hover(
-                            &label,
-                            &format_user_scheme(&field_scheme),
-                            None,
-                        ),
-                    });
+                    if !hovers.is_exhausted() {
+                        let field_scheme = Scheme::mono(ty.clone());
+                        let label = if !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            format!(".{}", field)
+                        } else {
+                            field.clone()
+                        };
+                        let sig = format_user_scheme_capped(&field_scheme, hovers.max_entry_bytes);
+                        hovers.push(origin, format_sig_hover(&label, &sig, None));
+                    }
                 }
             }
         }
@@ -738,6 +856,8 @@ pub(super) fn collect_hovers_and_refs(
     definitions: &mut Vec<DefinitionLink>,
     occurrences: &mut Vec<SymbolOccurrence>,
 ) {
+    let mut hovers = HoverSink::new(hovers, MAX_HOVER_ENTRY_BYTES, MAX_TOTAL_HOVER_BYTES);
+    let hovers = &mut hovers;
     enum HoverWork<'a> {
         Node(&'a Spanned<SST>),
         Pat(&'a Spanned<Pattern<UniqueSymbol>>, bool),
@@ -876,10 +996,7 @@ pub(super) fn collect_hovers_and_refs(
                             .get(&range.start_line)
                             .map(String::as_str);
                         let snippet = compact_source_snippet(&node.span, 140);
-                        hovers.push(HoverEntry {
-                            range,
-                            contents: format_sig_hover(name, &snippet, doc),
-                        });
+                        hovers.push(range, format_sig_hover(name, &snippet, doc));
                     }
                 }
                 Base::TypeDecl(td) => {
@@ -889,10 +1006,10 @@ pub(super) fn collect_hovers_and_refs(
                             .get(&td.name)
                             .map(|(_, _, s, d, _)| (s.as_str(), d.as_deref()))
                             .unwrap_or((td.name.as_str(), None));
-                        hovers.push(HoverEntry {
-                            range: span_to_text_range(&node.span),
-                            contents: format_sig_hover(&td.name, summary, doc),
-                        });
+                        hovers.push(
+                            span_to_text_range(&node.span),
+                            format_sig_hover(&td.name, summary, doc),
+                        );
                     }
                     match &td.body {
                         TypeDeclBody::Alias(te) => {
@@ -928,10 +1045,10 @@ pub(super) fn collect_hovers_and_refs(
                             .get(&tr.name)
                             .map(|(_, _, s, d)| (s.as_str(), d.as_deref()))
                             .unwrap_or((tr.name.as_str(), None));
-                        hovers.push(HoverEntry {
-                            range: span_to_text_range(&node.span),
-                            contents: format_sig_hover(&tr.name, summary, doc),
-                        });
+                        hovers.push(
+                            span_to_text_range(&node.span),
+                            format_sig_hover(&tr.name, summary, doc),
+                        );
                         for m in &tr.methods {
                             push_symbol_hover(
                                 m.sym.item,
@@ -959,10 +1076,10 @@ pub(super) fn collect_hovers_and_refs(
                                 target: *target,
                                 target_path: target_path.clone(),
                             });
-                            hovers.push(HoverEntry {
-                                range: origin,
-                                contents: format_sig_hover(&imp.trait_name, summary, doc.as_deref()),
-                            });
+                            hovers.push(
+                                origin,
+                                format_sig_hover(&imp.trait_name, summary, doc.as_deref()),
+                            );
                             let (key, is_exp) = index.trait_rename_key(
                                 &imp.trait_name,
                                 target_path.as_deref(),
@@ -992,14 +1109,10 @@ pub(super) fn collect_hovers_and_refs(
                                     target: *target,
                                     target_path: target_path.clone(),
                                 });
-                                hovers.push(HoverEntry {
-                                    range: origin,
-                                    contents: format_sig_hover(
-                                        &c.trait_name,
-                                        summary,
-                                        doc.as_deref(),
-                                    ),
-                                });
+                                hovers.push(
+                                    origin,
+                                    format_sig_hover(&c.trait_name, summary, doc.as_deref()),
+                                );
                                 let (key, is_exp) = index.trait_rename_key(
                                     &c.trait_name,
                                     target_path.as_deref(),
@@ -1140,16 +1253,18 @@ pub(super) fn collect_hovers_and_refs(
                 }
                 Base::Builtin(b) => {
                     if is_user_span(&node.span, user_source) {
-                        let sig = Unifier::builtin_signature(*b);
                         let range = span_to_text_range(&node.span);
-                        hovers.push(HoverEntry {
-                            range,
-                            contents: format!(
-                                "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
-                                b.name(),
-                                sig
-                            ),
-                        });
+                        if !hovers.is_exhausted() {
+                            let sig = Unifier::builtin_signature(*b);
+                            hovers.push(
+                                range,
+                                format!(
+                                    "```kk\n{} :: {}\n```\n\nBuilt-in VM primitive.",
+                                    b.name(),
+                                    sig
+                                ),
+                            );
+                        }
                         occurrences.push(SymbolOccurrence {
                             key: SymbolTargetKey::Local(usize::MAX),
                             name: b.name().to_string(),
@@ -1166,10 +1281,7 @@ pub(super) fn collect_hovers_and_refs(
                 Base::Label(_, label_name) => {
                     if is_user_span(&node.span, user_source) {
                         if let Some(doc) = builtin_condition_hover(label_name) {
-                            hovers.push(HoverEntry {
-                                range: span_to_text_range(&node.span),
-                                contents: doc,
-                            });
+                            hovers.push(span_to_text_range(&node.span), doc);
                         } else if let Some((target, target_path, summary, doc)) =
                             index.ctor_defs.get(label_name)
                         {
@@ -1179,10 +1291,10 @@ pub(super) fn collect_hovers_and_refs(
                                 target: *target,
                                 target_path: target_path.clone(),
                             });
-                            hovers.push(HoverEntry {
-                                range: origin,
-                                contents: format_sig_hover(label_name, summary, doc.as_deref()),
-                            });
+                            hovers.push(
+                                origin,
+                                format_sig_hover(label_name, summary, doc.as_deref()),
+                            );
                             occurrences.push(SymbolOccurrence {
                                 key: index.anchored_key(
                                     target_path.as_deref(),
@@ -1221,10 +1333,7 @@ pub(super) fn collect_hovers_and_refs(
                     if is_user_span(&node.span, user_source) {
                         let full = format!(":{}", kw);
                         if let Some(doc) = builtin_condition_hover(&full) {
-                            hovers.push(HoverEntry {
-                                range: span_to_text_range(&node.span),
-                                contents: doc,
-                            });
+                            hovers.push(span_to_text_range(&node.span), doc);
                         }
                     }
                 }
@@ -1265,5 +1374,111 @@ pub(super) fn collect_hovers_and_refs(
                 stack.push(HoverWork::Node(&sd.body));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspect::analyze_document;
+
+    #[test]
+    fn r22_hover_truncation_closes_code_fence_and_caps_bytes() {
+        let huge = format!("```kk\nbig :: {}\n```\n\nDoc text", "Int, ".repeat(2000));
+        let capped = truncate_hover_contents(huge, 256);
+        assert!(capped.len() <= 256, "len was {}", capped.len());
+        assert!(capped.contains("..."), "expected ellipsis marker: {}", capped);
+        assert_eq!(
+            capped.matches("```").count() % 2,
+            0,
+            "code fence must remain balanced: {}",
+            capped
+        );
+    }
+
+    #[test]
+    fn r22_hover_sink_enforces_cumulative_byte_budget() {
+        let mut entries = Vec::new();
+        let range = TextRange {
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 1,
+            start_byte: 0,
+            end_byte: 1,
+        };
+        let mut sink = HoverSink::new(&mut entries, 64, 150);
+        for _ in 0..20 {
+            sink.push(range, format!("```kk\nx :: {}\n```", "String, ".repeat(40)));
+        }
+        let total: usize = entries.iter().map(|e| e.contents.len()).sum();
+        assert!(total <= 150, "cumulative bytes exceeded cap: {}", total);
+        assert!(!entries.is_empty());
+        assert!(entries.iter().all(|e| e.contents.len() <= 64));
+    }
+
+    #[test]
+    fn r22_analyze_document_caps_huge_inferred_type_hovers() {
+        // 1. Exponential tuple doubling produces a > 4 KiB inferred type while
+        //    staying comfortably inside unifier step limits, proving individual
+        //    hover strings are capped and gracefully truncated with `...`.
+        let mut src = String::from("t0 = (1, \"a\", true, 2)\n");
+        for i in 1..=7 {
+            src.push_str(&format!("t{} = (t{}, t{})\n", i, i - 1, i - 1));
+        }
+        // 2. A documented helper referenced 300 times would exceed
+        //    `MAX_TOTAL_HOVER_BYTES` (512 KiB) without cumulative hover budgeting.
+        for _ in 0..40 {
+            src.push_str(";;; Detailed documentation line for cumulative hover budget check.\n");
+        }
+        src.push_str("doc-fn = x -> x + 1\n");
+        src.push_str("vals = [\n");
+        for i in 0..300 {
+            src.push_str(&format!("    doc-fn {},\n", i));
+        }
+        src.push_str("]\n(t7, vals)\n");
+
+        let analysis = analyze_document(Source::named(&src, "huge_hover.kk"));
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "expected zero diagnostics, got {:?}",
+            analysis.diagnostics
+        );
+        let mut total_bytes = 0usize;
+        let mut saw_truncated = false;
+        for h in &analysis.hovers {
+            assert!(
+                h.contents.len() <= MAX_HOVER_ENTRY_BYTES,
+                "single hover exceeded MAX_HOVER_ENTRY_BYTES ({} > {})",
+                h.contents.len(),
+                MAX_HOVER_ENTRY_BYTES
+            );
+            assert_eq!(
+                h.contents.matches("```").count() % 2,
+                0,
+                "hover markdown fence must stay balanced"
+            );
+            if h.contents.contains("...") {
+                saw_truncated = true;
+            }
+            total_bytes += h.contents.len();
+        }
+        assert!(
+            total_bytes <= MAX_TOTAL_HOVER_BYTES,
+            "total hover bytes exceeded cap ({} > {})",
+            total_bytes,
+            MAX_TOTAL_HOVER_BYTES
+        );
+        assert!(
+            saw_truncated,
+            "expected huge inferred type hover to be truncated with `...`"
+        );
+        // Cumulative cap must have stopped pushing hovers before all 300 references.
+        assert!(
+            analysis.hovers.len() < 300,
+            "expected cumulative hover budget to cap total hover entries, got {} entries ({} bytes)",
+            analysis.hovers.len(),
+            total_bytes
+        );
     }
 }

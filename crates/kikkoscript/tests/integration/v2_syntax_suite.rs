@@ -3168,3 +3168,148 @@ partial-rec = go-rec (Pt { x = 10, y = 20 })
         .expect("uncurried Tuple and Record recursive functions must succeed");
     assert_eq!(unc_res, (15000, 15000, 45, 45));
 }
+
+#[test]
+fn wave11a_pass2d1_stdlib_indexing_exit_annotation_and_token_shape_collisions() {
+    // 1. Full Holm stdlib indexing congruency: O(1) total `list-get` (including
+    //    negative & out-of-bounds indices returning `None`) across `std.json`,
+    //    `std.ii`, `std.cli`, and `prelude.kk`.
+    let idx_ok: bool = Host::sandbox(2_500_000)
+        .eval_str_as(
+            r#"
+big = range 0 15000
+json-arr = Json-Arr (map Json-Int big)
+ii-list = II-List (map II-Int big)
+spec = Cmd-Spec (Cmd-Info {
+    name = "demo",
+    version = "1.0",
+    about = "demo",
+    flags = [],
+    opts = [],
+    args = [Arg-Spec { name = "first", help = "first arg", required = true }],
+    subcommands = [],
+})
+cli-ok = match std.cli.parse-args spec ["a", "b", "c"] do
+    | Cli-Ok p ->
+        std.cli.get-arg 0 p == Some "a"
+            and std.cli.get-arg 2 p == Some "c"
+            and std.cli.get-arg 3 p == None
+            and std.cli.get-arg (-1) p == None
+    | _ -> false
+end
+cli-missing = match std.cli.parse-args spec [] do
+    | Cli-Err msg -> str-contains "first" msg
+    | _ -> false
+end
+list-ok =
+    list-get 0 big == Some 0
+        and list-get 14999 big == Some 14999
+        and list-get 15000 big == None
+        and list-get (-1) big == None
+        and list-get (-999999) big == None
+json-ok =
+    std.json.get-index 14999 json-arr == Some (Json-Int 14999)
+        and std.json.get-index (-1) json-arr == None
+        and std.json.get-index 15000 json-arr == None
+ii-ok =
+    std.ii.get-index 14999 ii-list == Some (II-Int 14999)
+        and std.ii.get-index (-1) ii-list == None
+        and std.ii.get-index 15000 ii-list == None
+cli-ok and cli-missing and list-ok and json-ok and ii-ok
+"#,
+        )
+        .expect("O(1) stdlib indexing across list-get, std.json, std.ii, and std.cli must succeed");
+    assert!(idx_ok);
+
+    // 2. `std.io.exit` parameter annotation: accepts `Int` and statically rejects
+    //    non-`Int` arguments.
+    for ok_exit in [
+        "std.io.exit 0\n",
+        "flag -> if flag do std.io.exit 0 else 42 end\n",
+        "flag -> if flag do std.io.exit 1 else \"ok\" end\n",
+    ] {
+        let exit_ok = typecheck_with_prelude(Source::source(ok_exit));
+        assert!(
+            exit_ok.is_ok(),
+            "`{}` must typecheck, got: {:?}",
+            ok_exit.trim(),
+            exit_ok.err()
+        );
+    }
+    for bad_exit in [
+        "std.io.exit \"not-an-int\"\n",
+        "std.io.exit true\n",
+        "std.io.exit ()\n",
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_exit))
+            .expect_err("non-Int argument to std.io.exit must be rejected statically");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Int") || msg.contains("Type mismatch"),
+            "expected Int type mismatch for `{}`: {}",
+            bad_exit.trim(),
+            msg
+        );
+    }
+
+    // 3. Token-shape collision regressions discovered in the static audit:
+    //    (a) `pub` prefix declarations always hit the `@pub` diagnostic instead of
+    //        being captured by `as_fn_clause_line` as a function named `pub`.
+    for bad_pub in [
+        "pub x = 1\n1\n",
+        "pub record Foo = { x :: Int }\n1\n",
+        "pub type Foo = Int\n1\n",
+    ] {
+        let err = compile_with_prelude_checked(Source::source(bad_pub))
+            .expect_err("bare `pub` declaration prefix must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("@pub"),
+            "expected `@pub` migration diagnostic for `{}`: {}",
+            bad_pub.trim(),
+            msg
+        );
+    }
+
+    //    (b) `Some { ..m }` parses as constructor `Some` applied to map spread `{ ..m }`,
+    //        contextual `grammar`/`actions` work as ordinary variables inside `if`/`else if`,
+    //        local function `record` applies cleanly to labels, and `match` handles nested
+    //        `if ... do ... end` scrutinees.
+    let collisions_ok: bool = Host::sandbox(1_000_000)
+        .eval_str_as(
+            r#"
+m = { :a 1 }
+wrapped = Some { ..m }
+map-spread-ok = match wrapped do
+    | Some m2 -> map-get :a m2 == Some 1
+    | None -> false
+end
+
+record-fn-ok = do
+    record = x -> match x do
+        | Some n -> n
+        | None -> 0
+    end
+    record None == 0 and record (Some 7) == 7
+end
+
+if-ctx-ok = do
+    grammar = false
+    actions = true
+    a = if grammar do 1 else if actions do 2 else 3 end
+    b = if not grammar do 10 else 20 end
+    a == 2 and b == 10
+end
+
+match-if-ok =
+    match if true do 1 else 2 end do
+        | 1 -> 100
+        | _ -> 0
+    end == 100
+
+map-spread-ok and record-fn-ok and if-ctx-ok and match-if-ok
+"#,
+        )
+        .expect("token-shape collision regressions must compile and evaluate cleanly");
+    assert!(collisions_ok);
+}

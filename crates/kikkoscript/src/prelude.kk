@@ -840,7 +840,9 @@ rest = coll -> do
     end
 end
 
-;;; Returns the 0-based `index`-th element of `coll` in O(1), raising `:std/index-out-of-bounds` with `:use-value` restart.
+;;; Returns the 0-based `index`-th element of `coll` in O(1), raising
+;;; `:std/index-out-of-bounds` with a `:use-value` restart when out of bounds
+;;; (prefer pure total `list-get` for `Option[a]` lookup congruent with `map-get` and `str-at`).
 nth = index coll -> do
     on-restart do
         | :use-value value -> value

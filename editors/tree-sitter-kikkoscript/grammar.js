@@ -27,7 +27,6 @@ module.exports = grammar({
     [$.use_list],
     [$.nominal_record_literal],
     [$.tuple_or_group],
-    [$.type_record],
     [$._statement],
     [$._primary_expression, $.pattern],
     [$._primary_expression, $.nominal_record_literal, $.pattern],
@@ -395,7 +394,7 @@ module.exports = grammar({
       $._expression,
     )),
 
-    mut_assignment: $ => prec.right(0, seq($._ident, ':=', repeat('\n'), $._expression)),
+    mut_assignment: $ => prec.right(0, seq($.pattern, ':=', repeat('\n'), $._expression)),
 
     _expression: $ => choice(
       $.discard_expression,
@@ -903,10 +902,19 @@ module.exports = grammar({
     _effect_row: $ => choice(
       $.label,
       $._ident,
-      '..',
       seq('..', $._ident),
       seq(choice('raise', 'warn'), choice($.keyword, seq('(', repeat('\n'), $.keyword, repeat(seq(',', repeat('\n'), $.keyword)), optional(','), repeat('\n'), ')'))),
-      seq('(', repeat('\n'), optional(seq($._effect_row, repeat(seq(',', repeat('\n'), $._effect_row)), optional(','))), repeat('\n'), ')'),
+      seq(
+        '(',
+        repeat('\n'),
+        optional(seq(
+          $._effect_row,
+          repeat(seq(',', repeat('\n'), $._effect_row)),
+          optional(choice(',', seq(repeat('\n'), '|', repeat('\n'), $._ident))),
+        )),
+        repeat('\n'),
+        ')',
+      ),
     ),
 
     type_union: $ => prec.left(3, seq($._type_expr, '|', $._type_expr)),
@@ -916,8 +924,7 @@ module.exports = grammar({
     type_record: $ => seq(
       '{',
       repeat(choice('\n', prec(2, seq($._field_name, '::', $._type_expr, optional(','))))),
-      optional(choice('..', prec.dynamic(1, seq('|', $._ident)))),
-      repeat('\n'),
+      optional(seq('..', repeat('\n'))),
       '}',
     ),
 
@@ -928,6 +935,7 @@ module.exports = grammar({
       $.boolean,
       $.string,
       $.single_string,
+      seq(choice('-', '+'), $.number),
       $.number,
       seq('(', optional(seq($._type_expr, repeat(seq(',', $._type_expr)), optional(','))), ')'),
       $.type_record,

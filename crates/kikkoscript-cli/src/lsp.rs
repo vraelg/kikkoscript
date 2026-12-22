@@ -4152,4 +4152,120 @@ mod tests {
         let p2_expr = p_token_at(2, 20);
         assert_eq!(p2_expr.token_type, tok_enum_member_idx);
     }
+
+    #[test]
+    fn lsp_semantic_tokens_classifies_type_parameters_without_misclassifying_fields_or_values() {
+        let src = concat!(
+            "type Maybe[a] =\n",                                                    // 0
+            "    | Just a\n",                                                       // 1
+            "    | Nothing\n",                                                      // 2
+            "record Pair[a, b] = { first :: a, second :: b }\n",                    // 3
+            "trait Convert[target, source] = do\n",                                 // 4
+            "    convert :: target -> source -> target\n",                          // 5
+            "end\n",                                                                // 6
+            "impl To-String for Maybe[a] where To-String[a] do\n",                  // 7
+            "    to-string = m -> match m do\n",                                    // 8
+            "        | Just v -> to-string v\n",                                    // 9
+            "        | Nothing -> \"nothing\"\n",                                   // 10
+            "    end\n",                                                            // 11
+            "end\n",                                                                // 12
+            "id :: a -> a\n",                                                       // 13
+            "id = a -> a\n",                                                        // 14
+            "pick :: r has { host :: String, item :: a } => r -> a\n",              // 15
+            "pick = r -> r.item\n",                                                 // 16
+            "ascribe = (x :: a) -> x\n",                                            // 17
+        );
+        let analysis = analyze_document(Source::named(src, "type_params.kk"));
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "expected zero diagnostics, got {:?}",
+            analysis.diagnostics
+        );
+        let tok_tp = SEMANTIC_TOKEN_TYPES
+            .iter()
+            .position(|t| *t == "typeParameter")
+            .expect("typeParameter must be in SEMANTIC_TOKEN_TYPES") as u32;
+        let tok_prop = SEMANTIC_TOKEN_TYPES
+            .iter()
+            .position(|t| *t == "property")
+            .unwrap() as u32;
+        let tok_param = SEMANTIC_TOKEN_TYPES
+            .iter()
+            .position(|t| *t == "parameter")
+            .unwrap() as u32;
+        let mod_decl = 1u32
+            << SEMANTIC_TOKEN_MODIFIERS
+                .iter()
+                .position(|m| *m == "declaration")
+                .unwrap();
+
+        let tok_at = |line: u32, col: u32, len: u32| {
+            analysis
+                .semantic_tokens
+                .iter()
+                .find(|t| t.line == line && t.start_char == col && t.length == len)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing token at {}:{} (len {}) on line {:?}",
+                        line,
+                        col,
+                        len,
+                        analysis
+                            .semantic_tokens
+                            .iter()
+                            .filter(|t| t.line == line)
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+
+        // Line 0: `type Maybe[a] =` -> `a` at col 11 is declared typeParameter
+        let t_decl_a = tok_at(0, 11, 1);
+        assert_eq!(t_decl_a.token_type, tok_tp);
+        assert_ne!(t_decl_a.modifiers & mod_decl, 0);
+
+        // Line 1: `    | Just a` -> `a` at col 11 is typeParameter
+        assert_eq!(tok_at(1, 11, 1).token_type, tok_tp);
+
+        // Line 3: `record Pair[a, b] = { first :: a, second :: b }`
+        assert_eq!(tok_at(3, 12, 1).token_type, tok_tp);
+        assert_ne!(tok_at(3, 12, 1).modifiers & mod_decl, 0);
+        assert_eq!(tok_at(3, 15, 1).token_type, tok_tp);
+        assert_ne!(tok_at(3, 15, 1).modifiers & mod_decl, 0);
+        assert_eq!(tok_at(3, 22, 5).token_type, tok_prop); // `first`
+        assert_eq!(tok_at(3, 31, 1).token_type, tok_tp); // `a`
+        assert_eq!(tok_at(3, 34, 6).token_type, tok_prop); // `second`
+        assert_eq!(tok_at(3, 44, 1).token_type, tok_tp); // `b`
+
+        // Line 4 & 5: `trait Convert[target, source]` & `convert :: target -> source -> target`
+        assert_eq!(tok_at(4, 14, 6).token_type, tok_tp);
+        assert_ne!(tok_at(4, 14, 6).modifiers & mod_decl, 0);
+        assert_eq!(tok_at(4, 22, 6).token_type, tok_tp);
+        assert_eq!(tok_at(5, 15, 6).token_type, tok_tp);
+        assert_eq!(tok_at(5, 25, 6).token_type, tok_tp);
+        assert_eq!(tok_at(5, 35, 6).token_type, tok_tp);
+
+        // Line 7: `impl To-String for Maybe[a] where To-String[a] do`
+        assert_eq!(tok_at(7, 25, 1).token_type, tok_tp);
+        assert_eq!(tok_at(7, 44, 1).token_type, tok_tp);
+
+        // Line 13 vs 14: `id :: a -> a` (typeParameter) vs `id = a -> a` (value-space parameter)
+        assert_eq!(tok_at(13, 6, 1).token_type, tok_tp);
+        assert_eq!(tok_at(13, 11, 1).token_type, tok_tp);
+        assert_eq!(tok_at(14, 5, 1).token_type, tok_param);
+        assert_eq!(tok_at(14, 10, 1).token_type, tok_param);
+
+        // Line 15: `pick :: r has { host :: String, item :: a } => r -> a`
+        assert_eq!(tok_at(15, 8, 1).token_type, tok_tp); // `r`
+        assert_eq!(tok_at(15, 16, 4).token_type, tok_prop); // `host`
+        assert_eq!(tok_at(15, 32, 4).token_type, tok_prop); // `item`
+        assert_eq!(tok_at(15, 40, 1).token_type, tok_tp); // `a`
+        assert_eq!(tok_at(15, 47, 1).token_type, tok_tp); // `r`
+        assert_eq!(tok_at(15, 52, 1).token_type, tok_tp); // `a`
+
+        // Line 17: `ascribe = (x :: a) -> x`
+        assert_eq!(tok_at(17, 11, 1).token_type, tok_param); // `x`
+        assert_eq!(tok_at(17, 16, 1).token_type, tok_tp); // `a`
+        assert_eq!(tok_at(17, 22, 1).token_type, tok_param); // `x`
+    }
 }

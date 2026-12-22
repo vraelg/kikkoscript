@@ -53,13 +53,7 @@ std = mod do
         ;;; Looks up element `idx` in a `Json-Arr`, returning `None` when out of bounds.
         get-index :: Int -> Json -> Option[Json]
         get-index = idx val -> match val do
-            | Json-Arr xs -> do
-                go = (i, rem) -> match rem do
-                    | [] -> None
-                    | [x, ..more] -> if i == 0 do Some x else go (i - 1, more) end
-                end
-                if idx < 0 do None else go (idx, xs) end
-            end
+            | Json-Arr xs -> list-get idx xs
             | _ -> None
         end
 

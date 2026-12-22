@@ -60,7 +60,7 @@ std = mod do
 
         ;;; Cleanly terminates the program with exit status `code` (`0..=255`),
         ;;; unwinding every active `defer` block in exact LIFO order first.
-        exit = code -> Exit code
+        exit = (code :: Int) -> Exit code
 
         ;;; Pure zero-`mut` test handler capturing `Write` / `Write-Err` / `Flush`
         ;;; and replaying `stdin-lines` for `Read-Line` / `Read-Stdin` / `Read-Stdin-Bytes`

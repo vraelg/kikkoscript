@@ -178,11 +178,6 @@ std = mod do
             end
         end
 
-        nth-opt = (idx, xs) -> match xs do
-            | [] -> None
-            | [h, ..t] -> if idx == 0 do Some h else if idx < 0 do None else nth-opt (idx - 1, t) end
-        end
-
         append-opt = (key, val, opt-map) -> do
             prev = match map-get key opt-map do
                 | Some vs -> vs
@@ -212,7 +207,7 @@ std = mod do
                 | Ok final-opts -> do
                     req-count = count (filter (a -> a.required) info.args)
                     if count pos-args < req-count do
-                        missing-name = match nth-opt (count pos-args, info.args) do
+                        missing-name = match list-get (count pos-args) info.args do
                             | Some a -> a.name
                             | None -> "ARG"
                         end
@@ -338,6 +333,6 @@ std = mod do
 
         ;;; Returns the 0-based positional argument at `idx`, or `None`.
         get-arg :: Int -> Parsed-Cli -> Option[String]
-        get-arg = idx parsed -> nth-opt (idx, parsed.args)
+        get-arg = idx parsed -> list-get idx parsed.args
     end
 end

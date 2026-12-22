@@ -646,6 +646,84 @@ impl Session {
         self.mutable_names.contains(name)
     }
 
+    /// Returns `true` when delimiter-balanced REPL input `input` ends with a
+    /// standalone type signature (`f :: T` or an unfinished multi-line
+    /// signature ending on `::`, `->`, `=>`, `|`, `&`, `,`, `can`, `has`, or
+    /// `not`) awaiting its accompanying binding (`f = ...`) on a subsequent
+    /// prompt line.
+    ///
+    /// Inline bindings (`x :: Int = 42`), inline expression ascriptions
+    /// (`(1 + 2) :: Int`, `x + 1 :: Int`, or `x :: Int` when `x` is already
+    /// bound and `T` is not a function/constrained signature), and typed value
+    /// lambdas (`x :: Int -> x + 1`) all return `false` so they execute
+    /// immediately.
+    pub fn needs_signature_continuation(&self, input: &str) -> bool {
+        use crate::construct::token::{ResIden, TokenTree};
+        let Ok(tokens) = Lexer::lex(Source::source(input)) else {
+            return false;
+        };
+        let Ok(tree) = Reader::read(tokens) else {
+            return false;
+        };
+        let TokenTree::Block(ref lines) = tree.item else {
+            return false;
+        };
+        let Some(last_line) = lines.last() else {
+            return false;
+        };
+        let toks = &last_line.item;
+        if toks.len() < 2 {
+            return false;
+        }
+        let TokenTree::Iden(name) = &toks[0].item else {
+            return false;
+        };
+        if name == "_"
+            || ResIden::try_new(name).is_some()
+            || matches!(
+                name.as_str(),
+                "else" | "and" | "or" | "with" | "do" | "end" | "as"
+            )
+        {
+            return false;
+        }
+        if !matches!(&toks[1].item, TokenTree::Op(op, _) if op == "::") {
+            return false;
+        }
+        if toks[2..]
+            .iter()
+            .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "=" || op == ":="))
+        {
+            return false;
+        }
+        if toks.len() == 2 {
+            return true;
+        }
+        let ends_with_type_cont = match &toks.last().unwrap().item {
+            TokenTree::Op(op, _) => matches!(op.as_str(), "::" | "->" | "=>" | "|" | "&" | ","),
+            TokenTree::Iden(kw) => matches!(kw.as_str(), "can" | "has" | "not"),
+            _ => false,
+        };
+        if ends_with_type_cont {
+            return true;
+        }
+        let Some((_, ty_tokens)) = Parser::as_standalone_sig_line(toks) else {
+            return false;
+        };
+        if !Parser::is_valid_standalone_sig_type(ty_tokens) {
+            return false;
+        }
+        let is_sig_only_shape = ty_tokens.iter().any(|t| match &t.item {
+            TokenTree::Op(op, _) => matches!(op.as_str(), "->" | "=>"),
+            TokenTree::Iden(kw) => matches!(kw.as_str(), "can" | "has"),
+            _ => false,
+        });
+        if is_sig_only_shape {
+            return true;
+        }
+        !self.values.contains_key(name)
+    }
+
     /// Purely evaluates a snippet string, persisting any top-level bindings and
     /// macros. Advisory `warn` conditions auto-resume with `()`; unhandled
     /// effects or serious conditions return a [`SessionError::Trace`].

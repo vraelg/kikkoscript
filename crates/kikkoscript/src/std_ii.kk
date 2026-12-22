@@ -184,13 +184,7 @@ std = mod do
         ;;; bounds or when `val` is not an `II-List`.
         get-index :: Int -> II -> Option[II]
         get-index = idx val -> match val do
-            | II-List xs -> do
-                go = (i, rem) -> match rem do
-                    | [] -> None
-                    | [x, ..more] -> if i == 0 do Some x else go (i - 1, more) end
-                end
-                if idx < 0 do None else go (idx, xs) end
-            end
+            | II-List xs -> list-get idx xs
             | _ -> None
         end
 

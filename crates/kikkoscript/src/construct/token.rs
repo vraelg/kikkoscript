@@ -721,8 +721,7 @@ impl DoEndElseTracker {
                 }
                 sets_prev_op = true;
             }
-            "match" | "handler" | "mod" | "grammar" | "actions" | "when-pipe" | "some-pipe"
-            | "on-restart" | "on-raise" | "on-warn" | "on-effect" => {
+            "match" | "handler" | "mod" | "when-pipe" | "some-pipe" => {
                 self.inner.push(InnerDoOwner::ExpectDo);
                 sets_prev_op = true;
             }

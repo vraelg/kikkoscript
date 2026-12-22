@@ -447,7 +447,7 @@ impl Parser {
         Self::wrap_block_phasers(phasers, expressions, span)
     }
 
-    fn as_standalone_sig_line(
+    pub(crate) fn as_standalone_sig_line(
         tokens: &[Spanned<TokenTree>],
     ) -> Option<(&str, &[Spanned<TokenTree>])> {
         if tokens.len() < 3 {
@@ -477,6 +477,83 @@ impl Parser {
         Some((name.as_str(), &tokens[2..]))
     }
 
+    /// Attempts to parse `ty_tokens` in strict type-annotation mode as a valid
+    /// complete [`TypeExpr`] with no trailing tokens (used by the REPL to
+    /// distinguish standalone `f :: T` signatures from value-space lambdas like
+    /// `x :: Int -> x + 1`).
+    pub(crate) fn is_valid_standalone_sig_type(ty_tokens: &[Spanned<TokenTree>]) -> bool {
+        if ty_tokens.is_empty() {
+            return false;
+        }
+        let mut parser = Parser {
+            symbols: HashMap::new(),
+            symbol_names: Vec::new(),
+            depth: 0,
+            in_type_expr: false,
+            synth_counter: 0,
+            grammar_schemas: HashMap::new(),
+        };
+        let mut cur = Cursor::at(ty_tokens, 0);
+        let Ok(ty_ast) = parser.expr_in_type_mode(&mut cur, Prec::None) else {
+            return false;
+        };
+        if cur.idx < ty_tokens.len() {
+            return false;
+        }
+        TypeExpr::try_from_ast(ty_ast).is_ok()
+    }
+
+    fn is_disallowed_pub_prefix(tokens: &[Spanned<TokenTree>]) -> bool {
+        if !matches!(tokens.first().map(|t| &t.item), Some(TokenTree::Iden(s)) if s == "pub") {
+            return false;
+        }
+        matches!(
+            tokens.get(1).map(|t| &t.item),
+            Some(TokenTree::Brace(_))
+        ) || matches!(
+            tokens.get(1).map(|t| &t.item),
+            Some(TokenTree::Iden(kw))
+                if matches!(
+                    kw.as_str(),
+                    "use"
+                        | "record"
+                        | "type"
+                        | "opaque"
+                        | "effect"
+                        | "trait"
+                        | "impl"
+                        | "macro"
+                        | "grammar"
+                        | "mut"
+                        | "mod"
+                )
+        ) || (matches!(
+            tokens.get(1).map(|t| &t.item),
+            Some(TokenTree::Iden(_) | TokenTree::Label(_))
+        ) && matches!(
+            tokens.get(2).map(|t| &t.item),
+            Some(TokenTree::Op(op, _)) if op == "=" || op == "::"
+        ))
+    }
+
+    fn is_record_decl_start(trees: &[Spanned<TokenTree>], idx: usize) -> bool {
+        if !matches!(trees.get(idx + 1).map(|t| &t.item), Some(TokenTree::Label(_))) {
+            return false;
+        }
+        match trees.get(idx + 2).map(|t| &t.item) {
+            Some(TokenTree::Op(op, _)) if op == "=" => true,
+            Some(TokenTree::List(_)) => {
+                matches!(trees.get(idx + 3).map(|t| &t.item), Some(TokenTree::Op(op, _)) if op == "=")
+            }
+            Some(TokenTree::Brace(lines)) => lines.iter().any(|l| {
+                l.item
+                    .iter()
+                    .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "::"))
+            }),
+            _ => false,
+        }
+    }
+
     fn line_binds_name(tokens: &[Spanned<TokenTree>], name: &str) -> bool {
         if tokens.len() >= 3
             && matches!(&tokens[0].item, TokenTree::Iden(s) if s == name)
@@ -498,6 +575,9 @@ impl Parser {
     /// `name pat1 [pat2 ...] [if guard] = body`
     pub(super) fn as_fn_clause_line(tokens: &[Spanned<TokenTree>]) -> Option<FnClauseParts<'_>> {
         if tokens.len() < 4 {
+            return None;
+        }
+        if Self::is_disallowed_pub_prefix(tokens) {
             return None;
         }
         let TokenTree::Iden(name) = &tokens[0].item else {
@@ -1186,9 +1266,13 @@ impl Parser {
         {
             return true;
         }
-        // Open destructuring pattern: `Name { field, .. }` or `Name { field = p, ..rest }`
+        // Open destructuring pattern: `Name { field, .. }` or `Name { .. }`.
+        // Only classify trailing `..rest` as a nominal record (producing the
+        // rest-capture diagnostic) when at least one record field precedes it,
+        // so `Some { ..m }` parses cleanly as constructor `Some` applied to a
+        // single-spread map literal `{ ..m }`.
         if let Some(last) = entries.last() {
-            if (is_open_dots(last) || is_spread(last))
+            if (is_open_dots(last) || (entries.len() >= 2 && is_spread(last)))
                 && entries[..entries.len() - 1]
                     .iter()
                     .all(|e| Self::is_record_field_entry(e))
@@ -1838,14 +1922,16 @@ impl Parser {
                 out = Spanned::new(AST::Sugar(Sugar::TypeNot(Box::new(out))), combined);
             }
             Ok(out)
-        } else if iden == "opaque"
+        } else if !self.in_type_expr
+            && iden == "opaque"
             && matches!(
                 cur.trees.get(cur.idx + 1).map(|t| &t.item),
                 Some(TokenTree::Iden(next)) if next == "type"
             )
         {
             self.parse_type_decl(cur, true)
-        } else if iden == "opaque"
+        } else if !self.in_type_expr
+            && iden == "opaque"
             && matches!(
                 cur.trees.get(cur.idx + 1).map(|t| &t.item),
                 Some(TokenTree::Iden(next)) if next == "record"
@@ -1866,41 +1952,18 @@ impl Parser {
             || (!self.in_type_expr && matches!(iden, "and" | "or" | "as"))
         {
             Err(Self::prefix_keyword_error(iden, &cur.trees[cur.idx].span))
-        } else if !self.in_type_expr
-            && iden == "pub"
-            && cur.idx == 0
-            && (matches!(
-                cur.trees.get(1).map(|t| &t.item),
-                Some(TokenTree::Brace(_))
-            ) || matches!(
-                cur.trees.get(1).map(|t| &t.item),
-                Some(TokenTree::Iden(kw))
-                    if matches!(
-                        kw.as_str(),
-                        "use"
-                            | "record"
-                            | "type"
-                            | "opaque"
-                            | "effect"
-                            | "trait"
-                            | "impl"
-                            | "macro"
-                            | "grammar"
-                            | "mut"
-                            | "mod"
-                    )
-            ) || (matches!(cur.trees.get(1).map(|t| &t.item), Some(TokenTree::Iden(_) | TokenTree::Label(_)))
-                && matches!(cur.trees.get(2).map(|t| &t.item), Some(TokenTree::Op(op, _)) if op == "=" || op == "::")))
-        {
+        } else if !self.in_type_expr && cur.idx == 0 && Self::is_disallowed_pub_prefix(cur.trees) {
             Err(Syntax::error(
                 "KikkoScript does not use a `pub` prefix on declarations; declare module exports with `@pub { Name, ... }` or `@pub use ...`",
                 &cur.trees[cur.idx].span,
             ))
-        } else if iden == "record"
-            && matches!(cur.trees.get(cur.idx + 1).map(|t| &t.item), Some(TokenTree::Label(_)))
+        } else if !self.in_type_expr
+            && iden == "record"
+            && Self::is_record_decl_start(cur.trees, cur.idx)
         {
             self.parse_record_decl(cur, false)
-        } else if iden == "grammar"
+        } else if !self.in_type_expr
+            && iden == "grammar"
             && (matches!(cur.trees.get(cur.idx + 1).map(|t| &t.item), Some(TokenTree::Block(_)))
                 || (matches!(
                     cur.trees.get(cur.idx + 1).map(|t| &t.item),
@@ -1911,7 +1974,8 @@ impl Parser {
                 )))
         {
             self.parse_grammar(cur)
-        } else if iden == "actions"
+        } else if !self.in_type_expr
+            && iden == "actions"
             && matches!(
                 cur.trees.get(cur.idx + 1).map(|t| &t.item),
                 Some(TokenTree::Label(_) | TokenTree::Iden(_))

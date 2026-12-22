@@ -2674,7 +2674,8 @@ impl Unifier {
         }
     }
 
-    /// Constrains `eff_row` to include `tag` (if not already present).
+    /// Constrains `eff_row` to include `tag` (if not already present),
+    /// metering both row length and tag string lengths against `MAX_UNIFY_STEPS`.
     pub(super) fn add_effect_tag(
         &mut self,
         eff_row: &EffectRow,
@@ -2682,6 +2683,16 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let (tags, _) = self.flatten_effect_row(eff_row);
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1usize.saturating_add(tags.len()),
+            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+            span,
+        )?;
+        self.charge_ty_str_unify_steps(&tag.name, span)?;
+        for existing in &tags {
+            self.charge_ty_str_unify_steps(&existing.name, span)?;
+        }
         if tag.is_subsumed_by(&tags) {
             return Ok(());
         }
@@ -2692,5 +2703,48 @@ impl Unifier {
         };
         self.unify_effect_row(eff_row, &required, span)
     }
+}
 
+#[cfg(test)]
+mod r22_r23_effect_tag_metering_tests {
+    use super::*;
+    use crate::common::Source;
+
+    #[test]
+    fn add_effect_tag_meters_repeated_and_long_subsumed_tags() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let long_name = "E".repeat(64 * 100);
+        let tag = EffectTag::user(1, long_name);
+        let row = EffectRow::Extend {
+            tag: tag.clone(),
+            tail: Box::new(EffectRow::Empty),
+        };
+
+        // Even when `tag` is already subsumed by `row`, `add_effect_tag` must
+        // meter both tag count and string lengths against `MAX_UNIFY_STEPS`.
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+        let before = u.limits.unify_steps;
+        u.add_effect_tag(&row, tag.clone(), &span)
+            .expect("single subsumed add_effect_tag fits within budget");
+        let delta = u.limits.unify_steps - before;
+        assert!(
+            delta >= 190,
+            "expected subsumed long effect tag to charge string-weighted steps, got delta {}",
+            delta
+        );
+
+        let mut hit_limit = false;
+        for _ in 0..(MAX_UNIFY_STEPS / delta + 5) {
+            if u.add_effect_tag(&row, tag.clone(), &span).is_err() {
+                hit_limit = true;
+                break;
+            }
+        }
+        assert!(
+            hit_limit,
+            "repeated add_effect_tag calls with long/subsumed tags must trip MAX_UNIFY_STEPS"
+        );
+    }
 }
