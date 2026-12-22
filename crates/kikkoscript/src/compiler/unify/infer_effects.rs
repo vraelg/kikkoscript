@@ -14,6 +14,12 @@ use crate::{
 
 use super::Unifier;
 
+enum MatchScrutineeKind {
+    Set(Ty),
+    Union(Vec<Ty>),
+    Plain(Ty),
+}
+
 struct HandleArmSetup {
     arm_skolems: HashSet<u64>,
     entered_skolem_level: bool,
@@ -23,14 +29,12 @@ struct HandleArmSetup {
 }
 
 impl Unifier {
-    pub(super) fn infer_match_with_expected(
+    #[inline(never)]
+    fn classify_match_scrutinee(
         &mut self,
         scrutinee: &Spanned<SST>,
-        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
-        expected: Option<&Ty>,
         eff: &EffectRow,
-        span: &Span,
-    ) -> Result<Ty, Syntax> {
+    ) -> Result<MatchScrutineeKind, Syntax> {
         let scrut_ty = self.infer(scrutinee, eff)?;
         let scrut_unsealed = match self.prune_ty(&scrut_ty) {
             Ty::Named(ref n, ref a) => self
@@ -38,10 +42,6 @@ impl Unifier {
                 .unwrap_or_else(|| scrut_ty.clone()),
             _ => scrut_ty.clone(),
         };
-
-        // Castagna set-theoretic match narrowing when inside an active
-        // function-intersection arm or matching directly on a singleton,
-        // negated, intersection, or `Never` scrutinee.
         let pruned_scrut = self.prune_ty(&scrut_unsealed);
         let union_has_set_atoms = matches!(
             &pruned_scrut,
@@ -57,15 +57,45 @@ impl Unifier {
                 Ty::Singleton(_) | Ty::Neg(_) | Ty::Intersection(_) | Ty::Never
             )
         {
-            return self.infer_set_match_hybrid(pruned_scrut, arms, expected, eff, span);
+            return Ok(MatchScrutineeKind::Set(pruned_scrut));
         }
-
-        // Flow-sensitively narrow explicit `Ty::Union` scrutinees across
-        // guarded `is-*` match arms and verify Castagna union exhaustiveness.
         if let Ty::Union(members) = pruned_scrut {
-            return self.infer_union_match_hybrid(members, arms, expected, eff, span);
+            return Ok(MatchScrutineeKind::Union(members));
         }
+        Ok(MatchScrutineeKind::Plain(scrut_ty))
+    }
 
+    #[inline(never)]
+    pub(super) fn infer_match_with_expected(
+        &mut self,
+        scrutinee: &Spanned<SST>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        match self.classify_match_scrutinee(scrutinee, eff)? {
+            MatchScrutineeKind::Set(pruned_scrut) => {
+                self.infer_set_match_hybrid(pruned_scrut, arms, expected, eff, span)
+            }
+            MatchScrutineeKind::Union(members) => {
+                self.infer_union_match_hybrid(members, arms, expected, eff, span)
+            }
+            MatchScrutineeKind::Plain(scrut_ty) => {
+                self.infer_match_plain(scrut_ty, arms, expected, eff, span)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn infer_match_plain(
+        &mut self,
+        scrut_ty: Ty,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
         let mut result_ty: Option<Ty> = expected.cloned();
 
         for arm in arms {

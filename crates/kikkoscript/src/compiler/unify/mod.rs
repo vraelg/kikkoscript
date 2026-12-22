@@ -715,6 +715,7 @@ pub(in crate::compiler::unify) struct EffectScopeFrame {
     pub(in crate::compiler::unify) pre_mut_ty_log_len: usize,
     pub(in crate::compiler::unify) pre_mut_row_log_len: usize,
     pub(in crate::compiler::unify) pre_payload_log_len: usize,
+    pub(in crate::compiler::unify) pre_constraint_id: usize,
 }
 
 /// Generative algebraic effect state, aliases, scope escape stack, and Skolem levels.
@@ -819,6 +820,7 @@ enum DeclUndoEntry {
     CtorToAdt(String, Option<String>),
     EffectAlias(String, Option<Vec<EffectTag>>),
     EffectTagByName(String, Option<EffectTag>),
+    LiveModNameOwner(String, Option<(UniqueSymbol, (usize, usize))>),
 }
 
 /// Tagged undo log record distinguishing lexical `with_decl_scope` declarations
@@ -926,6 +928,12 @@ struct TypeEnv {
     /// nested lexical scopes so `pop_decl_scope` excludes scope-local modules
     /// from outer ADT handle-delivery visibility (`R20-B-C2`).
     live_mod_syms: Vec<UniqueSymbol>,
+    /// Tracks the currently unshadowed lexical module binding
+    /// `(mod_sym, (decl_scope_id, module_nesting_depth))` per source name so
+    /// same-scope shadowing (`m = mod ...; m = 42`) retires the superseded
+    /// module symbol into `dead_mod_syms` (`R21-B-C4`), undone automatically
+    /// via `DeclUndoEntry::LiveModNameOwner` on scope/module/trail exit.
+    live_mod_name_owner: HashMap<String, (UniqueSymbol, (usize, usize))>,
     /// Active nested lexical declaration scope depth (`0` at program root).
     /// Never zeroed while entering a `mod` body so inner speculative trails
     /// cannot clear enclosing `with_decl_scope` undo records.
@@ -960,6 +968,14 @@ struct TraitCtx {
     given_dicts: Vec<GivenDict>,
     /// Enclosing `impl` blocks allowing zero-allocation direct recursive method calls.
     active_self_impls: Vec<ActiveSelfImpl>,
+    /// Indices into `impl_defs` for `impl` blocks currently being type-checked
+    /// (whose `has_escape_sink` has not yet been finalized across all methods)
+    /// (`R21-B-C3`).
+    active_impl_indices: Vec<usize>,
+    /// `given_dicts` start offset for each enclosing `impl` currently being
+    /// type-checked, distinguishing this `impl`'s own sub-constraint givens
+    /// from outer constrained-function givens (`R21-B-C3`).
+    active_impl_given_start: Vec<usize>,
     /// Stack of unsolved wanted trait constraints per generalization scope.
     wanted_stack: Vec<Vec<WantedConstraint>>,
     /// Stack of deferred `lhs ~~ rhs` constraints aligned 1-to-1 with `wanted_stack`.
@@ -1101,6 +1117,7 @@ impl Unifier {
                 contract_sym_to_qname: TrailMap::new(),
                 dead_mod_syms: TrailMap::new(),
                 live_mod_syms: Vec::new(),
+                live_mod_name_owner: HashMap::new(),
                 decl_scope_depth: 0,
                 module_decl_base_stack: Vec::new(),
                 decl_scope_id: 0,
@@ -1114,6 +1131,8 @@ impl Unifier {
                 reexported_impls_stack: Vec::new(),
                 given_dicts: Vec::new(),
                 active_self_impls: Vec::new(),
+                active_impl_indices: Vec::new(),
+                active_impl_given_start: Vec::new(),
                 wanted_stack: vec![Vec::new()],
                 smartmatch_stack: vec![Vec::new()],
                 smartmatch_sites_trail: Vec::new(),
@@ -1303,6 +1322,85 @@ impl Unifier {
                     self.effects.effect_tags_by_name.remove(&k);
                 }
             },
+            DeclUndoEntry::LiveModNameOwner(k, prev) => match prev {
+                Some(v) => {
+                    self.scopes.live_mod_name_owner.insert(k, v);
+                }
+                None => {
+                    self.scopes.live_mod_name_owner.remove(&k);
+                }
+            },
+        }
+    }
+
+    /// Retires every module `UniqueSymbol` pushed onto `live_mod_syms` at or
+    /// after `start_len` into `dead_mod_syms` before truncating (`R21-B-C4`),
+    /// preventing out-of-scope modules from granting ADT escape visibility.
+    pub(in crate::compiler::unify) fn retire_live_mod_syms_from(&mut self, start_len: usize) {
+        if let Some(exiting) = self.scopes.live_mod_syms.get(start_len..) {
+            for &sym in exiting {
+                self.scopes.dead_mod_syms.insert(sym, ());
+            }
+        }
+        self.scopes.live_mod_syms.truncate(start_len);
+    }
+
+    /// Registers a live lexical module binding `sym -> exports`, retiring any
+    /// prior module binding with the same lexical name in the same scope
+    /// (`R21-B-C4`).
+    pub(in crate::compiler::unify) fn register_live_module(
+        &mut self,
+        sym: UniqueSymbol,
+        exports: Arc<ModuleExports>,
+    ) {
+        self.scopes.modules.insert(sym, exports);
+        self.scopes.live_mod_syms.push(sym);
+        if let Some(name) = self.scopes.symbol_names.get(&sym).cloned() {
+            self.update_live_mod_name_owner(name, Some(sym));
+        }
+    }
+
+    /// Records that `sym` bound a non-module lexical name, retiring any prior
+    /// module binding with the same name in the same lexical scope (`R21-B-C4`).
+    pub(in crate::compiler::unify) fn note_non_module_binding(&mut self, sym: UniqueSymbol) {
+        if self.scopes.live_mod_name_owner.is_empty() {
+            return;
+        }
+        let Some(name) = self.scopes.symbol_names.get(&sym).cloned() else {
+            return;
+        };
+        if let Some(&(prev_sym, _)) = self.scopes.live_mod_name_owner.get(&name) {
+            if prev_sym == sym {
+                return;
+            }
+            self.update_live_mod_name_owner(name, None);
+        }
+    }
+
+    fn update_live_mod_name_owner(&mut self, name: String, new_mod_sym: Option<UniqueSymbol>) {
+        let cur_scope = (
+            self.scopes.decl_scope_id,
+            self.scopes.module_decl_base_stack.len(),
+        );
+        let prev = self.scopes.live_mod_name_owner.get(&name).copied();
+        if let Some((prev_sym, prev_scope)) = prev {
+            if Some(prev_sym) == new_mod_sym && prev_scope == cur_scope {
+                return;
+            }
+            if prev_scope == cur_scope && Some(prev_sym) != new_mod_sym {
+                self.scopes.dead_mod_syms.insert(prev_sym, ());
+            }
+        } else if new_mod_sym.is_none() {
+            return;
+        }
+        self.record_decl_undo(DeclUndoEntry::LiveModNameOwner(name.clone(), prev));
+        match new_mod_sym {
+            Some(sym) => {
+                self.scopes.live_mod_name_owner.insert(name, (sym, cur_scope));
+            }
+            None => {
+                self.scopes.live_mod_name_owner.remove(&name);
+            }
         }
     }
 
@@ -1385,7 +1483,7 @@ impl Unifier {
                         ) {
                             self.maybe_clear_effect_mut_logs();
                             self.scopes.live_mut_syms.truncate(mark.live_mut_syms_len);
-                            self.scopes.live_mod_syms.truncate(mark.live_mod_syms_len);
+                            self.retire_live_mod_syms_from(mark.live_mod_syms_len);
                             return Err(err);
                         }
                     }
@@ -1396,7 +1494,7 @@ impl Unifier {
                 self.maybe_clear_effect_mut_logs();
                 self.scopes.live_mut_syms.truncate(mark.live_mut_syms_len);
             }
-            self.scopes.live_mod_syms.truncate(mark.live_mod_syms_len);
+            self.retire_live_mod_syms_from(mark.live_mod_syms_len);
             return Ok(());
         }
 
@@ -1493,6 +1591,7 @@ impl Unifier {
                     let mut exiting_qnames: HashSet<String> = HashSet::new();
                     let mut excluded_type_def_keys: HashSet<String> = HashSet::new();
                     let mut restored_qnames: HashSet<String> = HashSet::new();
+                    let mut seen_type_def_keys: HashSet<String> = HashSet::new();
                     for rec in self
                         .scopes
                         .decl_undo_stack
@@ -1513,8 +1612,16 @@ impl Unifier {
                             }
                             DeclUndoEntry::TypeDef(key, prev) => {
                                 excluded_type_def_keys.insert(key.clone());
-                                if let Some(TypeDef::Adt(prev_adt)) = prev {
-                                    restored_qnames.insert(prev_adt.qualified_name.clone());
+                                // Only the earliest `TypeDef` undo record per
+                                // key survives reverse replay in
+                                // `replay_decl_scope_undo_to` (`R21-A-C4`).
+                                if seen_type_def_keys.insert(key.clone()) {
+                                    if let Some(TypeDef::Adt(prev_adt)) = prev {
+                                        if !prev_adt.is_opaque && !prev_adt.sealed {
+                                            restored_qnames
+                                                .insert(prev_adt.qualified_name.clone());
+                                        }
+                                    }
                                 }
                             }
                             _ => {}
@@ -1552,7 +1659,7 @@ impl Unifier {
 
         self.traits.impl_defs.truncate(mark.impls_len);
         self.replay_decl_scope_undo_to(mark.undo_len, popped_depth);
-        self.scopes.live_mod_syms.truncate(mark.live_mod_syms_len);
+        self.retire_live_mod_syms_from(mark.live_mod_syms_len);
         if resolve_local && resolve_res.is_ok() {
             self.prune_closed_mut_syms_from(mark.live_mut_syms_len);
         } else {
@@ -1664,6 +1771,7 @@ impl Unifier {
             pre_mut_ty_log_len: self.effects.mutated_ty_vars.len(),
             pre_mut_row_log_len: self.effects.mutated_row_vars.len(),
             pre_payload_log_len: self.effects.escape_payloads.len(),
+            pre_constraint_id: self.traits.next_constraint_id,
         });
     }
 
@@ -1679,6 +1787,7 @@ impl Unifier {
             pre_mut_ty_log_len: self.effects.mutated_ty_vars.len(),
             pre_mut_row_log_len: self.effects.mutated_row_vars.len(),
             pre_payload_log_len: self.effects.escape_payloads.len(),
+            pre_constraint_id: self.traits.next_constraint_id,
         })
     }
 
@@ -2116,35 +2225,16 @@ impl Unifier {
         }
     }
 
-    /// Runs `f` inside a nested lexical declaration and effect scope, returning
-    /// its inferred `Ty` after rolling back local declarations and verifying
-    /// that no local generative `effect` escapes through the returned `Ty`,
-    /// `eff`, mutated outer unification variables, or outer `mut` bindings
-    /// without its handle.
-    pub(in crate::compiler::unify) fn with_decl_scope_and_effects_ty(
+    #[inline(never)]
+    pub(in crate::compiler::unify) fn finish_decl_scope_and_effects_ty(
         &mut self,
-        eff: &EffectRow,
-        span: &Span,
-        f: impl FnOnce(&mut Self) -> Result<Ty, Syntax>,
-    ) -> Result<Ty, Syntax> {
-        self.with_decl_scope_and_effects_ty_extra(eff, &[], &[], span, f)
-    }
-
-    /// Variant of [`with_decl_scope_and_effects_ty`](Self::with_decl_scope_and_effects_ty)
-    /// that additionally scans contravariant non-handle-delivering types (such
-    /// as lambda parameters) and extra enclosing effect rows (such as `handle`
-    /// `body_eff`).
-    pub(in crate::compiler::unify) fn with_decl_scope_and_effects_ty_extra(
-        &mut self,
-        eff: &EffectRow,
+        mark: DeclScopeMark,
+        res: Result<Ty, Syntax>,
         non_handle_tys: &[&Ty],
         extra_effs: &[&EffectRow],
+        eff: &EffectRow,
         span: &Span,
-        f: impl FnOnce(&mut Self) -> Result<Ty, Syntax>,
     ) -> Result<Ty, Syntax> {
-        let mark = self.push_decl_scope();
-        self.push_effect_scope();
-        let res = f(self);
         let frame = self.pop_effect_scope();
         match res {
             Ok(ty) => {
@@ -2162,6 +2252,67 @@ impl Unifier {
         }
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::compiler::unify) fn finish_decl_scope_and_effects_unit(
+        &mut self,
+        mark: DeclScopeMark,
+        res: Result<(), Syntax>,
+        result_ty: &Ty,
+        non_handle_tys: &[&Ty],
+        extra_effs: &[&EffectRow],
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let frame = self.pop_effect_scope();
+        match res {
+            Ok(()) => self.pop_decl_scope(
+                mark,
+                true,
+                Some((frame, result_ty, non_handle_tys, extra_effs, eff, span)),
+            ),
+            Err(err) => {
+                let _ = self.pop_decl_scope(mark, false, None);
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs `f` inside a nested lexical declaration and effect scope, returning
+    /// its inferred `Ty` after rolling back local declarations and verifying
+    /// that no local generative `effect` escapes through the returned `Ty`,
+    /// `eff`, mutated outer unification variables, or outer `mut` bindings
+    /// without its handle.
+    pub(in crate::compiler::unify) fn with_decl_scope_and_effects_ty(
+        &mut self,
+        eff: &EffectRow,
+        span: &Span,
+        f: impl FnOnce(&mut Self) -> Result<Ty, Syntax>,
+    ) -> Result<Ty, Syntax> {
+        let mark = self.push_decl_scope();
+        self.push_effect_scope();
+        let res = f(self);
+        self.finish_decl_scope_and_effects_ty(mark, res, &[], &[], eff, span)
+    }
+
+    /// Variant of [`with_decl_scope_and_effects_ty`](Self::with_decl_scope_and_effects_ty)
+    /// that additionally scans contravariant non-handle-delivering types (such
+    /// as lambda parameters) and extra enclosing effect rows (such as `handle`
+    /// `body_eff`).
+    pub(in crate::compiler::unify) fn with_decl_scope_and_effects_ty_extra(
+        &mut self,
+        eff: &EffectRow,
+        non_handle_tys: &[&Ty],
+        extra_effs: &[&EffectRow],
+        span: &Span,
+        f: impl FnOnce(&mut Self) -> Result<Ty, Syntax>,
+    ) -> Result<Ty, Syntax> {
+        let mark = self.push_decl_scope();
+        self.push_effect_scope();
+        let res = f(self);
+        self.finish_decl_scope_and_effects_ty(mark, res, non_handle_tys, extra_effs, eff, span)
+    }
+
     /// Runs `f` inside a nested lexical declaration and effect scope checked
     /// against an externally known `result_ty` (such as bidirectional checking
     /// or `ScopedDefer`'s `Ty::Unit`), popping both scopes on success and error
@@ -2173,7 +2324,10 @@ impl Unifier {
         span: &Span,
         f: impl FnOnce(&mut Self) -> Result<(), Syntax>,
     ) -> Result<(), Syntax> {
-        self.with_decl_scope_and_effects_unit_extra(result_ty, eff, &[], &[], span, f)
+        let mark = self.push_decl_scope();
+        self.push_effect_scope();
+        let res = f(self);
+        self.finish_decl_scope_and_effects_unit(mark, res, result_ty, &[], &[], eff, span)
     }
 
     /// Variant of [`with_decl_scope_and_effects_unit`](Self::with_decl_scope_and_effects_unit)
@@ -2191,18 +2345,15 @@ impl Unifier {
         let mark = self.push_decl_scope();
         self.push_effect_scope();
         let res = f(self);
-        let frame = self.pop_effect_scope();
-        match res {
-            Ok(()) => self.pop_decl_scope(
-                mark,
-                true,
-                Some((frame, result_ty, non_handle_tys, extra_effs, eff, span)),
-            ),
-            Err(err) => {
-                let _ = self.pop_decl_scope(mark, false, None);
-                Err(err)
-            }
-        }
+        self.finish_decl_scope_and_effects_unit(
+            mark,
+            res,
+            result_ty,
+            non_handle_tys,
+            extra_effs,
+            eff,
+            span,
+        )
     }
 
     /// Enables opt-in side-table recording for editor/LSP inspection.
@@ -3087,25 +3238,30 @@ impl Unifier {
             }
         }
         scheme.trait_bounds = imported_bounds;
-        // Remap persisted escape-sink type and row variables (`R20-B-C1`).
-        for &sink_tv in &ext.escape_sink_ty_vars {
-            if let Some(&Ty::Var(fresh_v)) = ty_map.get(&sink_tv) {
-                if scheme.ty_vars.iter().any(|&(id, _)| id == fresh_v)
-                    && !scheme.escape_sink_ty_vars.contains(&fresh_v)
-                {
-                    scheme.escape_sink_ty_vars.push(fresh_v);
+        // Remap persisted escape-sink type and row variables in O(N) (`R20-B-C1`, `R21-A-M1`).
+        if !ext.escape_sink_ty_vars.is_empty() {
+            let scheme_ty_set: HashSet<TyVarId> =
+                scheme.ty_vars.iter().map(|&(id, _)| id).collect();
+            let mut seen_sink_ty: HashSet<TyVarId> = HashSet::new();
+            for &sink_tv in &ext.escape_sink_ty_vars {
+                if let Some(&Ty::Var(fresh_v)) = ty_map.get(&sink_tv) {
+                    if scheme_ty_set.contains(&fresh_v) && seen_sink_ty.insert(fresh_v) {
+                        scheme.escape_sink_ty_vars.push(fresh_v);
+                    }
                 }
             }
         }
-        for &sink_rv in &ext.escape_sink_row_vars {
-            if let Some(&fresh_rv) = field_row_map
-                .get(&sink_rv)
-                .or_else(|| eff_row_map.get(&sink_rv))
-            {
-                if scheme.row_vars.contains(&fresh_rv)
-                    && !scheme.escape_sink_row_vars.contains(&fresh_rv)
+        if !ext.escape_sink_row_vars.is_empty() {
+            let scheme_row_set: HashSet<RowVarId> = scheme.row_vars.iter().copied().collect();
+            let mut seen_sink_row: HashSet<RowVarId> = HashSet::new();
+            for &sink_rv in &ext.escape_sink_row_vars {
+                if let Some(&fresh_rv) = field_row_map
+                    .get(&sink_rv)
+                    .or_else(|| eff_row_map.get(&sink_rv))
                 {
-                    scheme.escape_sink_row_vars.push(fresh_rv);
+                    if scheme_row_set.contains(&fresh_rv) && seen_sink_row.insert(fresh_rv) {
+                        scheme.escape_sink_row_vars.push(fresh_rv);
+                    }
                 }
             }
         }
@@ -4089,6 +4245,7 @@ impl Unifier {
     /// the active lexical environment.
     #[inline]
     pub(super) fn env_insert(&mut self, sym: UniqueSymbol, scheme: Scheme) -> Option<Scheme> {
+        self.note_non_module_binding(sym);
         let prev = self.scopes.env.insert(sym, scheme);
         if prev.is_none()
             && !self.scopes.mutable_symbols.is_empty()
@@ -7114,10 +7271,29 @@ impl Unifier {
             self.limits.instantiate_node_budget = remaining - cost;
             return Ok((scheme.ty.clone(), HashMap::new(), HashMap::new()));
         }
+        let var_alloc_cost = scheme.ty_vars.len().saturating_add(scheme.row_vars.len());
+        if var_alloc_cost > self.limits.instantiate_node_budget {
+            self.limits.instantiate_node_budget = 0;
+            return Err(Syntax::error(
+                "Type inference exceeded complexity limit (instantiated type too large)",
+                span,
+            ));
+        }
+        self.limits.instantiate_node_budget -= var_alloc_cost;
+        let sink_ty_set: HashSet<TyVarId> = if scheme.escape_sink_ty_vars.is_empty() {
+            HashSet::new()
+        } else {
+            scheme.escape_sink_ty_vars.iter().copied().collect()
+        };
+        let sink_row_set: HashSet<RowVarId> = if scheme.escape_sink_row_vars.is_empty() {
+            HashSet::new()
+        } else {
+            scheme.escape_sink_row_vars.iter().copied().collect()
+        };
         let mut ty_subst: HashMap<TyVarId, Ty> = HashMap::new();
         for &(id, kind) in &scheme.ty_vars {
             let fresh = self.fresh_ty_var(kind);
-            let is_sink = scheme.escape_sink_ty_vars.contains(&id)
+            let is_sink = (!sink_ty_set.is_empty() && sink_ty_set.contains(&id))
                 || (!self.effects.escape_sink_ty_vars.is_empty()
                     && self.effects.escape_sink_ty_vars.contains_key(&id));
             if is_sink {
@@ -7141,7 +7317,7 @@ impl Unifier {
             } else {
                 self.fresh_effect_row_var()
             };
-            let is_sink = scheme.escape_sink_row_vars.contains(&rv)
+            let is_sink = (!sink_row_set.is_empty() && sink_row_set.contains(&rv))
                 || (!self.effects.escape_sink_row_vars.is_empty()
                     && self.effects.escape_sink_row_vars.contains_key(&rv));
             if is_sink {

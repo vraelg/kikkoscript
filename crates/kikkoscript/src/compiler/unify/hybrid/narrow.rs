@@ -9,7 +9,7 @@ use crate::{
         exhaust::{self, ArmGuardKind},
         interface::PortableTypeExpr,
         syntax::{Note, Syntax},
-        unify::{TyVarState, TypeDef, Unifier, MAX_UNIFY_STEPS},
+        unify::{DeclScopeMark, TyVarState, TypeDef, Unifier, MAX_UNIFY_STEPS},
     },
     construct::{
         symbol::UniqueSymbol,
@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     subtype::{PortableRepArg, RepWalkCtx, REP_WALK_MAX_DEPTH},
-    AtomicGuard, GuardNarrowing, TypePred,
+    AtomicGuard, TypePred,
 };
 
 /// Compact per-arm guard coverage tag storing DAG-shared union members
@@ -30,6 +30,87 @@ enum LocalGuardKind {
     Normal,
     PureTypeGuard(Vec<Ty>),
     PartialTypeGuard(Vec<Ty>),
+}
+
+/// Heap-boxed lexical/effect/env state held across a recursive `if` or `match`
+/// branch evaluation so recursive frames in `hybrid/narrow.rs` keep minimal
+/// debug-stack footprints (`R22-A-C1`).
+struct BranchScopeFrame {
+    saved_env: Vec<(UniqueSymbol, Option<Scheme>)>,
+    prev_inter_input: Option<Option<Ty>>,
+    prev_catchall_span: Option<Option<Span>>,
+    decl_mark: DeclScopeMark,
+}
+
+struct IfBranchPlan {
+    kind: IfPlanKind,
+    then_out: Option<Option<Ty>>,
+    else_out: Option<Option<Ty>>,
+}
+
+enum IfPlanKind {
+    Plain,
+    NarrowedInter {
+        sym: UniqueSymbol,
+        orig_scheme: Box<Scheme>,
+        then_ty: Option<Ty>,
+        else_ty: Option<Ty>,
+    },
+    PredRegular {
+        then_guards: Vec<(AtomicGuard, Span)>,
+        else_guard: Option<(AtomicGuard, Span)>,
+    },
+}
+
+struct UnionMatchState {
+    initial_members: Vec<Ty>,
+    remaining: Vec<Ty>,
+    result_ty: Option<Ty>,
+    guard_kinds: Vec<LocalGuardKind>,
+    covered_arm_indices: Vec<usize>,
+}
+
+struct UnionArmExec {
+    scope: BranchScopeFrame,
+    post: UnionArmPost,
+}
+
+enum UnionArmPost {
+    TypeGuard {
+        is_pure_type_guard: bool,
+        def_covered: Vec<Ty>,
+        cur_matched: Vec<Ty>,
+    },
+    Catchall,
+    Structural {
+        matched_opaque_named: Option<Vec<Ty>>,
+    },
+}
+
+struct SetMatchState {
+    remaining: Ty,
+    result_ty: Option<Ty>,
+    inter_inferred_outputs: Vec<Ty>,
+    covered_structural: Vec<usize>,
+    in_inter: bool,
+}
+
+struct SetArmExec {
+    scope: BranchScopeFrame,
+    post: SetArmPost,
+}
+
+enum SetArmPost {
+    None,
+    PredElse(AtomicGuard),
+    EqLit(Ty, bool),
+    Catchall,
+    ExactLit(Ty),
+    Tuple(Ty, Ty),
+    Structural {
+        target_ty: Ty,
+        matched_members: Option<Vec<Ty>>,
+    },
 }
 
 fn unwrap_exhaust_pat_wrappers(mut pat: &Pattern<UniqueSymbol>) -> &Pattern<UniqueSymbol> {
@@ -201,25 +282,171 @@ impl Unifier {
         Ok(saved)
     }
 
-    /// Hybrid B `if` inference with flow-sensitive occurrence typing on
-    /// `is-* x`, `not (is-* x)`, `and (is-* x) cond2`, and singleton `x == lit` /
-    /// Evaluates a conditional branch (`if` / `match` arm) inside a lexical
-    /// declaration scope so local `trait`/`impl`/`type`/`effect` declarations
-    /// inside one branch never leak into sibling branches or outer scopes.
-    fn infer_or_check_scoped_branch(
+    /// Enters a guarded `match` arm inside a single lexical declaration and
+    /// effect scope: binds `sym -> guard_ty`, checks `guard :: Bool`, and
+    /// rebinds `sym -> body_ty` (updating `intersection_arm_ctx.active_input`
+    /// when `update_inter_input` is set), returning the heap-boxed scope frame
+    /// so the recursive caller holds only an 8-byte pointer (`R22-A-C1`).
+    #[inline(never)]
+    fn enter_guarded_scope(
         &mut self,
-        expr: &Spanned<SST>,
-        expected: Option<&Ty>,
+        sym: UniqueSymbol,
+        guard_ty: Ty,
+        body_ty: Ty,
+        guard: &Spanned<SST>,
         eff: &EffectRow,
-        in_inter: bool,
-    ) -> Result<Ty, Syntax> {
-        self.with_decl_scope_and_effects_ty(eff, &expr.span, |u| match expected {
-            Some(exp) => u.check_expr(expr, exp, eff).map(|()| exp.clone()),
-            None if in_inter => u.refine_expr_ty_shallow(expr, eff),
-            None => u.infer(expr, eff),
+        update_inter_input: bool,
+    ) -> Result<BranchScopeFrame, Syntax> {
+        let prev = self.scopes.env.insert(sym, Scheme::mono(guard_ty));
+        let decl_mark = self.push_decl_scope();
+        self.push_effect_scope();
+        let guard_res = self
+            .infer(guard, eff)
+            .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &guard.span));
+        if let Err(err) = guard_res {
+            let _ = self.pop_effect_scope();
+            let _ = self.pop_decl_scope(decl_mark, false, None);
+            match prev {
+                Some(old) => {
+                    self.scopes.env.insert(sym, old);
+                }
+                None => {
+                    self.scopes.env.remove(&sym);
+                }
+            }
+            return Err(err);
+        }
+        let prev_inter_input = if update_inter_input {
+            self.trackers
+                .intersection_arm_ctx
+                .as_mut()
+                .map(|c| c.active_input.replace(body_ty.clone()))
+        } else {
+            None
+        };
+        self.scopes.env.insert(sym, Scheme::mono(body_ty));
+        Ok(BranchScopeFrame {
+            saved_env: vec![(sym, prev)],
+            prev_inter_input,
+            prev_catchall_span: None,
+            decl_mark,
         })
     }
 
+    #[inline(never)]
+    fn enter_bound_scope(
+        &mut self,
+        bound: Vec<(UniqueSymbol, Ty)>,
+        inter_input: Option<Ty>,
+        guard: Option<&Spanned<SST>>,
+        eff: &EffectRow,
+    ) -> Result<BranchScopeFrame, Syntax> {
+        let mut saved_env = Vec::with_capacity(bound.len());
+        for (sym, ty) in bound {
+            let boxed = self.box_mono_ty(ty);
+            saved_env.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
+        }
+        let prev_inter_input = inter_input.and_then(|inp| {
+            self.trackers
+                .intersection_arm_ctx
+                .as_mut()
+                .map(|c| c.active_input.replace(inp))
+        });
+        let decl_mark = self.push_decl_scope();
+        self.push_effect_scope();
+        if let Some(g) = guard {
+            let guard_res = self
+                .infer(g, eff)
+                .and_then(|g_ty| self.unify(&g_ty, &Ty::Bool, &g.span));
+            if let Err(err) = guard_res {
+                let _ = self.pop_effect_scope();
+                let _ = self.pop_decl_scope(decl_mark, false, None);
+                if let (Some(ctx), Some(old)) = (
+                    self.trackers.intersection_arm_ctx.as_mut(),
+                    prev_inter_input,
+                ) {
+                    ctx.active_input = old;
+                }
+                for (sym, prev) in saved_env.into_iter().rev() {
+                    match prev {
+                        Some(old) => {
+                            self.scopes.env.insert(sym, old);
+                        }
+                        None => {
+                            self.scopes.env.remove(&sym);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(BranchScopeFrame {
+            saved_env,
+            prev_inter_input,
+            prev_catchall_span: None,
+            decl_mark,
+        })
+    }
+
+    #[inline(never)]
+    fn exit_branch_scope(
+        &mut self,
+        scope: BranchScopeFrame,
+        res: Result<Option<Ty>, Syntax>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<Option<Ty>, Syntax> {
+        if let (Some(ctx), Some(old_inp)) = (
+            self.trackers.intersection_arm_ctx.as_mut(),
+            scope.prev_inter_input,
+        ) {
+            ctx.active_input = old_inp;
+        }
+        if let (Some(ctx), Some(old_pat)) = (
+            self.trackers.intersection_arm_ctx.as_mut(),
+            scope.prev_catchall_span,
+        ) {
+            ctx.catchall_pat_span = old_pat;
+        }
+        let body_res = match expected {
+            Some(exp) => self
+                .finish_decl_scope_and_effects_unit(
+                    scope.decl_mark,
+                    res.map(|_| ()),
+                    exp,
+                    &[],
+                    &[],
+                    eff,
+                    span,
+                )
+                .map(|()| None),
+            None => self
+                .finish_decl_scope_and_effects_ty(
+                    scope.decl_mark,
+                    res.map(|opt| opt.unwrap_or(Ty::Unit)),
+                    &[],
+                    &[],
+                    eff,
+                    span,
+                )
+                .map(Some),
+        };
+        for (sym, prev) in scope.saved_env.into_iter().rev() {
+            match prev {
+                Some(old) => {
+                    self.scopes.env.insert(sym, old);
+                }
+                None => {
+                    self.scopes.env.remove(&sym);
+                }
+            }
+        }
+        body_res
+    }
+
+    /// Hybrid B `if` inference with flow-sensitive occurrence typing on
+    /// `is-* x`, `not (is-* x)`, `and (is-* x) cond2`, and singleton `x == lit` /
     /// `x != lit` guards, plus dead-branch skipping inside Castagna intersection arms.
     #[inline(never)]
     pub(in crate::compiler::unify) fn infer_if_hybrid(
@@ -231,263 +458,266 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
+        let mut plan = self.prepare_if_hybrid(cond, expected, eff)?;
+        if let Some(frame) = self.enter_if_branch(&mut plan, true)? {
+            let res = match expected {
+                Some(exp) => match self.check_expr(then_b, exp, eff) {
+                    Ok(()) => Ok(None),
+                    Err(e) => Err(e),
+                },
+                None => self.infer(then_b, eff).map(Some),
+            };
+            self.exit_if_branch(&mut plan, true, frame, res, expected, eff, &then_b.span)?;
+        }
+        if let Some(frame) = self.enter_if_branch(&mut plan, false)? {
+            let res = match expected {
+                Some(exp) => match self.check_expr(else_b, exp, eff) {
+                    Ok(()) => Ok(None),
+                    Err(e) => Err(e),
+                },
+                None => self.infer(else_b, eff).map(Some),
+            };
+            self.exit_if_branch(&mut plan, false, frame, res, expected, eff, &else_b.span)?;
+        }
+        self.finish_if_hybrid(plan, expected, span)
+    }
+
+    #[inline(never)]
+    fn prepare_if_hybrid(
+        &mut self,
+        cond: &Spanned<SST>,
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+    ) -> Result<Box<IfBranchPlan>, Syntax> {
         let cond_ty = self.infer(cond, eff)?;
         self.unify(&cond_ty, &Ty::Bool, &cond.span)?;
 
         if let Some((sym, lit_ty, negated)) = self.extract_eq_literal_guard(cond) {
-            if let Some(res) = self.infer_if_eq_lit_guard(
-                sym, lit_ty, negated, then_b, else_b, expected, eff, span,
-            )? {
-                return Ok(res);
+            if !self.scopes.mutable_symbols.contains(&sym) {
+                if let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() {
+                    let orig_ty = self.prune_ty(&orig_scheme.ty);
+                    let in_inter = self.trackers.intersection_arm_ctx.is_some();
+                    let set_mode = in_inter
+                        || self.ty_contains_union(&orig_ty)
+                        || expected.is_some_and(|e| self.ty_contains_union(e));
+                    if set_mode {
+                        let (then_sym, else_sym) = if negated {
+                            (
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
+                            )
+                        } else {
+                            (
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
+                                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
+                            )
+                        };
+                        let then_ty = (!in_inter || !matches!(then_sym, Ty::Never)).then_some(then_sym);
+                        let else_ty = (!in_inter || !matches!(else_sym, Ty::Never)).then_some(else_sym);
+                        return Ok(Box::new(IfBranchPlan {
+                            kind: IfPlanKind::NarrowedInter {
+                                sym,
+                                orig_scheme: Box::new(orig_scheme),
+                                then_ty,
+                                else_ty,
+                            },
+                            then_out: None,
+                            else_out: None,
+                        }));
+                    }
+                }
             }
         }
 
         if let Some(narrowing) = self.extract_guard_narrowing(cond) {
-            return self.infer_if_pred_guard(narrowing, then_b, else_b, expected, eff, span);
-        }
-
-        self.infer_if_plain(then_b, else_b, expected, eff, span)
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn infer_if_eq_lit_guard(
-        &mut self,
-        sym: UniqueSymbol,
-        lit_ty: Ty,
-        negated: bool,
-        then_b: &Spanned<SST>,
-        else_b: &Spanned<SST>,
-        expected: Option<&Ty>,
-        eff: &EffectRow,
-        span: &Span,
-    ) -> Result<Option<Ty>, Syntax> {
-        if self.scopes.mutable_symbols.contains(&sym) {
-            return Ok(None);
-        }
-        let Some(orig_scheme) = self.scopes.env.get(&sym).cloned() else {
-            return Ok(None);
-        };
-        let orig_ty = self.prune_ty(&orig_scheme.ty);
-        let in_inter = self.trackers.intersection_arm_ctx.is_some();
-        let set_mode = in_inter
-            || self.ty_contains_union(&orig_ty)
-            || expected.is_some_and(|e| self.ty_contains_union(e));
-        if !set_mode {
-            // Stay in pure Hindley-Milner mode so `if n == 0` never
-            // contaminates unannotated container keys with `Int & not 0`.
-            return Ok(None);
-        }
-        let (then_ty_sym, else_ty_sym) = if negated {
-            (
-                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
-                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
-            )
-        } else {
-            (
-                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, false),
-                self.narrow_ty_by_exact_lit(&orig_ty, &lit_ty, true),
-            )
-        };
-        let check_then = !in_inter || !matches!(then_ty_sym, Ty::Never);
-        let check_else = !in_inter || !matches!(else_ty_sym, Ty::Never);
-
-        let mut then_out: Option<Ty> = None;
-        if check_then {
-            let boxed_then = self.box_mono_ty(then_ty_sym);
-            let prev_inp = self
-                .trackers
-                .intersection_arm_ctx
-                .as_mut()
-                .map(|c| c.active_input.replace(boxed_then.clone()));
-            self.scopes.env.insert(sym, Scheme::mono(boxed_then));
-            let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
-            self.scopes.env.insert(sym, orig_scheme.clone());
-            if let (Some(ctx), Some(old)) =
-                (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
+            if self.trackers.intersection_arm_ctx.is_some()
+                && narrowing.then_guards.len() == 1
+                && narrowing.else_guard.is_some()
             {
-                ctx.active_input = old;
-            }
-            then_out = Some(res?);
-        }
-        let mut else_out: Option<Ty> = None;
-        if check_else {
-            let boxed_else = self.box_mono_ty(else_ty_sym);
-            let prev_inp = self
-                .trackers
-                .intersection_arm_ctx
-                .as_mut()
-                .map(|c| c.active_input.replace(boxed_else.clone()));
-            self.scopes.env.insert(sym, Scheme::mono(boxed_else));
-            let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
-            self.scopes.env.insert(sym, orig_scheme);
-            if let (Some(ctx), Some(old)) =
-                (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-            {
-                ctx.active_input = old;
-            }
-            else_out = Some(res?);
-        }
-        let out = match (then_out, else_out) {
-            (Some(t), Some(e)) => {
-                if expected.is_none() {
-                    self.join_effect_types(&t, &e, span)?
-                } else {
-                    t
+                let (g, _) = narrowing.then_guards[0];
+                if !self.scopes.mutable_symbols.contains(&g.sym) {
+                    if let Some(orig_scheme) = self.scopes.env.get(&g.sym).cloned() {
+                        let orig_ty = self.prune_ty(&orig_scheme.ty);
+                        let then_sym = self.narrow_set_by_pred(&orig_ty, g.pred, g.negated);
+                        let else_sym = self.narrow_set_by_pred(&orig_ty, g.pred, !g.negated);
+                        return Ok(Box::new(IfBranchPlan {
+                            kind: IfPlanKind::NarrowedInter {
+                                sym: g.sym,
+                                orig_scheme: Box::new(orig_scheme),
+                                then_ty: (!matches!(then_sym, Ty::Never)).then_some(then_sym),
+                                else_ty: (!matches!(else_sym, Ty::Never)).then_some(else_sym),
+                            },
+                            then_out: None,
+                            else_out: None,
+                        }));
+                    }
                 }
             }
-            (Some(t), None) => t,
-            (None, Some(e)) => e,
-            (None, None) => expected.cloned().unwrap_or(Ty::Never),
-        };
-        Ok(Some(out))
+            return Ok(Box::new(IfBranchPlan {
+                kind: IfPlanKind::PredRegular {
+                    then_guards: narrowing.then_guards,
+                    else_guard: narrowing.else_guard,
+                },
+                then_out: None,
+                else_out: None,
+            }));
+        }
+
+        Ok(Box::new(IfBranchPlan {
+            kind: IfPlanKind::Plain,
+            then_out: None,
+            else_out: None,
+        }))
     }
 
     #[inline(never)]
-    fn infer_if_pred_guard(
+    fn enter_if_branch(
         &mut self,
-        narrowing: GuardNarrowing,
-        then_b: &Spanned<SST>,
-        else_b: &Spanned<SST>,
-        expected: Option<&Ty>,
-        eff: &EffectRow,
-        span: &Span,
-    ) -> Result<Ty, Syntax> {
-        if self.trackers.intersection_arm_ctx.is_some()
-            && narrowing.then_guards.len() == 1
-            && narrowing.else_guard.is_some()
-        {
-            let (g, _) = narrowing.then_guards[0];
-            if !self.scopes.mutable_symbols.contains(&g.sym) {
-                if let Some(orig_scheme) = self.scopes.env.get(&g.sym).cloned() {
-                    let orig_ty = self.prune_ty(&orig_scheme.ty);
-                    let then_sym_ty = self.narrow_set_by_pred(&orig_ty, g.pred, g.negated);
-                    let else_sym_ty = self.narrow_set_by_pred(&orig_ty, g.pred, !g.negated);
-                    let mut then_out: Option<Ty> = None;
-                    if !matches!(then_sym_ty, Ty::Never) {
-                        let boxed_then = self.box_mono_ty(then_sym_ty);
-                        let prev_inp = self
-                            .trackers
-                            .intersection_arm_ctx
-                            .as_mut()
-                            .map(|c| c.active_input.replace(boxed_then.clone()));
-                        self.scopes.env.insert(g.sym, Scheme::mono(boxed_then));
-                        let res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
-                        self.scopes.env.insert(g.sym, orig_scheme.clone());
-                        if let (Some(ctx), Some(old)) =
-                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                        {
-                            ctx.active_input = old;
-                        }
-                        then_out = Some(res?);
-                    }
-                    let mut else_out: Option<Ty> = None;
-                    if !matches!(else_sym_ty, Ty::Never) {
-                        let boxed_else = self.box_mono_ty(else_sym_ty);
-                        let prev_inp = self
-                            .trackers
-                            .intersection_arm_ctx
-                            .as_mut()
-                            .map(|c| c.active_input.replace(boxed_else.clone()));
-                        self.scopes.env.insert(g.sym, Scheme::mono(boxed_else));
-                        let res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
-                        self.scopes.env.insert(g.sym, orig_scheme);
-                        if let (Some(ctx), Some(old)) =
-                            (self.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                        {
-                            ctx.active_input = old;
-                        }
-                        else_out = Some(res?);
-                    }
-                    return match (then_out, else_out) {
-                        (Some(t), Some(e)) => {
-                            if expected.is_none() {
-                                self.join_effect_types(&t, &e, span)
-                            } else {
-                                Ok(t)
+        plan: &mut IfBranchPlan,
+        is_then: bool,
+    ) -> Result<Option<Box<BranchScopeFrame>>, Syntax> {
+        match &mut plan.kind {
+            IfPlanKind::Plain => {
+                let decl_mark = self.push_decl_scope();
+                self.push_effect_scope();
+                Ok(Some(Box::new(BranchScopeFrame {
+                    saved_env: Vec::new(),
+                    prev_inter_input: None,
+                    prev_catchall_span: None,
+                    decl_mark,
+                })))
+            }
+            IfPlanKind::NarrowedInter {
+                sym,
+                orig_scheme,
+                then_ty,
+                else_ty,
+            } => {
+                let slot = if is_then { then_ty.take() } else { else_ty.take() };
+                let Some(narrowed_ty) = slot else {
+                    return Ok(None);
+                };
+                let sym = *sym;
+                let orig = (**orig_scheme).clone();
+                let boxed = self.box_mono_ty(narrowed_ty);
+                let prev_inter_input = self
+                    .trackers
+                    .intersection_arm_ctx
+                    .as_mut()
+                    .map(|c| c.active_input.replace(boxed.clone()));
+                self.scopes.env.insert(sym, Scheme::mono(boxed));
+                let decl_mark = self.push_decl_scope();
+                self.push_effect_scope();
+                Ok(Some(Box::new(BranchScopeFrame {
+                    saved_env: vec![(sym, Some(orig))],
+                    prev_inter_input,
+                    prev_catchall_span: None,
+                    decl_mark,
+                })))
+            }
+            IfPlanKind::PredRegular {
+                then_guards,
+                else_guard,
+            } => {
+                let mut saved_env: Vec<(UniqueSymbol, Option<Scheme>)> = Vec::new();
+                if is_then {
+                    for (g, g_span) in then_guards.iter() {
+                        match self.apply_atomic_guard(*g, g_span) {
+                            Ok(Some((s, prev))) => saved_env.push((s, Some(prev))),
+                            Ok(None) => {}
+                            Err(err) => {
+                                for (s, old) in saved_env.into_iter().rev() {
+                                    if let Some(old) = old {
+                                        self.scopes.env.insert(s, old);
+                                    }
+                                }
+                                return Err(err);
                             }
                         }
-                        (Some(t), None) => Ok(t),
-                        (None, Some(e)) => Ok(e),
-                        (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
-                    };
-                }
-            }
-        }
-
-        let mut saved_then: Vec<(UniqueSymbol, Scheme)> = Vec::new();
-        for (g, g_span) in &narrowing.then_guards {
-            match self.apply_atomic_guard(*g, g_span) {
-                Ok(Some(prev)) => saved_then.push(prev),
-                Ok(None) => {}
-                Err(err) => {
-                    for (sym, old) in saved_then.into_iter().rev() {
-                        self.scopes.env.insert(sym, old);
                     }
-                    return Err(err);
+                } else if let Some((eg, eg_span)) = else_guard.take() {
+                    if let Ok(Some((s, prev))) = self.apply_atomic_guard(eg, &eg_span) {
+                        saved_env.push((s, Some(prev)));
+                    }
                 }
+                let decl_mark = self.push_decl_scope();
+                self.push_effect_scope();
+                Ok(Some(Box::new(BranchScopeFrame {
+                    saved_env,
+                    prev_inter_input: None,
+                    prev_catchall_span: None,
+                    decl_mark,
+                })))
             }
         }
-        let then_res = self.infer_or_check_scoped_branch(then_b, expected, eff, false);
-        for (sym, old) in saved_then.into_iter().rev() {
-            self.scopes.env.insert(sym, old);
-        }
-
-        let mut saved_else: Option<(UniqueSymbol, Scheme)> = None;
-        if let Some((eg, eg_span)) = narrowing.else_guard {
-            if let Ok(Some(prev)) = self.apply_atomic_guard(eg, &eg_span) {
-                saved_else = Some(prev);
-            }
-        }
-        let else_res = self.infer_or_check_scoped_branch(else_b, expected, eff, false);
-        if let Some((sym, old)) = saved_else {
-            self.scopes.env.insert(sym, old);
-        }
-
-        let then_ty = then_res?;
-        let else_ty = else_res?;
-        if expected.is_none() {
-            return self.join_effect_types(&then_ty, &else_ty, span);
-        }
-        Ok(then_ty)
     }
 
     #[inline(never)]
-    fn infer_if_plain(
+    #[allow(clippy::too_many_arguments, clippy::boxed_local)]
+    fn exit_if_branch(
         &mut self,
-        then_b: &Spanned<SST>,
-        else_b: &Spanned<SST>,
+        plan: &mut IfBranchPlan,
+        is_then: bool,
+        frame: Box<BranchScopeFrame>,
+        res: Result<Option<Ty>, Syntax>,
         expected: Option<&Ty>,
         eff: &EffectRow,
         span: &Span,
-    ) -> Result<Ty, Syntax> {
-        if let Some(exp) = expected {
-            self.with_decl_scope_and_effects_unit(exp, eff, &then_b.span, |u| {
-                u.check_expr(then_b, exp, eff)
-            })?;
-            self.with_decl_scope_and_effects_unit(exp, eff, &else_b.span, |u| {
-                u.check_expr(else_b, exp, eff)
-            })?;
-            Ok(exp.clone())
+    ) -> Result<(), Syntax> {
+        let out = self.exit_branch_scope(*frame, res, expected, eff, span)?;
+        if is_then {
+            plan.then_out = Some(out);
         } else {
-            let then_ty = self.with_decl_scope_and_effects_ty(eff, &then_b.span, |u| {
-                u.infer(then_b, eff)
-            })?;
-            let else_ty = self.with_decl_scope_and_effects_ty(eff, &else_b.span, |u| {
-                u.infer(else_b, eff)
-            })?;
-            self.join_effect_types(&then_ty, &else_ty, span).map_err(|err| {
-                let t_res = self.resolve_ty(&then_ty);
-                let e_res = self.resolve_ty(&else_ty);
-                if t_res != e_res && !matches!(t_res, Ty::Var(_)) && !matches!(e_res, Ty::Var(_)) {
-                    err.with_hint(format!(
-                        "`if` branches must agree on one type (`{}` vs `{}`); annotate with `{} | {}` to opt into a union",
-                        t_res, e_res, t_res, e_res
-                    ))
+            plan.else_out = Some(out);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::boxed_local)]
+    fn finish_if_hybrid(
+        &mut self,
+        plan: Box<IfBranchPlan>,
+        expected: Option<&Ty>,
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        let is_plain = matches!(plan.kind, IfPlanKind::Plain);
+        match (plan.then_out, plan.else_out) {
+            (Some(t_opt), Some(e_opt)) => {
+                if let Some(exp) = expected {
+                    Ok(exp.clone())
                 } else {
-                    err
+                    let t = t_opt.unwrap_or(Ty::Unit);
+                    let e = e_opt.unwrap_or(Ty::Unit);
+                    let joined = self.join_effect_types(&t, &e, span);
+                    if is_plain {
+                        joined.map_err(|err| {
+                            let t_res = self.resolve_ty(&t);
+                            let e_res = self.resolve_ty(&e);
+                            if t_res != e_res
+                                && !matches!(t_res, Ty::Var(_))
+                                && !matches!(e_res, Ty::Var(_))
+                            {
+                                err.with_hint(format!(
+                                    "`if` branches must agree on one type (`{}` vs `{}`); annotate with `{} | {}` to opt into a union",
+                                    t_res, e_res, t_res, e_res
+                                ))
+                            } else {
+                                err
+                            }
+                        })
+                    } else {
+                        joined
+                    }
                 }
-            })
+            }
+            (Some(t_opt), None) => Ok(expected
+                .cloned()
+                .unwrap_or_else(|| t_opt.unwrap_or(Ty::Unit))),
+            (None, Some(e_opt)) => Ok(expected
+                .cloned()
+                .unwrap_or_else(|| e_opt.unwrap_or(Ty::Unit))),
+            (None, None) => Ok(expected.cloned().unwrap_or(Ty::Never)),
         }
     }
 
@@ -495,6 +725,7 @@ impl Unifier {
     /// Hybrid B mode, verifying arm narrowing and delegating Castagna structural
     /// subtraction, dead-arm redundancy, and exhaustiveness directly to the
     /// unified Maranget pattern-matrix engine in [`exhaust`].
+    #[inline(never)]
     pub(in crate::compiler::unify) fn infer_union_match_hybrid(
         &mut self,
         scrut_members: Vec<Ty>,
@@ -503,305 +734,339 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        // Keep union members DAG-preserved via shallow union expansion instead of
-        // eagerly flattening boxed `Ty::Var` subtrees through `resolve_ty`.
-        let mut initial_members: Vec<Ty> = Vec::with_capacity(scrut_members.len());
-        let mut init_visited: HashSet<TyVarId> = HashSet::new();
-        for m in &scrut_members {
-            self.push_shallow_union_members(&mut initial_members, m, 0, &mut init_visited, span)?;
-        }
-        let mut remaining = initial_members.clone();
-        let mut result_ty: Option<Ty> = expected.cloned();
-
-        let mut guard_kinds: Vec<LocalGuardKind> = Vec::with_capacity(arms.len());
-        let mut covered_arm_indices: Vec<usize> = Vec::new();
-
+        let mut st = self.init_union_match_state(&scrut_members, arms.len(), expected, span)?;
         for (arm_idx, arm) in arms.iter().enumerate() {
-            // Expand any top-level `Ty::Var` that linked to a `Ty::Union` during
-            // an earlier arm while keeping non-union compound `Ty::Var`s boxed.
-            let mut expanded_rem: Vec<Ty> = Vec::with_capacity(remaining.len());
-            let mut arm_visited: HashSet<TyVarId> = HashSet::new();
-            for m in &remaining {
-                self.push_shallow_union_members(
-                    &mut expanded_rem,
-                    m,
-                    0,
-                    &mut arm_visited,
-                    &arm.pattern.span,
-                )?;
-            }
-            remaining = expanded_rem;
-            if remaining.is_empty() {
-                return Err(Syntax::error(
-                    "Unreachable match arm: all union members have already been covered",
-                    &arm.pattern.span,
-                ));
-            }
-            let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-            let mut rem_cost = 1usize;
-            for m in &remaining {
-                rem_cost = rem_cost.saturating_add(crate::common::ty_node_count_capped(
-                    m,
-                    step_rem.saturating_add(1).saturating_sub(rem_cost),
-                ));
-                if rem_cost > step_rem {
-                    break;
-                }
-            }
-            self.limits.unify_steps = self.limits.unify_steps.saturating_add(rem_cost);
-            if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                    &arm.pattern.span,
-                ));
-            }
+            let exec = self.enter_union_match_arm(&mut st, arm, eff)?;
+            let res = match expected {
+                Some(exp) => match self.check_expr(&arm.body, exp, eff) {
+                    Ok(()) => Ok(None),
+                    Err(e) => Err(e),
+                },
+                None => self.infer(&arm.body, eff).map(Some),
+            };
+            self.exit_union_match_arm(
+                &mut st, arm_idx, arm, exec, res, arms, expected, eff, span,
+            )?;
+        }
+        self.finish_union_match(st, arms, span)
+    }
 
-            // Case 1: Type-predicate guarded binder
-            //   `| s if is-string s -> ...`
-            //   `| x if not (is-string x) -> ...`
-            //   `| s if and (is-string s) (str-len s > 0) -> ...`
-            if let (Pattern::Symbol(sym), Some(guard)) = (&arm.pattern.item, &arm.guard) {
-                if let Some(narrowing) = self.extract_guard_narrowing(guard) {
-                    let matching_guards: Vec<(AtomicGuard, Span)> = narrowing
-                        .then_guards
-                        .iter()
-                        .filter(|(g, _)| g.sym == *sym)
-                        .cloned()
-                        .collect();
-                    if !matching_guards.is_empty() {
-                        let is_pure_type_guard = narrowing.else_guard.is_some();
-                        let mut cur_matched = remaining.clone();
-                        let mut def_covered = remaining.clone();
-                        for (g, g_span) in &matching_guards {
-                            let (m, r) = self.partition_union_by_pred(&cur_matched, g.pred);
-                            let chosen = if g.negated { r } else { m };
-                            if chosen.is_empty() {
-                                return Err(Syntax::error(
-                                    "Unreachable match arm: no remaining union member matches this type guard",
-                                    g_span,
-                                ));
-                            }
-                            cur_matched = chosen;
-                            def_covered.retain(|mem| {
-                                let (may_match, may_fail) = self.ty_pred_outcome(mem, g.pred);
-                                if g.negated {
-                                    !may_match && may_fail
-                                } else {
-                                    may_match && !may_fail
-                                }
-                            });
-                        }
-                        if cur_matched.is_empty() {
+    #[inline(never)]
+    fn init_union_match_state(
+        &mut self,
+        scrut_members: &[Ty],
+        arm_count: usize,
+        expected: Option<&Ty>,
+        span: &Span,
+    ) -> Result<Box<UnionMatchState>, Syntax> {
+        let initial_members = self.expand_union_members_shallow(scrut_members, span)?;
+        let remaining = initial_members.clone();
+        Ok(Box::new(UnionMatchState {
+            initial_members,
+            remaining,
+            result_ty: expected.cloned(),
+            guard_kinds: Vec::with_capacity(arm_count),
+            covered_arm_indices: Vec::new(),
+        }))
+    }
+
+    #[inline(never)]
+    fn enter_union_match_arm(
+        &mut self,
+        st: &mut UnionMatchState,
+        arm: &MatchArm<Spanned<SST>, UniqueSymbol>,
+        eff: &EffectRow,
+    ) -> Result<Box<UnionArmExec>, Syntax> {
+        st.remaining = self.expand_and_meter_union_remaining(&st.remaining, &arm.pattern.span)?;
+
+        // Case 1: Type-predicate guarded binder.
+        if let (Pattern::Symbol(sym), Some(guard)) = (&arm.pattern.item, &arm.guard) {
+            if let Some(narrowing) = self.extract_guard_narrowing(guard) {
+                let matching_guards: Vec<(AtomicGuard, Span)> = narrowing
+                    .then_guards
+                    .iter()
+                    .filter(|(g, _)| g.sym == *sym)
+                    .cloned()
+                    .collect();
+                if !matching_guards.is_empty() {
+                    let is_pure_type_guard = narrowing.else_guard.is_some();
+                    let mut cur_matched = st.remaining.clone();
+                    let mut def_covered = st.remaining.clone();
+                    for (g, g_span) in &matching_guards {
+                        let (m, r) = self.partition_union_by_pred(&cur_matched, g.pred);
+                        let chosen = if g.negated { r } else { m };
+                        if chosen.is_empty() {
                             return Err(Syntax::error(
-                                "Unreachable match arm: no remaining union member satisfies this type guard",
-                                &guard.span,
+                                "Unreachable match arm: no remaining union member matches this type guard",
+                                g_span,
                             ));
                         }
-
-                        // Typecheck the guard with `sym` bound to `remaining` so
-                        // `and (is-string s) (str-len s > 0)` narrows naturally inside
-                        // `infer_if_hybrid`, then bind `sym` to `cur_matched` for the body.
-                        let orig_for_guard = self.box_mono_ty(Ty::union(remaining.clone()));
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(orig_for_guard));
-                        let body_res = self.with_decl_scope_and_effects_ty(
-                            eff,
-                            &arm.body.span,
-                            |u| {
-                                let g_ty = u.infer(guard, eff)?;
-                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                                let boxed_matched = u.box_mono_ty(Ty::union(cur_matched.clone()));
-                                u.scopes
-                                    .env
-                                    .insert(*sym, Scheme::mono(boxed_matched));
-                                u.infer_or_check_scoped_branch(&arm.body, expected, eff, false)
-                            },
-                        );
-                        match prev {
-                            Some(old) => {
-                                self.scopes.env.insert(*sym, old);
+                        cur_matched = chosen;
+                        def_covered.retain(|mem| {
+                            let (may_match, may_fail) = self.ty_pred_outcome(mem, g.pred);
+                            if g.negated {
+                                !may_match && may_fail
+                            } else {
+                                may_match && !may_fail
                             }
-                            None => {
-                                self.scopes.env.remove(sym);
-                            }
-                        }
-                        let body_ty = body_res?;
-                        if expected.is_none() {
-                            result_ty = Some(match result_ty.take() {
-                                Some(prev) => {
-                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                }
-                                None => body_ty,
-                            });
-                        }
-                        if is_pure_type_guard && !def_covered.is_empty() {
-                            guard_kinds.push(LocalGuardKind::PureTypeGuard(def_covered));
-                            covered_arm_indices.push(arm_idx);
-                            remaining = self.recompute_remaining_union(
-                                &initial_members,
-                                arms,
-                                &guard_kinds,
-                                &covered_arm_indices,
-                                span,
-                            )?;
-                        } else {
-                            guard_kinds.push(LocalGuardKind::PartialTypeGuard(cur_matched));
-                        }
-                        continue;
+                        });
                     }
+                    if cur_matched.is_empty() {
+                        return Err(Syntax::error(
+                            "Unreachable match arm: no remaining union member satisfies this type guard",
+                            &guard.span,
+                        ));
+                    }
+                    let orig_for_guard = self.box_mono_ty(Ty::union(st.remaining.clone()));
+                    let boxed_matched = self.box_mono_ty(Ty::union(cur_matched.clone()));
+                    let scope = self.enter_guarded_scope(
+                        *sym,
+                        orig_for_guard,
+                        boxed_matched,
+                        guard,
+                        eff,
+                        false,
+                    )?;
+                    return Ok(Box::new(UnionArmExec {
+                        scope,
+                        post: UnionArmPost::TypeGuard {
+                            is_pure_type_guard,
+                            def_covered,
+                            cur_matched,
+                        },
+                    }));
                 }
-            }
-
-            // Case 2: Unconditional catch-all (`_` or bare symbol `x` without guard)
-            if arm.guard.is_none() {
-                match &arm.pattern.item {
-                    Pattern::Wildcard => {
-                        let body_ty =
-                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, false)?;
-                        if expected.is_none() {
-                            result_ty = Some(match result_ty.take() {
-                                Some(prev) => {
-                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                }
-                                None => body_ty,
-                            });
-                        }
-                        guard_kinds.push(LocalGuardKind::Normal);
-                        covered_arm_indices.push(arm_idx);
-                        remaining.clear();
-                        continue;
-                    }
-                    Pattern::Symbol(sym) => {
-                        let cur_ty = self.box_mono_ty(Ty::union(remaining.clone()));
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(cur_ty));
-                        let body_res =
-                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, false);
-                        match prev {
-                            Some(old) => {
-                                self.scopes.env.insert(*sym, old);
-                            }
-                            None => {
-                                self.scopes.env.remove(sym);
-                            }
-                        }
-                        let body_ty = body_res?;
-                        if expected.is_none() {
-                            result_ty = Some(match result_ty.take() {
-                                Some(prev) => {
-                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                }
-                                None => body_ty,
-                            });
-                        }
-                        guard_kinds.push(LocalGuardKind::Normal);
-                        covered_arm_indices.push(arm_idx);
-                        remaining.clear();
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-
-            // Case 3: Concrete literal or structural pattern matching member(s) of `remaining`.
-            self.check_untagged_record_union_overlap_for_pat(
-                &arm.pattern.item,
-                &remaining,
-                &arm.pattern.span,
-            )?;
-            let matched_members = self.filter_union_for_pattern(&remaining, &arm.pattern.item);
-            let matched_opaque_named: Option<Vec<Ty>> = matched_members.as_ref().and_then(|ms| {
-                if !ms.is_empty()
-                    && matches!(arm.pattern.item, Pattern::Record { name: Some(_), .. })
-                    && ms.iter().all(|m| matches!(self.prune_ty(m), Ty::Named(_, _)))
-                {
-                    Some(ms.clone())
-                } else {
-                    None
-                }
-            });
-            let target_ty = if let Some(matched) = matched_members {
-                if matched.is_empty() {
-                    return Err(Syntax::error(
-                        "Pattern does not match any remaining member of union type",
-                        &arm.pattern.span,
-                    ));
-                }
-                self.synthesize_pattern_target_ty(&matched, &arm.pattern.item)
-            } else {
-                Ty::union(remaining.clone())
-            };
-
-            let mut bound = Vec::new();
-            self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
-            let mut saved = Vec::with_capacity(bound.len());
-            for (sym, ty) in bound {
-                let boxed = self.box_mono_ty(ty);
-                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
-            }
-            let arm_res = self.with_decl_scope_and_effects_ty(
-                eff,
-                &arm.body.span,
-                |u| -> Result<Ty, Syntax> {
-                    if let Some(guard) = &arm.guard {
-                        let g_ty = u.infer(guard, eff)?;
-                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                    }
-                    match expected {
-                        Some(exp) => {
-                            u.check_expr(&arm.body, exp, eff)?;
-                            Ok(exp.clone())
-                        }
-                        None => u.infer(&arm.body, eff),
-                    }
-                },
-            );
-            for (sym, prev) in saved {
-                match prev {
-                    Some(old) => {
-                        self.scopes.env.insert(sym, old);
-                    }
-                    None => {
-                        self.scopes.env.remove(&sym);
-                    }
-                }
-            }
-            let body_ty = arm_res?;
-            if expected.is_none() {
-                result_ty = Some(match result_ty.take() {
-                    Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
-                    None => body_ty,
-                });
-            }
-
-            let arm_kind = if let Some(opaque_ms) = matched_opaque_named {
-                let irrefutable = arm.guard.is_none()
-                    && opaque_ms
-                        .iter()
-                        .all(|m| self.is_irrefutable_for_ty(&arm.pattern.item, m));
-                if irrefutable {
-                    LocalGuardKind::PureTypeGuard(opaque_ms)
-                } else {
-                    LocalGuardKind::Normal
-                }
-            } else {
-                LocalGuardKind::Normal
-            };
-            let contributes = matches!(arm_kind, LocalGuardKind::PureTypeGuard(_))
-                || (matches!(arm_kind, LocalGuardKind::Normal) && arm.guard.is_none());
-            guard_kinds.push(arm_kind);
-            if contributes {
-                covered_arm_indices.push(arm_idx);
-                remaining = self.recompute_remaining_union(
-                    &initial_members,
-                    arms,
-                    &guard_kinds,
-                    &covered_arm_indices,
-                    span,
-                )?;
             }
         }
 
-        // Run unified Maranget redundancy and exhaustiveness verification over
-        // the pattern-guided pruned union scrutinee and recorded arm guard kinds.
+        // Case 2: Unconditional catch-all (`_` or bare symbol `x`).
+        if arm.guard.is_none()
+            && matches!(&arm.pattern.item, Pattern::Wildcard | Pattern::Symbol(_))
+        {
+            let saved_env = match &arm.pattern.item {
+                Pattern::Wildcard => Vec::new(),
+                Pattern::Symbol(sym) => {
+                    let cur_ty = self.box_mono_ty(Ty::union(st.remaining.clone()));
+                    vec![(*sym, self.scopes.env.insert(*sym, Scheme::mono(cur_ty)))]
+                }
+                _ => unreachable!(),
+            };
+            let decl_mark = self.push_decl_scope();
+            self.push_effect_scope();
+            return Ok(Box::new(UnionArmExec {
+                scope: BranchScopeFrame {
+                    saved_env,
+                    prev_inter_input: None,
+                    prev_catchall_span: None,
+                    decl_mark,
+                },
+                post: UnionArmPost::Catchall,
+            }));
+        }
+
+        // Case 3: Concrete literal or structural pattern.
+        self.check_untagged_record_union_overlap_for_pat(
+            &arm.pattern.item,
+            &st.remaining,
+            &arm.pattern.span,
+        )?;
+        let matched_members = self.filter_union_for_pattern(&st.remaining, &arm.pattern.item);
+        let matched_opaque_named: Option<Vec<Ty>> = matched_members.as_ref().and_then(|ms| {
+            if !ms.is_empty()
+                && matches!(arm.pattern.item, Pattern::Record { name: Some(_), .. })
+                && ms.iter().all(|m| matches!(self.prune_ty(m), Ty::Named(_, _)))
+            {
+                Some(ms.clone())
+            } else {
+                None
+            }
+        });
+        let target_ty = if let Some(matched) = matched_members {
+            if matched.is_empty() {
+                return Err(Syntax::error(
+                    "Pattern does not match any remaining member of union type",
+                    &arm.pattern.span,
+                ));
+            }
+            self.synthesize_pattern_target_ty(&matched, &arm.pattern.item)
+        } else {
+            Ty::union(st.remaining.clone())
+        };
+
+        let mut bound = Vec::new();
+        self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
+        let scope = self.enter_bound_scope(bound, None, arm.guard.as_ref(), eff)?;
+        Ok(Box::new(UnionArmExec {
+            scope,
+            post: UnionArmPost::Structural {
+                matched_opaque_named,
+            },
+        }))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exit_union_match_arm(
+        &mut self,
+        st: &mut UnionMatchState,
+        arm_idx: usize,
+        arm: &MatchArm<Spanned<SST>, UniqueSymbol>,
+        exec: Box<UnionArmExec>,
+        res: Result<Option<Ty>, Syntax>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let UnionArmExec { scope, post } = *exec;
+        let body_ty = self.exit_branch_scope(scope, res, expected, eff, &arm.body.span)?;
+        match post {
+            UnionArmPost::TypeGuard {
+                is_pure_type_guard,
+                def_covered,
+                cur_matched,
+            } => {
+                if is_pure_type_guard && !def_covered.is_empty() {
+                    st.guard_kinds.push(LocalGuardKind::PureTypeGuard(def_covered));
+                    st.covered_arm_indices.push(arm_idx);
+                    st.remaining = self.recompute_remaining_union(
+                        &st.initial_members,
+                        arms,
+                        &st.guard_kinds,
+                        &st.covered_arm_indices,
+                        span,
+                    )?;
+                } else {
+                    st.guard_kinds.push(LocalGuardKind::PartialTypeGuard(cur_matched));
+                }
+            }
+            UnionArmPost::Catchall => {
+                st.guard_kinds.push(LocalGuardKind::Normal);
+                st.covered_arm_indices.push(arm_idx);
+                st.remaining.clear();
+            }
+            UnionArmPost::Structural {
+                matched_opaque_named,
+            } => {
+                let arm_kind = if let Some(opaque_ms) = matched_opaque_named {
+                    let irrefutable = arm.guard.is_none()
+                        && opaque_ms
+                            .iter()
+                            .all(|m| self.is_irrefutable_for_ty(&arm.pattern.item, m));
+                    if irrefutable {
+                        LocalGuardKind::PureTypeGuard(opaque_ms)
+                    } else {
+                        LocalGuardKind::Normal
+                    }
+                } else {
+                    LocalGuardKind::Normal
+                };
+                let contributes = matches!(arm_kind, LocalGuardKind::PureTypeGuard(_))
+                    || (matches!(arm_kind, LocalGuardKind::Normal) && arm.guard.is_none());
+                st.guard_kinds.push(arm_kind);
+                if contributes {
+                    st.covered_arm_indices.push(arm_idx);
+                    st.remaining = self.recompute_remaining_union(
+                        &st.initial_members,
+                        arms,
+                        &st.guard_kinds,
+                        &st.covered_arm_indices,
+                        span,
+                    )?;
+                }
+            }
+        }
+        if let Some(bt) = body_ty {
+            self.merge_match_arm_result(&mut st.result_ty, bt, expected, &arm.body.span)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::boxed_local)]
+    fn finish_union_match(
+        &mut self,
+        st: Box<UnionMatchState>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        span: &Span,
+    ) -> Result<Ty, Syntax> {
+        self.finish_union_match_exhaust(&st.initial_members, arms, &st.guard_kinds, span)?;
+        Ok(st.result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+    }
+
+    #[inline(never)]
+    fn merge_match_arm_result(
+        &mut self,
+        result_ty: &mut Option<Ty>,
+        body_ty: Ty,
+        expected: Option<&Ty>,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if expected.is_none() {
+            *result_ty = Some(match result_ty.take() {
+                Some(prev) => self.join_effect_types(&prev, &body_ty, span)?,
+                None => body_ty,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn expand_union_members_shallow(
+        &mut self,
+        members: &[Ty],
+        span: &Span,
+    ) -> Result<Vec<Ty>, Syntax> {
+        let mut out: Vec<Ty> = Vec::with_capacity(members.len());
+        let mut visited: HashSet<TyVarId> = HashSet::new();
+        for m in members {
+            self.push_shallow_union_members(&mut out, m, 0, &mut visited, span)?;
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn expand_and_meter_union_remaining(
+        &mut self,
+        remaining: &[Ty],
+        span: &Span,
+    ) -> Result<Vec<Ty>, Syntax> {
+        let expanded = self.expand_union_members_shallow(remaining, span)?;
+        if expanded.is_empty() {
+            return Err(Syntax::error(
+                "Unreachable match arm: all union members have already been covered",
+                span,
+            ));
+        }
+        let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let mut rem_cost = 1usize;
+        for m in &expanded {
+            rem_cost = rem_cost.saturating_add(crate::common::ty_node_count_capped(
+                m,
+                step_rem.saturating_add(1).saturating_sub(rem_cost),
+            ));
+            if rem_cost > step_rem {
+                break;
+            }
+        }
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(rem_cost);
+        if self.limits.unify_steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                span,
+            ));
+        }
+        Ok(expanded)
+    }
+
+    #[inline(never)]
+    fn finish_union_match_exhaust(
+        &mut self,
+        initial_members: &[Ty],
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        guard_kinds: &[LocalGuardKind],
+        span: &Span,
+    ) -> Result<(), Syntax> {
         let normal_pats: Vec<&Pattern<UniqueSymbol>> = arms
             .iter()
             .zip(guard_kinds.iter())
@@ -809,17 +1074,13 @@ impl Unifier {
                 matches!(kind, LocalGuardKind::Normal).then_some(&arm.pattern.item)
             })
             .collect();
-        let mut effective_members: Vec<Ty> = Vec::with_capacity(initial_members.len());
-        let mut eff_visited: HashSet<TyVarId> = HashSet::new();
-        for m in &initial_members {
-            self.push_shallow_union_members(&mut effective_members, m, 0, &mut eff_visited, span)?;
-        }
+        let effective_members = self.expand_union_members_shallow(initial_members, span)?;
         let mut pruned_members: Vec<Ty> = Vec::with_capacity(effective_members.len());
         for m in &effective_members {
             pruned_members.push(self.prune_ty_for_exhaust_patterns(m, &normal_pats, span)?);
         }
         let mut exhaust_guard_kinds: Vec<ArmGuardKind> = Vec::with_capacity(guard_kinds.len());
-        for k in &guard_kinds {
+        for k in guard_kinds {
             exhaust_guard_kinds.push(self.materialize_guard_kind(
                 k,
                 &effective_members,
@@ -847,8 +1108,7 @@ impl Unifier {
                 span,
             ));
         }
-
-        Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+        Ok(())
     }
 
     /// Expands only top-level `Ty::Var` links that resolved to `Ty::Union` or
@@ -3959,6 +4219,7 @@ impl Unifier {
     /// within an active intersection arm, narrows scrutinee slices via exact
     /// set subtraction (`A \ B`), and emits pinpointed non-exhaustiveness /
     /// arm-failure diagnostics naming the exact uncovered slice.
+    #[inline(never)]
     pub(in crate::compiler::unify) fn infer_set_match_hybrid(
         &mut self,
         scrut_ty: Ty,
@@ -3967,507 +4228,368 @@ impl Unifier {
         eff: &EffectRow,
         span: &Span,
     ) -> Result<Ty, Syntax> {
-        // Prune only the top-level link chain so boxed `Ty::Var` DAG nodes
-        // inside compound scrutinees stay shared instead of flattening through
-        // lossy `resolve_ty`.
-        let mut remaining = self.prune_ty(&scrut_ty);
-        let mut result_ty: Option<Ty> = expected.cloned();
-        let in_inter = self.trackers.intersection_arm_ctx.is_some();
-        let mut inter_inferred_outputs: Vec<Ty> = Vec::new();
-        let mut covered_structural: Vec<usize> = Vec::new();
-
+        let mut st = self.init_set_match_state(scrut_ty, expected);
         for (arm_idx, arm) in arms.iter().enumerate() {
-            if matches!(remaining, Ty::Never) {
-                if in_inter {
-                    continue;
+            let Some(exec) = self.enter_set_match_arm(&mut st, arm, eff)? else {
+                continue;
+            };
+            let res = match expected {
+                Some(exp) => match self.check_expr(&arm.body, exp, eff) {
+                    Ok(()) => Ok(None),
+                    Err(e) => Err(e),
+                },
+                None if st.in_inter => self.refine_expr_ty_shallow(&arm.body, eff).map(Some),
+                None => self.infer(&arm.body, eff).map(Some),
+            };
+            self.exit_set_match_arm(
+                &mut st, arm_idx, arm, exec, res, arms, expected, eff, span,
+            )?;
+        }
+        self.finish_set_match(st, span)
+    }
+
+    #[inline(never)]
+    fn init_set_match_state(&self, scrut_ty: Ty, expected: Option<&Ty>) -> Box<SetMatchState> {
+        Box::new(SetMatchState {
+            remaining: self.prune_ty(&scrut_ty),
+            result_ty: expected.cloned(),
+            inter_inferred_outputs: Vec::new(),
+            covered_structural: Vec::new(),
+            in_inter: self.trackers.intersection_arm_ctx.is_some(),
+        })
+    }
+
+    #[inline(never)]
+    fn meter_set_match_remaining(&mut self, remaining: &Ty, span: &Span) -> Result<(), Syntax> {
+        let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let rem_cost = crate::common::ty_node_count_capped(
+            remaining,
+            step_rem.saturating_add(1),
+        )
+        .max(1);
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(rem_cost);
+        if self.limits.unify_steps > MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn record_set_match_output(
+        &mut self,
+        result_ty: &mut Option<Ty>,
+        inter_inferred_outputs: &mut Vec<Ty>,
+        body_ty: Ty,
+        expected: Option<&Ty>,
+        in_inter: bool,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if expected.is_none() {
+            if in_inter {
+                inter_inferred_outputs.push(body_ty);
+            } else {
+                *result_ty = Some(match result_ty.take() {
+                    Some(prev) => self.join_effect_types(&prev, &body_ty, span)?,
+                    None => body_ty,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepares and enters one arm of `infer_set_match_hybrid`, returning
+    /// `Ok(None)` when the arm is skipped as unreachable inside an active
+    /// intersection arm (`R22-A-C1`).
+    #[inline(never)]
+    fn enter_set_match_arm(
+        &mut self,
+        st: &mut SetMatchState,
+        arm: &MatchArm<Spanned<SST>, UniqueSymbol>,
+        eff: &EffectRow,
+    ) -> Result<Option<Box<SetArmExec>>, Syntax> {
+        if matches!(st.remaining, Ty::Never) {
+            if st.in_inter {
+                return Ok(None);
+            }
+            return Err(Syntax::error(
+                "Unreachable match arm: all input values have already been covered",
+                &arm.pattern.span,
+            ));
+        }
+        self.meter_set_match_remaining(&st.remaining, &arm.pattern.span)?;
+
+        // Case 1 & 2: Type-predicate or singleton equality guarded binder.
+        if let (Pattern::Symbol(sym), Some(guard)) = (&arm.pattern.item, &arm.guard) {
+            if let Some(narrowing) = self.extract_guard_narrowing(guard) {
+                let matching_guards: Vec<(AtomicGuard, Span)> = narrowing
+                    .then_guards
+                    .iter()
+                    .filter(|(g, _)| g.sym == *sym)
+                    .cloned()
+                    .collect();
+                if !matching_guards.is_empty() {
+                    let mut matched = st.remaining.clone();
+                    for (g, _) in &matching_guards {
+                        matched = self.narrow_set_by_pred(&matched, g.pred, g.negated);
+                    }
+                    if matches!(matched, Ty::Never) {
+                        if st.in_inter {
+                            return Ok(None);
+                        }
+                        return Err(Syntax::error(
+                            "Unreachable match arm: no remaining value matches this type guard",
+                            &guard.span,
+                        ));
+                    }
+                    let boxed_rem = self.box_mono_ty(st.remaining.clone());
+                    let boxed_matched = self.box_mono_ty(matched);
+                    let scope = self.enter_guarded_scope(
+                        *sym,
+                        boxed_rem,
+                        boxed_matched,
+                        guard,
+                        eff,
+                        true,
+                    )?;
+                    let post = match narrowing.else_guard {
+                        Some((eg, _)) if eg.sym == *sym => SetArmPost::PredElse(eg),
+                        _ => SetArmPost::None,
+                    };
+                    return Ok(Some(Box::new(SetArmExec { scope, post })));
+                }
+            }
+            if let Some((g_sym, lit_ty, negated)) = self.extract_eq_literal_guard(guard) {
+                if g_sym == *sym {
+                    let matched = self.narrow_ty_by_exact_lit(&st.remaining, &lit_ty, negated);
+                    if matches!(matched, Ty::Never) {
+                        if st.in_inter {
+                            return Ok(None);
+                        }
+                        return Err(Syntax::error(
+                            "Unreachable match arm: no remaining value satisfies this guard",
+                            &guard.span,
+                        ));
+                    }
+                    let boxed_rem = self.box_mono_ty(st.remaining.clone());
+                    let boxed_matched = self.box_mono_ty(matched);
+                    let scope = self.enter_guarded_scope(
+                        *sym,
+                        boxed_rem,
+                        boxed_matched,
+                        guard,
+                        eff,
+                        true,
+                    )?;
+                    return Ok(Some(Box::new(SetArmExec {
+                        scope,
+                        post: SetArmPost::EqLit(lit_ty, !negated),
+                    })));
+                }
+            }
+        }
+
+        // Case 3: Unconditional catch-all (`_` or bare symbol `x`).
+        if arm.guard.is_none()
+            && matches!(&arm.pattern.item, Pattern::Wildcard | Pattern::Symbol(_))
+        {
+            let boxed_rem = self.box_mono_ty(st.remaining.clone());
+            let saved_env = match &arm.pattern.item {
+                Pattern::Wildcard => Vec::new(),
+                Pattern::Symbol(sym) => {
+                    vec![(*sym, self.scopes.env.insert(*sym, Scheme::mono(boxed_rem.clone())))]
+                }
+                _ => unreachable!(),
+            };
+            let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
+                (
+                    c.active_input.replace(boxed_rem),
+                    c.catchall_pat_span.replace(arm.pattern.span.clone()),
+                )
+            });
+            let (prev_inter_input, prev_catchall_span) = match prev_state {
+                Some((inp, pat_sp)) => (Some(inp), Some(pat_sp)),
+                None => (None, None),
+            };
+            let decl_mark = self.push_decl_scope();
+            self.push_effect_scope();
+            return Ok(Some(Box::new(SetArmExec {
+                scope: BranchScopeFrame {
+                    saved_env,
+                    prev_inter_input,
+                    prev_catchall_span,
+                    decl_mark,
+                },
+                post: SetArmPost::Catchall,
+            })));
+        }
+
+        // Case 4: Exact singleton / unit literal pattern.
+        if let Some(pat_ty) = pattern_exact_ty(&arm.pattern.item) {
+            let matched = self.narrow_ty_by_exact_lit(&st.remaining, &pat_ty, false);
+            if matches!(matched, Ty::Never) {
+                if st.in_inter {
+                    return Ok(None);
                 }
                 return Err(Syntax::error(
-                    "Unreachable match arm: all input values have already been covered",
+                    &format!(
+                        "Pattern `{}` cannot match any remaining value of type `{}`",
+                        pat_ty,
+                        self.resolve_ty(&st.remaining)
+                    ),
                     &arm.pattern.span,
                 ));
             }
-            let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-            let rem_cost = crate::common::ty_node_count_capped(
-                &remaining,
-                step_rem.saturating_add(1),
-            )
-            .max(1);
-            self.limits.unify_steps = self.limits.unify_steps.saturating_add(rem_cost);
-            if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                    &arm.pattern.span,
-                ));
-            }
+            let mut bound = Vec::new();
+            self.bind_pattern(&arm.pattern, &matched, &mut bound, true)?;
+            let boxed_matched = self.box_mono_ty(matched);
+            let scope = self.enter_bound_scope(
+                bound,
+                Some(boxed_matched),
+                arm.guard.as_ref(),
+                eff,
+            )?;
+            let post = if arm.guard.is_none() {
+                SetArmPost::ExactLit(pat_ty)
+            } else {
+                SetArmPost::None
+            };
+            return Ok(Some(Box::new(SetArmExec { scope, post })));
+        }
 
-            // Case 1: Type-predicate guarded binder (`| x if is-* x`, `| x if not (is-* x)`).
-            if let (Pattern::Symbol(sym), Some(guard)) = (&arm.pattern.item, &arm.guard) {
-                if let Some(narrowing) = self.extract_guard_narrowing(guard) {
-                    let matching_guards: Vec<(AtomicGuard, Span)> = narrowing
-                        .then_guards
-                        .iter()
-                        .filter(|(g, _)| g.sym == *sym)
-                        .cloned()
-                        .collect();
-                    if !matching_guards.is_empty() {
-                        let mut matched = remaining.clone();
-                        for (g, _) in &matching_guards {
-                            matched = self.narrow_set_by_pred(&matched, g.pred, g.negated);
-                        }
-                        if matches!(matched, Ty::Never) {
-                            if in_inter {
-                                continue;
-                            }
-                            return Err(Syntax::error(
-                                "Unreachable match arm: no remaining value matches this type guard",
-                                &guard.span,
-                            ));
-                        }
-                        let boxed_rem = self.box_mono_ty(remaining.clone());
-                        let boxed_matched = self.box_mono_ty(matched);
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(boxed_rem));
-                        let body_res = self.with_decl_scope_and_effects_ty(
-                            eff,
-                            &arm.body.span,
-                            |u| {
-                                let g_ty = u.infer(guard, eff)?;
-                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                                let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                                    c.active_input.replace(boxed_matched.clone())
-                                });
-                                u.scopes.env.insert(*sym, Scheme::mono(boxed_matched));
-                                let res =
-                                    u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
-                                if let (Some(ctx), Some(old)) =
-                                    (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                                {
-                                    ctx.active_input = old;
-                                }
-                                res
-                            },
-                        );
-                        match prev {
-                            Some(old) => {
-                                self.scopes.env.insert(*sym, old);
-                            }
-                            None => {
-                                self.scopes.env.remove(sym);
-                            }
-                        }
-                        let body_ty = body_res?;
-                        if expected.is_none() {
-                            if in_inter {
-                                inter_inferred_outputs.push(body_ty);
-                            } else {
-                                result_ty = Some(match result_ty.take() {
-                                    Some(prev) => {
-                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                    }
-                                    None => body_ty,
-                                });
-                            }
-                        }
-                        if let Some((eg, _)) = narrowing.else_guard {
-                            if eg.sym == *sym {
-                                remaining = self.narrow_set_by_pred(&remaining, eg.pred, eg.negated);
-                            }
-                        }
-                        continue;
-                    }
-                }
-
-                // Case 2: Singleton equality/inequality guard (`| n if n == 0`, `| n if n != 0`).
-                if let Some((g_sym, lit_ty, negated)) = self.extract_eq_literal_guard(guard) {
-                    if g_sym == *sym {
-                        let matched = self.narrow_ty_by_exact_lit(&remaining, &lit_ty, negated);
-                        if matches!(matched, Ty::Never) {
-                            if in_inter {
-                                continue;
-                            }
-                            return Err(Syntax::error(
-                                "Unreachable match arm: no remaining value satisfies this guard",
-                                &guard.span,
-                            ));
-                        }
-                        let boxed_rem = self.box_mono_ty(remaining.clone());
-                        let boxed_matched = self.box_mono_ty(matched);
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(boxed_rem));
-                        let body_res = self.with_decl_scope_and_effects_ty(
-                            eff,
-                            &arm.body.span,
-                            |u| {
-                                let g_ty = u.infer(guard, eff)?;
-                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                                let prev_inp = u.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                                    c.active_input.replace(boxed_matched.clone())
-                                });
-                                u.scopes.env.insert(*sym, Scheme::mono(boxed_matched));
-                                let res =
-                                    u.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
-                                if let (Some(ctx), Some(old)) =
-                                    (u.trackers.intersection_arm_ctx.as_mut(), prev_inp)
-                                {
-                                    ctx.active_input = old;
-                                }
-                                res
-                            },
-                        );
-                        match prev {
-                            Some(old) => {
-                                self.scopes.env.insert(*sym, old);
-                            }
-                            None => {
-                                self.scopes.env.remove(sym);
-                            }
-                        }
-                        let body_ty = body_res?;
-                        if expected.is_none() {
-                            if in_inter {
-                                inter_inferred_outputs.push(body_ty);
-                            } else {
-                                result_ty = Some(match result_ty.take() {
-                                    Some(prev) => {
-                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                    }
-                                    None => body_ty,
-                                });
-                            }
-                        }
-                        remaining = self.narrow_ty_by_exact_lit(&remaining, &lit_ty, !negated);
-                        continue;
-                    }
-                }
-            }
-
-            // Case 3: Unconditional catch-all (`_` or bare symbol `x`).
-            if arm.guard.is_none() {
-                match &arm.pattern.item {
-                    Pattern::Wildcard => {
-                        let boxed_rem = self.box_mono_ty(remaining.clone());
-                        let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                            (
-                                c.active_input.replace(boxed_rem),
-                                c.catchall_pat_span.replace(arm.pattern.span.clone()),
-                            )
-                        });
-                        let body_res =
-                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
-                        if let (Some(ctx), Some((old_inp, old_pat))) =
-                            (self.trackers.intersection_arm_ctx.as_mut(), prev_state)
-                        {
-                            ctx.active_input = old_inp;
-                            ctx.catchall_pat_span = old_pat;
-                        }
-                        let body_ty = body_res?;
-                        if expected.is_none() {
-                            if in_inter {
-                                inter_inferred_outputs.push(body_ty);
-                            } else {
-                                result_ty = Some(match result_ty.take() {
-                                    Some(prev) => {
-                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                    }
-                                    None => body_ty,
-                                });
-                            }
-                        }
-                        remaining = Ty::Never;
-                        continue;
-                    }
-                    Pattern::Symbol(sym) => {
-                        let boxed_rem = self.box_mono_ty(remaining.clone());
-                        let prev = self.scopes.env.insert(*sym, Scheme::mono(boxed_rem.clone()));
-                        let prev_state = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                            (
-                                c.active_input.replace(boxed_rem),
-                                c.catchall_pat_span.replace(arm.pattern.span.clone()),
-                            )
-                        });
-                        let body_res =
-                            self.infer_or_check_scoped_branch(&arm.body, expected, eff, in_inter);
-                        if let (Some(ctx), Some((old_inp, old_pat))) =
-                            (self.trackers.intersection_arm_ctx.as_mut(), prev_state)
-                        {
-                            ctx.active_input = old_inp;
-                            ctx.catchall_pat_span = old_pat;
-                        }
-                        match prev {
-                            Some(old) => {
-                                self.scopes.env.insert(*sym, old);
-                            }
-                            None => {
-                                self.scopes.env.remove(sym);
-                            }
-                        }
-                        let body_ty = body_res?;
-                        if expected.is_none() {
-                            if in_inter {
-                                inter_inferred_outputs.push(body_ty);
-                            } else {
-                                result_ty = Some(match result_ty.take() {
-                                    Some(prev) => {
-                                        self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                    }
-                                    None => body_ty,
-                                });
-                            }
-                        }
-                        remaining = Ty::Never;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-
-            // Case 4: Exact singleton / unit literal pattern (`"a"`, `0`, `True`, `False`, `()`,
-            // including wrapped `0 as z` and `(0 :: T)` patterns).
-            if let Some(pat_ty) = pattern_exact_ty(&arm.pattern.item) {
-                let matched = self.narrow_ty_by_exact_lit(&remaining, &pat_ty, false);
+        // Case 5: Exact arbitrary-arity tuple pattern.
+        if matches!(&arm.pattern.item, Pattern::Tuple(_)) {
+            let rem_for_pat = self.prune_ty_for_pattern(&st.remaining, &arm.pattern.item);
+            if let Some(pat_dom) = self.pattern_domain_against(&arm.pattern.item, &rem_for_pat) {
+                let matched = Ty::intersection(vec![rem_for_pat.clone(), pat_dom.clone()]);
                 if matches!(matched, Ty::Never) {
-                    if in_inter {
-                        continue;
+                    if st.in_inter {
+                        return Ok(None);
                     }
                     return Err(Syntax::error(
                         &format!(
-                            "Pattern `{}` cannot match any remaining value of type `{}`",
-                            pat_ty,
-                            self.resolve_ty(&remaining)
+                            "Tuple pattern `{}` cannot match any remaining value of type `{}`",
+                            pat_dom,
+                            self.resolve_ty(&st.remaining)
                         ),
                         &arm.pattern.span,
                     ));
                 }
+                let bind_target = match &matched {
+                    Ty::Union(ms) => self.synthesize_pattern_target_ty(ms, &arm.pattern.item),
+                    other => other.clone(),
+                };
                 let mut bound = Vec::new();
-                self.bind_pattern(&arm.pattern, &matched, &mut bound, true)?;
-                let mut saved = Vec::with_capacity(bound.len());
-                for (sym, ty) in bound {
-                    let boxed = self.box_mono_ty(ty);
-                    saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
-                }
+                self.bind_pattern(&arm.pattern, &bind_target, &mut bound, true)?;
                 let boxed_matched = self.box_mono_ty(matched);
-                let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                    c.active_input.replace(boxed_matched)
-                });
-                let arm_res = self.with_decl_scope_and_effects_ty(
+                let scope = self.enter_bound_scope(
+                    bound,
+                    Some(boxed_matched),
+                    arm.guard.as_ref(),
                     eff,
-                    &arm.body.span,
-                    |u| -> Result<Ty, Syntax> {
-                        if let Some(guard) = &arm.guard {
-                            let g_ty = u.infer(guard, eff)?;
-                            u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                        }
-                        match expected {
-                            Some(exp) => {
-                                u.check_expr(&arm.body, exp, eff)?;
-                                Ok(exp.clone())
-                            }
-                            None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
-                            None => u.infer(&arm.body, eff),
-                        }
-                    },
-                );
-                if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
-                    ctx.active_input = old;
-                }
-                for (sym, prev) in saved {
-                    match prev {
-                        Some(old) => {
-                            self.scopes.env.insert(sym, old);
-                        }
-                        None => {
-                            self.scopes.env.remove(&sym);
-                        }
-                    }
-                }
-                let body_ty = arm_res?;
-                if expected.is_none() {
-                    if in_inter {
-                        inter_inferred_outputs.push(body_ty);
-                    } else {
-                        result_ty = Some(match result_ty.take() {
-                            Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
-                            None => body_ty,
-                        });
-                    }
-                }
-                if arm.guard.is_none() {
-                    remaining = self.narrow_ty_by_exact_lit(&remaining, &pat_ty, true);
-                }
-                continue;
-            }
-
-            // Case 5: Exact arbitrary-arity tuple pattern with literal / wildcard / symbol slots
-            // (enabling exact Castagna Cartesian subtraction across k-argument multi-dispatch).
-            if let Pattern::Tuple(_) = &arm.pattern.item {
-                let rem_for_pat = self.prune_ty_for_pattern(&remaining, &arm.pattern.item);
-                if let Some(pat_dom) = self.pattern_domain_against(&arm.pattern.item, &rem_for_pat) {
-                    let matched = Ty::intersection(vec![rem_for_pat.clone(), pat_dom.clone()]);
-                    if matches!(matched, Ty::Never) {
-                        if in_inter {
-                            continue;
-                        }
-                        return Err(Syntax::error(
-                            &format!(
-                                "Tuple pattern `{}` cannot match any remaining value of type `{}`",
-                                pat_dom,
-                                self.resolve_ty(&remaining)
-                            ),
-                            &arm.pattern.span,
-                        ));
-                    }
-                    let bind_target = match &matched {
-                        Ty::Union(ms) => self.synthesize_pattern_target_ty(ms, &arm.pattern.item),
-                        other => other.clone(),
-                    };
-                    let mut bound = Vec::new();
-                    self.bind_pattern(&arm.pattern, &bind_target, &mut bound, true)?;
-                    let mut saved = Vec::with_capacity(bound.len());
-                    for (sym, ty) in bound {
-                        let boxed = self.box_mono_ty(ty);
-                        saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
-                    }
-                    let boxed_matched = self.box_mono_ty(matched);
-                    let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                        c.active_input.replace(boxed_matched)
-                    });
-                    let arm_res = self.with_decl_scope_and_effects_ty(
-                        eff,
-                        &arm.body.span,
-                        |u| -> Result<Ty, Syntax> {
-                            if let Some(guard) = &arm.guard {
-                                let g_ty = u.infer(guard, eff)?;
-                                u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                            }
-                            match expected {
-                                Some(exp) => {
-                                    u.check_expr(&arm.body, exp, eff)?;
-                                    Ok(exp.clone())
-                                }
-                                None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
-                                None => u.infer(&arm.body, eff),
-                            }
-                        },
-                    );
-                    if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
-                        ctx.active_input = old;
-                    }
-                    for (sym, prev) in saved {
-                        match prev {
-                            Some(old) => {
-                                self.scopes.env.insert(sym, old);
-                            }
-                            None => {
-                                self.scopes.env.remove(&sym);
-                            }
-                        }
-                    }
-                    let body_ty = arm_res?;
-                    if expected.is_none() {
-                        if in_inter {
-                            inter_inferred_outputs.push(body_ty);
-                        } else {
-                            result_ty = Some(match result_ty.take() {
-                                Some(prev) => {
-                                    self.join_effect_types(&prev, &body_ty, &arm.body.span)?
-                                }
-                                None => body_ty,
-                            });
-                        }
-                    }
-                    if arm.guard.is_none() {
-                        remaining = Ty::subtract(&rem_for_pat, &pat_dom);
-                    }
-                    continue;
-                }
-            }
-
-            // Case 6: General structural pattern or general guarded binder.
-            let cands = match &remaining {
-                Ty::Union(ms) => ms.clone(),
-                other => vec![other.clone()],
-            };
-            self.check_untagged_record_union_overlap_for_pat(
-                &arm.pattern.item,
-                &cands,
-                &arm.pattern.span,
-            )?;
-            let matched_members = self.filter_union_for_pattern(&cands, &arm.pattern.item);
-            let target_ty = if let Some(ref matched) = matched_members {
-                if matched.is_empty() {
-                    if in_inter {
-                        continue;
-                    }
-                    return Err(Syntax::error(
-                        "Pattern does not match any remaining member of type",
-                        &arm.pattern.span,
-                    ));
-                }
-                self.synthesize_pattern_target_ty(matched, &arm.pattern.item)
-            } else {
-                remaining.clone()
-            };
-
-            let mut bound = Vec::new();
-            self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
-            let mut saved = Vec::with_capacity(bound.len());
-            for (sym, ty) in bound {
-                let boxed = self.box_mono_ty(ty);
-                saved.push((sym, self.scopes.env.insert(sym, Scheme::mono(boxed))));
-            }
-            let boxed_target = self.box_mono_ty(target_ty.clone());
-            let prev_inp = self.trackers.intersection_arm_ctx.as_mut().map(|c| {
-                c.active_input.replace(boxed_target)
-            });
-            let arm_res = self.with_decl_scope_and_effects_ty(
-                eff,
-                &arm.body.span,
-                |u| -> Result<Ty, Syntax> {
-                    if let Some(guard) = &arm.guard {
-                        let g_ty = u.infer(guard, eff)?;
-                        u.unify(&g_ty, &Ty::Bool, &guard.span)?;
-                    }
-                    match expected {
-                        Some(exp) => {
-                            u.check_expr(&arm.body, exp, eff)?;
-                            Ok(exp.clone())
-                        }
-                        None if in_inter => u.refine_expr_ty_shallow(&arm.body, eff),
-                        None => u.infer(&arm.body, eff),
-                    }
-                },
-            );
-            if let (Some(ctx), Some(old)) = (self.trackers.intersection_arm_ctx.as_mut(), prev_inp) {
-                ctx.active_input = old;
-            }
-            for (sym, prev) in saved {
-                match prev {
-                    Some(old) => {
-                        self.scopes.env.insert(sym, old);
-                    }
-                    None => {
-                        self.scopes.env.remove(&sym);
-                    }
-                }
-            }
-            let body_ty = arm_res?;
-            if expected.is_none() {
-                if in_inter {
-                    inter_inferred_outputs.push(body_ty);
+                )?;
+                let post = if arm.guard.is_none() {
+                    SetArmPost::Tuple(rem_for_pat, pat_dom)
                 } else {
-                    result_ty = Some(match result_ty.take() {
-                        Some(prev) => self.join_effect_types(&prev, &body_ty, &arm.body.span)?,
-                        None => body_ty,
-                    });
-                }
+                    SetArmPost::None
+                };
+                return Ok(Some(Box::new(SetArmExec { scope, post })));
             }
-            if arm.guard.is_none() {
+        }
+
+        // Case 6: General structural pattern or general guarded binder.
+        let cands = match &st.remaining {
+            Ty::Union(ms) => ms.clone(),
+            other => vec![other.clone()],
+        };
+        self.check_untagged_record_union_overlap_for_pat(
+            &arm.pattern.item,
+            &cands,
+            &arm.pattern.span,
+        )?;
+        let matched_members = self.filter_union_for_pattern(&cands, &arm.pattern.item);
+        let target_ty = if let Some(ref matched) = matched_members {
+            if matched.is_empty() {
+                if st.in_inter {
+                    return Ok(None);
+                }
+                return Err(Syntax::error(
+                    "Pattern does not match any remaining member of type",
+                    &arm.pattern.span,
+                ));
+            }
+            self.synthesize_pattern_target_ty(matched, &arm.pattern.item)
+        } else {
+            st.remaining.clone()
+        };
+
+        let mut bound = Vec::new();
+        self.bind_pattern(&arm.pattern, &target_ty, &mut bound, true)?;
+        let boxed_target = self.box_mono_ty(target_ty.clone());
+        let scope = self.enter_bound_scope(
+            bound,
+            Some(boxed_target),
+            arm.guard.as_ref(),
+            eff,
+        )?;
+        let post = if arm.guard.is_none() {
+            SetArmPost::Structural {
+                target_ty,
+                matched_members,
+            }
+        } else {
+            SetArmPost::None
+        };
+        Ok(Some(Box::new(SetArmExec { scope, post })))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exit_set_match_arm(
+        &mut self,
+        st: &mut SetMatchState,
+        arm_idx: usize,
+        arm: &MatchArm<Spanned<SST>, UniqueSymbol>,
+        exec: Box<SetArmExec>,
+        res: Result<Option<Ty>, Syntax>,
+        arms: &[MatchArm<Spanned<SST>, UniqueSymbol>],
+        expected: Option<&Ty>,
+        eff: &EffectRow,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let SetArmExec { scope, post } = *exec;
+        let body_ty = self.exit_branch_scope(scope, res, expected, eff, &arm.body.span)?;
+        match post {
+            SetArmPost::None => {}
+            SetArmPost::PredElse(eg) => {
+                st.remaining = self.narrow_set_by_pred(&st.remaining, eg.pred, eg.negated);
+            }
+            SetArmPost::EqLit(lit_ty, negated) => {
+                st.remaining = self.narrow_ty_by_exact_lit(&st.remaining, &lit_ty, negated);
+            }
+            SetArmPost::Catchall => {
+                st.remaining = Ty::Never;
+            }
+            SetArmPost::ExactLit(pat_ty) => {
+                st.remaining = self.narrow_ty_by_exact_lit(&st.remaining, &pat_ty, true);
+            }
+            SetArmPost::Tuple(rem_for_pat, pat_dom) => {
+                st.remaining = Ty::subtract(&rem_for_pat, &pat_dom);
+            }
+            SetArmPost::Structural {
+                target_ty,
+                matched_members,
+            } => {
                 if self.is_irrefutable_for_ty(&arm.pattern.item, &target_ty) {
-                    if !ty_has_direct_var(&remaining)
+                    if !ty_has_direct_var(&st.remaining)
                         && !ty_has_direct_var(&target_ty)
-                        && !self.ty_contains_named_or_var(&remaining)
+                        && !self.ty_contains_named_or_var(&st.remaining)
                         && !self.ty_contains_named_or_var(&target_ty)
                     {
-                        remaining = Ty::subtract(&remaining, &target_ty);
-                    } else if let Ty::Union(ms) = remaining.clone() {
+                        st.remaining = Ty::subtract(&st.remaining, &target_ty);
+                    } else if let Ty::Union(ms) = st.remaining.clone() {
                         let kept: Vec<Ty> = ms
                             .into_iter()
                             .filter(|m| {
@@ -4478,23 +4600,24 @@ impl Unifier {
                                         || self.is_irrefutable_for_ty(&arm.pattern.item, m)))
                             })
                             .collect();
-                        remaining = if kept.is_empty() {
+                        st.remaining = if kept.is_empty() {
                             Ty::Never
                         } else {
                             Ty::union(kept)
                         };
-                    } else if remaining == target_ty
-                        || self.is_irrefutable_for_ty(&arm.pattern.item, &remaining)
+                    } else if st.remaining == target_ty
+                        || self.is_irrefutable_for_ty(&arm.pattern.item, &st.remaining)
                     {
-                        remaining = Ty::Never;
+                        st.remaining = Ty::Never;
                     }
                 } else {
-                    covered_structural.push(arm_idx);
-                    let rem_members = match &remaining {
+                    st.covered_structural.push(arm_idx);
+                    let rem_members = match &st.remaining {
                         Ty::Union(ms) => ms.clone(),
                         other => vec![other.clone()],
                     };
-                    let cov_pats: Vec<&Pattern<UniqueSymbol>> = covered_structural
+                    let cov_pats: Vec<&Pattern<UniqueSymbol>> = st
+                        .covered_structural
                         .iter()
                         .map(|&idx| &arms[idx].pattern.item)
                         .collect();
@@ -4504,11 +4627,11 @@ impl Unifier {
                         Self::push_flattened_union_members(&mut pruned_rem_members, pm);
                     }
                     let normal_kind = ArmGuardKind::Normal;
-                    let covered_pairs: Vec<(&Pattern<UniqueSymbol>, &ArmGuardKind)> =
-                        covered_structural
-                            .iter()
-                            .map(|&idx| (&arms[idx].pattern.item, &normal_kind))
-                            .collect();
+                    let covered_pairs: Vec<(&Pattern<UniqueSymbol>, &ArmGuardKind)> = st
+                        .covered_structural
+                        .iter()
+                        .map(|&idx| (&arms[idx].pattern.item, &normal_kind))
+                        .collect();
                     let mut lookup = self.exhaust_lookup();
                     let uncovered_res = exhaust::uncovered_union_members(
                         &covered_pairs,
@@ -4522,7 +4645,7 @@ impl Unifier {
                         ));
                     }
                     if let Ok(uncovered) = uncovered_res {
-                        remaining = if uncovered.is_empty() {
+                        st.remaining = if uncovered.is_empty() {
                             Ty::Never
                         } else {
                             Ty::union(uncovered)
@@ -4531,55 +4654,72 @@ impl Unifier {
                 }
             }
         }
-
-        if !matches!(remaining, Ty::Never) {
-            if let Some(ref ctx) = self.trackers.intersection_arm_ctx {
-                let input_desc = match &ctx.param_name {
-                    Some(name) => format!("`{} : {}`", name, self.resolve_ty(&remaining)),
-                    None => format!("`{}`", self.resolve_ty(&remaining)),
-                };
-                let mut err = Syntax::error_with_note(
-                    &format!(
-                        "Intersection arm {} of {} `{}` failed: non-exhaustive match does not handle input {}",
-                        ctx.arm_index, ctx.total_arms, ctx.arm_sig, input_desc
-                    ),
-                    Note::new_with_hint(
-                        &format!("unhandled input {}", input_desc),
-                        span,
-                    ),
-                );
-                if let Some(ref arm_span) = ctx.arm_span {
-                    err = err.add_note(Note::new_with_hint(
-                        &format!(
-                            "required by intersection arm {} of {} `{}`",
-                            ctx.arm_index, ctx.total_arms, ctx.arm_sig
-                        ),
-                        arm_span,
-                    ));
-                }
-                return Err(err);
-            }
-            return Err(Syntax::error(
-                &format!(
-                    "Non-exhaustive match: unhandled input `{}`",
-                    self.resolve_ty(&remaining)
-                ),
-                span,
-            ));
+        if let Some(bt) = body_ty {
+            self.record_set_match_output(
+                &mut st.result_ty,
+                &mut st.inter_inferred_outputs,
+                bt,
+                expected,
+                st.in_inter,
+                &arm.body.span,
+            )?;
         }
+        Ok(())
+    }
 
-        if expected.is_none() && in_inter {
-            return Ok(if inter_inferred_outputs.is_empty() {
+    #[inline(never)]
+    #[allow(clippy::boxed_local)]
+    fn finish_set_match(&mut self, st: Box<SetMatchState>, span: &Span) -> Result<Ty, Syntax> {
+        if !matches!(st.remaining, Ty::Never) {
+            return Err(self.report_set_match_non_exhaustive(&st.remaining, span));
+        }
+        if st.result_ty.is_none() && st.in_inter {
+            return Ok(if st.inter_inferred_outputs.is_empty() {
                 Ty::Never
             } else {
-                let pruned: Vec<Ty> = inter_inferred_outputs
+                let pruned: Vec<Ty> = st
+                    .inter_inferred_outputs
                     .iter()
                     .map(|t| self.prune_ty(t))
                     .collect();
                 Ty::union(pruned)
             });
         }
-        Ok(result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+        Ok(st.result_ty.unwrap_or_else(|| self.fresh_ty_var(VarKind::Any)))
+    }
+
+    #[inline(never)]
+    fn report_set_match_non_exhaustive(&self, remaining: &Ty, span: &Span) -> Syntax {
+        if let Some(ref ctx) = self.trackers.intersection_arm_ctx {
+            let input_desc = match &ctx.param_name {
+                Some(name) => format!("`{} : {}`", name, self.resolve_ty(remaining)),
+                None => format!("`{}`", self.resolve_ty(remaining)),
+            };
+            let mut err = Syntax::error_with_note(
+                &format!(
+                    "Intersection arm {} of {} `{}` failed: non-exhaustive match does not handle input {}",
+                    ctx.arm_index, ctx.total_arms, ctx.arm_sig, input_desc
+                ),
+                Note::new_with_hint(&format!("unhandled input {}", input_desc), span),
+            );
+            if let Some(ref arm_span) = ctx.arm_span {
+                err = err.add_note(Note::new_with_hint(
+                    &format!(
+                        "required by intersection arm {} of {} `{}`",
+                        ctx.arm_index, ctx.total_arms, ctx.arm_sig
+                    ),
+                    arm_span,
+                ));
+            }
+            return err;
+        }
+        Syntax::error(
+            &format!(
+                "Non-exhaustive match: unhandled input `{}`",
+                self.resolve_ty(remaining)
+            ),
+            span,
+        )
     }
 
     /// Sound, type-aware irrefutability check: returns `true` only when `pat` is

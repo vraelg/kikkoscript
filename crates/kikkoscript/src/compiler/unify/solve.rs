@@ -1810,6 +1810,25 @@ impl Unifier {
         )
     }
 
+    #[inline]
+    pub(in crate::compiler::unify) fn charge_ty_str_unify_steps(
+        &mut self,
+        s: &str,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let extra = Self::ty_str_cost(s).saturating_sub(1);
+        if extra > 0 {
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(extra);
+            if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn occurs_and_adjust_ty_inner(
         &mut self,
@@ -1975,6 +1994,15 @@ impl Unifier {
                     match cur_eff {
                         EffectRow::Empty => break,
                         EffectRow::Extend { tag, tail } => {
+                            let tag_cost = Self::ty_str_cost(&tag.name);
+                            self.limits.unify_steps =
+                                self.limits.unify_steps.saturating_add(tag_cost);
+                            if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                                return Err(Syntax::error(
+                                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                                    span,
+                                ));
+                            }
                             if let Some(&sk_level) = self.effects.skolem_effect_levels.get(&tag.id)
                             {
                                 if target_level < sk_level {
@@ -2015,7 +2043,12 @@ impl Unifier {
                 loop {
                     match cur_row {
                         FieldRow::Empty => break,
-                        FieldRow::Extend { ty: fty, tail, .. } => {
+                        FieldRow::Extend {
+                            label,
+                            ty: fty,
+                            tail,
+                        } => {
+                            self.charge_ty_str_unify_steps(label, span)?;
                             self.occurs_and_adjust_ty_inner(
                                 target_var,
                                 target_level,
@@ -2059,10 +2092,14 @@ impl Unifier {
                                         break;
                                     }
                                     FieldRow::Extend {
-                                        ty: fty, tail: t, ..
+                                        label,
+                                        ty: fty,
+                                        tail: t,
                                     } => {
-                                        self.limits.unify_steps =
-                                            self.limits.unify_steps.saturating_add(1);
+                                        self.limits.unify_steps = self
+                                            .limits
+                                            .unify_steps
+                                            .saturating_add(Self::ty_str_cost(label));
                                         if self.limits.unify_steps > MAX_UNIFY_STEPS {
                                             return Err(Syntax::error(
                                                 "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
@@ -2088,6 +2125,17 @@ impl Unifier {
                                     ),
                                     span,
                                 ));
+                            }
+                            let extra = Self::ty_str_cost(name).saturating_sub(1);
+                            if extra > 0 {
+                                self.limits.unify_steps =
+                                    self.limits.unify_steps.saturating_add(extra);
+                                if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                                    return Err(Syntax::error(
+                                        "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                                        span,
+                                    ));
+                                }
                             }
                             RowStep::Done
                         }
@@ -2129,7 +2177,8 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::Named(_, args) => {
+            Ty::Named(name, args) => {
+                self.charge_ty_str_unify_steps(name, span)?;
                 for a in args {
                     self.occurs_and_adjust_ty_inner(
                         target_var,
@@ -2144,7 +2193,8 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::EffectHandle { arg, ret, .. } => {
+            Ty::EffectHandle { tag, arg, ret } => {
+                self.charge_ty_str_unify_steps(&tag.name, span)?;
                 self.occurs_and_adjust_ty_inner(
                     target_var,
                     target_level,
@@ -2167,6 +2217,7 @@ impl Unifier {
                 )
             }
             Ty::Skolem(sk_id, sk_name) => {
+                self.charge_ty_str_unify_steps(sk_name, span)?;
                 if let Some(&sk_level) = self.effects.skolem_levels.get(sk_id) {
                     if target_level < sk_level {
                         return Err(Syntax::error(
@@ -2182,19 +2233,7 @@ impl Unifier {
             }
             Ty::Singleton(
                 crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
-            ) => {
-                let extra = Self::ty_str_cost(s).saturating_sub(1);
-                if extra > 0 {
-                    self.limits.unify_steps = self.limits.unify_steps.saturating_add(extra);
-                    if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                        return Err(Syntax::error(
-                            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                            span,
-                        ));
-                    }
-                }
-                Ok(())
-            }
+            ) => self.charge_ty_str_unify_steps(s, span),
             Ty::Never | Ty::Singleton(_) => Ok(()),
             Ty::Neg(inner) => self.occurs_and_adjust_ty_inner(
                 target_var,
@@ -2275,19 +2314,7 @@ impl Unifier {
         match ty {
             Ty::Singleton(
                 crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
-            ) => {
-                let extra = Self::ty_str_cost(s).saturating_sub(1);
-                if extra > 0 {
-                    self.limits.unify_steps = self.limits.unify_steps.saturating_add(extra);
-                    if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                        return Err(Syntax::error(
-                            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                            span,
-                        ));
-                    }
-                }
-                Ok(())
-            }
+            ) => self.charge_ty_str_unify_steps(s, span),
             Ty::Unit
             | Ty::Int
             | Ty::Float
@@ -2301,6 +2328,7 @@ impl Unifier {
             | Ty::Never
             | Ty::Singleton(_) => Ok(()),
             Ty::Skolem(sk_id, sk_name) => {
+                self.charge_ty_str_unify_steps(sk_name, span)?;
                 if let Some(&sk_level) = self.effects.skolem_levels.get(sk_id) {
                     if target_level < sk_level {
                         return Err(Syntax::error(
@@ -2365,7 +2393,8 @@ impl Unifier {
                                 span,
                             )?;
                             if let Some(rc) = record {
-                                for fty in rc.fields.values() {
+                                for (k, fty) in &rc.fields {
+                                    self.charge_ty_str_unify_steps(k, span)?;
                                     self.occurs_row_in_ty_inner(
                                         target_row,
                                         target_level,
@@ -2470,6 +2499,15 @@ impl Unifier {
                     match cur_eff {
                         EffectRow::Empty => break,
                         EffectRow::Extend { tag, tail } => {
+                            let tag_cost = Self::ty_str_cost(&tag.name);
+                            self.limits.unify_steps =
+                                self.limits.unify_steps.saturating_add(tag_cost);
+                            if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                                return Err(Syntax::error(
+                                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                                    span,
+                                ));
+                            }
                             if let Some(&sk_level) = self.effects.skolem_effect_levels.get(&tag.id)
                             {
                                 if target_level < sk_level {
@@ -2516,7 +2554,12 @@ impl Unifier {
                 loop {
                     match cur_row {
                         FieldRow::Empty => break,
-                        FieldRow::Extend { ty: fty, tail, .. } => {
+                        FieldRow::Extend {
+                            label,
+                            ty: fty,
+                            tail,
+                        } => {
+                            self.charge_ty_str_unify_steps(label, span)?;
                             self.occurs_row_in_ty_inner(
                                 target_row,
                                 target_level,
@@ -2566,10 +2609,14 @@ impl Unifier {
                                         break;
                                     }
                                     FieldRow::Extend {
-                                        ty: fty, tail: t, ..
+                                        label,
+                                        ty: fty,
+                                        tail: t,
                                     } => {
-                                        self.limits.unify_steps =
-                                            self.limits.unify_steps.saturating_add(1);
+                                        self.limits.unify_steps = self
+                                            .limits
+                                            .unify_steps
+                                            .saturating_add(Self::ty_str_cost(label));
                                         if self.limits.unify_steps > MAX_UNIFY_STEPS {
                                             return Err(Syntax::error(
                                                 "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
@@ -2595,6 +2642,17 @@ impl Unifier {
                                     ),
                                     span,
                                 ));
+                            }
+                            let extra = Self::ty_str_cost(name).saturating_sub(1);
+                            if extra > 0 {
+                                self.limits.unify_steps =
+                                    self.limits.unify_steps.saturating_add(extra);
+                                if self.limits.unify_steps > MAX_UNIFY_STEPS {
+                                    return Err(Syntax::error(
+                                        "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+                                        span,
+                                    ));
+                                }
                             }
                             RowStep::Done
                         }
@@ -2636,7 +2694,8 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::Named(_, args) => {
+            Ty::Named(name, args) => {
+                self.charge_ty_str_unify_steps(name, span)?;
                 for a in args {
                     self.occurs_row_in_ty_inner(
                         target_row,
@@ -2651,7 +2710,8 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::EffectHandle { arg, ret, .. } => {
+            Ty::EffectHandle { tag, arg, ret } => {
+                self.charge_ty_str_unify_steps(&tag.name, span)?;
                 self.occurs_row_in_ty_inner(
                     target_row,
                     target_level,
@@ -2922,6 +2982,13 @@ impl Unifier {
         }
         let (fields1, tail1) = self.flatten_field_row(r1);
         let (fields2, tail2) = self.flatten_field_row(r2);
+
+        for k in fields1.keys() {
+            self.charge_ty_str_unify_steps(k, span)?;
+        }
+        for k in fields2.keys() {
+            self.charge_ty_str_unify_steps(k, span)?;
+        }
 
         // 1. Unify all shared labels.
         for (k, ty1) in &fields1 {
@@ -3350,6 +3417,13 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (tags1, tail1) = self.flatten_effect_row(r1);
         let (tags2, tail2) = self.flatten_effect_row(r2);
+
+        for t in &tags1 {
+            self.charge_ty_str_unify_steps(&t.name, span)?;
+        }
+        for t in &tags2 {
+            self.charge_ty_str_unify_steps(&t.name, span)?;
+        }
 
         let only1: BTreeSet<EffectTag> = tags1
             .iter()

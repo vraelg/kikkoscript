@@ -1093,6 +1093,7 @@ impl Unifier {
             self.arena.level -= 1;
             let scheme = self.generalize_unbounded(&eff_ty);
             self.effects.poly_effect_schemes.insert(tag, scheme.clone());
+            self.note_non_module_binding(sym);
             self.scopes.env.insert(sym, scheme);
             return;
         }
@@ -1107,6 +1108,7 @@ impl Unifier {
             arg: Box::new(arg),
             ret: Box::new(ret),
         });
+        self.note_non_module_binding(sym);
         self.scopes.env.insert(sym, Scheme::mono(eff_ty));
     }
 
@@ -1570,21 +1572,19 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let (prev_wanted_len, prev_sm_len) = prev_lens;
-        let new_constraints: Vec<(Ty, Option<EffectRow>)> = self
+        let new_constraints: Vec<super::traits::WantedConstraint> = self
             .traits
             .wanted_stack
             .last()
-            .map(|w| {
-                w.get(prev_wanted_len..)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|wc| (wc.ty.clone(), wc.effect.clone()))
-                    .collect()
-            })
+            .map(|w| w.get(prev_wanted_len..).unwrap_or(&[]).to_vec())
             .unwrap_or_default();
-        for (wty, weff) in new_constraints {
-            self.clamp_levels(&wty, self.arena.level, span)?;
-            if let Some(er) = weff {
+        for wc in new_constraints {
+            if self.wanted_may_hit_escape_sink_impl(&wc) {
+                let target = self.resolve_ty(&wc.ty);
+                self.note_wanted_escape_sink(&wc, &target)?;
+            }
+            self.clamp_levels(&wc.ty, self.arena.level, span)?;
+            if let Some(er) = wc.effect {
                 let (_, tail) = self.flatten_effect_row(&er);
                 if let Some(rv) = tail {
                     self.lower_row_var_level(rv, self.arena.level);
@@ -1746,8 +1746,9 @@ impl Unifier {
                     imported_trait_names.insert("Accepts".to_string());
                 }
                 if let Some(sub_mod) = mod_exports.nested.get(field) {
-                    self.scopes.modules.insert(local_sym, sub_mod.clone());
-                    self.scopes.live_mod_syms.push(local_sym);
+                    self.register_live_module(local_sym, sub_mod.clone());
+                } else {
+                    self.note_non_module_binding(local_sym);
                 }
             }
         }
@@ -1983,8 +1984,7 @@ impl Unifier {
                                 .insert(sym, (tname.clone(), mname.clone()));
                         }
                         if let Some(sub) = mod_exports.nested.get(field) {
-                            self.scopes.modules.insert(sym, sub.clone());
-                            self.scopes.live_mod_syms.push(sym);
+                            self.register_live_module(sym, sub.clone());
                         }
                         self.env_insert(sym, field_scheme);
                         return true;
@@ -2384,6 +2384,31 @@ impl Unifier {
             );
             self.traits.given_dicts.truncate(prev_givens_len);
             scheme.trait_bounds = abstracted?;
+            // Sync any escape-sink type/row vars newly marked while solving or
+            // deferring `rhs_wanted` so persisted schemes (`ModuleInterface` /
+            // `Session`) carry them (`R21-B-C3`).
+            if !self.effects.escape_sink_ty_vars.is_empty() {
+                let existing: HashSet<TyVarId> =
+                    scheme.escape_sink_ty_vars.iter().copied().collect();
+                for &(tv, _) in &scheme.ty_vars {
+                    if !existing.contains(&tv)
+                        && self.effects.escape_sink_ty_vars.contains_key(&tv)
+                    {
+                        scheme.escape_sink_ty_vars.push(tv);
+                    }
+                }
+            }
+            if !self.effects.escape_sink_row_vars.is_empty() {
+                let existing: HashSet<RowVarId> =
+                    scheme.escape_sink_row_vars.iter().copied().collect();
+                for &rv in &scheme.row_vars {
+                    if !existing.contains(&rv)
+                        && self.effects.escape_sink_row_vars.contains_key(&rv)
+                    {
+                        scheme.escape_sink_row_vars.push(rv);
+                    }
+                }
+            }
             self.env_insert(sym, scheme);
         } else {
             let stored_ty = if is_mut && ty_ann.is_none() {
@@ -2426,8 +2451,7 @@ impl Unifier {
                 let mut seen_mods: HashSet<usize> = HashSet::new();
                 self.rebind_module_contracts_recursive(sym, &[], &exports, &mut seen_mods, &pat.span)?;
             }
-            self.scopes.modules.insert(sym, exports);
-            self.scopes.live_mod_syms.push(sym);
+            self.register_live_module(sym, exports);
         }
         Ok(())
     }
@@ -2871,6 +2895,7 @@ impl Unifier {
         self.push_wanted_frame();
         let prev_root = core::mem::replace(&mut self.effects.in_root_block, true);
         let pre_mod_mut_len = self.scopes.live_mut_syms.len();
+        let pre_mod_live_mod_len = self.scopes.live_mod_syms.len();
         let base_decl_depth = self.scopes.decl_scope_depth;
         self.scopes.module_decl_base_stack.push(base_decl_depth);
         if !is_builtin_std {
@@ -2890,6 +2915,7 @@ impl Unifier {
             ty_vars_before,
             mod_undo_len,
             pre_mod_mut_len,
+            pre_mod_live_mod_len,
             body_res,
         )
     }
@@ -2906,6 +2932,7 @@ impl Unifier {
         ty_vars_before: usize,
         mod_undo_len: usize,
         pre_mod_mut_len: usize,
+        pre_mod_live_mod_len: usize,
         body_res: Result<Ty, Syntax>,
     ) -> Result<(Ty, Arc<super::ModuleExports>), Syntax> {
         let (mut mod_wanted, mod_smartmatches) = self.pop_wanted_frame();
@@ -2926,6 +2953,7 @@ impl Unifier {
                 self.maybe_clear_effect_mut_logs();
             }
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
@@ -2953,6 +2981,7 @@ impl Unifier {
                 self.maybe_clear_effect_mut_logs();
             }
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
@@ -2964,6 +2993,7 @@ impl Unifier {
                 self.maybe_clear_effect_mut_logs();
             }
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
@@ -2984,6 +3014,7 @@ impl Unifier {
         if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
             self.maybe_clear_effect_mut_logs();
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
@@ -3014,6 +3045,7 @@ impl Unifier {
                     Err(err) => {
                         self.maybe_clear_effect_mut_logs();
                         self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                        self.retire_live_mod_syms_from(pre_mod_live_mod_len);
                         self.scopes.module_decl_base_stack.pop();
                         self.traits.impl_defs.truncate(prev_impls_len);
                         self.replay_decl_undo_to(mod_undo_len);
@@ -3143,6 +3175,7 @@ impl Unifier {
         if let Err(err) = trait_export_budget_res {
             self.maybe_clear_effect_mut_logs();
             self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+            self.retire_live_mod_syms_from(pre_mod_live_mod_len);
             self.scopes.module_decl_base_stack.pop();
             self.traits.impl_defs.truncate(prev_impls_len);
             self.replay_decl_undo_to(mod_undo_len);
@@ -3398,6 +3431,7 @@ impl Unifier {
             if let Err(err) = export_budget_res {
                 self.maybe_clear_effect_mut_logs();
                 self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                self.retire_live_mod_syms_from(pre_mod_live_mod_len);
                 self.scopes.module_decl_base_stack.pop();
                 self.traits.impl_defs.truncate(prev_impls_len);
                 self.replay_decl_undo_to(mod_undo_len);
@@ -3488,6 +3522,7 @@ impl Unifier {
             if let Err(err) = inline_budget_res {
                 self.maybe_clear_effect_mut_logs();
                 self.scopes.live_mut_syms.truncate(pre_mod_mut_len);
+                self.retire_live_mod_syms_from(pre_mod_live_mod_len);
                 self.scopes.module_decl_base_stack.pop();
                 self.traits.impl_defs.truncate(prev_impls_len);
                 self.replay_decl_undo_to(mod_undo_len);
@@ -3574,6 +3609,7 @@ impl Unifier {
         for &local_sym in sm.scope.locals.as_slice() {
             self.scopes.dead_mod_syms.insert(local_sym, ());
         }
+        self.retire_live_mod_syms_from(pre_mod_live_mod_len);
 
         // Reject any private module-declared `effect` escaping through exported
         // values, exported nominal record/ADT/alias/contract bodies, exported

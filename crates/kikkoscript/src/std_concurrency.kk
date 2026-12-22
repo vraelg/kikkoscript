@@ -12,7 +12,7 @@ record Task-Handle f = {
     read :: f,
 }
 
-record Scope-Handle sp yd wt cn ns pk wk wa = {
+record Scope-Handle sp yd wt cn ns pk wk wa ck = {
     spawn :: sp,
     yield :: yd,
     wait :: wt,
@@ -21,6 +21,7 @@ record Scope-Handle sp yd wt cn ns pk wk wa = {
     park :: pk,
     wake :: wk,
     wake-all :: wa,
+    check :: ck,
 }
 
 record Queue s r c ts tr = {
@@ -40,14 +41,14 @@ std = mod do
         }
 
         ;;; Exported protocol submodule hosting the internal cooperative scheduler
-        ;;; effect handles (`Coop-Yield`..`Coop-Wake`) required in inferred effect
+        ;;; effect handles (`Coop-Yield`..`Coop-Check`) required in inferred effect
         ;;; rows. Direct external calls are blocked statically by the private
         ;;; `opaque type Scope-Token` capability and dynamically by each scope's
         ;;; write-to-private-cell identity probe.
         protocol = mod do
             @pub {
                 Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
-                Coop-Protocol,
+                Coop-Check, Coop-Protocol,
             }
             effect Coop-Yield
             effect Coop-Fork
@@ -55,8 +56,10 @@ std = mod do
             effect Coop-Cancel
             effect Coop-Park
             effect Coop-Wake
+            effect Coop-Check
             effect Coop-Protocol = (
                 Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
+                Coop-Check,
             )
         end
 
@@ -87,20 +90,21 @@ std = mod do
         ;;; the same `scope` may return completely different types.
         fork = s thunk -> do
             mut slot = Task-Pending ()
-            tid = s.spawn (-> handle do
-                res = thunk ()
-                slot := Task-Done res
-                ()
-            end with k do
-                | raise :std/task-cancelled -> do
+            tid = s.spawn (
+                -> do
+                    res = thunk ()
+                    slot := Task-Done res
+                    ()
+                end,
+                -> do
                     slot := Task-Cancelled-State ()
-                    k.decline ()
-                end
-                | raise err -> do
+                    ()
+                end,
+                err -> do
                     slot := Task-Failed err
-                    k.decline ()
-                end
-            end)
+                    ()
+                end,
+            )
             Task-Handle { id = tid, read = -> slot }
         end
 
@@ -178,60 +182,107 @@ std = mod do
                 message = "Cannot use a foreign or closed `std.concurrency` scope handle",
             })
 
-            run-task = thunk -> handle do
-                handle do
-                    thunk ()
-                    Coop-Step-Done
-                end with do
-                    | raise :std/task-cancelled -> Coop-Step-Aborted
-                    | raise err -> Coop-Step-Fail err
+            mut root-cancelled = false
+            note-parent-abort = sig -> when (match sig do
+                | Coop-Abort -> true
+                | _ -> false
+            end) do
+                root-cancelled := true
+            end
+
+            run-task = (thunk, on-abort, on-fail) -> handle (handle do
+                thunk ()
+                Coop-Step-Done
+            end with do
+                | raise :std/task-cancelled -> do
+                    on-abort ()
+                    Coop-Step-Aborted
                 end
-            end with k do
+                | raise err -> do
+                    on-fail err
+                    Coop-Step-Fail err
+                end
+            end) with k do
                 | protocol.Coop-Yield probe -> if is-my-scope probe then do
                     Coop-Step-Yield (sig -> k.resume sig)
                 end else if is-sub then do
-                    k.decline ()
+                    res = protocol.Coop-Yield probe
+                    note-parent-abort res
+                    k.resume res
                 end else do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Fork (probe, child) -> if is-my-scope probe then do
                     Coop-Step-Fork (child, res -> k.resume res)
                 end else if is-sub then do
-                    k.decline ()
+                    res = protocol.Coop-Fork (probe, child)
+                    when (match res do
+                        | Coop-Fork-Abort -> true
+                        | _ -> false
+                    end) do
+                        root-cancelled := true
+                    end
+                    k.resume res
                 end else do
                     k.resume Coop-Fork-Foreign
                 end
                 | protocol.Coop-Wait (probe, tid) -> if is-my-scope probe then do
                     Coop-Step-Wait (tid, sig -> k.resume sig)
                 end else if is-sub then do
-                    k.decline ()
+                    res = protocol.Coop-Wait (probe, tid)
+                    note-parent-abort res
+                    k.resume res
                 end else do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Cancel (probe, tid) -> if is-my-scope probe then do
                     Coop-Step-Cancel (tid, sig -> k.resume sig)
                 end else if is-sub then do
-                    k.decline ()
+                    res = protocol.Coop-Cancel (probe, tid)
+                    note-parent-abort res
+                    k.resume res
                 end else do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Park (probe, key) -> if is-my-scope probe then do
                     Coop-Step-Park (key, sig -> k.resume sig)
                 end else if is-sub then do
-                    k.decline ()
+                    res = protocol.Coop-Park (probe, key)
+                    note-parent-abort res
+                    k.resume res
                 end else do
                     k.resume Coop-Foreign
                 end
                 | protocol.Coop-Wake (probe, key, all) -> if is-my-scope probe then do
                     Coop-Step-Wake (key, all, sig -> k.resume sig)
                 end else if is-sub then do
-                    k.decline ()
+                    res = protocol.Coop-Wake (probe, key, all)
+                    note-parent-abort res
+                    k.resume res
+                end else do
+                    k.resume Coop-Foreign
+                end
+                | protocol.Coop-Check probe -> if is-my-scope probe then do
+                    k.resume Coop-Continue
+                end else if is-sub then do
+                    res = protocol.Coop-Check probe
+                    note-parent-abort res
+                    k.resume res
                 end else do
                     k.resume Coop-Foreign
                 end
             end
 
             mut next-sig = -2
+            do-check :: () -> () can (Coop-Check, Condition)
+            do-check = -> do
+                ensure-open ()
+                match protocol.Coop-Check my-token do
+                    | Coop-Continue -> ()
+                    | Coop-Abort -> raise :std/task-cancelled
+                    | Coop-Foreign -> raise-foreign-scope ()
+                end
+            end
             do-yield :: () -> () can (Coop-Yield, Condition)
             do-yield = -> do
                 ensure-open ()
@@ -259,9 +310,9 @@ std = mod do
                     | Coop-Foreign -> raise-foreign-scope ()
                 end
             end
-            do-new-signal :: () -> Int can Condition
+            do-new-signal :: () -> Int can (Coop-Check, Condition)
             do-new-signal = -> do
-                ensure-open ()
+                do-check ()
                 sig-id = next-sig
                 next-sig := next-sig - 1
                 sig-id
@@ -309,6 +360,7 @@ std = mod do
                 park = do-park,
                 wake = do-wake,
                 wake-all = do-wake-all,
+                check = do-check,
             }
 
             mut root-result = None
@@ -321,7 +373,7 @@ std = mod do
             mut next-id = 1
             mut live-ids = set-conj 0 (set-empty ())
             mut ready-front = [(0, sig -> match sig do
-                | Coop-Continue -> run-task root-thunk
+                | Coop-Continue -> run-task (root-thunk, -> (), _ -> ())
                 | Coop-Abort -> Coop-Step-Aborted
                 | Coop-Foreign -> Coop-Step-Aborted
             end)]
@@ -330,7 +382,6 @@ std = mod do
             mut task-waiters = {}
             mut sig-waiters = {}
             mut first-err = None
-            mut root-cancelled = false
 
             record-err = err -> match first-err do
                 | None -> do first-err := Some err end
@@ -508,7 +559,11 @@ std = mod do
                 drain-until-empty ()
             end
 
-            handle-step = (cur-id, step) -> match step do
+            handle-step = (cur-id, step) -> if root-cancelled then do
+                drain-cancel step
+                wake-waiters cur-id
+                cancel-all ()
+            end else match step do
                 | Coop-Step-Done -> wake-waiters cur-id
                 | Coop-Step-Aborted -> if cur-id == 0 then do
                     root-cancelled := true
@@ -523,12 +578,12 @@ std = mod do
                     cancel-all ()
                 end
                 | Coop-Step-Yield k -> push-ready (cur-id, k)
-                | Coop-Step-Fork (child-thunk, k-id) -> do
+                | Coop-Step-Fork (child-spec, k-id) -> do
                     child-id = next-id
                     next-id := next-id + 1
                     live-ids := set-conj child-id live-ids
                     push-ready (child-id, sig -> match sig do
-                        | Coop-Continue -> run-task child-thunk
+                        | Coop-Continue -> run-task child-spec
                         | Coop-Abort -> Coop-Step-Aborted
                         | Coop-Foreign -> Coop-Step-Aborted
                     end)
@@ -612,15 +667,13 @@ std = mod do
 
             match first-err do
                 | Some err -> raise err
-                | None -> match root-result do
+                | None -> if root-cancelled then do
+                    raise :std/task-cancelled
+                end else match root-result do
                     | Some val -> val
-                    | None -> if root-cancelled then do
-                        raise :std/task-cancelled
-                    end else do
-                        raise :std/scope-aborted (Cond-Msg {
-                            message = "Structured `scope` exited without producing a value",
-                        })
-                    end
+                    | None -> raise :std/scope-aborted (Cond-Msg {
+                        message = "Structured `scope` exited without producing a value",
+                    })
                 end
             end
         end
@@ -647,6 +700,9 @@ std = mod do
                 message = "Cannot use a foreign or closed `std.concurrency` scope handle",
             })
             | protocol.Coop-Wake _ -> raise :std/scope-closed (Cond-Msg {
+                message = "Cannot use a foreign or closed `std.concurrency` scope handle",
+            })
+            | protocol.Coop-Check _ -> raise :std/scope-closed (Cond-Msg {
                 message = "Cannot use a foreign or closed `std.concurrency` scope handle",
             })
         end
@@ -782,6 +838,20 @@ std = mod do
                 ()
             end
 
+            enqueue-checked = item -> do
+                if waiters-recv > pending-wake-recv then do
+                    s.wake not-empty
+                    pending-wake-recv := pending-wake-recv + 1
+                end else do
+                    s.check ()
+                end
+                b = back
+                back := []
+                back := [..b, item]
+                len := len + 1
+                ()
+            end
+
             dequeue = -> match front do
                 | [item, ..rest-items] -> do
                     front := rest-items
@@ -801,77 +871,117 @@ std = mod do
                 end
             end
 
+            dequeue-checked-nonempty = -> do
+                if waiters-send > pending-wake-send then do
+                    s.wake not-full
+                    pending-wake-send := pending-wake-send + 1
+                end else do
+                    s.check ()
+                end
+                match front do
+                    | [item, ..rest-items] -> do
+                        front := rest-items
+                        len := len - 1
+                        Some item
+                    end
+                    | [] -> match back do
+                        | [item, ..rest-items] -> do
+                            back := []
+                            front := rest-items
+                            len := len - 1
+                            Some item
+                        end
+                        | [] -> None
+                    end
+                end
+            end
+
+            send-loop = item -> if closed then do
+                raise :std/queue-closed (Cond-Msg {
+                    message = "Cannot send to a closed queue",
+                })
+            end else if len < cap then do
+                enqueue item
+            end else do
+                waiters-send := waiters-send + 1
+                handle do
+                    s.park not-full
+                    waiters-send := waiters-send - 1
+                    when (pending-wake-send > 0) do
+                        pending-wake-send := pending-wake-send - 1
+                    end
+                end with k do
+                    | raise :std/task-cancelled -> do
+                        waiters-send := waiters-send - 1
+                        when (pending-wake-send > 0) do
+                            pending-wake-send := pending-wake-send - 1
+                        end
+                        when (len < cap) do
+                            wake-one-send ()
+                        end
+                        k.decline ()
+                    end
+                    | raise :std/scope-closed -> do
+                        waiters-send := waiters-send - 1
+                        k.decline ()
+                    end
+                end
+                send-loop item
+            end
+
+            recv-loop = -> match dequeue () do
+                | Some item -> Some item
+                | None -> if closed then do
+                    None
+                end else do
+                    waiters-recv := waiters-recv + 1
+                    handle do
+                        s.park not-empty
+                        waiters-recv := waiters-recv - 1
+                        when (pending-wake-recv > 0) do
+                            pending-wake-recv := pending-wake-recv - 1
+                        end
+                    end with k do
+                        | raise :std/task-cancelled -> do
+                            waiters-recv := waiters-recv - 1
+                            when (pending-wake-recv > 0) do
+                                pending-wake-recv := pending-wake-recv - 1
+                            end
+                            when (len > 0) do
+                                wake-one-recv ()
+                            end
+                            k.decline ()
+                        end
+                        | raise :std/scope-closed -> do
+                            waiters-recv := waiters-recv - 1
+                            k.decline ()
+                        end
+                    end
+                    recv-loop ()
+                end
+            end
+
             Queue {
-                send = item -> do
-                    go = -> if closed then do
-                        raise :std/queue-closed (Cond-Msg {
-                            message = "Cannot send to a closed queue",
-                        })
-                    end else if len < cap then do
-                        enqueue item
-                    end else do
-                        waiters-send := waiters-send + 1
-                        handle do
-                            s.park not-full
-                            waiters-send := waiters-send - 1
-                            when (pending-wake-send > 0) do
-                                pending-wake-send := pending-wake-send - 1
-                            end
-                        end with k do
-                            | raise :std/task-cancelled -> do
-                                waiters-send := waiters-send - 1
-                                when (pending-wake-send > 0) do
-                                    pending-wake-send := pending-wake-send - 1
-                                end
-                                when (len < cap) do
-                                    wake-one-send ()
-                                end
-                                k.decline ()
-                            end
-                            | raise :std/scope-closed -> do
-                                waiters-send := waiters-send - 1
-                                k.decline ()
-                            end
-                        end
-                        go ()
-                    end
-                    go ()
+                send = item -> if closed then do
+                    s.check ()
+                    raise :std/queue-closed (Cond-Msg {
+                        message = "Cannot send to a closed queue",
+                    })
+                end else if len < cap then do
+                    enqueue-checked item
+                end else do
+                    send-loop item
                 end,
-                recv = -> do
-                    go = -> match dequeue () do
-                        | Some item -> Some item
-                        | None -> if closed then do
-                            None
-                        end else do
-                            waiters-recv := waiters-recv + 1
-                            handle do
-                                s.park not-empty
-                                waiters-recv := waiters-recv - 1
-                                when (pending-wake-recv > 0) do
-                                    pending-wake-recv := pending-wake-recv - 1
-                                end
-                            end with k do
-                                | raise :std/task-cancelled -> do
-                                    waiters-recv := waiters-recv - 1
-                                    when (pending-wake-recv > 0) do
-                                        pending-wake-recv := pending-wake-recv - 1
-                                    end
-                                    when (len > 0) do
-                                        wake-one-recv ()
-                                    end
-                                    k.decline ()
-                                end
-                                | raise :std/scope-closed -> do
-                                    waiters-recv := waiters-recv - 1
-                                    k.decline ()
-                                end
-                            end
-                            go ()
-                        end
-                    end
-                    go ()
+                recv = -> if len > 0 then do
+                    dequeue-checked-nonempty ()
+                end else if closed then do
+                    s.check ()
+                    None
+                end else do
+                    recv-loop ()
                 end,
                 close = -> do
+                    s.check ()
                     closed := true
                     when (waiters-recv > 0) do
                         pending-wake-recv := waiters-recv
@@ -883,13 +993,19 @@ std = mod do
                     end
                     ()
                 end,
-                try-send = item -> if closed or len >= cap then do
-                    false
-                end else do
-                    enqueue item
-                    true
+                try-send = item -> do
+                    s.check ()
+                    if closed or len >= cap then do
+                        false
+                    end else do
+                        enqueue item
+                        true
+                    end
                 end,
-                try-recv = -> dequeue (),
+                try-recv = -> do
+                    s.check ()
+                    dequeue ()
+                end,
             }
         end
 

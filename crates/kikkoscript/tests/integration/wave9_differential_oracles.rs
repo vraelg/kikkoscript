@@ -18223,32 +18223,70 @@ end
         Data::Integer(42)
     );
 
-    // --- R20-A-C2: Arc<str> SingletonTy avoids OOM amplification across repeated calls ---
+    // --- R20-A-C2 & R21-A-M3: Arc<str> SingletonTy + string-weighted metering avoids OOM amplification ---
     {
         let s256k = "a".repeat(256 * 1024);
-        let mut src_id = format!("id = x -> x\nv = \"{s256k}\"\n");
+        // Small positive control with genuine SingletonTy::String annotation (`v :: "{s256k}"`).
+        let mut src_small = format!("id = x -> x\nv :: \"{s256k}\" = \"{s256k}\"\n");
+        for _ in 0..40 {
+            src_small.push_str("_ = id v\n");
+        }
+        src_small.push_str("42\n");
+        let t_small = Instant::now();
+        assert_eq!(
+            eval_standalone(&src_small)
+                .expect("R20-A-C2/R21-A-M3 annotated 256KiB singleton x 40 id v must succeed"),
+            Data::Integer(42)
+        );
+        assert!(t_small.elapsed().as_secs() < 5);
+
+        // Large annotated singleton amplification must fail fast at the complexity limit with zero OOM.
+        let mut src_id = format!("id = x -> x\nv :: \"{s256k}\" = \"{s256k}\"\n");
         for _ in 0..1_200 {
             src_id.push_str("_ = id v\n");
         }
         src_id.push_str("42\n");
         let t0 = Instant::now();
-        assert_eq!(
-            eval_standalone(&src_id).expect("R20-A-C2 256KiB x 1200 id v must succeed"),
-            Data::Integer(42)
+        let err_id = eval_standalone(&src_id)
+            .expect_err("R20-A-C2/R21-A-M3 annotated 256KiB singleton x 1200 id v must hit complexity limit")
+            .to_string();
+        assert!(
+            err_id.contains("complexity limit"),
+            "expected complexity limit error, got: {err_id}"
         );
         assert!(t0.elapsed().as_secs() < 5);
 
-        let mut src_boom = format!("boom = x -> raise x\nv = \"{s256k}\"\nf = () -> do\n");
+        let mut src_boom =
+            format!("boom = x -> raise x\nv :: \"{s256k}\" = \"{s256k}\"\nf = () -> do\n");
         for _ in 0..600 {
             src_boom.push_str("    _ = boom v\n");
         }
         src_boom.push_str("    0\nend\n42\n");
         let t1 = Instant::now();
-        assert_eq!(
-            eval_standalone(&src_boom).expect("R20-A-C2 256KiB x 600 boom v must succeed"),
-            Data::Integer(42)
+        let err_boom = eval_standalone(&src_boom)
+            .expect_err("R20-A-C2/R21-A-M3 annotated 256KiB singleton x 600 boom v must hit complexity limit")
+            .to_string();
+        assert!(
+            err_boom.contains("complexity limit"),
+            "expected complexity limit error, got: {err_boom}"
         );
         assert!(t1.elapsed().as_secs() < 5);
+
+        // Lambda-parameter annotated singleton variant.
+        let mut src_lam = format!("id = x -> x\nf = (v :: \"{s256k}\") -> do\n");
+        for _ in 0..1_200 {
+            src_lam.push_str("    _ = id v\n");
+        }
+        src_lam.push_str(&format!("    42\nend\nf \"{s256k}\"\n"));
+        let t2 = Instant::now();
+        let err_lam = eval_standalone(&src_lam)
+            .expect_err("R20-A-C2/R21-A-M3 lambda-param 256KiB singleton x 1200 id v must hit complexity limit")
+            .to_string();
+        assert!(
+            err_lam.contains("complexity limit"),
+            "expected complexity limit error, got: {err_lam}"
+        );
+        assert!(t2.elapsed().as_secs() < 5);
     }
 
     // --- R20-A-C3 & R20-A-H3: 2 MiB debug-stack safety across typechecker and LSP `analyze_document` ---
@@ -18580,5 +18618,1588 @@ f 42
             .expect("R20-B-M2 equivalent record rows in intersection-negation must collapse to Never"),
             Data::Integer(42)
         );
+    }
+}
+
+/// Deterministic regression suite for Wave 9b Round 21 independent verification
+/// (Panels A and B, 14 deduplicated findings).
+#[test]
+fn wave9b_r21_regressions() {
+    use kikkoscript::{inspect::analyze_document, Data, Host};
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn eval_standalone(src: &str) -> Result<Data, String> {
+        let bc = Host::sandbox(500_000)
+            .compile_bytecode(Source::new(src, Path::new("r21.kk")))
+            .map_err(|e| e.to_string())?;
+        Host::sandbox(2_000_000)
+            .run_bytecode(bc)
+            .map_err(|e| e.to_string())
+    }
+
+    // --- R21-A-C1: String-weighted metering across Ty::Named, Ty::EffectHandle, FieldRow::Extend, EffectRow::Extend ---
+    {
+        let name_1m = format!("T{}", "a".repeat(1024 * 1024 - 1));
+        let name_256k = format!("T{}", "a".repeat(256 * 1024 - 1));
+        let fld_1m = format!("f{}", "a".repeat(1024 * 1024 - 1));
+        let eff_1m = format!("E{}", "a".repeat(1024 * 1024 - 1));
+
+        // Positive controls with small call counts must still succeed cleanly.
+        let small_ok: Vec<(&str, String)> = vec![
+            (
+                "Named 1MiB small",
+                format!("type {name_1m} = | Mk\nid = x -> x\nv = Mk\n_ = id v\n_ = id v\n42\n"),
+            ),
+            (
+                "EffectHandle 1MiB small",
+                format!("effect {eff_1m}\nid = x -> x\nv = {eff_1m}\n_ = id v\n_ = id v\n42\n"),
+            ),
+            (
+                "FieldRow 1MiB small",
+                format!(
+                    "id = x -> x\nf = (v :: {{ {fld_1m} :: Int }}) -> do\n    _ = id v\n    _ = id v\n    42\nend\n42\n"
+                ),
+            ),
+            (
+                "EffectRow 1MiB small",
+                format!(
+                    "effect {eff_1m}\nid = x -> x\nv = () -> {eff_1m} ()\n_ = id v\n_ = id v\n42\n"
+                ),
+            ),
+        ];
+        for (label, src) in &small_ok {
+            let t0 = Instant::now();
+            assert_eq!(
+                eval_standalone(src).unwrap_or_else(|e| panic!("R21-A-C1 {label} must succeed: {e}")),
+                Data::Integer(42)
+            );
+            assert!(t0.elapsed().as_secs() < 5, "R21-A-C1 {label} timed out");
+        }
+
+        // Amplification cases must hit the complexity limit sub-5s with zero OOM.
+        let limit_cases: Vec<(&str, String)> = vec![
+            (
+                "Named 1MiB 1100x id",
+                format!(
+                    "type {name_1m} = | Mk\nid = x -> x\nv = Mk\n{}42\n",
+                    "_ = id v\n".repeat(1_100)
+                ),
+            ),
+            (
+                "Named 1MiB 1100x boom",
+                format!(
+                    "type {name_1m} = | Mk\nboom = x -> raise x\nv = Mk\nf = () -> do\n{}    0\nend\n42\n",
+                    "    _ = boom v\n".repeat(1_100)
+                ),
+            ),
+            (
+                "Named 256KiB 4500x id",
+                format!(
+                    "type {name_256k} = | Mk\nid = x -> x\nv = Mk\n{}42\n",
+                    "_ = id v\n".repeat(4_500)
+                ),
+            ),
+            (
+                "EffectHandle 1MiB 1100x id",
+                format!(
+                    "effect {eff_1m}\nid = x -> x\nv = {eff_1m}\n{}42\n",
+                    "_ = id v\n".repeat(1_100)
+                ),
+            ),
+            (
+                "FieldRow param 1MiB 1100x id",
+                format!(
+                    "id = x -> x\nf = (v :: {{ {fld_1m} :: Int }}) -> do\n{}    42\nend\n42\n",
+                    "    _ = id v\n".repeat(1_100)
+                ),
+            ),
+            (
+                "FieldRow record-merge 1MiB 600x id",
+                format!(
+                    "record A = {{ a :: Int }}\nrecord B = {{ {fld_1m} :: Int }}\nid = x -> x\nv = record-merge (A {{ a = 1 }}) (B {{ {fld_1m} = 2 }})\n{}42\n",
+                    "_ = id v\n".repeat(600)
+                ),
+            ),
+            (
+                "EffectRow 1MiB 1100x id",
+                format!(
+                    "effect {eff_1m}\nid = x -> x\nv = () -> {eff_1m} ()\n{}42\n",
+                    "_ = id v\n".repeat(1_100)
+                ),
+            ),
+            (
+                "Shared-tag EffectRow 1MiB 35000x calls (R22-A-H1)",
+                format!(
+                    "effect {eff_1m}\nf = () -> {eff_1m} ()\ng = () -> do\n{}    0\nend\n0\n",
+                    "    _ = f ()\n".repeat(35_000)
+                ),
+            ),
+        ];
+        for (label, src) in &limit_cases {
+            let t0 = Instant::now();
+            let err = eval_standalone(src)
+                .expect_err(&format!("R21-A-C1 {label} must hit complexity limit"));
+            assert!(
+                err.contains("complexity limit"),
+                "R21-A-C1 {label} expected complexity limit, got: {err}"
+            );
+            assert!(t0.elapsed().as_secs() < 5, "R21-A-C1 {label} timed out");
+        }
+    }
+
+    // --- R21-A-C2: Bounded memoized trait escape-sink search prevents B^D exponential hang ---
+    {
+        let gen_trait_tree = |b_width: usize, depth: usize| -> String {
+            let mut lines = vec![
+                "trait Sink a can e do".to_string(),
+                "    sink :: a -> () can e".to_string(),
+                "end".to_string(),
+                "impl Sink Int can Condition do".to_string(),
+                "    sink = x -> raise x".to_string(),
+                "end".to_string(),
+            ];
+            for b in 0..b_width {
+                lines.push(format!("type Box{b} a = | Box{b} a"));
+            }
+            for d in 0..=depth {
+                lines.push(format!("trait T{d} a do"));
+                lines.push(format!("    t{d} :: a -> Int"));
+                lines.push("end".to_string());
+            }
+            for b in 0..b_width {
+                lines.push(format!("impl T{depth} (Box{b} Int) do"));
+                lines.push(format!("    t{depth} = _ -> 1"));
+                lines.push("end".to_string());
+            }
+            for d in (0..depth).rev() {
+                for b in 0..b_width {
+                    lines.push(format!("impl T{} a => T{d} (Box{b} a) do", d + 1));
+                    lines.push(format!(
+                        "    t{d} = x -> match x do | Box{b} y -> t{} y end",
+                        d + 1
+                    ));
+                    lines.push("end".to_string());
+                }
+            }
+            lines.push("g = x -> do".to_string());
+            lines.push("    effect E".to_string());
+            lines.push("    _ = t0 x".to_string());
+            lines.push("    42".to_string());
+            lines.push("end".to_string());
+            lines.push("42".to_string());
+            lines.join("\n")
+        };
+
+        for (b_width, depth) in [(4usize, 13usize), (4, 16), (8, 15)] {
+            let src = gen_trait_tree(b_width, depth);
+            let t0 = Instant::now();
+            assert_eq!(
+                eval_standalone(&src)
+                    .unwrap_or_else(|e| panic!("R21-A-C2 B={b_width} D={depth} failed: {e}")),
+                Data::Integer(42)
+            );
+            assert!(
+                t0.elapsed().as_secs() < 5,
+                "R21-A-C2 B={b_width} D={depth} took too long"
+            );
+        }
+    }
+
+    // --- R21-A-C3 / R22-A-C1: 2 MiB debug-stack safety across all 8 unparenthesized hybrid/narrow.rs shapes at depth 120 ---
+    {
+        let handle = std::thread::Builder::new()
+            .name("r22-2mib-stack".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let wrap_n = |n: usize, base: &str, f: &dyn Fn(&str) -> String| -> String {
+                    let mut s = base.to_string();
+                    for _ in 0..n {
+                        s = f(&s);
+                    }
+                    s
+                };
+                let d = 120;
+                let cases: Vec<(&str, String)> = vec![
+                    (
+                        "infer_set_match_guard",
+                        format!(
+                            "f = (x :: Int | String) -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "match x do | y if is-int y -> {inner} | _ -> 0 end"
+                            ))
+                        ),
+                    ),
+                    (
+                        "check_set_match_guard",
+                        format!(
+                            "f :: (Int | String) -> Int | String\nf = x -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "match x do | y if is-int y -> {inner} | _ -> \"a\" end"
+                            ))
+                        ),
+                    ),
+                    (
+                        "check_union_guard_match",
+                        format!(
+                            "f :: (Int | String) -> Int | String\nf = x -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "match x do | y if is-int y -> {inner} | y if is-string y -> \"b\" end"
+                            ))
+                        ),
+                    ),
+                    (
+                        "infer_union_guard_match",
+                        format!(
+                            "f = (x :: Int | String) -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "match x do | y if is-int y -> {inner} | y if is-string y -> 0 end"
+                            ))
+                        ),
+                    ),
+                    (
+                        "check_union_narrow_if",
+                        format!(
+                            "f :: (Int | String) -> Int | String\nf = x -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "if is-int x then {inner} else \"a\""
+                            ))
+                        ),
+                    ),
+                    (
+                        "castagna_inter_if",
+                        format!(
+                            "f :: (Int -> Int) & (String -> String)\nf = x -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "if is-int x then {inner} else x"
+                            ))
+                        ),
+                    ),
+                    (
+                        "true_set_match_1_2_string",
+                        format!(
+                            "f :: (1 | 2 | String) -> Int | String\nf = x -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "match x do | y if is-int y -> {inner} | _ -> \"a\" end"
+                            ))
+                        ),
+                    ),
+                    (
+                        "castagna_inter_guard_match",
+                        format!(
+                            "f :: (Int -> Int) & (String -> String)\nf = x -> {}\nf 1\n",
+                            wrap_n(d, "1", &|inner| format!(
+                                "match x do | y if is-int y -> {inner} | y if is-string y -> y end"
+                            ))
+                        ),
+                    ),
+                ];
+
+                for (name, src) in &cases {
+                    let compiled = Host::sandbox(500_000)
+                        .compile_bytecode(Source::new(src, Path::new("r22_stack.kk")));
+                    assert!(
+                        compiled.is_ok(),
+                        "R22-A-C1 {name} depth-120 compile_bytecode failed: {:?}",
+                        compiled.err()
+                    );
+                    let analysis = analyze_document(Source::named(src, &format!("{name}.kk")));
+                    assert!(
+                        analysis.diagnostics.is_empty(),
+                        "R22-A-C1 {name} depth-120 LSP diagnostics must be empty, got: {:?}",
+                        analysis.diagnostics
+                    );
+                }
+            })
+            .expect("spawn r22-2mib-stack thread");
+        handle
+            .join()
+            .expect("R22-A-C1 2 MiB debug-stack thread must complete without stack overflow");
+    }
+
+    // --- R21-A-C4: Inner-scope shadowing into restored_qnames cannot bypass R20-B-C2 ---
+    {
+        let err = eval_standalone(
+            r#"
+leak = () -> do
+    inner = mod do
+        @pub { Wrap }
+        type Wrap a = | Wrap a
+    end
+    use inner.{ Wrap }
+    effect Secret
+    w = Wrap Secret
+    type Wrap = | Dummy
+    (w, (-> Secret ()))
+end
+leak ()
+0
+"#,
+        )
+        .expect_err("R21-A-C4 inner-scope shadowing into restored_qnames must be rejected");
+        assert!(
+            err.contains("escapes its declaring scope"),
+            "R21-A-C4 expected local-effect escape error, got: {err}"
+        );
+
+        // Opaque outer ADT shadowed by an inner non-opaque type must also stay blocked.
+        let err_opaque = eval_standalone(
+            r#"
+m = mod do
+    @pub { Box, mk }
+    opaque type Box a = | Box a
+    mk = x -> Box x
+end
+use m.{ Box }
+leak = () -> do
+    effect Secret
+    w = m.mk Secret
+    type Box = | Dummy
+    (w, (-> Secret ()))
+end
+leak ()
+0
+"#,
+        )
+        .expect_err("R21-A-C4 opaque outer ADT shadowed inside scope must be rejected");
+        assert!(
+            err_opaque.contains("escapes its declaring scope"),
+            "R21-A-C4 opaque outer expected local-effect escape error, got: {err_opaque}"
+        );
+
+        // Positive control: genuinely outer exported non-opaque ADT stays accessible outside
+        // even when its bare name is shadowed inside the scope.
+        assert_eq!(
+            eval_standalone(
+                r#"
+outer = mod do
+    @pub { OuterWrap, mk }
+    type OuterWrap a = | OuterWrap a
+    mk = x -> OuterWrap x
+end
+use outer.{ OuterWrap }
+ok = () -> do
+    effect Secret
+    w = outer.mk Secret
+    type OuterWrap = | Dummy
+    (w, (-> Secret ()))
+end
+(w, f) = ok ()
+match w do
+    | OuterWrap h -> handle (f ()) with do
+        | h () -> 42
+    end
+end
+"#
+            )
+            .expect("R21-A-C4 outer non-opaque ADT positive control must succeed"),
+            Data::Integer(42)
+        );
+    }
+
+    // --- R21-B-C1: Open FieldRow tails must be linked in check_subtype_record_record / check_subtype_named_record ---
+    {
+        let c1_rejects: &[(&str, &str)] = &[
+            (
+                "structural leaked.payload ()",
+                r#"
+record A = { x :: Int }
+record B = { payload :: Int }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+s = record-merge (A { x = 1 }) (B { payload = 42 })
+leaked = id-open s
+leaked.payload ()
+"#,
+            ),
+            (
+                "structural leaked.nonexistent + 1",
+                r#"
+record A = { x :: Int }
+record B = { payload :: Int }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+s = record-merge (A { x = 1 }) (B { payload = 42 })
+leaked = id-open s
+leaked.nonexistent + 1
+"#,
+            ),
+            (
+                "structural pure local-effect escape",
+                r#"
+record A = { x :: Int }
+record B a = { payload :: a }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+leak = () -> do
+    effect Secret
+    s = record-merge (A { x = 1 }) (B { payload = (-> Secret ()) })
+    leaked = id-open s
+    g :: () -> ()
+    g = leaked.payload
+    g
+end
+leak () ()
+"#,
+            ),
+            (
+                "structural FieldRow raise escape-sink",
+                r#"
+record A = { x :: Int }
+record B a = { payload :: a }
+record Tag = { t :: Int }
+sink = r -> do
+    _ :: Int | String = r.x
+    m = record-merge (Tag { t = 0 }) r
+    raise m
+end
+handle (do
+    effect Secret
+    s = record-merge (A { x = 1 }) (B { payload = (-> Secret ()) })
+    sink s
+    42
+end) with do
+    | raise rec -> rec.payload ()
+end
+"#,
+            ),
+            (
+                "nominal leaked.payload ()",
+                r#"
+record Box = { x :: Int, payload :: Int }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+leaked = id-open (Box { x = 1, payload = 42 })
+leaked.payload ()
+"#,
+            ),
+            (
+                "nominal leaked.nonexistent + 1",
+                r#"
+record Box = { x :: Int, payload :: Int }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+leaked = id-open (Box { x = 1, payload = 42 })
+leaked.nonexistent + 1
+"#,
+            ),
+            (
+                "nominal pure local-effect escape",
+                r#"
+record Box a = { x :: Int, payload :: a }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+leak = () -> do
+    effect Secret
+    leaked = id-open (Box { x = 1, payload = (-> Secret ()) })
+    g :: () -> ()
+    g = leaked.payload
+    g
+end
+leak () ()
+"#,
+            ),
+            (
+                "nominal FieldRow raise escape-sink",
+                r#"
+record Box a = { x :: Int, payload :: a }
+record Tag = { t :: Int }
+sink = r -> do
+    _ :: Int | String = r.x
+    m = record-merge (Tag { t = 0 }) r
+    raise m
+end
+handle (do
+    effect Secret
+    sink (Box { x = 1, payload = (-> Secret ()) })
+    42
+end) with do
+    | raise rec -> rec.payload ()
+end
+"#,
+            ),
+        ];
+        for (label, src) in c1_rejects {
+            let err = eval_standalone(src)
+                .expect_err(&format!("R21-B-C1 {label} must fail static typecheck"));
+            assert!(
+                err.contains("Type mismatch")
+                    || err.contains("missing required field")
+                    || err.contains("Effect mismatch")
+                    || err.contains("escapes its declaring scope"),
+                "R21-B-C1 {label} unexpected error: {err}"
+            );
+        }
+
+        // Positive control: sound open FieldRow merge preserving field types.
+        assert_eq!(
+            eval_standalone(
+                r#"
+record Box = { x :: Int, payload :: Int }
+record Tag = { t :: Int }
+id-open = r -> do
+    _ :: Int | String = r.x
+    record-merge (Tag { t = 0 }) r
+end
+ok = id-open (Box { x = 1, payload = 42 })
+ok.payload
+"#
+            )
+            .expect("R21-B-C1 positive open FieldRow control must succeed"),
+            Data::Integer(42)
+        );
+    }
+
+    // --- R21-B-C2: Set-theoretic negation and universal-union subsumption cannot erase local effects ---
+    {
+        let c2_rejects: &[(&str, &str)] = &[
+            (
+                "mono raise (not Int) -> ()",
+                r#"
+sink :: not Int -> () can Condition
+sink = x -> raise x
+handle (do
+    effect Secret
+    sink (-> Secret ())
+    42
+end) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "mono warn (not Int) -> ()",
+                r#"
+sink :: not Int -> () can Warning
+sink = x -> warn x
+handle (do
+    effect Secret
+    sink (-> Secret ())
+    42
+end) with k do
+    | warn g -> k.resume (g ())
+end
+"#,
+            ),
+            (
+                "Castagna intersection (not Int) -> ()",
+                r#"
+sink :: (Int -> ()) & (not Int -> () can Condition)
+sink = x -> if is-int x then () else raise x
+handle (do
+    effect Secret
+    sink (-> Secret ())
+    42
+end) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "direct (-> Secret ()) :: not Int",
+                r#"
+leak = () -> do
+    effect Secret
+    ((-> Secret ()) :: not Int)
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "g :: Int -> not Int",
+                r#"
+leak = () -> do
+    effect Secret
+    g :: Int -> not Int
+    g = _ -> (-> Secret ())
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "module export val :: not Int",
+                r#"
+m = mod do
+    @pub { val }
+    effect Secret
+    val :: not Int
+    val = (-> Secret ())
+end
+0
+"#,
+            ),
+            (
+                "outer mut cell :: not Int",
+                r#"
+mut cell :: not Int = "init"
+do
+    effect Secret
+    cell := ((-> Secret ()) :: not Int)
+    42
+end
+"#,
+            ),
+            (
+                "outer EffectHandle Store",
+                r#"
+effect Store
+handle (do
+    effect Secret
+    Store ((-> Secret ()) :: not Int)
+    42
+end) with do
+    | Store _ -> 0
+end
+"#,
+            ),
+            (
+                "list [(-> Secret ()) :: not Int]",
+                r#"
+leak = () -> do
+    effect Secret
+    [((-> Secret ()) :: not Int)]
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "universal union Int | not Int",
+                r#"
+leak = () -> do
+    effect Secret
+    ((-> Secret ()) :: Int | not Int)
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "top-level polymorphic hide :: (() -> () can e) -> not Int",
+                r#"
+hide :: (() -> () can e) -> not Int
+hide = f -> f
+leak = () -> do
+    effect Secret
+    hide (-> Secret ())
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R22-B-C1 Repro A: (Option Int -> ()) & (Int -> () can Secret) into Int | not Int",
+                r#"
+leak = () -> do
+    effect Secret
+    f :: (Option Int -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: Int | not Int
+    g = f
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R22-B-C1 Repro B: (String -> ()) & (Int -> () can Secret) into R | not R",
+                r#"
+record R = { a :: Int }
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: R | not R
+    g = f
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R22-B-C1 Repro C: (String -> ()) & (Int -> () can Secret) into (String -> ()) | Int",
+                r#"
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: (String -> ()) | Int
+    g = f
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R22-B-C1 Repro D: direct arrow subsumption g :: String -> (); g = f into raise g",
+                r#"
+handle (do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: String -> ()
+    g = f
+    raise g
+    42
+end) with do
+    | raise h -> h 1
+end
+"#,
+            ),
+            (
+                "R22-B-C1 Repro E: direct return g :: String -> (); g = f",
+                r#"
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: String -> ()
+    g = f
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R22-B-C1 Repro F: top-level poly drop-arm :: ((String -> ()) & (Int -> () can e)) -> (String -> ())",
+                r#"
+drop-arm :: ((String -> ()) & (Int -> () can e)) -> (String -> ())
+drop-arm = f -> f
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    drop-arm f
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R22-B-C1 Repro G: inter-to-inter dropping conjunct g :: (String -> ()) & (String -> ())",
+                r#"
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: (String -> ()) & (String -> ())
+    g = f
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R23-B-C1 Repro 1: tuple-wrapped intersection into (String -> (), true) | (String -> (), false)",
+                r#"
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    b :: Bool = true
+    p = (f, b)
+    g :: (String -> (), true) | (String -> (), false)
+    g = p
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R23-B-C1 Repro 2: nested 4-way tuple-wrapped intersection into 4-way bool union",
+                r#"
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    b1 :: Bool = true
+    b2 :: Bool = false
+    p = ((f, b1), b2)
+    g :: ((String -> (), true), true) | ((String -> (), true), false) | ((String -> (), false), true) | ((String -> (), false), false)
+    g = p
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R23-B-C1 Repro 3: concrete_rhs path with nominal record R in RHS union",
+                r#"
+record R = { a :: Int }
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    b :: Bool = true
+    p = (f, b)
+    g :: (String -> (), true) | (String -> (), false) | R
+    g = p
+    g
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R23-B-C1 Bonus A: apply_intersection_arrows Case 1 concrete fn into not Int",
+                r#"
+sink :: (Int -> ()) & ((not Int) -> (not Int))
+sink = x -> if is-int x then () else x
+leak = () -> do
+    effect Secret
+    f :: () -> () can Secret
+    f = () -> Secret ()
+    sink f
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R23-B-C1 Bonus B: apply_intersection_arrows Case 1 intersection conjunct drop",
+                r#"
+sink :: (Int -> ()) & ((String -> ()) -> (String -> ()))
+sink = x -> if is-int x then () else x
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    sink f
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "R23-B-C1 Bonus C: apply_intersection_arrows Case 2 tuple-wrapped intersection across bool arms",
+                r#"
+sink :: ((String -> (), true) -> (String -> (), true)) & ((String -> (), false) -> (String -> (), false))
+sink = p -> p
+leak = () -> do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    b :: Bool = true
+    sink (f, b)
+end
+leak ()
+0
+"#,
+            ),
+        ];
+        for (label, src) in c2_rejects {
+            let err = eval_standalone(src).expect_err(&format!(
+                "R21-B-C2 / R22-B-C1 / R23-B-C1 {label} must reject statically"
+            ));
+            assert!(
+                err.contains("escapes its declaring scope"),
+                "R21-B-C2 / R22-B-C1 / R23-B-C1 {label} expected local-effect escape error, got: {err}"
+            );
+        }
+
+        // Positive controls: non-local values against `not Int`, local non-escaping
+        // intersection calls, full-intersection preservation, and non-local tuple-wrapped
+        // intersection coercion continue to succeed.
+        assert_eq!(
+            eval_standalone(
+                r#"
+a :: not Int = "hello"
+b :: not Int = (-> 42)
+42
+"#
+            )
+            .expect("R21-B-C2 non-local `not Int` positive controls must succeed"),
+            Data::Integer(42)
+        );
+        assert_eq!(
+            eval_standalone(
+                r#"
+do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    f "hi"
+    42
+end
+"#
+            )
+            .expect("R22-B-C1 local non-escaping intersection call must succeed"),
+            Data::Integer(42)
+        );
+        assert_eq!(
+            eval_standalone(
+                r#"
+do
+    effect Secret
+    f :: (String -> ()) & (Int -> () can Secret)
+    f = x -> if is-int x then Secret () else ()
+    g :: (String -> ()) & (Int -> () can Secret)
+    g = f
+    g "hi"
+    handle (do
+        g 1
+        0
+    end) with do
+        | Secret () -> 42
+    end
+end
+"#
+            )
+            .expect("R22-B-C1 local full-intersection preservation must succeed"),
+            Data::Integer(42)
+        );
+        assert_eq!(
+            eval_standalone(
+                r#"
+f :: (String -> ()) & (Int -> ())
+f = x -> if is-int x then () else ()
+b :: Bool = true
+p = (f, b)
+g :: (String -> (), true) | (String -> (), false)
+g = p
+match g do
+    | (h, true) -> do
+        h "ok"
+        42
+    end
+    | (h, false) -> do
+        h "no"
+        0
+    end
+end
+"#
+            )
+            .expect("R23-B-C1 non-local tuple-wrapped intersection positive control must succeed"),
+            Data::Integer(42)
+        );
+    }
+
+    // --- R21-B-C3: All 3 remaining trait/impl escape-sink bypasses ---
+    {
+        let c3_rejects: &[(&str, &str)] = &[
+            (
+                "#1 unannotated helper before impl Boom",
+                r#"
+trait Boom a can e do
+    boom :: a -> b -> () can e
+end
+helper = tag -> do
+    effect Secret
+    boom tag (-> Secret () + 0)
+    42
+end
+impl Boom Int can Condition do
+    boom = _ f -> raise f
+end
+handle (helper 1) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "#2a ActiveSelfImpl trigger before sink",
+                r#"
+trait Boom a can e do
+    sink :: a -> b -> () can e
+    trigger :: a -> Int can e
+end
+impl Boom Int can Condition do
+    trigger = tag -> do
+        effect Secret
+        sink tag (-> Secret () + 0)
+        42
+    end
+    sink = _ f -> raise f
+end
+handle (trigger 1) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "#2b ActiveSelfImpl sink before trigger",
+                r#"
+trait Boom a can e do
+    sink :: a -> b -> () can e
+    trigger :: a -> Int can e
+end
+impl Boom Int can Condition do
+    sink = _ f -> raise f
+    trigger = tag -> do
+        effect Secret
+        sink tag (-> Secret () + 0)
+        42
+    end
+end
+handle (trigger 1) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "#2c generic impl Boom [a] recursive call",
+                r#"
+trait Boom a can e do
+    sink :: a -> b -> () can e
+    trigger :: a -> Int can e
+end
+impl Boom [a] can Condition do
+    trigger = xs -> do
+        effect Secret
+        sink [1] (-> Secret () + 0)
+        42
+    end
+    sink = _ f -> raise f
+end
+handle (trigger [1]) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "#3a given_dicts eager g inside constrained fn",
+                r#"
+trait Boom a can e do
+    boom :: a -> b -> () can e
+end
+f :: Boom a can e => a -> Int can e = tag -> do
+    g = x -> boom tag x
+    effect Secret
+    g (-> Secret () + 0)
+    42
+end
+impl Boom Int can Condition do
+    boom = _ x -> raise x
+end
+handle (f 1) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+            (
+                "#3b given_dicts eager g inside constrained impl",
+                r#"
+trait Boom a can e do
+    boom :: a -> b -> () can e
+end
+trait Trigger a can e do
+    trig :: a -> Int can e
+end
+impl Boom a can e => Trigger [a] can e do
+    trig = xs -> match xs do
+        | [tag] -> do
+            g = x -> boom tag x
+            effect Secret
+            g (-> Secret () + 0)
+            42
+        end
+        | _ -> 0
+    end
+end
+impl Boom Int can Condition do
+    boom = _ x -> raise x
+end
+handle (trig [1]) with do
+    | raise g -> g ()
+end
+"#,
+            ),
+        ];
+        for (label, src) in c3_rejects {
+            let err = eval_standalone(src)
+                .expect_err(&format!("R21-B-C3 {label} must reject statically"));
+            assert!(
+                err.contains("escapes its declaring scope"),
+                "R21-B-C3 {label} expected local-effect escape error, got: {err}"
+            );
+        }
+
+        // Positive controls: pure/non-sink traits and constrained impls still allow local effects.
+        assert_eq!(
+            eval_standalone(
+                r#"
+trait Run a do
+    run-it :: a -> (() -> Int can e) -> Int can e
+end
+impl Run Int do
+    run-it = _ f -> f ()
+end
+impl Run a => Run [a] do
+    run-it = xs f -> match xs do
+        | [h] -> run-it h f
+        | _ -> 0
+    end
+end
+do
+    effect Secret
+    handle (run-it [1] (-> Secret ())) with do
+        | Secret () -> 42
+    end
+end
+"#
+            )
+            .expect("R21-B-C3 positive pure constrained trait control must succeed"),
+            Data::Integer(42)
+        );
+    }
+
+    // --- R21-B-C4: dead_mod_syms retirement in pop_decl_scope and same-scope module shadowing ---
+    {
+        let c4_rejects: &[(&str, &str)] = &[
+            (
+                "#1a exiting lambda mod retired to dead_mod_syms",
+                r#"
+mk-wrap = (() -> do
+    inner = mod do
+        @pub { Wrap, mk }
+        type Wrap a = | Wrap a
+        mk = x -> Wrap x
+    end
+    inner.mk
+end) ()
+leak = () -> do
+    effect Secret
+    (mk-wrap Secret, (-> Secret ()))
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "#1b exiting enclosing mod retired to dead_mod_syms",
+                r#"
+outer = mod do
+    @pub { mk-wrap }
+    inner = mod do
+        @pub { Wrap, mk }
+        type Wrap a = | Wrap a
+        mk = x -> Wrap x
+    end
+    mk-wrap = inner.mk
+end
+leak = () -> do
+    effect Secret
+    (outer.mk-wrap Secret, (-> Secret ()))
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "#2 same-scope m = 42 shadowing retires m",
+                r#"
+m = mod do
+    @pub { Wrap, mk }
+    type Wrap a = | Wrap a
+    mk = x -> Wrap x
+end
+mk-wrap = m.mk
+m = 42
+leak = () -> do
+    effect Secret
+    (mk-wrap Secret, (-> Secret ()))
+end
+leak ()
+0
+"#,
+            ),
+            (
+                "#3 R22-B-C2 same-scope trait method m shadowing retires m",
+                r#"
+m = mod do
+    @pub { Wrap, mk }
+    type Wrap a = | Wrap a
+    mk = x -> Wrap x
+end
+mk-wrap = m.mk
+trait T a do
+    m :: a -> Int
+end
+leak = () -> do
+    effect Secret
+    (mk-wrap Secret, (-> Secret ()))
+end
+leak ()
+0
+"#,
+            ),
+        ];
+        for (label, src) in c4_rejects {
+            let err = eval_standalone(src)
+                .expect_err(&format!("R21-B-C4 {label} must reject statically"));
+            assert!(
+                err.contains("escapes its declaring scope"),
+                "R21-B-C4 {label} expected local-effect escape error, got: {err}"
+            );
+        }
+
+        // Positive control: inner-scope `m = 42` shadow keeps outer `m` live at the enclosing scope.
+        assert_eq!(
+            eval_standalone(
+                r#"
+m = mod do
+    @pub { Wrap, mk }
+    type Wrap a = | Wrap a
+    mk = x -> Wrap x
+end
+mk-wrap = m.mk
+ok = () -> do
+    m = 42
+    effect Secret
+    (mk-wrap Secret, (-> Secret ()))
+end
+use m.{ Wrap }
+(w, f) = ok ()
+match w do
+    | Wrap h -> handle (f ()) with do
+        | h () -> 42
+    end
+end
+"#
+            )
+            .expect("R21-B-C4 inner-scope shadow positive control must succeed"),
+            Data::Integer(42)
+        );
+    }
+
+    // --- R21-B-H1: sub-scope child tasks parked on parent-scope ops honor cancel-task cleanly ---
+    {
+        assert_eq!(
+            format!(
+                "{}",
+                eval_standalone(
+                    r#"
+use std.concurrency.{ scope, sub-scope, fork, await, yield, cancel-task, make-queue }
+scope (s1 -> do
+    q = make-queue s1 1
+    mut child-defer = false
+    t = fork s1 (-> sub-scope s1 (s2 -> do
+        c = fork s2 (-> do
+            defer do child-defer := true end
+            q.recv ()
+        end)
+        _ = handle (await s2 c) with do
+            | raise :std/task-cancelled -> None
+        end
+        42
+    end))
+    yield s1
+    yield s1
+    yield s1
+    yield s1
+    cancel-task s1 t
+    res = handle (await s1 t) with do
+        | raise :std/task-cancelled -> -1
+    end
+    (child-defer, res)
+end)
+"#
+                )
+                .expect("R21-B-H1 child parked on parent q.recv must cancel cleanly")
+            ),
+            "(true, -1)"
+        );
+
+        assert_eq!(
+            format!(
+                "{}",
+                eval_standalone(
+                    r#"
+use std.concurrency.{ scope, sub-scope, fork, await, yield, cancel-task, make-queue }
+scope (s1 -> do
+    q = make-queue s1 1
+    blocker = fork s1 (-> q.recv ())
+    mut child-defer = false
+    t = fork s1 (-> sub-scope s1 (s2 -> do
+        c = fork s2 (-> do
+            defer do child-defer := true end
+            await s1 blocker
+        end)
+        _ = handle (await s2 c) with do
+            | raise :std/task-cancelled -> None
+        end
+        42
+    end))
+    yield s1
+    yield s1
+    yield s1
+    yield s1
+    cancel-task s1 t
+    res = handle (await s1 t) with do
+        | raise :std/task-cancelled -> -1
+    end
+    cancel-task s1 blocker
+    (child-defer, res)
+end)
+"#
+                )
+                .expect("R21-B-H1 child parked on await s1 blocker must cancel cleanly")
+            ),
+            "(true, -1)"
+        );
+
+        assert_eq!(
+            format!(
+                "{}",
+                eval_standalone(
+                    r#"
+use std.concurrency.{ scope, sub-scope, fork, await, yield, cancel-task }
+scope (s1 -> do
+    mut child-defer = false
+    t = fork s1 (-> sub-scope s1 (s2 -> do
+        c = fork s2 (-> do
+            defer do child-defer := true end
+            spin = n -> if n <= 0 then 99 else do
+                yield s1
+                spin (n - 1)
+            end
+            spin 100
+        end)
+        _ = handle (await s2 c) with do
+            | raise :std/task-cancelled -> 0
+        end
+        42
+    end))
+    yield s1
+    yield s1
+    yield s1
+    cancel-task s1 t
+    res = handle (await s1 t) with do
+        | raise :std/task-cancelled -> -1
+    end
+    (child-defer, res)
+end)
+"#
+                )
+                .expect("R21-B-H1 child looping on yield s1 must cancel cleanly")
+            ),
+            "(true, -1)"
+        );
+
+        assert_eq!(
+            format!(
+                "{}",
+                eval_standalone(
+                    r#"
+use std.concurrency.{ scope, sub-scope, fork, await, yield, cancel-task, make-queue }
+scope (s1 -> do
+    q1 = make-queue s1 1
+    mut log = []
+    t = fork s1 (-> sub-scope s1 (s2 -> do
+        q2 = make-queue s2 1
+        c1 = fork s2 (-> do
+            log := [..log, :c1-start]
+            defer do log := [..log, :c1-defer] end
+            q2.recv ()
+        end)
+        c2 = fork s2 (-> do
+            log := [..log, :c2-start]
+            defer do log := [..log, :c2-defer] end
+            q1.recv ()
+        end)
+        await s2 c1
+        await s2 c2
+        42
+    end))
+    yield s1
+    yield s1
+    yield s1
+    yield s1
+    yield s1
+    cancel-task s1 t
+    res = handle (await s1 t) with do
+        | raise :std/task-cancelled -> -1
+    end
+    (res, log)
+end)
+"#
+                )
+                .expect("R21-B-H1 multi-child sub-scope must cancel without spurious :std/scope-deadlock")
+            ),
+            "(-1, [:c1-start, :c2-start, :c2-defer, :c1-defer])"
+        );
+
+        // Positive control: local cancel-task inside sub-scope still works normally.
+        assert_eq!(
+            eval_standalone(
+                r#"
+use std.concurrency.{ scope, sub-scope, fork, await, yield, cancel-task }
+scope (s1 -> sub-scope s1 (s2 -> do
+    c1 = fork s2 (-> do
+        yield s2
+        1
+    end)
+    c2 = fork s2 (-> await s2 c1)
+    cancel-task s2 c1
+    handle (await s2 c2) with do
+        | raise :std/task-cancelled -> 99
+    end
+end))
+"#
+            )
+            .expect("R21-B-H1 local cancel-task positive control must succeed"),
+            Data::Integer(99)
+        );
+    }
+
+    // --- R21-B-H2: Foreign make-queue and queue methods enforce independent scope boundary ---
+    {
+        let err = eval_standalone(
+            r#"
+use std.concurrency.{ scope, make-queue }
+scope (s1 -> scope (s2 -> do
+    q = make-queue s1 1
+    q.send 42
+    q.recv ()
+end))
+"#,
+        )
+        .expect_err("R21-B-H2 foreign make-queue s1 inside s2 must raise :std/scope-closed");
+        assert!(
+            err.contains("scope-closed"),
+            "R21-B-H2 expected :std/scope-closed, got: {err}"
+        );
+
+        assert_eq!(
+            format!(
+                "{}",
+                eval_standalone(
+                    r#"
+use std.concurrency.{ scope, fork, await, yield, make-queue }
+scope (s1 -> do
+    q = make-queue s1 2
+    t = fork s1 (-> q.recv ())
+    yield s1
+    scope (s2 -> handle (q.send 10) with do
+        | raise :std/scope-closed -> ()
+    end)
+    q.send 20
+    await s1 t
+end)
+"#
+                )
+                .expect("R21-B-H2 caught foreign q.send must leave q and pending-wake-recv intact")
+            ),
+            "Some 20"
+        );
+
+        assert_eq!(
+            format!(
+                "{}",
+                eval_standalone(
+                    r#"
+use std.concurrency.{ scope, make-queue, try-send, try-recv }
+scope (s1 -> do
+    q = make-queue s1 2
+    q.send 7
+    r1 = scope (s2 -> handle (do
+        _ = q.recv ()
+        :bad
+    end) with do
+        | raise :std/scope-closed -> :ok
+    end)
+    r2 = scope (s2 -> handle (do
+        _ = q.close ()
+        :bad
+    end) with do
+        | raise :std/scope-closed -> :ok
+    end)
+    r3 = scope (s2 -> handle (do
+        _ = try-send q 99
+        :bad
+    end) with do
+        | raise :std/scope-closed -> :ok
+    end)
+    r4 = scope (s2 -> handle (do
+        _ = try-recv q
+        :bad
+    end) with do
+        | raise :std/scope-closed -> :ok
+    end)
+    (r1, r2, r3, r4, q.recv ())
+end)
+"#
+                )
+                .expect("R21-B-H2 foreign recv/close/try-send/try-recv must reject without mutating q")
+            ),
+            "(:ok, :ok, :ok, :ok, Some 7)"
+        );
+    }
+
+    // --- R21-A-M1 & R21-A-M2: Linear-time scheme instantiation and cached accessible-ADT escape checks ---
+    {
+        let args = (0..60)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let raises = (0..60)
+            .map(|i| format!("    _ = raise x{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let zeros = vec!["0"; 60].join(", ");
+        let mut src_m1 = format!("big = ({args}) -> do\n{raises}\n    0\nend\nf = () -> do\n");
+        for _ in 0..40 {
+            src_m1.push_str(&format!("    _ = big ({zeros})\n"));
+        }
+        src_m1.push_str("    0\nend\n42\n");
+        let t0 = Instant::now();
+        assert_eq!(
+            eval_standalone(&src_m1).expect("R21-A-M1 60-var sink scheme x40 must succeed"),
+            Data::Integer(42)
+        );
+        assert!(t0.elapsed().as_secs() < 5);
+
+        let mut lines_m2 = Vec::new();
+        for i in 0..150 {
+            lines_m2.push(format!("type Outer{i} = | MkOuter{i} Int"));
+        }
+        lines_m2.push("f = () -> do".to_string());
+        for i in 0..150 {
+            lines_m2.push(format!("    type Priv{i} = | MkPriv{i} Int"));
+        }
+        lines_m2.push("    effect LocalE".to_string());
+        let tup = (0..150)
+            .map(|i| format!("MkPriv{i} {i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines_m2.push(format!("    ({tup})"));
+        lines_m2.push("end".to_string());
+        lines_m2.push("_ = f ()".to_string());
+        lines_m2.push("42".to_string());
+        let t1 = Instant::now();
+        assert_eq!(
+            eval_standalone(&lines_m2.join("\n"))
+                .expect("R21-A-M2 150 returned priv ADTs x 150 outer ADTs must succeed"),
+            Data::Integer(42)
+        );
+        assert!(t1.elapsed().as_secs() < 5);
     }
 }

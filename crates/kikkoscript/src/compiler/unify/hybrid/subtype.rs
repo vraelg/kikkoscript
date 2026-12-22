@@ -165,6 +165,125 @@ fn portable_covers_exact_lit(
     }
 }
 
+/// Returns `true` if `root` structurally contains any `Ty::Neg(_)` node
+/// (used to flag set-theoretic negation / universal-union subsumption that
+/// could otherwise erase local `EffectTag`s in `R21-B-C2`).
+pub(super) fn ty_contains_neg(root: &Ty) -> bool {
+    let mut stack: Vec<&Ty> = vec![root];
+    let mut budget = 1024usize;
+    while let Some(cur) = stack.pop() {
+        if budget == 0 {
+            return true;
+        }
+        budget -= 1;
+        match cur {
+            Ty::Neg(_) => return true,
+            Ty::List(e) | Ty::Set(e) => stack.push(e),
+            Ty::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                stack.push(arg);
+                stack.push(ret);
+            }
+            Ty::Tuple(xs) | Ty::Named(_, xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                if xs.len() > budget {
+                    return true;
+                }
+                stack.extend(xs.iter());
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut r = row;
+                while let FieldRow::Extend { ty, tail, .. } = r {
+                    if budget == 0 {
+                        return true;
+                    }
+                    budget -= 1;
+                    stack.push(ty);
+                    r = tail;
+                }
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(_)
+            | Ty::Var(_)
+            | Ty::Skolem(_, _)
+            | _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` if `root` structurally contains any `Ty::Intersection(_)`
+/// node (used to flag set-theoretic `Ty::subtract` subsumption paths that
+/// could otherwise drop an intersection conjunct carrying a local `EffectTag`
+/// when wrapped inside a compound type such as a tuple in `R23-B-C1`).
+pub(super) fn ty_contains_intersection(root: &Ty) -> bool {
+    let mut stack: Vec<&Ty> = vec![root];
+    let mut budget = 1024usize;
+    while let Some(cur) = stack.pop() {
+        if budget == 0 {
+            return true;
+        }
+        budget -= 1;
+        match cur {
+            Ty::Intersection(_) => return true,
+            Ty::Neg(e) | Ty::List(e) | Ty::Set(e) => stack.push(e),
+            Ty::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                stack.push(arg);
+                stack.push(ret);
+            }
+            Ty::Tuple(xs) | Ty::Named(_, xs) | Ty::Union(xs) => {
+                if xs.len() > budget {
+                    return true;
+                }
+                stack.extend(xs.iter());
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut r = row;
+                while let FieldRow::Extend { ty, tail, .. } = r {
+                    if budget == 0 {
+                        return true;
+                    }
+                    budget -= 1;
+                    stack.push(ty);
+                    r = tail;
+                }
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(_)
+            | Ty::Var(_)
+            | Ty::Skolem(_, _)
+            | _ => {}
+        }
+    }
+    false
+}
+
 impl Unifier {
     /// Covariant effect-row subtyping `e1 <: e2`: every effect `e1` may perform
     /// must be permitted by `e2`, without mutating closed source rows (`{} <: <Ask>`
@@ -181,6 +300,12 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (tags1, tail1) = self.flatten_effect_row(e1);
         let (tags2, tail2) = self.flatten_effect_row(e2);
+        for t in &tags1 {
+            self.charge_ty_str_unify_steps(&t.name, span)?;
+        }
+        for t in &tags2 {
+            self.charge_ty_str_unify_steps(&t.name, span)?;
+        }
         let only1: BTreeSet<crate::common::EffectTag> = tags1
             .iter()
             .filter(|t| !t.is_subsumed_by(&tags2))
@@ -296,6 +421,12 @@ impl Unifier {
     ) -> Result<EffectRow, Syntax> {
         let (tags1, tail1) = self.flatten_effect_row(e1);
         let (tags2, tail2) = self.flatten_effect_row(e2);
+        for t in &tags1 {
+            self.charge_ty_str_unify_steps(&t.name, span)?;
+        }
+        for t in &tags2 {
+            self.charge_ty_str_unify_steps(&t.name, span)?;
+        }
         let mut union_tags = tags1;
         union_tags.extend(tags2);
         crate::common::EffectTag::normalize_set(&mut union_tags);
@@ -3709,6 +3840,9 @@ impl Unifier {
                 if let Ty::Var(_) = lhs {
                     return self.unify(&lhs, &Ty::Intersection(rhs_members), span);
                 }
+                if let Ty::Intersection(lhs_members) = lhs {
+                    return self.check_subtype_inter_inter(&lhs_members, &rhs_members, span);
+                }
                 for m in &rhs_members {
                     self.check_subtype(&lhs, m, span)?;
                 }
@@ -3775,7 +3909,16 @@ impl Unifier {
             {
                 let out_ty =
                     self.apply_intersection_arrows(&lhs_members, &a2, &e2, span, span)?;
-                self.check_subtype(&out_ty, &r2, span)
+                self.check_subtype(&out_ty, &r2, span)?;
+                if lhs_members.len() > 1 {
+                    // Subsuming a multi-arm intersection into a single arrow can drop
+                    // non-selected conjuncts and their local effects (`R22-B-C1`).
+                    for m in &lhs_members {
+                        self.note_effect_escape_payload(m);
+                        self.note_ty_escape_sink_vars(m, span)?;
+                    }
+                }
+                Ok(())
             }
 
             // Left intersection: holds if `lhs \ rhs == Never` (on concrete
@@ -3923,6 +4066,12 @@ impl Unifier {
         let res_lhs = self.resolve_ty(lhs);
         let res_inner = self.resolve_ty(inner);
         if !self.types_may_overlap(&res_lhs, &res_inner) {
+            // Subsuming `lhs` into `not inner` erases `lhs`'s structure
+            // (including any embedded local `EffectTag`s or effect rows);
+            // record `lhs` as a dynamic escape payload and mark its vars so
+            // local effects cannot smuggle past `:: not T` (`R21-B-C2`).
+            self.note_effect_escape_payload(lhs);
+            self.note_ty_escape_sink_vars(lhs, span)?;
             Ok(())
         } else {
             let overlap = Ty::intersection(vec![res_lhs.clone(), res_inner.clone()]);
@@ -3947,6 +4096,48 @@ impl Unifier {
     }
 
     #[inline(never)]
+    fn check_subtype_inter_inter(
+        &mut self,
+        lhs_members: &[Ty],
+        rhs_members: &[Ty],
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let mut used = vec![false; lhs_members.len()];
+        for rm in rhs_members {
+            let mut matched_single = false;
+            for (idx, lm) in lhs_members.iter().enumerate() {
+                let mark = self.begin_trail();
+                match self.check_subtype(lm, rm, span) {
+                    Ok(()) => {
+                        self.commit_trail(mark);
+                        used[idx] = true;
+                        matched_single = true;
+                        break;
+                    }
+                    Err(err) => {
+                        self.rollback_trail(mark);
+                        if err.reason().contains("exceeded") {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            if !matched_single {
+                self.check_subtype(&Ty::Intersection(lhs_members.to_vec()), rm, span)?;
+            }
+        }
+        // Any conjunct of `lhs_members` not preserved by a 1-to-1 match in
+        // `rhs_members` was dropped by intersection subsumption (`R22-B-C1`).
+        for (idx, lm) in lhs_members.iter().enumerate() {
+            if !used[idx] {
+                self.note_effect_escape_payload(lm);
+                self.note_ty_escape_sink_vars(lm, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn check_subtype_left_intersection(
         &mut self,
         lhs_members: &[Ty],
@@ -3959,15 +4150,39 @@ impl Unifier {
             && !self.ty_contains_named_or_var(&res_rhs)
             && matches!(Ty::subtract(&res_lhs, &res_rhs), Ty::Never)
         {
+            if lhs_members.len() > 1
+                || ty_contains_neg(&res_rhs)
+                || ty_contains_intersection(&res_lhs)
+            {
+                for m in lhs_members {
+                    self.note_effect_escape_payload(m);
+                    self.note_ty_escape_sink_vars(m, span)?;
+                }
+            }
             return Ok(());
         }
-        for m in lhs_members {
+        for (idx, m) in lhs_members.iter().enumerate() {
             let mark = self.begin_trail();
-            if self.check_subtype(m, rhs, span).is_ok() {
-                self.commit_trail(mark);
-                return Ok(());
+            match self.check_subtype(m, rhs, span) {
+                Ok(()) => {
+                    self.commit_trail(mark);
+                    if lhs_members.len() > 1 || ty_contains_neg(&res_rhs) {
+                        for (other_idx, other) in lhs_members.iter().enumerate() {
+                            if other_idx != idx || ty_contains_neg(&res_rhs) {
+                                self.note_effect_escape_payload(other);
+                                self.note_ty_escape_sink_vars(other, span)?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.rollback_trail(mark);
+                    if err.reason().contains("exceeded") {
+                        return Err(err);
+                    }
+                }
             }
-            self.rollback_trail(mark);
         }
         Err(self.format_set_mismatch(&res_lhs, &res_rhs, span))
     }
@@ -4032,14 +4247,16 @@ impl Unifier {
                 rhs_members.iter().map(|m| self.resolve_ty(m)).collect();
             let safe_raw_sub = !self.ty_contains_named_or_var(&res_lhs)
                 && !self.ty_contains_named_or_var(&res_rhs);
+            let universal = is_universal_union(&resolved_rhs_members);
             let residual = if safe_raw_sub {
                 Ty::subtract(&res_lhs, &res_rhs)
-            } else if is_universal_union(&resolved_rhs_members) {
+            } else if universal {
                 Ty::Never
             } else if !self.ty_contains_named_or_var(&res_lhs) {
                 let concrete_rhs: Vec<Ty> = resolved_rhs_members
-                    .into_iter()
+                    .iter()
                     .filter(|m| !self.ty_contains_named_or_var(m))
+                    .cloned()
                     .collect();
                 if concrete_rhs.is_empty() {
                     res_lhs.clone()
@@ -4050,6 +4267,13 @@ impl Unifier {
                 res_lhs.clone()
             };
             if matches!(residual, Ty::Never) {
+                if universal
+                    || resolved_rhs_members.iter().any(ty_contains_neg)
+                    || ty_contains_intersection(&res_lhs)
+                {
+                    self.note_effect_escape_payload(&lhs);
+                    self.note_ty_escape_sink_vars(&lhs, span)?;
+                }
                 return Ok(());
             }
             if self.trackers.intersection_arm_ctx.is_some() {
@@ -4098,9 +4322,56 @@ impl Unifier {
                 }
             }
         }
-        if t2.is_none() {
-            for k in f1.keys() {
-                if !f2.contains_key(k) {
+        // Refresh tails in case checking shared fields linked `t1` or `t2`.
+        let (extra1, t1) = match t1 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
+        };
+        let (extra2, t2) = match t2 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
+        };
+        let mut all_f1 = f1;
+        for (k, v) in extra1 {
+            all_f1.entry(k).or_insert(v);
+        }
+        let mut all_f2_keys: BTreeSet<String> = f2.keys().cloned().collect();
+        for (k, exp_ty) in &extra2 {
+            if !all_f2_keys.insert(k.clone()) {
+                continue;
+            }
+            match all_f1.get(k) {
+                Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
+                None => {
+                    if t1.is_some() {
+                        self.unify(&Ty::Record(r1.clone()), &Ty::Record(r2.clone()), span)?;
+                        return Ok(());
+                    }
+                    return Err(Syntax::error(
+                        &format!(
+                            "Record `{}` is missing required field `{}`",
+                            self.resolve_ty(&Ty::Record(r1.clone())),
+                            k
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        if let Some(tv2) = t2 {
+            // Link open tail `tv2` to the residual fields of `r1` not in `r2`
+            // (`R21-B-C1`) so open-record subtyping never leaves `tv2`
+            // unconstrained and `lacks`/`homogeneous`/level/occurs/escape-sink
+            // checks all fire uniformly.
+            let residual_fields: BTreeMap<String, Ty> = all_f1
+                .into_iter()
+                .filter(|(k, _)| !all_f2_keys.contains(k))
+                .collect();
+            let residual = FieldRow::from_fields(residual_fields, t1);
+            self.unify_field_row(&residual, &FieldRow::Var(tv2), false, span)?;
+        } else {
+            for k in all_f1.keys() {
+                if !all_f2_keys.contains(k) {
                     return Err(Syntax::error(
                         &format!(
                             "Record `{}` has unexpected extra field `{}` (expected `{}`)",
@@ -4128,34 +4399,77 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (f1, t1) = self.flatten_field_row(r1);
         let (f2, t2) = self.flatten_field_row(r2);
+        let mut extra_f1: BTreeMap<String, Ty> = BTreeMap::new();
         for (tag, act_ty) in &f1 {
             match f2.get(tag) {
                 Some(exp_ty) => self.check_subtype(act_ty, exp_ty, span)?,
                 None => {
-                    if t2.is_some() {
-                        self.unify(
-                            &Ty::Variant(r1.clone()),
-                            &Ty::Variant(r2.clone()),
+                    if t2.is_none() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Variant `{}` has tag `{}` not present in `{}`",
+                                self.resolve_ty(&Ty::Variant(r1.clone())),
+                                tag,
+                                self.resolve_ty(&Ty::Variant(r2.clone()))
+                            ),
                             span,
-                        )?;
-                        return Ok(());
+                        ));
                     }
-                    return Err(Syntax::error(
-                        &format!(
-                            "Variant `{}` has tag `{}` not present in `{}`",
-                            self.resolve_ty(&Ty::Variant(r1.clone())),
-                            tag,
-                            self.resolve_ty(&Ty::Variant(r2.clone()))
-                        ),
-                        span,
-                    ));
+                    extra_f1.insert(tag.clone(), act_ty.clone());
                 }
             }
         }
-        if t1.is_some() && t2.is_none() {
-            if let Some(t1_rv) = t1 {
-                self.unify_field_row(&FieldRow::Var(t1_rv), &FieldRow::Empty, false, span)?;
+        // Refresh tails in case checking shared tags linked `t1` or `t2`.
+        let (more1, t1) = match t1 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
+        };
+        let (more2, t2) = match t2 {
+            Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
+            None => (BTreeMap::new(), None),
+        };
+        let mut all_f2 = f2;
+        for (k, v) in more2 {
+            all_f2.entry(k).or_insert(v);
+        }
+        let mut all_f1_keys: BTreeSet<String> = f1.keys().cloned().collect();
+        for (tag, act_ty) in more1 {
+            if !all_f1_keys.insert(tag.clone()) {
+                continue;
             }
+            match all_f2.get(&tag) {
+                Some(exp_ty) => self.check_subtype(&act_ty, exp_ty, span)?,
+                None => {
+                    if t2.is_none() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Variant `{}` has tag `{}` not present in `{}`",
+                                self.resolve_ty(&Ty::Variant(r1.clone())),
+                                tag,
+                                self.resolve_ty(&Ty::Variant(r2.clone()))
+                            ),
+                            span,
+                        ));
+                    }
+                    extra_f1.insert(tag, act_ty);
+                }
+            }
+        }
+        if let Some(tv2) = t2 {
+            if t1.is_some() {
+                let extra_f2: BTreeMap<String, Ty> = all_f2
+                    .into_iter()
+                    .filter(|(k, _)| !all_f1_keys.contains(k))
+                    .collect();
+                let lhs_rem = FieldRow::from_fields(extra_f1, t1);
+                let rhs_rem = FieldRow::from_fields(extra_f2, Some(tv2));
+                self.unify_field_row(&lhs_rem, &rhs_rem, true, span)?;
+            } else {
+                let residual = FieldRow::from_fields(extra_f1, None);
+                self.unify_field_row(&residual, &FieldRow::Var(tv2), true, span)?;
+            }
+        } else if let Some(t1_rv) = t1 {
+            self.unify_field_row(&FieldRow::Var(t1_rv), &FieldRow::Empty, true, span)?;
         }
         Ok(())
     }
@@ -4203,7 +4517,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let (f2, t2) = self.flatten_field_row(&r2);
-        if t2.is_some() {
+        if let Some(tv2) = t2 {
             if let Some((f1, is_sealed)) = self.resolve_named_record_fields(&n, &args, span)? {
                 if is_sealed {
                     return Err(Syntax::error(
@@ -4234,6 +4548,52 @@ impl Unifier {
                             ));
                         }
                     }
+                }
+                // Refresh `tv2` in case checking shared fields linked it, then
+                // link the residual fields of `Named` into `tv2` (`R21-B-C1`).
+                let (extra2, t2_after) = self.flatten_field_row(&FieldRow::Var(tv2));
+                let mut all_f2_keys: BTreeSet<String> = f2.keys().cloned().collect();
+                for (k, exp_ty) in &extra2 {
+                    if !all_f2_keys.insert(k.clone()) {
+                        continue;
+                    }
+                    match f1.get(k) {
+                        Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
+                        None => {
+                            let resolved_fields: BTreeMap<String, Ty> = f1
+                                .iter()
+                                .map(|(fk, fv)| (fk.clone(), self.resolve_ty(fv)))
+                                .collect();
+                            let shape = Ty::Record(FieldRow::from_fields(resolved_fields, None));
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Record `{}` ({}) is missing required field `{}`",
+                                    self.resolve_ty(&Ty::Named(n, args)),
+                                    shape,
+                                    k
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                let residual_fields: BTreeMap<String, Ty> = f1
+                    .into_iter()
+                    .filter(|(k, _)| !all_f2_keys.contains(k))
+                    .collect();
+                if let Some(rem_tv2) = t2_after {
+                    let residual = FieldRow::from_fields(residual_fields, None);
+                    self.unify_field_row(&residual, &FieldRow::Var(rem_tv2), false, span)?;
+                } else if let Some(extra_k) = residual_fields.keys().next() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Record `{}` has unexpected extra field `{}` (expected `{}`)",
+                            self.resolve_ty(&Ty::Named(n, args)),
+                            extra_k,
+                            self.resolve_ty(&Ty::Record(r2))
+                        ),
+                        span,
+                    ));
                 }
                 return Ok(());
             }

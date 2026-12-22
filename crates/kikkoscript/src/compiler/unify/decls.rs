@@ -26,6 +26,17 @@ enum ParamDelivery {
     None,
 }
 
+/// Per-escape-check cache holding memoized nominal handle-delivery modes and
+/// the lazily precomputed set of externally accessible non-opaque ADT
+/// `qualified_name`s (`R21-A-M2`), turning per-ADT visibility checks from
+/// `O(N^2)` into amortized `O(1)` while metering every table entry against
+/// `MAX_UNIFY_STEPS`.
+#[derive(Default)]
+struct EscapeDeliveryCache {
+    modes: HashMap<String, Vec<ParamDelivery>>,
+    accessible_adts: Option<HashSet<String>>,
+}
+
 impl Unifier {
     #[inline]
     pub(super) fn debit_resolve_type_budget(budget: &mut usize, cost: usize, span: &Span) -> Result<(), Syntax> {
@@ -3434,7 +3445,7 @@ impl Unifier {
         visited: &mut HashSet<(TyVarId, bool)>,
         visited_row: &mut HashSet<(RowVarId, bool)>,
         visited_named: &mut HashSet<String>,
-        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        delivery_memo: &mut EscapeDeliveryCache,
         adt_vis: &super::AdtEscapeVisibility<'_>,
         unify_steps: &mut usize,
         span: &Span,
@@ -3513,7 +3524,7 @@ impl Unifier {
         co_located_handles: &mut HashSet<u64>,
         result_fn_tags: &mut HashSet<u64>,
         side_channel_tags: &mut HashSet<u64>,
-        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        delivery_memo: &mut EscapeDeliveryCache,
         adt_vis: &super::AdtEscapeVisibility<'_>,
         unify_steps: &mut usize,
         span: &Span,
@@ -3905,8 +3916,13 @@ impl Unifier {
             }
         }
 
-        // Scan any still-pending trait constraint that may resolve to an
-        // escape-sink `impl` or local given dictionary (`R20-B-C1`).
+        // Scan any still-pending trait constraint created within this effect
+        // scope (`wc.id >= frame.pre_constraint_id`) that may resolve to an
+        // escape-sink `impl` or local given dictionary (`R20-B-C1`, `R21-B-C3`).
+        // Pre-existing outer constraints (`wc.id < frame.pre_constraint_id`)
+        // cannot statically contain tags declared after `push_effect_scope()`,
+        // and any mutation to their type/row variables inside this scope is
+        // already scanned unconditionally via `mutated_ty_vars`/`mutated_row_vars`.
         for wc_frame in &self.traits.wanted_stack {
             for wc in wc_frame {
                 *unify_steps = unify_steps.saturating_add(1);
@@ -3916,7 +3932,7 @@ impl Unifier {
                         span,
                     ));
                 }
-                if !self.wanted_may_hit_escape_sink_impl(wc) {
+                if wc.id < frame.pre_constraint_id || !self.wanted_may_hit_escape_sink_impl(wc) {
                     continue;
                 }
                 self.collect_effect_handles_and_fn_tags_inner(
@@ -3984,7 +4000,7 @@ impl Unifier {
         let mut co_located_handles: HashSet<u64> = HashSet::new();
         let mut result_fn_tags: HashSet<u64> = extra_escaping_tag_ids.iter().copied().collect();
         let mut side_channel_tags: HashSet<u64> = HashSet::new();
-        let mut delivery_memo: HashMap<String, Vec<ParamDelivery>> = HashMap::new();
+        let mut delivery_memo = EscapeDeliveryCache::default();
         let mut_bound = pre_mut_len.min(self.scopes.live_mut_syms.len());
 
         // Propagate effects from concrete deferred smartmatches without ever
@@ -4128,7 +4144,7 @@ impl Unifier {
         let mut visited: HashSet<(TyVarId, bool)> = HashSet::new();
         let mut visited_row: HashSet<(RowVarId, bool)> = HashSet::new();
         let mut visited_named: HashSet<String> = HashSet::new();
-        let mut delivery_memo: HashMap<String, Vec<ParamDelivery>> = HashMap::new();
+        let mut delivery_memo = EscapeDeliveryCache::default();
         let mut unify_steps = self.limits.unify_steps;
         let mut_bound = pre_mut_len.min(self.scopes.live_mut_syms.len());
         let scan_res: Result<(), Syntax> = (|| {
@@ -4251,23 +4267,31 @@ impl Unifier {
         }
     }
 
-    /// Returns `true` if `exports` (or any transitively nested exported
-    /// submodule) publicly exports a non-opaque, unsealed `TypeDef::Adt` with
-    /// canonical name `qname` (`R20-B-C2`).
-    fn module_exports_adt_qname(
+    /// Collects every non-opaque, unsealed `TypeDef::Adt` canonical name
+    /// publicly exported by `exports` (or any transitively nested exported
+    /// submodule) into `out`, metering every module/type entry against
+    /// `MAX_UNIFY_STEPS` (`R20-B-C2`, `R21-A-M2`).
+    fn collect_module_exported_adt_qnames(
         exports: &super::ModuleExports,
-        qname: &str,
+        out: &mut HashSet<String>,
         seen_mods: &mut HashSet<usize>,
         unify_steps: &mut usize,
         depth: usize,
         span: &Span,
-    ) -> Result<bool, Syntax> {
+    ) -> Result<(), Syntax> {
+        *unify_steps = unify_steps.saturating_add(1);
+        if *unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while checking local effect escape",
+                span,
+            ));
+        }
         if depth > super::MAX_TY_WALK_DEPTH {
-            return Ok(false);
+            return Ok(());
         }
         let ptr = exports as *const super::ModuleExports as usize;
         if !seen_mods.insert(ptr) {
-            return Ok(false);
+            return Ok(());
         }
         for (tdef, _) in exports.traits.types.values() {
             *unify_steps = unify_steps.saturating_add(1);
@@ -4277,28 +4301,32 @@ impl Unifier {
                     span,
                 ));
             }
-            if matches!(
-                tdef,
-                TypeDef::Adt(a) if a.qualified_name == qname && !a.is_opaque && !a.sealed
-            ) {
-                return Ok(true);
+            if let TypeDef::Adt(a) = tdef {
+                if !a.is_opaque && !a.sealed {
+                    out.insert(a.qualified_name.clone());
+                }
             }
         }
         for sub in exports.nested.values() {
-            if Self::module_exports_adt_qname(sub, qname, seen_mods, unify_steps, depth + 1, span)? {
-                return Ok(true);
-            }
+            Self::collect_module_exported_adt_qnames(
+                sub,
+                out,
+                seen_mods,
+                unify_steps,
+                depth + 1,
+                span,
+            )?;
         }
-        Ok(false)
+        Ok(())
     }
 
-    fn adt_visible_in_outer_modules(
+    fn collect_outer_module_adt_qnames(
         &self,
-        qname: &str,
         excluded_mod_syms: Option<&HashSet<UniqueSymbol>>,
+        out: &mut HashSet<String>,
         unify_steps: &mut usize,
         span: &Span,
-    ) -> Result<bool, Syntax> {
+    ) -> Result<(), Syntax> {
         let mut seen_mods: HashSet<usize> = HashSet::new();
         for (sym, exports) in self.scopes.modules.iter() {
             *unify_steps = unify_steps.saturating_add(1);
@@ -4314,28 +4342,106 @@ impl Unifier {
             if excluded_mod_syms.is_some_and(|ex| ex.contains(sym)) {
                 continue;
             }
-            if Self::module_exports_adt_qname(
+            Self::collect_module_exported_adt_qnames(
                 exports,
-                qname,
+                out,
                 &mut seen_mods,
                 unify_steps,
                 0,
                 span,
-            )? {
-                return Ok(true);
+            )?;
+        }
+        Ok(())
+    }
+
+    fn build_accessible_adt_qnames(
+        &self,
+        adt_vis: &super::AdtEscapeVisibility<'_>,
+        unify_steps: &mut usize,
+        span: &Span,
+    ) -> Result<HashSet<String>, Syntax> {
+        let mut out: HashSet<String> = HashSet::new();
+        match adt_vis {
+            super::AdtEscapeVisibility::ActiveScope => {
+                for d in self.scopes.type_defs.values() {
+                    *unify_steps = unify_steps.saturating_add(1);
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    if let TypeDef::Adt(a) = d {
+                        if !a.is_opaque && !a.sealed {
+                            out.insert(a.qualified_name.clone());
+                        }
+                    }
+                }
+                self.collect_outer_module_adt_qnames(None, &mut out, unify_steps, span)?;
+            }
+            super::AdtEscapeVisibility::ExitingLexicalScope {
+                excluded_type_def_keys,
+                restored_qnames,
+                excluded_mod_syms,
+                ..
+            } => {
+                out.extend(restored_qnames.iter().cloned());
+                for (k, d) in &self.scopes.type_defs {
+                    *unify_steps = unify_steps.saturating_add(1);
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    if excluded_type_def_keys.contains(k) {
+                        continue;
+                    }
+                    if let TypeDef::Adt(a) = d {
+                        if !a.is_opaque && !a.sealed {
+                            out.insert(a.qualified_name.clone());
+                        }
+                    }
+                }
+                self.collect_outer_module_adt_qnames(
+                    Some(excluded_mod_syms),
+                    &mut out,
+                    unify_steps,
+                    span,
+                )?;
+            }
+            super::AdtEscapeVisibility::ExitingModule { exported_qnames } => {
+                out.extend(exported_qnames.iter().cloned());
+                for d in self.scopes.type_defs.values() {
+                    *unify_steps = unify_steps.saturating_add(1);
+                    if *unify_steps > super::MAX_UNIFY_STEPS {
+                        return Err(Syntax::error(
+                            "Type inference exceeded unification complexity limit while checking local effect escape",
+                            span,
+                        ));
+                    }
+                    if let TypeDef::Adt(a) = d {
+                        if !a.is_opaque && !a.sealed {
+                            out.insert(a.qualified_name.clone());
+                        }
+                    }
+                }
+                self.collect_outer_module_adt_qnames(None, &mut out, unify_steps, span)?;
             }
         }
-        Ok(false)
+        Ok(out)
     }
 
     /// Returns `true` iff callers outside the exiting scope/module can
-    /// legally import or pattern-match `adt`'s constructors (`R20-B-C2`).
-    /// Private/out-of-scope non-opaque ADTs MUST NOT deliver handles because
-    /// callers cannot destructure them to obtain the wrapped `EffectHandle`.
+    /// legally import or pattern-match `adt`'s constructors (`R20-B-C2`,
+    /// `R21-A-M2`). Private/out-of-scope non-opaque ADTs MUST NOT deliver
+    /// handles because callers cannot destructure them to obtain the wrapped
+    /// `EffectHandle`.
     fn is_adt_accessible_for_escape(
         &self,
         adt: &super::AdtDef,
         adt_vis: &super::AdtEscapeVisibility<'_>,
+        cache: &mut EscapeDeliveryCache,
         unify_steps: &mut usize,
         span: &Span,
     ) -> Result<bool, Syntax> {
@@ -4343,62 +4449,19 @@ impl Unifier {
             return Ok(false);
         }
         let qname = adt.qualified_name.as_str();
-        match adt_vis {
-            super::AdtEscapeVisibility::ActiveScope => {
-                if self.scopes.type_defs.values().any(|d| {
-                    matches!(
-                        d,
-                        TypeDef::Adt(a) if a.qualified_name == qname && !a.is_opaque && !a.sealed
-                    )
-                }) {
-                    return Ok(true);
-                }
-                self.adt_visible_in_outer_modules(qname, None, unify_steps, span)
-            }
-            super::AdtEscapeVisibility::ExitingLexicalScope {
-                exiting_qnames,
-                excluded_type_def_keys,
-                restored_qnames,
-                excluded_mod_syms,
-            } => {
-                if exiting_qnames.contains(qname) {
-                    return Ok(false);
-                }
-                if restored_qnames.contains(qname) {
-                    return Ok(true);
-                }
-                if self.scopes.type_defs.iter().any(|(k, d)| {
-                    !excluded_type_def_keys.contains(k)
-                        && matches!(
-                            d,
-                            TypeDef::Adt(a)
-                                if a.qualified_name == qname && !a.is_opaque && !a.sealed
-                        )
-                }) {
-                    return Ok(true);
-                }
-                self.adt_visible_in_outer_modules(
-                    qname,
-                    Some(excluded_mod_syms),
-                    unify_steps,
-                    span,
-                )
-            }
-            super::AdtEscapeVisibility::ExitingModule { exported_qnames } => {
-                if exported_qnames.contains(qname) {
-                    return Ok(true);
-                }
-                if self.scopes.type_defs.values().any(|d| {
-                    matches!(
-                        d,
-                        TypeDef::Adt(a) if a.qualified_name == qname && !a.is_opaque && !a.sealed
-                    )
-                }) {
-                    return Ok(true);
-                }
-                self.adt_visible_in_outer_modules(qname, None, unify_steps, span)
+        if let super::AdtEscapeVisibility::ExitingLexicalScope { exiting_qnames, .. } = adt_vis {
+            if exiting_qnames.contains(qname) {
+                return Ok(false);
             }
         }
+        if cache.accessible_adts.is_none() {
+            cache.accessible_adts =
+                Some(self.build_accessible_adt_qnames(adt_vis, unify_steps, span)?);
+        }
+        Ok(cache
+            .accessible_adts
+            .as_ref()
+            .is_some_and(|set| set.contains(qname)))
     }
 
     /// Computes monotone handle-delivery modes for each type parameter of a
@@ -4414,7 +4477,7 @@ impl Unifier {
     fn type_def_handle_delivery_modes(
         &self,
         name: &str,
-        memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        memo: &mut EscapeDeliveryCache,
         visiting: &mut HashSet<String>,
         adt_vis: &super::AdtEscapeVisibility<'_>,
         depth: usize,
@@ -4432,13 +4495,13 @@ impl Unifier {
             return Ok((Vec::new(), false));
         };
         let qname = def.qualified_name();
-        if let Some(cached) = memo.get(qname) {
+        if let Some(cached) = memo.modes.get(qname) {
             return Ok((cached.clone(), false));
         }
         let (param_count, is_blocked) = match def {
             TypeDef::Adt(adt) => (
                 adt.param_count,
-                !self.is_adt_accessible_for_escape(adt, adt_vis, unify_steps, span)?,
+                !self.is_adt_accessible_for_escape(adt, adt_vis, memo, unify_steps, span)?,
             ),
             TypeDef::Record(rec) => (rec.param_count, rec.is_opaque || rec.sealed),
             TypeDef::Alias {
@@ -4456,7 +4519,7 @@ impl Unifier {
         };
         if param_count == 0 || is_blocked {
             let res = vec![ParamDelivery::None; param_count];
-            memo.insert(qname.to_string(), res.clone());
+            memo.modes.insert(qname.to_string(), res.clone());
             return Ok((res, false));
         }
         if depth > super::MAX_TY_WALK_DEPTH {
@@ -4560,7 +4623,7 @@ impl Unifier {
             modes.push(mode);
         }
         if !hit_cycle {
-            memo.insert(qname.to_string(), modes.clone());
+            memo.modes.insert(qname.to_string(), modes.clone());
         }
         Ok((modes, hit_cycle))
     }
@@ -4644,7 +4707,7 @@ impl Unifier {
         uncond: &mut [bool],
         data_pos: &mut [bool],
         disallowed: &mut [bool],
-        memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        memo: &mut EscapeDeliveryCache,
         visiting: &mut HashSet<String>,
         adt_vis: &super::AdtEscapeVisibility<'_>,
         hit_cycle: &mut bool,
@@ -5373,7 +5436,7 @@ impl Unifier {
         co_located_handles: &mut HashSet<u64>,
         parent_fn_tags: &mut HashSet<u64>,
         depth: usize,
-        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        delivery_memo: &mut EscapeDeliveryCache,
         adt_vis: &super::AdtEscapeVisibility<'_>,
         unify_steps: &mut usize,
         span: &Span,
@@ -5435,7 +5498,7 @@ impl Unifier {
         visited: &mut HashSet<(TyVarId, bool)>,
         visited_row: &mut HashSet<(RowVarId, bool)>,
         visited_named: &mut HashSet<String>,
-        delivery_memo: &mut HashMap<String, Vec<ParamDelivery>>,
+        delivery_memo: &mut EscapeDeliveryCache,
         adt_vis: &super::AdtEscapeVisibility<'_>,
         unify_steps: &mut usize,
         span: &Span,
@@ -6542,6 +6605,7 @@ impl Unifier {
             self.arena.level -= 1;
             check_res?;
             self.traits.trait_plan.contract_defs.insert(c.check_sym, ContractKind::Fn);
+            self.note_non_module_binding(c.check_sym);
             self.scopes.env.insert(c.check_sym, Scheme::mono(Ty::Unit));
             return Ok(());
         }
@@ -6660,6 +6724,7 @@ impl Unifier {
             self.bump_variance_epoch();
         }
         // Bind `check_sym` so module export records include `__contract_*` cleanly.
+        self.note_non_module_binding(*check_sym);
         self.scopes.env.insert(*check_sym, Scheme::mono(Ty::Unit));
         Ok(())
     }

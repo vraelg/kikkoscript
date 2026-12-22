@@ -26,6 +26,45 @@ use super::{hybrid::RepWalkCtx, Unifier};
 
 const MAX_IMPL_SEARCH_DEPTH: usize = 16;
 const TRAIT_REP_WALK_BUDGET: usize = 4_096;
+const MAX_SINK_SEARCH_STEPS: usize = 4_096;
+
+/// Escape-sink propagation level returned by [`Unifier::solve_constraint`] and
+/// [`Unifier::solve_constraint_reducing`] (`R21-B-C3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SolveSinkKind {
+    /// Conclusively resolved to finalized non-sink `impl`s.
+    None,
+    /// Resolved through an active in-progress self-`impl` or the innermost
+    /// `impl`'s own sub-constraint given dictionary: must mark local call-site
+    /// variables via `note_wanted_escape_sink` without spuriously marking a
+    /// pure recursive/constrained `impl` itself as `has_escape_sink`.
+    LocalOnly,
+    /// Resolved through a confirmed escape-sink `impl` or an opaque outer given
+    /// dictionary: must both mark local call-site variables and propagate
+    /// `has_escape_sink` to any enclosing `impl`.
+    Full,
+}
+
+impl SolveSinkKind {
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Full, _) | (_, Self::Full) => Self::Full,
+            (Self::LocalOnly, _) | (_, Self::LocalOnly) => Self::LocalOnly,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+
+    #[inline]
+    fn triggers_local_note(self) -> bool {
+        self != Self::None
+    }
+
+    #[inline]
+    fn propagates_to_impl(self) -> bool {
+        self == Self::Full
+    }
+}
 
 /// How a resolved `impl` dictionary or boundary contract checker is accessed in
 /// lexical scope at runtime.
@@ -909,8 +948,10 @@ impl Unifier {
         );
         // Bind the trait name marker as `()` so `mod { trait Describe a = ... }`
         // exports `"Describe"` cleanly for `use m.{ Describe, describe }`.
+        self.note_non_module_binding(decl.sym.item);
         self.scopes.env.insert(decl.sym.item, Scheme::mono(Ty::Unit));
         for (m_sym, m_name, scheme) in bound_schemes {
+            self.note_non_module_binding(m_sym);
             self.scopes.env.insert(m_sym, scheme);
             self.traits.trait_method_syms
                 .insert(m_sym, (decl.name.clone(), m_name));
@@ -1415,6 +1456,8 @@ impl Unifier {
                 effect: impl_skolem_eff.clone(),
                 method_syms: method_syms_map,
             });
+            self.traits.active_impl_indices.push(pre_impl_len);
+            self.traits.active_impl_given_start.push(prev_givens_len);
             let wanted_depth_before = self.traits.wanted_stack.len();
             let ty_vars_before = self.arena.ty_vars.len();
             self.push_wanted_frame();
@@ -1492,6 +1535,9 @@ impl Unifier {
                     })?;
                     if method_has_sink {
                         impl_has_escape_sink = true;
+                        if let Some(imp) = self.traits.impl_defs.get_mut(pre_impl_len) {
+                            imp.has_escape_sink = true;
+                        }
                     }
                 }
 
@@ -1522,17 +1568,22 @@ impl Unifier {
                         &wc.span,
                         0,
                     )? {
-                        if uses_sink {
+                        if uses_sink.triggers_local_note() {
                             self.note_wanted_escape_sink(&wc, &target)?;
-                            if self.wanted_mentions_impl_skolems(
+                        }
+                        if uses_sink.propagates_to_impl()
+                            && self.wanted_mentions_impl_skolems(
                                 &target,
                                 wc.method_ty.as_ref(),
                                 wc.effect.as_ref(),
                                 pre_impl_skolem_id,
                                 pre_impl_row_vars,
                                 &skolem_eff_tags,
-                            ) {
-                                impl_has_escape_sink = true;
+                            )
+                        {
+                            impl_has_escape_sink = true;
+                            if let Some(imp) = self.traits.impl_defs.get_mut(pre_impl_len) {
+                                imp.has_escape_sink = true;
                             }
                         }
                         self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
@@ -1593,6 +1644,8 @@ impl Unifier {
                 Ok(())
             })();
 
+            self.traits.active_impl_given_start.pop();
+            self.traits.active_impl_indices.pop();
             self.traits.active_self_impls.pop();
             self.traits.given_dicts.truncate(prev_givens_len);
             if let Err(err) = check_res {
@@ -1622,6 +1675,7 @@ impl Unifier {
             },
         );
         // Bind `dict_sym` as a unit-typed internal marker so module records include it.
+        self.note_non_module_binding(decl.dict_sym);
         self.scopes.env.insert(decl.dict_sym, Scheme::mono(Ty::Unit));
         Ok(())
     }
@@ -1711,7 +1765,7 @@ impl Unifier {
                 &wc.span,
                 0,
             )? {
-                if uses_sink {
+                if uses_sink.triggers_local_note() {
                     self.note_wanted_escape_sink(&wc, &target)?;
                 }
                 self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
@@ -1735,6 +1789,15 @@ impl Unifier {
             }
 
             if !is_top_level && !mentions_gen && self.ty_has_unbound_var(&target) {
+                // Deferring `wc` upward leaves it out of this binding's
+                // `trait_bounds` while `wc.method_ty` may still mention
+                // type/row variables being generalized into the binding's
+                // scheme (e.g. `g = x -> boom tag x` inside a constrained fn);
+                // mark escape-sink vars now so every future instantiation of
+                // the binding stays tracked (`R21-B-C3`).
+                if self.wanted_may_hit_escape_sink_impl(&wc) {
+                    self.note_wanted_escape_sink(&wc, &target)?;
+                }
                 if let Some(parent) = self.traits.wanted_stack.last_mut() {
                     parent.push(wc);
                     continue;
@@ -1812,7 +1875,7 @@ impl Unifier {
         abstracted: &mut Vec<(TraitBound, UniqueSymbol)>,
         span: &Span,
         depth: usize,
-    ) -> Result<Option<(DictExpr, bool)>, Syntax> {
+    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
         if depth > MAX_IMPL_SEARCH_DEPTH {
             return Ok(None);
         }
@@ -1833,23 +1896,36 @@ impl Unifier {
                 if let (Some(a_eff), Some(w_eff)) = (&active_eff, wanted_eff) {
                     self.check_effect_subtype(a_eff, w_eff, span)?;
                 }
-                return Ok(Some((DictExpr::SelfImplMethod(local_sym), false)));
+                return Ok(Some((
+                    DictExpr::SelfImplMethod(local_sym),
+                    SolveSinkKind::LocalOnly,
+                )));
             }
         }
 
         // 2. Local given dictionaries.
         let mut found_given = None;
-        for given in self.traits.given_dicts.iter().rev() {
+        for (g_idx, given) in self.traits.given_dicts.iter().enumerate().rev() {
             if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
-                found_given = Some((given.expr.clone(), given.effect.clone()));
+                found_given = Some((g_idx, given.expr.clone(), given.effect.clone()));
                 break;
             }
         }
-        if let Some((expr, given_eff)) = found_given {
+        if let Some((g_idx, expr, given_eff)) = found_given {
             if let (Some(g_eff), Some(w_eff)) = (&given_eff, wanted_eff) {
                 self.check_effect_subtype(g_eff, w_eff, span)?;
             }
-            return Ok(Some((expr, false)));
+            let own_impl_given = self
+                .traits
+                .active_impl_given_start
+                .last()
+                .is_some_and(|&start| g_idx >= start);
+            let sink_kind = if own_impl_given {
+                SolveSinkKind::LocalOnly
+            } else {
+                SolveSinkKind::Full
+            };
+            return Ok(Some((expr, sink_kind)));
         }
 
         // 3. Bare generalized type variable(s): reuse or abstract into a dictionary param.
@@ -1892,7 +1968,7 @@ impl Unifier {
                     if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
                         self.check_effect_subtype(&EffectRow::Var(ev), w_eff, span)?;
                     }
-                    return Ok(Some((DictExpr::LocalParam(p_sym), false)));
+                    return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
                 }
                 if allow_abstract {
                     if abstracted.len() >= super::MAX_CONSTRAINTS_PER_DECL {
@@ -1920,7 +1996,7 @@ impl Unifier {
                         },
                         p_sym,
                     ));
-                    return Ok(Some((DictExpr::LocalParam(p_sym), false)));
+                    return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
                 }
             }
             return Ok(None);
@@ -1944,7 +2020,13 @@ impl Unifier {
                 let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
                 let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
                 let eff_tail_var = self.traits.impl_defs[idx].effect_tail_var;
-                let mut uses_sink = self.traits.impl_defs[idx].has_escape_sink;
+                let mut uses_sink = if self.traits.impl_defs[idx].has_escape_sink {
+                    SolveSinkKind::Full
+                } else if self.traits.active_impl_indices.contains(&idx) {
+                    SolveSinkKind::LocalOnly
+                } else {
+                    SolveSinkKind::None
+                };
 
                 let mut eff_rows = Vec::with_capacity(eff_param_count);
                 for slot in matched_effs {
@@ -1981,7 +2063,7 @@ impl Unifier {
                         span,
                         depth + 1,
                     )? {
-                        uses_sink |= sub_sink;
+                        uses_sink = uses_sink.join(sub_sink);
                         sub_dicts.push(sub_dict);
                     } else {
                         all_ok = false;
@@ -2013,8 +2095,8 @@ impl Unifier {
 
     /// Attempts to construct a [`DictExpr`] proving `trait_name` holds for `ty`
     /// using local givens, active self-impls, and in-scope `impl` declarations.
-    /// Returns `(dict, uses_escape_sink)` so callers propagate dynamic escape
-    /// sinks across concrete and transitive `impl` selections (`R20-B-C1`).
+    /// Returns `(dict, sink_kind)` so callers propagate dynamic escape sinks
+    /// across concrete, transitive, self-impl, and given selections (`R20-B-C1`, `R21-B-C3`).
     pub(super) fn solve_constraint(
         &mut self,
         trait_name: &str,
@@ -2023,7 +2105,7 @@ impl Unifier {
         method_name: Option<&str>,
         span: &Span,
         depth: usize,
-    ) -> Result<Option<(DictExpr, bool)>, Syntax> {
+    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
         if depth > MAX_IMPL_SEARCH_DEPTH {
             return Ok(None);
         }
@@ -2044,23 +2126,36 @@ impl Unifier {
                 if let (Some(a_eff), Some(w_eff)) = (&active_eff, wanted_eff) {
                     self.check_effect_subtype(a_eff, w_eff, span)?;
                 }
-                return Ok(Some((DictExpr::SelfImplMethod(local_sym), false)));
+                return Ok(Some((
+                    DictExpr::SelfImplMethod(local_sym),
+                    SolveSinkKind::LocalOnly,
+                )));
             }
         }
 
         // 2. Local given dictionaries (constrained `impl` or `Trait a => ...`).
         let mut found_given = None;
-        for given in self.traits.given_dicts.iter().rev() {
+        for (g_idx, given) in self.traits.given_dicts.iter().enumerate().rev() {
             if given.trait_name == trait_name && self.resolve_ty(&given.target_ty) == target {
-                found_given = Some((given.expr.clone(), given.effect.clone()));
+                found_given = Some((g_idx, given.expr.clone(), given.effect.clone()));
                 break;
             }
         }
-        if let Some((expr, given_eff)) = found_given {
+        if let Some((g_idx, expr, given_eff)) = found_given {
             if let (Some(g_eff), Some(w_eff)) = (&given_eff, wanted_eff) {
                 self.check_effect_subtype(g_eff, w_eff, span)?;
             }
-            return Ok(Some((expr, false)));
+            let own_impl_given = self
+                .traits
+                .active_impl_given_start
+                .last()
+                .is_some_and(|&start| g_idx >= start);
+            let sink_kind = if own_impl_given {
+                SolveSinkKind::LocalOnly
+            } else {
+                SolveSinkKind::Full
+            };
+            return Ok(Some((expr, sink_kind)));
         }
 
         // Never eagerly pick an `impl` for an unconstrained bare type variable.
@@ -2085,7 +2180,13 @@ impl Unifier {
                 let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
                 let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
                 let eff_tail_var = self.traits.impl_defs[idx].effect_tail_var;
-                let mut uses_sink = self.traits.impl_defs[idx].has_escape_sink;
+                let mut uses_sink = if self.traits.impl_defs[idx].has_escape_sink {
+                    SolveSinkKind::Full
+                } else if self.traits.active_impl_indices.contains(&idx) {
+                    SolveSinkKind::LocalOnly
+                } else {
+                    SolveSinkKind::None
+                };
 
                 let mut eff_rows = Vec::with_capacity(eff_param_count);
                 for slot in matched_effs {
@@ -2116,7 +2217,7 @@ impl Unifier {
                         span,
                         depth + 1,
                     )? {
-                        uses_sink |= sub_sink;
+                        uses_sink = uses_sink.join(sub_sink);
                         sub_dicts.push(sub_dict);
                     } else {
                         all_ok = false;
@@ -4228,9 +4329,12 @@ impl Unifier {
 
         for given in &self.traits.given_dicts {
             if given.trait_name == trait_name {
-                let g_ty = self.resolve_ty(&given.target_ty);
-                let mut none_bindings = [];
                 let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
+                let g_ty = self.resolve_ty_bounded(&given.target_ty, &mut ctx.budget);
+                if ctx.budget == 0 {
+                    return true;
+                }
+                let mut none_bindings = [];
                 if compat_with_vars(self, &g_ty, resolved, 0, &mut none_bindings, &mut ctx) {
                     return true;
                 }
@@ -4918,7 +5022,7 @@ impl Unifier {
 
     /// Marks every type and row variable reachable from a trait constraint
     /// solved via an escape-sink `impl` (`R20-B-C1`).
-    fn note_wanted_escape_sink(
+    pub(super) fn note_wanted_escape_sink(
         &mut self,
         wc: &WantedConstraint,
         target: &Ty,
@@ -4938,21 +5042,44 @@ impl Unifier {
 
     /// Conservative fail-closed check used at local-effect scope exit to
     /// decide whether a still-pending `WantedConstraint` in `wanted_stack` may
-    /// resolve to a local given dictionary or an in-scope `impl` with
-    /// `has_escape_sink == true` (directly or through a sub-constraint)
-    /// (`R20-B-C1`).
+    /// resolve to an active self-impl, a local given dictionary, a future
+    /// not-yet-declared `impl`, or an in-scope `impl` with `has_escape_sink == true`
+    /// (directly or through a sub-constraint) (`R20-B-C1`, `R21-A-C2`, `R21-B-C3`).
     pub(super) fn wanted_may_hit_escape_sink_impl(&self, wc: &WantedConstraint) -> bool {
-        let any_sink_impl = self.traits.impl_defs.iter().any(|imp| imp.has_escape_sink);
-        let any_matching_given = self
-            .traits
-            .given_dicts
-            .iter()
-            .any(|g| g.trait_name == wc.trait_name);
-        if !any_sink_impl && !any_matching_given {
-            return false;
+        // Check for unbound type/field-row vars directly on the DAG-shared
+        // `&wc.ty` BEFORE resolving so huge binary-tuple DAGs (e.g. `R16-C6`
+        // `t13` with 16,384 leaves) return `true` in O(depth) without
+        // exponentially flattening `wc.ty` (`R21-A-C2`, `R21-B-C3`).
+        if self.ty_has_unbound_var(&wc.ty) {
+            return true;
         }
-        let target = self.resolve_ty(&wc.ty);
-        self.wanted_may_hit_escape_sink_impl_resolved(&wc.trait_name, &target, 0)
+        // If no `impl` currently exists for `wc.trait_name`, no finalized
+        // non-sink `impl` can conclusively cover `wc` (a future `impl` could
+        // be a sink), so fail closed in O(impls) without resolving `wc.ty`.
+        if !self
+            .traits
+            .impl_defs
+            .iter()
+            .any(|imp| imp.trait_name == wc.trait_name)
+        {
+            return true;
+        }
+        let mut resolve_budget = TRAIT_REP_WALK_BUDGET;
+        let target = self.resolve_ty_bounded(&wc.ty, &mut resolve_budget);
+        if resolve_budget == 0 {
+            return true;
+        }
+        let mut steps = 0usize;
+        let mut rep_ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
+        let mut visited_false: HashSet<(String, String)> = HashSet::new();
+        self.wanted_may_hit_escape_sink_impl_resolved(
+            &wc.trait_name,
+            &target,
+            0,
+            &mut steps,
+            &mut rep_ctx,
+            &mut visited_false,
+        )
     }
 
     fn wanted_may_hit_escape_sink_impl_resolved(
@@ -4960,10 +5087,129 @@ impl Unifier {
         trait_name: &str,
         resolved: &Ty,
         depth: usize,
+        steps: &mut usize,
+        rep_ctx: &mut RepWalkCtx,
+        visited_false: &mut HashSet<(String, String)>,
     ) -> bool {
-        if depth > MAX_IMPL_SEARCH_DEPTH {
+        *steps = steps.saturating_add(1);
+        if *steps > MAX_SINK_SEARCH_STEPS
+            || depth > MAX_IMPL_SEARCH_DEPTH
+            || rep_ctx.budget == 0
+        {
             return true;
         }
+        // Any unresolved type/field-row variable can still be instantiated to
+        // a later-declared sink `impl`, so fail closed immediately in O(1)
+        // (`R21-A-C2`, `R21-B-C3`).
+        if self.ty_has_unbound_var(resolved) {
+            return true;
+        }
+
+        fn sink_target_memo_key(ty: &Ty, depth: usize, out: &mut String) -> bool {
+            if depth > 6 || out.len() > 160 {
+                return false;
+            }
+            match ty {
+                Ty::Var(_) => out.push('_'),
+                Ty::Unit => out.push('U'),
+                Ty::Int => out.push('I'),
+                Ty::Float => out.push('F'),
+                Ty::Rat => out.push('R'),
+                Ty::Bool => out.push('B'),
+                Ty::String => out.push('S'),
+                Ty::Keyword => out.push('K'),
+                Ty::Bytes => out.push('Y'),
+                Ty::FloatArray => out.push('A'),
+                Ty::Regex => out.push('X'),
+                Ty::Never => out.push('0'),
+                Ty::Skolem(id, _) => {
+                    out.push('k');
+                    out.push_str(&id.to_string());
+                }
+                Ty::List(e) => {
+                    out.push('[');
+                    if !sink_target_memo_key(e, depth + 1, out) {
+                        return false;
+                    }
+                    out.push(']');
+                }
+                Ty::Set(e) => {
+                    out.push('{');
+                    if !sink_target_memo_key(e, depth + 1, out) {
+                        return false;
+                    }
+                    out.push('}');
+                }
+                Ty::Map(k, v) => {
+                    out.push('M');
+                    out.push('(');
+                    if !sink_target_memo_key(k, depth + 1, out) {
+                        return false;
+                    }
+                    out.push(',');
+                    if !sink_target_memo_key(v, depth + 1, out) {
+                        return false;
+                    }
+                    out.push(')');
+                }
+                Ty::Tuple(xs) => {
+                    out.push('(');
+                    for (i, x) in xs.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if !sink_target_memo_key(x, depth + 1, out) {
+                            return false;
+                        }
+                    }
+                    out.push(')');
+                }
+                Ty::Named(n, args) => {
+                    out.push('N');
+                    out.push(':');
+                    out.push_str(n);
+                    if !args.is_empty() {
+                        out.push('(');
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            if !sink_target_memo_key(a, depth + 1, out) {
+                                return false;
+                            }
+                        }
+                        out.push(')');
+                    }
+                }
+                Ty::Function { arg, ret, effect } => {
+                    if !matches!(effect, EffectRow::Empty) {
+                        return false;
+                    }
+                    out.push('f');
+                    out.push('(');
+                    if !sink_target_memo_key(arg, depth + 1, out) {
+                        return false;
+                    }
+                    out.push('>');
+                    if !sink_target_memo_key(ret, depth + 1, out) {
+                        return false;
+                    }
+                    out.push(')');
+                }
+                _ => return false,
+            }
+            out.len() <= 160
+        }
+
+        let mut key_buf = String::new();
+        let memo_key = if sink_target_memo_key(resolved, 0, &mut key_buf) {
+            if visited_false.contains(&(trait_name.to_string(), key_buf.clone())) {
+                return false;
+            }
+            Some(key_buf)
+        } else {
+            None
+        };
 
         fn sink_compat_with_vars(
             u: &Unifier,
@@ -5090,32 +5336,72 @@ impl Unifier {
             }
         }
 
-        for given in &self.traits.given_dicts {
-            if given.trait_name == trait_name {
-                let g_ty = self.resolve_ty(&given.target_ty);
+        for active in &self.traits.active_self_impls {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
+                return true;
+            }
+            if active.trait_name == trait_name {
                 let mut none_bindings = [];
-                let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
-                if sink_compat_with_vars(self, &g_ty, resolved, 0, &mut none_bindings, &mut ctx) {
+                if sink_compat_with_vars(
+                    self,
+                    &active.skolem_target,
+                    resolved,
+                    0,
+                    &mut none_bindings,
+                    rep_ctx,
+                ) {
                     return true;
                 }
             }
         }
 
-        for imp in &self.traits.impl_defs {
+        for given in &self.traits.given_dicts {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
+                return true;
+            }
+            if given.trait_name == trait_name {
+                let g_ty = self.resolve_ty_bounded(&given.target_ty, &mut rep_ctx.budget);
+                if rep_ctx.budget == 0 {
+                    return true;
+                }
+                let mut none_bindings = [];
+                if sink_compat_with_vars(
+                    self,
+                    &g_ty,
+                    resolved,
+                    0,
+                    &mut none_bindings,
+                    rep_ctx,
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        let mut matched_conclusive_impl = false;
+        for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
+            *steps = steps.saturating_add(1);
+            if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
+                return true;
+            }
             if imp.trait_name != trait_name {
                 continue;
             }
             let mut bindings: Vec<Option<Ty>> = vec![None; imp.param_count];
-            let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
             if sink_compat_with_vars(
                 self,
                 &imp.target_template,
                 resolved,
                 imp.param_count,
                 &mut bindings,
-                &mut ctx,
+                rep_ctx,
             ) {
-                if imp.has_escape_sink {
+                if rep_ctx.budget == 0
+                    || imp.has_escape_sink
+                    || self.traits.active_impl_indices.contains(&idx)
+                {
                     return true;
                 }
                 let sub_hits_sink = imp.constraints.iter().any(|(sub_trait, p_idxs, _)| {
@@ -5130,14 +5416,41 @@ impl Unifier {
                                 .collect(),
                         )
                     };
-                    self.wanted_may_hit_escape_sink_impl_resolved(sub_trait, &sub_target, depth + 1)
+                    self.wanted_may_hit_escape_sink_impl_resolved(
+                        sub_trait,
+                        &sub_target,
+                        depth + 1,
+                        steps,
+                        rep_ctx,
+                        visited_false,
+                    )
                 });
                 if sub_hits_sink {
                     return true;
                 }
+                if self
+                    .match_impl_target(
+                        &imp.target_template,
+                        imp.param_count,
+                        imp.effect_param_count,
+                        resolved,
+                    )
+                    .is_some()
+                {
+                    matched_conclusive_impl = true;
+                }
             }
         }
 
+        // Only return `false` when a finalized non-sink `impl` (and all its
+        // sub-constraints) conclusively matches `resolved`; otherwise a future
+        // `impl` declared outside this scope could be a sink (`R21-B-C3`).
+        if !matched_conclusive_impl {
+            return true;
+        }
+        if let Some(k) = memo_key {
+            visited_false.insert((trait_name.to_string(), k));
+        }
         false
     }
 }

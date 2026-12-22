@@ -56,6 +56,7 @@ impl Unifier {
         res
     }
 
+    #[inline(never)]
     fn check_expr_inner(
         &mut self,
         expr: &Spanned<SST>,
@@ -77,34 +78,47 @@ impl Unifier {
                     | SST::ScopedRestart(_)
             );
         if !self.ty_needs_bidirectional(&exp) && !allow_singleton_base_check {
-            let actual = self.infer(expr, eff)?;
-            return self.check_subtype(&actual, &exp, &expr.span);
+            return self.check_expr_fallback_infer(expr, &exp, eff);
         }
 
+        match &expr.item {
+            SST::Base(Base::Block(stmts)) => self.check_expr_block(stmts, &exp, eff, &expr.span),
+            SST::Base(Base::If(cond, then_b, else_b)) => {
+                self.infer_if_hybrid(cond, then_b, else_b, Some(&exp), eff, &expr.span)
+                    .map(|_| ())
+            }
+            SST::Base(Base::Match(scrutinee, arms)) => self
+                .infer_match_with_expected(scrutinee, arms, Some(&exp), eff, &expr.span)
+                .map(|_| ()),
+            SST::ScopedHandle(sh) => self
+                .infer_handle_with_expected(sh, Some(&exp), eff, &expr.span)
+                .map(|_| ()),
+            SST::ScopedRestart(sr) => self
+                .infer_restart_with_expected(sr, Some(&exp), eff)
+                .map(|_| ()),
+            _ => self.check_expr_compound(expr, exp, eff),
+        }
+    }
+
+    #[inline(never)]
+    fn check_expr_fallback_infer(
+        &mut self,
+        expr: &Spanned<SST>,
+        exp: &Ty,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
+        let actual = self.infer(expr, eff)?;
+        self.check_subtype(&actual, exp, &expr.span)
+    }
+
+    #[inline(never)]
+    fn check_expr_compound(
+        &mut self,
+        expr: &Spanned<SST>,
+        exp: Ty,
+        eff: &EffectRow,
+    ) -> Result<(), Syntax> {
         match (&expr.item, &exp) {
-            (SST::Base(Base::Block(stmts)), _) => self.check_expr_block(stmts, &exp, eff, &expr.span),
-            (SST::Base(Base::If(cond, then_b, else_b)), _) => {
-                let _ = self.infer_if_hybrid(cond, then_b, else_b, Some(&exp), eff, &expr.span)?;
-                Ok(())
-            }
-            (SST::Base(Base::Match(scrutinee, arms)), _) => {
-                let _ = self.infer_match_with_expected(
-                    scrutinee,
-                    arms,
-                    Some(&exp),
-                    eff,
-                    &expr.span,
-                )?;
-                Ok(())
-            }
-            (SST::ScopedHandle(sh), _) => {
-                let _ = self.infer_handle_with_expected(sh, Some(&exp), eff, &expr.span)?;
-                Ok(())
-            }
-            (SST::ScopedRestart(sr), _) => {
-                let _ = self.infer_restart_with_expected(sr, Some(&exp), eff)?;
-                Ok(())
-            }
             (SST::ScopedLambda(sl), Ty::Intersection(arms))
                 if arms
                     .iter()
@@ -1655,6 +1669,8 @@ impl Unifier {
                 let a_arg_res = self.resolve_ty(a_arg);
                 let fast_contained = !self.ty_contains_named_or_var(&resolved_arg)
                     && !self.ty_contains_named_or_var(&a_arg_res)
+                    && !super::subtype::ty_contains_neg(&a_arg_res)
+                    && !super::subtype::ty_contains_intersection(&resolved_arg)
                     && matches!(Ty::subtract(&resolved_arg, &a_arg_res), Ty::Never);
                 if fast_contained {
                     containing_indices.push(idx);
@@ -1726,7 +1742,14 @@ impl Unifier {
         } else {
             resolved_arg.clone()
         };
-        if !safe_raw_sub || !matches!(uncovered, Ty::Never) {
+        if safe_raw_sub && matches!(uncovered, Ty::Never) {
+            if super::subtype::ty_contains_neg(&total_domain)
+                || super::subtype::ty_contains_intersection(&resolved_arg)
+            {
+                self.note_effect_escape_payload(arg_ty);
+                self.note_ty_escape_sink_vars(arg_ty, arg_span)?;
+            }
+        } else {
             let mark = self.begin_trail();
             let covered_by_subtype = self
                 .check_subtype(&resolved_arg, &total_domain, arg_span)
