@@ -3622,3 +3622,265 @@ fn r8_a_h2_b_m1_exhaust_plan_wildcard_and_specialize_dedup_large_string_ctors() 
         }
     }
 }
+
+#[test]
+fn r9_h1_h2_exhaust_cow_col_tys_record_align_memo_and_string_weighted_metering() {
+    let t9_chain = "\
+type T0 = (Int, Int)
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type T9 = (T8, T8)
+";
+
+    // 1. `(Int, List[Big])` with covering arm 1 `| (0, _) -> 0` before 3,500-way
+    //    `| (0 | ... | 0, _) -> 1` (Panel A/B R9 reproducer): zero deep `Ty` clones
+    //    through `Cow::Borrowed` `col_tys`, `complete_ctors`, and `ctor_arg_types`.
+    let zero_3500 = vec!["0"; 3_500].join(" | ");
+    let src_list_big = format!(
+        "{t9_chain}\
+         type Big = (T9, T9)\n\
+         f :: (Int, List[Big]) -> Int\n\
+         f = p -> match p do\n\
+             | (0, _) -> 0\n\
+             | ({zero_3500}, _) -> 1\n\
+             | _ -> 2\n\
+         end\n\
+         f (1, [])\n"
+    );
+    let t0 = Instant::now();
+    let err_list_big = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_list_big,
+            Path::new("r9_h1_list_big_3500.kk"),
+        ))
+        .expect_err("R9-H1 (Int, List[Big]) 3,500-way redundant arm must be rejected");
+    let dt_list_big = t0.elapsed();
+    assert!(
+        dt_list_big.as_secs() < 5,
+        "R9-H1 (Int, List[Big]) 3,500-way or-pattern took too long: {dt_list_big:?}"
+    );
+    let msg_list_big = format!("{err_list_big}");
+    assert!(
+        msg_list_big.contains("Unreachable match arm")
+            || msg_list_big.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+        "R9-H1 (Int, List[Big]) must reject as unreachable or complexity limit, got: {msg_list_big}"
+    );
+
+    // 2a. `(R | Int)` with nominal `record R` and covering arm 1 `| R { a = 0, .. } -> 0`
+    //     before 2,000-way `| R { a = 0, .. } | ... | _ -> 1`: `find_witness_union_col`
+    //     borrows `R` via `Cow::Borrowed` with zero deep `Ty` clones.
+    let nom_rec_2k = vec!["R { a = 0, .. }"; 2_000].join(" | ");
+    let src_union_nom = format!(
+        "{t9_chain}\
+         record R = {{ a :: Int, b :: T9, c :: T9, d :: T9, e :: T9 }}\n\
+         g :: (R | Int) -> Int\n\
+         g = v -> match v do\n\
+             | R {{ a = 0, .. }} -> 0\n\
+             | {nom_rec_2k} | _ -> 1\n\
+         end\n\
+         g 42\n"
+    );
+    let t1a = Instant::now();
+    let res_union_nom = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_union_nom,
+        Path::new("r9_h1_union_nom_r_2000.kk"),
+    ));
+    let dt_union_nom = t1a.elapsed();
+    assert!(
+        dt_union_nom.as_secs() < 5,
+        "R9-H1 (R | Int) nominal 2,000-way or-pattern took too long: {dt_union_nom:?}"
+    );
+    match res_union_nom {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R9-H1 nominal (R | Int) match");
+            assert_eq!(out, Data::Integer(1));
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+                    || msg.contains("complexity limit during pattern exhaustiveness checking"),
+                "R9-H1 nominal (R | Int) must succeed or fail closed in exhaustiveness checker, got: {msg}"
+            );
+        }
+    }
+
+    // 2b. `(Int, S | Int)` with 8,200-node structural `type S` and covering arm 1
+    //     `| (0, do a end) -> a` before 2,000-way `| (0 | ... | 0, do a end) -> a`:
+    //     passes typecheck with one `do a end` unification, then enters `find_witness_or`
+    //     and `find_witness_union_col` 2,000 times, borrowing `S | Int` and `S` via
+    //     `Cow::Borrowed` with zero deep `Ty` clones of `b..e :: T9`.
+    let zero_2k = vec!["0"; 2_000].join(" | ");
+    let src_union_struct_2k = format!(
+        "{t9_chain}\
+         type S = {{ a :: Int, b :: T9, c :: T9, d :: T9, e :: T9 }}\n\
+         g2 :: (Int, S | Int) -> Int\n\
+         g2 = p -> match p do\n\
+             | (0, do a end) -> a\n\
+             | ({zero_2k}, do a end) -> a\n\
+             | _ -> 0\n\
+         end\n\
+         g2 (0, 42)\n"
+    );
+    let t1b = Instant::now();
+    let err_union_struct = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_union_struct_2k,
+            Path::new("r9_h1_union_struct_s_2000.kk"),
+        ))
+        .expect_err("R9-H1 structural (Int, S | Int) 2,000-way redundant arm must be rejected");
+    let dt_union_struct = t1b.elapsed();
+    assert!(
+        dt_union_struct.as_secs() < 5,
+        "R9-H1 (Int, S | Int) structural 2,000-way or-pattern took too long: {dt_union_struct:?}"
+    );
+    let msg_union_struct = format!("{err_union_struct}");
+    assert!(
+        msg_union_struct.contains("Unreachable match arm")
+            || msg_union_struct.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+        "R9-H1 structural (Int, S | Int) must reject in exhaustiveness checker, got: {msg_union_struct}"
+    );
+
+    // 2c. Positive evaluation control on `(Int, S | Int)` with covering arm 1 before
+    //     `do a end | ... | a` reaching `find_witness_union_col` and evaluating cleanly.
+    let rec_a_100 = vec!["do a end"; 100].join(" | ");
+    let src_union_struct_pos = format!(
+        "type T0 = (Int, Int)\n\
+         type T1 = (T0, T0)\n\
+         type T2 = (T1, T1)\n\
+         type T3 = (T2, T2)\n\
+         type T4 = (T3, T3)\n\
+         type S = {{ a :: Int, b :: T4, c :: T4 }}\n\
+         g3 :: (Int, S | Int) -> Int\n\
+         g3 = p -> match p do\n\
+             | (0, do a end) -> a\n\
+             | (0, {rec_a_100} | a) -> do\n\
+                 _ = a\n\
+                 42\n\
+             end\n\
+             | _ -> 0\n\
+         end\n\
+         g3 (0, 42)\n"
+    );
+    let bc_union_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_union_struct_pos,
+            Path::new("r9_h1_union_struct_pos.kk"),
+        ))
+        .expect("R9-H1 structural (Int, S | Int) positive control must compile cleanly");
+    let out_union_pos = Host::sandbox(5_000_000)
+        .run_bytecode(bc_union_pos)
+        .expect("evaluate R9-H1 structural (Int, S | Int) positive control");
+    assert_eq!(out_union_pos, Data::Integer(42));
+
+    // 3. `(Bool, { <64KiB_field> :: Int })` with 8,000-way `true | ...` and
+    //    `do <64KiB_field> end` (Panel A R9 `R9-A-H2` reproducer): `specialize_matrix`
+    //    memoizes `Ctor::Record` alignment per shared `Arc<CtorPat>` and meters
+    //    long field names with `str_exhaust_cost`.
+    let field_64k = format!("f{}", "a".repeat(65_535));
+    let true_8k = vec!["true"; 8_000].join(" | ");
+    let src_rec_64k = format!(
+        "h :: (Bool, {{ {field_64k} :: Int }}) -> Int\n\
+         h = p -> match p do\n\
+             | ({true_8k}, do {field_64k} end) -> {field_64k}\n\
+             | (true, _) -> 0\n\
+             | (false, _) -> 1\n\
+         end\n\
+         0\n"
+    );
+    let t2 = Instant::now();
+    let res_rec_64k = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_rec_64k,
+        Path::new("r9_h2_rec_64k_8000.kk"),
+    ));
+    let dt_rec_64k = t2.elapsed();
+    assert!(
+        dt_rec_64k.as_secs() < 5,
+        "R9-A-H2 8,000-way Bool x 64 KiB record field took too long: {dt_rec_64k:?}"
+    );
+    match res_rec_64k {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R9-A-H2 64 KiB record match");
+            assert_eq!(out, Data::Integer(0));
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+                    || msg.contains("Unreachable match arm"),
+                "R9-A-H2 64 KiB record case must succeed or fail closed in exhaustiveness checker, got: {msg}"
+            );
+        }
+    }
+
+    // 4. `(Int, { <64KiB_a> :: Int, <64KiB_b> :: Int })` with covering arm 1 before
+    //    3,000-way `0 | ...` (Panel A R9 unweighted `FieldRow` reproducer):
+    //    `flatten_field_row_refs_metered` charges `str_exhaust_cost(label)` before
+    //    every map insertion so the loop fails closed in milliseconds.
+    let field_64k_a = format!("f{}a", "x".repeat(65_534));
+    let field_64k_b = format!("f{}b", "x".repeat(65_534));
+    let zero_3k = vec!["0"; 3_000].join(" | ");
+    let src_field_row_64k = format!(
+        "k :: (Int, {{ {field_64k_a} :: Int, {field_64k_b} :: Int }}) -> Int\n\
+         k = p -> match p do\n\
+             | (0, _) -> 0\n\
+             | ({zero_3k}, _) -> 1\n\
+             | _ -> 2\n\
+         end\n\
+         0\n"
+    );
+    let t3 = Instant::now();
+    let err_field_row = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_field_row_64k,
+            Path::new("r9_h2_field_row_64k.kk"),
+        ))
+        .expect_err("R9-A-H2 3,000-way unweighted FieldRow case must be rejected");
+    let dt_field_row = t3.elapsed();
+    assert!(
+        dt_field_row.as_secs() < 5,
+        "R9-A-H2 3,000-way 64 KiB FieldRow case took too long: {dt_field_row:?}"
+    );
+    let msg_field_row = format!("{err_field_row}");
+    assert!(
+        msg_field_row.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+            || msg_field_row.contains("Unreachable match arm"),
+        "R9-A-H2 64 KiB FieldRow case must fail closed in exhaustiveness checker, got: {msg_field_row}"
+    );
+
+    // 5. `R9-A-L1`: nullary-scalar fast path in `check_match_with_guards` meters
+    //    60 distinct 64 KiB string arms with `str_exhaust_cost` before `BTreeSet::contains`.
+    let prefix_64k = "s".repeat(65_530);
+    let mut scalar_arms = String::from("m :: String -> Int\nm = s -> match s do\n");
+    for i in 0..60usize {
+        scalar_arms.push_str(&format!("    | \"{prefix_64k}{i}\" -> {i}\n"));
+    }
+    scalar_arms.push_str("    | _ -> -1\nend\nm \"other\"\n");
+    let t4 = Instant::now();
+    let err_scalar = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &scalar_arms,
+            Path::new("r9_l1_fast_scalar_64k.kk"),
+        ))
+        .expect_err("R9-A-L1 60 distinct 64 KiB string arms must hit complexity limit");
+    let dt_scalar = t4.elapsed();
+    assert!(
+        dt_scalar.as_secs() < 5,
+        "R9-A-L1 60 distinct 64 KiB string arms took too long: {dt_scalar:?}"
+    );
+    let msg_scalar = format!("{err_scalar}");
+    assert!(
+        msg_scalar.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+        "R9-A-L1 64 KiB string fast-path case must hit exhaustiveness complexity limit, got: {msg_scalar}"
+    );
+}

@@ -10,6 +10,7 @@
 //!    compilation fails with a concrete missing counterexample pattern (such
 //!    as `False`, `Branch _`, `[_, .._]`, or `(False, True)`).
 
+use alloc::{borrow::Cow, collections::btree_map::Entry};
 use crate::{
     common::{
         Lit,
@@ -444,8 +445,39 @@ fn charge_exhaust(steps: &mut usize, cost: usize) -> Result<(), ()> {
     }
 }
 
+/// Linearly weights string-bearing operations (comparisons, set/map lookups,
+/// allocations) against `MAX_EXHAUST_STEPS` so long field names and literals
+/// remain bounded without penalizing short identifiers.
+#[inline]
+fn str_exhaust_cost(s: &str) -> usize {
+    1usize.saturating_add(s.len() / 64)
+}
+
+/// Binary-searches a sorted slice of strings, charging `str_exhaust_cost`
+/// strictly before every string comparison so long field names cannot perform
+/// unmetered byte comparisons.
+fn binary_search_str_metered(
+    slice: &[String],
+    needle: &str,
+    steps: &mut usize,
+) -> Result<Result<usize, usize>, ()> {
+    let mut low = 0usize;
+    let mut high = slice.len();
+    let cmp_cost = str_exhaust_cost(needle);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        charge_exhaust(steps, cmp_cost)?;
+        match slice[mid].as_str().cmp(needle) {
+            core::cmp::Ordering::Less => low = mid + 1,
+            core::cmp::Ordering::Greater => high = mid,
+            core::cmp::Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(low))
+}
+
 /// Iteratively walks a [`FieldRow`] without cloning field names or types,
-/// charging `1` exhaustiveness step per visited field and returning
+/// charging `str_exhaust_cost(label)` before each map insertion and returning
 /// `(fields, has_tail)` where outermost fields win on duplicate labels.
 fn flatten_field_row_refs_metered<'a>(
     row: &'a FieldRow,
@@ -458,7 +490,7 @@ fn flatten_field_row_refs_metered<'a>(
             FieldRow::Empty => return Ok((fields, false)),
             FieldRow::Var(_) => return Ok((fields, true)),
             FieldRow::Extend { label, ty, tail } => {
-                charge_exhaust(steps, 1)?;
+                charge_exhaust(steps, str_exhaust_cost(label))?;
                 fields.entry(label.as_str()).or_insert(ty.as_ref());
                 cur = tail;
             }
@@ -478,16 +510,6 @@ fn flatten_field_row_refs_unmetered(row: &FieldRow) -> BTreeMap<&str, &Ty> {
     fields
 }
 
-/// Charges `ty_node_count_capped` against the remaining `MAX_EXHAUST_STEPS`
-/// budget BEFORE cloning `ty` so huge alias-expanded types fail closed.
-#[inline]
-fn clone_ty_metered(ty: &Ty, steps: &mut usize) -> Result<Ty, ()> {
-    let rem = MAX_EXHAUST_STEPS.saturating_sub(*steps);
-    let cost = crate::common::ty_node_count_capped(ty, rem.saturating_add(1));
-    charge_exhaust(steps, cost)?;
-    Ok(ty.clone())
-}
-
 #[inline]
 fn ctor_str_payload(ctor: &Ctor) -> Option<&str> {
     match ctor {
@@ -496,8 +518,32 @@ fn ctor_str_payload(ctor: &Ctor) -> Option<&str> {
     }
 }
 
-/// Compares two constructors for equality, charging `1 + s.len() / 64`
-/// (saturating) on string-bearing comparisons so distinct large literals stay
+#[inline]
+fn ctor_str_cost(ctor: &Ctor) -> Option<usize> {
+    match ctor {
+        Ctor::String(s) | Ctor::Regex(s) | Ctor::Keyword(s) | Ctor::Label(s) => {
+            Some(str_exhaust_cost(s))
+        }
+        Ctor::Record {
+            nominal,
+            keys,
+            extra_keys,
+        } => {
+            let mut cost = nominal.as_deref().map_or(0, str_exhaust_cost);
+            for k in keys {
+                cost = cost.saturating_add(str_exhaust_cost(k));
+            }
+            for k in extra_keys {
+                cost = cost.saturating_add(str_exhaust_cost(k));
+            }
+            Some(cost.max(1))
+        }
+        _ => None,
+    }
+}
+
+/// Compares two constructors for equality, charging `str_exhaust_cost` on
+/// string-bearing comparisons so distinct large literals and record keys stay
 /// linearly metered.
 fn ctor_eq_metered(a: &Ctor, b: &Ctor, steps: &mut usize) -> Result<bool, ()> {
     match (a, b) {
@@ -509,8 +555,63 @@ fn ctor_eq_metered(a: &Ctor, b: &Ctor, steps: &mut usize) -> Result<bool, ()> {
                 charge_exhaust(steps, 1)?;
                 return Ok(false);
             }
-            charge_exhaust(steps, 1usize.saturating_add(sa.len() / 64))?;
+            charge_exhaust(steps, str_exhaust_cost(sa))?;
             Ok(sa == sb)
+        }
+        (
+            Ctor::Record {
+                nominal: na,
+                keys: ka,
+                extra_keys: ea,
+            },
+            Ctor::Record {
+                nominal: nb,
+                keys: kb,
+                extra_keys: eb,
+            },
+        ) => {
+            if ka.len() != kb.len() || ea.len() != eb.len() {
+                charge_exhaust(steps, 1)?;
+                return Ok(false);
+            }
+            match (na, nb) {
+                (Some(sa), Some(sb)) => {
+                    if sa.len() != sb.len() {
+                        charge_exhaust(steps, 1)?;
+                        return Ok(false);
+                    }
+                    charge_exhaust(steps, str_exhaust_cost(sa))?;
+                    if sa != sb {
+                        return Ok(false);
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    charge_exhaust(steps, 1)?;
+                    return Ok(false);
+                }
+            }
+            for (a_k, b_k) in ka.iter().zip(kb.iter()) {
+                if a_k.len() != b_k.len() {
+                    charge_exhaust(steps, 1)?;
+                    return Ok(false);
+                }
+                charge_exhaust(steps, str_exhaust_cost(a_k))?;
+                if a_k != b_k {
+                    return Ok(false);
+                }
+            }
+            for (a_k, b_k) in ea.iter().zip(eb.iter()) {
+                if a_k.len() != b_k.len() {
+                    charge_exhaust(steps, 1)?;
+                    return Ok(false);
+                }
+                charge_exhaust(steps, str_exhaust_cost(a_k))?;
+                if a_k != b_k {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         _ => Ok(a == b),
     }
@@ -547,7 +648,7 @@ pub(crate) fn check_match_with_guards<T, L: ExhaustLookup>(
     lookup: &mut L,
 ) -> Result<(), Syntax> {
     let mut matrix: Vec<Vec<Pat>> = Vec::with_capacity(arms.len());
-    let col_tys = vec![scrut_ty.clone()];
+    let col_tys = [Cow::Borrowed(scrut_ty)];
     let mut steps = 0usize;
     let non_union_scrut = !matches!(scrut_ty, Ty::Union(_));
     let mut matrix_only_nullary_scalars = non_union_scrut;
@@ -578,7 +679,11 @@ pub(crate) fn check_match_with_guards<T, L: ExhaustLookup>(
         };
 
         let useful = if let Some(ctor) = fast_nullary_ctor {
-            charge_exhaust(&mut steps, 1).map_err(|()| {
+            charge_exhaust(
+                &mut steps,
+                ctor_str_payload(ctor).map_or(1, str_exhaust_cost),
+            )
+            .map_err(|()| {
                 Syntax::error(
                     "Match exhaustiveness/redundancy check exceeded complexity limit",
                     match_span,
@@ -637,10 +742,11 @@ pub(crate) fn check_match_with_guards<T, L: ExhaustLookup>(
                         match_span,
                     )
                 })?;
+            let member_col = [Cow::Borrowed(member)];
             let witness_opt = find_witness(
                 &sub_mat,
                 &[Pat::Wildcard],
-                core::slice::from_ref(member),
+                &member_col,
                 &mut resolve_adt,
                 &mut steps,
                 0,
@@ -751,10 +857,11 @@ pub(crate) fn uncovered_union_members<L: ExhaustLookup>(
     let mut uncovered = Vec::new();
     for member in members {
         let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt, &mut steps)?;
+        let member_col = [Cow::Borrowed(member)];
         let witness = find_witness(
             &sub_mat,
             &[Pat::Wildcard],
-            core::slice::from_ref(member),
+            &member_col,
             &mut resolve_adt,
             &mut steps,
             0,
@@ -870,22 +977,23 @@ fn lower_pattern<L: ExhaustLookup>(pat: &Pattern<UniqueSymbol>, lookup: &L) -> P
     }
 }
 
-type CompleteCtors = Vec<(Ctor, Vec<Ty>)>;
+type CompleteCtors<'a> = Vec<(Ctor, Vec<Cow<'a, Ty>>)>;
 
 /// Computes the complete finite constructor signature (if any) for `ty`, along
-/// with each constructor's argument types, charging all scanned column nodes
-/// and allocations against `MAX_EXHAUST_STEPS`.
+/// with each constructor's borrowed or moved argument types, charging all
+/// scanned column nodes, string operations, and allocations against
+/// `MAX_EXHAUST_STEPS`.
 ///
 /// Returns `Ok(Some(ctors))` when the type has a known finite constructor set
 /// (e.g. `Bool`, `Unit`, `Tuple`, `List`, `Record`, closed `Variant`, declared
 /// `Named` ADT), or `Ok(None)` for infinite/open types (`Int`, `Float`,
 /// `String`, open `Variant`, unconstrained `Var`).
-fn complete_ctors<F>(
-    ty: &Ty,
+fn complete_ctors<'a, F>(
+    ty: &'a Ty,
     col_pats: &[&Pat],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
-) -> Result<Option<CompleteCtors>, ()>
+) -> Result<Option<CompleteCtors<'a>>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
@@ -897,12 +1005,21 @@ where
         ])),
         Ty::Tuple(elems) => {
             charge_exhaust(steps, elems.len())?;
-            Ok(Some(vec![(Ctor::Tuple(elems.len()), elems.clone())]))
+            Ok(Some(vec![(
+                Ctor::Tuple(elems.len()),
+                elems.iter().map(Cow::Borrowed).collect(),
+            )]))
         }
-        Ty::List(elem) => Ok(Some(vec![
-            (Ctor::ListNil, Vec::new()),
-            (Ctor::ListCons, vec![(**elem).clone(), ty.clone()]),
-        ])),
+        Ty::List(elem) => {
+            charge_exhaust(steps, 2)?;
+            Ok(Some(vec![
+                (Ctor::ListNil, Vec::new()),
+                (
+                    Ctor::ListCons,
+                    vec![Cow::Borrowed(elem.as_ref()), Cow::Borrowed(ty)],
+                ),
+            ]))
+        }
         Ty::Record(row) => {
             let (row_fields, has_tail) = flatten_field_row_refs_metered(row, steps)?;
             let mut key_set: BTreeSet<&str> = BTreeSet::new();
@@ -922,8 +1039,8 @@ where
                             ..
                         } = &c.ctor
                         {
-                            charge_exhaust(steps, keys.len())?;
                             for k in keys {
+                                charge_exhaust(steps, str_exhaust_cost(k))?;
                                 if row_fields.contains_key(k.as_str()) {
                                     key_set.insert(k.as_str());
                                 } else if has_tail {
@@ -935,23 +1052,27 @@ where
                     Ok(true)
                 })?;
             }
-            let keys: Vec<String> = key_set.into_iter().map(str::to_string).collect();
-            let extra_keys: Vec<String> = extra_set.into_iter().map(str::to_string).collect();
-            let field_ty_count = keys
+            let field_ty_count = key_set
                 .len()
-                .saturating_add(extra_keys.len().saturating_mul(2));
+                .saturating_add(extra_set.len().saturating_mul(2));
             charge_exhaust(steps, field_ty_count)?;
-            let mut field_tys: Vec<Ty> = Vec::with_capacity(field_ty_count);
-            for k in &keys {
-                if let Some(fty) = row_fields.get(k.as_str()) {
-                    field_tys.push(clone_ty_metered(fty, steps)?);
+            let mut keys: Vec<String> = Vec::with_capacity(key_set.len());
+            let mut field_tys: Vec<Cow<'a, Ty>> = Vec::with_capacity(field_ty_count);
+            for k in key_set {
+                charge_exhaust(steps, str_exhaust_cost(k))?;
+                keys.push(k.to_string());
+                if let Some(&fty) = row_fields.get(k) {
+                    field_tys.push(Cow::Borrowed(fty));
                 } else {
-                    field_tys.push(Ty::Unit);
+                    field_tys.push(Cow::Owned(Ty::Unit));
                 }
             }
-            for _ in &extra_keys {
-                field_tys.push(Ty::Bool);
-                field_tys.push(Ty::Var(TyVarId(usize::MAX)));
+            let mut extra_keys: Vec<String> = Vec::with_capacity(extra_set.len());
+            for k in extra_set {
+                charge_exhaust(steps, str_exhaust_cost(k))?;
+                extra_keys.push(k.to_string());
+                field_tys.push(Cow::Owned(Ty::Bool));
+                field_tys.push(Cow::Owned(Ty::Var(TyVarId(usize::MAX))));
             }
             Ok(Some(vec![(
                 Ctor::Record {
@@ -972,8 +1093,8 @@ where
                 charge_exhaust(steps, fields.len())?;
                 let mut ctors = Vec::with_capacity(fields.len());
                 for (tag, payload) in fields {
-                    let payload_ty = clone_ty_metered(payload, steps)?;
-                    ctors.push((Ctor::Label(tag.to_string()), vec![payload_ty]));
+                    charge_exhaust(steps, str_exhaust_cost(tag))?;
+                    ctors.push((Ctor::Label(tag.to_string()), vec![Cow::Borrowed(payload)]));
                 }
                 Ok(Some(ctors))
             }
@@ -985,12 +1106,12 @@ where
             match info {
                 ExhaustTypeInfo::Adt(ctors) => {
                     charge_exhaust(steps, ctors.len())?;
-                    Ok(Some(
-                        ctors
-                            .into_iter()
-                            .map(|(tag, payload, _)| (Ctor::Label(tag), vec![payload]))
-                            .collect(),
-                    ))
+                    let mut out = Vec::with_capacity(ctors.len());
+                    for (ctor_name, payload, _) in ctors {
+                        charge_exhaust(steps, str_exhaust_cost(&ctor_name))?;
+                        out.push((Ctor::Label(ctor_name), vec![Cow::Owned(payload)]));
+                    }
+                    Ok(Some(out))
                 }
                 ExhaustTypeInfo::Record(mut row_fields) => {
                     let mut key_set: BTreeSet<&str> = BTreeSet::new();
@@ -1004,11 +1125,16 @@ where
                                     return Ok(true);
                                 }
                                 if let Ctor::Record { nominal, keys, .. } = &c.ctor {
-                                    if nominal.is_none()
-                                        || nominal.as_deref() == Some(name.as_str())
-                                    {
-                                        charge_exhaust(steps, keys.len())?;
+                                    let nom_ok = match nominal.as_deref() {
+                                        None => true,
+                                        Some(pn) => {
+                                            charge_exhaust(steps, str_exhaust_cost(pn))?;
+                                            pn == name.as_str()
+                                        }
+                                    };
+                                    if nom_ok {
                                         for k in keys {
+                                            charge_exhaust(steps, str_exhaust_cost(k))?;
                                             if row_fields.contains_key(k.as_str()) {
                                                 key_set.insert(k.as_str());
                                             }
@@ -1019,12 +1145,16 @@ where
                             Ok(true)
                         })?;
                     }
-                    let keys: Vec<String> = key_set.into_iter().map(str::to_string).collect();
-                    charge_exhaust(steps, keys.len())?;
-                    let field_tys: Vec<Ty> = keys
-                        .iter()
-                        .map(|k| row_fields.remove(k).unwrap_or(Ty::Unit))
-                        .collect();
+                    charge_exhaust(steps, str_exhaust_cost(name))?;
+                    charge_exhaust(steps, key_set.len())?;
+                    let mut keys: Vec<String> = Vec::with_capacity(key_set.len());
+                    let mut field_tys: Vec<Cow<'a, Ty>> = Vec::with_capacity(key_set.len());
+                    for k in key_set {
+                        charge_exhaust(steps, str_exhaust_cost(k))?;
+                        let fty = row_fields.remove(k).unwrap_or(Ty::Unit);
+                        keys.push(k.to_string());
+                        field_tys.push(Cow::Owned(fty));
+                    }
                     Ok(Some(vec![(
                         Ctor::Record {
                             nominal: Some(name.clone()),
@@ -1041,11 +1171,11 @@ where
                 SingletonTy::Bool(b) => Ctor::Bool(*b),
                 SingletonTy::Int(n) => Ctor::Int(*n),
                 SingletonTy::String(st) => {
-                    charge_exhaust(steps, 1usize.saturating_add(st.len() / 64))?;
+                    charge_exhaust(steps, str_exhaust_cost(st))?;
                     Ctor::String(st.to_string())
                 }
                 SingletonTy::Keyword(kw) => {
-                    charge_exhaust(steps, 1usize.saturating_add(kw.len() / 64))?;
+                    charge_exhaust(steps, str_exhaust_cost(kw))?;
                     Ctor::Keyword(kw.to_string())
                 }
             };
@@ -1074,25 +1204,25 @@ where
 }
 
 /// Computes the argument types for a single constructor `ctor` applied to `ty`,
-/// walking `&FieldRow` without cloning and metering needed `Ty` clones against
-/// `MAX_EXHAUST_STEPS`.
-fn ctor_arg_types<F>(
+/// borrowing structural sub-types directly via `Cow::Borrowed` with zero deep
+/// `Ty` clones and charging string-weighted lookups against `MAX_EXHAUST_STEPS`.
+fn ctor_arg_types<'a, F>(
     ctor: &Ctor,
-    ty: &Ty,
+    ty: &'a Ty,
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
-) -> Result<Vec<Ty>, ()>
+) -> Result<Vec<Cow<'a, Ty>>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     match (ctor, ty) {
         (Ctor::Tuple(_), Ty::Tuple(elems)) => {
             charge_exhaust(steps, elems.len())?;
-            Ok(elems.clone())
+            Ok(elems.iter().map(Cow::Borrowed).collect())
         }
         (Ctor::ListCons, Ty::List(elem)) => {
             charge_exhaust(steps, 2)?;
-            Ok(vec![(**elem).clone(), ty.clone()])
+            Ok(vec![Cow::Borrowed(elem.as_ref()), Cow::Borrowed(ty)])
         }
         (
             Ctor::Record {
@@ -1105,15 +1235,16 @@ where
             charge_exhaust(steps, total)?;
             let mut out = Vec::with_capacity(total);
             for k in keys {
-                if let Some(fty) = fields.get(k.as_str()) {
-                    out.push(clone_ty_metered(fty, steps)?);
+                charge_exhaust(steps, str_exhaust_cost(k))?;
+                if let Some(&fty) = fields.get(k.as_str()) {
+                    out.push(Cow::Borrowed(fty));
                 } else {
-                    out.push(Ty::Unit);
+                    out.push(Cow::Owned(Ty::Unit));
                 }
             }
             for _ in extra_keys {
-                out.push(Ty::Bool);
-                out.push(Ty::Var(TyVarId(usize::MAX)));
+                out.push(Cow::Owned(Ty::Bool));
+                out.push(Cow::Owned(Ty::Var(TyVarId(usize::MAX))));
             }
             Ok(out)
         }
@@ -1128,46 +1259,55 @@ where
             if let Some(ExhaustTypeInfo::Record(mut fields)) = resolve_adt_ctors(name, args) {
                 let mut out = Vec::with_capacity(total);
                 for k in keys {
-                    out.push(fields.remove(k).unwrap_or(Ty::Unit));
+                    charge_exhaust(steps, str_exhaust_cost(k))?;
+                    out.push(Cow::Owned(fields.remove(k).unwrap_or(Ty::Unit)));
                 }
                 for _ in extra_keys {
-                    out.push(Ty::Bool);
-                    out.push(Ty::Var(TyVarId(usize::MAX)));
+                    out.push(Cow::Owned(Ty::Bool));
+                    out.push(Cow::Owned(Ty::Var(TyVarId(usize::MAX))));
                 }
                 return Ok(out);
             }
-            Ok(vec![Ty::Unit; total])
+            Ok(vec![Cow::Owned(Ty::Unit); total])
         }
         (Ctor::Label(tag), Ty::Variant(row)) => {
             let (fields, _) = flatten_field_row_refs_metered(row, steps)?;
-            if let Some(payload) = fields.get(tag.as_str()) {
-                Ok(vec![clone_ty_metered(payload, steps)?])
+            charge_exhaust(steps, str_exhaust_cost(tag))?;
+            if let Some(&payload) = fields.get(tag.as_str()) {
+                Ok(vec![Cow::Borrowed(payload)])
             } else {
-                charge_exhaust(steps, 1)?;
-                Ok(vec![Ty::Unit])
+                Ok(vec![Cow::Owned(Ty::Unit)])
             }
         }
         (Ctor::Label(tag), Ty::Named(name, args)) => {
-            charge_exhaust(steps, 1)?;
+            charge_exhaust(steps, str_exhaust_cost(tag))?;
             if let Some(ExhaustTypeInfo::Adt(ctors)) = resolve_adt_ctors(name, args) {
-                if let Some((_, payload, _)) = ctors.into_iter().find(|(t, _, _)| t == tag) {
-                    return Ok(vec![payload]);
+                for (t, payload, _) in ctors {
+                    if t.len() == tag.len() {
+                        charge_exhaust(steps, str_exhaust_cost(&t))?;
+                        if t == *tag {
+                            return Ok(vec![Cow::Owned(payload)]);
+                        }
+                    } else {
+                        charge_exhaust(steps, 1)?;
+                    }
                 }
             }
-            Ok(vec![Ty::Unit])
+            Ok(vec![Cow::Owned(Ty::Unit)])
         }
         (c, _) => {
             let arity = c.arity();
             charge_exhaust(steps, arity)?;
-            Ok(vec![Ty::Unit; arity])
+            Ok(vec![Cow::Owned(Ty::Unit); arity])
         }
     }
 }
 
 /// Aligns a record pattern against the canonical `target_nominal`,
-/// `target_keys`, and open-row `target_extra_keys` of the column, charging
-/// `total_cols + tail_len` output cells against `MAX_EXHAUST_STEPS` BEFORE
-/// allocating the row vector.
+/// `target_keys`, and open-row `target_extra_keys` of the column, returning
+/// only the aligned field patterns (without row tail) while charging
+/// string-weighted binary-search key comparisons and output cells against
+/// `MAX_EXHAUST_STEPS`.
 ///
 /// Returns `Ok(None)` whenever the pattern requires a key absent from both
 /// `target_keys` and `target_extra_keys` (such as an extra field on a closed
@@ -1178,7 +1318,6 @@ fn expand_record_args_metered(
     target_nominal: Option<&str>,
     target_keys: &[String],
     target_extra_keys: &[String],
-    tail_len: usize,
     steps: &mut usize,
 ) -> Result<Option<Vec<Pat>>, ()> {
     let total_cols = target_keys
@@ -1186,11 +1325,8 @@ fn expand_record_args_metered(
         .saturating_add(target_extra_keys.len().saturating_mul(2));
     match pat {
         Pat::Wildcard => {
-            let row_cells = total_cols.saturating_add(tail_len);
-            charge_exhaust(steps, row_cells)?;
-            let mut out = Vec::with_capacity(row_cells);
-            out.resize(total_cols, Pat::Wildcard);
-            Ok(Some(out))
+            charge_exhaust(steps, total_cols)?;
+            Ok(Some(vec![Pat::Wildcard; total_cols]))
         }
         Pat::Ctor(c) => {
             let Ctor::Record {
@@ -1202,31 +1338,42 @@ fn expand_record_args_metered(
                 return Ok(None);
             };
             if let Some(pn) = pat_nominal.as_deref() {
-                if target_nominal != Some(pn) {
-                    return Ok(None);
+                match target_nominal {
+                    Some(tn) if tn.len() == pn.len() => {
+                        charge_exhaust(steps, str_exhaust_cost(pn))?;
+                        if tn != pn {
+                            return Ok(None);
+                        }
+                    }
+                    _ => {
+                        charge_exhaust(steps, 1)?;
+                        return Ok(None);
+                    }
                 }
             }
             if pat_keys.len() > target_keys.len().saturating_add(target_extra_keys.len()) {
                 return Ok(None);
             }
-            if pat_keys.iter().any(|k| {
-                target_keys.binary_search(k).is_err() && target_extra_keys.binary_search(k).is_err()
-            }) {
-                charge_exhaust(steps, pat_keys.len())?;
-                return Ok(None);
+            for k in pat_keys {
+                let in_target = binary_search_str_metered(target_keys, k, steps)?.is_ok();
+                if !in_target {
+                    let in_extra = binary_search_str_metered(target_extra_keys, k, steps)?.is_ok();
+                    if !in_extra {
+                        return Ok(None);
+                    }
+                }
             }
-            let row_cells = total_cols.saturating_add(tail_len);
-            charge_exhaust(steps, row_cells)?;
-            let mut out = Vec::with_capacity(row_cells);
+            charge_exhaust(steps, total_cols)?;
+            let mut out = Vec::with_capacity(total_cols);
             for key in target_keys {
-                if let Ok(pos) = pat_keys.binary_search(key) {
+                if let Ok(pos) = binary_search_str_metered(pat_keys, key, steps)? {
                     out.push(c.args[pos].clone());
                 } else {
                     out.push(Pat::Wildcard);
                 }
             }
             for key in target_extra_keys {
-                if let Ok(pos) = pat_keys.binary_search(key) {
+                if let Ok(pos) = binary_search_str_metered(pat_keys, key, steps)? {
                     out.push(Pat::ctor(Ctor::Bool(true), Vec::new()));
                     out.push(c.args[pos].clone());
                 } else {
@@ -1240,21 +1387,33 @@ fn expand_record_args_metered(
     }
 }
 
+/// Per-`specialize_matrix` memoization tables keyed by `Arc::as_ptr(c) as usize`
+/// (lifetime-safe because `matrix` stays immutably borrowed for the entire
+/// specialization pass).
+struct SpecializeMemo {
+    ctor_eq: BTreeMap<usize, bool>,
+    record_align: BTreeMap<usize, Option<Vec<Pat>>>,
+}
+
 /// Specializes matrix `matrix` with respect to head constructor `ctor`,
 /// lazily expanding column-0 [`Pat::Or`] alternatives, memoizing constructor
-/// equality per `Arc<CtorPat>` pointer across rows, and charging every visited
-/// input row, string comparison, and output cell against `MAX_EXHAUST_STEPS`.
+/// equality and `Ctor::Record` field alignment per `Arc<CtorPat>` pointer
+/// across rows, and charging every visited input row, string comparison, and
+/// output cell against `MAX_EXHAUST_STEPS`.
 fn specialize_matrix(
     matrix: &[Vec<Pat>],
     ctor: &Ctor,
     steps: &mut usize,
 ) -> Result<Vec<Vec<Pat>>, ()> {
     let mut out = Vec::new();
-    let mut ctor_eq_memo: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut memo = SpecializeMemo {
+        ctor_eq: BTreeMap::new(),
+        record_align: BTreeMap::new(),
+    };
     for row in matrix {
         charge_exhaust(steps, 1)?;
         if let Some((head, tail)) = row.split_first() {
-            specialize_head_into(head, tail, ctor, &mut out, &mut ctor_eq_memo, steps)?;
+            specialize_head_into(head, tail, ctor, &mut out, &mut memo, steps)?;
         }
     }
     Ok(out)
@@ -1265,7 +1424,7 @@ fn specialize_single_pat_into(
     tail: &[Pat],
     ctor: &Ctor,
     out: &mut Vec<Vec<Pat>>,
-    ctor_eq_memo: &mut BTreeMap<usize, bool>,
+    memo: &mut SpecializeMemo,
     steps: &mut usize,
 ) -> Result<(), ()> {
     if let Ctor::Record {
@@ -1274,16 +1433,43 @@ fn specialize_single_pat_into(
         extra_keys: target_extra_keys,
     } = ctor
     {
-        if let Some(mut expanded) = expand_record_args_metered(
-            cur,
-            nominal.as_deref(),
-            target_keys,
-            target_extra_keys,
-            tail.len(),
-            steps,
-        )? {
-            expanded.extend_from_slice(tail);
-            out.push(expanded);
+        match cur {
+            Pat::Wildcard => {
+                let total_cols = target_keys
+                    .len()
+                    .saturating_add(target_extra_keys.len().saturating_mul(2));
+                let row_cells = total_cols.saturating_add(tail.len());
+                charge_exhaust(steps, row_cells)?;
+                let mut row = Vec::with_capacity(row_cells);
+                row.resize(total_cols, Pat::Wildcard);
+                row.extend_from_slice(tail);
+                out.push(row);
+            }
+            Pat::Ctor(c) => {
+                let ptr = Arc::as_ptr(c) as usize;
+                let aligned_opt = match memo.record_align.entry(ptr) {
+                    Entry::Occupied(occ) => occ.into_mut().as_deref(),
+                    Entry::Vacant(vac) => {
+                        let computed = expand_record_args_metered(
+                            cur,
+                            nominal.as_deref(),
+                            target_keys,
+                            target_extra_keys,
+                            steps,
+                        )?;
+                        vac.insert(computed).as_deref()
+                    }
+                };
+                if let Some(aligned) = aligned_opt {
+                    let row_cells = aligned.len().saturating_add(tail.len());
+                    charge_exhaust(steps, row_cells)?;
+                    let mut row = Vec::with_capacity(row_cells);
+                    row.extend_from_slice(aligned);
+                    row.extend_from_slice(tail);
+                    out.push(row);
+                }
+            }
+            _ => {}
         }
         return Ok(());
     }
@@ -1299,11 +1485,11 @@ fn specialize_single_pat_into(
         }
         Pat::Ctor(c) => {
             let ptr = Arc::as_ptr(c) as usize;
-            let matched = if let Some(&cached) = ctor_eq_memo.get(&ptr) {
+            let matched = if let Some(&cached) = memo.ctor_eq.get(&ptr) {
                 cached
             } else {
                 let eq = ctor_eq_metered(&c.ctor, ctor, steps)?;
-                ctor_eq_memo.insert(ptr, eq);
+                memo.ctor_eq.insert(ptr, eq);
                 eq
             };
             if matched {
@@ -1325,11 +1511,11 @@ fn specialize_head_into(
     tail: &[Pat],
     ctor: &Ctor,
     out: &mut Vec<Vec<Pat>>,
-    ctor_eq_memo: &mut BTreeMap<usize, bool>,
+    memo: &mut SpecializeMemo,
     steps: &mut usize,
 ) -> Result<(), ()> {
     let Pat::Or(root_alts) = head else {
-        return specialize_single_pat_into(head, tail, ctor, out, ctor_eq_memo, steps);
+        return specialize_single_pat_into(head, tail, ctor, out, memo, steps);
     };
     if root_alts.is_empty() {
         charge_exhaust(steps, 1)?;
@@ -1350,7 +1536,7 @@ fn specialize_head_into(
             }
             continue;
         }
-        specialize_single_pat_into(cur, tail, ctor, out, ctor_eq_memo, steps)?;
+        specialize_single_pat_into(cur, tail, ctor, out, memo, steps)?;
     }
     Ok(())
 }
@@ -1374,12 +1560,13 @@ fn specialize_row(
             nominal.as_deref(),
             target_keys,
             target_extra_keys,
-            tail.len(),
             steps,
         )?
         else {
             return Ok(None);
         };
+        charge_exhaust(steps, tail.len())?;
+        expanded.reserve(tail.len());
         expanded.extend_from_slice(tail);
         return Ok(Some(expanded));
     }
@@ -1467,7 +1654,7 @@ fn default_head_into(
 fn is_useful<F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
-    col_tys: &[Ty],
+    col_tys: &[Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
 ) -> Result<bool, ()>
@@ -1539,12 +1726,20 @@ impl<'a> MemberFilterInfo<'a> {
         }
         self.row_info = match resolve_adt_ctors(name, args) {
             Some(ExhaustTypeInfo::Record(fields)) => {
-                charge_exhaust(steps, fields.len())?;
-                MemberRowInfo::NamedRecord(fields.into_keys().collect())
+                let mut set = BTreeSet::new();
+                for k in fields.into_keys() {
+                    charge_exhaust(steps, str_exhaust_cost(&k))?;
+                    set.insert(k);
+                }
+                MemberRowInfo::NamedRecord(set)
             }
             Some(ExhaustTypeInfo::Adt(ctors)) => {
-                charge_exhaust(steps, ctors.len())?;
-                MemberRowInfo::NamedAdt(ctors.into_iter().map(|(c, _, _)| c).collect())
+                let mut set = BTreeSet::new();
+                for (c, _, _) in ctors {
+                    charge_exhaust(steps, str_exhaust_cost(&c))?;
+                    set.insert(c);
+                }
+                MemberRowInfo::NamedAdt(set)
             }
             None => MemberRowInfo::NamedOpaque,
         };
@@ -1588,7 +1783,7 @@ where
                 if ss.len() != s.len() {
                     return Ok(false);
                 }
-                charge_exhaust(steps, 1usize.saturating_add(s.len() / 64))?;
+                charge_exhaust(steps, str_exhaust_cost(s))?;
                 Ok(ss.as_ref() == s.as_str())
             }
             _ => Ok(false),
@@ -1599,7 +1794,7 @@ where
                 if sk.len() != k.len() {
                     return Ok(false);
                 }
-                charge_exhaust(steps, 1usize.saturating_add(k.len() / 64))?;
+                charge_exhaust(steps, str_exhaust_cost(k))?;
                 Ok(sk.as_ref() == k.as_str())
             }
             _ => Ok(false),
@@ -1615,25 +1810,34 @@ where
                 if nominal.is_some() {
                     return Ok(false);
                 }
-                charge_exhaust(steps, pat_keys.len())?;
                 if let MemberRowInfo::Record { fields, has_tail } = &info.row_info {
-                    Ok(pat_keys
-                        .iter()
-                        .all(|k| fields.contains(k.as_str()) || (!for_coverage && *has_tail)))
+                    for k in pat_keys {
+                        charge_exhaust(steps, str_exhaust_cost(k))?;
+                        if !(fields.contains(k.as_str()) || (!for_coverage && *has_tail)) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
                 } else {
                     Ok(false)
                 }
             }
             Ty::Named(name, args) => {
                 if let Some(pat_qname) = nominal {
+                    charge_exhaust(steps, str_exhaust_cost(pat_qname))?;
                     if pat_qname != name {
                         return Ok(false);
                     }
                 }
                 info.ensure_named_resolved(name, args, resolve_adt_ctors, steps)?;
                 if let MemberRowInfo::NamedRecord(fields) = &info.row_info {
-                    charge_exhaust(steps, pat_keys.len())?;
-                    Ok(pat_keys.iter().all(|k| fields.contains(k.as_str())))
+                    for k in pat_keys {
+                        charge_exhaust(steps, str_exhaust_cost(k))?;
+                        if !fields.contains(k.as_str()) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
                 } else {
                     Ok(false)
                 }
@@ -1643,13 +1847,16 @@ where
         Ctor::Label(tag) => match info.member {
             Ty::Named(name, args) => {
                 info.ensure_named_resolved(name, args, resolve_adt_ctors, steps)?;
-                Ok(matches!(
-                    &info.row_info,
-                    MemberRowInfo::NamedAdt(ctors) if ctors.contains(tag.as_str())
-                ))
+                if let MemberRowInfo::NamedAdt(ctors) = &info.row_info {
+                    charge_exhaust(steps, str_exhaust_cost(tag))?;
+                    Ok(ctors.contains(tag.as_str()))
+                } else {
+                    Ok(false)
+                }
             }
             Ty::Variant(_) => {
                 if let MemberRowInfo::Variant { tags, has_tail } = &info.row_info {
+                    charge_exhaust(steps, str_exhaust_cost(tag))?;
                     Ok(tags.contains(tag.as_str()) || (!for_coverage && *has_tail))
                 } else {
                     Ok(false)
@@ -1826,7 +2033,7 @@ where
 fn find_witness<F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
-    col_tys: &[Ty],
+    col_tys: &[Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -1856,7 +2063,7 @@ where
         return find_witness_or(matrix, alts, vec, col_tys, resolve_adt_ctors, steps, depth);
     }
 
-    let head_ty = &col_tys[0];
+    let head_ty = col_tys[0].as_ref();
     let tail_tys = &col_tys[1..];
 
     // Union column specialization: a pattern vector `vec` is useful on
@@ -1933,7 +2140,7 @@ fn find_witness_or<F>(
     matrix: &[Vec<Pat>],
     alts: &[Pat],
     vec: &[Pat],
-    col_tys: &[Ty],
+    col_tys: &[Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -1961,11 +2168,11 @@ where
 }
 
 #[inline(never)]
-fn find_witness_union_col<F>(
+fn find_witness_union_col<'a, F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
-    members: &[Ty],
-    tail_tys: &[Ty],
+    members: &'a [Ty],
+    tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -2011,9 +2218,9 @@ where
         let mut sub_vec = Vec::with_capacity(vec.len());
         sub_vec.push(head_pat);
         sub_vec.extend_from_slice(&vec[1..]);
-        let mut sub_tys = Vec::with_capacity(col_len);
-        sub_tys.push(member.clone());
-        sub_tys.extend_from_slice(tail_tys);
+        let mut sub_tys: Vec<Cow<'a, Ty>> = Vec::with_capacity(col_len);
+        sub_tys.push(Cow::Borrowed(member));
+        sub_tys.extend(tail_tys.iter().map(|c| Cow::Borrowed(c.as_ref())));
         if let Some(wit) = find_witness(
             &sub_mat,
             &sub_vec,
@@ -2032,7 +2239,7 @@ where
 fn find_witness_try_list_any<F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
-    col_tys: &[Ty],
+    col_tys: &[Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -2099,11 +2306,11 @@ fn normalize_list_any_column(
 }
 
 #[inline(never)]
-fn find_witness_record_col<F>(
+fn find_witness_record_col<'a, F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
-    head_ty: &Ty,
-    tail_tys: &[Ty],
+    head_ty: &'a Ty,
+    tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -2134,17 +2341,17 @@ where
     Ok(Some(res))
 }
 
-type PreparedRecordCol = (Ctor, Vec<Vec<Pat>>, Vec<Pat>, Vec<Ty>);
+type PreparedRecordCol<'a> = (Ctor, Vec<Vec<Pat>>, Vec<Pat>, Vec<Cow<'a, Ty>>);
 
 #[inline(never)]
-fn prepare_record_col<F>(
+fn prepare_record_col<'a, F>(
     matrix: &[Vec<Pat>],
     vec: &[Pat],
-    head_ty: &Ty,
-    tail_tys: &[Ty],
+    head_ty: &'a Ty,
+    tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
-) -> Result<Option<PreparedRecordCol>, ()>
+) -> Result<Option<PreparedRecordCol<'a>>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
@@ -2164,7 +2371,8 @@ where
     };
     charge_exhaust(steps, field_tys.len().saturating_add(tail_tys.len()))?;
     let mut next_tys = field_tys;
-    next_tys.extend_from_slice(tail_tys);
+    next_tys.reserve(tail_tys.len());
+    next_tys.extend(tail_tys.iter().map(|c| Cow::Borrowed(c.as_ref())));
     Ok(Some((rec_ctor, spec_mat, spec_vec, next_tys)))
 }
 
@@ -2172,7 +2380,7 @@ where
 fn find_witness_default_wildcard<F>(
     matrix: &[Vec<Pat>],
     tail_vec: &[Pat],
-    tail_tys: &[Ty],
+    tail_tys: &[Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -2197,18 +2405,18 @@ where
     Ok(Some(res))
 }
 
-type PreparedCtorStep = (Vec<Vec<Pat>>, Vec<Pat>, Vec<Ty>);
+type PreparedCtorStep<'a> = (Vec<Vec<Pat>>, Vec<Pat>, Vec<Cow<'a, Ty>>);
 
 #[inline(never)]
-fn prepare_ctor_step<F>(
+fn prepare_ctor_step<'a, F>(
     matrix: &[Vec<Pat>],
     c: &CtorPat,
     tail_vec: &[Pat],
-    head_ty: &Ty,
-    tail_tys: &[Ty],
+    head_ty: &'a Ty,
+    tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
-) -> Result<PreparedCtorStep, ()>
+) -> Result<PreparedCtorStep<'a>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
@@ -2222,18 +2430,19 @@ where
     spec_vec.extend_from_slice(tail_vec);
     let mut next_tys = ctor_arg_types(ctor, head_ty, resolve_adt_ctors, steps)?;
     charge_exhaust(steps, tail_tys.len())?;
-    next_tys.extend_from_slice(tail_tys);
+    next_tys.reserve(tail_tys.len());
+    next_tys.extend(tail_tys.iter().map(|ty| Cow::Borrowed(ty.as_ref())));
     Ok((spec_mat, spec_vec, next_tys))
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn find_witness_ctor<F>(
+fn find_witness_ctor<'a, F>(
     matrix: &[Vec<Pat>],
     c: &CtorPat,
     tail_vec: &[Pat],
-    head_ty: &Ty,
-    tail_tys: &[Ty],
+    head_ty: &'a Ty,
+    tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -2261,19 +2470,19 @@ where
     Ok(Some(res))
 }
 
-enum WildcardPlan {
-    Complete(Vec<(Ctor, Vec<Ty>)>),
+enum WildcardPlan<'a> {
+    Complete(CompleteCtors<'a>),
     Missing(Pat),
     Open,
 }
 
 #[inline(never)]
-fn plan_wildcard_col<F>(
+fn plan_wildcard_col<'a, F>(
     matrix: &[Vec<Pat>],
-    head_ty: &Ty,
+    head_ty: &'a Ty,
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
-) -> Result<WildcardPlan, ()>
+) -> Result<WildcardPlan<'a>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
@@ -2294,8 +2503,8 @@ where
             if let Pat::Ctor(c) = p {
                 let ptr = Arc::as_ptr(c) as usize;
                 if seen_ctor_ptrs.insert(ptr) {
-                    if let Some(s) = ctor_str_payload(&c.ctor) {
-                        charge_exhaust(steps, 1usize.saturating_add(s.len() / 64))?;
+                    if let Some(cost) = ctor_str_cost(&c.ctor) {
+                        charge_exhaust(steps, cost)?;
                     }
                     seen_ctors.insert(&c.ctor);
                 }
@@ -2319,11 +2528,11 @@ where
 }
 
 #[inline(never)]
-fn find_witness_wildcard<F>(
+fn find_witness_wildcard<'a, F>(
     matrix: &[Vec<Pat>],
     tail_vec: &[Pat],
-    head_ty: &Ty,
-    tail_tys: &[Ty],
+    head_ty: &'a Ty,
+    tail_tys: &'a [Cow<'_, Ty>],
     resolve_adt_ctors: &mut F,
     steps: &mut usize,
     depth: usize,
@@ -2344,7 +2553,8 @@ where
                 spec_vec.extend_from_slice(tail_vec);
                 let mut next_tys = arg_tys;
                 charge_exhaust(steps, next_tys.len().saturating_add(tail_tys.len()))?;
-                next_tys.extend_from_slice(tail_tys);
+                next_tys.reserve(tail_tys.len());
+                next_tys.extend(tail_tys.iter().map(|c| Cow::Borrowed(c.as_ref())));
                 if let Some(mut wit) = find_witness(
                     &spec_mat,
                     &spec_vec,
@@ -2530,8 +2740,8 @@ where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
     let elem_ty = match ty {
-        Ty::List(e) => (**e).clone(),
-        _ => Ty::Unit,
+        Ty::List(e) => e.as_ref(),
+        _ => &Ty::Unit,
     };
     let mut heads = Vec::new();
     let mut cur = pat;
@@ -2539,7 +2749,7 @@ where
         if !matches!(cp.ctor, Ctor::ListCons) {
             break;
         }
-        heads.push(format_witness(&cp.args[0], &elem_ty, resolve_adt_ctors));
+        heads.push(format_witness(&cp.args[0], elem_ty, resolve_adt_ctors));
         cur = &cp.args[1];
     }
     match cur {
@@ -2551,7 +2761,11 @@ where
     }
 }
 
-fn label_payload_info<F>(tag: &str, ty: &Ty, resolve_adt_ctors: &mut F) -> (Ty, bool)
+fn label_payload_info<'a, F>(
+    tag: &str,
+    ty: &'a Ty,
+    resolve_adt_ctors: &mut F,
+) -> (Cow<'a, Ty>, bool)
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
@@ -2560,10 +2774,10 @@ where
             if let Some(ExhaustTypeInfo::Adt(ctors)) = resolve_adt_ctors(name, args) {
                 if let Some((_, payload, is_nullary)) = ctors.into_iter().find(|(t, _, _)| t == tag)
                 {
-                    return (payload, is_nullary);
+                    return (Cow::Owned(payload), is_nullary);
                 }
             }
-            (Ty::Unit, false)
+            (Cow::Owned(Ty::Unit), false)
         }
         Ty::Variant(row) => {
             let mut cur = row;
@@ -2575,23 +2789,46 @@ where
             {
                 if label == tag {
                     let is_nullary = matches!(fty.as_ref(), Ty::Unit);
-                    return ((**fty).clone(), is_nullary);
+                    return (Cow::Borrowed(fty.as_ref()), is_nullary);
                 }
                 cur = tail;
             }
-            (Ty::Unit, false)
+            (Cow::Owned(Ty::Unit), false)
         }
-        _ => (Ty::Unit, false),
+        _ => (Cow::Owned(Ty::Unit), false),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::RowVarId;
+    use crate::common::{RowVarId, Source, Spanned};
 
     fn make_huge_ty(elems: usize) -> Ty {
         Ty::Tuple(vec![Ty::Int; elems])
+    }
+
+    fn make_long_ident(len: usize, suffix: char) -> String {
+        let mut s = String::with_capacity(len);
+        for _ in 0..len.saturating_sub(1) {
+            s.push('k');
+        }
+        s.push(suffix);
+        s
+    }
+
+    struct EmptyLookup;
+
+    impl ExhaustLookup for EmptyLookup {
+        fn is_struct_variant_ctor(&self, _name: &str) -> bool {
+            false
+        }
+        fn nominal_record_qname(&self, _name: &str) -> Option<&str> {
+            None
+        }
+        fn resolve_adt_ctors(&mut self, _name: &str, _args: &[Ty]) -> Option<ExhaustTypeInfo> {
+            None
+        }
     }
 
     #[test]
@@ -2609,13 +2846,11 @@ mod tests {
     }
 
     #[test]
-    fn ctor_arg_types_meters_record_and_variant_clones_and_skips_unused_fields() {
+    fn ctor_arg_types_borrows_record_and_variant_fields_without_cloning() {
+        let huge_elems = MAX_EXHAUST_STEPS + 10_000;
         let mut fields = BTreeMap::new();
         fields.insert(String::from("a"), Ty::Int);
-        fields.insert(
-            String::from("huge"),
-            make_huge_ty(MAX_EXHAUST_STEPS + 10_000),
-        );
+        fields.insert(String::from("huge"), make_huge_ty(huge_elems));
         let rec_ty = Ty::Record(FieldRow::from_fields(fields, None));
 
         let mut steps = 0usize;
@@ -2626,8 +2861,8 @@ mod tests {
             extra_keys: Vec::new(),
         };
         let a_tys = ctor_arg_types(&only_a, &rec_ty, &mut resolve, &mut steps)
-            .expect("selecting only small field must succeed without cloning unused huge field");
-        assert_eq!(a_tys, vec![Ty::Int]);
+            .expect("selecting small field must succeed via Cow::Borrowed");
+        assert!(matches!(a_tys.as_slice(), [Cow::Borrowed(Ty::Int)]));
         assert!(steps < 16);
 
         let want_huge = Ctor::Record {
@@ -2636,19 +2871,137 @@ mod tests {
             extra_keys: Vec::new(),
         };
         let mut steps_huge = 0usize;
-        assert!(ctor_arg_types(&want_huge, &rec_ty, &mut resolve, &mut steps_huge).is_err());
+        let huge_tys = ctor_arg_types(&want_huge, &rec_ty, &mut resolve, &mut steps_huge)
+            .expect("selecting huge record field must borrow in O(1) without cloning");
+        assert!(matches!(
+            huge_tys.as_slice(),
+            [Cow::Borrowed(Ty::Tuple(ts))] if ts.len() == huge_elems
+        ));
+        assert!(steps_huge < 16);
+
+        // Actually expanding the huge tuple itself still charges `elems.len()` and fails closed.
+        let mut steps_expand = 0usize;
+        assert!(
+            ctor_arg_types(
+                &Ctor::Tuple(huge_elems),
+                huge_tys[0].as_ref(),
+                &mut resolve,
+                &mut steps_expand,
+            )
+            .is_err()
+        );
 
         let mut vfields = BTreeMap::new();
-        vfields.insert(
-            String::from("Big"),
-            make_huge_ty(MAX_EXHAUST_STEPS + 10_000),
-        );
+        vfields.insert(String::from("Big"), make_huge_ty(huge_elems));
         let var_ty = Ty::Variant(FieldRow::from_fields(vfields, Some(RowVarId(1))));
         let mut steps_var = 0usize;
-        assert!(
-            ctor_arg_types(&Ctor::Label(String::from("Big")), &var_ty, &mut resolve, &mut steps_var)
-                .is_err()
+        let var_tys = ctor_arg_types(
+            &Ctor::Label(String::from("Big")),
+            &var_ty,
+            &mut resolve,
+            &mut steps_var,
+        )
+        .expect("selecting huge variant payload must borrow in O(1) without cloning");
+        assert!(matches!(
+            var_tys.as_slice(),
+            [Cow::Borrowed(Ty::Tuple(ts))] if ts.len() == huge_elems
+        ));
+        assert!(steps_var < 16);
+    }
+
+    #[test]
+    fn cow_col_tys_borrows_without_deep_clones_across_list_tuple_and_union_or() {
+        let huge_elems = MAX_EXHAUST_STEPS + 10_000;
+        let big = make_huge_ty(huge_elems);
+        let list_big = Ty::List(Box::new(big));
+        let pair_ty = Ty::Tuple(vec![Ty::Int, list_big]);
+        let mut resolve = |_: &str, _: &[Ty]| None;
+
+        // `complete_ctors` and `ctor_arg_types` on `Tuple` and `List[Big]` return `Cow::Borrowed`.
+        let mut steps_ctors = 0usize;
+        let pair_ctors = complete_ctors(&pair_ty, &[], &mut resolve, &mut steps_ctors)
+            .expect("Tuple complete_ctors must borrow elements")
+            .expect("Tuple has a complete signature");
+        assert_eq!(steps_ctors, 2);
+        assert!(matches!(
+            pair_ctors[0].1.as_slice(),
+            [Cow::Borrowed(Ty::Int), Cow::Borrowed(Ty::List(_))]
+        ));
+
+        let list_ty_ref = pair_ctors[0].1[1].as_ref();
+        let mut steps_list = 0usize;
+        let list_ctors = complete_ctors(list_ty_ref, &[], &mut resolve, &mut steps_list)
+            .expect("List[Big] complete_ctors must borrow elem and tail")
+            .expect("List has Nil and Cons constructors");
+        assert_eq!(steps_list, 2);
+        assert!(matches!(
+            list_ctors[1].1.as_slice(),
+            [Cow::Borrowed(Ty::Tuple(ts)), Cow::Borrowed(Ty::List(_))] if ts.len() == huge_elems
+        ));
+
+        let mut steps_list_args = 0usize;
+        let list_args = ctor_arg_types(&Ctor::ListCons, list_ty_ref, &mut resolve, &mut steps_list_args)
+            .expect("ListCons ctor_arg_types must borrow without deep clones");
+        assert_eq!(steps_list_args, 2);
+        assert!(matches!(
+            list_args.as_slice(),
+            [Cow::Borrowed(Ty::Tuple(ts)), Cow::Borrowed(Ty::List(_))] if ts.len() == huge_elems
+        ));
+
+        // Covering arm 1 `| (0, _) -> 0` before 2,500-way `| (0 | ... | 0, _) -> 1`
+        // proves zero deep clones of `List[Big]` through `find_witness_or` and `tail_tys`.
+        let covering_arm1 = vec![Pat::ctor(
+            Ctor::Tuple(2),
+            vec![Pat::ctor(Ctor::Int(0), Vec::new()), Pat::Wildcard],
+        )];
+        let matrix = vec![covering_arm1];
+        let zero = Pat::ctor(Ctor::Int(0), Vec::new());
+        let or_2500 = Pat::or(vec![zero.clone(); 2_500]);
+        let arm2_2500 = vec![Pat::ctor(Ctor::Tuple(2), vec![or_2500, Pat::Wildcard])];
+        let col_tys = [Cow::Borrowed(&pair_ty)];
+        let mut steps_2500 = 0usize;
+        let wit_2500 = find_witness(&matrix, &arm2_2500, &col_tys, &mut resolve, &mut steps_2500, 0)
+            .expect("2,500-way redundant or-pattern over (Int, List[Big]) must stay within budget");
+        assert!(wit_2500.is_none());
+
+        // 3,500-way `Pat::Or` stays strictly bounded without any `Ty::clone()` of `Big`.
+        let or_3500 = Pat::or(vec![zero; 3_500]);
+        let arm2_3500 = vec![Pat::ctor(Ctor::Tuple(2), vec![or_3500, Pat::Wildcard])];
+        let mut steps_3500 = 0usize;
+        let res_3500 = find_witness(&matrix, &arm2_3500, &col_tys, &mut resolve, &mut steps_3500, 0);
+        assert!(matches!(res_3500, Ok(None) | Err(())));
+
+        // Union `R | Int` with covering arm 1 `| { a } -> a` before 1,200-way `{ a } | ... | _`:
+        // `find_witness_union_col` borrows `R` via `Cow::Borrowed` with zero deep clones.
+        let mut rec_fields = BTreeMap::new();
+        rec_fields.insert(String::from("a"), Ty::Int);
+        rec_fields.insert(String::from("b"), make_huge_ty(huge_elems));
+        let rec_ty = Ty::Record(FieldRow::from_fields(rec_fields, None));
+        let union_ty = Ty::Union(vec![rec_ty, Ty::Int]);
+        let rec_pat_a = Pat::ctor(
+            Ctor::Record {
+                nominal: None,
+                keys: vec![String::from("a")],
+                extra_keys: Vec::new(),
+            },
+            vec![Pat::Wildcard],
         );
+        let union_matrix = vec![vec![rec_pat_a.clone()]];
+        let mut alts_union = vec![rec_pat_a; 1_200];
+        alts_union.push(Pat::Wildcard);
+        let union_arm2 = vec![Pat::or(alts_union)];
+        let union_cols = [Cow::Borrowed(&union_ty)];
+        let mut steps_union = 0usize;
+        let wit_union = find_witness(
+            &union_matrix,
+            &union_arm2,
+            &union_cols,
+            &mut resolve,
+            &mut steps_union,
+            0,
+        )
+        .expect("1,200-way or-pattern over (R | Int) must borrow R without cloning Big");
+        assert!(wit_union.is_some());
     }
 
     #[test]
@@ -2673,6 +3026,141 @@ mod tests {
         assert!(out.is_empty());
         // 5,000 rows + 1 cached 256 KB comparison (1 + 262_144 / 64 = 4,097) = 9,097 steps.
         assert_eq!(steps, 5_000 + 1 + (262_144 / 64));
+    }
+
+    #[test]
+    fn specialize_matrix_memoizes_record_alignment_and_meters_long_strings() {
+        let key_64k = make_long_ident(65_536, 'a');
+        let key_cost = str_exhaust_cost(&key_64k);
+        assert_eq!(key_cost, 1 + 65_536 / 64);
+
+        // 1. `specialize_matrix` memoizes `Ctor::Record` alignment on a shared
+        //    `Arc<CtorPat>` with a 64 KiB field name across 5,000 rows.
+        let rec_ctor = Ctor::Record {
+            nominal: None,
+            keys: vec![key_64k.clone()],
+            extra_keys: Vec::new(),
+        };
+        let shared_rec = Pat::ctor(rec_ctor.clone(), vec![Pat::Wildcard]);
+        let matrix: Vec<Vec<Pat>> = (0..5_000).map(|_| vec![shared_rec.clone()]).collect();
+        let mut spec_steps = 0usize;
+        let spec_out = specialize_matrix(&matrix, &rec_ctor, &mut spec_steps)
+            .expect("memoized 64 KiB record alignment across 5,000 rows must stay bounded");
+        assert_eq!(spec_out.len(), 5_000);
+        // 5,000 rows + 1 cache-miss alignment (key_cost + 1 + key_cost) + 5,000 emitted cells.
+        assert_eq!(spec_steps, 5_000 + key_cost + 1 + key_cost + 5_000);
+
+        // 2. `flatten_field_row_refs_metered` charges `str_exhaust_cost` per label.
+        let mut single_field = BTreeMap::new();
+        single_field.insert(key_64k.clone(), Ty::Int);
+        let row_one = FieldRow::from_fields(single_field, None);
+        let mut row_steps = 0usize;
+        let (flat_one, has_tail) = flatten_field_row_refs_metered(&row_one, &mut row_steps)
+            .expect("single 64 KiB field row fits budget");
+        assert!(!has_tail);
+        assert_eq!(flat_one.len(), 1);
+        assert_eq!(row_steps, key_cost);
+
+        let mut many_fields = BTreeMap::new();
+        for i in 0..60usize {
+            many_fields.insert(format!("{}{}", &key_64k[..65_530], i), Ty::Int);
+        }
+        let row_many = FieldRow::from_fields(many_fields, None);
+        let mut row_many_steps = 0usize;
+        assert!(flatten_field_row_refs_metered(&row_many, &mut row_many_steps).is_err());
+
+        // 3. `complete_ctors` and `ctor_arg_types` charge `str_exhaust_cost` for long keys/tags.
+        let rec_ty = Ty::Record(row_one);
+        let mut resolve = |_: &str, _: &[Ty]| None;
+        let col_pats = [&shared_rec];
+        let mut comp_steps = 0usize;
+        let comp = complete_ctors(&rec_ty, &col_pats, &mut resolve, &mut comp_steps)
+            .expect("complete_ctors on single 64 KiB key must fit budget")
+            .expect("structural record has complete constructor");
+        assert_eq!(comp.len(), 1);
+        // FieldRow (key_cost) + visit (1) + pat key lookup (key_cost) + field_ty_count (1) + key to_string (key_cost).
+        assert_eq!(comp_steps, key_cost * 3 + 2);
+
+        let mut arg_steps = 0usize;
+        let args = ctor_arg_types(&rec_ctor, &rec_ty, &mut resolve, &mut arg_steps)
+            .expect("ctor_arg_types on single 64 KiB key must fit budget");
+        assert!(matches!(args.as_slice(), [Cow::Borrowed(Ty::Int)]));
+        // FieldRow (key_cost) + total (1) + lookup (key_cost).
+        assert_eq!(arg_steps, key_cost * 2 + 1);
+
+        // 4. `ctor_matches_member` charges `str_exhaust_cost` for long pat_keys, nominal, and label tags.
+        let mut info_rec_steps = 0usize;
+        let mut rec_info = MemberFilterInfo::new(&rec_ty, &mut info_rec_steps)
+            .expect("MemberFilterInfo for 64 KiB record fits budget");
+        let mut match_rec_steps = 0usize;
+        assert!(
+            ctor_matches_member(&rec_ctor, &mut rec_info, true, &mut resolve, &mut match_rec_steps)
+                .expect("matching 64 KiB record key fits budget")
+        );
+        assert_eq!(match_rec_steps, key_cost);
+
+        let nom_name_64k = make_long_ident(65_536, 'N');
+        let nom_ty = Ty::Named(nom_name_64k.clone(), Vec::new());
+        let mut nom_info = MemberFilterInfo::new(&nom_ty, &mut 0usize)
+            .expect("MemberFilterInfo for Named is lazy");
+        let nom_ctor = Ctor::Record {
+            nominal: Some(make_long_ident(65_536, 'M')),
+            keys: vec![key_64k.clone()],
+            extra_keys: Vec::new(),
+        };
+        let mut nom_steps = 0usize;
+        assert!(
+            !ctor_matches_member(&nom_ctor, &mut nom_info, true, &mut resolve, &mut nom_steps)
+                .expect("nominal mismatch charges str_exhaust_cost")
+        );
+        assert_eq!(nom_steps, key_cost);
+
+        let mut vfields = BTreeMap::new();
+        vfields.insert(key_64k.clone(), Ty::Int);
+        let var_ty = Ty::Variant(FieldRow::from_fields(vfields, None));
+        let mut var_info = MemberFilterInfo::new(&var_ty, &mut 0usize)
+            .expect("MemberFilterInfo for 64 KiB variant fits budget");
+        let mut label_steps = 0usize;
+        assert!(
+            ctor_matches_member(
+                &Ctor::Label(key_64k.clone()),
+                &mut var_info,
+                true,
+                &mut resolve,
+                &mut label_steps,
+            )
+            .expect("matching 64 KiB variant tag fits budget")
+        );
+        assert_eq!(label_steps, key_cost);
+
+        // 5. `check_match_with_guards` nullary-scalar fast path charges `str_exhaust_cost`
+        //    strictly before `seen_nullary_scalars.contains(ctor)` and fails closed cleanly.
+        let src = Source::named("", "r9_fast_scalar.kk");
+        let span = Span::point(&src, 0);
+        let mut arms: Vec<MatchArm<(), UniqueSymbol>> = Vec::with_capacity(61);
+        for i in 0..60usize {
+            let lit_str = format!("{}{}", &key_64k[..65_530], i);
+            arms.push(MatchArm {
+                pattern: Spanned::new(Pattern::Lit(Lit::String(lit_str)), span.clone()),
+                guard: None,
+                body: (),
+            });
+        }
+        arms.push(MatchArm {
+            pattern: Spanned::new(Pattern::Wildcard, span.clone()),
+            guard: None,
+            body: (),
+        });
+        let guard_kinds = vec![ArmGuardKind::Normal; arms.len()];
+        let mut lookup = EmptyLookup;
+        let err = check_match_with_guards(&arms, &guard_kinds, &Ty::String, &span, &mut lookup)
+            .expect_err("60 distinct 64 KiB scalar string arms must exceed MAX_EXHAUST_STEPS");
+        let err_msg = format!("{}", err);
+        assert!(
+            err_msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+            "expected complexity limit error, got: {}",
+            err_msg
+        );
     }
 
     #[test]
@@ -2703,15 +3191,15 @@ mod tests {
         assert_eq!(filter_steps, 2 + 1 + 6_000 * 2);
 
         // `complete_ctors` walks `&FieldRow` without cloning `b`, deduplicates the
-        // shared `Arc<CtorPat>` via `seen_ctor_ptrs`, and clones only `a :: Int`.
+        // shared `Arc<CtorPat>` via `seen_ctor_ptrs`, and borrows `a :: Int`.
         let col_pats: Vec<&Pat> = matrix.iter().map(|r| &r[0]).collect();
         let mut complete_steps = 0usize;
         let ctors = complete_ctors(&rec_ty, &col_pats, &mut resolve, &mut complete_steps)
             .expect("complete_ctors must stay bounded without cloning huge unused field")
             .expect("structural record has a single complete constructor");
         assert_eq!(ctors.len(), 1);
-        assert_eq!(ctors[0].1, vec![Ty::Int]);
-        // 2 (FieldRow) + 6,000 (visit) + 1 (unique keys.len()) + 1 (field_ty_count) + 1 (clone Int).
+        assert!(matches!(ctors[0].1.as_slice(), [Cow::Borrowed(Ty::Int)]));
+        // 2 (FieldRow) + 6,000 (visit) + 1 (unique key lookup) + 1 (field_ty_count) + 1 (key to_string).
         assert_eq!(complete_steps, 2 + 6_000 + 1 + 1 + 1);
     }
 
