@@ -1760,3 +1760,275 @@ end
         t1.elapsed()
     );
 }
+
+#[test]
+fn r4_a_c1_inter_or_pattern_rejects_runtime_matching_errors_and_preserves_list_refinement() {
+    // Trigger 1: closed nominal record omitting a required field inside an intersection or-pattern
+    let err_missing_rec_field = compile_err(
+        r#"
+record R = { x :: Int, y :: Int }
+type U = | A Int | B R
+
+f :: (U -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | B (R { x }) -> x + 1
+    | b -> b
+end
+f (B (R { x = 1, y = 2 }))
+"#,
+    );
+    assert!(
+        err_missing_rec_field.contains("missing field"),
+        "R4-A-C1 trigger 1 must reject closed nominal record omitting field, got: {err_missing_rec_field}"
+    );
+
+    // Trigger 2: struct variant omitting a required field inside an intersection or-pattern
+    let err_missing_struct_variant = compile_err(
+        r#"
+type T = | A Int | B { x :: Int, y :: Int }
+
+f :: (T -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | B { x } -> x + 1
+    | b -> b
+end
+f (B { x = 1, y = 2 })
+"#,
+    );
+    assert!(
+        err_missing_struct_variant.contains("missing field"),
+        "R4-A-C1 trigger 2 must reject struct variant omitting field, got: {err_missing_struct_variant}"
+    );
+
+    // Trigger 3: untagged nominal record mismatch inside ADT payload (`B (R2 { x })` on `B R1`)
+    let err_untagged_adt_rec = compile_err(
+        r#"
+record R1 = { x :: String }
+record R2 = { x :: Int }
+type U = | A Int | B R1
+
+f :: (U -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | B (R2 { x }) -> x + 1
+    | b -> b
+end
+f (B (R1 { x = "boom" }))
+"#,
+    );
+    assert!(
+        err_untagged_adt_rec.contains("Type mismatch")
+            || err_untagged_adt_rec.contains("cannot unify")
+            || err_untagged_adt_rec.contains("R1")
+            || err_untagged_adt_rec.contains("R2"),
+        "R4-A-C1 trigger 3 must reject untagged nominal record mismatch inside ADT payload, got: {err_untagged_adt_rec}"
+    );
+
+    // Trigger 3b: direct top-level untagged nominal record mismatch in an intersection arm
+    let err_untagged_top_rec = compile_err(
+        r#"
+record R1 = { x :: String }
+record R2 = { x :: Int }
+type T = | A Int
+
+f :: (R1 -> String) & (T -> Int)
+f = v -> match v do
+    | A x | R2 { x } -> x + 1
+    | R1 { x } -> x
+end
+f (R1 { x = "boom" })
+"#,
+    );
+    assert!(
+        err_untagged_top_rec.contains("Type mismatch")
+            || err_untagged_top_rec.contains("cannot unify")
+            || err_untagged_top_rec.contains("R1")
+            || err_untagged_top_rec.contains("R2"),
+        "R4-A-C1 trigger 3b must reject top-level untagged nominal record mismatch, got: {err_untagged_top_rec}"
+    );
+
+    // Trigger 4: duplicate record field inside an intersection or-pattern
+    let err_dup_field = compile_err(
+        r#"
+record R = { x :: Int, y :: Int }
+type U = | A Int | B R
+
+f :: (U -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | B (R { x = x, x = _, y = _ }) -> x + 1
+    | b -> b
+end
+f (B (R { x = 1, y = 2 }))
+"#,
+    );
+    assert!(
+        err_dup_field.contains("Duplicate field"),
+        "R4-A-C1 trigger 4 must reject duplicate record field, got: {err_dup_field}"
+    );
+
+    // Trigger 5 (positive control): `(List[Int] -> Int) & (List[String] -> Int)` matching
+    // `| [1, x] | ["a", x] -> ...` and rest-pattern list refinement must continue to pass.
+    let pos_src = r#"
+f :: (List[Int] -> Int) & (List[String] -> Int)
+f = xs -> match xs do
+    | [1, x] | ["a", x] -> if is-int x do x + 1 else 99 end
+    | [x, ..[2]] | [x, ..["b"]] -> if is-int x do x + 100 else 200 end
+    | _ -> 0
+end
+
+(f [1, 41], f ["a", "ok"], f [5, 2], f ["z", "b"], f [])
+"#;
+    assert_eq!(format!("{}", eval(pos_src)), "(42, 99, 105, 200, 0)");
+}
+
+#[test]
+fn r4_a_h1_union_or_pattern_narrowing_is_linear_and_metered_on_large_tuple_unions() {
+    let union_members = (1..=1_500)
+        .map(|i| format!("(1, {i})"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let wild_alts = vec!["(_, _)"; 1_500].join(" | ");
+
+    // 1. Plain union match over 1,500 distinct tuples with 1,500 `(_, _)` alternatives
+    //    (annotated directly on `f` so it reaches `hybrid::narrow` with all 1,500 members)
+    let src_union = format!(
+        "f :: ({union_members}) -> Int\n\
+         f = x -> match x do\n\
+             | {wild_alts} -> 0\n\
+         end\n\
+         f (1, 1)\n"
+    );
+    let t0 = Instant::now();
+    let res_union = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_union, Path::new("r4_a_h1_union.kk")));
+    let dt_union = t0.elapsed();
+    assert!(
+        dt_union.as_secs() < 5,
+        "R4-A-H1 union match over 1,500 tuples with 1,500 alts took too long: {dt_union:?}"
+    );
+    if let Err(err) = res_union {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("exceeded") && msg.contains("complexity limit"),
+            "R4-A-H1 union match must either succeed or fail closed on unification/exhaustiveness complexity limit, got: {msg}"
+        );
+    }
+
+    // 2. Set-mode union match (with singleton atom `0`) exercising Case 5 budget skip and Case 6
+    let src_set = format!(
+        "g :: (0 | {union_members}) -> Int\n\
+         g = x -> match x do\n\
+             | {wild_alts} -> 1\n\
+             | 0 -> 0\n\
+         end\n\
+         g 0\n"
+    );
+    let t1 = Instant::now();
+    let res_set = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_set, Path::new("r4_a_h1_set.kk")));
+    let dt_set = t1.elapsed();
+    assert!(
+        dt_set.as_secs() < 5,
+        "R4-A-H1 set match over 1,500 tuples with 1,500 alts took too long: {dt_set:?}"
+    );
+    if let Err(err) = res_set {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("exceeded") && msg.contains("complexity limit"),
+            "R4-A-H1 set match must either succeed or fail closed on unification/exhaustiveness complexity limit, got: {msg}"
+        );
+    }
+
+    // 3. Adversarial non-matching 1,500-alt bomb where index mask cannot short-circuit early:
+    //    must hit `MAX_UNIFY_STEPS` fail-closed rapidly instead of spinning, including under
+    //    `in_inter` (never silently treated as a non-matching branch).
+    let miss_alts = (1..=1_500)
+        .map(|i| format!("(2, {i})"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_miss = format!(
+        "h :: ({union_members}) -> Int\n\
+         h = x -> match x do\n\
+             | {miss_alts} | (_, _) -> 0\n\
+         end\n\
+         h (1, 1)\n"
+    );
+    let t2 = Instant::now();
+    let err_miss = compile_err(&src_miss);
+    let dt_miss = t2.elapsed();
+    assert!(
+        dt_miss.as_secs() < 5,
+        "R4-A-H1 non-matching 1,500x1,500 bomb took too long: {dt_miss:?}"
+    );
+    assert!(
+        err_miss.contains("exceeded") && err_miss.contains("filtering union pattern"),
+        "R4-A-H1 non-matching 1,500x1,500 bomb must trip MAX_UNIFY_STEPS inside filter_union_for_pattern, got: {err_miss}"
+    );
+
+    let src_miss_inter = format!(
+        "k :: (({union_members}) -> Int) & (Bool -> Int)\n\
+         k = x -> match x do\n\
+             | {miss_alts} | (_, _) -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         k true\n"
+    );
+    let t3 = Instant::now();
+    let err_miss_inter = compile_err(&src_miss_inter);
+    let dt_miss_inter = t3.elapsed();
+    assert!(
+        dt_miss_inter.as_secs() < 5,
+        "R4-A-H1 intersection non-matching 1,500x1,500 bomb took too long: {dt_miss_inter:?}"
+    );
+    assert!(
+        err_miss_inter.contains("exceeded") && err_miss_inter.contains("filtering union pattern"),
+        "R4-A-H1/R4-A-C1 intersection bomb must fail closed on MAX_UNIFY_STEPS instead of swallowing limit error, got: {err_miss_inter}"
+    );
+}
+
+#[test]
+fn r4_a_m1_parse_match_chained_barless_point_free_linear_and_with_unwinding() {
+    // 1. 1,200 chained barless point-free `match do 1 -> 1 end |> ...` expressions must parse
+    //    and format linearly and rapidly (no O(N^2) lookahead rescanning).
+    let chain = vec!["match do 1 -> 1 end"; 1_200].join(" |> ");
+    let src_chain = format!("f = () -> {chain}\n0\n");
+
+    let t0 = Instant::now();
+    let analysis = analyze_document(Source::new(&src_chain, Path::new("r4_a_m1_chain.kk")));
+    let dt_parse = t0.elapsed();
+    assert!(
+        dt_parse.as_secs() < 5,
+        "R4-A-M1 parsing 1,200 chained barless match expressions took too long: {dt_parse:?}"
+    );
+    let parse_errs: Vec<_> = analysis
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("Expected") || d.message.contains("Unexpected"))
+        .collect();
+    assert!(
+        parse_errs.is_empty(),
+        "R4-A-M1 1,200 chained barless matches must parse without syntax errors, got: {parse_errs:?}"
+    );
+
+    // Also confirm `format_source` handles the same 1,200-element chain rapidly.
+    let t1 = Instant::now();
+    let formatted = format_source(&chain).expect("format 1,200 chained barless matches");
+    let dt_fmt = t1.elapsed();
+    assert!(
+        dt_fmt.as_secs() < 5,
+        "R4-A-M1 formatting 1,200 chained barless match expressions took too long: {dt_fmt:?}"
+    );
+    assert!(!formatted.is_empty());
+
+    // 2. `"with"` unwinding inside `Parser::parse_match` and `find_if_body_block`:
+    //    intermediate barless `match` owners inside `handle ... with do ... end` must unwind
+    //    back to `HandleBeforeWith` so the outer `match` / `if` finds its own `do ... end`.
+    let unwind_src = r#"
+a = match do 1 end |> handle match do 1 -> 10, _ -> 20 end with do | raise _ -> (_ -> 0) end do | 10 -> 42 | _ -> 0 end
+b = if 1 |> handle match do 1 -> true, _ -> false end with do | raise _ -> (_ -> false) end do 300 else 400 end
+(a, b)
+"#;
+    assert_eq!(format!("{}", eval(unwind_src)), "(42, 300)");
+    let fmt_u1 = format_source(unwind_src).expect("format with-unwinding source");
+    let fmt_u2 = format_source(&fmt_u1).expect("reformat with-unwinding source");
+    assert_eq!(fmt_u1, fmt_u2, "with-unwinding source must format idempotently");
+}

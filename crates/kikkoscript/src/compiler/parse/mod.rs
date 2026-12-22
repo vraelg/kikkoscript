@@ -8,7 +8,7 @@ use crate::{
     common::{
         Lit,
         Rat,
-        Span, Spanned,
+        Span, SpanKey, Spanned,
     },
     compat::*,
     compiler::syntax::Syntax,
@@ -164,6 +164,11 @@ pub struct Parser {
     /// declarations so `actions Eval for Name do ... end` can synthesize
     /// heterogeneous, statically typed per-rule reducers.
     grammar_schemas: HashMap<String, BTreeMap<String, crate::common::regex::RuleSchema>>,
+    /// Per-slice memoization for barless `match do ... end` lookahead in
+    /// `parse_match`, keyed by `(slice_ptr, slice_len, first_span_key, last_span_key, scrut_start)`
+    /// so distinct token slices never collide even across temporary slice allocations,
+    /// while keeping `Cursor` at 24 bytes for deep 2 MiB debug-stack recursion.
+    barless_match_cache: HashMap<(usize, usize, SpanKey, SpanKey, usize), Option<usize>>,
 }
 
 impl Parser {
@@ -238,6 +243,7 @@ impl Parser {
             in_pattern: false,
             synth_counter: 0,
             grammar_schemas: HashMap::new(),
+            barless_match_cache: HashMap::new(),
         };
 
         let result = match &token_tree.item {
@@ -510,6 +516,7 @@ impl Parser {
             in_pattern: false,
             synth_counter: 0,
             grammar_schemas: HashMap::new(),
+            barless_match_cache: HashMap::new(),
         };
         let mut cur = Cursor::at(ty_tokens, 0);
         let Ok(ty_ast) = parser.expr_in_type_mode(&mut cur, Prec::None) else {

@@ -735,11 +735,20 @@ impl Unifier {
         }))
     }
 
-    fn check_subtype_speculative(&mut self, actual: &Ty, expected: &Ty, span: &Span) -> bool {
+    fn check_subtype_speculative(
+        &mut self,
+        actual: &Ty,
+        expected: &Ty,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
         let mark = self.begin_trail();
-        let ok = self.check_subtype(actual, expected, span).is_ok();
+        let res = self.check_subtype(actual, expected, span);
         self.rollback_trail(mark);
-        ok
+        match res {
+            Ok(()) => Ok(true),
+            Err(err) if err.reason().contains("exceeded") => Err(err),
+            Err(_) => Ok(false),
+        }
     }
 
     fn join_or_pattern_binder_ty(&mut self, t1: &Ty, t2: &Ty, span: &Span) -> Result<Ty, Syntax> {
@@ -807,7 +816,7 @@ impl Unifier {
                     Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _) | Pattern::Or(_)
                 ) {
                     self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
-                    if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item) {
+                    if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item, span)? {
                         if matched.is_empty() {
                             return Err(Syntax::error(
                                 &format!(
@@ -846,7 +855,7 @@ impl Unifier {
                         Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
                     ) {
                         let res_exp = self.resolve_ty(expected);
-                        if self.check_subtype_speculative(&ex, &res_exp, span) {
+                        if self.check_subtype_speculative(&ex, &res_exp, span)? {
                             return Ok(());
                         }
                         return Err(Syntax::error(
@@ -1065,13 +1074,12 @@ impl Unifier {
         let mut first_err: Option<Syntax> = None;
 
         for alt in alts {
-            self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
-            if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit while checking or-pattern",
-                    &alt.span,
-                ));
-            }
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while checking or-pattern",
+                &alt.span,
+            )?;
             let mut alt_bound = Vec::new();
             if let (Some(members), Pattern::Typed(inner, ty_expr)) =
                 (union_members.as_ref(), &alt.item)
@@ -1082,11 +1090,12 @@ impl Unifier {
                     // alternative binds at the exact same root position, so
                     // runtime erasure of `::` cannot bind a subpattern from the
                     // wrong union member provided `expected <: covered`.
-                    let matching: Vec<Ty> = members
-                        .iter()
-                        .filter(|m| self.check_subtype_speculative(m, &ann_ty, &ty_expr.span))
-                        .cloned()
-                        .collect();
+                    let mut matching = Vec::new();
+                    for m in members {
+                        if self.check_subtype_speculative(m, &ann_ty, &ty_expr.span)? {
+                            matching.push(m.clone());
+                        }
+                    }
                     if matching.is_empty() {
                         let err = Syntax::error(
                             &format!(
@@ -1115,6 +1124,9 @@ impl Unifier {
                             }
                             Err(err) => {
                                 self.rollback_trail(mark);
+                                if err.reason().contains("exceeded") {
+                                    return Err(err);
+                                }
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
@@ -1138,43 +1150,47 @@ impl Unifier {
                     members,
                     &inner.span,
                 )?;
-                let runtime_narrowed = match self.filter_union_for_pattern(members, &inner.item) {
-                    Some(matched) if matched.is_empty() => {
-                        let err = Syntax::error(
-                            &format!(
-                                "Pattern does not match any member of union `{}`",
-                                self.resolve_ty(expected)
-                            ),
-                            &inner.span,
-                        );
-                        if in_inter {
-                            if first_err.is_none() {
-                                first_err = Some(err);
+                let runtime_narrowed =
+                    match self.filter_union_for_pattern(members, &inner.item, &inner.span)? {
+                        Some(matched) if matched.is_empty() => {
+                            let err = Syntax::error(
+                                &format!(
+                                    "Pattern does not match any member of union `{}`",
+                                    self.resolve_ty(expected)
+                                ),
+                                &inner.span,
+                            );
+                            if in_inter {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                continue;
                             }
-                            continue;
+                            return Err(err);
                         }
-                        return Err(err);
-                    }
-                    Some(matched) => Ty::union(matched),
-                    None => expected.clone(),
-                };
+                        Some(matched) => Ty::union(matched),
+                        None => expected.clone(),
+                    };
                 let sub_mark = self.begin_trail();
-                let sub_ok = self
-                    .check_subtype(&runtime_narrowed, &ann_ty, &ty_expr.span)
-                    .is_ok();
-                if sub_ok {
-                    self.commit_trail(sub_mark);
-                } else {
-                    self.rollback_trail(sub_mark);
-                    return Err(Syntax::error(
-                        &format!(
-                            "Pattern type annotation `{}` cannot narrow union `{}`: runtime pattern can match `{}` (inline `::` annotations are erased at runtime and cannot discriminate overlapping union members)",
-                            self.resolve_ty(&ann_ty),
-                            self.resolve_ty(expected),
-                            self.resolve_ty(&runtime_narrowed)
-                        ),
-                        &ty_expr.span,
-                    ));
+                match self.check_subtype(&runtime_narrowed, &ann_ty, &ty_expr.span) {
+                    Ok(()) => {
+                        self.commit_trail(sub_mark);
+                    }
+                    Err(err) => {
+                        self.rollback_trail(sub_mark);
+                        if err.reason().contains("exceeded") {
+                            return Err(err);
+                        }
+                        return Err(Syntax::error(
+                            &format!(
+                                "Pattern type annotation `{}` cannot narrow union `{}`: runtime pattern can match `{}` (inline `::` annotations are erased at runtime and cannot discriminate overlapping union members)",
+                                self.resolve_ty(&ann_ty),
+                                self.resolve_ty(expected),
+                                self.resolve_ty(&runtime_narrowed)
+                            ),
+                            &ty_expr.span,
+                        ));
+                    }
                 }
                 if in_inter {
                     let mark = self.begin_trail();
@@ -1207,18 +1223,23 @@ impl Unifier {
                     }
                     Err(err) => {
                         self.rollback_trail(mark);
+                        if err.reason().contains("exceeded") {
+                            return Err(err);
+                        }
                         if !all_root_whole_binders
-                            && pattern_contains_typed(&alt.item)
                             && self.pat_can_match_ty_conservative(&alt.item, expected)
                         {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Pattern type annotation cannot narrow `{}` at runtime: {} (inline `::` annotations are erased at runtime and cannot discriminate overlapping union or intersection cases)",
-                                    self.resolve_ty(expected),
-                                    err.reason()
-                                ),
-                                &alt.span,
-                            ));
+                            if pattern_contains_typed(&alt.item) {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Pattern type annotation cannot narrow `{}` at runtime: {} (inline `::` annotations are erased at runtime and cannot discriminate overlapping union or intersection cases)",
+                                        self.resolve_ty(expected),
+                                        err.reason()
+                                    ),
+                                    &alt.span,
+                                ));
+                            }
+                            return Err(err);
                         }
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -1249,18 +1270,24 @@ impl Unifier {
         if has_runtime_irrefutable_typed {
             let covered = Ty::union(matched_typed_domains);
             let cov_mark = self.begin_trail();
-            if self.check_subtype(expected, &covered, span).is_ok() {
-                self.commit_trail(cov_mark);
-            } else {
-                self.rollback_trail(cov_mark);
-                return Err(Syntax::error(
-                    &format!(
-                        "Typed pattern alternatives `{}` do not cover union `{}` (inline `::` annotations are erased at runtime; use `if is-*` guards to narrow a subset of union members)",
-                        self.resolve_ty(&covered),
-                        self.resolve_ty(expected)
-                    ),
-                    span,
-                ));
+            match self.check_subtype(expected, &covered, span) {
+                Ok(()) => {
+                    self.commit_trail(cov_mark);
+                }
+                Err(err) => {
+                    self.rollback_trail(cov_mark);
+                    if err.reason().contains("exceeded") {
+                        return Err(err);
+                    }
+                    return Err(Syntax::error(
+                        &format!(
+                            "Typed pattern alternatives `{}` do not cover union `{}` (inline `::` annotations are erased at runtime; use `if is-*` guards to narrow a subset of union members)",
+                            self.resolve_ty(&covered),
+                            self.resolve_ty(expected)
+                        ),
+                        span,
+                    ));
+                }
             }
         }
 

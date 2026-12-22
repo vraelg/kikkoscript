@@ -222,7 +222,10 @@ fn reject_top_level_bar_in_handler_head(
 enum IfInnerOwner {
     HandleBeforeWith,
     BindBeforeEq,
-    Match { min_expr_start: usize },
+    Match {
+        min_expr_start: usize,
+        first_barless_block: Option<usize>,
+    },
     ExpectDo { min_expr_start: Option<usize> },
 }
 
@@ -340,7 +343,7 @@ fn find_if_body_block(
             k > cond_start && matches!(&trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
         match &tok.item {
             TokenTree::Block(_) => {
-                if let Some(&IfInnerOwner::Match { min_expr_start }) = inner.last() {
+                if let Some(&IfInnerOwner::Match { min_expr_start, .. }) = inner.last() {
                     let is_point_free_arms =
                         k == min_expr_start && block_starts_with_bar(&tok.item);
                     let is_inner_expr_block = !is_point_free_arms
@@ -385,7 +388,11 @@ fn find_if_body_block(
             TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
                 "handle" | "restart" => inner.push(IfInnerOwner::HandleBeforeWith),
                 "with" => {
-                    if matches!(inner.last(), Some(IfInnerOwner::HandleBeforeWith)) {
+                    if let Some(pos) = inner
+                        .iter()
+                        .rposition(|o| matches!(o, IfInnerOwner::HandleBeforeWith))
+                    {
+                        inner.truncate(pos + 1);
                         *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
                             min_expr_start: None,
                         };
@@ -402,6 +409,7 @@ fn find_if_body_block(
                 "match" => {
                     inner.push(IfInnerOwner::Match {
                         min_expr_start: k + 1,
+                        first_barless_block: None,
                     });
                 }
                 "when-pipe" | "some-pipe" => {
@@ -830,6 +838,185 @@ impl Parser {
         Ok(())
     }
 
+    /// Resolves the index of the arms `do ... end` block for a `match` starting
+    /// at `scrut_start` (returning `scrut_start` for point-free `match do ... end`,
+    /// or `trees.len()` when no arms block is found). Kept `#[inline(never)]` so
+    /// `parse_match` retains a minimal recursive debug stack frame.
+    #[inline(never)]
+    fn find_match_arms_block(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        scrut_start: usize,
+    ) -> usize {
+        let first_is_block =
+            matches!(trees.get(scrut_start).map(|t| &t.item), Some(TokenTree::Block(_)));
+        if first_is_block && block_starts_with_bar(&trees[scrut_start].item) {
+            return scrut_start;
+        }
+        let slice_key = if first_is_block {
+            Some((
+                trees.as_ptr() as usize,
+                trees.len(),
+                trees[0].span.key(),
+                trees[trees.len() - 1].span.key(),
+            ))
+        } else {
+            None
+        };
+        if let Some((ptr, len, first_k, last_k)) = slice_key {
+            if let Some(&cached) = self
+                .barless_match_cache
+                .get(&(ptr, len, first_k, last_k, scrut_start))
+            {
+                return cached.unwrap_or(scrut_start);
+            }
+        }
+
+        let mut inner: Vec<IfInnerOwner> = Vec::new();
+        let mut found = trees.len();
+        for (k, tok) in trees.iter().enumerate().skip(scrut_start) {
+            let prev_is_dot = k > scrut_start
+                && matches!(&trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
+            match &tok.item {
+                TokenTree::Block(_) => {
+                    if let Some(IfInnerOwner::Match {
+                        min_expr_start,
+                        first_barless_block,
+                    }) = inner.last_mut()
+                    {
+                        let min_start = *min_expr_start;
+                        let is_point_free_arms =
+                            k == min_start && block_starts_with_bar(&tok.item);
+                        let is_inner_expr_block = !is_point_free_arms
+                            && (k == min_start
+                                || (k > scrut_start
+                                    && is_if_cond_prefix_tok(&trees[k - 1].item)));
+                        if !is_inner_expr_block {
+                            if let (Some(b), Some((ptr, len, first_k, last_k))) =
+                                (*first_barless_block, slice_key)
+                            {
+                                self.barless_match_cache
+                                    .insert((ptr, len, first_k, last_k, b), Some(k));
+                            }
+                            inner.pop();
+                        } else if k == min_start && !is_point_free_arms {
+                            *first_barless_block = Some(k);
+                        }
+                        continue;
+                    }
+                    if let Some(&IfInnerOwner::ExpectDo { min_expr_start }) = inner.last() {
+                        let is_inner_expr_block = min_expr_start == Some(k)
+                            || (min_expr_start.is_some()
+                                && k > scrut_start
+                                && is_if_cond_prefix_tok(&trees[k - 1].item));
+                        if !is_inner_expr_block {
+                            inner.pop();
+                        }
+                        continue;
+                    }
+                    if !inner.is_empty() {
+                        continue;
+                    }
+                    if k == scrut_start {
+                        continue;
+                    }
+                    if is_if_cond_prefix_tok(&trees[k - 1].item) {
+                        continue;
+                    }
+                    found = k;
+                    break;
+                }
+                TokenTree::Op(op, _) if op == "=" => {
+                    if matches!(inner.last(), Some(IfInnerOwner::BindBeforeEq)) {
+                        *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
+                            min_expr_start: Some(k + 1),
+                        };
+                    }
+                }
+                TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
+                    "handle" | "restart" => inner.push(IfInnerOwner::HandleBeforeWith),
+                    "with" => {
+                        if let Some(pos) = inner
+                            .iter()
+                            .rposition(|o| matches!(o, IfInnerOwner::HandleBeforeWith))
+                        {
+                            for popped in inner.drain(pos + 1..) {
+                                if let (
+                                    IfInnerOwner::Match {
+                                        first_barless_block: Some(b),
+                                        ..
+                                    },
+                                    Some((ptr, len, first_k, last_k)),
+                                ) = (popped, slice_key)
+                                {
+                                    self.barless_match_cache
+                                        .insert((ptr, len, first_k, last_k, b), None);
+                                }
+                            }
+                            *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
+                                min_expr_start: None,
+                            };
+                        } else {
+                            break;
+                        }
+                    }
+                    "if-let" | "when-match" => inner.push(IfInnerOwner::BindBeforeEq),
+                    "if" => {
+                        if !matches!(inner.last(), Some(IfInnerOwner::BindBeforeEq)) {
+                            inner.push(IfInnerOwner::ExpectDo {
+                                min_expr_start: Some(k + 1),
+                            });
+                        }
+                    }
+                    "match" => {
+                        inner.push(IfInnerOwner::Match {
+                            min_expr_start: k + 1,
+                            first_barless_block: None,
+                        });
+                    }
+                    "when-pipe" | "some-pipe" => {
+                        inner.push(IfInnerOwner::ExpectDo {
+                            min_expr_start: Some(k + 1),
+                        });
+                    }
+                    "handler" | "mod" => {
+                        inner.push(IfInnerOwner::ExpectDo {
+                            min_expr_start: None,
+                        });
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if let Some((ptr, len, first_k, last_k)) = slice_key {
+            if found < trees.len() {
+                self.barless_match_cache
+                    .insert((ptr, len, first_k, last_k, scrut_start), Some(found));
+            } else {
+                self.barless_match_cache
+                    .insert((ptr, len, first_k, last_k, scrut_start), None);
+                for owner in &inner {
+                    if let IfInnerOwner::Match {
+                        first_barless_block: Some(b),
+                        ..
+                    } = *owner
+                    {
+                        self.barless_match_cache
+                            .insert((ptr, len, first_k, last_k, b), None);
+                    }
+                }
+            }
+        }
+        if found < trees.len() {
+            found
+        } else if first_is_block {
+            scrut_start
+        } else {
+            trees.len()
+        }
+    }
+
     #[inline(never)]
     pub(super) fn parse_match(
         &mut self,
@@ -839,104 +1026,7 @@ impl Parser {
         cur.idx += 1; // consume `match`
 
         let scrut_start = cur.idx;
-        let first_is_block =
-            matches!(cur.trees.get(scrut_start).map(|t| &t.item), Some(TokenTree::Block(_)));
-        let scrut_end = if first_is_block && block_starts_with_bar(&cur.trees[scrut_start].item) {
-            scrut_start
-        } else {
-            let mut inner: Vec<IfInnerOwner> = Vec::new();
-            let mut found = cur.trees.len();
-            for (k, tok) in cur.trees.iter().enumerate().skip(scrut_start) {
-                let prev_is_dot = k > scrut_start
-                    && matches!(&cur.trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
-                match &tok.item {
-                    TokenTree::Block(_) => {
-                        if let Some(&IfInnerOwner::Match { min_expr_start }) = inner.last() {
-                            let is_point_free_arms =
-                                k == min_expr_start && block_starts_with_bar(&tok.item);
-                            let is_inner_expr_block = !is_point_free_arms
-                                && (k == min_expr_start
-                                    || (k > scrut_start
-                                        && is_if_cond_prefix_tok(&cur.trees[k - 1].item)));
-                            if !is_inner_expr_block {
-                                inner.pop();
-                            }
-                            continue;
-                        }
-                        if let Some(&IfInnerOwner::ExpectDo { min_expr_start }) = inner.last() {
-                            let is_inner_expr_block = min_expr_start == Some(k)
-                                || (min_expr_start.is_some()
-                                    && k > scrut_start
-                                    && is_if_cond_prefix_tok(&cur.trees[k - 1].item));
-                            if !is_inner_expr_block {
-                                inner.pop();
-                            }
-                            continue;
-                        }
-                        if !inner.is_empty() {
-                            continue;
-                        }
-                        if k == scrut_start {
-                            continue;
-                        }
-                        if is_if_cond_prefix_tok(&cur.trees[k - 1].item) {
-                            continue;
-                        }
-                        found = k;
-                        break;
-                    }
-                    TokenTree::Op(op, _) if op == "=" => {
-                        if matches!(inner.last(), Some(IfInnerOwner::BindBeforeEq)) {
-                            *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
-                                min_expr_start: Some(k + 1),
-                            };
-                        }
-                    }
-                    TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
-                        "handle" | "restart" => inner.push(IfInnerOwner::HandleBeforeWith),
-                        "with" => {
-                            if matches!(inner.last(), Some(IfInnerOwner::HandleBeforeWith)) {
-                                *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
-                                    min_expr_start: None,
-                                };
-                            }
-                        }
-                        "if-let" | "when-match" => inner.push(IfInnerOwner::BindBeforeEq),
-                        "if" => {
-                            if !matches!(inner.last(), Some(IfInnerOwner::BindBeforeEq)) {
-                                inner.push(IfInnerOwner::ExpectDo {
-                                    min_expr_start: Some(k + 1),
-                                });
-                            }
-                        }
-                        "match" => {
-                            inner.push(IfInnerOwner::Match {
-                                min_expr_start: k + 1,
-                            });
-                        }
-                        "when-pipe" | "some-pipe" => {
-                            inner.push(IfInnerOwner::ExpectDo {
-                                min_expr_start: Some(k + 1),
-                            });
-                        }
-                        "handler" | "mod" => {
-                            inner.push(IfInnerOwner::ExpectDo {
-                                min_expr_start: None,
-                            });
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            if found < cur.trees.len() {
-                found
-            } else if first_is_block {
-                scrut_start
-            } else {
-                cur.trees.len()
-            }
-        };
+        let scrut_end = self.find_match_arms_block(cur.trees, scrut_start);
         if scrut_end >= cur.trees.len() {
             let err_span = if scrut_end == scrut_start {
                 &kw_span
