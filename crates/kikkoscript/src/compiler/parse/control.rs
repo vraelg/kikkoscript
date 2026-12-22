@@ -873,6 +873,7 @@ impl Parser {
         }
 
         let mut inner: Vec<IfInnerOwner> = Vec::new();
+        let mut pending_cache: Vec<(usize, Option<usize>)> = Vec::new();
         let mut found = trees.len();
         for (k, tok) in trees.iter().enumerate().skip(scrut_start) {
             let prev_is_dot = k > scrut_start
@@ -892,11 +893,10 @@ impl Parser {
                                 || (k > scrut_start
                                     && is_if_cond_prefix_tok(&trees[k - 1].item)));
                         if !is_inner_expr_block {
-                            if let (Some(b), Some((ptr, len, first_k, last_k))) =
-                                (*first_barless_block, slice_key)
-                            {
-                                self.barless_match_cache
-                                    .insert((ptr, len, first_k, last_k, b), Some(k));
+                            if let Some(b) = *first_barless_block {
+                                if slice_key.is_some() {
+                                    pending_cache.push((b, Some(k)));
+                                }
                             }
                             inner.pop();
                         } else if k == min_start && !is_point_free_arms {
@@ -941,16 +941,14 @@ impl Parser {
                             .rposition(|o| matches!(o, IfInnerOwner::HandleBeforeWith))
                         {
                             for popped in inner.drain(pos + 1..) {
-                                if let (
-                                    IfInnerOwner::Match {
-                                        first_barless_block: Some(b),
-                                        ..
-                                    },
-                                    Some((ptr, len, first_k, last_k)),
-                                ) = (popped, slice_key)
+                                if let IfInnerOwner::Match {
+                                    first_barless_block: Some(b),
+                                    ..
+                                } = popped
                                 {
-                                    self.barless_match_cache
-                                        .insert((ptr, len, first_k, last_k, b), None);
+                                    if slice_key.is_some() {
+                                        pending_cache.push((b, None));
+                                    }
                                 }
                             }
                             *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
@@ -996,6 +994,10 @@ impl Parser {
             } else {
                 self.barless_match_cache
                     .insert((ptr, len, first_k, last_k, scrut_start), None);
+                for (b, res) in pending_cache {
+                    self.barless_match_cache
+                        .insert((ptr, len, first_k, last_k, b), res);
+                }
                 for owner in &inner {
                     if let IfInnerOwner::Match {
                         first_barless_block: Some(b),

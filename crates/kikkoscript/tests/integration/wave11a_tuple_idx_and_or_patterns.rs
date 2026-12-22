@@ -2032,3 +2032,496 @@ b = if 1 |> handle match do 1 -> true, _ -> false end with do | raise _ -> (_ ->
     let fmt_u2 = format_source(&fmt_u1).expect("reformat with-unwinding source");
     assert_eq!(fmt_u1, fmt_u2, "with-unwinding source must format idempotently");
 }
+
+#[test]
+fn r5_a_c1_pattern_list_conservative_overlap_includes_varkind_seq() {
+    // Positive control: joining `Int`, `?seq` (from `s ++ s`), and `List[String]`
+    // via an or-pattern binder produces `Int | ?seq | List[String]` without
+    // unifying `?seq` with `List[String]`, and compiles cleanly when not unsafely
+    // narrowing `[x, .._]` to `String`.
+    let setup_ok = r#"
+f = s -> do
+    q = s ++ s
+    match (1, 0, q, ["a"]) do
+        | (0, v, _, _) | (1, _, v, _) | (2, _, _, v) -> match v do
+            | _ -> 1
+        end
+        | _ -> 0
+    end
+end
+f [42]
+"#;
+    assert_eq!(eval(setup_ok), Data::Integer(1));
+
+    // Matching the exact same `Int | ?seq | List[String]` union against
+    // `| [x, .._] -> str-len x | _ -> 0` must NOT drop `?seq` and unsafely
+    // narrow `x` to `String`.
+    let unsound = r#"
+f = s -> do
+    q = s ++ s
+    match (1, 0, q, ["a"]) do
+        | (0, v, _, _) | (1, _, v, _) | (2, _, _, v) -> match v do
+            | [x, .._] -> str-len x
+            | _ -> 0
+        end
+        | _ -> 0
+    end
+end
+f [42]
+"#;
+    let err = compile_err(unsound);
+    assert!(
+        err.contains("List")
+            || err.contains("Type mismatch")
+            || err.contains("cannot unify")
+            || err.contains("Cannot unify")
+            || err.contains("union"),
+        "R5-A-C1 must reject narrowing `Int | ?seq | List[String]` to `String` via `[x, .._]`, got: {err}"
+    );
+}
+
+#[test]
+fn r5_b_c1_false_record_coverage_and_swallowed_unknown_field_errors() {
+    // Positive control: once the uncovered `(Int, { x :: Int }, String)` case is
+    // handled before `| b -> b`, the closed structural record intersection compiles and runs.
+    let closed_struct_ok = r#"
+r1 = mod do
+    @pub { x }
+    x = 1
+end
+r2 = mod do
+    @pub { x, y }
+    x = 5
+    y = "ok"
+end
+
+f :: ((Int, { x :: Int }, String) -> Int) & ((Int, { x :: Int, y :: String }, String) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (1, do x end, y) | (_, do x, y end, _) -> x + 1
+    | (_, do x end, _) -> x + 10
+    | b -> b
+end
+(f (1, r1, "a"), f (2, r1, "hi"), f (2, r2, "b"), f true)
+"#;
+    assert_eq!(format!("{}", eval(closed_struct_ok)), "(2, 11, 6, true)");
+
+    // Reproducer 1a: zero-typo closed structural record or-pattern must NOT falsely cover
+    // `(Int, { x :: Int }, String)` and bypass type checking on `| b -> b`.
+    let closed_struct_rec_soundness = r#"
+r1 = mod do
+    @pub { x }
+    x = 1
+end
+
+f :: ((Int, { x :: Int }, String) -> Int) & ((Int, { x :: Int, y :: String }, String) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (1, do x end, y) | (_, do x, y end, _) -> x + 1
+    | b -> b
+end
+(f (2, r1, "hi")) + 1
+"#;
+    let err_closed_struct = compile_err(closed_struct_rec_soundness);
+    assert!(
+        !err_closed_struct.contains("outside intersection"),
+        "R5-B-C1 reproducer 1a must fail inside `f` on `| b -> b`, got: {err_closed_struct}"
+    );
+    assert!(
+        err_closed_struct.contains("Type mismatch")
+            || err_closed_struct.contains("cannot unify")
+            || err_closed_struct.contains("Cannot unify")
+            || err_closed_struct.contains("Int"),
+        "R5-B-C1 reproducer 1a (closed structural record) must be rejected statically on `| b -> b`, got: {err_closed_struct}"
+    );
+
+    // Reproducer 1b: nominal record variant `(Int, R1)` vs `(Int, R2)` with zero typos.
+    let closed_nom_rec_soundness = r#"
+record R1 = { x :: Int }
+record R2 = { x :: Int, y :: String }
+
+f :: ((Int, R1) -> Int) & ((Int, R2) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (1, R1 { x }) | (_, R2 { x = x, y = _ }) -> x + 1
+    | b -> b
+end
+(f (2, R1 { x = 1 })) + 1
+"#;
+    let err_closed_nom = compile_err(closed_nom_rec_soundness);
+    assert!(
+        !err_closed_nom.contains("outside intersection"),
+        "R5-B-C1 reproducer 1b must fail inside `f` on `| b -> b`, got: {err_closed_nom}"
+    );
+    assert!(
+        err_closed_nom.contains("Type mismatch")
+            || err_closed_nom.contains("cannot unify")
+            || err_closed_nom.contains("Cannot unify")
+            || err_closed_nom.contains("Int"),
+        "R5-B-C1 reproducer 1b (nominal record) must be rejected statically on `| b -> b`, got: {err_closed_nom}"
+    );
+
+    // Reproducer 1c: open-row structural record `{ x :: Int, .. }` must NOT be falsely
+    // covered by `do x, y end` (extra required key `y` is refutable on an open row).
+    let open_rec_soundness = r#"
+record R1 = { x :: Int }
+
+f :: ((Int, { x :: Int, .. }, String) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (1, do x end, y) | (_, do x, y end, _) -> x + 1
+    | b -> b
+end
+r1 :: { x :: Int, .. } = R1 { x = 1 }
+(f (2, r1, "hi")) + 1
+"#;
+    let err_open = compile_err(open_rec_soundness);
+    assert!(
+        !err_open.contains("outside intersection"),
+        "R5-B-C1 reproducer 1c must fail inside `f` on `| b -> b`, got: {err_open}"
+    );
+    assert!(
+        err_open.contains("Type mismatch")
+            || err_open.contains("cannot unify")
+            || err_open.contains("Cannot unify")
+            || err_open.contains("Int"),
+        "R5-B-C1 reproducer 1c (open structural record) must be rejected statically on `| b -> b`, got: {err_open}"
+    );
+
+    // Reproducer 2a: unknown field in struct variant inside intersection or-pattern
+    // must propagate immediately instead of being swallowed.
+    let unknown_struct_variant_field = r#"
+type T = | A Int | B { x :: Int, y :: Int }
+
+f :: (T -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | B { x = x, bogus = _ } -> x + 1
+    | b -> b
+end
+f (B { x = 1, y = 2 })
+"#;
+    let err_sv = compile_err(unknown_struct_variant_field);
+    assert!(
+        err_sv.contains("Unknown field"),
+        "R5-B-C1 reproducer 2a must propagate Unknown field error, got: {err_sv}"
+    );
+
+    // Reproducer 2b: unknown field in nominal record inside intersection or-pattern
+    // must propagate immediately instead of being swallowed.
+    let unknown_nominal_rec_field = r#"
+record R = { x :: Int, y :: Int }
+type U = | A Int | B R
+
+f :: (U -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | B (R { x = x, bogus = _ }) -> x + 1
+    | b -> b
+end
+f (B (R { x = 1, y = 2 }))
+"#;
+    let err_nr = compile_err(unknown_nominal_rec_field);
+    assert!(
+        err_nr.contains("Unknown field"),
+        "R5-B-C1 reproducer 2b must propagate Unknown field error, got: {err_nr}"
+    );
+
+    // Unknown constructor and nullary payload misuse inside intersection or-patterns
+    // must also propagate immediately.
+    let unknown_ctor = r#"
+type T = | A Int
+f :: (T -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | Bogus x -> x + 1
+    | b -> b
+end
+f (A 1)
+"#;
+    let err_uc = compile_err(unknown_ctor);
+    assert!(
+        err_uc.contains("Unknown constructor"),
+        "R5-B-C1 unknown constructor in intersection or-pattern must propagate, got: {err_uc}"
+    );
+
+    let nullary_misuse = r#"
+type T = | A Int | Empty
+f :: (T -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A x | Empty x -> x + 1
+    | b -> b
+end
+f (A 1)
+"#;
+    let err_nm = compile_err(nullary_misuse);
+    assert!(
+        err_nm.contains("Nullary constructor"),
+        "R5-B-C1 nullary constructor misuse in intersection or-pattern must propagate, got: {err_nm}"
+    );
+}
+
+#[test]
+fn r5_a_h1_and_r5_b_l1_compact_unmatched_unpruned_and_rep_walk_tick_metering() {
+    // 1. Trigger 1 (R5-A-H1): 15,000-member `List[1] | ... | List[15000] | Bool`
+    //    matched by `[] | 0 | 0 | ...` (2,000 zeros) must compact matched indices out
+    //    of `unmatched` so trailing alternatives visit only the 1 remaining member.
+    let list_members = (1..=15_000)
+        .map(|i| format!("List[{i}]"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let zeros_2000 = vec!["0"; 2_000].join(" | ");
+    let src_t1 = format!(
+        "f :: ({list_members} | Bool) -> Int\n\
+         f = x -> match x do\n\
+             | [] | {zeros_2000} -> 1\n\
+             | _ -> 0\n\
+         end\n\
+         f true\n"
+    );
+    let t0 = Instant::now();
+    let res_t1 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_t1, Path::new("r5_a_h1_t1.kk")));
+    let dt_t1 = t0.elapsed();
+    assert!(
+        dt_t1.as_secs() < 5,
+        "R5-A-H1 trigger 1 (15,000-member union + 2,000 trailing zeros) took too long: {dt_t1:?}"
+    );
+    if let Err(err) = res_t1 {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("exceeded") && msg.contains("complexity limit"),
+            "R5-A-H1 trigger 1 must either succeed or fail closed on complexity limit, got: {msg}"
+        );
+    }
+
+    // 2. Trigger 2 (R5-A-H1): tuple scrutinee `(1 | ... | 2000 | a, Int)` matched
+    //    by `((0 | 0 | ...), 1)` exercises `prune_ty_for_pattern` with 2,000 concrete
+    //    members plus 1 unbound `Ty::Var` across 2,000 or-alternatives.
+    let ints_2000 = (1..=2_000)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_t2 = format!(
+        "f = (y :: {ints_2000} | a) -> do\n\
+             s :: ({ints_2000} | a, Int) | 0 = (y, 1)\n\
+             match s do\n\
+                 | (({zeros_2000}), 1) -> 1\n\
+                 | _ -> 0\n\
+             end\n\
+         end\n\
+         f 1\n"
+    );
+    let t1 = Instant::now();
+    let res_t2 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_t2, Path::new("r5_a_h1_t2.kk")));
+    let dt_t2 = t1.elapsed();
+    assert!(
+        dt_t2.as_secs() < 5,
+        "R5-A-H1 trigger 2 (prune_ty_for_pattern 2,000 concrete + 1 var) took too long: {dt_t2:?}"
+    );
+    if let Err(err) = res_t2 {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("exceeded") && msg.contains("complexity limit"),
+            "R5-A-H1 trigger 2 must either succeed or fail closed on complexity limit, got: {msg}"
+        );
+    }
+
+    // 3. Trigger 3 (R5-B-L1): nested `Pattern::Tuple([Pattern::Or(...), _])` over a
+    //    union of tuples must charge inner `RepWalkCtx` ticks against `MAX_UNIFY_STEPS`
+    //    and fail closed rapidly instead of multiplying uncharged 512-tick walks.
+    let tup_members = (1..=800)
+        .map(|i| format!("({i}, 1)"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let zeros_600 = vec!["0"; 600].join(" | ");
+    let src_t3 = format!(
+        "g :: ({tup_members}) -> Int\n\
+         g = x -> match x do\n\
+             | (({zeros_600}), _) -> 1\n\
+             | _ -> 0\n\
+         end\n\
+         g (1, 1)\n"
+    );
+    let t2 = Instant::now();
+    let err_t3 = compile_err(&src_t3);
+    let dt_t3 = t2.elapsed();
+    assert!(
+        dt_t3.as_secs() < 5,
+        "R5-B-L1 nested Tuple(Or, _) tick metering took too long: {dt_t3:?}"
+    );
+    assert!(
+        err_t3.contains("exceeded") && err_t3.contains("filtering union pattern"),
+        "R5-B-L1 nested Tuple(Or, _) must fail closed via MAX_UNIFY_STEPS tick metering, got: {err_t3}"
+    );
+}
+
+#[test]
+fn r5_b_h1_discriminated_structural_and_nominal_record_dispatch_in_intersections() {
+    // Positive control 1a: discriminated record dispatch with overlapping field names
+    // `{ tag, val }` distinguished by field sub-pattern types (`1` vs `"a"`).
+    let pos1 = r#"
+record R-Int = { tag :: Int, val :: Int }
+record R-Str = { tag :: String, val :: String }
+
+f :: (R-Int -> Int) & (R-Str -> Int)
+f = r -> match r do
+    | R-Int { tag = 1, val = x } | R-Str { tag = "a", val = x } -> if is-int x do x + 1 else str-len x end
+    | _ -> 0
+end
+(f (R-Int { tag = 1, val = 41 }), f (R-Str { tag = "a", val = "hello" }), f (R-Int { tag = 2, val = 99 }))
+"#;
+    assert_eq!(format!("{}", eval(pos1)), "(42, 5, 0)");
+
+    // Positive control 1b: disjoint structural record dispatch in an intersection.
+    let pos1b = r#"
+rx = mod do
+    @pub { x }
+    x = 41
+end
+ry = mod do
+    @pub { y }
+    y = "hello"
+end
+
+g :: ({ x :: Int } -> Int) & ({ y :: String } -> Int)
+g = r -> match r do
+    | do x end -> x + 1
+    | do y end -> str-len y
+end
+(g rx, g ry)
+"#;
+    assert_eq!(format!("{}", eval(pos1b)), "(42, 5)");
+
+    // Positive control 1c: nominal record pattern discriminated against a structural
+    // `Ty::Record` with identical field names (`{ tag, val }`) via field subpattern
+    // (`tag = 1` vs `tag :: String`) in an intersection or-pattern.
+    let pos1c = r#"
+record R-Int = { tag :: Int, val :: Int }
+s-str = mod do
+    @pub { tag, val }
+    tag = "a"
+    val = "hello"
+end
+
+h :: (R-Int -> Int) & ({ tag :: String, val :: String } -> Int)
+h = r -> match r do
+    | R-Int { tag = 1, val = x } -> x + 1
+    | do val end -> if is-int val do val else str-len val end
+end
+(h (R-Int { tag = 1, val = 41 }), h (R-Int { tag = 2, val = 7 }), h s-str)
+"#;
+    assert_eq!(format!("{}", eval(pos1c)), "(42, 7, 5)");
+
+    // Positive control 2: discriminated nominal record dispatch via singleton tag field.
+    let pos2 = r#"
+record R1 = { tag :: :r1, val :: Int }
+record R2 = { tag :: :r2, val :: String }
+
+f :: (R1 -> Int) & (R2 -> Int)
+f = r -> match r do
+    | R1 { tag = :r1, val = x } -> x + 1
+    | R2 { tag = :r2, val = _ } -> 0
+    | _ -> 0
+end
+(f (R1 { tag = :r1, val = 41 }), f (R2 { tag = :r2, val = "ok" }))
+"#;
+    assert_eq!(format!("{}", eval(pos2)), "(42, 0)");
+
+    // Negative control: undiscriminated nominal records `R1 { x }` vs `R2 { x }`
+    // have no runtime tag and MUST remain rejected statically.
+    let neg = r#"
+record R1 = { x :: Int }
+record R2 = { x :: String }
+
+f :: (R1 -> Int) & (R2 -> Int)
+f = r -> match r do
+    | R1 { x } -> x + 1
+    | R2 { x } -> str-len x
+end
+f (R2 { x = "boom" })
+"#;
+    let err_neg = compile_err(neg);
+    assert!(
+        err_neg.contains("Type mismatch")
+            || err_neg.contains("cannot unify")
+            || err_neg.contains("Cannot unify")
+            || err_neg.contains("R1")
+            || err_neg.contains("R2"),
+        "R5-B-H1 negative control must still reject undiscriminated nominal records, got: {err_neg}"
+    );
+}
+
+#[test]
+fn r5_a_m1_b_m1_with_unwinding_lockstep_else_if_and_if_let() {
+    let repro_else_if =
+        "if false do 0 else if 1 |> handle match do 1 -> true, _ -> false end with do | raise _ -> (_ -> false) end do 300 else 400 end";
+    assert!(
+        is_balanced_input(repro_else_if),
+        "else-if with-unwinding reproducer must balance cleanly"
+    );
+    assert_eq!(eval(repro_else_if), Data::Integer(300));
+    let f1 = format_source(repro_else_if).expect("format else-if with-unwinding");
+    let f2 = format_source(&f1).expect("reformat else-if with-unwinding");
+    assert_eq!(f1, f2, "else-if with-unwinding formatting must be idempotent");
+    assert_eq!(eval(&f1), Data::Integer(300));
+
+    // `if-let` wraps the binder in `Some`, while `when-match` matches the full pattern.
+    let repro_if_let =
+        "if-let x = 1 |> handle match do 1 -> Some 42, _ -> None end with do | raise _ -> (_ -> None) end do x else 0 end";
+    assert!(
+        is_balanced_input(repro_if_let),
+        "if-let with-unwinding reproducer must balance cleanly"
+    );
+    assert_eq!(eval(repro_if_let), Data::Integer(42));
+    let g1 = format_source(repro_if_let).expect("format if-let with-unwinding");
+    let g2 = format_source(&g1).expect("reformat if-let with-unwinding");
+    assert_eq!(g1, g2, "if-let with-unwinding formatting must be idempotent");
+    assert_eq!(eval(&g1), Data::Integer(42));
+
+    let repro_when_match =
+        "when-match Some x = 1 |> handle match do 1 -> Some 42, _ -> None end with do | raise _ -> (_ -> None) end do x else 0 end";
+    assert!(
+        is_balanced_input(repro_when_match),
+        "when-match with-unwinding reproducer must balance cleanly"
+    );
+    assert_eq!(eval(repro_when_match), Data::Integer(42));
+    let w1 = format_source(repro_when_match).expect("format when-match with-unwinding");
+    let w2 = format_source(&w1).expect("reformat when-match with-unwinding");
+    assert_eq!(w1, w2, "when-match with-unwinding formatting must be idempotent");
+    assert_eq!(eval(&w1), Data::Integer(42));
+
+    // Also verify chained `else if-let` with the same embedded `handle match ... with ...`.
+    let repro_else_if_let =
+        "if false do 0 else if-let x = 1 |> handle match do 1 -> Some 77, _ -> None end with do | raise _ -> (_ -> None) end do x else 0 end";
+    assert!(is_balanced_input(repro_else_if_let));
+    assert_eq!(eval(repro_else_if_let), Data::Integer(77));
+    let h1 = format_source(repro_else_if_let).expect("format else if-let with-unwinding");
+    let h2 = format_source(&h1).expect("reformat else if-let with-unwinding");
+    assert_eq!(h1, h2);
+    assert_eq!(eval(&h1), Data::Integer(77));
+}
+
+#[test]
+fn r5_a_l2_bind_or_pattern_linear_binder_join() {
+    // 60 alternatives each binding the same 40 variables in reversed/shifted order
+    // verifies O(K * B) binder joining and exact runtime binding values.
+    let b = 40usize;
+    let k = 60usize;
+    let vars: Vec<String> = (0..b).map(|i| format!("v{i}")).collect();
+    let tup_val: Vec<String> = (0..b).map(|i| i.to_string()).collect();
+    let mut alts = Vec::with_capacity(k);
+    for a in 0..k {
+        let mut pat_elems = vec![a.to_string()];
+        for i in 0..b {
+            pat_elems.push(vars[(i + a) % b].clone());
+        }
+        alts.push(format!("({})", pat_elems.join(", ")));
+    }
+    let src = format!(
+        "match (0, {val}) do\n    | {alts} -> v0 + v39\n    | _ -> -1\nend\n",
+        val = tup_val.join(", "),
+        alts = alts.join(" | "),
+    );
+    let t0 = Instant::now();
+    assert_eq!(eval(&src), Data::Integer(39));
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "R5-A-L2 60x40 binder join took too long: {:?}",
+        t0.elapsed()
+    );
+}

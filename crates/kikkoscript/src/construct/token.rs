@@ -786,7 +786,12 @@ impl DoEndElseTracker {
                 sets_prev_op = true;
             }
             "with" => {
-                if matches!(self.inner.last(), Some(InnerDoOwner::HandleBeforeWith)) {
+                if let Some(pos) = self
+                    .inner
+                    .iter()
+                    .rposition(|o| matches!(o, InnerDoOwner::HandleBeforeWith))
+                {
+                    self.inner.truncate(pos + 1);
                     *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
                         needs_expr: false,
                         has_expr: false,

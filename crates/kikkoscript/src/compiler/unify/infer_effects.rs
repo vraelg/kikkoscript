@@ -1124,7 +1124,9 @@ impl Unifier {
                             }
                             Err(err) => {
                                 self.rollback_trail(mark);
-                                if err.reason().contains("exceeded") {
+                                if err.reason().contains("exceeded")
+                                    || is_intrinsic_pattern_wellformedness_err(&err)
+                                {
                                     return Err(err);
                                 }
                                 if first_err.is_none() {
@@ -1223,7 +1225,9 @@ impl Unifier {
                     }
                     Err(err) => {
                         self.rollback_trail(mark);
-                        if err.reason().contains("exceeded") {
+                        if err.reason().contains("exceeded")
+                            || is_intrinsic_pattern_wellformedness_err(&err)
+                        {
                             return Err(err);
                         }
                         if !all_root_whole_binders
@@ -1291,16 +1295,26 @@ impl Unifier {
             }
         }
 
-        let first_bounds = matched_alt_bounds.remove(0);
-        for (sym, first_ty) in first_bounds {
-            let mut acc = first_ty;
-            for other_bounds in &matched_alt_bounds {
-                if let Some((_, other_ty)) = other_bounds.iter().find(|(s, _)| *s == sym) {
-                    acc = self.join_or_pattern_binder_ty(&acc, other_ty, span)?;
+        if matched_alt_bounds.len() == 1 {
+            out.extend(matched_alt_bounds.pop().unwrap());
+            return Ok(());
+        }
+        let mut alt_iter = matched_alt_bounds.into_iter();
+        let mut merged: Vec<(UniqueSymbol, Ty)> = alt_iter.next().unwrap();
+        let mut sym_to_slot: HashMap<UniqueSymbol, usize> = HashMap::new();
+        for (idx, (sym, _)) in merged.iter().enumerate() {
+            sym_to_slot.insert(*sym, idx);
+        }
+        for other_bounds in alt_iter {
+            for (sym, other_ty) in other_bounds {
+                if let Some(&slot) = sym_to_slot.get(&sym) {
+                    let joined =
+                        self.join_or_pattern_binder_ty(&merged[slot].1, &other_ty, span)?;
+                    merged[slot].1 = joined;
                 }
             }
-            out.push((sym, acc));
         }
+        out.extend(merged);
         Ok(())
     }
 
@@ -1569,6 +1583,19 @@ pub(super) fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
         Pattern::Or(alts) => alts.iter().any(|a| is_unconditional_wildcard(&a.item)),
         _ => false,
     }
+}
+
+fn is_intrinsic_pattern_wellformedness_err(err: &Syntax) -> bool {
+    let r = err.reason();
+    r.starts_with("Unknown field ")
+        || r.starts_with("Duplicate field ")
+        || (r.starts_with("Pattern ") && r.contains("is missing field(s) "))
+        || r.starts_with("Unknown constructor ")
+        || r.starts_with("Nullary constructor ")
+        || r.starts_with("Unknown record type")
+        || (r.starts_with("Variant constructor ") && r.contains("does not have named record fields"))
+        || r.starts_with("Cannot construct or pattern-match opaque type ")
+        || r.starts_with("Cannot construct, update, or destructure sealed opaque record ")
 }
 
 fn is_root_whole_binder(pat: &Pattern<UniqueSymbol>) -> bool {

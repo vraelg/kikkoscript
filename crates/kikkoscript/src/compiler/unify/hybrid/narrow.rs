@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    subtype::{PortableRepArg, RepWalkCtx, REP_WALK_MAX_DEPTH},
+    subtype::{PortableRepArg, RepWalkCtx, REP_WALK_BUDGET, REP_WALK_MAX_DEPTH},
     AtomicGuard, TypePred,
 };
 
@@ -1636,6 +1636,16 @@ impl Unifier {
         self.pat_can_match_ty_conservative_inner(pat, ty, 0, &mut ctx)
     }
 
+    fn pat_can_match_ty_conservative_metered(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        ty: &Ty,
+    ) -> (bool, usize) {
+        let mut ctx = RepWalkCtx::new();
+        let hit = self.pat_can_match_ty_conservative_inner(pat, ty, 0, &mut ctx);
+        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+    }
+
     fn pat_can_match_ty_conservative_inner(
         &self,
         pat: &Pattern<UniqueSymbol>,
@@ -1741,7 +1751,7 @@ impl Unifier {
                         && matches!(
                             self.arena.ty_vars.get(id.0),
                             None | Some(crate::compiler::unify::TyVarState::Unbound {
-                                kind: VarKind::Any | VarKind::DeepMergeClosed,
+                                kind: VarKind::Any | VarKind::Seq | VarKind::DeepMergeClosed,
                                 ..
                             })
                         )
@@ -2855,13 +2865,26 @@ impl Unifier {
         }
     }
 
-    fn ty_overlaps_untagged_record_pattern(
+    fn ty_overlaps_untagged_record_pattern_metered(
         &self,
         ty: &Ty,
         pat_fields: &[(String, Spanned<Pattern<UniqueSymbol>>)],
-    ) -> bool {
+    ) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
-        self.ty_overlaps_untagged_record_pattern_inner(ty, pat_fields, 0, &mut ctx)
+        let hit = self.ty_overlaps_untagged_record_pattern_inner(ty, pat_fields, 0, &mut ctx);
+        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+    }
+
+    fn ty_exact_lit_outcome_metered(&self, ty: &Ty, lit_ty: &Ty) -> (bool, usize) {
+        let mut ctx = RepWalkCtx::new();
+        let hit = self.ty_exact_lit_outcome_inner(ty, lit_ty, 0, &mut ctx).0;
+        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+    }
+
+    fn ty_pred_outcome_metered(&self, ty: &Ty, pred: TypePred) -> (bool, usize) {
+        let mut ctx = RepWalkCtx::new();
+        let hit = self.ty_pred_outcome_inner(ty, pred, 0, &mut ctx).0;
+        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
     }
 
     fn ty_overlaps_untagged_record_pattern_inner(
@@ -2875,17 +2898,51 @@ impl Unifier {
             return true;
         }
         match self.prune_ty(ty) {
-            Ty::Named(ref on, _) => match self.lookup_canonical_type_def(on) {
+            Ty::Named(ref on, ref args) => match self.lookup_canonical_type_def(on) {
                 Some(TypeDef::Record(orec)) => {
                     if orec.is_opaque && orec.sealed {
                         return true;
                     }
-                    pat_fields
-                        .iter()
-                        .all(|(k, _)| orec.fields.iter().any(|(ok, _)| ok == k))
+                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
+                        return true;
+                    };
+                    pat_fields.iter().all(|(k, sub_p)| {
+                        orec.fields.iter().find(|(ok, _)| ok == k).is_some_and(|(_, fte)| {
+                            self.portable_pat_can_match(&sub_p.item, fte, &rep_args, depth + 1, ctx)
+                        })
+                    })
                 }
                 Some(TypeDef::Adt(_)) => false,
-                Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
+                Some(
+                    TypeDef::Alias {
+                        qualified_name,
+                        target,
+                        ..
+                    }
+                    | TypeDef::Contract {
+                        qualified_name,
+                        base: target,
+                        ..
+                    },
+                ) => {
+                    if ctx.visited.contains(qualified_name) {
+                        return true;
+                    }
+                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
+                        return true;
+                    };
+                    ctx.visited.insert(qualified_name.clone());
+                    let res = self.portable_ty_overlaps_record_pattern_inner(
+                        target,
+                        &rep_args,
+                        pat_fields,
+                        depth + 1,
+                        ctx,
+                    );
+                    ctx.visited.remove(qualified_name);
+                    res
+                }
+                None => {
                     let base_name = crate::common::nominal_display_name(on);
                     !matches!(
                         base_name,
@@ -2895,7 +2952,12 @@ impl Unifier {
             },
             Ty::Record(row) => {
                 let (fields, tail) = self.flatten_field_row(&row);
-                tail.is_some() || pat_fields.iter().all(|(k, _)| fields.contains_key(k))
+                pat_fields.iter().all(|(k, sub_p)| match fields.get(k) {
+                    Some(fty) => {
+                        self.pat_can_match_ty_conservative_inner(&sub_p.item, fty, depth + 1, ctx)
+                    }
+                    None => tail.is_some(),
+                })
             }
             Ty::Union(ms) => ms.iter().any(|m| {
                 self.ty_overlaps_untagged_record_pattern_inner(m, pat_fields, depth + 1, ctx)
@@ -2930,7 +2992,14 @@ impl Unifier {
         }
         match te {
             PortableTypeExpr::Record { fields, open } => {
-                *open || pat_fields.iter().all(|(k, _)| fields.iter().any(|(ok, _)| ok == k))
+                pat_fields.iter().all(|(k, sub_p)| {
+                    match fields.iter().find(|(ok, _)| ok == k) {
+                        Some((_, fte)) => {
+                            self.portable_pat_can_match(&sub_p.item, fte, args, depth + 1, ctx)
+                        }
+                        None => *open,
+                    }
+                })
             }
             PortableTypeExpr::Named(name, nargs) => {
                 if matches!(
@@ -2962,9 +3031,19 @@ impl Unifier {
                         if orec.is_opaque && orec.sealed {
                             return true;
                         }
-                        pat_fields
-                            .iter()
-                            .all(|(k, _)| orec.fields.iter().any(|(ok, _)| ok == k))
+                        let resolved =
+                            self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
+                        pat_fields.iter().all(|(k, sub_p)| {
+                            orec.fields.iter().find(|(ok, _)| ok == k).is_some_and(|(_, fte)| {
+                                self.portable_pat_can_match(
+                                    &sub_p.item,
+                                    fte,
+                                    &resolved,
+                                    depth + 1,
+                                    ctx,
+                                )
+                            })
+                        })
                     }
                     Some(TypeDef::Adt(_)) => false,
                     Some(
@@ -3055,28 +3134,41 @@ impl Unifier {
 
     /// Filters `remaining` union members to those structurally compatible with
     /// `pat`, returning `Ok(None)` only for wildcard/symbol/unclassified
-    /// patterns. Uses a single index mask across `Pattern::Or` alternatives
-    /// and meters every evaluated `(pat, member)` pair against
-    /// `MAX_UNIFY_STEPS`.
+    /// patterns. Maintains a compact `unmatched` index list across `Pattern::Or`
+    /// alternatives and meters every visited `(pat, member)` pair plus its
+    /// `RepWalkCtx` ticks against `MAX_UNIFY_STEPS`.
     pub(in crate::compiler::unify) fn filter_union_for_pattern(
         &mut self,
         remaining: &[Ty],
         pat: &Pattern<UniqueSymbol>,
         span: &Span,
     ) -> Result<Option<Vec<Ty>>, Syntax> {
+        if matches!(
+            unwrap_exhaust_pat_wrappers(pat),
+            Pattern::Wildcard | Pattern::Symbol(_)
+        ) {
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while filtering union pattern",
+                span,
+            )?;
+            return Ok(None);
+        }
         let mut matched = vec![false; remaining.len()];
-        let mut unmatched_count = remaining.len();
+        let mut unmatched: Vec<usize> = (0..remaining.len()).collect();
         let classified = self.filter_union_for_pattern_mask(
             remaining,
             pat,
             &mut matched,
-            &mut unmatched_count,
+            &mut unmatched,
             span,
         )?;
         if !classified {
             return Ok(None);
         }
-        let mut out = Vec::with_capacity(remaining.len().saturating_sub(unmatched_count));
+        let matched_count = remaining.len().saturating_sub(unmatched.len());
+        let mut out = Vec::with_capacity(matched_count);
         for (idx, m) in remaining.iter().enumerate() {
             if matched[idx] {
                 out.push(m.clone());
@@ -3090,7 +3182,7 @@ impl Unifier {
         remaining: &[Ty],
         pat: &Pattern<UniqueSymbol>,
         matched: &mut [bool],
-        unmatched_count: &mut usize,
+        unmatched: &mut Vec<usize>,
         span: &Span,
     ) -> Result<bool, Syntax> {
         const LIMIT_MSG: &str =
@@ -3105,21 +3197,25 @@ impl Unifier {
             Pattern::Record {
                 name: Some(cname), ..
             } if self.is_struct_variant_ctor(cname) => {
-                for (idx, m) in remaining.iter().enumerate() {
-                    if matched[idx] {
-                        continue;
-                    }
+                let mut write = 0usize;
+                for read in 0..unmatched.len() {
+                    let idx = unmatched[read];
+                    let (hits, ticks) =
+                        self.pat_can_match_ty_conservative_metered(pat, &remaining[idx]);
                     crate::compiler::unify::cost::charge_unify_steps(
                         &mut self.limits.unify_steps,
-                        1,
+                        1usize.saturating_add(ticks),
                         LIMIT_MSG,
                         span,
                     )?;
-                    if self.pat_can_match_ty_conservative(pat, m) {
+                    if hits {
                         matched[idx] = true;
-                        *unmatched_count -= 1;
+                    } else {
+                        unmatched[write] = idx;
+                        write += 1;
                     }
                 }
+                unmatched.truncate(write);
                 Ok(true)
             }
             Pattern::Record {
@@ -3131,85 +3227,103 @@ impl Unifier {
                     .iter()
                     .map(|(k, p)| (k.as_str(), &p.item))
                     .collect();
-                for (idx, m) in remaining.iter().enumerate() {
-                    if matched[idx] {
-                        continue;
-                    }
-                    crate::compiler::unify::cost::charge_unify_steps(
-                        &mut self.limits.unify_steps,
-                        1,
-                        LIMIT_MSG,
-                        span,
-                    )?;
-                    let hits = match self.prune_ty(m) {
+                let mut write = 0usize;
+                for read in 0..unmatched.len() {
+                    let idx = unmatched[read];
+                    let m = &remaining[idx];
+                    let (hits, ticks) = match self.prune_ty(m) {
                         Ty::Named(ref n, _) => {
-                            self.pat_record_matches_named(pat_rec_name.as_deref(), n)
-                                || self.ty_overlaps_untagged_record_pattern(m, pat_fields)
+                            if self.pat_record_matches_named(pat_rec_name.as_deref(), n) {
+                                (true, 0)
+                            } else {
+                                self.ty_overlaps_untagged_record_pattern_metered(m, pat_fields)
+                            }
                         }
                         Ty::Record(row) => {
                             let (rec_fields, tail) = self.flatten_field_row(&row);
-                            req_fields.iter().all(|(k, p)| match rec_fields.get(*k) {
-                                Some(ft) => self.pat_can_match_ty_conservative(p, ft),
-                                None => tail.is_some(),
-                            })
+                            let mut total_ticks = 0usize;
+                            let mut all_ok = true;
+                            for &(k, p) in &req_fields {
+                                match rec_fields.get(k) {
+                                    Some(ft) => {
+                                        let (ok, t) =
+                                            self.pat_can_match_ty_conservative_metered(p, ft);
+                                        total_ticks = total_ticks.saturating_add(t);
+                                        if !ok {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        if tail.is_none() {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            (all_ok, total_ticks)
                         }
                         Ty::Union(_)
                         | Ty::Intersection(_)
                         | Ty::Neg(_)
                         | Ty::Var(_)
-                        | Ty::Skolem(_, _) => self.ty_overlaps_untagged_record_pattern(m, pat_fields),
-                        _ => false,
+                        | Ty::Skolem(_, _) => {
+                            self.ty_overlaps_untagged_record_pattern_metered(m, pat_fields)
+                        }
+                        _ => (false, 0),
                     };
-                    if hits {
-                        matched[idx] = true;
-                        *unmatched_count -= 1;
-                    }
-                }
-                Ok(true)
-            }
-            Pattern::Tuple(_) | Pattern::Label(_, _) | Pattern::List { .. } => {
-                for (idx, m) in remaining.iter().enumerate() {
-                    if matched[idx] {
-                        continue;
-                    }
                     crate::compiler::unify::cost::charge_unify_steps(
                         &mut self.limits.unify_steps,
-                        1,
+                        1usize.saturating_add(ticks),
                         LIMIT_MSG,
                         span,
                     )?;
-                    if self.pat_can_match_ty_conservative(pat, m) {
+                    if hits {
                         matched[idx] = true;
-                        *unmatched_count -= 1;
+                    } else {
+                        unmatched[write] = idx;
+                        write += 1;
                     }
                 }
+                unmatched.truncate(write);
+                Ok(true)
+            }
+            Pattern::Tuple(_) | Pattern::Label(_, _) | Pattern::List { .. } => {
+                let mut write = 0usize;
+                for read in 0..unmatched.len() {
+                    let idx = unmatched[read];
+                    let (hits, ticks) =
+                        self.pat_can_match_ty_conservative_metered(pat, &remaining[idx]);
+                    crate::compiler::unify::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1usize.saturating_add(ticks),
+                        LIMIT_MSG,
+                        span,
+                    )?;
+                    if hits {
+                        matched[idx] = true;
+                    } else {
+                        unmatched[write] = idx;
+                        write += 1;
+                    }
+                }
+                unmatched.truncate(write);
                 Ok(true)
             }
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.filter_union_for_pattern_mask(
-                    remaining,
-                    &inner.item,
-                    matched,
-                    unmatched_count,
-                    span,
-                )
+                self.filter_union_for_pattern_mask(remaining, &inner.item, matched, unmatched, span)
             }
             Pattern::Or(alts) => {
                 for alt in alts {
-                    if !remaining.is_empty() && *unmatched_count == 0 {
-                        crate::compiler::unify::cost::charge_unify_steps(
-                            &mut self.limits.unify_steps,
-                            1,
-                            LIMIT_MSG,
-                            span,
-                        )?;
-                        continue;
+                    if !remaining.is_empty() && unmatched.is_empty() {
+                        break;
                     }
                     if !self.filter_union_for_pattern_mask(
                         remaining,
                         &alt.item,
                         matched,
-                        unmatched_count,
+                        unmatched,
                         span,
                     )? {
                         return Ok(false);
@@ -3219,38 +3333,44 @@ impl Unifier {
             }
             other => {
                 if let Some(ex) = pattern_exact_ty(other) {
-                    for (idx, m) in remaining.iter().enumerate() {
-                        if matched[idx] {
-                            continue;
-                        }
+                    let mut write = 0usize;
+                    for read in 0..unmatched.len() {
+                        let idx = unmatched[read];
+                        let (hits, ticks) = self.ty_exact_lit_outcome_metered(&remaining[idx], &ex);
                         crate::compiler::unify::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
-                            1,
+                            1usize.saturating_add(ticks),
                             LIMIT_MSG,
                             span,
                         )?;
-                        if self.ty_exact_lit_outcome(m, &ex).0 {
+                        if hits {
                             matched[idx] = true;
-                            *unmatched_count -= 1;
+                        } else {
+                            unmatched[write] = idx;
+                            write += 1;
                         }
                     }
+                    unmatched.truncate(write);
                     Ok(true)
                 } else if let Some(pred) = pattern_type_pred(other) {
-                    for (idx, m) in remaining.iter().enumerate() {
-                        if matched[idx] {
-                            continue;
-                        }
+                    let mut write = 0usize;
+                    for read in 0..unmatched.len() {
+                        let idx = unmatched[read];
+                        let (hits, ticks) = self.ty_pred_outcome_metered(&remaining[idx], pred);
                         crate::compiler::unify::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
-                            1,
+                            1usize.saturating_add(ticks),
                             LIMIT_MSG,
                             span,
                         )?;
-                        if self.ty_pred_outcome(m, pred).0 {
+                        if hits {
                             matched[idx] = true;
-                            *unmatched_count -= 1;
+                        } else {
+                            unmatched[write] = idx;
+                            write += 1;
                         }
                     }
+                    unmatched.truncate(write);
                     Ok(true)
                 } else {
                     Ok(false)
@@ -3381,8 +3501,7 @@ impl Unifier {
             Pattern::Or(alts) => {
                 let pruned = self.prune_ty(ty);
                 if let Ty::Union(mut members) = pruned {
-                    let mut done = vec![false; members.len()];
-                    let mut remaining_unpruned = 0usize;
+                    let mut unpruned: Vec<usize> = Vec::new();
                     for (idx, m) in members.iter().enumerate() {
                         crate::compiler::unify::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
@@ -3391,36 +3510,34 @@ impl Unifier {
                             span,
                         )?;
                         if ty_has_direct_var(m) {
-                            remaining_unpruned += 1;
-                        } else {
-                            done[idx] = true;
+                            unpruned.push(idx);
                         }
                     }
                     let mut mutated = false;
                     for alt in alts {
-                        if remaining_unpruned == 0 {
+                        if unpruned.is_empty() {
                             break;
                         }
-                        for (idx, member) in members.iter_mut().enumerate() {
-                            if done[idx] {
-                                continue;
-                            }
+                        let mut write = 0usize;
+                        for read in 0..unpruned.len() {
+                            let idx = unpruned[read];
                             crate::compiler::unify::cost::charge_unify_steps(
                                 &mut self.limits.unify_steps,
                                 1,
                                 LIMIT_MSG,
                                 span,
                             )?;
-                            let next = self.prune_ty_for_pattern(member, &alt.item, span)?;
-                            if next != *member {
-                                *member = next;
+                            let next = self.prune_ty_for_pattern(&members[idx], &alt.item, span)?;
+                            if next != members[idx] {
+                                members[idx] = next;
                                 mutated = true;
                             }
-                            if !ty_has_direct_var(member) {
-                                done[idx] = true;
-                                remaining_unpruned -= 1;
+                            if ty_has_direct_var(&members[idx]) {
+                                unpruned[write] = idx;
+                                write += 1;
                             }
                         }
+                        unpruned.truncate(write);
                     }
                     if mutated {
                         Ok(Ty::union(members))

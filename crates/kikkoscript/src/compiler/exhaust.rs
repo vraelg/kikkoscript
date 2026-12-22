@@ -14,7 +14,7 @@ use crate::{
     common::{
         Lit,
         Span,
-        FieldRow, SingletonTy, Ty,
+        FieldRow, SingletonTy, Ty, TyVarId,
     },
     compat::*,
     compiler::syntax::{Note, Syntax},
@@ -110,9 +110,14 @@ enum Ctor {
     /// `nominal` preserves the canonical qualified name of nominal `record`
     /// patterns (`A { x }`) so distinct nominal records in a union never erase
     /// to the same structural constructor; `None` denotes unqualified `{ x }`.
+    /// `extra_keys` records pattern keys absent from an open structural record's
+    /// statically known fields, expanded as `(present :: Bool, value :: unknown)`
+    /// column pairs so optional tail keys remain refutable while preserving
+    /// redundancy checks.
     Record {
         nominal: Option<String>,
         keys: Vec<String>,
+        extra_keys: Vec<String>,
     },
     /// Nominal label or declared ADT constructor (payload arity = 1, or 0 for
     /// unit-payload nullary display formatting).
@@ -134,7 +139,9 @@ impl Ctor {
             Ctor::Tuple(n) => *n,
             Ctor::ListCons => 2,
             Ctor::ListAny => 1,
-            Ctor::Record { keys, .. } => keys.len(),
+            Ctor::Record {
+                keys, extra_keys, ..
+            } => keys.len() + extra_keys.len() * 2,
             Ctor::Label(_) => 1,
         }
     }
@@ -457,6 +464,7 @@ fn lower_pattern<L: ExhaustLookup>(pat: &Pattern<UniqueSymbol>, lookup: &L) -> P
                         ctor: Ctor::Record {
                             nominal: None,
                             keys,
+                            extra_keys: Vec::new(),
                         },
                         args,
                     };
@@ -473,6 +481,7 @@ fn lower_pattern<L: ExhaustLookup>(pat: &Pattern<UniqueSymbol>, lookup: &L) -> P
                     ctor: Ctor::Record {
                         nominal: Some(qname),
                         keys,
+                        extra_keys: Vec::new(),
                     },
                     args,
                 };
@@ -481,6 +490,7 @@ fn lower_pattern<L: ExhaustLookup>(pat: &Pattern<UniqueSymbol>, lookup: &L) -> P
                 ctor: Ctor::Record {
                     nominal: None,
                     keys,
+                    extra_keys: Vec::new(),
                 },
                 args,
             }
@@ -531,30 +541,46 @@ where
             (Ctor::ListCons, vec![(**elem).clone(), ty.clone()]),
         ]),
         Ty::Record(row) => {
-            let (row_fields, _) = row.flatten();
+            let (row_fields, tail) = row.flatten();
             let mut key_set: BTreeSet<String> = BTreeSet::new();
+            let mut extra_set: BTreeSet<String> = BTreeSet::new();
             for pat in col_pats {
                 visit_head_pats(pat, &mut |p| {
                     if let Pat::Ctor {
-                        ctor: Ctor::Record { nominal: None, keys },
+                        ctor:
+                            Ctor::Record {
+                                nominal: None,
+                                keys,
+                                ..
+                            },
                         ..
                     } = p
                     {
                         for k in keys {
-                            key_set.insert(k.clone());
+                            if row_fields.contains_key(k) {
+                                key_set.insert(k.clone());
+                            } else if tail.is_some() {
+                                extra_set.insert(k.clone());
+                            }
                         }
                     }
                 });
             }
             let keys: Vec<String> = key_set.into_iter().collect();
-            let field_tys: Vec<Ty> = keys
-                .iter()
-                .map(|k| row_fields.get(k).cloned().unwrap_or(Ty::Unit))
-                .collect();
+            let extra_keys: Vec<String> = extra_set.into_iter().collect();
+            let mut field_tys: Vec<Ty> = Vec::with_capacity(keys.len() + extra_keys.len() * 2);
+            for k in &keys {
+                field_tys.push(row_fields.get(k).cloned().unwrap_or(Ty::Unit));
+            }
+            for _ in &extra_keys {
+                field_tys.push(Ty::Bool);
+                field_tys.push(Ty::Var(TyVarId(usize::MAX)));
+            }
             Some(vec![(
                 Ctor::Record {
                     nominal: None,
                     keys,
+                    extra_keys,
                 },
                 field_tys,
             )])
@@ -586,13 +612,15 @@ where
                 for pat in col_pats {
                     visit_head_pats(pat, &mut |p| {
                         if let Pat::Ctor {
-                            ctor: Ctor::Record { nominal, keys },
+                            ctor: Ctor::Record { nominal, keys, .. },
                             ..
                         } = p
                         {
                             if nominal.is_none() || nominal.as_deref() == Some(name.as_str()) {
                                 for k in keys {
-                                    key_set.insert(k.clone());
+                                    if row_fields.contains_key(k) {
+                                        key_set.insert(k.clone());
+                                    }
                                 }
                             }
                         }
@@ -607,6 +635,7 @@ where
                     Ctor::Record {
                         nominal: Some(name.clone()),
                         keys,
+                        extra_keys: Vec::new(),
                     },
                     field_tys,
                 )])
@@ -651,20 +680,41 @@ where
     match (ctor, ty) {
         (Ctor::Tuple(_), Ty::Tuple(elems)) => elems.clone(),
         (Ctor::ListCons, Ty::List(elem)) => vec![(**elem).clone(), ty.clone()],
-        (Ctor::Record { keys, .. }, Ty::Record(row)) => {
+        (
+            Ctor::Record {
+                keys, extra_keys, ..
+            },
+            Ty::Record(row),
+        ) => {
             let (fields, _) = row.flatten();
-            keys.iter()
-                .map(|k| fields.get(k).cloned().unwrap_or(Ty::Unit))
-                .collect()
-        }
-        (Ctor::Record { keys, .. }, Ty::Named(name, args)) => {
-            if let Some(ExhaustTypeInfo::Record(fields)) = resolve_adt_ctors(name, args) {
-                return keys
-                    .iter()
-                    .map(|k| fields.get(k).cloned().unwrap_or(Ty::Unit))
-                    .collect();
+            let mut out = Vec::with_capacity(keys.len() + extra_keys.len() * 2);
+            for k in keys {
+                out.push(fields.get(k).cloned().unwrap_or(Ty::Unit));
             }
-            vec![Ty::Unit; keys.len()]
+            for _ in extra_keys {
+                out.push(Ty::Bool);
+                out.push(Ty::Var(TyVarId(usize::MAX)));
+            }
+            out
+        }
+        (
+            Ctor::Record {
+                keys, extra_keys, ..
+            },
+            Ty::Named(name, args),
+        ) => {
+            if let Some(ExhaustTypeInfo::Record(fields)) = resolve_adt_ctors(name, args) {
+                let mut out = Vec::with_capacity(keys.len() + extra_keys.len() * 2);
+                for k in keys {
+                    out.push(fields.get(k).cloned().unwrap_or(Ty::Unit));
+                }
+                for _ in extra_keys {
+                    out.push(Ty::Bool);
+                    out.push(Ty::Var(TyVarId(usize::MAX)));
+                }
+                return out;
+            }
+            vec![Ty::Unit; keys.len() + extra_keys.len() * 2]
         }
         (Ctor::Label(tag), Ty::Variant(row)) => {
             let (fields, _) = row.flatten();
@@ -682,19 +732,28 @@ where
     }
 }
 
-/// Aligns a record pattern against the canonical `target_nominal` and `target_keys` of the column.
+/// Aligns a record pattern against the canonical `target_nominal`,
+/// `target_keys`, and open-row `target_extra_keys` of the column.
+///
+/// Returns `None` whenever the pattern requires a key absent from both
+/// `target_keys` and `target_extra_keys` (such as an extra field on a closed
+/// structural or nominal record), ensuring incompatible record patterns can
+/// never falsely cover the column.
 fn expand_record_args(
     pat: &Pat,
     target_nominal: Option<&str>,
     target_keys: &[String],
+    target_extra_keys: &[String],
 ) -> Option<Vec<Pat>> {
+    let total_cols = target_keys.len() + target_extra_keys.len() * 2;
     match pat {
-        Pat::Wildcard => Some(vec![Pat::Wildcard; target_keys.len()]),
+        Pat::Wildcard => Some(vec![Pat::Wildcard; total_cols]),
         Pat::Ctor {
             ctor:
                 Ctor::Record {
                     nominal: pat_nominal,
                     keys: pat_keys,
+                    ..
                 },
             args,
         } => {
@@ -703,11 +762,29 @@ fn expand_record_args(
                     return None;
                 }
             }
-            let mut out = Vec::with_capacity(target_keys.len());
+            if pat_keys
+                .iter()
+                .any(|k| !target_keys.contains(k) && !target_extra_keys.contains(k))
+            {
+                return None;
+            }
+            let mut out = Vec::with_capacity(total_cols);
             for key in target_keys {
                 if let Some(pos) = pat_keys.iter().position(|k| k == key) {
                     out.push(args[pos].clone());
                 } else {
+                    out.push(Pat::Wildcard);
+                }
+            }
+            for key in target_extra_keys {
+                if let Some(pos) = pat_keys.iter().position(|k| k == key) {
+                    out.push(Pat::Ctor {
+                        ctor: Ctor::Bool(true),
+                        args: Vec::new(),
+                    });
+                    out.push(args[pos].clone());
+                } else {
+                    out.push(Pat::Wildcard);
                     out.push(Pat::Wildcard);
                 }
             }
@@ -753,9 +830,12 @@ fn specialize_head_into(
     if let Ctor::Record {
         nominal,
         keys: target_keys,
+        extra_keys: target_extra_keys,
     } = ctor
     {
-        if let Some(mut expanded) = expand_record_args(head, nominal.as_deref(), target_keys) {
+        if let Some(mut expanded) =
+            expand_record_args(head, nominal.as_deref(), target_keys, target_extra_keys)
+        {
             expanded.extend_from_slice(tail);
             out.push(expanded);
         }
@@ -785,9 +865,11 @@ fn specialize_row(row: &[Pat], ctor: &Ctor) -> Option<Vec<Pat>> {
     if let Ctor::Record {
         nominal,
         keys: target_keys,
+        extra_keys: target_extra_keys,
     } = ctor
     {
-        let mut expanded = expand_record_args(head, nominal.as_deref(), target_keys)?;
+        let mut expanded =
+            expand_record_args(head, nominal.as_deref(), target_keys, target_extra_keys)?;
         expanded.extend_from_slice(tail);
         return Some(expanded);
     }
@@ -899,6 +981,7 @@ where
         Ctor::Record {
             nominal,
             keys: pat_keys,
+            ..
         } => match member {
             Ty::Record(row) => {
                 if nominal.is_some() {
@@ -1333,7 +1416,11 @@ where
             Ctor::ListNil => "[]".to_string(),
             Ctor::ListCons => format_list_witness(pat, ty, resolve_adt_ctors),
             Ctor::ListAny => "[.._]".to_string(),
-            Ctor::Record { nominal, keys } => {
+            Ctor::Record {
+                nominal,
+                keys,
+                extra_keys,
+            } => {
                 let (nominal_prefix, row_fields) = match ty {
                     Ty::Record(row) => (
                         nominal.as_deref().map(crate::common::nominal_display_name),
@@ -1361,6 +1448,22 @@ where
                     }
                     let fty = row_fields.get(k).unwrap_or(&Ty::Unit);
                     parts.push(format!("{} = {}", k, format_witness(a, fty, resolve_adt_ctors)));
+                }
+                for (idx, ek) in extra_keys.iter().enumerate() {
+                    let base = keys.len() + idx * 2;
+                    let present = args.get(base);
+                    let val = args.get(base + 1);
+                    if matches!(present, Some(Pat::Ctor { ctor: Ctor::Bool(true), .. })) {
+                        if let Some(v) = val {
+                            if !matches!(v, Pat::Wildcard) {
+                                parts.push(format!(
+                                    "{} = {}",
+                                    ek,
+                                    format_witness(v, &Ty::Unit, resolve_adt_ctors)
+                                ));
+                            }
+                        }
+                    }
                 }
                 let body = if parts.is_empty() {
                     "{}".to_string()

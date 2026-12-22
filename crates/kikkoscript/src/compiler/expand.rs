@@ -4467,7 +4467,11 @@ fn find_block_terminated_end(
                 match s.as_str() {
                     "handle" | "restart" => inner.push(MacroInnerOwner::HandleBeforeWith),
                     "with" => {
-                        if matches!(inner.last(), Some(MacroInnerOwner::HandleBeforeWith)) {
+                        if let Some(pos) = inner
+                            .iter()
+                            .rposition(|o| matches!(o, MacroInnerOwner::HandleBeforeWith))
+                        {
+                            inner.truncate(pos + 1);
                             *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
                                 min_expr_start: None,
                             };

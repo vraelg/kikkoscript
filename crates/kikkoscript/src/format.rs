@@ -869,7 +869,11 @@ fn update_do_owners_for_token(
             }
             match word.as_str() {
                 "with" => {
-                    if matches!(owners.last(), Some(FmtDoOwner::HandleBeforeWith)) {
+                    if let Some(pos) = owners
+                        .iter()
+                        .rposition(|o| matches!(o, FmtDoOwner::HandleBeforeWith))
+                    {
+                        owners.truncate(pos + 1);
                         *owners.last_mut().unwrap() = FmtDoOwner::ImmediateMatch;
                     }
                 }
