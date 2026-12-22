@@ -687,7 +687,7 @@ impl Unifier {
             Ty::Tuple(elems) => {
                 if let Some(elem) = elems.get(index) {
                     let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                    let cost = self.ty_tree_cost_capped(elem, rem.saturating_add(1));
+                    let cost = super::cost::ty_cost_capped(elem, rem.saturating_add(1));
                     if cost > rem {
                         TupleIndexAction::Single {
                             elem: Ty::Never,
@@ -718,12 +718,50 @@ impl Unifier {
                 let mut proj_members = Vec::with_capacity(members.len().min(cap));
                 let mut has_unresolved_var = false;
                 let mut budget_exceeded = false;
-                for m in members {
+                let mut stack: Vec<&Ty> = Vec::with_capacity(members.len().min(cap));
+                if members.len() > rem {
+                    total_cost = cap;
+                    budget_exceeded = true;
+                } else {
+                    for m in members.iter().rev() {
+                        stack.push(m);
+                    }
+                }
+                while let Some(m) = stack.pop() {
+                    if total_cost > rem {
+                        budget_exceeded = true;
+                        break;
+                    }
                     match self.prune_ty_ref(m) {
+                        Ty::Never => {
+                            total_cost = total_cost.saturating_add(1);
+                            if total_cost > rem {
+                                budget_exceeded = true;
+                                break;
+                            }
+                        }
+                        Ty::Union(nested) => {
+                            total_cost = total_cost.saturating_add(1);
+                            if total_cost > rem
+                                || total_cost
+                                    .saturating_add(stack.len())
+                                    .saturating_add(nested.len())
+                                    > rem
+                            {
+                                total_cost = cap;
+                                budget_exceeded = true;
+                                break;
+                            }
+                            for nm in nested.iter().rev() {
+                                stack.push(nm);
+                            }
+                        }
                         Ty::Tuple(elems) => {
                             if let Some(elem) = elems.get(index) {
-                                let c =
-                                    self.ty_tree_cost_capped(elem, cap.saturating_sub(total_cost));
+                                let c = super::cost::ty_cost_capped(
+                                    elem,
+                                    cap.saturating_sub(total_cost),
+                                );
                                 total_cost = total_cost.saturating_add(c);
                                 if total_cost > rem {
                                     budget_exceeded = true;
@@ -744,6 +782,11 @@ impl Unifier {
                             }
                         }
                         Ty::Var(id) => {
+                            total_cost = total_cost.saturating_add(1);
+                            if total_cost > rem {
+                                budget_exceeded = true;
+                                break;
+                            }
                             self.check_tuple_index_var_compatible(*id, index, span)?;
                             has_unresolved_var = true;
                         }

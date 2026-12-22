@@ -1654,7 +1654,7 @@ impl Unifier {
         self.pat_can_match_ty_conservative_inner(pat, ty, 0, &mut ctx)
     }
 
-    fn pat_can_match_ty_conservative_metered(
+    pub(in crate::compiler::unify) fn pat_can_match_ty_conservative_metered(
         &self,
         pat: &Pattern<UniqueSymbol>,
         ty: &Ty,
@@ -2532,11 +2532,23 @@ impl Unifier {
                                 }
                             }
                         }
-                        PortableRepArg::Portable(PortableTypeExpr::List(elem_te)) => {
+                        PortableRepArg::Portable(list_pe @ PortableTypeExpr::List(elem_te)) => {
                             if head_has_rec {
+                                if !Self::charge_portable_rep_nodes(elem_te, ctx) {
+                                    return Err(Syntax::error(
+                                        "Match overlap check exceeded complexity limit",
+                                        span,
+                                    ));
+                                }
                                 elem_cands.push(PortableRepArg::Portable((**elem_te).clone()));
                             }
                             if rest_has_rec {
+                                if !Self::charge_portable_rep_nodes(list_pe, ctx) {
+                                    return Err(Syntax::error(
+                                        "Match overlap check exceeded complexity limit",
+                                        span,
+                                    ));
+                                }
                                 list_cands.push(m.clone());
                             }
                         }
@@ -2950,6 +2962,12 @@ impl Unifier {
                                 if let Some((_, fte)) =
                                     rec_fields.iter().find(|(k, _)| k == fname)
                                 {
+                                    if !Self::charge_portable_rep_nodes(fte, ctx) {
+                                        return Err(Syntax::error(
+                                            "Match overlap check exceeded complexity limit",
+                                            span,
+                                        ));
+                                    }
                                     field_cands.push(PortableRepArg::Portable(fte.clone()));
                                 }
                             }
@@ -3683,7 +3701,10 @@ impl Unifier {
                         return Ok(None);
                     }
                     let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                    let cost = self.ty_tree_cost_capped(ty, rem.saturating_add(1));
+                    let cost = crate::compiler::unify::cost::ty_cost_capped(
+                        self.prune_ty_ref(ty),
+                        rem.saturating_add(1),
+                    );
                     crate::compiler::unify::cost::charge_unify_steps(
                         &mut self.limits.unify_steps,
                         cost,
@@ -3751,10 +3772,11 @@ impl Unifier {
                                             {
                                                 let rem = MAX_UNIFY_STEPS
                                                     .saturating_sub(self.limits.unify_steps);
-                                                let cost = self.ty_tree_cost_capped(
-                                                    cur_member,
-                                                    rem.saturating_add(1),
-                                                );
+                                                let cost =
+                                                    crate::compiler::unify::cost::ty_cost_capped(
+                                                        self.prune_ty_ref(cur_member),
+                                                        rem.saturating_add(1),
+                                                    );
                                                 crate::compiler::unify::cost::charge_unify_steps(
                                                     &mut self.limits.unify_steps,
                                                     cost,
@@ -3825,10 +3847,11 @@ impl Unifier {
                                         {
                                             let rem = MAX_UNIFY_STEPS
                                                 .saturating_sub(self.limits.unify_steps);
-                                            let cost = self.ty_tree_cost_capped(
-                                                cur_ref,
-                                                rem.saturating_add(1),
-                                            );
+                                            let cost =
+                                                crate::compiler::unify::cost::ty_cost_capped(
+                                                    self.prune_ty_ref(cur_ref),
+                                                    rem.saturating_add(1),
+                                                );
                                             crate::compiler::unify::cost::charge_unify_steps(
                                                 &mut self.limits.unify_steps,
                                                 cost,
@@ -4896,8 +4919,54 @@ impl Unifier {
             if let Some(pat_dom) =
                 self.pattern_domain_against(&arm.pattern.item, rem_for_pat.as_ref())
             {
-                let rem_for_pat = rem_for_pat.into_owned();
-                let matched = Ty::intersection(vec![rem_for_pat.clone(), pat_dom.clone()]);
+                if matches!(pat_dom, Ty::Never) {
+                    if st.in_inter {
+                        return Ok(None);
+                    }
+                    let kind = if matches!(&arm.pattern.item, Pattern::Tuple(_)) {
+                        "Tuple pattern"
+                    } else {
+                        "Pattern"
+                    };
+                    return Err(Syntax::error(
+                        &format!(
+                            "{} `{}` cannot match any remaining value of type `{}`",
+                            kind,
+                            pat_dom,
+                            self.resolve_ty(&st.remaining)
+                        ),
+                        &arm.pattern.span,
+                    ));
+                }
+                let step_rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let extra_cost = if arm.guard.is_none() {
+                    // Unguarded arms materialize `rem_for_pat` for both
+                    // `Ty::intersection` and `SetArmPost::Tuple` (`Ty::subtract`);
+                    // charge the extra clone on top of the entry/prune charge.
+                    crate::compiler::unify::cost::ty_cost_capped(
+                        rem_for_pat.as_ref(),
+                        step_rem.saturating_add(1),
+                    )
+                } else {
+                    crate::compiler::unify::cost::ty_cost_capped(
+                        &pat_dom,
+                        step_rem.saturating_add(1),
+                    )
+                };
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    extra_cost,
+                    "Type inference exceeded unification complexity limit while narrowing match pattern",
+                    &arm.pattern.span,
+                )?;
+                let (matched, post_rem) = if arm.guard.is_none() {
+                    let rem_owned = rem_for_pat.into_owned();
+                    let matched = Ty::intersection(vec![rem_owned.clone(), pat_dom.clone()]);
+                    (matched, Some(rem_owned))
+                } else {
+                    let matched = Ty::intersection(vec![rem_for_pat.into_owned(), pat_dom.clone()]);
+                    (matched, None)
+                };
                 if matches!(matched, Ty::Never) {
                     if st.in_inter {
                         return Ok(None);
@@ -4930,10 +4999,9 @@ impl Unifier {
                     arm.guard.as_ref(),
                     eff,
                 )?;
-                let post = if arm.guard.is_none() {
-                    SetArmPost::Tuple(rem_for_pat, pat_dom)
-                } else {
-                    SetArmPost::None
+                let post = match post_rem {
+                    Some(rem_owned) => SetArmPost::Tuple(rem_owned, pat_dom),
+                    None => SetArmPost::None,
                 };
                 return Ok(Some(Box::new(SetArmExec { scope, post })));
             }
@@ -5478,7 +5546,7 @@ impl Unifier {
                 Some(ty.clone())
             }
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.pattern_domain_against_inner(&inner.item, pruned, depth + 1, budget)
+                self.pattern_domain_against_inner(&inner.item, ty, depth + 1, budget)
             }
             Pattern::Or(alts) => {
                 if alts
@@ -5487,7 +5555,7 @@ impl Unifier {
                 {
                     return self.pattern_domain_against_inner(
                         &Pattern::Wildcard,
-                        pruned,
+                        ty,
                         depth + 1,
                         budget,
                     );
@@ -5544,6 +5612,14 @@ impl Unifier {
             },
             other => {
                 let ex = pattern_exact_ty(other)?;
+                let extra_cost = crate::common::ty_node_count_capped(
+                    &ex,
+                    (*budget).saturating_add(2),
+                )
+                .saturating_sub(1);
+                if extra_cost > 0 {
+                    crate::compiler::unify::cost::debit_budget(budget, extra_cost).ok()?;
+                }
                 if !ty_has_direct_var(pruned) && !self.ty_contains_named_or_var(pruned) {
                     Some(ex)
                 } else if self.ty_exact_lit_outcome(pruned, &ex).0 {

@@ -5026,3 +5026,444 @@ type Big = (T4, T4)
         "R12-A-L1 huge generic ADT argument must fail closed via rep_args_from_tys, got: {err_l1_fail}"
     );
 }
+
+#[test]
+fn r13_h1_h2_h3_h4_m1_silent_mismatch_metered_resolve_lit_case5_and_nested_union_tuple_idx() {
+    let ints_48 = vec!["Int"; 48].join(", ");
+    let big_chain_18k = format!(
+        "type T0 = ({ints_48})\n\
+         type T1 = (T0, T0, T0, T0)\n\
+         type T2 = (T1, T1, T1, T1)\n\
+         type T3 = (T2, T2, T2, T2)\n\
+         type Big18k = (T3, T3, T3, T3)\n"
+    );
+
+    // 1a. R13-A-H1: `{ a :: Big18k } | :ok` against `{ b0 :: Int } | ... | { b500 :: Int }`
+    //     exercises symmetric `m_cost * ann_len` metering in `bind_or_pattern`, and
+    //     direct `{ a :: Big18k } <: ({ b0 :: Int } | ... | { b500 :: Int } | { a :: Big18k })`
+    //     exercises silenced record mismatch formatting in `check_subtype_record_record`.
+    let rec_union_500 = (0..=500usize)
+        .map(|i| format!("{{ b{i} :: Int }}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r13_h1a = format!(
+        "{big_chain_18k}\
+         f1a :: ({{ a :: Big18k }} | :ok) -> Int\n\
+         f1a = v -> match v do\n\
+             | (_ :: ({rec_union_500})) | _ -> 0\n\
+         end\n\
+         f1a :ok\n"
+    );
+    let t1a = Instant::now();
+    let err_h1a = compile_err(&src_r13_h1a);
+    assert!(
+        t1a.elapsed().as_secs() < 5,
+        "R13-A-H1 record-union vector took too long: {:?}",
+        t1a.elapsed()
+    );
+    assert!(
+        err_h1a.contains("unification complexity limit"),
+        "R13-A-H1 record-union vector must fail closed on MAX_UNIFY_STEPS, got: {err_h1a}"
+    );
+
+    let src_r13_h1a_rec_silent = format!(
+        "{big_chain_18k}\
+         accept-rec :: {{ a :: T3 }} -> ({rec_union_500} | {{ a :: T3 }})\n\
+         accept-rec = r -> r\n\
+         42\n"
+    );
+    let t1as = Instant::now();
+    let bc_h1as = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r13_h1a_rec_silent,
+            Path::new("r13_h1a_rec_silent.kk"),
+        ))
+        .expect("R13-A-H1 silenced record-record union check must compile cleanly");
+    assert!(
+        t1as.elapsed().as_secs() < 5,
+        "R13-A-H1 silenced record-record union check took too long: {:?}",
+        t1as.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h1as)
+            .expect("evaluate R13-A-H1 silenced record-record union"),
+        Data::Integer(42)
+    );
+
+    // 1b. R13-A-H1: `(a14, 0)` against `not (not 0, Int) | not (not 1, Int) | ...`
+    //     meters `resolve_ty_bounded` inside `check_subtype_right_neg` against `MAX_UNIFY_STEPS`.
+    let mut dag14 = String::from("id = x -> x\na0 = id (1, 1)\n");
+    for lvl in 1..=14usize {
+        dag14.push_str(&format!("a{lvl} = id (a{}, a{})\n", lvl - 1, lvl - 1));
+    }
+    let neg_union_200 = (0..200usize)
+        .map(|i| format!("not (not {i}, Int)"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r13_h1b = format!(
+        "{dag14}\
+         check-neg :: ({neg_union_200}) -> Int\n\
+         check-neg = _ -> 0\n\
+         check-neg (a14, 0)\n"
+    );
+    let t1b = Instant::now();
+    let err_h1b = compile_err(&src_r13_h1b);
+    assert!(
+        t1b.elapsed().as_secs() < 5,
+        "R13-A-H1 right-neg resolve_ty metering vector took too long: {:?}",
+        t1b.elapsed()
+    );
+    assert!(
+        err_h1b.contains("unification complexity limit"),
+        "R13-A-H1 right-neg vector must fail closed on MAX_UNIFY_STEPS, got: {err_h1b}"
+    );
+
+    // 1c. R13-B-H1: `a16 | :ok` against `| :ok | ((_, _) :: (not Bool, not Bool)) | ...`
+    //     meters structural/mixed typed or-pattern `members_cost` + symmetric
+    //     `narrowed_cost * ann_len` via `ty_tree_cost_capped`.
+    let mut dag16 = dag14.clone();
+    dag16.push_str("a15 = id (a14, a14)\na16 = id (a15, a15)\n");
+    let typed_pair_alts = vec!["((_, _) :: (not Bool, not Bool))"; 16].join(" | ");
+    let src_r13_h1c = format!(
+        "{dag16}\
+         r16 = if true do Ok a16 else Err :ok end\n\
+         match r16 do\n\
+             | Ok v | Err v -> match v do\n\
+                 | :ok | {typed_pair_alts} -> 0\n\
+             end\n\
+         end\n"
+    );
+    let t1c = Instant::now();
+    let err_h1c = compile_err(&src_r13_h1c);
+    assert!(
+        t1c.elapsed().as_secs() < 5,
+        "R13-B-H1 structural/mixed typed or-pattern vector took too long: {:?}",
+        t1c.elapsed()
+    );
+    assert!(
+        err_h1c.contains("unification complexity limit"),
+        "R13-B-H1 structural/mixed vector must fail closed on MAX_UNIFY_STEPS, got: {err_h1c}"
+    );
+
+    // 2. R13-A-H2 / R13-B-H2: 15-level DAG `a15` in
+    //    `match (0, a15, 1) do | (0, x, _) | (1, _, x) | ... (3,000x) -> 0 | _ -> 1 end`
+    //    completes rapidly via silenced `join_or_pattern_binder_ty` / `join_effect_types`
+    //    and union-membership fast path.
+    let mut dag15 = dag14;
+    dag15.push_str("a15 = id (a14, a14)\n");
+    let join_alts_3000 = (0..3_000usize)
+        .map(|i| {
+            if i % 2 == 0 {
+                "(0, x, _)"
+            } else {
+                "(1, _, x)"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r13_h2 = format!(
+        "{dag15}\
+         match (0, a15, 1) do\n\
+             | {join_alts_3000} -> 0\n\
+             | _ -> 1\n\
+         end\n"
+    );
+    let t2 = Instant::now();
+    let res_h2 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_r13_h2, Path::new("r13_h2_join_dag.kk")));
+    assert!(
+        t2.elapsed().as_secs() < 5,
+        "R13-A-H2/R13-B-H2 3000-alt DAG join took too long: {:?}",
+        t2.elapsed()
+    );
+    match res_h2 {
+        Ok(bc) => {
+            assert_eq!(
+                Host::sandbox(5_000_000)
+                    .run_bytecode(bc)
+                    .expect("evaluate R13-A-H2 DAG join"),
+                Data::Integer(0)
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit") || msg.contains("complexity limit"),
+                "R13-A-H2/R13-B-H2 must succeed or fail closed on budget, got: {msg}"
+            );
+        }
+    }
+
+    // 3. R13-A-H3: `f :: (not Big18k) -> Int` with 10,000 flat `| 1 | 1 | ... -> 0 | _ -> 1`
+    //    avoids eager `resolve_ty(expected)` in `bind_pattern` `Pattern::Lit`, and a
+    //    `not Big9k` positive control compiles and evaluates end-to-end.
+    let ones_10k = vec!["1"; 10_000].join(" | ");
+    let src_r13_h3a = format!(
+        "{big_chain_18k}\
+         f3 :: (not Big18k) -> Int\n\
+         f3 = v -> match v do\n\
+             | {ones_10k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (f3 1, f3 2)\n"
+    );
+    let t3a = Instant::now();
+    let res_h3a = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_r13_h3a, Path::new("r13_h3a_lit_neg.kk")));
+    assert!(
+        t3a.elapsed().as_secs() < 5,
+        "R13-A-H3 10k flat literal vs not Big18k took too long: {:?}",
+        t3a.elapsed()
+    );
+    match res_h3a {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R13-A-H3")
+                ),
+                "(0, 1)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("complexity limit"),
+                "R13-A-H3 must succeed or fail closed on complexity limit, got: {msg}"
+            );
+        }
+    }
+
+    let big_chain_9k = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0, T0, T0)
+type T2 = (T1, T1, T1, T1)
+type T3 = (T2, T2, T2, T2)
+type T4 = (T3, T3, T3, T3)
+type Big9k = (T4, T4)
+";
+    let src_r13_h3a_pos = format!(
+        "{big_chain_9k}\
+         f3p :: (not Big9k) -> Int\n\
+         f3p = v -> match v do\n\
+             | {ones_10k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (f3p 1, f3p 2)\n"
+    );
+    let t3ap = Instant::now();
+    let bc_h3ap = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r13_h3a_pos,
+            Path::new("r13_h3a_lit_neg_pos.kk"),
+        ))
+        .expect("R13-A-H3 10k flat literal vs not Big9k must compile cleanly");
+    assert!(
+        t3ap.elapsed().as_secs() < 5,
+        "R13-A-H3 10k flat literal vs not Big9k took too long: {:?}",
+        t3ap.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h3ap)
+                .expect("evaluate R13-A-H3 positive control")
+        ),
+        "(0, 1)"
+    );
+
+    // 4. R13-B-H3: `f :: (Big18k -> Int) & (Int -> Int)` with 10,000 `| _ | 0 | 0 | ... -> 0`
+    //    and `| _ | (_ :: Int) | (_ :: Int) | ... -> 0` completes rapidly via silenced
+    //    `in_inter` + borrow-only `unify_inner` fast head mismatch, with `Big9k` positive
+    //    controls compiling and evaluating end-to-end.
+    let zeros_10k = vec!["0"; 10_000].join(" | ");
+    let src_r13_h3b = format!(
+        "{big_chain_18k}\
+         f4 :: (Big18k -> Int) & (Int -> Int)\n\
+         f4 = v -> match v do\n\
+             | _ | {zeros_10k} -> 0\n\
+         end\n\
+         f4 0\n"
+    );
+    let t3b = Instant::now();
+    let res_h3b = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_r13_h3b, Path::new("r13_h3b_inter_lit.kk")));
+    assert!(
+        t3b.elapsed().as_secs() < 5,
+        "R13-B-H3 10k in_inter literal or-pattern took too long: {:?}",
+        t3b.elapsed()
+    );
+    match res_h3b {
+        Ok(bc) => {
+            assert_eq!(
+                Host::sandbox(5_000_000)
+                    .run_bytecode(bc)
+                    .expect("evaluate R13-B-H3 literal"),
+                Data::Integer(0)
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("complexity limit"),
+                "R13-B-H3 Big18k literal must succeed or fail closed on complexity limit, got: {msg}"
+            );
+        }
+    }
+
+    let src_r13_h3b_pos = format!(
+        "{big_chain_9k}\
+         f4p :: (Big9k -> Int) & (Int -> Int)\n\
+         f4p = v -> match v do\n\
+             | _ | {zeros_10k} -> 0\n\
+         end\n\
+         f4p 0\n"
+    );
+    let t3bp = Instant::now();
+    let bc_h3bp = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r13_h3b_pos,
+            Path::new("r13_h3b_inter_lit_pos.kk"),
+        ))
+        .expect("R13-B-H3 10k in_inter Big9k literal or-pattern must compile cleanly");
+    assert!(
+        t3bp.elapsed().as_secs() < 5,
+        "R13-B-H3 10k in_inter Big9k literal or-pattern took too long: {:?}",
+        t3bp.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h3bp)
+            .expect("evaluate R13-B-H3 Big9k literal"),
+        Data::Integer(0)
+    );
+
+    let typed_int_3k = vec!["(_ :: Int)"; 3_000].join(" | ");
+    let src_r13_h3b_typed = format!(
+        "{big_chain_9k}\
+         f4b :: (Big9k -> Int) & (Int -> Int)\n\
+         f4b = v -> match v do\n\
+             | _ | {typed_int_3k} -> 0\n\
+         end\n\
+         f4b 0\n"
+    );
+    let t3bt = Instant::now();
+    let bc_h3bt = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r13_h3b_typed,
+            Path::new("r13_h3b_inter_typed.kk"),
+        ))
+        .expect("R13-B-H3 3k in_inter whole-binder typed or-pattern must compile cleanly");
+    assert!(
+        t3bt.elapsed().as_secs() < 5,
+        "R13-B-H3 3k in_inter typed or-pattern took too long: {:?}",
+        t3bt.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h3bt)
+            .expect("evaluate R13-B-H3 typed"),
+        Data::Integer(0)
+    );
+
+    // 5a. R13-A-H4: `f :: (Big18k -> Int -> Int) & (0 -> Int -> Int)` with 1,000 guarded
+    //     `| 0 | 1 if flag == i -> i` short-circuits `pat_dom == Ty::Never` in Case 5.
+    let mut src_r13_h4a = format!(
+        "{big_chain_18k}\
+         f5a :: (Big18k -> Int -> Int) & (0 -> Int -> Int)\n\
+         f5a = v flag -> match v do\n"
+    );
+    for i in 0..1_000usize {
+        src_r13_h4a.push_str(&format!("    | 0 | 1 if flag == {i} -> {i}\n"));
+    }
+    src_r13_h4a.push_str("    | _ -> -1\nend\n(f5a 0 42, f5a 0 9999)\n");
+    let t4a = Instant::now();
+    let res_h4a = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_r13_h4a, Path::new("r13_h4a_never_case5.kk")));
+    assert!(
+        t4a.elapsed().as_secs() < 5,
+        "R13-A-H4 1000 guarded Case 5 Ty::Never arms took too long: {:?}",
+        t4a.elapsed()
+    );
+    match res_h4a {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R13-A-H4 Case 5 Never")
+                ),
+                "(42, -1)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R13-A-H4 1000 guarded arms must succeed or fail closed on MAX_UNIFY_STEPS, got: {msg}"
+            );
+        }
+    }
+
+    // 5b. R13-A-H4: `Big18k | Int` with 500 `| 2i | 2i+1 -> i` arms meters
+    //     `rem_for_pat.into_owned()` against `MAX_UNIFY_STEPS`.
+    let mut src_r13_h4b = format!(
+        "{big_chain_18k}\
+         f5b :: (Big18k | Int) -> Int\n\
+         f5b = v -> match v do\n"
+    );
+    for i in 0..500usize {
+        let a = i * 2;
+        let b = a + 1;
+        src_r13_h4b.push_str(&format!("    | {a} | {b} -> {i}\n"));
+    }
+    src_r13_h4b.push_str("    | _ -> -1\nend\nf5b 10\n");
+    let t4b = Instant::now();
+    let res_h4b = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_r13_h4b, Path::new("r13_h4b_case5_meter.kk")));
+    assert!(
+        t4b.elapsed().as_secs() < 5,
+        "R13-A-H4 500 Big18k | Int Case 5 arms took too long: {:?}",
+        t4b.elapsed()
+    );
+    match res_h4b {
+        Ok(bc) => {
+            assert_eq!(
+                Host::sandbox(5_000_000)
+                    .run_bytecode(bc)
+                    .expect("evaluate R13-A-H4 Big18k | Int"),
+                Data::Integer(5)
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R13-A-H4 500 Big18k | Int arms must succeed or fail closed on MAX_UNIFY_STEPS, got: {msg}"
+            );
+        }
+    }
+
+    // 6. R13-B-M1: nested union revealed through a polymorphic `Ty::Var` link
+    //    supports both direct and deferred `.0` tuple indexing.
+    let src_r13_m1 = r#"
+wrap :: a -> (Int, String) | a
+wrap = x -> x
+
+u :: (Int, Bool) | (Int, Float)
+u = (42, true)
+
+direct = (wrap u).0
+deferred = (y -> (wrap y).0) u
+(direct, deferred)
+"#;
+    assert_eq!(
+        format!("{}", eval_with_kkb_roundtrip(src_r13_m1)),
+        "(42, 42)"
+    );
+}

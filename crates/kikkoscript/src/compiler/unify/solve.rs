@@ -38,6 +38,93 @@ impl<'a> OccursCtx<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcreteHead {
+    Unit,
+    Int,
+    Float,
+    Rat,
+    Bool,
+    String,
+    Keyword,
+    Bytes,
+    FloatArray,
+    Regex,
+    Tuple(usize),
+    List,
+    Set,
+    Map,
+    Function,
+    Record,
+    Variant,
+    EffectHandle,
+    Skolem(u64),
+}
+
+#[inline]
+fn concrete_head(ty: &Ty) -> Option<ConcreteHead> {
+    match ty {
+        Ty::Unit => Some(ConcreteHead::Unit),
+        Ty::Int => Some(ConcreteHead::Int),
+        Ty::Float => Some(ConcreteHead::Float),
+        Ty::Rat => Some(ConcreteHead::Rat),
+        Ty::Bool => Some(ConcreteHead::Bool),
+        Ty::String => Some(ConcreteHead::String),
+        Ty::Keyword => Some(ConcreteHead::Keyword),
+        Ty::Bytes => Some(ConcreteHead::Bytes),
+        Ty::FloatArray => Some(ConcreteHead::FloatArray),
+        Ty::Regex => Some(ConcreteHead::Regex),
+        Ty::Tuple(xs) => Some(ConcreteHead::Tuple(xs.len())),
+        Ty::List(_) => Some(ConcreteHead::List),
+        Ty::Set(_) => Some(ConcreteHead::Set),
+        Ty::Map(_, _) => Some(ConcreteHead::Map),
+        Ty::Function { .. } => Some(ConcreteHead::Function),
+        Ty::Record(_) => Some(ConcreteHead::Record),
+        Ty::Variant(_) => Some(ConcreteHead::Variant),
+        Ty::EffectHandle { .. } => Some(ConcreteHead::EffectHandle),
+        Ty::Skolem(id, _) => Some(ConcreteHead::Skolem(*id)),
+        Ty::Var(_)
+        | Ty::Named(_, _)
+        | Ty::Never
+        | Ty::Singleton(_)
+        | Ty::Neg(_)
+        | Ty::Intersection(_)
+        | Ty::Union(_)
+        | _ => None,
+    }
+}
+
+/// Returns `true` when two already-pruned types have provably disjoint
+/// concrete non-alias, non-variable, non-set-theoretic heads so silent
+/// speculative probes can reject them in `O(1)` with zero cloning.
+#[inline]
+pub(in crate::compiler::unify) fn concrete_heads_provably_disjoint(r1: &Ty, r2: &Ty) -> bool {
+    let (Some(h1), Some(h2)) = (concrete_head(r1), concrete_head(r2)) else {
+        return false;
+    };
+    if h1 == h2 {
+        return false;
+    }
+    !matches!(
+        (h1, h2),
+        (
+            ConcreteHead::Function,
+            ConcreteHead::Keyword
+                | ConcreteHead::Set
+                | ConcreteHead::Regex
+                | ConcreteHead::EffectHandle
+                | ConcreteHead::Variant
+        ) | (
+            ConcreteHead::Keyword
+                | ConcreteHead::Set
+                | ConcreteHead::Regex
+                | ConcreteHead::EffectHandle
+                | ConcreteHead::Variant,
+            ConcreteHead::Function
+        )
+    )
+}
+
 impl Unifier {
     // -------------------------------------------------------------------------
     // Unification (Values, Constrained Kinds, Rémy Field Rows, Effect Rows)
@@ -72,6 +159,11 @@ impl Unifier {
             if id1 == id2 {
                 return Ok(());
             }
+        }
+        if self.limits.silent_mismatch_depth > 0
+            && concrete_heads_provably_disjoint(self.prune_ty_ref(t1), self.prune_ty_ref(t2))
+        {
+            return Err(Syntax::error("Type mismatch", span));
         }
         let a = self.prune_ty(t1);
         let b = self.prune_ty(t2);
@@ -438,6 +530,9 @@ impl Unifier {
         let (row_fields, row_tail) = self.flatten_field_row(variant_row);
         let adt_constructors = {
             let Some(def) = self.lookup_canonical_type_def(adt_name) else {
+                if self.limits.silent_mismatch_depth > 0 {
+                    return Err(Syntax::error("Type mismatch", span));
+                }
                 return Err(Syntax::error(
                     &format!(
                         "Type mismatch: cannot unify `{}` with `{}`",
@@ -448,6 +543,9 @@ impl Unifier {
                 ));
             };
             let TypeDef::Adt(adt_def) = def else {
+                if self.limits.silent_mismatch_depth > 0 {
+                    return Err(Syntax::error("Type mismatch", span));
+                }
                 return Err(Syntax::error(
                     &format!(
                         "Type mismatch: cannot unify `{}` with `{}`",
@@ -458,6 +556,9 @@ impl Unifier {
                 ));
             };
             if (adt_def.is_opaque && adt_def.sealed) || adt_def.param_count != args.len() {
+                if self.limits.silent_mismatch_depth > 0 {
+                    return Err(Syntax::error("Type mismatch", span));
+                }
                 return Err(Syntax::error(
                     &format!(
                         "Type mismatch: cannot unify `{}` with `{}`",
@@ -469,6 +570,9 @@ impl Unifier {
             }
             for ctor_name in adt_def.constructors.keys() {
                 if !row_fields.contains_key(ctor_name) {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     let missing = ctor_name.clone();
                     return Err(Syntax::error(
                         &format!(
@@ -483,6 +587,9 @@ impl Unifier {
             }
             for host_tag in row_fields.keys() {
                 if !adt_def.constructors.contains_key(host_tag) {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Type mismatch: host variant defines constructor `{}`, which is not declared on ADT `{}`",
@@ -559,6 +666,9 @@ impl Unifier {
                         let (host_fields, host_tail) = self.flatten_field_row(&host_row);
                         for (hk, hv) in &host_fields {
                             let Some(sv) = rec_fields.get(hk) else {
+                                if self.limits.silent_mismatch_depth > 0 {
+                                    return Err(Syntax::error("Type mismatch", span));
+                                }
                                 return Err(Syntax::error(
                                     &format!(
                                         "Type mismatch: record `{}` is missing field `{}` required by host type",
@@ -573,6 +683,9 @@ impl Unifier {
                         if !allow_open_record && host_tail.is_none() {
                             for sk in rec_fields.keys() {
                                 if !host_fields.contains_key(sk) {
+                                    if self.limits.silent_mismatch_depth > 0 {
+                                        return Err(Syntax::error("Type mismatch", span));
+                                    }
                                     return Err(Syntax::error(
                                         &format!(
                                             "Type mismatch: host record is missing field `{}` declared on record `{}`",
@@ -625,6 +738,9 @@ impl Unifier {
                         let (script_fields, script_tail) = self.flatten_field_row(&script_row);
                         for (hk, hv) in &host_fields {
                             let Some(sv) = script_fields.get(hk) else {
+                                if self.limits.silent_mismatch_depth > 0 {
+                                    return Err(Syntax::error("Type mismatch", span));
+                                }
                                 return Err(Syntax::error(
                                     &format!(
                                         "Type mismatch: record is missing field `{}` required by `{}`",
@@ -639,6 +755,9 @@ impl Unifier {
                         if !allow_open_record {
                             for sk in script_fields.keys() {
                                 if !host_fields.contains_key(sk) {
+                                    if self.limits.silent_mismatch_depth > 0 {
+                                        return Err(Syntax::error("Type mismatch", span));
+                                    }
                                     return Err(Syntax::error(
                                         &format!(
                                             "Type mismatch: unexpected field `{}` not declared on `{}`",
@@ -753,6 +872,9 @@ impl Unifier {
                         fields: rdef_fields,
                     } => {
                         if is_sealed {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             return Err(Syntax::error(
                                 &format!(
                                     "Cannot access fields of sealed opaque record `{}` outside its defining module",
@@ -762,6 +884,9 @@ impl Unifier {
                             ));
                         }
                         if param_count != args.len() {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             return Err(Syntax::error(
                                 &format!(
                                     "Record `{}` expects {} type argument(s), found {}",
@@ -784,6 +909,9 @@ impl Unifier {
                             }
                         }
                         if !missing.is_empty() {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             let resolved_fields: BTreeMap<String, Ty> = rec_fields
                                 .iter()
                                 .map(|(k, v)| (k.clone(), self.resolve_ty(v)))
@@ -810,6 +938,9 @@ impl Unifier {
                         Ok(())
                     }
                     RecordCheckTarget::Other => {
+                        if self.limits.silent_mismatch_depth > 0 {
+                            return Err(Syntax::error("Type mismatch", span));
+                        }
                         if rc.fields.is_empty() {
                             Err(Syntax::error(
                                 &format!(
@@ -863,6 +994,9 @@ impl Unifier {
                 span,
             )),
             other => {
+                if self.limits.silent_mismatch_depth > 0 {
+                    return Err(Syntax::error("Type mismatch", span));
+                }
                 if rc.fields.is_empty() {
                     Err(Syntax::error(
                         &format!("Type `{}` is not a record", self.resolve_ty(&other)),
@@ -1370,13 +1504,16 @@ impl Unifier {
             VarKind::Fractional => match &target {
                 Ty::Float | Ty::Rat => {}
                 other => {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Type mismatch: decimal literal expects `Rat` or `Float`, found `{}`",
                             self.resolve_ty(other)
                         ),
                         span,
-                    ))
+                    ));
                 }
             },
             VarKind::Numeric => match &target {
@@ -1394,22 +1531,28 @@ impl Unifier {
                     ))
                 }
                 Ty::Bytes | Ty::List(_) => {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Type `{}` does not support numeric operations (use `++` for sequence concatenation)",
                             self.resolve_ty(&target)
                         ),
                         span,
-                    ))
+                    ));
                 }
                 other => {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Type `{}` does not support numeric operations (expected `Int`, `Float`, or `Rat`)",
                             self.resolve_ty(other)
                         ),
                         span,
-                    ))
+                    ));
                 }
             },
             VarKind::Seq => match &target {
@@ -1421,13 +1564,16 @@ impl Unifier {
                     ))
                 }
                 other => {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Type `{}` does not support `++` (expected `[a]` or `Bytes`)",
                             self.resolve_ty(other)
                         ),
                         span,
-                    ))
+                    ));
                 }
             },
         }
@@ -1522,6 +1668,9 @@ impl Unifier {
                         Ty::Map(_, _) => {
                             map_count += 1;
                             if map_count > 1 {
+                                if self.limits.silent_mismatch_depth > 0 {
+                                    return Err(Syntax::error("Type mismatch", span));
+                                }
                                 return Err(Syntax::error(
                                     &format!(
                                         "Type `{}` is not closed under polymorphic `deep-merge` (union contains multiple distinct `Map` types); unify into a single `Map` value type or call `deep-merge` directly on both maps",
@@ -1533,6 +1682,9 @@ impl Unifier {
                             self.enforce_deep_merge_closed(&rm, depth + 1, span)?;
                         }
                         Ty::Var(_) | Ty::Skolem(_, _) | Ty::Neg(_) => {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             return Err(Syntax::error(
                                 &format!(
                                     "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
@@ -1546,6 +1698,9 @@ impl Unifier {
                             if has_map || has_var {
                                 map_count += 1;
                                 if map_count > 1 {
+                                    if self.limits.silent_mismatch_depth > 0 {
+                                        return Err(Syntax::error("Type mismatch", span));
+                                    }
                                     return Err(Syntax::error(
                                         &format!(
                                             "Type `{}` is not closed under polymorphic `deep-merge`",
@@ -1567,13 +1722,18 @@ impl Unifier {
                 }
                 Ok(())
             }
-            Ty::Neg(_) | Ty::Skolem(_, _) => Err(Syntax::error(
-                &format!(
-                    "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
-                    self.resolve_ty(ty)
-                ),
-                span,
-            )),
+            Ty::Neg(_) | Ty::Skolem(_, _) => {
+                if self.limits.silent_mismatch_depth > 0 {
+                    return Err(Syntax::error("Type mismatch", span));
+                }
+                Err(Syntax::error(
+                    &format!(
+                        "Type `{}` cannot be proven closed under polymorphic `deep-merge`",
+                        self.resolve_ty(ty)
+                    ),
+                    span,
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -2191,6 +2351,9 @@ impl Unifier {
 
         let missing_err =
             |u: &Self, missing: &BTreeMap<String, Ty>, actual: &FieldRow| -> Syntax {
+                if u.limits.silent_mismatch_depth > 0 {
+                    return Syntax::error("Type mismatch", span);
+                }
                 let names: Vec<&str> = missing.keys().map(String::as_str).collect();
                 if is_variant {
                     Syntax::error(

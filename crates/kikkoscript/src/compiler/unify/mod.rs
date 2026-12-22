@@ -421,7 +421,7 @@ pub(super) enum TyVarState {
 /// type blowup (`f x = (x, x)` chains) cleanly before OOM.
 pub(super) const MAX_UNIFY_STEPS: usize = 200_000;
 /// Hard node-count cap when resolving, generalizing, or instantiating a type.
-const MAX_RESOLVE_NODES: usize = 20_000;
+pub(in crate::compiler::unify) const MAX_RESOLVE_NODES: usize = 20_000;
 /// Hard cumulative node budget across all `Unifier::instantiate` calls to block
 /// repeated multi-kilobyte monomorphic/polymorphic scheme cloning OOM bombs.
 pub(super) const MAX_INSTANTIATE_NODES: usize = 200_000;

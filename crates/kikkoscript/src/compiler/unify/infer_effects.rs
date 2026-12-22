@@ -769,13 +769,51 @@ impl Unifier {
         let rem2 = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
         let c2 = super::cost::ty_cost_capped(self.prune_ty_ref(t2), rem2.saturating_add(1));
         super::cost::charge_unify_steps(&mut self.limits.unify_steps, c2, LIMIT_MSG, span)?;
-        let p1 = self.prune_ty(t1);
-        let p2 = self.prune_ty(t2);
-        if p1 == p2 {
-            return Ok(self.box_mono_ty(p1));
+        if self.prune_ty_ref(t1) == self.prune_ty_ref(t2) {
+            return Ok(
+                if matches!(t1, Ty::Var(_)) && super::is_compound_unboxed_ty(self.prune_ty_ref(t1))
+                {
+                    t1.clone()
+                } else {
+                    self.box_mono_ty(self.prune_ty(t1))
+                },
+            );
+        }
+        if c2 <= 16 && !matches!(self.prune_ty_ref(t2), Ty::Var(_) | Ty::Union(_)) {
+            let union_len = match self.prune_ty_ref(t1) {
+                Ty::Union(ms) => Some(ms.len()),
+                _ => None,
+            };
+            if let Some(len) = union_len {
+                let scan_cost = len.saturating_mul(c2);
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    scan_cost,
+                    LIMIT_MSG,
+                    span,
+                )?;
+                let already_member = match self.prune_ty_ref(t1) {
+                    Ty::Union(ms) => {
+                        let p2_ref = self.prune_ty_ref(t2);
+                        ms.iter().any(|m| self.prune_ty_ref(m) == p2_ref)
+                    }
+                    _ => false,
+                };
+                if already_member {
+                    return Ok(
+                        if matches!(t1, Ty::Var(_))
+                            && super::is_compound_unboxed_ty(self.prune_ty_ref(t1))
+                        {
+                            t1.clone()
+                        } else {
+                            self.box_mono_ty(self.prune_ty(t1))
+                        },
+                    );
+                }
+            }
         }
         let mark = self.begin_trail();
-        match self.join_effect_types(t1, t2, span) {
+        match self.with_silent_mismatch(|u| u.join_effect_types(t1, t2, span)) {
             Ok(joined) => {
                 self.commit_trail(mark);
                 return Ok(self.box_mono_ty(joined));
@@ -787,6 +825,8 @@ impl Unifier {
                 }
             }
         }
+        let p1 = self.prune_ty(t1);
+        let p2 = self.prune_ty(t2);
         let joined = Ty::union(vec![p1, p2]);
         let rem_j = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
         let joined_cost = match &joined {
@@ -882,12 +922,18 @@ impl Unifier {
                         self.prune_ty_ref(expected),
                         Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
                     ) {
-                        let res_exp = self.resolve_ty(expected);
-                        if self.check_subtype_speculative(&ex, &res_exp, span)? {
+                        if self.check_subtype_speculative(&ex, expected, span)? {
                             return Ok(());
                         }
+                        if self.limits.silent_mismatch_depth > 0 {
+                            return Err(Syntax::error("Type mismatch", span));
+                        }
                         return Err(Syntax::error(
-                            &format!("Pattern `{}` cannot match type `{}`", ex, res_exp),
+                            &format!(
+                                "Pattern `{}` cannot match type `{}`",
+                                ex,
+                                self.resolve_ty(expected)
+                            ),
                             span,
                         ));
                     }
@@ -1216,13 +1262,23 @@ impl Unifier {
                     // alternative binds at the exact same root position, so
                     // runtime erasure of `::` cannot bind a subpattern from the
                     // wrong union member provided `expected <: covered`.
+                    let ann_len = match self.prune_ty_ref(&ann_ty) {
+                        Ty::Union(ms) => ms.len().max(1),
+                        _ => 1,
+                    };
                     let mut has_match = false;
                     for m in members {
                         let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
                         let cap = rem.saturating_add(1);
                         let m_cost = self.ty_tree_cost_capped(m, cap);
-                        let ann_cost = self.ty_tree_cost_capped(&ann_ty, cap.saturating_sub(m_cost));
-                        let step_cost = 1usize.saturating_add(m_cost).saturating_add(ann_cost);
+                        let lhs_charge = m_cost.saturating_mul(ann_len);
+                        let ann_cost = self.ty_tree_cost_capped(
+                            &ann_ty,
+                            cap.saturating_sub(lhs_charge),
+                        );
+                        let step_cost = 1usize
+                            .saturating_add(lhs_charge)
+                            .saturating_add(ann_cost);
                         super::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
                             step_cost,
@@ -1235,26 +1291,41 @@ impl Unifier {
                         }
                     }
                     if !has_match {
-                        let err = Syntax::error(
+                        if in_inter {
+                            self.validate_pattern_intrinsic_wellformedness(inner)?;
+                            if first_err.is_none() && matched_alt_bounds.is_empty() {
+                                first_err = Some(Syntax::error(
+                                    &format!(
+                                        "Pattern type annotation `{}` does not match any member of union `{}`",
+                                        self.resolve_ty(&ann_ty),
+                                        self.resolve_ty(expected_ref)
+                                    ),
+                                    &ty_expr.span,
+                                ));
+                            }
+                            continue;
+                        }
+                        return Err(Syntax::error(
                             &format!(
                                 "Pattern type annotation `{}` does not match any member of union `{}`",
                                 self.resolve_ty(&ann_ty),
                                 self.resolve_ty(expected_ref)
                             ),
                             &ty_expr.span,
-                        );
-                        if in_inter {
-                            self.validate_pattern_intrinsic_wellformedness(inner)?;
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                            continue;
-                        }
-                        return Err(err);
+                        ));
                     }
                     if in_inter {
                         let mark = self.begin_trail();
-                        match self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label) {
+                        let drop_mismatch_diag =
+                            first_err.is_some() || !matched_alt_bounds.is_empty();
+                        let bind_res = if drop_mismatch_diag {
+                            self.with_silent_mismatch(|u| {
+                                u.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label)
+                            })
+                        } else {
+                            self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label)
+                        };
+                        match bind_res {
                             Ok(()) => {
                                 self.commit_trail(mark);
                                 has_runtime_irrefutable_typed = true;
@@ -1290,8 +1361,8 @@ impl Unifier {
                 let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
                 let mut members_cost = 1usize;
                 for m in members {
-                    members_cost = members_cost.saturating_add(super::cost::ty_cost_capped(
-                        self.prune_ty_ref(m),
+                    members_cost = members_cost.saturating_add(self.ty_tree_cost_capped(
+                        m,
                         rem.saturating_add(1).saturating_sub(members_cost),
                     ));
                     if members_cost > rem {
@@ -1312,34 +1383,51 @@ impl Unifier {
                 let runtime_narrowed =
                     match self.filter_union_for_pattern(members, &inner.item, &inner.span)? {
                         Some(matched) if matched.is_empty() => {
-                            let err = Syntax::error(
+                            if in_inter {
+                                self.validate_pattern_intrinsic_wellformedness(inner)?;
+                                if first_err.is_none() && matched_alt_bounds.is_empty() {
+                                    first_err = Some(Syntax::error(
+                                        &format!(
+                                            "Pattern does not match any member of union `{}`",
+                                            self.resolve_ty(expected_ref)
+                                        ),
+                                        &inner.span,
+                                    ));
+                                }
+                                continue;
+                            }
+                            return Err(Syntax::error(
                                 &format!(
                                     "Pattern does not match any member of union `{}`",
                                     self.resolve_ty(expected_ref)
                                 ),
                                 &inner.span,
-                            );
-                            if in_inter {
-                                self.validate_pattern_intrinsic_wellformedness(inner)?;
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
-                                continue;
-                            }
-                            return Err(err);
+                            ));
                         }
                         Some(matched) => Ty::union(matched),
                         None => expected_ref.clone(),
                     };
                 let narrowed_len = match self.prune_ty_ref(&runtime_narrowed) {
-                    Ty::Union(ms) => ms.len(),
+                    Ty::Union(ms) => ms.len().max(1),
+                    _ => 1,
+                };
+                let ann_len = match self.prune_ty_ref(&ann_ty) {
+                    Ty::Union(ms) => ms.len().max(1),
                     _ => 1,
                 };
                 let rem_sub = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                let ann_cost = self.ty_tree_cost_capped(&ann_ty, rem_sub.saturating_add(1));
+                let cap_sub = rem_sub.saturating_add(1);
+                let narrowed_cost = self.ty_tree_cost_capped(&runtime_narrowed, cap_sub);
+                let lhs_sub_charge = narrowed_cost.saturating_mul(ann_len);
+                let ann_cost = self.ty_tree_cost_capped(
+                    &ann_ty,
+                    cap_sub.saturating_sub(lhs_sub_charge),
+                );
+                let sub_charge = lhs_sub_charge
+                    .saturating_add(narrowed_len.saturating_mul(ann_cost));
                 super::cost::charge_unify_steps(
                     &mut self.limits.unify_steps,
-                    narrowed_len.saturating_mul(ann_cost),
+                    sub_charge,
                     "Type inference exceeded unification complexity limit while checking typed or-pattern",
                     &ty_expr.span,
                 )?;
@@ -1387,8 +1475,33 @@ impl Unifier {
             }
 
             if in_inter {
+                let drop_mismatch_diag = first_err.is_some() || !matched_alt_bounds.is_empty();
+                let prechecked_can_match = if drop_mismatch_diag && !all_root_whole_binders {
+                    let (hit, ticks) =
+                        self.pat_can_match_ty_conservative_metered(&alt.item, expected_ref);
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1usize.saturating_add(ticks),
+                        "Type inference exceeded unification complexity limit while checking or-pattern",
+                        &alt.span,
+                    )?;
+                    if !hit {
+                        self.validate_pattern_intrinsic_wellformedness(alt)?;
+                        continue;
+                    }
+                    Some(true)
+                } else {
+                    None
+                };
                 let mark = self.begin_trail();
-                match self.bind_pattern(alt, expected_ref, &mut alt_bound, allow_open_label) {
+                let bind_res = if drop_mismatch_diag && all_root_whole_binders {
+                    self.with_silent_mismatch(|u| {
+                        u.bind_pattern(alt, expected_ref, &mut alt_bound, allow_open_label)
+                    })
+                } else {
+                    self.bind_pattern(alt, expected_ref, &mut alt_bound, allow_open_label)
+                };
+                match bind_res {
                     Ok(()) => {
                         self.commit_trail(mark);
                         if all_root_whole_binders {
@@ -1405,7 +1518,9 @@ impl Unifier {
                         }
                         self.validate_pattern_intrinsic_wellformedness(alt)?;
                         if !all_root_whole_binders
-                            && self.pat_can_match_ty_conservative(&alt.item, expected_ref)
+                            && prechecked_can_match.unwrap_or_else(|| {
+                                self.pat_can_match_ty_conservative(&alt.item, expected_ref)
+                            })
                         {
                             if pattern_contains_typed(&alt.item) {
                                 return Err(Syntax::error(

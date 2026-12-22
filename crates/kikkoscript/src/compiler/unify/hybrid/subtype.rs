@@ -378,7 +378,9 @@ impl Unifier {
                 (crate::common::RowVarId, crate::common::RowVarId),
                 FieldRow,
             > = HashMap::new();
-            match self.join_effect_types_inner(a, b, span, 0, &mut memo_ty, &mut memo_row) {
+            match self.with_silent_mismatch(|u| {
+                u.join_effect_types_inner(a, b, span, 0, &mut memo_ty, &mut memo_row)
+            }) {
                 Ok(joined) => {
                     self.commit_trail(join_mark);
                     return Ok(joined);
@@ -2242,6 +2244,12 @@ impl Unifier {
         self.rep_view_may_overlap(RepView::Ty(a), RepView::Ty(b), 0, &mut ctx)
     }
 
+    fn types_may_overlap_metered(&self, a: &Ty, b: &Ty) -> (bool, usize) {
+        let mut ctx = RepWalkCtx::new();
+        let hit = self.rep_view_may_overlap(RepView::Ty(a), RepView::Ty(b), 0, &mut ctx);
+        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+    }
+
     /// Conservative subset test used strictly to prove `sub ∩ (not sup) = ∅`
     /// without piercing sealed `opaque` types.
     fn rep_view_definitely_subset_of(
@@ -2257,25 +2265,29 @@ impl Unifier {
         }
         // Unwrap links / Constrained / Var bindings.
         if let RepView::Ty(t) = sub {
-            let pruned = self.prune_ty(t);
-            if &pruned != t {
-                return self.rep_view_definitely_subset_of(
-                    RepView::Ty(&pruned),
-                    sup,
-                    depth + 1,
-                    ctx,
-                );
+            if matches!(t, Ty::Var(_)) {
+                let pruned = self.prune_ty_ref(t);
+                if !core::ptr::eq(pruned, t) {
+                    return self.rep_view_definitely_subset_of(
+                        RepView::Ty(pruned),
+                        sup,
+                        depth + 1,
+                        ctx,
+                    );
+                }
             }
         }
         if let RepView::Ty(t) = sup {
-            let pruned = self.prune_ty(t);
-            if &pruned != t {
-                return self.rep_view_definitely_subset_of(
-                    sub,
-                    RepView::Ty(&pruned),
-                    depth + 1,
-                    ctx,
-                );
+            if matches!(t, Ty::Var(_)) {
+                let pruned = self.prune_ty_ref(t);
+                if !core::ptr::eq(pruned, t) {
+                    return self.rep_view_definitely_subset_of(
+                        sub,
+                        RepView::Ty(pruned),
+                        depth + 1,
+                        ctx,
+                    );
+                }
             }
         }
         if let RepView::Portable(PortableTypeExpr::Constrained { ty, .. }, args) = sub {
@@ -2453,15 +2465,19 @@ impl Unifier {
 
         // Step 1: Prune linked type variables and unwrap `Constrained` / `PortableTypeExpr::Var`.
         if let RepView::Ty(t) = lhs {
-            let pruned = self.prune_ty(t);
-            if &pruned != t {
-                return self.rep_view_may_overlap(RepView::Ty(&pruned), rhs, depth + 1, ctx);
+            if matches!(t, Ty::Var(_)) {
+                let pruned = self.prune_ty_ref(t);
+                if !core::ptr::eq(pruned, t) {
+                    return self.rep_view_may_overlap(RepView::Ty(pruned), rhs, depth + 1, ctx);
+                }
             }
         }
         if let RepView::Ty(t) = rhs {
-            let pruned = self.prune_ty(t);
-            if &pruned != t {
-                return self.rep_view_may_overlap(lhs, RepView::Ty(&pruned), depth + 1, ctx);
+            if matches!(t, Ty::Var(_)) {
+                let pruned = self.prune_ty_ref(t);
+                if !core::ptr::eq(pruned, t) {
+                    return self.rep_view_may_overlap(lhs, RepView::Ty(pruned), depth + 1, ctx);
+                }
             }
         }
         if let RepView::Portable(PortableTypeExpr::Constrained { ty, .. }, args) = lhs {
@@ -3191,6 +3207,15 @@ impl Unifier {
             return self.unify(actual, expected, span);
         }
 
+        if self.limits.silent_mismatch_depth > 0
+            && crate::compiler::unify::solve::concrete_heads_provably_disjoint(
+                self.prune_ty_ref(actual),
+                self.prune_ty_ref(expected),
+            )
+        {
+            return Err(Syntax::error("Type mismatch", span));
+        }
+
         let a = self.prune_ty(actual);
         let b = self.prune_ty(expected);
 
@@ -3354,7 +3379,7 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         for m in lhs_members {
             if let Err(err) = self.check_subtype(m, rhs, span) {
-                if self.arena.trail_depth > 0 {
+                if self.arena.trail_depth > 0 || self.limits.silent_mismatch_depth > 0 {
                     return Err(err);
                 }
                 let lhs_res = self.resolve_ty(&Ty::Union(lhs_members.to_vec()));
@@ -3403,6 +3428,27 @@ impl Unifier {
         self.check_effect_subtype(&EffectRow::Empty, effect, span)
     }
 
+    fn resolve_ty_metered_subtype(&mut self, ty: &Ty, span: &Span) -> Result<Ty, Syntax> {
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let start = crate::compiler::unify::MAX_RESOLVE_NODES.min(rem.saturating_add(1));
+        let mut budget = start;
+        let resolved = self.resolve_ty_bounded(ty, &mut budget);
+        let consumed = start.saturating_sub(budget);
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            consumed,
+            "Type inference exceeded unification complexity limit while checking subtype",
+            span,
+        )?;
+        if budget == 0 {
+            // A truncated structural node (e.g. partial `Ty::Tuple` or `Ty::Union`)
+            // can alter arity or drop members and is unsound for disjointness or
+            // set-subtraction; collapse to opaque unknown so callers stay sound.
+            return Ok(Ty::Named("...".to_string(), Vec::new()));
+        }
+        Ok(resolved)
+    }
+
     #[inline(never)]
     fn check_subtype_right_neg(
         &mut self,
@@ -3410,13 +3456,25 @@ impl Unifier {
         inner: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let res_lhs = self.resolve_ty(lhs);
-        let res_inner = self.resolve_ty(inner);
-        if !self.types_may_overlap(&res_lhs, &res_inner) {
+        let (may_overlap, ticks) = self.types_may_overlap_metered(lhs, inner);
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            ticks,
+            "Type inference exceeded unification complexity limit while checking subtype",
+            span,
+        )?;
+        if !may_overlap {
             // Subsuming `lhs` into `not inner` erases `lhs`'s structure
             // (including any embedded local `EffectTag`s or effect rows);
             // record `lhs` as a dynamic escape payload and mark its vars so
             // local effects cannot smuggle past `:: not T` (`R21-B-C2`).
+            self.note_effect_escape_payload(lhs);
+            self.note_ty_escape_sink_vars(lhs, span)?;
+            return Ok(());
+        }
+        let res_lhs = self.resolve_ty_metered_subtype(lhs, span)?;
+        let res_inner = self.resolve_ty_metered_subtype(inner, span)?;
+        if !self.types_may_overlap(&res_lhs, &res_inner) {
             self.note_effect_escape_payload(lhs);
             self.note_ty_escape_sink_vars(lhs, span)?;
             Ok(())
@@ -3455,22 +3513,29 @@ impl Unifier {
         let mut used = vec![false; lhs_members.len()];
         for rm in rhs_members {
             let mut matched_single = false;
-            for (idx, lm) in lhs_members.iter().enumerate() {
-                let mark = self.begin_trail();
-                match self.check_subtype(lm, rm, span) {
-                    Ok(()) => {
-                        self.commit_trail(mark);
-                        used[idx] = true;
-                        matched_single = true;
-                        break;
-                    }
-                    Err(err) => {
-                        self.rollback_trail(mark);
-                        if err.reason().contains("exceeded") {
-                            return Err(err);
+            let mut budget_err: Option<Syntax> = None;
+            self.with_silent_mismatch(|u| {
+                for (idx, lm) in lhs_members.iter().enumerate() {
+                    let mark = u.begin_trail();
+                    match u.check_subtype(lm, rm, span) {
+                        Ok(()) => {
+                            u.commit_trail(mark);
+                            used[idx] = true;
+                            matched_single = true;
+                            break;
+                        }
+                        Err(err) => {
+                            u.rollback_trail(mark);
+                            if err.reason().contains("exceeded") {
+                                budget_err = Some(err);
+                                break;
+                            }
                         }
                     }
                 }
+            });
+            if let Some(err) = budget_err {
+                return Err(err);
             }
             if !matched_single {
                 self.check_subtype(&Ty::Intersection(lhs_members.to_vec()), rm, span)?;
@@ -3494,8 +3559,12 @@ impl Unifier {
         rhs: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let res_lhs = self.resolve_ty(&Ty::Intersection(lhs_members.to_vec()));
-        let res_rhs = self.resolve_ty(rhs);
+        let mut resolved_lhs_members = Vec::with_capacity(lhs_members.len());
+        for m in lhs_members {
+            resolved_lhs_members.push(self.resolve_ty_metered_subtype(m, span)?);
+        }
+        let res_lhs = Ty::intersection(resolved_lhs_members);
+        let res_rhs = self.resolve_ty_metered_subtype(rhs, span)?;
         if !self.ty_contains_named_or_var(&res_lhs)
             && !self.ty_contains_named_or_var(&res_rhs)
             && matches!(Ty::subtract(&res_lhs, &res_rhs), Ty::Never)
@@ -3511,28 +3580,40 @@ impl Unifier {
             }
             return Ok(());
         }
-        for (idx, m) in lhs_members.iter().enumerate() {
-            let mark = self.begin_trail();
-            match self.check_subtype(m, rhs, span) {
-                Ok(()) => {
-                    self.commit_trail(mark);
-                    if lhs_members.len() > 1 || ty_contains_neg(&res_rhs) {
-                        for (other_idx, other) in lhs_members.iter().enumerate() {
-                            if other_idx != idx || ty_contains_neg(&res_rhs) {
-                                self.note_effect_escape_payload(other);
-                                self.note_ty_escape_sink_vars(other, span)?;
-                            }
-                        }
+        let mut matched_idx: Option<usize> = None;
+        let mut budget_err: Option<Syntax> = None;
+        self.with_silent_mismatch(|u| {
+            for (idx, m) in lhs_members.iter().enumerate() {
+                let mark = u.begin_trail();
+                match u.check_subtype(m, rhs, span) {
+                    Ok(()) => {
+                        u.commit_trail(mark);
+                        matched_idx = Some(idx);
+                        break;
                     }
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.rollback_trail(mark);
-                    if err.reason().contains("exceeded") {
-                        return Err(err);
+                    Err(err) => {
+                        u.rollback_trail(mark);
+                        if err.reason().contains("exceeded") {
+                            budget_err = Some(err);
+                            break;
+                        }
                     }
                 }
             }
+        });
+        if let Some(err) = budget_err {
+            return Err(err);
+        }
+        if let Some(idx) = matched_idx {
+            if lhs_members.len() > 1 || ty_contains_neg(&res_rhs) {
+                for (other_idx, other) in lhs_members.iter().enumerate() {
+                    if other_idx != idx || ty_contains_neg(&res_rhs) {
+                        self.note_effect_escape_payload(other);
+                        self.note_ty_escape_sink_vars(other, span)?;
+                    }
+                }
+            }
+            return Ok(());
         }
         Err(self.format_set_mismatch(&res_lhs, &res_rhs, span))
     }
@@ -3544,7 +3625,13 @@ impl Unifier {
         rhs_members: Vec<Ty>,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if let Ty::Var(_) = lhs {
+        if let Ty::Var(v) = lhs {
+            if rhs_members
+                .iter()
+                .any(|m| matches!(self.prune_ty_ref(m), Ty::Var(mv) if *mv == v))
+            {
+                return Ok(());
+            }
             return self.unify(&lhs, &Ty::Union(rhs_members), span);
         }
         if self.limits.hybrid_backtrack_depth >= MAX_HYBRID_BACKTRACK_DEPTH {
@@ -3593,18 +3680,26 @@ impl Unifier {
             // Never trust raw `Ty::subtract` when `Ty::Named` or `Ty::Var` is present,
             // because `Ty::subtract` cannot inspect unifier-level alias or contract
             // representations.
-            let res_lhs = self.resolve_ty(&lhs);
-            let res_rhs = self.resolve_ty(&Ty::Union(rhs_members.clone()));
-            let resolved_rhs_members: Vec<Ty> =
-                rhs_members.iter().map(|m| self.resolve_ty(m)).collect();
-            let safe_raw_sub = !self.ty_contains_named_or_var(&res_lhs)
-                && !self.ty_contains_named_or_var(&res_rhs);
+            let res_lhs = self.resolve_ty_metered_subtype(&lhs, span)?;
+            let mut resolved_rhs_members = Vec::with_capacity(rhs_members.len());
+            for m in &rhs_members {
+                resolved_rhs_members.push(self.resolve_ty_metered_subtype(m, span)?);
+            }
+            let lhs_concrete = !self.ty_contains_named_or_var(&res_lhs);
+            let rhs_all_concrete = resolved_rhs_members
+                .iter()
+                .all(|m| !self.ty_contains_named_or_var(m));
+            let safe_raw_sub = lhs_concrete && rhs_all_concrete;
             let universal = is_universal_union(&resolved_rhs_members);
+            let mut cached_res_rhs: Option<Ty> = None;
             let residual = if safe_raw_sub {
-                Ty::subtract(&res_lhs, &res_rhs)
+                let res_rhs = Ty::union(resolved_rhs_members.clone());
+                let sub = Ty::subtract(&res_lhs, &res_rhs);
+                cached_res_rhs = Some(res_rhs);
+                sub
             } else if universal {
                 Ty::Never
-            } else if !self.ty_contains_named_or_var(&res_lhs) {
+            } else if lhs_concrete {
                 let concrete_rhs: Vec<Ty> = resolved_rhs_members
                     .iter()
                     .filter(|m| !self.ty_contains_named_or_var(m))
@@ -3631,6 +3726,7 @@ impl Unifier {
             if self.limits.silent_mismatch_depth > 0 {
                 return Err(Syntax::error("Type mismatch", span));
             }
+            let res_rhs = cached_res_rhs.unwrap_or_else(|| Ty::union(resolved_rhs_members));
             if self.trackers.intersection_arm_ctx.is_some() {
                 return Err(self.format_set_mismatch(&res_lhs, &res_rhs, span));
             }
@@ -3677,6 +3773,9 @@ impl Unifier {
                     if t1.is_some() {
                         self.unify(&Ty::Record(r1.clone()), &Ty::Record(r2.clone()), span)?;
                         return Ok(());
+                    }
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
                     }
                     return Err(Syntax::error(
                         &format!(
@@ -3726,6 +3825,9 @@ impl Unifier {
                         self.unify(&Ty::Record(r1.clone()), &Ty::Record(r2.clone()), span)?;
                         return Ok(());
                     }
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Record `{}` is missing required field `{}`",
@@ -3751,6 +3853,9 @@ impl Unifier {
         } else {
             for k in all_f1.keys() {
                 if !all_f2_keys.contains(k) {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Record `{}` has unexpected extra field `{}` (expected `{}`)",
@@ -3796,6 +3901,9 @@ impl Unifier {
                 Some(exp_ty) => self.check_subtype(act_ty, exp_ty, span)?,
                 None => {
                     if t2.is_none() {
+                        if self.limits.silent_mismatch_depth > 0 {
+                            return Err(Syntax::error("Type mismatch", span));
+                        }
                         return Err(Syntax::error(
                             &format!(
                                 "Variant `{}` has tag `{}` not present in `{}`",
@@ -3844,6 +3952,9 @@ impl Unifier {
                 Some(exp_ty) => self.check_subtype(&act_ty, exp_ty, span)?,
                 None => {
                     if t2.is_none() {
+                        if self.limits.silent_mismatch_depth > 0 {
+                            return Err(Syntax::error("Type mismatch", span));
+                        }
                         return Err(Syntax::error(
                             &format!(
                                 "Variant `{}` has tag `{}` not present in `{}`",
@@ -3923,6 +4034,9 @@ impl Unifier {
         if let Some(tv2) = t2 {
             if let Some((f1, is_sealed)) = self.resolve_named_record_fields(&n, &args, span)? {
                 if is_sealed {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Cannot access fields of sealed opaque record `{}` outside its defining module",
@@ -3935,6 +4049,9 @@ impl Unifier {
                     match f1.get(k) {
                         Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
                         None => {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             let resolved_fields: BTreeMap<String, Ty> = f1
                                 .iter()
                                 .map(|(fk, fv)| (fk.clone(), self.resolve_ty(fv)))
@@ -3963,6 +4080,9 @@ impl Unifier {
                     match f1.get(k) {
                         Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
                         None => {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             let resolved_fields: BTreeMap<String, Ty> = f1
                                 .iter()
                                 .map(|(fk, fv)| (fk.clone(), self.resolve_ty(fv)))
@@ -3988,6 +4108,9 @@ impl Unifier {
                     let residual = FieldRow::from_fields(residual_fields, None);
                     self.unify_field_row(&residual, &FieldRow::Var(rem_tv2), false, span)?;
                 } else if let Some(extra_k) = residual_fields.keys().next() {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Record `{}` has unexpected extra field `{}` (expected `{}`)",
@@ -4034,6 +4157,9 @@ impl Unifier {
                     self.resolve_named_record_fields(n, args, span)?
                 {
                     if is_sealed {
+                        if self.limits.silent_mismatch_depth > 0 {
+                            return Err(Syntax::error("Type mismatch", span));
+                        }
                         return Err(Syntax::error(
                             &format!(
                                 "Cannot access fields of sealed opaque record `{}` outside its defining module",
@@ -4051,6 +4177,9 @@ impl Unifier {
                         match f1.get(k) {
                             Some(act_ty) => self.check_subtype(act_ty, exp_ty, span)?,
                             None => {
+                                if self.limits.silent_mismatch_depth > 0 {
+                                    return Err(Syntax::error("Type mismatch", span));
+                                }
                                 return Err(Syntax::error(
                                     &format!(
                                         "Record `{}` is missing required field `{}`",
@@ -4095,6 +4224,9 @@ impl Unifier {
                                     span,
                                 )?;
                             } else {
+                                if self.limits.silent_mismatch_depth > 0 {
+                                    return Err(Syntax::error("Type mismatch", span));
+                                }
                                 return Err(Syntax::error(
                                     &format!(
                                         "Record `{}` is missing required field `{}`",
