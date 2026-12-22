@@ -2,6 +2,8 @@ mod atoms;
 mod control;
 mod decls;
 
+pub(crate) use control::split_arm_ranges;
+
 use crate::{
     common::{
         Lit,
@@ -153,6 +155,9 @@ pub struct Parser {
     /// When `true`, `->` parses into `Sugar::Arrow` preserving full type ASTs
     /// (e.g. `Map String Int -> Int`, `(Int -> Int) -> Int`, `{ x: Int, .. } -> Int`).
     in_type_expr: bool,
+    /// When `true`, top-level or nested `|` (outside `in_type_expr`) parses as a
+    /// refutable pattern disjunction (`Sugar::PatternOr`).
+    in_pattern: bool,
     /// Monotonic counter for parser-synthesized hygienic binders (e.g. `|?>`).
     synth_counter: usize,
     /// Static rule schemas recorded for in-scope `grammar Name do ... end`
@@ -176,6 +181,17 @@ impl Parser {
         self.in_type_expr = true;
         let res = self.expr(cur, prec);
         self.in_type_expr = prev;
+        res
+    }
+
+    pub(super) fn parse_refutable_pattern_expr(
+        &mut self,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let prev = self.in_pattern;
+        self.in_pattern = true;
+        let res = self.expr(cur, Prec::None);
+        self.in_pattern = prev;
         res
     }
 
@@ -219,6 +235,7 @@ impl Parser {
             symbol_names,
             depth: 0,
             in_type_expr: false,
+            in_pattern: false,
             synth_counter: 0,
             grammar_schemas: HashMap::new(),
         };
@@ -490,6 +507,7 @@ impl Parser {
             symbol_names: Vec::new(),
             depth: 0,
             in_type_expr: false,
+            in_pattern: false,
             synth_counter: 0,
             grammar_schemas: HashMap::new(),
         };
@@ -662,7 +680,7 @@ impl Parser {
                 .expect("checked by caller");
             let mut pat_idx = 0;
             let mut pat_idx_cur = Cursor::at(pat_slice, pat_idx);
-            let pat_ast = self.expr(&mut pat_idx_cur, Prec::None)?;
+            let pat_ast = self.parse_refutable_pattern_expr(&mut pat_idx_cur)?;
             pat_idx = pat_idx_cur.idx;
             if pat_idx < pat_slice.len() {
                 return Err(Syntax::error(
@@ -670,7 +688,7 @@ impl Parser {
                     &pat_slice[pat_idx].span,
                 ));
             }
-            let pats = self.extract_lambda_params(pat_ast)?;
+            let pats = self.extract_fn_clause_params(pat_ast)?;
             if self.depth + pats.len() >= MAX_PARSE_DEPTH {
                 return Err(Syntax::error(
                     &format!(
@@ -747,7 +765,10 @@ impl Parser {
         let arity = expected_arity.unwrap_or(1);
         let end_span = clause_lines.last().unwrap().span.clone();
         let full_span = Span::combine(start_span, &end_span);
-        let fn_body = if parsed_clauses.len() == 1 && parsed_clauses[0].1.is_none() {
+        let fn_body = if parsed_clauses.len() == 1
+            && parsed_clauses[0].1.is_none()
+            && !parsed_clauses[0].0.iter().any(|p| p.item.contains_or())
+        {
             let (pats, _, mut body, _) = parsed_clauses.pop().unwrap();
             for pat in pats.into_iter().rev() {
                 let combined = Span::combine(&pat.span, &body.span);
@@ -2269,7 +2290,10 @@ impl Parser {
                 &left.item,
                 AST::Base(Base::Tuple(_))
                     | AST::Sugar(
-                        Sugar::Form(_) | Sugar::TypeUnion(_) | Sugar::TypeIntersection(_)
+                        Sugar::Form(_)
+                            | Sugar::TypeUnion(_)
+                            | Sugar::TypeIntersection(_)
+                            | Sugar::PatternOr(_)
                     )
             );
             if !is_flat_container {
@@ -2485,6 +2509,87 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
+    fn parse_type_union_infix(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        cur.idx += 1;
+        let right = self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))?;
+        let combined = Span::combine(&left.span, &right.span);
+        let mut members = if matches!(left.item, AST::Sugar(Sugar::TypeUnion(_))) {
+            match left.item.into_parts() {
+                crate::construct::tree::AstParts::Sugar(Sugar::TypeUnion(ms)) => ms,
+                _ => unreachable!(),
+            }
+        } else {
+            vec![left]
+        };
+        members.push(right);
+        Ok(Spanned::new(AST::Sugar(Sugar::TypeUnion(members)), combined))
+    }
+
+    #[inline(never)]
+    fn parse_pattern_or_infix(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        cur.idx += 1;
+        let right = self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))?;
+        let combined = Span::combine(&left.span, &right.span);
+        let mut members = if matches!(left.item, AST::Sugar(Sugar::PatternOr(_))) {
+            match left.item.into_parts() {
+                crate::construct::tree::AstParts::Sugar(Sugar::PatternOr(ms)) => ms,
+                _ => unreachable!(),
+            }
+        } else {
+            vec![left]
+        };
+        members.push(right);
+        Ok(Spanned::new(AST::Sugar(Sugar::PatternOr(members)), combined))
+    }
+
+    #[inline(never)]
+    fn parse_type_inter_infix(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        cur.idx += 1;
+        let right = self.expr(cur, Prec::Inter.left().unwrap_or(Prec::End))?;
+        let combined = Span::combine(&left.span, &right.span);
+        let mut members = if matches!(left.item, AST::Sugar(Sugar::TypeIntersection(_))) {
+            match left.item.into_parts() {
+                crate::construct::tree::AstParts::Sugar(Sugar::TypeIntersection(ms)) => ms,
+                _ => unreachable!(),
+            }
+        } else {
+            vec![left]
+        };
+        members.push(right);
+        Ok(Spanned::new(
+            AST::Sugar(Sugar::TypeIntersection(members)),
+            combined,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_type_constrained_infix(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+    ) -> Result<Spanned<AST>, Syntax> {
+        cur.idx += 1;
+        let right = self.expr(cur, Prec::Compose)?;
+        let combined = Span::combine(&left.span, &right.span);
+        Ok(Spanned::new(
+            AST::Sugar(Sugar::TypeConstrained(Box::new(left), Box::new(right))),
+            combined,
+        ))
+    }
+
     /// Looks at the current token and parses an infix
     /// expression like an operator. Because an operator
     /// can be used to split an expression across multiple
@@ -2500,46 +2605,16 @@ impl Parser {
         let tree: &Spanned<TokenTree> = &cur.trees[cur.idx];
         match &tree.item {
             TokenTree::Op(name, _) if self.in_type_expr && name == "|" => {
-                cur.idx += 1;
-                let right = self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))?;
-                let combined = Span::combine(&left.span, &right.span);
-                let mut members = if matches!(left.item, AST::Sugar(Sugar::TypeUnion(_))) {
-                    match left.item.into_parts() {
-                        crate::construct::tree::AstParts::Sugar(Sugar::TypeUnion(ms)) => ms,
-                        _ => unreachable!(),
-                    }
-                } else {
-                    vec![left]
-                };
-                members.push(right);
-                Ok(Spanned::new(AST::Sugar(Sugar::TypeUnion(members)), combined))
+                self.parse_type_union_infix(left, cur)
+            }
+            TokenTree::Op(name, _) if !self.in_type_expr && self.in_pattern && name == "|" => {
+                self.parse_pattern_or_infix(left, cur)
             }
             TokenTree::Op(name, _) if self.in_type_expr && name == "&" => {
-                cur.idx += 1;
-                let right = self.expr(cur, Prec::Inter.left().unwrap_or(Prec::End))?;
-                let combined = Span::combine(&left.span, &right.span);
-                let mut members = if matches!(left.item, AST::Sugar(Sugar::TypeIntersection(_))) {
-                    match left.item.into_parts() {
-                        crate::construct::tree::AstParts::Sugar(Sugar::TypeIntersection(ms)) => ms,
-                        _ => unreachable!(),
-                    }
-                } else {
-                    vec![left]
-                };
-                members.push(right);
-                Ok(Spanned::new(
-                    AST::Sugar(Sugar::TypeIntersection(members)),
-                    combined,
-                ))
+                self.parse_type_inter_infix(left, cur)
             }
             TokenTree::Op(name, _) if self.in_type_expr && name == "=>" => {
-                cur.idx += 1;
-                let right = self.expr(cur, Prec::Compose)?;
-                let combined = Span::combine(&left.span, &right.span);
-                Ok(Spanned::new(
-                    AST::Sugar(Sugar::TypeConstrained(Box::new(left), Box::new(right))),
-                    combined,
-                ))
+                self.parse_type_constrained_infix(left, cur)
             }
             TokenTree::Op(name, spacing) => {
                 let spacing = *spacing;
@@ -3043,6 +3118,12 @@ impl Parser {
                 span,
             ));
         }
+        if name == "|" {
+            return Err(Syntax::error(
+                "Or-patterns `|` are only valid in refutable patterns (`match`, `handle`/`restart` payloads, `when-match`, and function clauses) and type annotations",
+                span,
+            ));
+        }
         ResOp::try_new(name)
             .ok_or_else(|| Syntax::error(&format!("Invalid operator `{}`", name), span))
     }
@@ -3116,6 +3197,7 @@ impl Parser {
                         ));
                     }
                     let pat = self.ast_to_pattern(lhs)?;
+                    Self::reject_or_in_irrefutable_pattern(&pat, "`:=` mutations")?;
                     cur.idx += 1;
                     let rhs = self.expr(cur, Prec::Or)?;
                     let combined = Span::combine(&pat.span, &rhs.span);
@@ -3182,7 +3264,9 @@ impl Parser {
             | TokenTree::Form(_) => Prec::Call,
 
             // Infix ops
-            TokenTree::Op(name, _) if self.in_type_expr && name == "|" => Prec::Union,
+            TokenTree::Op(name, _) if (self.in_type_expr || self.in_pattern) && name == "|" => {
+                Prec::Union
+            }
             TokenTree::Op(name, _) if self.in_type_expr && name == "&" => Prec::Inter,
             TokenTree::Op(name, _) if self.in_type_expr && name == "=>" => Prec::Compose,
             TokenTree::Op(name, spacing)

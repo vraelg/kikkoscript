@@ -27,7 +27,7 @@ struct ForwardBlockState {
     pending_syms: HashSet<UniqueSymbol>,
     clamped_syms: Vec<UniqueSymbol>,
     remaining_defs: usize,
-    wanted_len: (usize, usize),
+    wanted_len: (usize, usize, usize),
 }
 
 struct SingleSymAssignPrep<'a> {
@@ -370,6 +370,7 @@ impl Unifier {
                 self.unify(&expr_ty, &ann_ty, &ty_expr.span)?;
             }
         }
+        self.drain_active_tuple_indices(span)?;
         Ok(ann_ty)
     }
 
@@ -660,6 +661,7 @@ impl Unifier {
                 }
                 Ty::Union(members) => {
                     let mut proj_members = Vec::with_capacity(members.len());
+                    let mut has_unresolved_var = false;
                     for m in &members {
                         match self.prune_ty(m) {
                             Ty::Tuple(elems) => {
@@ -676,6 +678,10 @@ impl Unifier {
                                     ));
                                 }
                             }
+                            Ty::Var(id) => {
+                                self.check_tuple_index_var_compatible(id, tuple_idx, span)?;
+                                has_unresolved_var = true;
+                            }
                             _ => {
                                 return Err(Syntax::error(
                                     &format!(
@@ -688,16 +694,29 @@ impl Unifier {
                             }
                         }
                     }
-                    Ty::union(proj_members)
+                    if has_unresolved_var {
+                        let elem_ty = self.fresh_ty_var(VarKind::Any);
+                        self.push_deferred_tuple_index(
+                            rec_ty,
+                            tuple_idx,
+                            elem_ty.clone(),
+                            span.clone(),
+                        )?;
+                        elem_ty
+                    } else {
+                        Ty::union(proj_members)
+                    }
                 }
-                Ty::Var(_) => {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Tuple index `.{0}` requires a known tuple type; annotate the tuple parameter (e.g. `t :: (a, b) -> t.{0}`) or destructure with `(a, b)`",
-                            tuple_idx
-                        ),
-                        span,
-                    ));
+                Ty::Var(id) => {
+                    self.check_tuple_index_var_compatible(id, tuple_idx, span)?;
+                    let elem_ty = self.fresh_ty_var(VarKind::Any);
+                    self.push_deferred_tuple_index(
+                        rec_ty,
+                        tuple_idx,
+                        elem_ty.clone(),
+                        span.clone(),
+                    )?;
+                    elem_ty
                 }
                 _ => {
                     return Err(Syntax::error(
@@ -1410,6 +1429,7 @@ impl Unifier {
             let wanted_len = (
                 self.traits.wanted_stack.last().map_or(0, Vec::len),
                 self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+                self.traits.tuple_index_stack.last().map_or(0, Vec::len),
             );
             self.arena.level += 1;
             for &sym in &forward_syms {
@@ -1508,10 +1528,10 @@ impl Unifier {
     /// unify cleanly at downstream call sites.
     fn clamp_wanted_from(
         &mut self,
-        prev_lens: (usize, usize),
+        prev_lens: (usize, usize, usize),
         span: &Span,
     ) -> Result<(), Syntax> {
-        let (prev_wanted_len, prev_sm_len) = prev_lens;
+        let (prev_wanted_len, prev_sm_len, prev_ti_len) = prev_lens;
         let new_constraints: Vec<super::traits::WantedConstraint> = self
             .traits
             .wanted_stack
@@ -1550,6 +1570,22 @@ impl Unifier {
             if let Some(rv) = tail {
                 self.lower_row_var_level(rv, self.arena.level);
             }
+        }
+        let new_ti: Vec<(Ty, Ty)> = self
+            .traits
+            .tuple_index_stack
+            .last()
+            .map(|s| {
+                s.get(prev_ti_len..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|ti| (ti.target_ty.clone(), ti.elem_ty.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (target_ty, elem_ty) in new_ti {
+            self.clamp_levels(&target_ty, self.arena.level, span)?;
+            self.clamp_levels(&elem_ty, self.arena.level, span)?;
         }
         Ok(())
     }
@@ -2069,7 +2105,7 @@ impl Unifier {
             bidirectional_target,
         } = *prep;
 
-        let (mut rhs_wanted, rhs_smartmatches) = self.pop_wanted_frame();
+        let (mut rhs_wanted, rhs_smartmatches, rhs_tuple_indices) = self.pop_wanted_frame();
 
         let unify_res: Result<Ty, Syntax> = (|| {
             let final_ty = if bidirectional_target.is_none() {
@@ -2134,6 +2170,17 @@ impl Unifier {
             return Err(err);
         }
 
+        let mut pending_tuple_indices = match self.drain_resolved_tuple_indices(rhs_tuple_indices) {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.traits.given_dicts.truncate(prev_givens_len);
+                if non_exp {
+                    self.arena.level -= 1;
+                }
+                return Err(err);
+            }
+        };
+
         let pending_smartmatches = match self.drain_resolved_smartmatches(
             rhs_smartmatches,
             &mut rhs_wanted,
@@ -2156,6 +2203,17 @@ impl Unifier {
             }
             return Err(err);
         }
+
+        pending_tuple_indices = match self.drain_resolved_tuple_indices(pending_tuple_indices) {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.traits.given_dicts.truncate(prev_givens_len);
+                if non_exp {
+                    self.arena.level -= 1;
+                }
+                return Err(err);
+            }
+        };
 
         if non_exp {
             let outer_level = self.arena.level - 1;
@@ -2293,6 +2351,28 @@ impl Unifier {
                     }
                     self.push_deferred_smartmatch(sm);
                 }
+                let remaining_ti = self.drain_resolved_tuple_indices(pending_tuple_indices)?;
+                for ti in remaining_ti {
+                    if ty_ann.is_some()
+                        && matches!(
+                            self.prune_ty(&ti.target_ty),
+                            Ty::Var(tid)
+                                if self.is_ty_var_above_level(tid, outer_level)
+                                    && self.ty_mentions_var(&final_ty, tid)
+                        )
+                    {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Tuple index `.{0}` cannot be applied to polymorphic type parameter in annotated signature; annotate the parameter as a tuple (e.g. `(a, b)`) or destructure with `(a, b)`",
+                                ti.index
+                            ),
+                            &ti.span,
+                        ));
+                    }
+                    self.clamp_levels(&ti.target_ty, outer_level, &ti.span)?;
+                    self.clamp_levels(&ti.elem_ty, outer_level, &ti.span)?;
+                    self.push_deferred_tuple_index_entry(ti);
+                }
                 Ok(())
             })();
             if let Err(err) = pre_gen_sm_res {
@@ -2366,6 +2446,11 @@ impl Unifier {
                         self.lower_row_var_level(rv, self.arena.level);
                     }
                     self.push_deferred_smartmatch(sm);
+                }
+                for ti in pending_tuple_indices {
+                    self.clamp_levels(&ti.target_ty, self.arena.level, &ti.span)?;
+                    self.clamp_levels(&ti.elem_ty, self.arena.level, &ti.span)?;
+                    self.push_deferred_tuple_index_entry(ti);
                 }
                 Ok(())
             })();
@@ -2471,6 +2556,7 @@ impl Unifier {
         let prev_wanted_len = (
             self.traits.wanted_stack.last().map_or(0, Vec::len),
             self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+            self.traits.tuple_index_stack.last().map_or(0, Vec::len),
         );
         if non_exp {
             self.arena.level += 1;
@@ -2486,6 +2572,7 @@ impl Unifier {
             };
             let mut bound = Vec::new();
             self.bind_pattern(pat, &rhs_ty, &mut bound, false)?;
+            self.drain_active_tuple_indices(&pat.span)?;
             self.attach_pattern_typed_contracts(pat, eff)?;
             Ok(bound)
         })();
@@ -2863,7 +2950,7 @@ impl Unifier {
         pre_mod_live_mod_len: usize,
         body_res: Result<Ty, Syntax>,
     ) -> Result<(Ty, Arc<super::ModuleExports>), Syntax> {
-        let (mut mod_wanted, mod_smartmatches) = self.pop_wanted_frame();
+        let (mut mod_wanted, mod_smartmatches, mod_tuple_indices) = self.pop_wanted_frame();
         let local_declared_types = self.scopes.local_declared_types_stack.pop().unwrap_or_default();
         let local_declared_traits = self
             .scopes
@@ -2888,7 +2975,9 @@ impl Unifier {
             return Err(err);
         }
         let mod_sm_res: Result<(), Syntax> = (|| {
+            let mut pending_ti = self.drain_resolved_tuple_indices(mod_tuple_indices)?;
             let pending = self.drain_resolved_smartmatches(mod_smartmatches, &mut mod_wanted, false)?;
+            pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
             for sm in pending {
                 let references_outer = self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before)
                     || self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before);
@@ -2901,6 +2990,18 @@ impl Unifier {
                     self.unify(&w_lt, &w_rt, &sm.span)?;
                 }
             }
+            pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+            let mut unresolved_local_ti = Vec::new();
+            for ti in pending_ti {
+                let references_outer = self.ty_has_var_below_idx(&ti.target_ty, ty_vars_before)
+                    || self.ty_has_var_below_idx(&ti.elem_ty, ty_vars_before);
+                if references_outer && !self.traits.tuple_index_stack.is_empty() {
+                    self.push_deferred_tuple_index_entry(ti);
+                } else {
+                    unresolved_local_ti.push(ti);
+                }
+            }
+            self.finalize_unresolved_tuple_indices(&unresolved_local_ti)?;
             Ok(())
         })();
         if let Err(err) = mod_sm_res {
@@ -4546,6 +4647,7 @@ impl Unifier {
             if self.ty_needs_bidirectional(&fn_arg) {
                 self.check_expr(arg, &fn_arg, eff)?;
                 self.check_effect_subtype(&fn_eff, eff, span)?;
+                self.drain_active_tuple_indices(span)?;
                 return Ok(*fn_ret);
             }
         }
@@ -4667,6 +4769,7 @@ impl Unifier {
                 self.unify(&arg_ty, &fn_arg, arg_span)?;
             }
             self.check_effect_subtype(&fn_eff, eff, span)?;
+            self.drain_active_tuple_indices(span)?;
             return Ok(*fn_ret);
         }
 
@@ -4689,6 +4792,7 @@ impl Unifier {
             effect: eff.clone(),
         };
         self.unify(&fun_ty, &expected_fn, span)?;
+        self.drain_active_tuple_indices(span)?;
         Ok(ret_ty)
     }
 
@@ -4963,6 +5067,12 @@ impl Unifier {
                         || ty_contains_eff_rv(self, &sm.lhs_ty, rv, 0, &mut visited_eff)
                         || ty_contains_eff_rv(self, &sm.rhs_ty, rv, 0, &mut visited_eff)
                 })
+            }) || self.traits.tuple_index_stack.iter().any(|frame| {
+                frame.iter().any(|ti| {
+                    !self.traits.solved_tuple_indices.contains_key(&ti.id)
+                        && (ty_contains_eff_rv(self, &ti.target_ty, rv, 0, &mut visited_eff)
+                            || ty_contains_eff_rv(self, &ti.elem_ty, rv, 0, &mut visited_eff))
+                })
             });
             if in_wanted {
                 continue;
@@ -5039,6 +5149,7 @@ impl Unifier {
                 let w_lt = self.widen_singleton_or_refinement(&lt);
                 let w_rt = self.widen_singleton_or_refinement(&rt);
                 self.unify(&w_lt, &w_rt, span)?;
+                self.drain_active_tuple_indices(span)?;
                 Ok(Ty::Bool)
             }
             BinOp::SmartMatch => {
@@ -5089,6 +5200,11 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
         Pattern::As(alias, inner) => {
             out.push(alias.item);
             collect_pattern_syms(&inner.item, out);
+        }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_syms(&first.item, out);
+            }
         }
     }
 }

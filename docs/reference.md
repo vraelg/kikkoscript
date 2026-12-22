@@ -63,11 +63,11 @@ Listed from **lowest** to **highest** precedence (matching the Pratt parser in `
 | 9 | `*`, `/`, `%`, `can` (types), `has` (types) | Left | Multiplication, truncating division, truncating remainder; effect-row clause (`A -> B can Eff`); contextual structural record-field constraint (`r has { field :: T }` before `=>`) |
 | 10 | `**` | Right | Exponentiation |
 | 11 | `::` | Right | Type ascription (`expr :: Type`) and binding annotations |
-| 12 | `\|` (type exprs) | Left | Hybrid B union type (`Int \| String`) |
+| 12 | `\|` (types & patterns) | Left | Hybrid B union type (`Int \| String`) in type expressions; or-pattern alternation (`1 \| 2`, `(A \| B) as x`, `(x :: Int) \| (x :: String)`) in refutable patterns |
 | 13 | `&` (type exprs) | Left | Castagna intersection / negation (`String & not ""`) |
-| 14 | `as` | Left | Postfix whole-pattern alias (`Server-Cfg { host, .. } as cfg`) |
+| 14 | `as` | Left | Postfix whole-pattern alias (`Server-Cfg { host, .. } as cfg`, `(A \| B) as x`) |
 | 15 | juxtaposition | Left | Function application (`f x y` parses as `(f x) y`) |
-| 16 | `.`, unary `+`, unary `-` | Left / Prefix | Tight field and tuple-index projection (`rec.field`, `pair.0`, `nested.0.1`), prefix `.field` accessor section, and prefix unary `+x` / `-x` (`Num[a] => a -> a`, tighter than call and `**`) |
+| 16 | `.`, unary `+`, unary `-` | Left / Prefix | Tight field and tuple-index projection (`rec.field`, `pair.0`, `nested.0.1`), prefix `.field` / `.0` / `.0.1` / `.coords.1` / `.0.name` accessor sections, and prefix unary `+x` / `-x` (`Num[a] => a -> a`, tighter than call and `**`) |
 
 ### Operator Spacing Rules
 
@@ -125,12 +125,12 @@ assert-eq (thunk (), fact 5, log) (42, 120, [:body, :inner, :after])
 ## 4. Data Types, Nominal Records, Maps, Keywords & Structural Patterns
 
 - **Primitives**: `Unit` (`()`), `Bool` (`true`, `false`), `Int`, `Rat`, `Float`, `String`, `Keyword` (`:host`), `Bytes`, `F64Array`, `Regex`.
-- **Tuples**: `(a, b, c)`, supporting direct 0-based positional projections (`pair.0`, `nested.0.1`) whenever the tuple type is known (for generic callbacks, annotate the parameter `t :: (a, b) -> t.0` or destructure `(a, _)`). Out-of-bounds indices (such as `.2` on a 2-tuple) are rejected statically at compile time.
+- **Tuples**: `(a, b, c)`, supporting direct 0-based positional projections (`pair.0`, `nested.0.1`) and unannotated prefix/lambda projections (`pairs |> map .0`, `nested |> map .0.1`, `users |> map .coords.1`, `items |> map .0.name`, `first = t -> t.0`) resolved automatically whenever the tuple type becomes concrete at the call site. Unresolved polymorphic tuple indices and out-of-bounds indices (such as `.2` on a 2-tuple) are rejected statically at compile time.
 - **Lists**: `[1, 2, 3]` (type `List[a]`; newline-optional commas; concatenated with `++`; O(1) reference-counted slices with Perceus FBIP copy-on-write mutation when uniquely owned; default pure O(1) total lookup `list-get :: Int -> List[a] -> Option[a]` congruent with `map-get` and `str-at`, alongside explicitly effectful O(1) `nth` signaling `:std/index-out-of-bounds`).
 - **Declared Nominal Records**: Declared via `[opaque] record Name[[a, ...]] = { field :: Type, ... } [where pred]`, constructed with `Name { field = val }` (supporting punning `Name { field }`, including `do` and `end` as record field names and shorthand punning), updated functionally with Perceus FBIP via `Name { ..base, field = val }`, and destructured via `Name { field, field2 = x }` or `Name { field, .. }`. Nominal record patterns are **closed by default** (omitting a field without `..` is a compile-time error; `..` explicitly discards remaining fields, while `..rest` structural rest-capture is rejected on nominal records — use `{ :k v }` maps with `map-dissoc` when removing arbitrary keys). Nominal records are **strictly nominal** with respect to each other (two distinct `record` declarations with identical fields do not unify), while non-opaque declared records satisfy structural `HasFields` constraints (`r has { field :: Type } => ...`), open row annotations (`{ field :: Type, .. }`), and prefix field-accessor sections (`.host`, `.db.port`, hoisted to zero-capture constant closures). Structural record merging uses data-last `record-merge override base` (`base |> record-merge override`, matching `map-merge`).
 - **Persistent Maps & Sets**: Bare `{ ... }` in value position is exclusively a persistent `Map[k, v]` literal (`{}`, `{ :host "localhost", :port 8080 }`, `{ ..base, :port 9090 }`, commas inline and optional across newlines). Auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (including dotted namespaces like `#:app.db{ ... }` and `..spread`) qualify bare keyword keys with `ns/`, leave already-qualified keys untouched, and strip `:_/` to produce unqualified keys. Keywords (`:host`, `:db/host`, `:net.tls/verify`) act as pure lookup functions (`:db/host m -> Option[v]`). Sets use `#{...}` literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, newline-optional commas, with compile-time duplicate-literal detection catching forms like `#{:prod, :prod}` or `#{1, +1}`) and act as callable membership predicates (`envs |> filter #{:dev, :prod}`).
 - **Algebraic Data Types (ADTs)**: Every data constructor must belong to a declared `type` with leading `|` arms (`type Shape = | Circle Float | Rect (Float, Float)`, generic `type Box[a] = | Box a`, or struct-variant inline closed records `type Shape = | Circle { radius :: Float } | Rect { width :: Float, height :: Float }`, which support Rust-style `Circle { radius = 5.0 }` construction and `| Circle { radius } -> ...` / irrefutable single-variant `Parse-Node { alias, rule, .. } -> ...` destructuring), catching typos and mismatched constructors statically. `Option[a]` (`Some` / `None`), `Result[a, e]` (`Ok` / `Err`), `Token-Tree`, and standard condition payload records (`Contract-Fail`, `Op-Cond`, `Index-Cond`, `Cond-Msg`, `Unwrap-Err-Cond`, `Assert-Eq-Cond`, `Byte-Slice-Cond`) are declared in `prelude.kk`; domain types live in their lazy `std` modules (`Tcp-*` in `std.net`, `Parse-Node`/`Span-Node`/`Parse-Error`/`Grammar-Opts`/`Action-Ctx` in `std.grammar`, `Map-Select-*` in `std.map`). Conditions (`raise`), warnings (`warn`), and restarts (`on-restart` / `err.restart`) use first-class `:keyword` / `:ns/name` tags.
-- **Pattern Matching & Aliases**: `match expr do | pat [if guard] -> body end`, point-free `match do | ... end` lambdas, adjacent multi-clause equations (`f pat = body`), unnamed list rest patterns (`[head, ..]` and `[..]`), parenthesized nullary constructor patterns (`(None)`), and postfix whole-pattern `as` aliases (`Server-Cfg { host, .. } as cfg`, `[head, ..tail] as xs`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Exhaustiveness is checked statically via Maranget usefulness matrices.
+- **Pattern Matching, Or-Patterns & Aliases**: `match expr do | pat [if guard] -> body end`, point-free `match do | ... end` lambdas, adjacent multi-clause equations (`f pat = body`), unnamed list rest patterns (`[head, ..]` and `[..]`), parenthesized nullary constructor patterns (`(None)`), and postfix whole-pattern `as` aliases (`Server-Cfg { host, .. } as cfg`, `[head, ..tail] as xs`) across `=`, `mut`, `:=`, lambdas, and `match` arms. Refutable positions (`match`, `handle`/`on-*`/`restart` payload patterns, parenthesized function clauses, and `when-match`) also support `|` **or-patterns** — same-line (`| 1 | 2 -> :small`), nested (`Some (1 | 2)`, `["-h" | "--help", ..]`, `(1 | 2, "a" | "b")`, `Node { kind = A | B, value = v }`), and stacked cross-line (`| A\n| B -> ...`) — with Rust-style `as` precedence (`(A | B) as x` binds the whole value; `A | B as x` binds only on `B`), parenthesized typed alternatives (`(x :: Int) | (x :: String)` vs. single union-typed `x :: Int | String`), exact binding-set equality across alternatives (joining distinct binder types into a Hybrid B union), and static Maranget exhaustiveness checking.
 
 ```kk
 type Shape =
@@ -150,12 +150,17 @@ end = 10
 span = Span-Range { start = 2, end }
 ports = [Db-Cfg { host = 'a', port = 80 }, Db-Cfg { host = 'b', port = 443 }] |> map .port
 pair = (1, ('x', 10))
-first-of :: (Int, (String, Int)) -> Int
-first-of = t -> t.0
-firsts = [pair, (2, ('y', 20))] |> map first-of
+firsts = [pair, (2, ('y', 20))] |> map .0
+inner-nums = [pair, (2, ('y', 20))] |> map .1.1
 env = #:db{ :host 'db.local', :port '5432', :_/mode 'ro' }
 pub-env = map-dissoc :db/port env
 allowed = #{:dev, :prod}
+
+classify = match do
+    | 1 | 2
+    | 3     -> :small
+    | _     -> :large
+end
 
 has-items = match [1, 2, 3] do
     | [x, ..] -> x
@@ -163,7 +168,8 @@ has-items = match [1, 2, 3] do
 end
 
 assert-eq (area (Circle { radius = 1.0 }) > 3.14, area (Rect (3.0, 4.0))) (true, 12.0)
-assert-eq (span.start, span.end, pair.0, pair.1.1, firsts, has-items) (2, 10, 1, 10, [1, 2], 1)
+assert-eq (span.start, span.end, pair.0, pair.1.1, firsts, inner-nums, has-items) (2, 10, 1, 10, [1, 2], [10, 20], 1)
+assert-eq (classify 2, classify 3, classify 9) (:small, :small, :large)
 assert-eq (whole.host, host, whole.port, :db/port env, :mode env, map-has :db/port pub-env) ('db.local', 'db.local', 5432, Some '5432', Some 'ro', false)
 assert-eq (ports, [:dev, :qa, :prod] |> filter allowed) ([80, 443], [:dev, :prod])
 ```

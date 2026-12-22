@@ -200,6 +200,8 @@ pub enum Pattern<S> {
     Typed(Box<Spanned<Self>>, Box<Spanned<TypeExpr>>),
     /// Whole-pattern alias binding (`Cfg { host, port, .. } as cfg`, `[h, ..t] as xs`).
     As(Spanned<S>, Box<Spanned<Self>>),
+    /// Disjunctive or-pattern (`1 | 2 | 3`, `Ok x | Err x`) in refutable positions.
+    Or(Vec<Spanned<Self>>),
 }
 
 /// Owned decomposition of [`Pattern`] mirroring its variants so callers can
@@ -222,6 +224,7 @@ pub enum PatternParts<S> {
     },
     Typed(Box<Spanned<Pattern<S>>>, Box<Spanned<TypeExpr>>),
     As(Spanned<S>, Box<Spanned<Pattern<S>>>),
+    Or(Vec<Spanned<Pattern<S>>>),
 }
 
 impl<S: Copy> Pattern<S> {
@@ -263,11 +266,45 @@ impl<S: Copy> Pattern<S> {
                     core::mem::replace(p, Box::new(Spanned::new(Pattern::Wildcard, pspan))),
                 )
             }
+            Pattern::Or(alts) => PatternParts::Or(core::mem::take(alts)),
         }
     }
 }
 
 impl<S> Pattern<S> {
+    /// Iteratively checks whether `self` contains any [`Pattern::Or`] node.
+    pub fn contains_or(&self) -> bool {
+        let mut stack: Vec<&Pattern<S>> = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Pattern::Or(_) => return true,
+                Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => {}
+                Pattern::Label(_, inner) | Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                    stack.push(&inner.item);
+                }
+                Pattern::Tuple(xs) => {
+                    for x in xs {
+                        stack.push(&x.item);
+                    }
+                }
+                Pattern::List { head, rest } => {
+                    for x in head {
+                        stack.push(&x.item);
+                    }
+                    if let Some(r) = rest {
+                        stack.push(&r.item);
+                    }
+                }
+                Pattern::Record { fields, .. } => {
+                    for (_, p) in fields {
+                        stack.push(&p.item);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     #[inline]
     fn is_drop_leaf(&self) -> bool {
         matches!(self, Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_))
@@ -282,7 +319,7 @@ impl<S> Pattern<S> {
                     stack.push(child);
                 }
             }
-            Pattern::Tuple(xs) => {
+            Pattern::Tuple(xs) | Pattern::Or(xs) => {
                 for x in core::mem::take(xs) {
                     if !x.item.is_drop_leaf() {
                         stack.push(x.item);
@@ -635,6 +672,7 @@ pub enum Sugar<T> {
     NominalOpenRecord(String, Vec<(String, T)>), // `Cfg { host, .. }`
     Arrow(Box<T>, Box<T>), // `A -> B` in type position when LHS is not a value pattern
     TypeUnion(Vec<T>), // `A | B | ...` in type annotation position
+    PatternOr(Vec<T>), // `P1 | P2 | ...` in refutable pattern position
     TypeIntersection(Vec<T>), // `A & B & ...` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
     TypeApp(String, Vec<T>), // `Option[a]`, `Result[a, e]`, `List[a]` in type position
@@ -772,6 +810,7 @@ impl AST {
                 }
                 Sugar::Form(xs)
                 | Sugar::TypeUnion(xs)
+                | Sugar::PatternOr(xs)
                 | Sugar::TypeIntersection(xs)
                 | Sugar::TypeApp(_, xs) => {
                     for x in xs {
@@ -1314,6 +1353,26 @@ impl Pattern<SharedSymbol> {
                 let inner =
                     Pattern::try_from_spanned_depth(*pat_ast, resolve_name, eff_depth + 1)?;
                 Pattern::As(Spanned::new(alias_sym, alias_ast.span), Box::new(inner))
+            }
+            AstParts::Sugar(Sugar::PatternOr(raw_alts)) => {
+                let mut flat_alts: Vec<Spanned<Pattern<SharedSymbol>>> =
+                    Vec::with_capacity(raw_alts.len());
+                for alt_ast in raw_alts {
+                    let converted =
+                        Pattern::try_from_spanned_depth(alt_ast, resolve_name, eff_depth + 1)?;
+                    if matches!(converted.item, Pattern::Or(_)) {
+                        if let PatternParts::Or(nested) = converted.item.into_parts() {
+                            flat_alts.extend(nested);
+                        }
+                    } else {
+                        flat_alts.push(converted);
+                    }
+                }
+                if flat_alts.len() == 1 {
+                    let single = flat_alts.pop().unwrap();
+                    return Ok(Spanned::new(single.item, span));
+                }
+                Pattern::Or(flat_alts)
             }
             _ => return Err(("Unexpected construct inside pattern".into(), span)),
         };

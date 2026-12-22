@@ -184,7 +184,7 @@ impl Parser {
     /// Splits a lambda parameter AST (or multi-clause function LHS) into one
     /// or more curried parameter patterns, preserving constructor-application
     /// patterns (`Some x`, `Some Ok x`) while separating subsequent parameters.
-    pub(super) fn extract_lambda_params(
+    pub(super) fn extract_fn_clause_params(
         &self,
         left: Spanned<AST>,
     ) -> Result<Vec<Spanned<Pattern<SharedSymbol>>>, Syntax> {
@@ -224,6 +224,33 @@ impl Parser {
         } else {
             Ok(vec![self.ast_to_pattern(left)?])
         }
+    }
+
+    pub(super) fn reject_or_in_irrefutable_pattern(
+        pat: &Spanned<Pattern<SharedSymbol>>,
+        context: &str,
+    ) -> Result<(), Syntax> {
+        if pat.item.contains_or() {
+            return Err(Syntax::error(
+                &format!(
+                    "Or-patterns `|` are not allowed in {} (use `match`, `when-match`, `handle`/`restart` payloads, or function clauses)",
+                    context
+                ),
+                &pat.span,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn extract_lambda_params(
+        &self,
+        left: Spanned<AST>,
+    ) -> Result<Vec<Spanned<Pattern<SharedSymbol>>>, Syntax> {
+        let pats = self.extract_fn_clause_params(left)?;
+        for pat in &pats {
+            Self::reject_or_in_irrefutable_pattern(pat, "lambda parameters")?;
+        }
+        Ok(pats)
     }
 
     /// Parses a lambda definition (`p0 p1 ... -> body`, desugaring multi-parameter
@@ -345,7 +372,9 @@ impl Parser {
         left: Spanned<AST>,
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
-        let mut pats = vec![self.ast_to_pattern(left)?];
+        let first_pat = self.ast_to_pattern(left)?;
+        Self::reject_or_in_irrefutable_pattern(&first_pat, "`=` bindings")?;
+        let mut pats = vec![first_pat];
         let rhs_prec = Prec::Assign.left().unwrap_or(Prec::End);
         let rhs = loop {
             if self.depth + pats.len() >= super::MAX_PARSE_DEPTH {
@@ -375,7 +404,9 @@ impl Parser {
                         ));
                     }
                 }
-                pats.push(self.ast_to_pattern(next_lhs)?);
+                let next_pat = self.ast_to_pattern(next_lhs)?;
+                Self::reject_or_in_irrefutable_pattern(&next_pat, "`=` bindings")?;
+                pats.push(next_pat);
                 continue;
             }
             break next_lhs;
@@ -395,6 +426,7 @@ impl Parser {
         cur: &mut Cursor<'_>,
     ) -> Result<Spanned<AST>, Syntax> {
         let pattern = self.ast_to_pattern(left)?;
+        Self::reject_or_in_irrefutable_pattern(&pattern, "`:=` mutations")?;
         self.binop(pattern, cur, false, ResOp::MutAssign, |l, r| {
             AST::Base(Base::mut_assign(l, r))
         })
@@ -417,6 +449,7 @@ impl Parser {
 
         let lhs = self.expr(cur, Prec::Assign.left().unwrap_or(Prec::End))?;
         let pattern = self.ast_to_pattern(lhs)?;
+        Self::reject_or_in_irrefutable_pattern(&pattern, "`mut` declarations")?;
         if !pattern_binds_symbol(&pattern.item) {
             return Err(Syntax::error(
                 "`mut` declaration must bind at least one variable",
@@ -463,6 +496,7 @@ fn pattern_binds_symbol<S>(pattern: &Pattern<S>) -> bool {
         }
         Pattern::Typed(inner, _) => pattern_binds_symbol(&inner.item),
         Pattern::As(_, _) => true,
+        Pattern::Or(alts) => alts.iter().any(|a| pattern_binds_symbol(&a.item)),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }

@@ -518,8 +518,12 @@ impl Unifier {
 
         self.arena.level -= 1;
 
-        let (mut top_wanted, top_smartmatches) = self.pop_wanted_frame();
-        self.finalize_top_level_smartmatches(top_smartmatches, &mut top_wanted)?;
+        let (mut top_wanted, top_smartmatches, top_tuple_indices) = self.pop_wanted_frame();
+        self.finalize_top_level_deferred(
+            top_smartmatches,
+            top_tuple_indices,
+            &mut top_wanted,
+        )?;
         self.verify_residual_host_effects(&root_eff, opts.host_effect_sigs)?;
         self.improve_wanted_slice(&top_wanted)?;
         let scheme = self.generalize_checked(&ty, &target.span)?;

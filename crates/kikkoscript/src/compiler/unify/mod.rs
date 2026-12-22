@@ -57,8 +57,8 @@ pub(crate) use interface_bridge::{ExternalCheckOptions, ExternalDep, ExtractModu
 pub use traits::{ConstraintEffect, ContractKind, DictAccess, DictExpr, TraitPlan};
 
 use traits::{
-    ActiveSelfImpl, DeferredSmartMatch, GivenDict, ImplDef, ModuleTraitExports, TraitDef,
-    WantedConstraint,
+    ActiveSelfImpl, DeferredSmartMatch, DeferredTupleIndex, GivenDict, ImplDef, ModuleTraitExports,
+    TraitDef, WantedConstraint,
 };
 
 use crate::construct::tree::Pattern;
@@ -456,6 +456,12 @@ impl<K, V> TrailMap<K, V> {
         self.map.is_empty()
     }
 
+    pub(in crate::compiler::unify) fn clear(&mut self) {
+        debug_assert_eq!(self.recording_depth, 0);
+        self.map.clear();
+        self.trail.clear();
+    }
+
     pub(in crate::compiler::unify) fn mark(&mut self) -> usize {
         self.recording_depth += 1;
         self.trail.len()
@@ -593,6 +599,9 @@ pub(super) struct TrailMark {
     wanted_top_len: usize,
     smartmatch_stack_len: usize,
     smartmatch_top_len: usize,
+    tuple_index_stack_len: usize,
+    tuple_index_top_len: usize,
+    solved_tuple_indices_trail_len: usize,
     smartmatch_sites_trail_len: usize,
     given_dicts_len: usize,
     effect_scope_stack_len: usize,
@@ -871,6 +880,7 @@ pub(in crate::compiler::unify) struct DeclScopeMark {
     impls_len: usize,
     wanted_len: usize,
     sm_len: usize,
+    ti_len: usize,
     prev_scope_id: usize,
     live_mut_syms_len: usize,
     live_mod_syms_len: usize,
@@ -1010,6 +1020,11 @@ struct TraitCtx {
     wanted_stack: Vec<Vec<WantedConstraint>>,
     /// Stack of deferred `lhs ~~ rhs` constraints aligned 1-to-1 with `wanted_stack`.
     smartmatch_stack: Vec<Vec<DeferredSmartMatch>>,
+    /// Stack of deferred `target.index` tuple-projection constraints aligned 1-to-1 with `wanted_stack`.
+    tuple_index_stack: Vec<Vec<DeferredTupleIndex>>,
+    /// Trail-tracked IDs of `DeferredTupleIndex` entries solved while `trail_depth > 0`
+    /// so speculative backtracking never mutates outer `tuple_index_stack` frames.
+    solved_tuple_indices: TrailMap<usize, ()>,
     /// Undo trail for `trait_plan.smartmatch_sites` mutations during speculative backtracking.
     smartmatch_sites_trail: Vec<(crate::common::SpanKey, Option<DictExpr>)>,
     /// Next unique wanted-constraint ID for `DictExpr::Deferred`.
@@ -1165,6 +1180,8 @@ impl Unifier {
                 active_impl_given_start: Vec::new(),
                 wanted_stack: vec![Vec::new()],
                 smartmatch_stack: vec![Vec::new()],
+                tuple_index_stack: vec![Vec::new()],
+                solved_tuple_indices: TrailMap::new(),
                 smartmatch_sites_trail: Vec::new(),
                 next_constraint_id: 0,
                 next_synthetic_sym: meta.next_unique_id + 1,
@@ -1289,6 +1306,7 @@ impl Unifier {
             impls_len: self.traits.impl_defs.len(),
             wanted_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
             sm_len: self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+            ti_len: self.traits.tuple_index_stack.last().map_or(0, Vec::len),
             prev_scope_id,
             live_mut_syms_len: self.scopes.live_mut_syms.len(),
             live_mod_syms_len: self.scopes.live_mod_syms.len(),
@@ -1546,6 +1564,15 @@ impl Unifier {
             let has_local_trait = !local_trait_names.is_empty();
             if has_impls || has_local_trait {
                 resolve_res = (|| {
+                    if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
+                        if top_ti.len() > mark.ti_len {
+                            let new_tis = top_ti.split_off(mark.ti_len);
+                            let pending_ti = self.drain_resolved_tuple_indices(new_tis)?;
+                            if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
+                                top_ti.extend(pending_ti);
+                            }
+                        }
+                    }
                     if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
                         if top_sm.len() > mark.sm_len {
                             let new_sms = top_sm.split_off(mark.sm_len);
@@ -2720,8 +2747,12 @@ impl Unifier {
         let ty = unifier.infer(target, &root_eff)?;
         unifier.arena.level -= 1;
 
-        let (mut top_wanted, top_smartmatches) = unifier.pop_wanted_frame();
-        unifier.finalize_top_level_smartmatches(top_smartmatches, &mut top_wanted)?;
+        let (mut top_wanted, top_smartmatches, top_tuple_indices) = unifier.pop_wanted_frame();
+        unifier.finalize_top_level_deferred(
+            top_smartmatches,
+            top_tuple_indices,
+            &mut top_wanted,
+        )?;
         unifier.verify_residual_host_effects(&root_eff, host_effect_sigs)?;
         unifier.improve_wanted_slice(&top_wanted)?;
         let scheme = unifier.generalize_checked(&ty, &target.span)?;
@@ -2835,6 +2866,11 @@ impl Unifier {
                         Pattern::Record { fields, .. } => {
                             for (_, f) in fields {
                                 stack.push(&f.item);
+                            }
+                        }
+                        Pattern::Or(alts) => {
+                            for a in alts {
+                                stack.push(&a.item);
                             }
                         }
                         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -3082,8 +3118,12 @@ impl Unifier {
         let res = unifier.infer(sst, &root_eff);
         unifier.arena.level -= 1;
         let inferred = res.and_then(|ty| {
-            let (mut top_wanted, top_smartmatches) = unifier.pop_wanted_frame();
-            unifier.finalize_top_level_smartmatches(top_smartmatches, &mut top_wanted)?;
+            let (mut top_wanted, top_smartmatches, top_tuple_indices) = unifier.pop_wanted_frame();
+            unifier.finalize_top_level_deferred(
+                top_smartmatches,
+                top_tuple_indices,
+                &mut top_wanted,
+            )?;
             unifier.improve_wanted_slice(&top_wanted)?;
             let scheme = unifier.generalize_checked(&ty, &sst.span)?;
             let _ = unifier.resolve_wanted_for_scope(top_wanted, None, &[], &[], None, true)?;
@@ -5804,6 +5844,7 @@ impl Unifier {
         let effect_handles_trail_len = self.effects.effect_tag_handles.mark();
         let escape_sink_vars_trail_len = self.effects.escape_sink_ty_vars.mark();
         let escape_sink_row_vars_trail_len = self.effects.escape_sink_row_vars.mark();
+        let solved_tuple_indices_trail_len = self.traits.solved_tuple_indices.mark();
         let (side_expr_trail_len, side_field_trail_len) =
             if let Some(ref mut st) = self.trackers.side_table {
                 (st.expr_types.mark(), st.field_resolutions.mark())
@@ -5821,6 +5862,9 @@ impl Unifier {
             wanted_top_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
             smartmatch_stack_len: self.traits.smartmatch_stack.len(),
             smartmatch_top_len: self.traits.smartmatch_stack.last().map_or(0, Vec::len),
+            tuple_index_stack_len: self.traits.tuple_index_stack.len(),
+            tuple_index_top_len: self.traits.tuple_index_stack.last().map_or(0, Vec::len),
+            solved_tuple_indices_trail_len,
             smartmatch_sites_trail_len: self.traits.smartmatch_sites_trail.len(),
             given_dicts_len: self.traits.given_dicts.len(),
             effect_scope_stack_len: self.effects.effect_scope_stack.len(),
@@ -5871,6 +5915,9 @@ impl Unifier {
         self.effects
             .escape_sink_row_vars
             .commit(mark.escape_sink_row_vars_trail_len);
+        self.traits
+            .solved_tuple_indices
+            .commit(mark.solved_tuple_indices_trail_len);
         if let Some(ref mut st) = self.trackers.side_table {
             st.expr_types.commit(mark.side_expr_trail_len);
             st.field_resolutions.commit(mark.side_field_trail_len);
@@ -5880,6 +5927,12 @@ impl Unifier {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
             self.traits.smartmatch_sites_trail.clear();
+            if !self.traits.solved_tuple_indices.is_empty() {
+                for frame in &mut self.traits.tuple_index_stack {
+                    frame.retain(|ti| !self.traits.solved_tuple_indices.contains_key(&ti.id));
+                }
+                self.traits.solved_tuple_indices.clear();
+            }
             self.scopes.ann_scope_trail.clear();
             self.maybe_clear_effect_mut_logs();
             if self.scopes.decl_scope_depth == 0 && self.scopes.module_decl_base_stack.is_empty() {
@@ -5909,6 +5962,9 @@ impl Unifier {
         self.effects
             .escape_sink_row_vars
             .rollback(mark.escape_sink_row_vars_trail_len);
+        self.traits
+            .solved_tuple_indices
+            .rollback(mark.solved_tuple_indices_trail_len);
         if let Some(ref mut st) = self.trackers.side_table {
             st.expr_types.rollback(mark.side_expr_trail_len);
             st.field_resolutions.rollback(mark.side_field_trail_len);
@@ -5979,6 +6035,12 @@ impl Unifier {
         self.traits.smartmatch_stack.truncate(mark.smartmatch_stack_len);
         if let Some(top) = self.traits.smartmatch_stack.last_mut() {
             top.truncate(mark.smartmatch_top_len);
+        }
+        self.traits
+            .tuple_index_stack
+            .truncate(mark.tuple_index_stack_len);
+        if let Some(top) = self.traits.tuple_index_stack.last_mut() {
+            top.truncate(mark.tuple_index_top_len);
         }
         self.traits.given_dicts.truncate(mark.given_dicts_len);
         self.effects

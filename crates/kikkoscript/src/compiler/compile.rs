@@ -1201,6 +1201,12 @@ impl Compiler {
                 self.resolve_assign(alias.item)?;
                 self.destructure(inner, redeclare)?;
             }
+            Pattern::Or(_) => {
+                return Err(Syntax::error(
+                    "Or-pattern `|` is not allowed in irrefutable binding positions",
+                    &pattern.span,
+                ));
+            }
         }
         Ok(())
     }
@@ -1318,7 +1324,45 @@ impl Compiler {
                 self.resolve_assign(alias.item)?;
                 self.destructure_fallible(inner, fail_label)?;
             }
+            Pattern::Or(alts) => self.destructure_fallible_or(alts, fail_label)?,
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn destructure_fallible_or(
+        &mut self,
+        alts: &[Spanned<Pattern<UniqueSymbol>>],
+        fail_label: LabelId,
+    ) -> Result<(), Syntax> {
+        if alts.is_empty() {
+            self.code_buf.push(IrOp::Del);
+            self.code_buf.push(IrOp::Jump(fail_label));
+            return Ok(());
+        }
+        if alts.len() == 1 {
+            return self.destructure_fallible(&alts[0], fail_label);
+        }
+        // Non-duplicating O(pattern size) join-point lowering using existing
+        // opcodes: stack height is H+1 entering each alt and H at both
+        // `join_ok` (match) and `fail_label` (mismatch).
+        let join_ok = self.code_buf.new_label();
+        let last_idx = alts.len() - 1;
+        for (idx, alt) in alts.iter().enumerate() {
+            if idx < last_idx {
+                let next_alt = self.code_buf.new_label();
+                let alt_clear = self.arm_clear_locals(&alt.item, false)?;
+                self.code_buf.push(IrOp::Copy);
+                self.destructure_fallible(alt, next_alt)?;
+                self.code_buf.push(IrOp::Del);
+                self.code_buf.push(IrOp::Jump(join_ok));
+                self.code_buf.bind_label(next_alt);
+                self.emit_clear_locals(&alt_clear)?;
+            } else {
+                self.destructure_fallible(alt, fail_label)?;
+            }
+        }
+        self.code_buf.bind_label(join_ok);
         Ok(())
     }
 
@@ -1970,6 +2014,11 @@ fn count_pattern_writes(pattern: &Pattern<UniqueSymbol>, counts: &mut HashMap<Un
             *counts.entry(alias.item).or_insert(0) += 1;
             count_pattern_writes(&inner.item, counts);
         }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                count_pattern_writes(&first.item, counts);
+            }
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -2451,6 +2500,11 @@ fn collect_pattern_symbols(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymb
                 collect_pattern_symbols(&p.item, out);
             }
         }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_symbols(&first.item, out);
+            }
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -2465,6 +2519,7 @@ fn pattern_binds_any(pat: &Pattern<UniqueSymbol>) -> bool {
                 || rest.as_ref().is_some_and(|r| pattern_binds_any(&r.item))
         }
         Pattern::Record { fields, .. } => fields.iter().any(|(_, p)| pattern_binds_any(&p.item)),
+        Pattern::Or(alts) => alts.iter().any(|a| pattern_binds_any(&a.item)),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }
@@ -2477,7 +2532,8 @@ fn pattern_is_refutable(pat: &Pattern<UniqueSymbol>) -> bool {
         | Pattern::Label(_, _)
         | Pattern::Tuple(_)
         | Pattern::List { .. }
-        | Pattern::Record { .. } => true,
+        | Pattern::Record { .. }
+        | Pattern::Or(_) => true,
     }
 }
 
@@ -2488,6 +2544,7 @@ fn pattern_can_fail_after_binding(pat: &Pattern<UniqueSymbol>) -> bool {
             pattern_can_fail_after_binding(&inner.item)
         }
         Pattern::As(_, inner) => pattern_is_refutable(&inner.item),
+        Pattern::Or(alts) => alts.iter().any(|a| pattern_can_fail_after_binding(&a.item)),
         Pattern::Tuple(elems) => {
             let mut seen_binding = false;
             for elem in elems {

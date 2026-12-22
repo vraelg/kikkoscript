@@ -977,6 +977,9 @@ fn pat_uses_elab_names(
         Pattern::As(_, inner) => {
             pat_uses_elab_names(&inner.item, module_field_names, contract_names, has_contracts)
         }
+        Pattern::Or(alts) => alts.iter().any(|a| {
+            pat_uses_elab_names(&a.item, module_field_names, contract_names, has_contracts)
+        }),
     }
 }
 
@@ -1484,6 +1487,11 @@ fn collect_pat_unique_syms(pat: &Pattern<UniqueSymbol>, out: &mut HashSet<Unique
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pat_unique_syms(&p.item, out);
+            }
+        }
+        Pattern::Or(alts) => {
+            for a in alts {
+                collect_pat_unique_syms(&a.item, out);
             }
         }
     }

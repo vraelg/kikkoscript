@@ -317,6 +317,11 @@ fn record_pattern_candidates(
                     stack.push((fpat, pf));
                 }
             }
+            Pattern::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    stack.push((first, None));
+                }
+            }
             Pattern::Wildcard | Pattern::Lit(_) => {}
         }
     }

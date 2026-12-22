@@ -33,6 +33,44 @@ enum Pat {
     /// one of `matched_members`.
     TypeGuard(Vec<Ty>),
     Ctor { ctor: Ctor, args: Vec<Pat> },
+    /// Disjunctive or-pattern kept lazily in the matrix so nested `(A | B, C | D)`
+    /// avoids eager `2^k` row expansion and stays bounded by `MAX_EXHAUST_STEPS`.
+    Or(Vec<Pat>),
+}
+
+/// Visits every non-`Pat::Or` head pattern inside `pat` iteratively.
+fn visit_head_pats<'a, F: FnMut(&'a Pat)>(pat: &'a Pat, f: &mut F) {
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        if let Pat::Or(alts) = cur {
+            for alt in alts.iter().rev() {
+                stack.push(alt);
+            }
+        } else {
+            f(cur);
+        }
+    }
+}
+
+fn pat_has_list_any(pat: &Pat) -> bool {
+    let mut found = false;
+    visit_head_pats(pat, &mut |p| {
+        if matches!(p, Pat::Ctor { ctor: Ctor::ListAny, .. }) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn normalize_list_any_pat(pat: &Pat) -> Pat {
+    match pat {
+        Pat::Ctor {
+            ctor: Ctor::ListAny,
+            args,
+        } => args.first().cloned().unwrap_or(Pat::Wildcard),
+        Pat::Or(alts) => Pat::Or(alts.iter().map(normalize_list_any_pat).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Optional Hybrid B union type-guard coverage metadata for a single `match` arm.
@@ -193,7 +231,13 @@ pub(crate) fn check_match_with_guards<T, L: ExhaustLookup>(
     if let Ty::Union(members) = scrut_ty {
         let mut missing_members: Vec<String> = Vec::new();
         for member in members {
-            let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt);
+            let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt, &mut steps)
+                .map_err(|()| {
+                    Syntax::error(
+                        "Match exhaustiveness/redundancy check exceeded complexity limit",
+                        match_span,
+                    )
+                })?;
             let witness_opt = find_witness(
                 &sub_mat,
                 &[Pat::Wildcard],
@@ -301,7 +345,7 @@ pub(crate) fn uncovered_union_members<L: ExhaustLookup>(
     let mut steps = 0usize;
     let mut uncovered = Vec::new();
     for member in members {
-        let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt);
+        let sub_mat = filter_matrix_for_member(&matrix, member, &mut resolve_adt, &mut steps)?;
         let witness = find_witness(
             &sub_mat,
             &[Pat::Wildcard],
@@ -441,6 +485,22 @@ fn lower_pattern<L: ExhaustLookup>(pat: &Pattern<UniqueSymbol>, lookup: &L) -> P
                 args,
             }
         }
+        Pattern::Or(alts) => {
+            let mut flat = Vec::with_capacity(alts.len());
+            for alt in alts {
+                match lower_pattern(&alt.item, lookup) {
+                    Pat::Or(nested) => flat.extend(nested),
+                    other => flat.push(other),
+                }
+            }
+            if flat.is_empty() {
+                Pat::Wildcard
+            } else if flat.len() == 1 {
+                flat.pop().unwrap()
+            } else {
+                Pat::Or(flat)
+            }
+        }
     }
 }
 
@@ -474,15 +534,17 @@ where
             let (row_fields, _) = row.flatten();
             let mut key_set: BTreeSet<String> = BTreeSet::new();
             for pat in col_pats {
-                if let Pat::Ctor {
-                    ctor: Ctor::Record { nominal: None, keys },
-                    ..
-                } = pat
-                {
-                    for k in keys {
-                        key_set.insert(k.clone());
+                visit_head_pats(pat, &mut |p| {
+                    if let Pat::Ctor {
+                        ctor: Ctor::Record { nominal: None, keys },
+                        ..
+                    } = p
+                    {
+                        for k in keys {
+                            key_set.insert(k.clone());
+                        }
                     }
-                }
+                });
             }
             let keys: Vec<String> = key_set.into_iter().collect();
             let field_tys: Vec<Ty> = keys
@@ -522,17 +584,19 @@ where
             ExhaustTypeInfo::Record(row_fields) => {
                 let mut key_set: BTreeSet<String> = BTreeSet::new();
                 for pat in col_pats {
-                    if let Pat::Ctor {
-                        ctor: Ctor::Record { nominal, keys },
-                        ..
-                    } = pat
-                    {
-                        if nominal.is_none() || nominal.as_deref() == Some(name.as_str()) {
-                            for k in keys {
-                                key_set.insert(k.clone());
+                    visit_head_pats(pat, &mut |p| {
+                        if let Pat::Ctor {
+                            ctor: Ctor::Record { nominal, keys },
+                            ..
+                        } = p
+                        {
+                            if nominal.is_none() || nominal.as_deref() == Some(name.as_str()) {
+                                for k in keys {
+                                    key_set.insert(k.clone());
+                                }
                             }
                         }
-                    }
+                    });
                 }
                 let keys: Vec<String> = key_set.into_iter().collect();
                 let field_tys: Vec<Ty> = keys
@@ -653,15 +717,67 @@ fn expand_record_args(
     }
 }
 
-/// Specializes matrix `matrix` with respect to head constructor `ctor`.
-fn specialize_matrix(matrix: &[Vec<Pat>], ctor: &Ctor) -> Vec<Vec<Pat>> {
+/// Specializes matrix `matrix` with respect to head constructor `ctor`,
+/// lazily expanding column-0 [`Pat::Or`] alternatives under `MAX_EXHAUST_STEPS`.
+fn specialize_matrix(
+    matrix: &[Vec<Pat>],
+    ctor: &Ctor,
+    steps: &mut usize,
+) -> Result<Vec<Vec<Pat>>, ()> {
     let mut out = Vec::new();
     for row in matrix {
-        if let Some(spec) = specialize_row(row, ctor) {
-            out.push(spec);
+        if let Some((head, tail)) = row.split_first() {
+            specialize_head_into(head, tail, ctor, &mut out, steps)?;
         }
     }
-    out
+    Ok(out)
+}
+
+fn specialize_head_into(
+    head: &Pat,
+    tail: &[Pat],
+    ctor: &Ctor,
+    out: &mut Vec<Vec<Pat>>,
+    steps: &mut usize,
+) -> Result<(), ()> {
+    if let Pat::Or(alts) = head {
+        for alt in alts {
+            *steps += 1;
+            if *steps > MAX_EXHAUST_STEPS {
+                return Err(());
+            }
+            specialize_head_into(alt, tail, ctor, out, steps)?;
+        }
+        return Ok(());
+    }
+    if let Ctor::Record {
+        nominal,
+        keys: target_keys,
+    } = ctor
+    {
+        if let Some(mut expanded) = expand_record_args(head, nominal.as_deref(), target_keys) {
+            expanded.extend_from_slice(tail);
+            out.push(expanded);
+        }
+        return Ok(());
+    }
+    match head {
+        Pat::Wildcard => {
+            let mut row = vec![Pat::Wildcard; ctor.arity()];
+            row.extend_from_slice(tail);
+            out.push(row);
+        }
+        Pat::Ctor {
+            ctor: row_ctor,
+            args,
+        } if row_ctor == ctor => {
+            let mut row = args.clone();
+            row.extend_from_slice(tail);
+            out.push(row);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn specialize_row(row: &[Pat], ctor: &Ctor) -> Option<Vec<Pat>> {
@@ -693,15 +809,41 @@ fn specialize_row(row: &[Pat], ctor: &Ctor) -> Option<Vec<Pat>> {
     }
 }
 
-/// Default matrix `D(P)`: keeps only rows whose first pattern is a wildcard.
-fn default_matrix(matrix: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
-    matrix
-        .iter()
-        .filter_map(|row| match row.first() {
-            Some(Pat::Wildcard) => Some(row[1..].to_vec()),
-            _ => None,
-        })
-        .collect()
+/// Default matrix `D(P)`: keeps only rows whose first pattern is a wildcard
+/// (or contains a wildcard alternative inside column-0 [`Pat::Or`]).
+fn default_matrix(matrix: &[Vec<Pat>], steps: &mut usize) -> Result<Vec<Vec<Pat>>, ()> {
+    let mut out = Vec::new();
+    for row in matrix {
+        if let Some((head, tail)) = row.split_first() {
+            default_head_into(head, tail, &mut out, steps)?;
+        }
+    }
+    Ok(out)
+}
+
+fn default_head_into(
+    head: &Pat,
+    tail: &[Pat],
+    out: &mut Vec<Vec<Pat>>,
+    steps: &mut usize,
+) -> Result<(), ()> {
+    match head {
+        Pat::Wildcard => {
+            out.push(tail.to_vec());
+            Ok(())
+        }
+        Pat::Or(alts) => {
+            for alt in alts {
+                *steps += 1;
+                if *steps > MAX_EXHAUST_STEPS {
+                    return Err(());
+                }
+                default_head_into(alt, tail, out, steps)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Maranget's `U(P, q)` — returns `true` iff pattern vector `vec` can match
@@ -796,17 +938,74 @@ where
     }
 }
 
+fn filter_head_for_member<F>(
+    head: &Pat,
+    member: &Ty,
+    resolve_adt_ctors: &mut F,
+    steps: &mut usize,
+) -> Result<Option<Pat>, ()>
+where
+    F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
+{
+    match head {
+        Pat::Wildcard => Ok(Some(Pat::Wildcard)),
+        Pat::TypeGuard(matched) => {
+            if matched.iter().any(|m| m == member) {
+                Ok(Some(Pat::Wildcard))
+            } else {
+                Ok(None)
+            }
+        }
+        Pat::Ctor { ctor, .. } => {
+            if ctor_matches_member(ctor, member, true, resolve_adt_ctors) {
+                Ok(Some(head.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+        Pat::Or(alts) => {
+            let mut kept = Vec::new();
+            for alt in alts {
+                *steps += 1;
+                if *steps > MAX_EXHAUST_STEPS {
+                    return Err(());
+                }
+                if let Some(filtered) =
+                    filter_head_for_member(alt, member, resolve_adt_ctors, steps)?
+                {
+                    if matches!(filtered, Pat::Wildcard) {
+                        return Ok(Some(Pat::Wildcard));
+                    }
+                    match filtered {
+                        Pat::Or(nested) => kept.extend(nested),
+                        other => kept.push(other),
+                    }
+                }
+            }
+            if kept.is_empty() {
+                Ok(None)
+            } else if kept.len() == 1 {
+                Ok(Some(kept.pop().unwrap()))
+            } else {
+                Ok(Some(Pat::Or(kept)))
+            }
+        }
+    }
+}
+
 /// Filters `matrix` rows for a single concrete union member `member`:
 /// - `Pat::Wildcard` rows remain `Pat::Wildcard`.
 /// - `Pat::TypeGuard(matched)` rows matching `member` become `Pat::Wildcard`;
 ///   non-matching guards are dropped.
 /// - `Pat::Ctor` rows compatible with `member` are kept; incompatible
 ///   constructors are dropped.
+/// - `Pat::Or` rows keep only compatible alternatives, staying O(1) rows per arm.
 fn filter_matrix_for_member<F>(
     matrix: &[Vec<Pat>],
     member: &Ty,
     resolve_adt_ctors: &mut F,
-) -> Vec<Vec<Pat>>
+    steps: &mut usize,
+) -> Result<Vec<Vec<Pat>>, ()>
 where
     F: FnMut(&str, &[Ty]) -> Option<ExhaustTypeInfo>,
 {
@@ -815,24 +1014,14 @@ where
         let Some((head, tail)) = row.split_first() else {
             continue;
         };
-        match head {
-            Pat::Wildcard => out.push(row.clone()),
-            Pat::TypeGuard(matched) => {
-                if matched.iter().any(|m| m == member) {
-                    let mut new_row = Vec::with_capacity(row.len());
-                    new_row.push(Pat::Wildcard);
-                    new_row.extend_from_slice(tail);
-                    out.push(new_row);
-                }
-            }
-            Pat::Ctor { ctor, .. } => {
-                if ctor_matches_member(ctor, member, true, resolve_adt_ctors) {
-                    out.push(row.clone());
-                }
-            }
+        if let Some(new_head) = filter_head_for_member(head, member, resolve_adt_ctors, steps)? {
+            let mut new_row = Vec::with_capacity(row.len());
+            new_row.push(new_head);
+            new_row.extend_from_slice(tail);
+            out.push(new_row);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Maranget's witness-constructing `U_rec(P, q)`: returns `Some(witness_row)`
@@ -863,6 +1052,22 @@ where
         return Ok(Some(vec.to_vec()));
     }
 
+    // Maranget or-pattern rule: `(p1 | ... | pk, q...)` is useful against `P`
+    // iff at least one alternative `(pi, q...)` is useful against `P`.
+    if let Pat::Or(alts) = &vec[0] {
+        for alt in alts {
+            let mut sub_vec = Vec::with_capacity(vec.len());
+            sub_vec.push(alt.clone());
+            sub_vec.extend_from_slice(&vec[1..]);
+            if let Some(wit) =
+                find_witness(matrix, &sub_vec, col_tys, resolve_adt_ctors, steps)?
+            {
+                return Ok(Some(wit));
+            }
+        }
+        return Ok(None);
+    }
+
     let head_ty = &col_tys[0];
     let tail_tys = &col_tys[1..];
 
@@ -889,11 +1094,12 @@ where
                         None
                     }
                 }
+                Pat::Or(_) => unreachable!("Pat::Or handled above"),
             };
             let Some(head_pat) = member_vec0 else {
                 continue;
             };
-            let sub_mat = filter_matrix_for_member(matrix, member, resolve_adt_ctors);
+            let sub_mat = filter_matrix_for_member(matrix, member, resolve_adt_ctors, steps)?;
             let mut sub_vec = Vec::with_capacity(vec.len());
             sub_vec.push(head_pat);
             sub_vec.extend_from_slice(&vec[1..]);
@@ -912,33 +1118,23 @@ where
     // Once narrowed to a concrete `Ty::List(_)`, a spread-only pattern `[..r]`
     // (`Ctor::ListAny(r)`) matches every list iff `r` matches it.
     if matches!(head_ty, Ty::List(_)) {
-        let has_list_any = matches!(&vec[0], Pat::Ctor { ctor: Ctor::ListAny, .. })
+        let has_list_any = pat_has_list_any(&vec[0])
             || matrix
                 .iter()
-                .any(|r| matches!(r.first(), Some(Pat::Ctor { ctor: Ctor::ListAny, .. })));
+                .any(|r| r.first().is_some_and(pat_has_list_any));
         if has_list_any {
             let norm_mat: Vec<Vec<Pat>> = matrix
                 .iter()
                 .map(|r| {
                     let mut nr = r.clone();
-                    if let Some(Pat::Ctor {
-                        ctor: Ctor::ListAny,
-                        args,
-                    }) = nr.first().cloned()
-                    {
-                        nr[0] = args.into_iter().next().unwrap_or(Pat::Wildcard);
+                    if let Some(head) = nr.first() {
+                        nr[0] = normalize_list_any_pat(head);
                     }
                     nr
                 })
                 .collect();
             let mut norm_vec = vec.to_vec();
-            if let Pat::Ctor {
-                ctor: Ctor::ListAny,
-                args,
-            } = &norm_vec[0]
-            {
-                norm_vec[0] = args.first().cloned().unwrap_or(Pat::Wildcard);
-            }
+            norm_vec[0] = normalize_list_any_pat(&norm_vec[0]);
             return find_witness(&norm_mat, &norm_vec, col_tys, resolve_adt_ctors, steps);
         }
     }
@@ -958,7 +1154,7 @@ where
             return Ok(None);
         };
         let (rec_ctor, field_tys) = complete.into_iter().next().unwrap();
-        let spec_mat = specialize_matrix(matrix, &rec_ctor);
+        let spec_mat = specialize_matrix(matrix, &rec_ctor, steps)?;
         let Some(spec_vec) = specialize_row(vec, &rec_ctor) else {
             return Ok(None);
         };
@@ -979,10 +1175,11 @@ where
     }
 
     match &vec[0] {
+        Pat::Or(_) => unreachable!("Pat::Or handled above"),
         Pat::TypeGuard(_) => {
             // Outside a `Ty::Union` column (only reachable for non-union fallback),
             // conservatively treat as wildcard.
-            let def_mat = default_matrix(matrix);
+            let def_mat = default_matrix(matrix, steps)?;
             let Some(rest) =
                 find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors, steps)?
             else {
@@ -993,7 +1190,7 @@ where
             Ok(Some(res))
         }
         Pat::Ctor { ctor, args } => {
-            let spec_mat = specialize_matrix(matrix, ctor);
+            let spec_mat = specialize_matrix(matrix, ctor, steps)?;
             let mut spec_vec = args.clone();
             spec_vec.extend_from_slice(&vec[1..]);
             let mut next_tys = ctor_arg_types(ctor, head_ty, resolve_adt_ctors);
@@ -1018,11 +1215,13 @@ where
             // Gather head constructors that actually appear in column 0.
             let mut seen_ctors: Vec<Ctor> = Vec::new();
             for pat in &col_pats {
-                if let Pat::Ctor { ctor, .. } = pat {
-                    if !seen_ctors.contains(ctor) {
-                        seen_ctors.push(ctor.clone());
+                visit_head_pats(pat, &mut |p| {
+                    if let Pat::Ctor { ctor, .. } = p {
+                        if !seen_ctors.contains(ctor) {
+                            seen_ctors.push(ctor.clone());
+                        }
                     }
-                }
+                });
             }
 
             if let Some(all_ctors) = complete_ctors(head_ty, &col_pats, resolve_adt_ctors) {
@@ -1030,7 +1229,7 @@ where
                 if all_present {
                     // Complete signature present: test every constructor.
                     for (ctor, arg_tys) in all_ctors {
-                        let spec_mat = specialize_matrix(matrix, &ctor);
+                        let spec_mat = specialize_matrix(matrix, &ctor, steps)?;
                         let mut spec_vec = vec![Pat::Wildcard; ctor.arity()];
                         spec_vec.extend_from_slice(&vec[1..]);
                         let mut next_tys = arg_tys;
@@ -1049,7 +1248,7 @@ where
                 } else {
                     // At least one constructor is missing from column 0: check
                     // the default matrix `D(P)` for remaining columns.
-                    let def_mat = default_matrix(matrix);
+                    let def_mat = default_matrix(matrix, steps)?;
                     let Some(rest) =
                         find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors, steps)?
                     else {
@@ -1075,7 +1274,7 @@ where
             } else {
                 // Infinite or open type (`Int`, `String`, open `Variant`, `Var`):
                 // only a default wildcard row can cover all constructors.
-                let def_mat = default_matrix(matrix);
+                let def_mat = default_matrix(matrix, steps)?;
                 let Some(rest) =
                     find_witness(&def_mat, &vec[1..], tail_tys, resolve_adt_ctors, steps)?
                 else {
@@ -1096,6 +1295,10 @@ where
 {
     match pat {
         Pat::Wildcard | Pat::TypeGuard(_) => "_".to_string(),
+        Pat::Or(alts) => alts
+            .first()
+            .map(|a| format_witness(a, ty, resolve_adt_ctors))
+            .unwrap_or_else(|| "_".to_string()),
         Pat::Ctor { ctor, args } => match ctor {
             Ctor::Unit => "()".to_string(),
             Ctor::Bool(true) => "true".to_string(),

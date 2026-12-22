@@ -1689,6 +1689,11 @@ fn collect_pattern_names(
             }
             collect_pattern_names(&inner.item, sym_to_name, is_mut, out);
         }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_names(&first.item, sym_to_name, is_mut, out);
+            }
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }

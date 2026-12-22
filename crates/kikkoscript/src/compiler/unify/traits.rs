@@ -333,6 +333,23 @@ pub(super) struct DeferredSmartMatch {
     pub span: Span,
 }
 
+/// Hard cap on pending deferred tuple-index constraints across active scopes
+/// so adversarial programs cannot trigger unbounded constraint queues.
+pub(super) const MAX_DEFERRED_TUPLE_INDICES: usize = 4_096;
+
+/// Deferred `target.index` tuple-projection constraint recorded when `target`
+/// is an unresolved type variable (such as `.0`, `.0.1`, `.coords.1`, `.0.name`,
+/// or `t -> t.0`), solved once unification resolves `target` to a concrete tuple
+/// or union of tuples.
+#[derive(Debug, Clone)]
+pub(super) struct DeferredTupleIndex {
+    pub id: usize,
+    pub target_ty: Ty,
+    pub index: usize,
+    pub elem_ty: Ty,
+    pub span: Span,
+}
+
 /// Trait, impl, type, and boundary-contract exports collected when inferring a `mod do ... end` or file module.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleTraitExports {
@@ -359,12 +376,20 @@ impl Unifier {
     pub(super) fn push_wanted_frame(&mut self) {
         self.traits.wanted_stack.push(Vec::new());
         self.traits.smartmatch_stack.push(Vec::new());
+        self.traits.tuple_index_stack.push(Vec::new());
     }
 
-    pub(super) fn pop_wanted_frame(&mut self) -> (Vec<WantedConstraint>, Vec<DeferredSmartMatch>) {
+    pub(super) fn pop_wanted_frame(
+        &mut self,
+    ) -> (
+        Vec<WantedConstraint>,
+        Vec<DeferredSmartMatch>,
+        Vec<DeferredTupleIndex>,
+    ) {
         let wanted = self.traits.wanted_stack.pop().unwrap_or_default();
         let smartmatches = self.traits.smartmatch_stack.pop().unwrap_or_default();
-        (wanted, smartmatches)
+        let tuple_indices = self.traits.tuple_index_stack.pop().unwrap_or_default();
+        (wanted, smartmatches, tuple_indices)
     }
 
     pub(super) fn push_deferred_smartmatch(&mut self, sm: DeferredSmartMatch) {
@@ -372,6 +397,50 @@ impl Unifier {
             frame.push(sm);
         } else {
             self.traits.smartmatch_stack.push(vec![sm]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_pending_tuple_indices(&self) -> bool {
+        self.traits
+            .tuple_index_stack
+            .iter()
+            .any(|frame| !frame.is_empty())
+    }
+
+    pub(super) fn push_deferred_tuple_index(
+        &mut self,
+        target_ty: Ty,
+        index: usize,
+        elem_ty: Ty,
+        span: Span,
+    ) -> Result<(), Syntax> {
+        let total: usize = self.traits.tuple_index_stack.iter().map(Vec::len).sum();
+        if total >= MAX_DEFERRED_TUPLE_INDICES {
+            return Err(Syntax::error(
+                &format!(
+                    "Exceeded maximum pending deferred tuple-index constraints ({})",
+                    MAX_DEFERRED_TUPLE_INDICES
+                ),
+                &span,
+            ));
+        }
+        let id = self.alloc_constraint_id();
+        self.push_deferred_tuple_index_entry(DeferredTupleIndex {
+            id,
+            target_ty,
+            index,
+            elem_ty,
+            span,
+        });
+        Ok(())
+    }
+
+    pub(super) fn push_deferred_tuple_index_entry(&mut self, ti: DeferredTupleIndex) {
+        if let Some(frame) = self.traits.tuple_index_stack.last_mut() {
+            frame.push(ti);
+        } else {
+            self.traits.tuple_index_stack.push(vec![ti]);
         }
     }
 
@@ -562,6 +631,282 @@ impl Unifier {
         Ok(())
     }
 
+    /// Charges the cumulative string-weighted cost of all pending
+    /// `DeferredTupleIndex` entries across `tuple_index_stack` against
+    /// `self.limits.unify_steps`, failing closed at `MAX_UNIFY_STEPS`.
+    pub(super) fn charge_pending_tuple_indices_cost(&mut self, span: &Span) -> Result<(), Syntax> {
+        for frame in &self.traits.tuple_index_stack {
+            for ti in frame {
+                if self.traits.solved_tuple_indices.contains_key(&ti.id) {
+                    continue;
+                }
+                let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let cost = super::cost::tuple_index_cost_capped(ti, rem.saturating_add(1));
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    cost,
+                    "Type inference exceeded unification complexity limit while resolving tuple indices",
+                    span,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Attempts to discharge one [`DeferredTupleIndex`] constraint.
+    ///
+    /// Returns:
+    /// - `Ok(true)` when `ti.target_ty` resolved concretely to a tuple (or union
+    ///   of tuples) and `ti.elem_ty` was unified with the projected element type.
+    /// - `Ok(false)` when `ti.target_ty` (or a member of a union target) is still
+    ///   an unconstrained type variable that may unify with a tuple later.
+    /// - `Err(_)` when `ti.target_ty` is definitely a non-tuple type, a record /
+    ///   numeric / sequence variable, or an out-of-bounds tuple.
+    pub(super) fn try_solve_single_tuple_index(
+        &mut self,
+        ti: &DeferredTupleIndex,
+    ) -> Result<bool, Syntax> {
+        self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+        if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while resolving tuple indices",
+                &ti.span,
+            ));
+        }
+        match self.prune_ty(&ti.target_ty) {
+            Ty::Tuple(elems) => {
+                if let Some(elem) = elems.get(ti.index) {
+                    self.unify(&ti.elem_ty, elem, &ti.span)?;
+                    Ok(true)
+                } else {
+                    Err(Syntax::error(
+                        &format!(
+                            "Tuple index `.{}` is out of bounds for {}-element tuple `{}`",
+                            ti.index,
+                            elems.len(),
+                            self.resolve_ty(&ti.target_ty)
+                        ),
+                        &ti.span,
+                    ))
+                }
+            }
+            Ty::Union(members) => {
+                let mut proj_members = Vec::with_capacity(members.len());
+                let mut has_unresolved_var = false;
+                for m in &members {
+                    match self.prune_ty(m) {
+                        Ty::Tuple(elems) => {
+                            if let Some(elem) = elems.get(ti.index) {
+                                proj_members.push(elem.clone());
+                            } else {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Tuple index `.{}` is out of bounds for union member `{}`",
+                                        ti.index,
+                                        self.resolve_ty(m)
+                                    ),
+                                    &ti.span,
+                                ));
+                            }
+                        }
+                        Ty::Var(id) => {
+                            self.check_tuple_index_var_compatible(id, ti.index, &ti.span)?;
+                            has_unresolved_var = true;
+                        }
+                        _ => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot apply tuple index `.{}` to non-tuple union member `{}`",
+                                    ti.index,
+                                    self.resolve_ty(m)
+                                ),
+                                &ti.span,
+                            ));
+                        }
+                    }
+                }
+                if has_unresolved_var {
+                    return Ok(false);
+                }
+                let projected = Ty::union(proj_members);
+                self.unify(&ti.elem_ty, &projected, &ti.span)?;
+                Ok(true)
+            }
+            Ty::Var(id) => {
+                self.check_tuple_index_var_compatible(id, ti.index, &ti.span)?;
+                Ok(false)
+            }
+            _ => Err(Syntax::error(
+                &format!(
+                    "Cannot apply tuple index `.{}` to non-tuple type `{}`",
+                    ti.index,
+                    self.resolve_ty(&ti.target_ty)
+                ),
+                &ti.span,
+            )),
+        }
+    }
+
+    /// Rejects tuple indexing immediately when an unbound `TyVarId` already
+    /// carries a constraint incompatible with tuples (`RecordConstraint`,
+    /// `VarKind::Seq`, `VarKind::Numeric`, or `VarKind::Fractional`).
+    pub(super) fn check_tuple_index_var_compatible(
+        &self,
+        id: TyVarId,
+        tuple_idx: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if let Some(super::TyVarState::Unbound { kind, record, .. }) =
+            self.arena.ty_vars.get(id.0)
+        {
+            if record.is_some() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot apply tuple index `.{}` to record type `{}`",
+                        tuple_idx,
+                        self.resolve_ty(&Ty::Var(id))
+                    ),
+                    span,
+                ));
+            }
+            if matches!(kind, VarKind::Seq | VarKind::Numeric | VarKind::Fractional) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot apply tuple index `.{}` to non-tuple type `{}`",
+                        tuple_idx,
+                        self.resolve_ty(&Ty::Var(id))
+                    ),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a fixed-point pass solving any deferred tuple-index constraints
+    /// whose target has resolved to a concrete tuple (or union of tuples),
+    /// returning any constraints whose target remains an unconstrained variable.
+    pub(super) fn drain_resolved_tuple_indices(
+        &mut self,
+        mut pending: Vec<DeferredTupleIndex>,
+    ) -> Result<Vec<DeferredTupleIndex>, Syntax> {
+        if pending.is_empty() {
+            return Ok(pending);
+        }
+        for _ in 0..64 {
+            let mut any_changed = false;
+            let mut next_pending = Vec::with_capacity(pending.len());
+            for ti in pending {
+                if self.traits.solved_tuple_indices.contains_key(&ti.id) {
+                    continue;
+                }
+                if self.try_solve_single_tuple_index(&ti)? {
+                    any_changed = true;
+                } else {
+                    next_pending.push(ti);
+                }
+            }
+            pending = next_pending;
+            if !any_changed || pending.is_empty() {
+                break;
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Opportunistically drains all concrete deferred tuple-index constraints
+    /// across active stack frames.
+    ///
+    /// When `trail_depth == 0`, solved entries are removed directly from their
+    /// frames. When `trail_depth > 0` (speculative backtracking), outer frames
+    /// are never mutated; solved IDs are recorded in `solved_tuple_indices`
+    /// (`TrailMap`) so `rollback_trail` restores every constraint losslessly.
+    pub(super) fn drain_active_tuple_indices(&mut self, span: &Span) -> Result<(), Syntax> {
+        if !self.has_pending_tuple_indices() {
+            return Ok(());
+        }
+        self.charge_pending_tuple_indices_cost(span)?;
+        if self.arena.trail_depth == 0 {
+            for _ in 0..64 {
+                let mut any_changed = false;
+                let frame_count = self.traits.tuple_index_stack.len();
+                for idx in (0..frame_count).rev() {
+                    let items = core::mem::take(&mut self.traits.tuple_index_stack[idx]);
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut still_pending = Vec::with_capacity(items.len());
+                    let mut res = Ok(());
+                    let mut iter = items.into_iter();
+                    while let Some(ti) = iter.next() {
+                        if self.traits.solved_tuple_indices.contains_key(&ti.id) {
+                            continue;
+                        }
+                        match self.try_solve_single_tuple_index(&ti) {
+                            Ok(true) => any_changed = true,
+                            Ok(false) => still_pending.push(ti),
+                            Err(err) => {
+                                still_pending.push(ti);
+                                still_pending.extend(iter);
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+                    self.traits.tuple_index_stack[idx] = still_pending;
+                    res?;
+                }
+                if !any_changed || !self.has_pending_tuple_indices() {
+                    break;
+                }
+            }
+        } else {
+            for _ in 0..64 {
+                let mut any_changed = false;
+                let frame_count = self.traits.tuple_index_stack.len();
+                for idx in (0..frame_count).rev() {
+                    let len = self.traits.tuple_index_stack[idx].len();
+                    for pos in 0..len {
+                        let ti_id = self.traits.tuple_index_stack[idx][pos].id;
+                        if self.traits.solved_tuple_indices.contains_key(&ti_id) {
+                            continue;
+                        }
+                        let ti = self.traits.tuple_index_stack[idx][pos].clone();
+                        if self.try_solve_single_tuple_index(&ti)? {
+                            self.traits.solved_tuple_indices.insert(ti_id, ());
+                            any_changed = true;
+                        }
+                    }
+                }
+                if !any_changed {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports a compile-time error if any deferred tuple-index constraint
+    /// remains unresolved at a scope boundary (`mod`, `impl`, or top level).
+    pub(super) fn finalize_unresolved_tuple_indices(
+        &self,
+        pending: &[DeferredTupleIndex],
+    ) -> Result<(), Syntax> {
+        for ti in pending {
+            if self.traits.solved_tuple_indices.contains_key(&ti.id) {
+                continue;
+            }
+            return Err(Syntax::error(
+                &format!(
+                    "Tuple index `.{0}` requires a known tuple type; annotate the tuple parameter (e.g. `t :: (a, b) -> t.{0}`) or destructure with `(a, b)`",
+                    ti.index
+                ),
+                &ti.span,
+            ));
+        }
+        Ok(())
+    }
+
     /// Drains any concrete deferred smartmatches across all active
     /// `smartmatch_stack` frames into their corresponding `wanted_stack` frames
     /// when outside speculative backtracking (`trail_depth == 0`).
@@ -569,6 +914,7 @@ impl Unifier {
     /// speculative trail must use a non-destructive probe instead.
     pub(super) fn drain_all_concrete_smartmatches(&mut self, span: &Span) -> Result<(), Syntax> {
         debug_assert_eq!(self.arena.trail_depth, 0);
+        self.drain_active_tuple_indices(span)?;
         let total_pending: usize = self.traits.smartmatch_stack.iter().map(Vec::len).sum();
         if total_pending == 0 {
             return Ok(());
@@ -1425,11 +1771,13 @@ impl Unifier {
                     }
                 }
 
-                // Solve every wanted constraint and deferred smartmatch emitted inside the impl body.
-                let (mut wanted, smartmatches) = self.pop_wanted_frame();
+                // Solve every wanted constraint, deferred smartmatch, and deferred tuple index emitted inside the impl body.
+                let (mut wanted, smartmatches, tuple_indices) = self.pop_wanted_frame();
                 self.default_fractional_vars_above(outer_level);
+                let mut pending_ti = self.drain_resolved_tuple_indices(tuple_indices)?;
                 let pending_sm =
                     self.drain_resolved_smartmatches(smartmatches, &mut wanted, false)?;
+                pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
                 for sm in pending_sm {
                     let has_outer_var = self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before)
                         || self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before);
@@ -1442,6 +1790,18 @@ impl Unifier {
                         self.unify(&w_lt, &w_rt, &sm.span)?;
                     }
                 }
+                pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+                let mut unresolved_local_ti = Vec::new();
+                for ti in pending_ti {
+                    let has_outer_var = self.ty_has_var_below_idx(&ti.target_ty, ty_vars_before)
+                        || self.ty_has_var_below_idx(&ti.elem_ty, ty_vars_before);
+                    if has_outer_var && !self.traits.tuple_index_stack.is_empty() {
+                        self.push_deferred_tuple_index_entry(ti);
+                    } else {
+                        unresolved_local_ti.push(ti);
+                    }
+                }
+                self.finalize_unresolved_tuple_indices(&unresolved_local_ti)?;
                 for wc in wanted {
                     let target = self.resolve_ty(&wc.ty);
                     if let Some((dict, uses_sink)) = self.solve_constraint(
@@ -2518,24 +2878,31 @@ impl Unifier {
         Ok(pending)
     }
 
-    /// Finalizes all deferred `~~` smartmatches at program top-level: resolves
-    /// concrete RHSs, defaults unconstrained `Fractional` variables to `Rat`,
-    /// re-runs concrete resolution, and falls back to value-equality unification
-    /// for any still-unconstrained `Ty::Var` RHS.
-    pub(super) fn finalize_top_level_smartmatches(
+    /// Finalizes all deferred `~~` smartmatches and tuple-index projections at
+    /// program top-level: resolves concrete tuple indices and RHSs, defaults
+    /// unconstrained `Fractional` variables to `Rat`, re-runs resolution, falls
+    /// back to value-equality unification for any still-unconstrained `~~` RHS,
+    /// and rejects any remaining unresolved tuple-index constraint.
+    pub(super) fn finalize_top_level_deferred(
         &mut self,
         smartmatches: Vec<DeferredSmartMatch>,
+        tuple_indices: Vec<DeferredTupleIndex>,
         wanted: &mut Vec<WantedConstraint>,
     ) -> Result<(), Syntax> {
-        let pending = self.drain_resolved_smartmatches(smartmatches, wanted, false)?;
+        let mut pending_ti = self.drain_resolved_tuple_indices(tuple_indices)?;
+        let pending_sm = self.drain_resolved_smartmatches(smartmatches, wanted, false)?;
+        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
         self.default_fractional_vars_above(0);
-        let remaining = self.drain_resolved_smartmatches(pending, wanted, false)?;
-        for sm in remaining {
+        let remaining_sm = self.drain_resolved_smartmatches(pending_sm, wanted, false)?;
+        for sm in remaining_sm {
             self.clear_smartmatch_site(sm.span.key());
             let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
             let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
             self.unify(&w_lt, &w_rt, &sm.span)?;
         }
+        self.improve_wanted_slice(wanted)?;
+        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        self.finalize_unresolved_tuple_indices(&pending_ti)?;
         Ok(())
     }
 
@@ -4141,7 +4508,8 @@ impl Unifier {
             };
             let mark = self.begin_trail();
             let inst = self.instantiate_impl_template(&tmpl, pcount, ecount);
-            let ok = self.unify(&inst, resolved, span).is_ok();
+            let ok = self.unify(&inst, resolved, span).is_ok()
+                && self.drain_active_tuple_indices(span).is_ok();
             self.rollback_trail(mark);
             if ok {
                 if matching_idx.is_some() {

@@ -1370,6 +1370,11 @@ fn insert_pattern_symbols(pat: &Pattern<UniqueSymbol>, set: &mut HashSet<UniqueS
                 insert_pattern_symbols(&p.item, set);
             }
         }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                insert_pattern_symbols(&first.item, set);
+            }
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -1393,6 +1398,9 @@ fn pattern_binds_symbol(pat: &Pattern<UniqueSymbol>, target: UniqueSymbol) -> bo
         Pattern::Record { fields, .. } => fields
             .iter()
             .any(|(_, p)| pattern_binds_symbol(&p.item, target)),
+        Pattern::Or(alts) => alts
+            .first()
+            .is_some_and(|first| pattern_binds_symbol(&first.item, target)),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }
@@ -1425,6 +1433,11 @@ fn kill_pattern_symbols(pat: &Pattern<UniqueSymbol>, live: &mut LiveState) {
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 kill_pattern_symbols(&p.item, live);
+            }
+        }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                kill_pattern_symbols(&first.item, live);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}

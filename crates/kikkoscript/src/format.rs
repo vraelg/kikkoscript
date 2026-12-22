@@ -364,7 +364,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     type_mode = transition_type_mode_on_newline(
                         type_mode,
                         prev_line_last_tok,
-                        tok,
+                        src,
+                        tokens,
+                        idx,
                         had_blank_line,
                     );
                 }
@@ -907,12 +909,58 @@ fn is_decl_head_keyword(tok: &RawToken<'_>) -> bool {
     ) || matches!(&tok.token, Token::Op(op, _) if op == "@")
 }
 
+/// Returns `true` when `tokens[bar_idx]` is a leading `|` introducing a new
+/// `match`/`handle`/`restart` arm (including stacked cross-line arms) rather
+/// than a multiline union-type continuation after an inline `::` annotation.
+fn is_match_arm_bar_line(src: &str, tokens: &[RawToken<'_>], bar_idx: usize) -> bool {
+    if !matches!(&tokens[bar_idx].token, Token::Op(op, _) if op == "|") {
+        return false;
+    }
+    let mut depth: usize = 0;
+    let mut i = bar_idx + 1;
+    while i < tokens.len() {
+        let prev = &tokens[i - 1];
+        let curr = &tokens[i];
+        if depth == 0 && prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
+            if matches!(&curr.token, Token::Op(op, _) if op == "|") {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        match &curr.token {
+            Token::Open(_) => depth += 1,
+            Token::Close(_) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Token::Iden(kw) if kw == "do" => depth += 1,
+            Token::Iden(kw) if kw == "end" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Token::Op(op, _) if depth == 0 && op == "->" => return true,
+            Token::Op(op, _) if depth == 0 && op == "=" => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn transition_type_mode_on_newline(
     mode: TypeMode,
     prev_last: Option<&RawToken<'_>>,
-    next_first: &RawToken<'_>,
+    src: &str,
+    tokens: &[RawToken<'_>],
+    next_idx: usize,
     had_blank_line: bool,
 ) -> TypeMode {
+    let next_first = &tokens[next_idx];
     if had_blank_line {
         return TypeMode::Value;
     }
@@ -978,6 +1026,9 @@ fn transition_type_mode_on_newline(
             }
         }
         TypeMode::InlineTypeAnn => {
+            if is_match_arm_bar_line(src, tokens, next_idx) {
+                return TypeMode::Value;
+            }
             let prev_cont = prev_last.is_some_and(|p| {
                 matches!(&p.token, Token::Op(op, _) if matches!(op.as_str(), "::" | "|" | "&"))
                     || matches!(&p.token, Token::Iden(kw) if matches!(kw.as_str(), "can" | "not"))
@@ -1680,5 +1731,56 @@ end
         assert_eq!(once, expected);
         let twice = format_source(&once).expect("reformat option I conditionals");
         assert_eq!(once, twice, "option I formatting must be idempotent");
+    }
+
+    #[test]
+    fn formats_tuple_projections_and_or_patterns_idempotently() {
+        let messy = "\
+a = pairs |> map .0
+b = nested |> map .0.1
+c = users |> map .coords.1
+d = items |> map .0.name
+
+m1 = x -> match x do
+  | 1 | 2 | 3 -> :small
+  | _ -> :other
+end
+
+m2 = x -> match x do
+  | 0 -> y :: Int | String
+  | Foo [1, 2] -> z
+  | Tok-Plus
+  | Tok-Minus -> :add
+  | Ok v
+  | Err v if v > 0 -> v
+end
+";
+        let expected = "\
+a = pairs |> map .0
+b = nested |> map .0.1
+c = users |> map .coords.1
+d = items |> map .0.name
+
+m1 = x -> match x do
+    | 1 | 2 | 3 -> :small
+    | _ -> :other
+end
+
+m2 = x -> match x do
+    | 0 -> y :: Int | String
+    | Foo [1, 2] -> z
+    | Tok-Plus
+    | Tok-Minus -> :add
+    | Ok v
+    | Err v if v > 0 -> v
+end
+";
+        let once = format_source(messy).expect("format tuple projections and or-patterns");
+        assert_eq!(once, expected);
+        let twice = format_source(&once).expect("reformat tuple projections and or-patterns");
+        assert_eq!(
+            once, twice,
+            "tuple projection and or-pattern formatting must be idempotent"
+        );
     }
 }

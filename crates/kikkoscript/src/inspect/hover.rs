@@ -615,6 +615,11 @@ fn collect_pattern_hovers(
                     stack.push(PatHoverWork::Pat(p));
                 }
             }
+            Pattern::Or(alts) => {
+                for alt in alts.iter().rev() {
+                    stack.push(PatHoverWork::Pat(alt));
+                }
+            }
             Pattern::Wildcard | Pattern::Lit(_) => {}
         }
     }

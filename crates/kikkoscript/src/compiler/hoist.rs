@@ -1312,6 +1312,12 @@ impl Hoister {
                     )?),
                 )
             }
+            PatternParts::Or(_) => {
+                return Err(Syntax::error(
+                    "Or-patterns `|` are not allowed in irrefutable bindings or lambda parameters",
+                    &span,
+                ));
+            }
         };
 
         Ok(Spanned::new(item, span))
@@ -1422,62 +1428,262 @@ impl Hoister {
                     Box::new(self.walk_mut_pattern(*inner)?),
                 )
             }
+            PatternParts::Or(_) => {
+                return Err(Syntax::error(
+                    "Or-patterns `|` are not allowed in `:=` mutations",
+                    &span,
+                ));
+            }
         };
 
         Ok(Spanned::new(item, span))
     }
 
-    /// Walks a `match` arm pattern, allocating fresh arm-scoped `UniqueSymbol`s
-    /// that shadow outer bindings only for the duration of this arm.
+    /// Walks a `match` / `handle` / `restart` arm pattern, allocating fresh
+    /// arm-scoped `UniqueSymbol`s that shadow outer bindings only for the
+    /// duration of this arm. Enforces exact binding-set equality and forbids
+    /// duplicate bindings within any alternative of a [`Pattern::Or`].
     fn walk_match_pattern(
         &mut self,
         pattern: Spanned<Pattern<SharedSymbol>>,
-    ) -> Spanned<Pattern<UniqueSymbol>> {
+    ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
+        let outer_bound = HashSet::new();
+        let mut seen = BTreeMap::new();
+        self.walk_match_pattern_inner(pattern, false, &outer_bound, None, &mut seen)
+    }
+
+    fn bind_match_pattern_sym(
+        &mut self,
+        shared: SharedSymbol,
+        span: &Span,
+        in_or: bool,
+        outer_bound: &HashSet<SharedSymbol>,
+        reuse_map: Option<&HashMap<SharedSymbol, UniqueSymbol>>,
+        cur_seen: &mut BTreeMap<SharedSymbol, (UniqueSymbol, Span)>,
+    ) -> Result<UniqueSymbol, Syntax> {
+        if in_or && (cur_seen.contains_key(&shared) || outer_bound.contains(&shared)) {
+            let name = self
+                .shared_names
+                .get(&shared)
+                .map(|s| s.as_str())
+                .unwrap_or("variable");
+            return Err(Syntax::error(
+                &format!(
+                    "Duplicate variable binding `{}` within an or-pattern alternative",
+                    name
+                ),
+                span,
+            ));
+        }
+        let unique = if let Some(&reused) = reuse_map.and_then(|m| m.get(&shared)) {
+            reused
+        } else {
+            let u = self.symbol_table.push(shared);
+            self.local_scope().bind_arm_local(shared, u);
+            u
+        };
+        cur_seen.insert(shared, (unique, span.clone()));
+        Ok(unique)
+    }
+
+    fn walk_match_pattern_inner(
+        &mut self,
+        pattern: Spanned<Pattern<SharedSymbol>>,
+        in_or: bool,
+        outer_bound: &HashSet<SharedSymbol>,
+        reuse_map: Option<&HashMap<SharedSymbol, UniqueSymbol>>,
+        cur_seen: &mut BTreeMap<SharedSymbol, (UniqueSymbol, Span)>,
+    ) -> Result<Spanned<Pattern<UniqueSymbol>>, Syntax> {
         use crate::construct::tree::PatternParts;
+        let span = pattern.span;
         let item = match pattern.item.into_parts() {
             PatternParts::Wildcard => Pattern::Wildcard,
             PatternParts::Symbol(shared) => {
-                let unique = self.symbol_table.push(shared);
-                self.local_scope().bind_arm_local(shared, unique);
+                let unique = self.bind_match_pattern_sym(
+                    shared,
+                    &span,
+                    in_or,
+                    outer_bound,
+                    reuse_map,
+                    cur_seen,
+                )?;
                 Pattern::Symbol(unique)
             }
             PatternParts::Lit(l) => Pattern::Lit(l),
-            PatternParts::Label(name, p) => {
-                Pattern::Label(name, Box::new(self.walk_match_pattern(*p)))
-            }
+            PatternParts::Label(name, p) => Pattern::Label(
+                name,
+                Box::new(self.walk_match_pattern_inner(
+                    *p,
+                    in_or,
+                    outer_bound,
+                    reuse_map,
+                    cur_seen,
+                )?),
+            ),
             PatternParts::Tuple(t) => Pattern::Tuple(
                 t.into_iter()
-                    .map(|c| self.walk_match_pattern(c))
-                    .collect::<Vec<_>>(),
+                    .map(|c| {
+                        self.walk_match_pattern_inner(c, in_or, outer_bound, reuse_map, cur_seen)
+                    })
+                    .collect::<Result<Vec<_>, Syntax>>()?,
             ),
             PatternParts::List { head, rest } => Pattern::List {
                 head: head
                     .into_iter()
-                    .map(|c| self.walk_match_pattern(c))
-                    .collect(),
-                rest: rest.map(|r| Box::new(self.walk_match_pattern(*r))),
+                    .map(|c| {
+                        self.walk_match_pattern_inner(c, in_or, outer_bound, reuse_map, cur_seen)
+                    })
+                    .collect::<Result<Vec<_>, Syntax>>()?,
+                rest: match rest {
+                    Some(r) => Some(Box::new(self.walk_match_pattern_inner(
+                        *r,
+                        in_or,
+                        outer_bound,
+                        reuse_map,
+                        cur_seen,
+                    )?)),
+                    None => None,
+                },
             },
             PatternParts::Record { name, fields, open } => Pattern::Record {
                 name,
                 fields: fields
                     .into_iter()
-                    .map(|(k, p)| (k, self.walk_match_pattern(p)))
-                    .collect(),
+                    .map(|(k, p)| {
+                        Ok((
+                            k,
+                            self.walk_match_pattern_inner(
+                                p,
+                                in_or,
+                                outer_bound,
+                                reuse_map,
+                                cur_seen,
+                            )?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, Syntax>>()?,
                 open,
             },
-            PatternParts::Typed(inner, ty) => {
-                Pattern::Typed(Box::new(self.walk_match_pattern(*inner)), ty)
-            }
+            PatternParts::Typed(inner, ty) => Pattern::Typed(
+                Box::new(self.walk_match_pattern_inner(
+                    *inner,
+                    in_or,
+                    outer_bound,
+                    reuse_map,
+                    cur_seen,
+                )?),
+                ty,
+            ),
             PatternParts::As(alias, inner) => {
-                let bound = self.resolve_bind(alias.item, false, true);
+                let bound = self.bind_match_pattern_sym(
+                    alias.item,
+                    &alias.span,
+                    in_or,
+                    outer_bound,
+                    reuse_map,
+                    cur_seen,
+                )?;
                 Pattern::As(
                     Spanned::new(bound, alias.span),
-                    Box::new(self.walk_match_pattern(*inner)),
+                    Box::new(self.walk_match_pattern_inner(
+                        *inner,
+                        in_or,
+                        outer_bound,
+                        reuse_map,
+                        cur_seen,
+                    )?),
                 )
+            }
+            PatternParts::Or(alts) => {
+                self.walk_match_or_pattern(alts, outer_bound, reuse_map, cur_seen)?
             }
         };
 
-        Spanned::new(item, pattern.span)
+        Ok(Spanned::new(item, span))
+    }
+
+    #[inline(never)]
+    fn walk_match_or_pattern(
+        &mut self,
+        alts: Vec<Spanned<Pattern<SharedSymbol>>>,
+        outer_bound: &HashSet<SharedSymbol>,
+        reuse_map: Option<&HashMap<SharedSymbol, UniqueSymbol>>,
+        cur_seen: &mut BTreeMap<SharedSymbol, (UniqueSymbol, Span)>,
+    ) -> Result<Pattern<UniqueSymbol>, Syntax> {
+        let mut iter = alts.into_iter();
+        let Some(first_alt) = iter.next() else {
+            return Ok(Pattern::Wildcard);
+        };
+        let mut child_outer: HashSet<SharedSymbol> = outer_bound.clone();
+        child_outer.extend(cur_seen.keys().copied());
+
+        let mut alt0_seen: BTreeMap<SharedSymbol, (UniqueSymbol, Span)> = BTreeMap::new();
+        let first_walked = self.walk_match_pattern_inner(
+            first_alt,
+            true,
+            &child_outer,
+            reuse_map,
+            &mut alt0_seen,
+        )?;
+
+        let mut branch_reuse: HashMap<SharedSymbol, UniqueSymbol> =
+            reuse_map.cloned().unwrap_or_default();
+        for (&s, &(u, _)) in &alt0_seen {
+            branch_reuse.insert(s, u);
+        }
+
+        let mut walked_alts = Vec::new();
+        walked_alts.push(first_walked);
+
+        for alt in iter {
+            let alt_span = alt.span.clone();
+            let mut alti_seen: BTreeMap<SharedSymbol, (UniqueSymbol, Span)> = BTreeMap::new();
+            let walked = self.walk_match_pattern_inner(
+                alt,
+                true,
+                &child_outer,
+                Some(&branch_reuse),
+                &mut alti_seen,
+            )?;
+            for (&s, (_, sp)) in &alti_seen {
+                if !alt0_seen.contains_key(&s) {
+                    let name = self
+                        .shared_names
+                        .get(&s)
+                        .map(|n| n.as_str())
+                        .unwrap_or("variable");
+                    return Err(Syntax::error(
+                        &format!(
+                            "Variable `{}` is bound in this alternative of an or-pattern but missing from an earlier alternative",
+                            name
+                        ),
+                        sp,
+                    ));
+                }
+            }
+            for &s in alt0_seen.keys() {
+                if !alti_seen.contains_key(&s) {
+                    let name = self
+                        .shared_names
+                        .get(&s)
+                        .map(|n| n.as_str())
+                        .unwrap_or("variable");
+                    return Err(Syntax::error(
+                        &format!(
+                            "Variable `{}` is missing from this alternative of an or-pattern (every alternative must bind the same variables)",
+                            name
+                        ),
+                        &alt_span,
+                    ));
+                }
+            }
+            walked_alts.push(walked);
+        }
+
+        for (s, entry) in alt0_seen {
+            cur_seen.insert(s, entry);
+        }
+        Ok(Pattern::Or(walked_alts))
     }
 
     /// Interns or looks up a `SharedSymbol` for `name` (used when expanding
@@ -2360,7 +2566,14 @@ impl Hoister {
 
         for arm in arms {
             self.enter_arm();
-            let pattern = self.walk_match_pattern(arm.pattern);
+            let pat_res = self.walk_match_pattern(arm.pattern);
+            let pattern = match pat_res {
+                Ok(p) => p,
+                Err(err) => {
+                    self.exit_arm();
+                    return Err(err);
+                }
+            };
             let guard = arm.guard.map(|g| self.walk(g));
             let body = self.walk(arm.body);
             self.exit_arm();
@@ -2391,7 +2604,14 @@ impl Hoister {
             HandleArmKind::Warn => HandleArmMatch::Warn,
         };
         self.enter_arm();
-        let pattern = self.walk_match_pattern(arm.pattern);
+        let pat_res = self.walk_match_pattern(arm.pattern);
+        let pattern = match pat_res {
+            Ok(p) => p,
+            Err(err) => {
+                self.exit_arm();
+                return Err(err);
+            }
+        };
         let guard = arm.guard.map(|g| self.walk(g));
         let arm_body = self.walk(arm.body);
         self.exit_arm();
@@ -2464,7 +2684,14 @@ impl Hoister {
         let mut sst_arms = Vec::with_capacity(arms.len());
         for arm in arms {
             self.enter_arm();
-            let pattern = self.walk_match_pattern(arm.pattern);
+            let pat_res = self.walk_match_pattern(arm.pattern);
+            let pattern = match pat_res {
+                Ok(p) => p,
+                Err(err) => {
+                    self.exit_arm();
+                    return Err(err);
+                }
+            };
             let arm_body = self.walk(arm.body);
             self.exit_arm();
             sst_arms.push(RestartArm {

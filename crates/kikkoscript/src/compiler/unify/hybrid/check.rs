@@ -885,6 +885,7 @@ impl Unifier {
             &body.span,
             |u| u.check_expr(body, exp_ret, exp_eff),
         )?;
+        self.drain_active_tuple_indices(&body.span)?;
         // Drain deferred smartmatches created inside this arm
         // before inspecting `smartmatch_sites_trail`, so higher-order
         // or helper-deferred `~~` calls (e.g. `zip-with (a b -> a ~~ b)`)
@@ -1440,7 +1441,7 @@ impl Unifier {
                         break;
                     }
                 }
-                if all_ok {
+                if all_ok && self.drain_active_tuple_indices(span).is_ok() {
                     let cand_sites = self.take_trait_plan_sites();
                     self.restore_trait_plan_sites(saved_sites);
                     self.merge_trait_plan_sites(cand_sites);
@@ -1525,7 +1526,10 @@ impl Unifier {
         for candidate in members {
             let mark = self.begin_trail();
             let saved_sites = self.take_trait_plan_sites();
-            match self.check_expr(expr, candidate, eff) {
+            match self
+                .check_expr(expr, candidate, eff)
+                .and_then(|()| self.drain_active_tuple_indices(&expr.span))
+            {
                 Ok(()) => {
                     let cand_sites = self.take_trait_plan_sites();
                     self.restore_trait_plan_sites(saved_sites);
@@ -1671,7 +1675,9 @@ impl Unifier {
                     containing_indices.push(idx);
                 } else {
                     let arm_mark = self.begin_trail();
-                    if self.check_subtype(&resolved_arg, &a_arg_res, arg_span).is_ok() {
+                    if self.check_subtype(&resolved_arg, &a_arg_res, arg_span).is_ok()
+                        && self.drain_active_tuple_indices(arg_span).is_ok()
+                    {
                         // Commit winning arm unification bindings (e.g. `?a := Int`
                         // when matching `Option Int` against `Option ?a -> ?a`).
                         self.commit_trail(arm_mark);

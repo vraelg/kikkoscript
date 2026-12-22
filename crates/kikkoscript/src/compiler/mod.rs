@@ -93,6 +93,7 @@ fn pat_contains_decimal<S>(pat: &Pattern<S>) -> bool {
         Pattern::Record { fields, .. } => {
             fields.iter().any(|(_, p)| pat_contains_decimal(&p.item))
         }
+        Pattern::Or(alts) => alts.iter().any(|a| pat_contains_decimal(&a.item)),
     }
 }
 
@@ -536,6 +537,7 @@ pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             AST::Sugar(s) => match s {
                 crate::construct::tree::Sugar::Form(xs)
                 | crate::construct::tree::Sugar::TypeUnion(xs)
+                | crate::construct::tree::Sugar::PatternOr(xs)
                 | crate::construct::tree::Sugar::TypeIntersection(xs)
                 | crate::construct::tree::Sugar::TypeApp(_, xs) => {
                     for x in xs {
@@ -649,6 +651,7 @@ pub(crate) fn ast_contains_effect_or_signal(ast: &AST) -> bool {
             AST::Sugar(s) => match s {
                 crate::construct::tree::Sugar::Form(xs)
                 | crate::construct::tree::Sugar::TypeUnion(xs)
+                | crate::construct::tree::Sugar::PatternOr(xs)
                 | crate::construct::tree::Sugar::TypeIntersection(xs)
                 | crate::construct::tree::Sugar::TypeApp(_, xs) => {
                     for x in xs {

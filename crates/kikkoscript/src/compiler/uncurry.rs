@@ -43,7 +43,7 @@ fn is_irrefutable_uncurry_pattern(pat: &Pattern<UniqueSymbol>) -> bool {
         Pattern::Record { fields, .. } => fields
             .iter()
             .all(|(_, field_pat)| is_irrefutable_uncurry_pattern(&field_pat.item)),
-        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } => false,
+        Pattern::Lit(_) | Pattern::Label(_, _) | Pattern::List { .. } | Pattern::Or(_) => false,
     }
 }
 

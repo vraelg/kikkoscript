@@ -1309,37 +1309,7 @@ impl Expander {
         depth: usize,
     ) -> Result<TokenTrees, Syntax> {
         let mut out = Vec::with_capacity(tokens.len());
-        let mut arm_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut cur_start: Option<usize> = None;
-        let mut in_type_ann = false;
-        let mut in_body = false;
-
-        for (idx, tok) in tokens.iter().enumerate() {
-            match &tok.item {
-                TokenTree::Op(op, _) if op == "::" => in_type_ann = true,
-                TokenTree::Op(op, _) if op == "->" => {
-                    in_type_ann = false;
-                    in_body = true;
-                }
-                TokenTree::Iden(kw) if kw == "if" => in_type_ann = false,
-                TokenTree::Op(op, _)
-                    if op == "|"
-                        && (!in_type_ann
-                            || (in_body && arm_slice_has_arrow(&tokens[idx + 1..]))) =>
-                {
-                    if let Some(s) = cur_start {
-                        arm_ranges.push((s, idx));
-                    }
-                    cur_start = Some(idx);
-                    in_type_ann = false;
-                    in_body = false;
-                }
-                _ => {}
-            }
-        }
-        if let Some(s) = cur_start {
-            arm_ranges.push((s, tokens.len()));
-        }
+        let arm_ranges = crate::compiler::parse::split_arm_ranges(&tokens);
 
         if arm_ranges.len() == 1 && arm_ranges[0] == (0, tokens.len()) {
             // Fast move path: avoids O(N^2) cloning of nested `match` blocks across
@@ -3268,22 +3238,6 @@ fn is_lambda_or_eq_lhs(name: &str, tokens: &[Spanned<TokenTree>], head_len: usiz
             }
             TokenTree::Block(_) => return false,
             _ => saw_param = true,
-        }
-    }
-    false
-}
-
-/// Returns `true` when a slice following top-level `|` leads to an arm `->`
-/// before another unannotated `|` (matching `parse/control.rs::starts_new_arm`).
-fn arm_slice_has_arrow(rest: &[Spanned<TokenTree>]) -> bool {
-    let mut pat_ann = false;
-    for tok in rest {
-        match &tok.item {
-            TokenTree::Op(op, _) if op == "::" => pat_ann = true,
-            TokenTree::Op(op, _) if op == "->" => return true,
-            TokenTree::Iden(kw) if kw == "if" => pat_ann = false,
-            TokenTree::Op(op, _) if op == "|" && !pat_ann => return false,
-            _ => {}
         }
     }
     false

@@ -392,6 +392,10 @@ fn rewrite_pattern(
             },
             span,
         ),
+        PatternParts::Or(alts) => Spanned::new(
+            Pattern::Or(alts.into_iter().map(|a| rewrite_pattern(a, plan)).collect()),
+            span,
+        ),
         PatternParts::Wildcard => Spanned::new(Pattern::Wildcard, span),
         PatternParts::Symbol(s) => Spanned::new(Pattern::Symbol(s), span),
         PatternParts::Lit(l) => Spanned::new(Pattern::Lit(l), span),
@@ -485,6 +489,11 @@ fn collect_pattern_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pattern_syms(&p.item, out);
+            }
+        }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_syms(&first.item, out);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -1857,6 +1866,11 @@ fn collect_pattern_locals(
                 collect_pattern_locals(&p.item, enclosing, allow_enclosing_mut, scope);
             }
         }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_locals(&first.item, enclosing, allow_enclosing_mut, scope);
+            }
+        }
         Pattern::Wildcard | Pattern::Lit(_) => {}
     }
 }
@@ -1897,6 +1911,11 @@ fn collect_pattern_enclosing_refs(
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 collect_pattern_enclosing_refs(&p.item, enclosing, refs);
+            }
+        }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_enclosing_refs(&first.item, enclosing, refs);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}
@@ -2638,6 +2657,11 @@ fn optimize_record_pat_in_place(
                 );
             }
         }
+        Pattern::Or(_) => {
+            // Do not hoist lazy record fields across or-pattern alternatives:
+            // different branches may bind the shared variable from different
+            // fields or non-record structures.
+        }
         _ => {}
     }
 }
@@ -2672,6 +2696,11 @@ fn mark_pat_mutated(pat: &Pattern<UniqueSymbol>, stats: &mut HashMap<UniqueSymbo
         Pattern::Record { fields, .. } => {
             for (_, p) in fields {
                 mark_pat_mutated(&p.item, stats);
+            }
+        }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                mark_pat_mutated(&first.item, stats);
             }
         }
         Pattern::Wildcard | Pattern::Lit(_) => {}

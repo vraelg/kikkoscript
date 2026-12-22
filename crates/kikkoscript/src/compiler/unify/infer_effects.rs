@@ -742,6 +742,23 @@ impl Unifier {
         ok
     }
 
+    fn join_or_pattern_binder_ty(&mut self, t1: &Ty, t2: &Ty, span: &Span) -> Result<Ty, Syntax> {
+        let p1 = self.prune_ty(t1);
+        let p2 = self.prune_ty(t2);
+        if p1 == p2 {
+            return Ok(p1);
+        }
+        let mark = self.begin_trail();
+        if let Ok(joined) = self.join_effect_types(&p1, &p2, span) {
+            self.commit_trail(mark);
+            return Ok(joined);
+        }
+        self.rollback_trail(mark);
+        let r1 = self.resolve_ty(&p1);
+        let r2 = self.resolve_ty(&p2);
+        Ok(Ty::union(vec![r1, r2]))
+    }
+
     pub(super) fn bind_pattern(
         &mut self,
         pat: &Spanned<Pattern<UniqueSymbol>>,
@@ -757,7 +774,7 @@ impl Unifier {
             if let Ty::Union(members) = self.prune_ty(expected) {
                 if !matches!(
                     &pat.item,
-                    Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _)
+                    Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _) | Pattern::Or(_)
                 ) {
                     self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
                     if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item) {
@@ -987,7 +1004,158 @@ impl Unifier {
                 out.push((alias.item, expected.clone()));
                 self.bind_pattern(inner, expected, out, allow_open_label)
             }
+            Pattern::Or(alts) => {
+                self.bind_or_pattern(alts, expected, out, allow_open_label, span)
+            }
         }
+    }
+
+    #[inline(never)]
+    fn bind_or_pattern(
+        &mut self,
+        alts: &[Spanned<Pattern<UniqueSymbol>>],
+        expected: &Ty,
+        out: &mut Vec<(UniqueSymbol, Ty)>,
+        allow_open_label: bool,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if alts.is_empty() {
+            return Ok(());
+        }
+        let in_inter = self.trackers.intersection_arm_ctx.is_some();
+        let union_members = match self.prune_ty(expected) {
+            Ty::Union(ms) => Some(ms),
+            _ => None,
+        };
+        let mut matched_alt_bounds: Vec<Vec<(UniqueSymbol, Ty)>> =
+            Vec::with_capacity(alts.len());
+        let mut matched_typed_domains: Vec<Ty> = Vec::new();
+        let mut has_runtime_irrefutable_typed = false;
+        let mut first_err: Option<Syntax> = None;
+
+        for alt in alts {
+            self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
+            if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
+                return Err(Syntax::error(
+                    "Type inference exceeded unification complexity limit while checking or-pattern",
+                    &alt.span,
+                ));
+            }
+            let mut alt_bound = Vec::new();
+            if let (Some(members), Pattern::Typed(inner, ty_expr)) =
+                (union_members.as_ref(), &alt.item)
+            {
+                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                let matching: Vec<Ty> = members
+                    .iter()
+                    .filter(|m| self.check_subtype_speculative(m, &ann_ty, &ty_expr.span))
+                    .cloned()
+                    .collect();
+                if matching.is_empty() {
+                    let err = Syntax::error(
+                        &format!(
+                            "Pattern type annotation `{}` does not match any member of union `{}`",
+                            self.resolve_ty(&ann_ty),
+                            self.resolve_ty(expected)
+                        ),
+                        &ty_expr.span,
+                    );
+                    if in_inter {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if is_unconditional_wildcard(&inner.item) {
+                    has_runtime_irrefutable_typed = true;
+                }
+                matched_typed_domains.push(ann_ty.clone());
+                if in_inter {
+                    let mark = self.begin_trail();
+                    match self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label) {
+                        Ok(()) => {
+                            self.commit_trail(mark);
+                            matched_alt_bounds.push(alt_bound);
+                        }
+                        Err(err) => {
+                            self.rollback_trail(mark);
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                } else {
+                    self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label)?;
+                    matched_alt_bounds.push(alt_bound);
+                }
+                continue;
+            }
+
+            if in_inter {
+                let mark = self.begin_trail();
+                match self.bind_pattern(alt, expected, &mut alt_bound, allow_open_label) {
+                    Ok(()) => {
+                        self.commit_trail(mark);
+                        if is_unconditional_wildcard(&alt.item) {
+                            matched_typed_domains.push(expected.clone());
+                        }
+                        matched_alt_bounds.push(alt_bound);
+                    }
+                    Err(err) => {
+                        self.rollback_trail(mark);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            } else {
+                self.bind_pattern(alt, expected, &mut alt_bound, allow_open_label)?;
+                if is_unconditional_wildcard(&alt.item) {
+                    matched_typed_domains.push(expected.clone());
+                }
+                matched_alt_bounds.push(alt_bound);
+            }
+        }
+
+        if matched_alt_bounds.is_empty() {
+            return Err(first_err.unwrap_or_else(|| {
+                Syntax::error(
+                    &format!(
+                        "Or-pattern does not match scrutinee type `{}`",
+                        self.resolve_ty(expected)
+                    ),
+                    span,
+                )
+            }));
+        }
+
+        if has_runtime_irrefutable_typed {
+            let covered = Ty::union(matched_typed_domains);
+            if !self.check_subtype_speculative(expected, &covered, span) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Typed pattern alternatives `{}` do not cover union `{}` (inline `::` annotations are erased at runtime; use `if is-*` guards to narrow a subset of union members)",
+                        self.resolve_ty(&covered),
+                        self.resolve_ty(expected)
+                    ),
+                    span,
+                ));
+            }
+        }
+
+        let first_bounds = matched_alt_bounds.remove(0);
+        for (sym, first_ty) in first_bounds {
+            let mut acc = first_ty;
+            for other_bounds in &matched_alt_bounds {
+                if let Some((_, other_ty)) = other_bounds.iter().find(|(s, _)| *s == sym) {
+                    acc = self.join_or_pattern_binder_ty(&acc, other_ty, span)?;
+                }
+            }
+            out.push((sym, acc));
+        }
+        Ok(())
     }
 
     /// Extracts an expected type from a compound destructuring pattern if it
@@ -1136,6 +1304,12 @@ impl Unifier {
                 }
                 Ok(())
             }
+            Pattern::Or(alts) => {
+                for alt in alts {
+                    self.attach_pattern_typed_contracts(alt, eff)?;
+                }
+                Ok(())
+            }
             Pattern::Symbol(_) | Pattern::Wildcard | Pattern::Lit(_) => Ok(()),
         }
     }
@@ -1246,6 +1420,7 @@ pub(super) fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
     match pat {
         Pattern::Wildcard | Pattern::Symbol(_) => true,
         Pattern::Typed(inner, _) | Pattern::As(_, inner) => is_unconditional_wildcard(&inner.item),
+        Pattern::Or(alts) => alts.iter().any(|a| is_unconditional_wildcard(&a.item)),
         _ => false,
     }
 }

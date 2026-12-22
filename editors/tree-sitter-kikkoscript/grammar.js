@@ -551,6 +551,7 @@ module.exports = grammar({
     match_arm: $ => seq(
       '|',
       $.pattern,
+      repeat(seq(repeat1('\n'), '|', $.pattern)),
       optional(seq('if', $._expression)),
       '->',
       repeat('\n'),
@@ -826,8 +827,9 @@ module.exports = grammar({
       $.number,
       $.string,
       $.single_string,
-      prec.left(2, seq($.pattern, 'as', $._ident)),
-      prec.left(1, seq($.pattern, '::', $._type_expr)),
+      prec.left(3, seq($.pattern, 'as', $._ident)),
+      prec.left(2, seq($.pattern, '::', $._type_expr)),
+      $.pattern_or,
       seq($.label, '{', repeat(choice('\n', seq(choice($._ident, 'do', 'end'), optional(seq('=', $.pattern)), optional(',')))), optional('..'), repeat('\n'), '}'),
       seq($.label, optional($.pattern)),
       seq('(', repeat('\n'), sep($.pattern), repeat('\n'), ')'),
@@ -847,6 +849,8 @@ module.exports = grammar({
         ']',
       ),
     ),
+
+    pattern_or: $ => prec.left(1, seq($.pattern, '|', $.pattern)),
 
     _type_expr: $ => choice(
       $.type_constraint,

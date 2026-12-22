@@ -6219,6 +6219,7 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
         Pattern::As(alias, inner) => {
             muts.contains(&alias.item) || pattern_has_mut(&inner.item, muts)
         }
+        Pattern::Or(alts) => alts.iter().any(|a| pattern_has_mut(&a.item, muts)),
         Pattern::Wildcard | Pattern::Lit(_) => false,
     }
 }
@@ -6244,6 +6245,7 @@ pub(super) fn pattern_sym_has_ann(pat: &Pattern<UniqueSymbol>, target: UniqueSym
             Pattern::As(alias, inner) => {
                 (under_ann && alias.item == target) || walk(&inner.item, target, under_ann)
             }
+            Pattern::Or(alts) => alts.iter().any(|a| walk(&a.item, target, under_ann)),
             Pattern::Wildcard | Pattern::Lit(_) => false,
         }
     }

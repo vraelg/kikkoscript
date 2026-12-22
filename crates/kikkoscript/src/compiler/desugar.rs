@@ -693,6 +693,12 @@ impl Desugarer {
                                 ms.first().map(|m| &m.span).unwrap_or(&span),
                             ));
                         }
+                        Sugar::PatternOr(ms) => {
+                            return Err(Syntax::error(
+                                "Or-pattern operator `|` is only valid in refutable patterns (`match`, `handle`/`restart` payloads, `when-match`, and function clauses)",
+                                ms.first().map(|m| &m.span).unwrap_or(&span),
+                            ));
+                        }
                         Sugar::TypeIntersection(ms) => {
                             return Err(Syntax::error(
                                 "Intersection type operator `&` is only valid inside type annotations (e.g. `String & not \"a\"`)",

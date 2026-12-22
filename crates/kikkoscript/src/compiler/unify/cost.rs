@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::{
-    ConstraintEffect, DeferredSmartMatch, ImplDef, MAX_UNIFY_STEPS, TraitDef, TypeDef, Unifier,
+    ConstraintEffect, DeferredSmartMatch, DeferredTupleIndex, ImplDef, MAX_UNIFY_STEPS, TraitDef,
+    TypeDef, Unifier,
 };
 
 /// String-weighted complexity cost (`1 + s.len() / 64`) shared across all
@@ -501,6 +502,24 @@ pub(super) fn smartmatch_cost_capped(sm: &DeferredSmartMatch, cap: usize) -> usi
         }
         er = tail;
     }
+    cost.min(cap)
+}
+
+/// Computes string-weighted clone/scan cost of a [`DeferredTupleIndex`] capped
+/// at `cap`, charging `target_ty` and `elem_ty`.
+pub(super) fn tuple_index_cost_capped(ti: &DeferredTupleIndex, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut cost = 1usize;
+    if cost >= cap {
+        return cap;
+    }
+    cost = cost.saturating_add(ty_cost_capped(&ti.target_ty, cap.saturating_sub(cost)));
+    if cost >= cap {
+        return cap;
+    }
+    cost = cost.saturating_add(ty_cost_capped(&ti.elem_ty, cap.saturating_sub(cost)));
     cost.min(cap)
 }
 

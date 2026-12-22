@@ -31,10 +31,33 @@ type HandleArmHead = (
 );
 type TokenSlicePair<'a> = (&'a [Spanned<TokenTree>], &'a [Spanned<TokenTree>]);
 
-/// Returns `true` when the token slice immediately following a top-level `|`
-/// begins a new `match` / `handle` / `restart` arm (reaching a top-level `->`
-/// before any unannotated `|` delimiter) rather than continuing a union type
-/// annotation (`expr :: Int | String`) in an arm body.
+/// Returns `true` when source text between `prev.end()` and `curr.start()`
+/// contains a newline (within the same `Source` buffer).
+fn has_newline_between_spans(prev: &Span, curr: &Span) -> bool {
+    if !Arc::ptr_eq(prev.source(), curr.source()) {
+        return false;
+    }
+    let start = prev.end();
+    let end = curr.start();
+    if start > end {
+        return false;
+    }
+    prev.source()
+        .contents
+        .get(start..end)
+        .is_some_and(|gap| gap.contains('\n'))
+}
+
+/// Returns `true` when `rest` contains at least one top-level `->` token.
+fn has_arrow_ahead(rest: &[Spanned<TokenTree>]) -> bool {
+    rest.iter()
+        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+}
+
+/// Returns `true` when the token slice immediately following a same-line
+/// top-level `|` begins a new `match` / `handle` / `restart` arm (reaching a
+/// top-level `->` before any unannotated `|` delimiter) rather than continuing
+/// a union type annotation (`expr :: Int | String`) in an arm body.
 fn starts_new_arm(rest: &[Spanned<TokenTree>]) -> bool {
     let mut pat_ann = false;
     for tok in rest {
@@ -49,45 +72,147 @@ fn starts_new_arm(rest: &[Spanned<TokenTree>]) -> bool {
     false
 }
 
-/// Splits a `match` / `handle` / `restart` arm line on top-level `|` arm
-/// delimiters while preserving `|` inside inline union type annotations
-/// (`| x :: Int | String -> ...`) before `->` as well as body union annotations
-/// (`| 1 -> y :: Int | String | 2 -> 3`).
-fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
-    let mut arm_slices: Vec<&[Spanned<TokenTree>]> = Vec::new();
-    let mut slice_start = 0usize;
+/// Splits a `match` / `handle` / `restart` arm line into `(start, end)` token
+/// ranges (preserving any leading `|` at `tokens[start]`), supporting:
+/// - Same-line or-patterns (`| 1 | 2 | 3 -> :small`)
+/// - Stacked cross-line or-patterns (`| Tok-Plus\n| Tok-Minus -> :additive`)
+/// - Pattern union annotations (`| x :: Int | String -> ...`) and parenthesized
+///   typed or-patterns (`| (x :: Int) | (x :: String) -> ...`)
+/// - Arm-body union annotations (`| 1 | 2 -> y :: Int | String\n| 3 | 4 -> z`)
+pub(crate) fn split_arm_ranges(tokens: &[Spanned<TokenTree>]) -> Vec<(usize, usize)> {
+    let mut arm_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
     let mut in_type_ann = false;
     let mut in_body = false;
+
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.item {
             TokenTree::Op(op, _) if op == "::" => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
                 in_type_ann = true;
             }
             TokenTree::Op(op, _) if op == "->" => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
                 in_type_ann = false;
                 in_body = true;
             }
-            TokenTree::Iden(kw) if kw == "if" => {
+            TokenTree::Op(op, _) if op == "," && in_body => {
                 in_type_ann = false;
             }
-            TokenTree::Op(op, _)
-                if op == "|"
-                    && (!in_type_ann || (in_body && starts_new_arm(&tokens[idx + 1..]))) =>
-            {
-                if idx > slice_start {
-                    arm_slices.push(&tokens[slice_start..idx]);
+            TokenTree::Iden(kw) if kw == "if" => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
                 }
-                slice_start = idx + 1;
                 in_type_ann = false;
-                in_body = false;
+            }
+            TokenTree::Op(op, _) if op == "|" => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                    in_type_ann = false;
+                    in_body = false;
+                } else if in_body {
+                    let starts_next = if !in_type_ann {
+                        true
+                    } else if idx > 0
+                        && has_newline_between_spans(&tokens[idx - 1].span, &tok.span)
+                    {
+                        has_arrow_ahead(&tokens[idx + 1..])
+                    } else {
+                        starts_new_arm(&tokens[idx + 1..])
+                    };
+                    if starts_next {
+                        arm_ranges.push((cur_start.unwrap(), idx));
+                        cur_start = Some(idx);
+                        in_type_ann = false;
+                        in_body = false;
+                    }
+                }
+            }
+            _ => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = cur_start {
+        arm_ranges.push((s, tokens.len()));
+    }
+    arm_ranges
+}
+
+/// Splits a `match` / `handle` / `restart` arm line on top-level arm-delimiting
+/// `|` tokens, stripping each arm's leading `|` while keeping same-line and
+/// stacked cross-line pattern `|` alternatives inside their arm slice.
+fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
+    let mut out = Vec::new();
+    for (start, end) in split_arm_ranges(tokens) {
+        let mut s = start;
+        if s < end && matches!(&tokens[s].item, TokenTree::Op(op, _) if op == "|") {
+            s += 1;
+        }
+        if s < end {
+            out.push(&tokens[s..end]);
+        }
+    }
+    out
+}
+
+/// Splits comma-separated inline arms (`1 -> :a, 2 -> :b` or `1 | 2 -> :a, 3 -> :b`)
+/// while preserving commas inside tuple patterns (`1, 2 -> ...`) and tuple bodies
+/// (`1 -> a, b`).
+fn split_comma_match_arms(slice: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut saw_arrow = false;
+    for (idx, tok) in slice.iter().enumerate() {
+        match &tok.item {
+            TokenTree::Op(op, _) if op == "->" => saw_arrow = true,
+            TokenTree::Op(op, _) if op == "," && saw_arrow && has_arrow_ahead(&slice[idx + 1..]) => {
+                if idx > start {
+                    parts.push(&slice[start..idx]);
+                }
+                start = idx + 1;
+                saw_arrow = false;
             }
             _ => {}
         }
     }
-    if slice_start < tokens.len() {
-        arm_slices.push(&tokens[slice_start..]);
+    if start < slice.len() {
+        parts.push(&slice[start..]);
     }
-    arm_slices
+    parts
+}
+
+/// Rejects bare top-level `|` tokens inside a `handle`, `on-effect`, `on-raise`,
+/// `on-warn`, `restart`, or `on-restart` head (which would visually suggest
+/// combining multiple effect/condition/restart heads). Payload or-patterns must
+/// be parenthesized or nested inside the payload (`| Ask (1 | 2) -> ...`).
+fn reject_top_level_bar_in_handler_head(
+    tokens: &[Spanned<TokenTree>],
+    kind_desc: &str,
+) -> Result<(), Syntax> {
+    let mut in_type_ann = false;
+    for tok in tokens {
+        match &tok.item {
+            TokenTree::Op(op, _) if op == "::" => in_type_ann = true,
+            TokenTree::Op(op, _) if op == "|" && !in_type_ann => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Or-patterns `|` cannot combine multiple {} heads; write separate arms or parenthesize the payload pattern (e.g. `| Ask (1 | 2) -> ...`)",
+                        kind_desc
+                    ),
+                    &tok.span,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,7 +711,23 @@ impl Parser {
                 &slice[arrow_idx].span,
             ));
         }
-        let pat_ast = self.expr(&mut Cursor::new(&slice[..if_idx]), Prec::None)?;
+        if let Some(bar) = slice[if_idx + 1..arrow_idx]
+            .iter()
+            .find(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
+        {
+            return Err(Syntax::error(
+                "Guard `if` must appear after the final alternative of an or-pattern",
+                &bar.span,
+            ));
+        }
+        let mut pat_cur = Cursor::new(&slice[..if_idx]);
+        let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
+        if !pat_cur.is_eof() {
+            return Err(Syntax::error(
+                "Unexpected trailing token in `match` arm pattern",
+                &slice[pat_cur.idx].span,
+            ));
+        }
         let pattern = self.ast_to_pattern(pat_ast)?;
         let guard = self.expr(&mut Cursor::new(&slice[if_idx + 1..arrow_idx]), Prec::None)?;
         let body = self.expr(&mut Cursor::new(&slice[arrow_idx + 1..]), Prec::None)?;
@@ -603,38 +744,47 @@ impl Parser {
         slice: &[Spanned<TokenTree>],
         arms: &mut Vec<MatchArm<Spanned<AST>, SharedSymbol>>,
     ) -> Result<(), Syntax> {
-        let arm_ast = self.expr(&mut Cursor::new(slice), Prec::None)?;
-        let arm_span = arm_ast.span.clone();
-        match arm_ast.item.into_parts() {
-            crate::construct::tree::AstParts::Lambda(Lambda { arg, body }) => {
-                arms.push(MatchArm {
-                    pattern: arg,
-                    guard: None,
-                    body: *body,
-                });
-                Ok(())
+        for sub in split_comma_match_arms(slice) {
+            let sub_span = Spanned::build(sub).unwrap_or_else(|| slice[0].span.clone());
+            let Some(arrow_idx) = sub
+                .iter()
+                .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+            else {
+                return Err(Syntax::error(
+                    "Expected a `pattern -> body` arm inside `match`",
+                    &sub_span,
+                ));
+            };
+            if arrow_idx == 0 || arrow_idx + 1 >= sub.len() {
+                return Err(Syntax::error(
+                    "Expected a `pattern -> body` arm inside `match`",
+                    &sub_span,
+                ));
             }
-            crate::construct::tree::AstParts::Base(Base::Tuple(elems))
-                if !elems.is_empty() && elems.iter().all(|e| matches!(e.item, AST::Lambda(_))) =>
+            if let Some(if_idx) = sub[..arrow_idx]
+                .iter()
+                .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
             {
-                for elem in elems {
-                    if let crate::construct::tree::AstParts::Lambda(Lambda { arg, body }) =
-                        elem.item.into_parts()
-                    {
-                        arms.push(MatchArm {
-                            pattern: arg,
-                            guard: None,
-                            body: *body,
-                        });
-                    }
-                }
-                Ok(())
+                arms.push(self.parse_match_guarded_arm(sub, if_idx, arrow_idx)?);
+                continue;
             }
-            _ => Err(Syntax::error(
-                "Expected a `pattern -> body` arm inside `match`",
-                &arm_span,
-            )),
+            let mut pat_cur = Cursor::new(&sub[..arrow_idx]);
+            let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
+            if !pat_cur.is_eof() {
+                return Err(Syntax::error(
+                    "Unexpected trailing token in `match` arm pattern",
+                    &sub[pat_cur.idx].span,
+                ));
+            }
+            let pattern = self.ast_to_pattern(pat_ast)?;
+            let body = self.expr(&mut Cursor::new(&sub[arrow_idx + 1..]), Prec::None)?;
+            arms.push(MatchArm {
+                pattern,
+                guard: None,
+                body,
+            });
         }
+        Ok(())
     }
 
     #[inline(never)]
@@ -947,6 +1097,8 @@ impl Parser {
             (lhs, None)
         };
 
+        reject_top_level_bar_in_handler_head(head_slice, "effect or condition")?;
+
         let (kind, pattern) = match &head_slice[0].item {
             TokenTree::Iden(kw) if kw == "raise" || kw == "warn" => {
                 let kind = if kw == "raise" {
@@ -990,8 +1142,14 @@ impl Parser {
                 let pattern = if pat_start >= head_slice.len() {
                     Spanned::new(Pattern::Wildcard, eff.span.clone())
                 } else {
-                    let pat_ast =
-                        self.expr(&mut Cursor::new(&head_slice[pat_start..]), Prec::None)?;
+                    let mut pat_cur = Cursor::new(&head_slice[pat_start..]);
+                    let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
+                    if !pat_cur.is_eof() {
+                        return Err(Syntax::error(
+                            "Unexpected trailing token in handler payload pattern",
+                            &head_slice[pat_start + pat_cur.idx].span,
+                        ));
+                    }
                     self.ast_to_pattern(pat_ast)?
                 };
                 (HandleArmKind::Effect(eff), pattern)
@@ -1149,6 +1307,7 @@ impl Parser {
         &mut self,
         pat_slice: &[Spanned<TokenTree>],
     ) -> Result<Spanned<Pattern<SharedSymbol>>, Syntax> {
+        reject_top_level_bar_in_handler_head(pat_slice, "condition")?;
         if let TokenTree::Lit(Lit::Keyword(tag)) = &pat_slice[0].item {
             let tag_span = pat_slice[0].span.clone();
             let tag_pat = Spanned::new(Pattern::Lit(Lit::Keyword(tag.clone())), tag_span.clone());
@@ -1157,7 +1316,7 @@ impl Parser {
                 return Ok(Spanned::new(Pattern::Tuple(vec![tag_pat, wild]), tag_span));
             }
             let mut pat_cur = Cursor::new(&pat_slice[1..]);
-            let payload_ast = self.expr(&mut pat_cur, Prec::None)?;
+            let payload_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
             if !pat_cur.is_eof() {
                 return Err(Syntax::error(
                     "Unexpected trailing token in condition pattern",
@@ -1171,7 +1330,14 @@ impl Parser {
                 full_span,
             ));
         }
-        let pat_ast = self.expr(&mut Cursor::new(pat_slice), Prec::None)?;
+        let mut pat_cur = Cursor::new(pat_slice);
+        let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
+        if !pat_cur.is_eof() {
+            return Err(Syntax::error(
+                "Unexpected trailing token in condition pattern",
+                &pat_slice[pat_cur.idx].span,
+            ));
+        }
         self.ast_to_pattern(pat_ast)
     }
 
@@ -1618,6 +1784,7 @@ impl Parser {
                     ));
                 }
 
+                reject_top_level_bar_in_handler_head(lhs, "restart")?;
                 let name = match &lhs[0].item {
                     TokenTree::Lit(Lit::Keyword(s)) => s.clone(),
                     other => {
@@ -1634,7 +1801,14 @@ impl Parser {
                 let pattern = if lhs.len() == 1 {
                     Spanned::new(Pattern::Wildcard, lhs[0].span.clone())
                 } else {
-                    let pat_ast = self.expr(&mut Cursor::new(&lhs[1..]), Prec::None)?;
+                    let mut pat_cur = Cursor::new(&lhs[1..]);
+                    let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
+                    if !pat_cur.is_eof() {
+                        return Err(Syntax::error(
+                            "Unexpected trailing token in restart payload pattern",
+                            &lhs[1 + pat_cur.idx].span,
+                        ));
+                    }
                     self.ast_to_pattern(pat_ast)?
                 };
 

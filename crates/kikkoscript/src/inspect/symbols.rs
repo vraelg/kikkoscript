@@ -697,6 +697,11 @@ pub(super) fn pattern_intersects_sym_set(
                     work.push(&p.item);
                 }
             }
+            Pattern::Or(alts) => {
+                for alt in alts.iter().rev() {
+                    work.push(&alt.item);
+                }
+            }
             Pattern::Wildcard | Pattern::Lit(_) => {}
         }
     }
@@ -1863,13 +1868,23 @@ fn collect_pattern_defs(
                             }
                         } else if let Some(name) = names.get(sym) {
                             if !name.starts_with("__") && !name.contains('#') {
+                                let is_pun = in_record_field == Some(name.as_str())
+                                    && user_source
+                                        .contents
+                                        .get(..pat.span.start())
+                                        .is_none_or(|before| !before.trim_end().ends_with('='));
+                                let role = if is_pun {
+                                    OccurrenceRole::PunnedFieldPat
+                                } else {
+                                    OccurrenceRole::Reference
+                                };
                                 let is_exported = index.sym_is_exported.contains(sym);
                                 let key = index.key_for_sym(*sym, sym_kind);
                                 occurrences.push(SymbolOccurrence {
                                     key,
                                     name: name.clone(),
                                     range: sel,
-                                    role: OccurrenceRole::Reference,
+                                    role,
                                     kind: sym_kind,
                                     is_exported,
                                     is_builtin: false,
@@ -1995,6 +2010,11 @@ fn collect_pattern_defs(
                 Pattern::Record { fields, .. } => {
                     for (fname, p) in fields.iter().rev() {
                         work.push(PatDefWork::Visit(p, Some(fname.as_str())));
+                    }
+                }
+                Pattern::Or(alts) => {
+                    for alt in alts.iter().rev() {
+                        work.push(PatDefWork::Visit(alt, None));
                     }
                 }
                 Pattern::Wildcard | Pattern::Lit(_) => {}
