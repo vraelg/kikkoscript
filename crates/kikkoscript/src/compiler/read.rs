@@ -496,11 +496,24 @@ impl Reader {
             let prev = line.last().map(|t| &t.item);
             let item = match token.item {
                 Token::Open(delim) => {
+                    let is_do = delim == Delim::DoEnd;
                     let is_nom = delim == Delim::Curly && matches!(prev, Some(TokenTree::Label(_)));
                     let tree =
                         self.enter_group_with(Spanned::new(delim, span.clone()), is_nom, true)?;
                     if in_do_end {
-                        else_tracker.on_nested_group_complete();
+                        if is_do {
+                            let started_with_bar = matches!(
+                                &tree.item,
+                                TokenTree::Block(lines)
+                                    if lines
+                                        .iter()
+                                        .find_map(|l| l.item.first())
+                                        .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
+                            );
+                            else_tracker.on_nested_do_end_complete(started_with_bar);
+                        } else {
+                            else_tracker.on_nested_group_complete();
+                        }
                     }
                     tree
                 }
@@ -516,7 +529,15 @@ impl Reader {
                         !is_chain,
                     )?;
                     if in_do_end && !is_chain {
-                        else_tracker.on_nested_group_complete();
+                        let started_with_bar = matches!(
+                            &tree.item,
+                            TokenTree::Block(lines)
+                                if lines
+                                    .iter()
+                                    .find_map(|l| l.item.first())
+                                    .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
+                        );
+                        else_tracker.on_nested_do_end_complete(started_with_bar);
                     }
                     tree
                 }

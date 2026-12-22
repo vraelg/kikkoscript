@@ -830,7 +830,7 @@ module.exports = grammar({
       prec.left(3, seq($.pattern, 'as', $._ident)),
       prec.left(2, seq($.pattern, '::', $._type_expr)),
       $.pattern_or,
-      seq($.label, '{', repeat(choice('\n', seq(choice($._ident, 'do', 'end'), optional(seq('=', $.pattern)), optional(',')))), optional('..'), repeat('\n'), '}'),
+      seq($.label, '{', repeat(choice('\n', seq(choice($._ident, 'do', 'end', 'else'), optional(seq('=', $.pattern)), optional(',')))), optional('..'), repeat('\n'), '}'),
       seq($.label, optional($.pattern)),
       seq('(', repeat('\n'), sep($.pattern), repeat('\n'), ')'),
       seq(

@@ -587,6 +587,12 @@ enum InnerDoOwner {
     HandleBeforeWith,
     /// Nested `if-let` or `when-match` waiting for its `=`.
     BindBeforeEq,
+    /// Nested `match` waiting for its arms `do ... end` block (either point-free
+    /// `match do | ... end` when `!has_expr`, or `match <scrutinee> do ... end`).
+    Match {
+        has_expr: bool,
+        prev_is_op: bool,
+    },
     /// Construct expecting a single `do ... end` block (after an expression
     /// when `needs_expr` is `true`).
     ExpectDo {
@@ -604,12 +610,20 @@ enum InnerDoOwner {
 pub struct DoEndElseTracker {
     state: ElseChainState,
     inner: Vec<InnerDoOwner>,
+    /// Whether the first non-`Sep` token seen inside this `Delim::DoEnd` frame
+    /// was the arm delimiter `|` (unambiguously marking a `do | ... end` arms block).
+    first_tok_is_bar: Option<bool>,
 }
 
 impl DoEndElseTracker {
     #[inline]
     pub fn is_after_else(&self) -> bool {
         self.state == ElseChainState::AfterElse
+    }
+
+    #[inline]
+    pub fn started_with_bar(&self) -> bool {
+        self.first_tok_is_bar == Some(true)
     }
 
     #[inline]
@@ -621,11 +635,18 @@ impl DoEndElseTracker {
 
     #[inline]
     pub fn on_nested_group_complete(&mut self) {
-        if let Some(InnerDoOwner::ExpectDo {
-            ref mut has_expr,
-            ref mut prev_is_op,
-            ..
-        }) = self.inner.last_mut()
+        self.first_tok_is_bar.get_or_insert(false);
+        if let Some(
+            InnerDoOwner::Match {
+                ref mut has_expr,
+                ref mut prev_is_op,
+            }
+            | InnerDoOwner::ExpectDo {
+                ref mut has_expr,
+                ref mut prev_is_op,
+                ..
+            },
+        ) = self.inner.last_mut()
         {
             *has_expr = true;
             *prev_is_op = false;
@@ -643,25 +664,57 @@ impl DoEndElseTracker {
         }
     }
 
+    /// Records completion of a nested `Delim::DoEnd` block inside this frame.
+    ///
+    /// When the nested block started with `|` (`do | ... end`) and a nested
+    /// `match` has not yet seen a scrutinee (`!has_expr`), that block was the
+    /// point-free `match do | ... end` arms block, so the inner `Match` owner
+    /// is popped before updating the enclosing condition/owner state.
+    #[inline]
+    pub fn on_nested_do_end_complete(&mut self, started_with_bar: bool) {
+        self.first_tok_is_bar.get_or_insert(false);
+        if started_with_bar
+            && matches!(
+                self.inner.last(),
+                Some(InnerDoOwner::Match { has_expr: false, .. })
+            )
+        {
+            self.inner.pop();
+        }
+        self.on_nested_group_complete();
+    }
+
     /// Handles a `do` opener directly inside this `Delim::DoEnd` frame.
     ///
     /// Returns `true` when this `do` belongs to a same-line `else if` /
     /// `else if-let` / `else when-match` chain (sharing the enclosing `end`),
     /// or `false` when it opens a normal nested `do ... end` block.
     pub fn on_do(&mut self) -> bool {
-        if let Some(&InnerDoOwner::ExpectDo {
-            needs_expr,
-            has_expr,
-            prev_is_op,
-        }) = self.inner.last()
-        {
-            if !needs_expr || (has_expr && !prev_is_op) {
-                self.inner.pop();
+        self.first_tok_is_bar.get_or_insert(false);
+        match self.inner.last() {
+            Some(&InnerDoOwner::Match {
+                has_expr,
+                prev_is_op,
+            }) => {
+                if has_expr && !prev_is_op {
+                    self.inner.pop();
+                }
+                return false;
             }
-            return false;
-        }
-        if !self.inner.is_empty() {
-            return false;
+            Some(&InnerDoOwner::ExpectDo {
+                needs_expr,
+                has_expr,
+                prev_is_op,
+            }) => {
+                if !needs_expr || (has_expr && !prev_is_op) {
+                    self.inner.pop();
+                }
+                return false;
+            }
+            Some(InnerDoOwner::HandleBeforeWith | InnerDoOwner::BindBeforeEq) => {
+                return false;
+            }
+            None => {}
         }
         match self.state {
             ElseChainState::ReadingCond {
@@ -682,6 +735,7 @@ impl DoEndElseTracker {
     }
 
     pub fn on_word(&mut self, word: &str, prev_is_dot: bool, next_is_field_op: bool) {
+        self.first_tok_is_bar.get_or_insert(false);
         if prev_is_dot || next_is_field_op {
             self.on_atom();
             return;
@@ -755,7 +809,14 @@ impl DoEndElseTracker {
                 }
                 sets_prev_op = true;
             }
-            "match" | "when-pipe" | "some-pipe" => {
+            "match" => {
+                self.inner.push(InnerDoOwner::Match {
+                    has_expr: false,
+                    prev_is_op: true,
+                });
+                sets_prev_op = true;
+            }
+            "when-pipe" | "some-pipe" => {
                 self.inner.push(InnerDoOwner::ExpectDo {
                     needs_expr: true,
                     has_expr: false,
@@ -772,20 +833,31 @@ impl DoEndElseTracker {
                 sets_prev_op = true;
             }
             "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where" => {
-                if let Some(InnerDoOwner::ExpectDo {
-                    ref mut prev_is_op, ..
-                }) = self.inner.last_mut()
+                if let Some(
+                    InnerDoOwner::Match {
+                        ref mut prev_is_op, ..
+                    }
+                    | InnerDoOwner::ExpectDo {
+                        ref mut prev_is_op, ..
+                    },
+                ) = self.inner.last_mut()
                 {
                     *prev_is_op = true;
                 }
                 sets_prev_op = true;
             }
             _ => {
-                if let Some(InnerDoOwner::ExpectDo {
-                    ref mut has_expr,
-                    ref mut prev_is_op,
-                    ..
-                }) = self.inner.last_mut()
+                if let Some(
+                    InnerDoOwner::Match {
+                        ref mut has_expr,
+                        ref mut prev_is_op,
+                    }
+                    | InnerDoOwner::ExpectDo {
+                        ref mut has_expr,
+                        ref mut prev_is_op,
+                        ..
+                    },
+                ) = self.inner.last_mut()
                 {
                     *has_expr = true;
                     *prev_is_op = false;
@@ -804,6 +876,7 @@ impl DoEndElseTracker {
     }
 
     pub fn on_op(&mut self, op: &str) {
+        self.first_tok_is_bar.get_or_insert(op == "|");
         if self.state == ElseChainState::AfterElse {
             self.state = ElseChainState::None;
             return;
@@ -824,15 +897,25 @@ impl DoEndElseTracker {
                     prev_is_op: true,
                 };
                 return;
-            } else if let Some(InnerDoOwner::ExpectDo {
-                ref mut prev_is_op, ..
-            }) = self.inner.last_mut()
+            } else if let Some(
+                InnerDoOwner::Match {
+                    ref mut prev_is_op, ..
+                }
+                | InnerDoOwner::ExpectDo {
+                    ref mut prev_is_op, ..
+                },
+            ) = self.inner.last_mut()
             {
                 *prev_is_op = true;
             }
-        } else if let Some(InnerDoOwner::ExpectDo {
-            ref mut prev_is_op, ..
-        }) = self.inner.last_mut()
+        } else if let Some(
+            InnerDoOwner::Match {
+                ref mut prev_is_op, ..
+            }
+            | InnerDoOwner::ExpectDo {
+                ref mut prev_is_op, ..
+            },
+        ) = self.inner.last_mut()
         {
             *prev_is_op = true;
         }
@@ -846,11 +929,18 @@ impl DoEndElseTracker {
 
     #[inline]
     pub fn on_atom(&mut self) {
-        if let Some(InnerDoOwner::ExpectDo {
-            ref mut has_expr,
-            ref mut prev_is_op,
-            ..
-        }) = self.inner.last_mut()
+        self.first_tok_is_bar.get_or_insert(false);
+        if let Some(
+            InnerDoOwner::Match {
+                ref mut has_expr,
+                ref mut prev_is_op,
+            }
+            | InnerDoOwner::ExpectDo {
+                ref mut has_expr,
+                ref mut prev_is_op,
+                ..
+            },
+        ) = self.inner.last_mut()
         {
             *has_expr = true;
             *prev_is_op = false;

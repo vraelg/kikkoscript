@@ -946,9 +946,12 @@ pub(super) fn build_semantic_tokens(
             }
             Token::Close(Delim::DoEnd) => {
                 if matches!(delim_stack.last(), Some(DelimFrame::DoEnd(_))) {
-                    delim_stack.pop();
+                    let started_with_bar = match delim_stack.pop() {
+                        Some(DelimFrame::DoEnd(closed)) => closed.started_with_bar(),
+                        _ => false,
+                    };
                     if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                        tracker.on_nested_group_complete();
+                        tracker.on_nested_do_end_complete(started_with_bar);
                     }
                 }
                 line_idx.push_byte_range_tokens(b_start, b_end, TOK_KEYWORD, 0, &mut raw);
@@ -1064,9 +1067,12 @@ pub(super) fn build_semantic_tokens(
                             delim_stack.push(DelimFrame::DoEnd(DoEndElseTracker::default()));
                         }
                     } else if name == "end" && matches!(delim_stack.last(), Some(DelimFrame::DoEnd(_))) {
-                        delim_stack.pop();
+                        let started_with_bar = match delim_stack.pop() {
+                            Some(DelimFrame::DoEnd(closed)) => closed.started_with_bar(),
+                            _ => false,
+                        };
                         if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_nested_group_complete();
+                            tracker.on_nested_do_end_complete(started_with_bar);
                         }
                     } else if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                         let next_is_field_op = matches!(

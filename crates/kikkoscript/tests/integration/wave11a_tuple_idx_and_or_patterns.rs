@@ -1176,3 +1176,318 @@ fn r1_b_l1_semantic_tokens_single_line_match_and_inline_colon_value_ops() {
         "`b` after `a :: Int +` must not be classified as typeParameter"
     );
 }
+
+#[test]
+fn r2_a_c1_committed_typed_or_pattern_coverage_constrains_unbound_ty_vars() {
+    // Trigger 1: `(x :: Int) | (x :: _)` over `Int | String` must reject `x + 1`
+    let err1 = compile_err(
+        r#"
+f :: (Int | String) -> Int
+f = v -> match v do
+    | (x :: Int) | (x :: _) -> x + 1
+end
+f "boom"
+"#,
+    );
+    assert!(
+        !err1.is_empty(),
+        "R2-A-C1 trigger 1 must reject `(x :: Int) | (x :: _) -> x + 1`"
+    );
+
+    // Trigger 2: reversed order `(x :: _) | (x :: Int)` over `Int | String` must reject `x + 1`
+    let err2 = compile_err(
+        r#"
+f :: (Int | String) -> Int
+f = v -> match v do
+    | (x :: _) | (x :: Int) -> x + 1
+end
+f "boom"
+"#,
+    );
+    assert!(
+        !err2.is_empty(),
+        "R2-A-C1 trigger 2 must reject `(x :: _) | (x :: Int) -> x + 1`"
+    );
+
+    // Trigger 3: named type variable `(x :: Int) | (x :: a)` over `Int | String` must reject `x + 1`
+    let err3 = compile_err(
+        r#"
+f :: (Int | String) -> Int
+f = v -> match v do
+    | (x :: Int) | (x :: a) -> x + 1
+end
+f "boom"
+"#,
+    );
+    assert!(
+        !err3.is_empty(),
+        "R2-A-C1 trigger 3 must reject `(x :: Int) | (x :: a) -> x + 1`"
+    );
+
+    // Trigger 4: nested wildcard `(x :: List[Int]) | (x :: List[_])` over `List[Int] | List[String]`
+    // where the body assumes `List[Int]`
+    let err4 = compile_err(
+        r#"
+f :: (List[Int] | List[String]) -> Int
+f = v -> match v do
+    | (x :: List[Int]) | (x :: List[_]) -> match x do
+        | [h, .._] -> h + 1
+        | [] -> 0
+    end
+end
+f ["boom"]
+"#,
+    );
+    assert!(
+        !err4.is_empty(),
+        "R2-A-C1 trigger 4 must reject `(x :: List[Int]) | (x :: List[_])` body assuming List[Int]"
+    );
+
+    // Trigger 5: unbound union member `Int | a` matched only by `(x :: Int) | (x :: Int)`
+    // must commit `a := Int` so passing `"hello"` is rejected
+    let err5 = compile_err(
+        r#"
+bad = y -> do
+    s :: Int | a = y
+    match s do
+        | (x :: Int) | (x :: Int) -> x + 1
+    end
+end
+bad "hello"
+"#,
+    );
+    assert!(
+        !err5.is_empty(),
+        "R2-A-C1 trigger 5 must constrain `a := Int` and reject `bad \"hello\"`"
+    );
+
+    // Positive controls: valid full union coverage and wildcard bodies that do not assume `Int`
+    let ok_src = r#"
+f1 :: (Int | String) -> Int | String
+f1 = v -> match v do
+    | (x :: Int) | (x :: String) -> x
+end
+
+f2 :: (Int | String) -> Int
+f2 = v -> match v do
+    | (x :: Int) | (x :: _) -> 0
+end
+
+f3 :: (Int | String) -> Int
+f3 = v -> match v do
+    | (x :: _) | (x :: Int) -> 0
+end
+
+(f1 7, f1 "ok", f2 1, f2 "hi", f3 2, f3 "yo")
+"#;
+    assert_eq!(format!("{}", eval(ok_src)), "(7, ok, 0, 0, 0, 0)");
+}
+
+#[test]
+fn r2_a_c2_and_r2_b_c1_failed_inner_bind_in_inter_must_not_pollute_coverage() {
+    let err1 = compile_err(
+        r#"
+f :: ((Int | String) -> Int) & (Int -> Int)
+f = v -> match v do
+    | ((y :: Bool) :: String) | (y :: Int) -> y + 1
+end
+f "boom"
+"#,
+    );
+    assert!(
+        err1.contains("do not cover") || err1.contains("erased at runtime") || err1.contains("mismatch"),
+        "R2-A-C2 repro 1 must reject failed inner bind polluting coverage, got: {err1}"
+    );
+
+    let err2 = compile_err(
+        r#"
+f :: ((Int | String) -> Int) & (Int -> Int)
+f = v -> match v do
+    | (x :: Int) | ((x :: Int) :: String) -> x + 1
+end
+f "boom"
+"#,
+    );
+    assert!(
+        err2.contains("do not cover") || err2.contains("erased at runtime") || err2.contains("mismatch"),
+        "R2-A-C2 repro 2 must reject failed inner bind polluting coverage, got: {err2}"
+    );
+}
+
+#[test]
+fn r2_a_h1_split_arm_ranges_linear_time_on_adversarial_bar_colon_chain() {
+    let mut src = String::from("match x do | 1 -> y :: a");
+    for _ in 0..5_000 {
+        src.push_str(" | ::");
+    }
+    src.push_str(" | if | -> 0 end\n");
+
+    let t0 = Instant::now();
+    let _ = Host::sandbox(1_000_000).compile_bytecode(Source::new(&src, Path::new("r2_a_h1.kk")));
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "R2-A-H1 split_arm_ranges took too long on 5000 bar/colon pairs: {:?}",
+        t0.elapsed()
+    );
+
+    // Confirm same-line union body followed by same-line next arm still parses cleanly
+    let valid_src = r#"
+f :: Int -> Int | String
+f = x -> match x do | 1 -> 10 :: Int | String | 2 -> "two" :: Int | String | _ -> 0 end
+(f 1, f 2, f 3)
+"#;
+    assert_eq!(format!("{}", eval(valid_src)), "(10, two, 0)");
+}
+
+#[test]
+fn r2_b_h1_point_free_match_do_bar_in_conditionals_pipelines_and_balancer() {
+    // Repro 1: else-if chain with piped point-free `match do | ... end`
+    let repro1 = "if a do 1 else if x |> match do | 1 -> true | _ -> false end do 2 else 3 end";
+    assert!(
+        is_balanced_input(repro1),
+        "R2-B-H1 repro 1 must report balanced"
+    );
+    assert!(
+        !is_balanced_input(repro1.strip_suffix(" end").unwrap()),
+        "R2-B-H1 repro 1 without final end must report unbalanced"
+    );
+    let fmt1 = format_source(repro1).expect("format R2-B-H1 repro 1");
+    assert_eq!(fmt1, format_source(&fmt1).expect("reformat R2-B-H1 repro 1"));
+
+    // Repro 2: plain `if` with piped point-free `match do | ... end`
+    let repro2 = "if x |> match do | 1 -> true | _ -> false end do 10 else 20 end";
+    assert!(
+        is_balanced_input(repro2),
+        "R2-B-H1 repro 2 must report balanced"
+    );
+    assert!(
+        !is_balanced_input(repro2.strip_suffix(" end").unwrap()),
+        "R2-B-H1 repro 2 without final end must report unbalanced"
+    );
+
+    // Eval all 4 runtime forms + existing `match do 1 end do | 1 -> :one | _ -> :other end`
+    let eval_src = r#"
+r1 = a -> x -> if a do 1 else if x |> match do | 1 -> true | _ -> false end do 2 else 3 end
+r2 = x -> if x |> match do | 1 -> true | _ -> false end do 10 else 20 end
+r3a = x -> match x |> match do | 1 -> 10 | _ -> 20 end do | 10 -> :ten | _ -> :other end
+apply = v -> f -> f v
+r3b = match do | 1 -> 10 | _ -> 20 end |> apply do 1 end
+r5 = match do 1 end do | 1 -> :one | _ -> :other end
+r6 = x -> if-let y = x |> match do | 1 -> Some 42 | _ -> None end do y else 0 end
+r7 = x -> when-match Some y = x |> match do | 1 -> Some 99 | _ -> None end do y else 0 end
+
+(r1 true 0, r1 false 1, r1 false 2, r2 1, r2 2, r3a 1, r3a 2, r3b, r5, r6 1, r6 2, r7 1, r7 2)
+"#;
+    assert_eq!(
+        format!("{}", eval(eval_src)),
+        "(1, 2, 3, 10, 20, :ten, :other, 10, :one, 42, 0, 99, 0)"
+    );
+}
+
+#[test]
+fn r2_b_h2_unused_use_import_quickfix_only_edits_import_and_preserves_module_and_qualified_calls() {
+    // 1. Module with `@pub` directive and unused `use m.{ foo }` alongside `m.foo`
+    let src1 = "\
+@pub { main }
+m = mod do
+    @pub { foo }
+    foo = 1
+end
+use m.{ foo }
+main = () -> m.foo
+";
+    let analysis1 = analyze_document(Source::new(src1, Path::new("r2_b_h2_pub.kk")));
+    assert!(
+        analysis1.diagnostics.is_empty(),
+        "source must compile cleanly, diags={:?}",
+        analysis1.diagnostics
+    );
+    let warn1 = analysis1
+        .warnings
+        .iter()
+        .find(|w| w.message.contains("`foo`"))
+        .expect("expected unused variable warning for imported foo");
+    let fixes1 = analysis1.quick_fixes_for_range(src1, warn1.range);
+    assert!(!fixes1.is_empty(), "expected quickfix for unused use import");
+    assert_eq!(
+        fixes1[0].edits.len(),
+        1,
+        "quickfix must only edit the unused import item, edits={:?}",
+        fixes1[0].edits
+    );
+
+    let fixed1 = apply_quick_fix_edits(src1, &fixes1[0].edits);
+    let expected1 = "\
+@pub { main }
+m = mod do
+    @pub { foo }
+    foo = 1
+end
+use m.{ foo as _foo }
+main = () -> m.foo
+";
+    assert_eq!(
+        fixed1, expected1,
+        "quickfix must rewrite only `use m.{{ foo }}` and never mutate `mod` or `m.foo`"
+    );
+
+    let after1 = analyze_document(Source::new(&fixed1, Path::new("r2_b_h2_pub_fixed.kk")));
+    assert!(
+        after1.diagnostics.is_empty() && after1.warnings.is_empty(),
+        "fixed source must have zero diagnostics and warnings: diags={:?}, warns={:?}",
+        after1.diagnostics,
+        after1.warnings
+    );
+
+    // 2. Local block with unused `use m.{ foo }` alongside `m.foo`
+    let src2 = "\
+m = mod do
+    @pub { foo }
+    foo = 1
+end
+f = () -> do
+    use m.{ foo }
+    m.foo
+end
+f ()
+";
+    let analysis2 = analyze_document(Source::new(src2, Path::new("r2_b_h2_local.kk")));
+    assert!(
+        analysis2.diagnostics.is_empty(),
+        "local source must compile cleanly, diags={:?}",
+        analysis2.diagnostics
+    );
+    let warn2 = analysis2
+        .warnings
+        .iter()
+        .find(|w| w.message.contains("`foo`"))
+        .expect("expected unused variable warning for local imported foo");
+    let fixes2 = analysis2.quick_fixes_for_range(src2, warn2.range);
+    assert!(!fixes2.is_empty(), "expected quickfix for local unused use import");
+    assert_eq!(
+        fixes2[0].edits.len(),
+        1,
+        "local quickfix must only edit the unused import item, edits={:?}",
+        fixes2[0].edits
+    );
+    let fixed2 = apply_quick_fix_edits(src2, &fixes2[0].edits);
+    let expected2 = "\
+m = mod do
+    @pub { foo }
+    foo = 1
+end
+f = () -> do
+    use m.{ foo as _foo }
+    m.foo
+end
+f ()
+";
+    assert_eq!(fixed2, expected2);
+    let after2 = analyze_document(Source::new(&fixed2, Path::new("r2_b_h2_local_fixed.kk")));
+    assert!(
+        after2.diagnostics.is_empty() && after2.warnings.is_empty(),
+        "fixed local source must have zero diagnostics and warnings: diags={:?}, warns={:?}",
+        after2.diagnostics,
+        after2.warnings
+    );
+}

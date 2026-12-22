@@ -453,9 +453,12 @@ impl Lexer {
                     }
                     self.do_depth -= 1;
                     if matches!(self.delim_stack.last(), Some(LexDelim::DoEnd(_))) {
-                        self.delim_stack.pop();
+                        let started_with_bar = match self.delim_stack.pop() {
+                            Some(LexDelim::DoEnd(closed)) => closed.started_with_bar(),
+                            _ => false,
+                        };
                         if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
-                            tracker.on_nested_group_complete();
+                            tracker.on_nested_do_end_complete(started_with_bar);
                         }
                     }
                     return;

@@ -304,10 +304,13 @@ pub fn is_balanced_input(input: &str) -> bool {
                             overall_depth += 1;
                         }
                     } else {
-                        delim_stack.pop();
+                        let started_with_bar = match delim_stack.pop() {
+                            Some(BalanceFrame::DoEnd(closed)) => closed.started_with_bar(),
+                            _ => false,
+                        };
                         overall_depth -= 1;
                         if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_nested_group_complete();
+                            tracker.on_nested_do_end_complete(started_with_bar);
                         }
                     }
                 } else if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {

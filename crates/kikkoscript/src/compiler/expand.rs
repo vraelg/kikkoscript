@@ -4364,7 +4364,19 @@ fn macro_syntax_kind(name: &str) -> MacroSyntaxKind {
 enum MacroInnerOwner {
     HandleBeforeWith,
     BindBeforeEq,
+    Match { min_expr_start: usize },
     ExpectDo { min_expr_start: Option<usize> },
+}
+
+fn macro_block_starts_with_bar(tree: &TokenTree) -> bool {
+    matches!(
+        tree,
+        TokenTree::Block(lines)
+            if lines
+                .iter()
+                .find_map(|l| l.item.first())
+                .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
+    )
 }
 
 fn is_block_prefix_tok(tok: &TokenTree) -> bool {
@@ -4408,6 +4420,17 @@ fn find_block_terminated_end(
 
         match &tok.item {
             TokenTree::Block(_) => {
+                if let Some(&MacroInnerOwner::Match { min_expr_start }) = inner.last() {
+                    let is_point_free_arms =
+                        k == min_expr_start && macro_block_starts_with_bar(&tok.item);
+                    let is_inner_expr_block = !is_point_free_arms
+                        && (k == min_expr_start
+                            || (k > arg_start && is_block_prefix_tok(&tokens[k - 1].item)));
+                    if !is_inner_expr_block {
+                        inner.pop();
+                    }
+                    continue;
+                }
                 if let Some(&MacroInnerOwner::ExpectDo { min_expr_start }) = inner.last() {
                     let is_inner_expr_block = min_expr_start == Some(k)
                         || (min_expr_start.is_some()
@@ -4458,7 +4481,12 @@ fn find_block_terminated_end(
                             });
                         }
                     }
-                    "match" | "grammar" | "actions" | "when-pipe" | "some-pipe" => {
+                    "match" => {
+                        inner.push(MacroInnerOwner::Match {
+                            min_expr_start: k + 1,
+                        });
+                    }
+                    "grammar" | "actions" | "when-pipe" | "some-pipe" => {
                         inner.push(MacroInnerOwner::ExpectDo {
                             min_expr_start: Some(k + 1),
                         });

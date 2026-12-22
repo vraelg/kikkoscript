@@ -1534,9 +1534,12 @@ fn step_scan_stack(stack: &mut Vec<TokenScanFrame>, toks: &[Spanned<Token>], idx
     }
     if is_do_or_end_keyword(toks, idx, "end") {
         if matches!(stack.last(), Some(TokenScanFrame::DoEnd(_))) {
-            stack.pop();
+            let started_with_bar = match stack.pop() {
+                Some(TokenScanFrame::DoEnd(closed)) => closed.started_with_bar(),
+                _ => false,
+            };
             if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
-                tracker.on_nested_group_complete();
+                tracker.on_nested_do_end_complete(started_with_bar);
             }
         }
         return;

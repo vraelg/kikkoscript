@@ -1074,13 +1074,13 @@ impl Unifier {
                         }
                         return Err(err);
                     }
-                    has_runtime_irrefutable_typed = true;
-                    matched_typed_domains.push(ann_ty.clone());
                     if in_inter {
                         let mark = self.begin_trail();
                         match self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label) {
                             Ok(()) => {
                                 self.commit_trail(mark);
+                                has_runtime_irrefutable_typed = true;
+                                matched_typed_domains.push(ann_ty.clone());
                                 matched_alt_bounds.push(alt_bound);
                             }
                             Err(err) => {
@@ -1092,6 +1092,8 @@ impl Unifier {
                         }
                     } else {
                         self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label)?;
+                        has_runtime_irrefutable_typed = true;
+                        matched_typed_domains.push(ann_ty.clone());
                         matched_alt_bounds.push(alt_bound);
                     }
                     continue;
@@ -1216,7 +1218,11 @@ impl Unifier {
 
         if has_runtime_irrefutable_typed {
             let covered = Ty::union(matched_typed_domains);
-            if !self.check_subtype_speculative(expected, &covered, span) {
+            let cov_mark = self.begin_trail();
+            if self.check_subtype(expected, &covered, span).is_ok() {
+                self.commit_trail(cov_mark);
+            } else {
+                self.rollback_trail(cov_mark);
                 return Err(Syntax::error(
                     &format!(
                         "Typed pattern alternatives `{}` do not cover union `{}` (inline `::` annotations are erased at runtime; use `if is-*` guards to narrow a subset of union members)",

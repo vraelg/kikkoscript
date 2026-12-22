@@ -116,11 +116,16 @@ pub(super) fn compute_quick_fixes(
                         .filter(|o| o.name == name)
                 });
             let mut linked_occs: Vec<&super::SymbolOccurrence> = match target_occ {
-                Some(occ) if occ.key != SymbolTargetKey::Local(usize::MAX) => analysis
-                    .occurrences
-                    .iter()
-                    .filter(|o| o.key == occ.key)
-                    .collect(),
+                Some(occ) if occ.role == OccurrenceRole::UseImport => vec![occ],
+                Some(occ)
+                    if matches!(occ.key, SymbolTargetKey::Local(id) if id != usize::MAX) =>
+                {
+                    analysis
+                        .occurrences
+                        .iter()
+                        .filter(|o| o.key == occ.key)
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             linked_occs.sort_by_key(|o| (o.range.start_byte, o.range.end_byte));
@@ -508,13 +513,16 @@ fn find_enclosing_immutable_binding_start(
             continue;
         }
         if is_end_closer(&toks, i) {
+            let mut closed_started_with_bar = false;
             while scopes.len() > 1 {
                 match scopes.last().map(|s| s.kind) {
                     Some(ScopeKind::LineArrow | ScopeKind::Paren) => {
                         scopes.pop();
                     }
                     Some(ScopeKind::DoBlock) => {
-                        scopes.pop();
+                        if let Some(popped) = scopes.pop() {
+                            closed_started_with_bar = popped.else_tracker.started_with_bar();
+                        }
                         break;
                     }
                     _ => break,
@@ -523,7 +531,9 @@ fn find_enclosing_immutable_binding_start(
             if brace_depth == 0 && bracket_depth == 0 {
                 if let Some(frame) = scopes.last_mut() {
                     if frame.kind == ScopeKind::DoBlock {
-                        frame.else_tracker.on_nested_group_complete();
+                        frame
+                            .else_tracker
+                            .on_nested_do_end_complete(closed_started_with_bar);
                     }
                 }
             }

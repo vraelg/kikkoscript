@@ -93,12 +93,15 @@ struct ScanCaches {
     /// Per-delimiter-depth same-line `=` lookahead cache `(stop_idx, last_eq_idx)`,
     /// cleared on every newline so `has_assign_ahead_on_line` stays O(N) overall.
     assign_scopes: Vec<Option<(usize, Option<usize>)>>,
-    /// Cached contiguous `|`-block `(start_idx, end_idx, is_arm)` verdict for
-    /// `is_match_arm_bar_line` so multi-line union continuations stay O(N).
-    bar_block: Option<(usize, usize, bool)>,
-    /// Lazy O(N) map from `do` opener index to matching `end` closer index,
-    /// built on demand when inspecting `match do ... end`.
-    do_to_end: Option<HashMap<usize, usize>>,
+    /// Per-delimiter-depth cached contiguous `|`-block `(start_idx, end_idx, is_arm)`
+    /// verdict for `is_match_arm_bar_line`, truncated on delimiter close so nested
+    /// `match` arms never read an enclosing scope's verdict and multi-line union
+    /// continuations stay O(N).
+    bar_block: Vec<Option<(usize, usize, bool)>>,
+    /// Lazy O(N) map from every `Token::Open` or non-chain `do` opener index to
+    /// its matching `Token::Close` or `end` closer index, built on demand so
+    /// forward scanners skip balanced nested groups in O(1).
+    open_to_close: Option<HashMap<usize, usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +413,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         tokens,
                         idx,
                         had_blank_line,
+                        &delim_stack,
                         &mut caches,
                     );
                 }
@@ -540,6 +544,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     type_mode = popped.outer_type_mode;
                 }
                 caches.assign_scopes.truncate(delim_stack.len() + 1);
+                caches.bar_block.truncate(delim_stack.len() + 1);
                 if let Some(d) = delim_stack.last_mut() {
                     if d.delim == Delim::DoEnd {
                         d.else_tracker.on_nested_group_complete();
@@ -563,9 +568,19 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         TypeMode::TraitHeader => (false, BlockKind::Trait),
                         TypeMode::ImplHeader => (false, BlockKind::Normal),
                         _ => {
+                            let enclosing_in_curly = delim_stack.last().is_some_and(|d| {
+                                matches!(d.delim, Delim::Curly | Delim::NsCurly(_))
+                            });
                             let owners =
                                 active_do_owners(&mut root_do_owners, &mut delim_stack);
-                            let bk = consume_do_owner(src, tokens, idx, owners, &mut caches);
+                            let bk = consume_do_owner(
+                                src,
+                                tokens,
+                                idx,
+                                enclosing_in_curly,
+                                owners,
+                                &mut caches,
+                            );
                             (false, bk)
                         }
                     };
@@ -583,13 +598,18 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 }
             }
             _ if is_end_close_token(tokens, idx, &delim_stack) => {
-                if let Some(popped) = delim_stack.pop() {
+                let closed_started_with_bar = if let Some(popped) = delim_stack.pop() {
                     type_mode = popped.outer_type_mode;
-                }
+                    popped.delim == Delim::DoEnd && popped.else_tracker.started_with_bar()
+                } else {
+                    false
+                };
                 caches.assign_scopes.truncate(delim_stack.len() + 1);
+                caches.bar_block.truncate(delim_stack.len() + 1);
                 if let Some(d) = delim_stack.last_mut() {
                     if d.delim == Delim::DoEnd {
-                        d.else_tracker.on_nested_group_complete();
+                        d.else_tracker
+                            .on_nested_do_end_complete(closed_started_with_bar);
                     }
                 }
                 do_owners_on_nested_group_complete(active_do_owners(
@@ -844,8 +864,6 @@ fn update_do_owners_for_token(
                 "with" => {
                     if matches!(owners.last(), Some(FmtDoOwner::HandleBeforeWith)) {
                         *owners.last_mut().unwrap() = FmtDoOwner::ImmediateMatch;
-                    } else {
-                        owners.push(FmtDoOwner::ImmediateMatch);
                     }
                 }
                 "handler" | "on-restart" | "on-raise" | "on-warn" | "on-effect" => {
@@ -911,7 +929,7 @@ fn update_do_owners_for_token(
     }
 }
 
-fn build_do_to_end_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize, usize> {
+fn build_open_to_close_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize, usize> {
     let mut map = HashMap::new();
     let mut stack: Vec<(Delim, usize, DoEndElseTracker)> = Vec::new();
     for (i, tok) in tokens.iter().enumerate() {
@@ -934,7 +952,9 @@ fn build_do_to_end_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize, usi
         match &tok.token {
             Token::Open(d) => stack.push((d.clone(), i, DoEndElseTracker::default())),
             Token::Close(_) => {
-                stack.pop();
+                if let Some((_, open_idx, _)) = stack.pop() {
+                    map.insert(open_idx, i);
+                }
                 if let Some((Delim::DoEnd, _, tr)) = stack.last_mut() {
                     tr.on_nested_group_complete();
                 }
@@ -948,11 +968,15 @@ fn build_do_to_end_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize, usi
                 }
             }
             _ if is_end_close_with_curly(tokens, i, in_curly) => {
-                if let Some((Delim::DoEnd, open_idx, _)) = stack.pop() {
+                let started_with_bar = if let Some((Delim::DoEnd, open_idx, closed_tr)) = stack.pop()
+                {
                     map.insert(open_idx, i);
-                }
+                    closed_tr.started_with_bar()
+                } else {
+                    false
+                };
                 if let Some((Delim::DoEnd, _, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
+                    tr.on_nested_do_end_complete(started_with_bar);
                 }
             }
             _ => {
@@ -969,76 +993,39 @@ fn do_block_has_following_match_do(
     src: &str,
     tokens: &[RawToken<'_>],
     do_idx: usize,
+    enclosing_in_curly: bool,
     caches: &mut ScanCaches,
 ) -> bool {
     let map = caches
-        .do_to_end
-        .get_or_insert_with(|| build_do_to_end_map(src, tokens));
+        .open_to_close
+        .get_or_insert_with(|| build_open_to_close_map(src, tokens));
     let Some(&end_idx) = map.get(&do_idx) else {
         return false;
     };
     let mut i = end_idx + 1;
-    let mut stack: Vec<(Delim, DoEndElseTracker)> = Vec::new();
     while i < tokens.len() {
         let prev = &tokens[i - 1];
         let curr = &tokens[i];
         if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
-            if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                tr.on_sep();
-            }
-            if stack.is_empty() {
-                return false;
-            }
+            return false;
         }
-        let in_curly = stack
-            .last()
-            .is_some_and(|(d, _)| matches!(d, Delim::Curly | Delim::NsCurly(_)));
-        let prev_tok_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
-        let next_is_field_op = tokens
-            .get(i + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
         match &curr.token {
-            Token::Open(d) => stack.push((d.clone(), DoEndElseTracker::default())),
-            Token::Close(_) => {
-                if stack.is_empty() {
-                    return false;
+            Token::Open(_) => {
+                if let Some(&close_idx) = map.get(&i) {
+                    i = close_idx + 1;
+                    continue;
                 }
-                stack.pop();
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
-                }
-            }
-            _ if is_do_open_with_curly(tokens, i, in_curly) => {
-                if stack.is_empty() {
-                    return true;
-                }
-                let is_chain = stack
-                    .last_mut()
-                    .is_some_and(|(d, tr)| *d == Delim::DoEnd && tr.on_do());
-                if !is_chain {
-                    stack.push((Delim::DoEnd, DoEndElseTracker::default()));
-                }
-            }
-            _ if is_end_close_with_curly(tokens, i, in_curly) => {
-                if stack.is_empty() {
-                    return false;
-                }
-                stack.pop();
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
-                }
-            }
-            Token::Op(op, _)
-                if stack.is_empty()
-                    && matches!(op.as_str(), "," | "=" | "->" | "|>" | "|?>") =>
-            {
                 return false;
             }
-            _ => {
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_token(&curr.token, prev_tok_is_dot, next_is_field_op);
-                }
+            Token::Close(_) => return false,
+            _ if is_do_open_with_curly(tokens, i, enclosing_in_curly) => {
+                return map.contains_key(&i);
             }
+            _ if is_end_close_with_curly(tokens, i, enclosing_in_curly) => return false,
+            Token::Op(op, _) if matches!(op.as_str(), "," | "=" | "->" | "|>" | "|?>") => {
+                return false;
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -1049,6 +1036,7 @@ fn consume_do_owner(
     src: &str,
     tokens: &[RawToken<'_>],
     do_idx: usize,
+    enclosing_in_curly: bool,
     owners: &mut Vec<FmtDoOwner>,
     caches: &mut ScanCaches,
 ) -> BlockKind {
@@ -1062,10 +1050,20 @@ fn consume_do_owner(
             prev_is_op,
             match_idx,
         }) => {
+            let next_is_bar = tokens
+                .get(do_idx + 1)
+                .is_some_and(|t| matches!(&t.token, Token::Op(op, _) if op == "|"));
             let is_arms_block = (has_expr && !prev_is_op)
                 || (!has_expr
                     && do_idx == match_idx + 1
-                    && !do_block_has_following_match_do(src, tokens, do_idx, caches));
+                    && (next_is_bar
+                        || !do_block_has_following_match_do(
+                            src,
+                            tokens,
+                            do_idx,
+                            enclosing_in_curly,
+                            caches,
+                        )));
             if is_arms_block {
                 owners.pop();
                 BlockKind::Match
@@ -1298,76 +1296,49 @@ fn is_decl_head_keyword(tok: &RawToken<'_>) -> bool {
 }
 
 /// Scans a contiguous `|`-prefixed block starting at `bar_idx` and returns
-/// `(end_idx, is_match_arm)` using delimiter- and `else if`-aware `do`/`end`
-/// tracking so `.do`, `{ do = ... }`, `{ do :: ... }`, and chained `else if`
-/// blocks never desynchronize depth.
+/// `(end_idx, is_match_arm)`, skipping balanced nested groups in O(1) via
+/// `open_to_close` so depth-nested scans stay linear overall.
 fn scan_match_arm_bar_line(
     src: &str,
     tokens: &[RawToken<'_>],
     bar_idx: usize,
+    enclosing_in_curly: bool,
+    open_to_close: &HashMap<usize, usize>,
 ) -> (usize, bool) {
     if !matches!(&tokens[bar_idx].token, Token::Op(op, _) if op == "|") {
         return (bar_idx, false);
     }
-    let mut stack: Vec<(Delim, DoEndElseTracker)> = Vec::new();
     let mut i = bar_idx + 1;
     while i < tokens.len() {
         let prev = &tokens[i - 1];
         let curr = &tokens[i];
         if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
-            if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                tr.on_sep();
+            if matches!(&curr.token, Token::Op(op, _) if op == "|") {
+                i += 1;
+                continue;
             }
-            if stack.is_empty() {
-                if matches!(&curr.token, Token::Op(op, _) if op == "|") {
-                    i += 1;
+            return (i, false);
+        }
+        match &curr.token {
+            Token::Open(_) => {
+                if let Some(&close_idx) = open_to_close.get(&i) {
+                    i = close_idx + 1;
                     continue;
                 }
                 return (i, false);
             }
-        }
-        let in_curly = stack
-            .last()
-            .is_some_and(|(d, _)| matches!(d, Delim::Curly | Delim::NsCurly(_)));
-        let prev_tok_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
-        let next_is_field_op = tokens
-            .get(i + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
-        match &curr.token {
-            Token::Open(d) => stack.push((d.clone(), DoEndElseTracker::default())),
-            Token::Close(_) => {
-                if stack.is_empty() {
-                    return (i, false);
+            Token::Close(_) => return (i, false),
+            _ if is_do_open_with_curly(tokens, i, enclosing_in_curly) => {
+                if let Some(&close_idx) = open_to_close.get(&i) {
+                    i = close_idx + 1;
+                    continue;
                 }
-                stack.pop();
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
-                }
+                return (i, false);
             }
-            _ if is_do_open_with_curly(tokens, i, in_curly) => {
-                let is_chain = stack
-                    .last_mut()
-                    .is_some_and(|(d, tr)| *d == Delim::DoEnd && tr.on_do());
-                if !is_chain {
-                    stack.push((Delim::DoEnd, DoEndElseTracker::default()));
-                }
-            }
-            _ if is_end_close_with_curly(tokens, i, in_curly) => {
-                if stack.is_empty() {
-                    return (i, false);
-                }
-                stack.pop();
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
-                }
-            }
-            Token::Op(op, _) if stack.is_empty() && op == "->" => return (i, true),
-            Token::Op(op, _) if stack.is_empty() && op == "=" => return (i, false),
-            _ => {
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_token(&curr.token, prev_tok_is_dot, next_is_field_op);
-                }
-            }
+            _ if is_end_close_with_curly(tokens, i, enclosing_in_curly) => return (i, false),
+            Token::Op(op, _) if op == "->" => return (i, true),
+            Token::Op(op, _) if op == "=" => return (i, false),
+            _ => {}
         }
         i += 1;
     }
@@ -1381,21 +1352,34 @@ fn is_match_arm_bar_line(
     src: &str,
     tokens: &[RawToken<'_>],
     bar_idx: usize,
+    delim_stack: &[OpenDelim],
     caches: &mut ScanCaches,
 ) -> bool {
     if !matches!(&tokens[bar_idx].token, Token::Op(op, _) if op == "|") {
         return false;
     }
-    if let Some((s, e, verdict)) = caches.bar_block {
+    let scope_depth = delim_stack.len();
+    if let Some(Some((s, e, verdict))) = caches.bar_block.get(scope_depth).copied() {
         if s <= bar_idx && bar_idx < e {
             return verdict;
         }
     }
-    let (end_idx, verdict) = scan_match_arm_bar_line(src, tokens, bar_idx);
-    caches.bar_block = Some((bar_idx, end_idx, verdict));
+    let enclosing_in_curly = delim_stack
+        .last()
+        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+    let open_to_close = caches
+        .open_to_close
+        .get_or_insert_with(|| build_open_to_close_map(src, tokens));
+    let (end_idx, verdict) =
+        scan_match_arm_bar_line(src, tokens, bar_idx, enclosing_in_curly, open_to_close);
+    if caches.bar_block.len() <= scope_depth {
+        caches.bar_block.resize(scope_depth + 1, None);
+    }
+    caches.bar_block[scope_depth] = Some((bar_idx, end_idx, verdict));
     verdict
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transition_type_mode_on_newline(
     mode: TypeMode,
     prev_last: Option<&RawToken<'_>>,
@@ -1403,6 +1387,7 @@ fn transition_type_mode_on_newline(
     tokens: &[RawToken<'_>],
     next_idx: usize,
     had_blank_line: bool,
+    delim_stack: &[OpenDelim],
     caches: &mut ScanCaches,
 ) -> TypeMode {
     let next_first = &tokens[next_idx];
@@ -1471,7 +1456,7 @@ fn transition_type_mode_on_newline(
             }
         }
         TypeMode::InlineTypeAnn => {
-            if is_match_arm_bar_line(src, tokens, next_idx, caches) {
+            if is_match_arm_bar_line(src, tokens, next_idx, delim_stack, caches) {
                 return TypeMode::Value;
             }
             let prev_cont = prev_last.is_some_and(|p| {
@@ -1494,63 +1479,36 @@ fn scan_assign_ahead_on_line(
     tokens: &[RawToken<'_>],
     colon_idx: usize,
     enclosing_in_curly: bool,
+    open_to_close: &HashMap<usize, usize>,
 ) -> (usize, Option<usize>) {
-    let mut stack: Vec<(Delim, DoEndElseTracker)> = Vec::new();
     let mut last_eq: Option<usize> = None;
     let mut i = colon_idx + 1;
     while i < tokens.len() {
         let prev = &tokens[i - 1];
         let curr = &tokens[i];
         if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
-            if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                tr.on_sep();
-            }
-            if stack.is_empty() {
+            break;
+        }
+        match &curr.token {
+            Token::Open(_) => {
+                if let Some(&close_idx) = open_to_close.get(&i) {
+                    i = close_idx + 1;
+                    continue;
+                }
                 break;
             }
-        }
-        let in_curly = stack.last().map_or(enclosing_in_curly, |(d, _)| {
-            matches!(d, Delim::Curly | Delim::NsCurly(_))
-        });
-        let prev_tok_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
-        let next_is_field_op = tokens
-            .get(i + 1)
-            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
-        match &curr.token {
-            Token::Open(d) => stack.push((d.clone(), DoEndElseTracker::default())),
-            Token::Close(_) => {
-                if stack.is_empty() {
-                    break;
+            Token::Close(_) => break,
+            _ if is_do_open_with_curly(tokens, i, enclosing_in_curly) => {
+                if let Some(&close_idx) = open_to_close.get(&i) {
+                    i = close_idx + 1;
+                    continue;
                 }
-                stack.pop();
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
-                }
+                break;
             }
-            _ if is_do_open_with_curly(tokens, i, in_curly) => {
-                let is_chain = stack
-                    .last_mut()
-                    .is_some_and(|(d, tr)| *d == Delim::DoEnd && tr.on_do());
-                if !is_chain {
-                    stack.push((Delim::DoEnd, DoEndElseTracker::default()));
-                }
-            }
-            _ if is_end_close_with_curly(tokens, i, in_curly) => {
-                if stack.is_empty() {
-                    break;
-                }
-                stack.pop();
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_nested_group_complete();
-                }
-            }
-            Token::Op(op, _) if stack.is_empty() && op == "," => break,
-            Token::Op(op, _) if stack.is_empty() && op == "=" => last_eq = Some(i),
-            _ => {
-                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
-                    tr.on_token(&curr.token, prev_tok_is_dot, next_is_field_op);
-                }
-            }
+            _ if is_end_close_with_curly(tokens, i, enclosing_in_curly) => break,
+            Token::Op(op, _) if op == "," => break,
+            Token::Op(op, _) if op == "=" => last_eq = Some(i),
+            _ => {}
         }
         i += 1;
     }
@@ -1573,8 +1531,11 @@ fn has_assign_ahead_on_line(
     let enclosing_in_curly = delim_stack
         .last()
         .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+    let open_to_close = caches
+        .open_to_close
+        .get_or_insert_with(|| build_open_to_close_map(src, tokens));
     let (stop_idx, last_eq) =
-        scan_assign_ahead_on_line(src, tokens, colon_idx, enclosing_in_curly);
+        scan_assign_ahead_on_line(src, tokens, colon_idx, enclosing_in_curly, open_to_close);
     if caches.assign_scopes.len() <= scope_depth {
         caches.assign_scopes.resize(scope_depth + 1, None);
     }
@@ -2340,5 +2301,104 @@ end
             "R1-A-M1 formatter lookahead took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn r2_a_m1_depth_indexed_bar_block_cache_preserves_nested_match_arm_spacing() {
+        let src = "\
+f (a :: Int
+    | x + (match z do
+        | Some [0] -> y :: Int
+        | Some [1] -> 0
+    end))
+";
+        let once = format_source(src).expect("format nested match inside union annotation");
+        assert!(
+            once.contains("| Some [1] -> 0"),
+            "nested match arm `Some [1]` must stay spaced, got:\n{}",
+            once
+        );
+        assert!(
+            !once.contains("Some[1]"),
+            "nested match arm must not collapse to `Some[1]`, got:\n{}",
+            once
+        );
+        let twice = format_source(&once).expect("reformat nested match inside union annotation");
+        assert_eq!(once, twice, "nested match formatting must be idempotent");
+
+        // Verify depth-nested `::` and `|` scanners stay linear via `open_to_close` O(1) jumps.
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+        let mut deep_colons = String::new();
+        for _ in 0..80 {
+            deep_colons.push_str("(a :: Int + ");
+        }
+        deep_colons.push('0');
+        for _ in 0..80 {
+            deep_colons.push(')');
+        }
+        deep_colons.push('\n');
+        let d_out = format_source(&deep_colons).expect("format 80-deep inline colons");
+        assert!(d_out.starts_with("(a :: Int + "));
+        #[cfg(feature = "std")]
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "R2-A-M1 depth-nested inline colon scan took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn r2_b_h1_and_r2_b_m1_point_free_match_in_if_cond_and_record_update_do_block() {
+        // R2-B-H1 repro 4: point-free `match do | ... end` inside `if` condition
+        let if_cond_match = "\
+if x |> match do | 1 -> true | _ -> false end do
+    f :: List[Int] -> Option[Int]
+    f = xs -> Some [1]
+    f []
+end
+";
+        let f1 = format_source(if_cond_match).expect("format if cond with point-free match");
+        assert!(
+            f1.contains("f :: List[Int] -> Option[Int]"),
+            "R2-B-H1: Option[Int] in if-body signature must stay tight, got:\n{}",
+            f1
+        );
+        assert!(
+            f1.contains("f = xs -> Some [1]"),
+            "R2-B-H1: Some [1] in if-body value must stay spaced, got:\n{}",
+            f1
+        );
+        let f2 = format_source(&f1).expect("reformat if cond with point-free match");
+        assert_eq!(f1, f2, "R2-B-H1 formatting must be idempotent");
+
+        // R2-B-H1 repro 1: else-if chain with point-free `match do | ... end`
+        let else_if_match =
+            "if a do 1 else if x |> match do | 1 -> true | _ -> false end do 2 else 3 end\n";
+        let e1 = format_source(else_if_match).expect("format else-if point-free match");
+        let e2 = format_source(&e1).expect("reformat else-if point-free match");
+        assert_eq!(e1, e2, "R2-B-H1 else-if formatting must be idempotent");
+
+        // R2-B-M1: record update `{ rec with x = do ... end }` must stay BlockKind::Normal
+        let rec_update = "\
+Rec { rec with x = do
+    f :: List[Int] -> Option[Int]
+    f = xs -> Some [1]
+    f []
+end }
+";
+        let r1 = format_source(rec_update).expect("format record update do block");
+        assert!(
+            r1.contains("f :: List[Int] -> Option[Int]"),
+            "R2-B-M1: Option[Int] inside record update do block must stay tight, got:\n{}",
+            r1
+        );
+        assert!(
+            r1.contains("f = xs -> Some [1]"),
+            "R2-B-M1: Some [1] inside record update do block must stay spaced, got:\n{}",
+            r1
+        );
+        let r2 = format_source(&r1).expect("reformat record update do block");
+        assert_eq!(r1, r2, "R2-B-M1 formatting must be idempotent");
     }
 }
