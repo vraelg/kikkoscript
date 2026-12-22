@@ -3,7 +3,10 @@
 //! interface exporter.
 
 use crate::{
-    common::{EffectRow, EffectTag, FieldRow, Scheme, SingletonTy, Span, Ty, ty_node_count_capped},
+    common::{
+        EffectRow, EffectTag, FieldRow, RowVarId, Scheme, SingletonTy, Span, Ty, TyVarId,
+        ty_node_count_capped,
+    },
     compat::*,
     compiler::{
         interface::{PortableEffectRow, PortableTypeExpr},
@@ -540,15 +543,35 @@ impl Unifier {
     }
 
     /// Computes string-weighted expanded tree cost of `ty` iteratively up to
-    /// `cap`, following `TyVarState::Link`, `RowVarState::LinkField`, and
-    /// `RowVarState::LinkEffect` chains without memoization so shared arena
-    /// DAGs are billed by their expanded tree size while always terminating in
-    /// at most `cap` steps.
+    /// `cap`, following `TyVarState::Link`, `RowVarState::LinkField`,
+    /// `RowVarState::LinkEffect`, unbound `RecordConstraint` payloads, and
+    /// unbound `RowVarState::UnboundField` homogeneity and lacks constraints.
+    /// `Link` chains are traversed without memoization so shared arena DAGs are
+    /// billed by their expanded tree size, while unbound record and row
+    /// constraint variables are memoized so F-bounded recursive constraints
+    /// stay finite without under-billing relative to `visit_ty_dag_raw`.
     pub(in crate::compiler::unify) fn ty_tree_cost_capped(&self, ty: &Ty, cap: usize) -> usize {
+        self.ty_cost_walk_capped(ty, cap, false)
+    }
+
+    /// Computes string-weighted DAG cost of `ty` iteratively up to `cap`,
+    /// memoizing visited `TyVarId` and `RowVarId` nodes (matching
+    /// `visit_ty_dag_raw`) while following `Link`, `LinkField`, `LinkEffect`,
+    /// unbound `RecordConstraint`, and `UnboundField` homogeneity/lacks
+    /// payloads. Use this to meter DAG-memoized walkers (`ty_needs_bidirectional`,
+    /// `join_effect_types`) and shallow `prune_ty` clones without penalizing
+    /// legitimate `box_mono_ty` DAG sharing.
+    pub(in crate::compiler::unify) fn ty_dag_cost_capped(&self, ty: &Ty, cap: usize) -> usize {
+        self.ty_cost_walk_capped(ty, cap, true)
+    }
+
+    fn ty_cost_walk_capped(&self, ty: &Ty, cap: usize, memoize_links: bool) -> usize {
         if cap == 0 {
             return 0;
         }
         let mut stack: Vec<&Ty> = vec![ty];
+        let mut visited_ty: HashSet<TyVarId> = HashSet::new();
+        let mut visited_row: HashSet<RowVarId> = HashSet::new();
         let mut cost = 0usize;
         while let Some(cur) = stack.pop() {
             cost = cost.saturating_add(1);
@@ -556,14 +579,36 @@ impl Unifier {
                 return cap;
             }
             match cur {
-                Ty::Var(id) => {
-                    if let Some(TyVarState::Link(target)) = self.arena.ty_vars.get(id.0) {
-                        if cost.saturating_add(stack.len()) >= cap {
-                            return cap;
+                Ty::Var(id) => match self.arena.ty_vars.get(id.0) {
+                    Some(TyVarState::Link(target)) => {
+                        if !memoize_links || visited_ty.insert(*id) {
+                            if cost.saturating_add(stack.len()) >= cap {
+                                return cap;
+                            }
+                            stack.push(target);
                         }
-                        stack.push(target);
                     }
-                }
+                    Some(TyVarState::Unbound {
+                        record: Some(rc), ..
+                    }) => {
+                        if visited_ty.insert(*id) {
+                            for (k, fty) in &rc.fields {
+                                cost = cost.saturating_add(str_cost(k));
+                                if cost.saturating_add(stack.len()) >= cap {
+                                    return cap;
+                                }
+                                stack.push(fty);
+                            }
+                            if let Some(ref hom) = rc.homogeneous {
+                                if cost.saturating_add(stack.len()) >= cap {
+                                    return cap;
+                                }
+                                stack.push(hom);
+                            }
+                        }
+                    }
+                    Some(TyVarState::Unbound { record: None, .. }) | None => {}
+                },
                 Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
                     if cost.saturating_add(stack.len()) >= cap {
                         return cap;
@@ -604,13 +649,22 @@ impl Unifier {
                             }
                             EffectRow::Var(rv) => match self.arena.row_vars.get(rv.0) {
                                 Some(RowVarState::LinkEffect(next)) => {
+                                    if memoize_links && !visited_row.insert(*rv) {
+                                        break;
+                                    }
                                     cost = cost.saturating_add(1);
                                     if cost.saturating_add(stack.len()) >= cap {
                                         return cap;
                                     }
                                     er = next;
                                 }
-                                _ => break,
+                                Some(
+                                    RowVarState::UnboundEffect { .. }
+                                    | RowVarState::UnboundField { .. }
+                                    | RowVarState::SkolemField { .. }
+                                    | RowVarState::LinkField(_),
+                                )
+                                | None => break,
                             },
                         }
                     }
@@ -647,13 +701,54 @@ impl Unifier {
                             }
                             FieldRow::Var(rv) => match self.arena.row_vars.get(rv.0) {
                                 Some(RowVarState::LinkField(next)) => {
+                                    if memoize_links && !visited_row.insert(*rv) {
+                                        break;
+                                    }
                                     cost = cost.saturating_add(1);
                                     if cost.saturating_add(stack.len()) >= cap {
                                         return cap;
                                     }
                                     r = next;
                                 }
-                                _ => break,
+                                Some(RowVarState::UnboundField {
+                                    homogeneous,
+                                    lacks,
+                                    ..
+                                }) => {
+                                    if visited_row.insert(*rv) {
+                                        if homogeneous.is_some() || !lacks.is_empty() {
+                                            cost = cost.saturating_add(1);
+                                            if cost.saturating_add(stack.len()) >= cap {
+                                                return cap;
+                                            }
+                                        }
+                                        for field in lacks {
+                                            cost = cost.saturating_add(str_cost(field));
+                                            if cost.saturating_add(stack.len()) >= cap {
+                                                return cap;
+                                            }
+                                        }
+                                        if let Some(ref hom) = homogeneous {
+                                            if cost.saturating_add(stack.len()) >= cap {
+                                                return cap;
+                                            }
+                                            stack.push(hom);
+                                        }
+                                    }
+                                    break;
+                                }
+                                Some(RowVarState::SkolemField { name, .. }) => {
+                                    cost = cost.saturating_add(name.len() / 64);
+                                    if cost.saturating_add(stack.len()) >= cap {
+                                        return cap;
+                                    }
+                                    break;
+                                }
+                                Some(
+                                    RowVarState::UnboundEffect { .. }
+                                    | RowVarState::LinkEffect(_),
+                                )
+                                | None => break,
                             },
                         }
                     }

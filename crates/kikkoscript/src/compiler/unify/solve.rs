@@ -65,12 +65,12 @@ enum ConcreteHead {
 fn concrete_head(ty: &Ty) -> Option<ConcreteHead> {
     match ty {
         Ty::Unit => Some(ConcreteHead::Unit),
-        Ty::Int => Some(ConcreteHead::Int),
+        Ty::Int | Ty::Singleton(SingletonTy::Int(_)) => Some(ConcreteHead::Int),
         Ty::Float => Some(ConcreteHead::Float),
         Ty::Rat => Some(ConcreteHead::Rat),
-        Ty::Bool => Some(ConcreteHead::Bool),
-        Ty::String => Some(ConcreteHead::String),
-        Ty::Keyword => Some(ConcreteHead::Keyword),
+        Ty::Bool | Ty::Singleton(SingletonTy::Bool(_)) => Some(ConcreteHead::Bool),
+        Ty::String | Ty::Singleton(SingletonTy::String(_)) => Some(ConcreteHead::String),
+        Ty::Keyword | Ty::Singleton(SingletonTy::Keyword(_)) => Some(ConcreteHead::Keyword),
         Ty::Bytes => Some(ConcreteHead::Bytes),
         Ty::FloatArray => Some(ConcreteHead::FloatArray),
         Ty::Regex => Some(ConcreteHead::Regex),
@@ -86,7 +86,6 @@ fn concrete_head(ty: &Ty) -> Option<ConcreteHead> {
         Ty::Var(_)
         | Ty::Named(_, _)
         | Ty::Never
-        | Ty::Singleton(_)
         | Ty::Neg(_)
         | Ty::Intersection(_)
         | Ty::Union(_)
@@ -99,6 +98,15 @@ fn concrete_head(ty: &Ty) -> Option<ConcreteHead> {
 /// speculative probes can reject them in `O(1)` with zero cloning.
 #[inline]
 pub(in crate::compiler::unify) fn concrete_heads_provably_disjoint(r1: &Ty, r2: &Ty) -> bool {
+    if matches!(
+        (r1, r2),
+        (Ty::Singleton(SingletonTy::Int(a)), Ty::Singleton(SingletonTy::Int(b))) if a != b
+    ) || matches!(
+        (r1, r2),
+        (Ty::Singleton(SingletonTy::Bool(a)), Ty::Singleton(SingletonTy::Bool(b))) if a != b
+    ) {
+        return true;
+    }
     let (Some(h1), Some(h2)) = (concrete_head(r1), concrete_head(r2)) else {
         return false;
     };
@@ -1267,42 +1275,68 @@ impl Unifier {
             // single-field projections runs in O(N log N) instead of O(N^2),
             // while preserving default `var -> other` link direction when both
             // sides have equal/empty constraints.
-            let (keep_id, keep_level, keep_rec_len, link_id, link_level, link_rec_len) =
-                if var_rec_len > other_rec_len {
-                    (
-                        var,
-                        var_level,
-                        var_rec_len,
-                        other,
-                        other_level,
-                        other_rec_len,
-                    )
-                } else {
-                    (
-                        other,
-                        other_level,
-                        other_rec_len,
-                        var,
-                        var_level,
-                        var_rec_len,
-                    )
-                };
+            let (
+                keep_id,
+                keep_level,
+                keep_has_rec,
+                link_id,
+                link_level,
+                link_has_rec,
+                link_rec_len,
+            ) = if var_rec_len > other_rec_len {
+                (
+                    var,
+                    var_level,
+                    var_has_rec,
+                    other,
+                    other_level,
+                    other_has_rec,
+                    other_rec_len,
+                )
+            } else {
+                (
+                    other,
+                    other_level,
+                    other_has_rec,
+                    var,
+                    var_level,
+                    var_has_rec,
+                    var_rec_len,
+                )
+            };
             let min_level = var_level.min(other_level);
             let keep_level_lowered = min_level < keep_level;
             let link_level_lowered = min_level < link_level;
-            let merge_step_cost = if self.arena.trail_depth > 0 {
-                keep_rec_len.saturating_add(link_rec_len)
-            } else {
-                link_rec_len
-            };
-            if merge_step_cost > 0 {
-                self.limits.unify_steps = self.limits.unify_steps.saturating_add(merge_step_cost);
-                if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                    return Err(Syntax::error(
-                        "Type inference exceeded unification complexity limit (record constraint too large)",
+            if self.arena.trail_depth > 0 {
+                const REC_LIMIT_MSG: &str =
+                    "Type inference exceeded unification complexity limit (record constraint too large)";
+                if keep_has_rec {
+                    let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cost = self.ty_tree_cost_capped(&Ty::Var(keep_id), rem.saturating_add(1));
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        cost,
+                        REC_LIMIT_MSG,
                         span,
-                    ));
+                    )?;
                 }
+                if link_has_rec {
+                    let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cost = self.ty_tree_cost_capped(&Ty::Var(link_id), rem.saturating_add(1));
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        cost,
+                        REC_LIMIT_MSG,
+                        span,
+                    )?;
+                }
+            } else if link_rec_len > 0 {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    link_rec_len,
+                    "Type inference exceeded unification complexity limit (record constraint too large)",
+                    span,
+                )?;
             }
 
             let mut pending_unifies: Vec<(Ty, Ty)> = Vec::new();
@@ -1580,34 +1614,72 @@ impl Unifier {
 
         self.occurs_and_adjust_ty(var, var_level, &target, span)?;
         if var_has_rec {
-            let rc = if self.arena.trail_depth == 0 {
-                self.note_effect_mutated_ty_var(var);
-                let rc = match core::mem::replace(
-                    &mut self.arena.ty_vars[var.0],
-                    TyVarState::Link(target.clone()),
-                ) {
+            if !matches!(target, Ty::Record(_) | Ty::Named(_, _))
+                && !matches!(&target, Ty::Union(ms) if !ms.is_empty())
+            {
+                if let Ty::Skolem(_, ref name) = target {
+                    if self.limits.silent_mismatch_depth > 0 {
+                        return Err(Syntax::error("Type mismatch", span));
+                    }
+                    return Err(Syntax::error(
+                        &format!(
+                            "Rigid type variable `{}` does not satisfy record field constraint",
+                            name
+                        ),
+                        span,
+                    ));
+                }
+                if self.limits.silent_mismatch_depth > 0 {
+                    return Err(Syntax::error("Type mismatch", span));
+                }
+                let keys: Vec<String> = match &self.arena.ty_vars[var.0] {
                     TyVarState::Unbound {
                         record: Some(rc), ..
-                    } => rc,
-                    _ => unreachable!(),
+                    } => rc.fields.keys().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                if keys.is_empty() {
+                    return Err(Syntax::error(
+                        &format!("Type `{}` is not a record", self.resolve_ty(&target)),
+                        span,
+                    ));
+                }
+                return Err(Syntax::error(
+                    &format!(
+                        "Type `{}` is not a record (expected field(s): {})",
+                        self.resolve_ty(&target),
+                        keys.join(", ")
+                    ),
+                    span,
+                ));
+            }
+            let rc = if self.arena.trail_depth == 0 {
+                self.note_effect_mutated_ty_var(var);
+                let TyVarState::Unbound {
+                    record: Some(rc), ..
+                } = core::mem::replace(
+                    &mut self.arena.ty_vars[var.0],
+                    TyVarState::Link(target.clone()),
+                )
+                else {
+                    return Ok(());
                 };
                 self.propagate_escape_sink_ty_var(var, span)?;
                 rc
             } else {
-                if var_rec_len > 0 {
-                    self.limits.unify_steps = self.limits.unify_steps.saturating_add(var_rec_len);
-                    if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                        return Err(Syntax::error(
-                            "Type inference exceeded unification complexity limit (record constraint too large)",
-                            span,
-                        ));
-                    }
-                }
-                let rc = match self.arena.ty_vars[var.0].clone() {
-                    TyVarState::Unbound {
-                        record: Some(rc), ..
-                    } => rc,
-                    _ => unreachable!(),
+                let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let rc_cost = self.ty_tree_cost_capped(&Ty::Var(var), rem.saturating_add(1));
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    rc_cost,
+                    "Type inference exceeded unification complexity limit (record constraint too large)",
+                    span,
+                )?;
+                let TyVarState::Unbound {
+                    record: Some(rc), ..
+                } = self.arena.ty_vars[var.0].clone()
+                else {
+                    return Ok(());
                 };
                 self.set_ty_var_checked(var, TyVarState::Link(target.clone()), span)?;
                 rc

@@ -102,6 +102,54 @@ fn is_leaf_scalar_subtype(leaf: &Ty, sup: &Ty) -> bool {
     leaf == sup || is_singleton_strict_subtype(leaf, sup)
 }
 
+#[inline]
+fn is_o1_equal_leaf(a: &Ty, b: &Ty) -> bool {
+    matches!(
+        (a, b),
+        (Ty::Unit, Ty::Unit)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Rat, Ty::Rat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String)
+            | (Ty::Keyword, Ty::Keyword)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::FloatArray, Ty::FloatArray)
+            | (Ty::Regex, Ty::Regex)
+            | (Ty::Never, Ty::Never)
+    ) || matches!(
+        (a, b),
+        (
+            Ty::Singleton(SingletonTy::Bool(x)),
+            Ty::Singleton(SingletonTy::Bool(y))
+        ) if x == y
+    ) || matches!(
+        (a, b),
+        (
+            Ty::Singleton(SingletonTy::Int(x)),
+            Ty::Singleton(SingletonTy::Int(y))
+        ) if x == y
+    ) || matches!(
+        (a, b),
+        (
+            Ty::Singleton(SingletonTy::String(x)),
+            Ty::Singleton(SingletonTy::String(y))
+        ) if Arc::ptr_eq(x, y)
+    ) || matches!(
+        (a, b),
+        (
+            Ty::Singleton(SingletonTy::Keyword(x)),
+            Ty::Singleton(SingletonTy::Keyword(y))
+        ) if Arc::ptr_eq(x, y)
+    ) || matches!(
+        (a, b),
+        (Ty::Skolem(id1, _), Ty::Skolem(id2, _)) if id1 == id2
+    ) || matches!(
+        (a, b),
+        (Ty::Var(v1), Ty::Var(v2)) if v1 == v2
+    )
+}
+
 /// Returns `true` when `members` provably covers the entire runtime universe
 /// (`Top`), e.g. `0 | not 0`, `Int | not Int`, `true | not true`, or
 /// `Bool | not true`, without trusting raw `Ty::subtract` on opaque `Ty::Named`.
@@ -3324,10 +3372,7 @@ impl Unifier {
             return Ok(Some(()));
         }
         let rem_after = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-        let clone_cost = crate::compiler::unify::cost::ty_cost_capped(
-            self.prune_ty_ref(expected),
-            rem_after.saturating_add(1),
-        );
+        let clone_cost = self.ty_dag_cost_capped(expected, rem_after.saturating_add(1));
         crate::compiler::unify::cost::charge_unify_steps(
             &mut self.limits.unify_steps,
             clone_cost,
@@ -3337,27 +3382,60 @@ impl Unifier {
         Ok(None)
     }
 
+    #[inline]
+    fn is_o1_subtype_fast_path(
+        &self,
+        actual: &Ty,
+        expected: &Ty,
+        silent_mismatch: bool,
+    ) -> bool {
+        if let (Some(id1), Some(id2)) = (
+            self.follow_ty_var_link_chain(actual),
+            self.follow_ty_var_link_chain(expected),
+        ) {
+            if id1 == id2 {
+                return true;
+            }
+        }
+        let act_ref = self.prune_ty_ref(actual);
+        let exp_ref = self.prune_ty_ref(expected);
+        if core::ptr::eq(act_ref, exp_ref) || is_o1_equal_leaf(act_ref, exp_ref) {
+            return true;
+        }
+        if silent_mismatch
+            && crate::compiler::unify::solve::concrete_heads_provably_disjoint(act_ref, exp_ref)
+        {
+            return true;
+        }
+        is_concrete_leaf_scalar(act_ref) && matches!(exp_ref, Ty::Neg(_) | Ty::Intersection(_))
+    }
+
     fn check_subtype_inner(
         &mut self,
         actual: &Ty,
         expected: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
+        if let (Some(id1), Some(id2)) = (
+            self.follow_ty_var_link_chain(actual),
+            self.follow_ty_var_link_chain(expected),
+        ) {
+            if id1 == id2 {
+                return Ok(());
+            }
+        }
+        let act_ref = self.prune_ty_ref(actual);
+        let exp_ref = self.prune_ty_ref(expected);
+        if core::ptr::eq(act_ref, exp_ref) || is_o1_equal_leaf(act_ref, exp_ref) {
+            return Ok(());
+        }
         if self.limits.silent_mismatch_depth > 0
-            && crate::compiler::unify::solve::concrete_heads_provably_disjoint(
-                self.prune_ty_ref(actual),
-                self.prune_ty_ref(expected),
-            )
+            && crate::compiler::unify::solve::concrete_heads_provably_disjoint(act_ref, exp_ref)
         {
             return Err(Syntax::error("Type mismatch", span));
         }
 
-        if is_concrete_leaf_scalar(self.prune_ty_ref(actual))
-            && matches!(
-                self.prune_ty_ref(expected),
-                Ty::Neg(_) | Ty::Intersection(_)
-            )
-        {
+        if is_concrete_leaf_scalar(act_ref) && matches!(exp_ref, Ty::Neg(_) | Ty::Intersection(_)) {
             if let Some(()) = self.check_leaf_subtype_neg_or_inter_ref(actual, expected, span)? {
                 return Ok(());
             }
@@ -3531,9 +3609,26 @@ impl Unifier {
         rhs: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while checking union subtype";
         for m in lhs_members {
+            if !self.is_o1_subtype_fast_path(m, rhs, self.limits.silent_mismatch_depth > 0) {
+                let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let cap = rem.saturating_add(1);
+                let rhs_cost = self.ty_dag_cost_capped(rhs, cap);
+                let m_cost = self.ty_dag_cost_capped(m, cap.saturating_sub(rhs_cost));
+                crate::compiler::unify::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    rhs_cost.saturating_add(m_cost),
+                    LIMIT_MSG,
+                    span,
+                )?;
+            }
             if let Err(err) = self.check_subtype(m, rhs, span) {
-                if self.arena.trail_depth > 0 || self.limits.silent_mismatch_depth > 0 {
+                if err.reason().contains("exceeded")
+                    || self.arena.trail_depth > 0
+                    || self.limits.silent_mismatch_depth > 0
+                {
                     return Err(err);
                 }
                 let lhs_res = self.resolve_ty(&Ty::Union(lhs_members.to_vec()));
@@ -3827,6 +3922,22 @@ impl Unifier {
             'passes: for &strict_pass in passes {
                 u.effects.strict_effect_match = strict_pass;
                 for candidate in &rhs_members {
+                    if !u.is_o1_subtype_fast_path(&lhs, candidate, true) {
+                        let rem = MAX_UNIFY_STEPS.saturating_sub(u.limits.unify_steps);
+                        let cap = rem.saturating_add(1);
+                        let lhs_cost = u.ty_dag_cost_capped(&lhs, cap);
+                        let cand_cost =
+                            u.ty_dag_cost_capped(candidate, cap.saturating_sub(lhs_cost));
+                        if let Err(err) = crate::compiler::unify::cost::charge_unify_steps(
+                            &mut u.limits.unify_steps,
+                            lhs_cost.saturating_add(cand_cost),
+                            "Type inference exceeded unification complexity limit while checking union subtype",
+                            span,
+                        ) {
+                            budget_err = Some(err);
+                            break 'passes;
+                        }
+                    }
                     let mark = u.begin_trail();
                     match u.check_subtype(&lhs, candidate, span) {
                         Ok(()) => {
@@ -4311,7 +4422,17 @@ impl Unifier {
         v: crate::common::TyVarId,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let rc = self.record_constraint_of(v).cloned().unwrap();
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let rc_cost = self.ty_tree_cost_capped(&Ty::Var(v), rem.saturating_add(1));
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            rc_cost,
+            "Type inference exceeded unification complexity limit (record constraint too large)",
+            span,
+        )?;
+        let Some(rc) = self.record_constraint_of(v).cloned() else {
+            return self.unify(&lhs, &Ty::Var(v), span);
+        };
         let rc_bidir = rc
             .fields
             .values()

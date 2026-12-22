@@ -803,11 +803,24 @@ impl Unifier {
                 return Ok(Ty::Var(id1));
             }
         }
+        let p1_ref = self.prune_ty_ref(t1);
+        let p2_ref = self.prune_ty_ref(t2);
+        if core::ptr::eq(p1_ref, p2_ref) {
+            if matches!(t1, Ty::Var(_)) {
+                return Ok(t1.clone());
+            }
+            if matches!(t2, Ty::Var(_)) {
+                return Ok(t2.clone());
+            }
+            if !super::is_compound_unboxed_ty(p1_ref) {
+                return Ok(p1_ref.clone());
+            }
+        }
         let rem1 = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-        let c1 = super::cost::ty_cost_capped(self.prune_ty_ref(t1), rem1.saturating_add(1));
+        let c1 = self.ty_dag_cost_capped(t1, rem1.saturating_add(1));
         super::cost::charge_unify_steps(&mut self.limits.unify_steps, c1, LIMIT_MSG, span)?;
         let rem2 = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-        let c2 = super::cost::ty_cost_capped(self.prune_ty_ref(t2), rem2.saturating_add(1));
+        let c2 = self.ty_dag_cost_capped(t2, rem2.saturating_add(1));
         super::cost::charge_unify_steps(&mut self.limits.unify_steps, c2, LIMIT_MSG, span)?;
         if self.prune_ty_ref(t1) == self.prune_ty_ref(t2) {
             return Ok(
@@ -873,7 +886,7 @@ impl Unifier {
             Ty::Union(ms) => 1usize.saturating_add(ms.len()),
             _ => 1,
         }
-        .max(super::cost::ty_cost_capped(&joined, rem_j.saturating_add(1)));
+        .max(self.ty_dag_cost_capped(&joined, rem_j.saturating_add(1)));
         super::cost::charge_unify_steps(&mut self.limits.unify_steps, joined_cost, LIMIT_MSG, span)?;
         Ok(self.box_mono_ty(joined))
     }
@@ -899,8 +912,8 @@ impl Unifier {
                 let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
                 let mut cost = 1usize;
                 for m in members_ref {
-                    cost = cost.saturating_add(super::cost::ty_cost_capped(
-                        self.prune_ty_ref(m),
+                    cost = cost.saturating_add(self.ty_dag_cost_capped(
+                        m,
                         rem.saturating_add(1).saturating_sub(cost),
                     ));
                     if cost > rem {
@@ -1047,7 +1060,7 @@ impl Unifier {
                             Ty::Tuple(ts) => ts.get(idx).map(|t| {
                                 let rem =
                                     super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                                super::cost::ty_cost_capped(t, rem.saturating_add(1))
+                                self.ty_dag_cost_capped(t, rem.saturating_add(1))
                             }),
                             _ => None,
                         };
@@ -1267,7 +1280,7 @@ impl Unifier {
                     let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
                     let mut cost = 1usize;
                     for m in ms {
-                        cost = cost.saturating_add(super::cost::ty_cost_capped(
+                        cost = cost.saturating_add(self.ty_dag_cost_capped(
                             m,
                             rem.saturating_add(1).saturating_sub(cost),
                         ));

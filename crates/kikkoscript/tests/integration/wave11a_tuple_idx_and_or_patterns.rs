@@ -5548,24 +5548,23 @@ type Big9k = (T4, T4)
 
     let ones_10k = vec!["1"; 10_000].join(" | ");
     let src_r14_h1_int_inter = format!(
-        "{b11_chain}\
-         f-int-inter :: (Int & not B11 & not String) -> Int\n\
+        "f-int-inter :: (Int & not 0 & not 2) -> Int\n\
          f-int-inter = v -> match v do\n\
              | {ones_10k} -> 0\n\
              | _ -> 1\n\
          end\n\
-         (f-int-inter 1, f-int-inter 2)\n"
+         (f-int-inter 1, f-int-inter 3)\n"
     );
     let t1c = Instant::now();
     let bc_h1_int_inter = Host::sandbox(2_000_000)
         .compile_bytecode(Source::new(
             &src_r14_h1_int_inter,
-            Path::new("r14_h1_int_inter_b11.kk"),
+            Path::new("r14_h1_int_inter_non_collapsed.kk"),
         ))
-        .expect("R14-B-H1 10k flat literal vs (Int & not B11 & not String) must compile cleanly");
+        .expect("R14-B-H1 / R15-B-L1 10k flat literal vs (Int & not 0 & not 2) must compile cleanly");
     assert!(
         t1c.elapsed().as_secs() < 5,
-        "R14-B-H1 10k flat literal vs (Int & not B11 & not String) took too long: {:?}",
+        "R14-B-H1 / R15-B-L1 10k flat literal vs (Int & not 0 & not 2) took too long: {:?}",
         t1c.elapsed()
     );
     assert_eq!(
@@ -5573,9 +5572,50 @@ type Big9k = (T4, T4)
             "{}",
             Host::sandbox(5_000_000)
                 .run_bytecode(bc_h1_int_inter)
-                .expect("evaluate R14-B-H1 Int & not B11 & not String")
+                .expect("evaluate R14-B-H1 / R15-B-L1 Int & not 0 & not 2")
         ),
         "(0, 1)"
+    );
+
+    let mut b11_val = String::from("b0 = 0\n");
+    for i in 1..=11usize {
+        b11_val.push_str(&format!("b{i} = (b{}, b{})\n", i - 1, i - 1));
+    }
+    let src_r14_h1_poly_inter = format!(
+        "{b11_chain}\
+         {b11_val}\
+         f-poly-inter :: a -> (Int & not 0 & not a) -> Int\n\
+         f-poly-inter = _ x -> x\n\
+         check-poly-inter :: a -> ((Int & not 0 & not a) -> Int) -> Int\n\
+         check-poly-inter = _ _ -> 7\n\
+         b11-typed :: B11 = b11\n\
+         r-direct = (f-poly-inter b11-typed 1, f-poly-inter b11-typed 2)\n\
+         r-match = check-poly-inter b11-typed (v -> match v do\n\
+             | {ones_10k} -> 0\n\
+             | _ -> 1\n\
+         end)\n\
+         (r-direct, r-match)\n"
+    );
+    let t1d = Instant::now();
+    let bc_h1_poly_inter = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r14_h1_poly_inter,
+            Path::new("r15_b_l1_poly_inter_b11.kk"),
+        ))
+        .expect("R15-B-L1 polymorphic Int & not 0 & not a instantiated at B11 must compile cleanly");
+    assert!(
+        t1d.elapsed().as_secs() < 5,
+        "R15-B-L1 polymorphic Int & not 0 & not a instantiated at B11 took too long: {:?}",
+        t1d.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h1_poly_inter)
+                .expect("evaluate R15-B-L1 polymorphic Int & not 0 & not a at B11")
+        ),
+        "((1, 2), 7)"
     );
 
     // 2a. R14-A-H1 / R14-B-H2: disjoint `Big9k` vs `(_ :: Int)` across 16,000 alternatives
@@ -5740,5 +5780,372 @@ type Big9k = (T4, T4)
     assert!(
         err_m1.contains("unification complexity limit"),
         "R14-A-M1 nested linked union must fail closed on MAX_UNIFY_STEPS, got: {err_m1}"
+    );
+}
+
+#[test]
+fn r15_h1_h2_h3_l1_b_l1_l2_record_cost_join_dag_union_subtype_and_singleton_disjoint() {
+    let t4_chain = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0, T0, T0)
+type T2 = (T1, T1, T1, T1)
+type T3 = (T2, T2, T2, T2)
+type T4 = (T3, T3, T3, T3)
+";
+    let big_chain_9k = format!("{t4_chain}type Big9k = (T4, T4)\n");
+    let big36k_expr = "(T4, T4, T4, T4, T4, T4, T4, T4)";
+    let big9k_val = "\
+v0 = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+v1 = (v0, v0, v0, v0)
+v2 = (v1, v1, v1, v1)
+v3 = (v2, v2, v2, v2)
+v4 = (v3, v3, v3, v3)
+big9k = (v4, v4)
+";
+
+    // 1. R15-A-H1: unbound open record `{ a :: Big9k, .. }` in `Pattern::Or` with repeated
+    //    `(_ :: Int)` probes, literal `0` probes, and speculative union probing against
+    //    nominal records `List[Rb[i]]` must all complete swiftly (clean LimitExceeded or O(1)
+    //    rejection), and non-silent mode must preserve exact record-constraint diagnostics.
+    let typed_int_5k = vec!["(_ :: Int)"; 5_000].join(" | ");
+    let src_r15_h1_typed = format!(
+        "{big_chain_9k}\
+         f-open-typed :: ({{ a :: Big9k, .. }} -> Int) & (Int -> Int)\n\
+         f-open-typed = v -> match v do\n\
+             | _ | {typed_int_5k} -> 0\n\
+         end\n\
+         f-open-typed 0\n"
+    );
+    let t1a = Instant::now();
+    let res_h1_typed = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_r15_h1_typed,
+        Path::new("r15_h1_open_rec_typed.kk"),
+    ));
+    assert!(
+        t1a.elapsed().as_secs() < 5,
+        "R15-A-H1 open record vs 5k (_ :: Int) took too long: {:?}",
+        t1a.elapsed()
+    );
+    match res_h1_typed {
+        Ok(bc) => {
+            assert_eq!(
+                Host::sandbox(5_000_000)
+                    .run_bytecode(bc)
+                    .expect("evaluate R15-A-H1 open record typed"),
+                Data::Integer(0)
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("unification complexity limit"),
+                "R15-A-H1 open record typed must succeed or fail closed on MAX_UNIFY_STEPS, got: {msg}"
+            );
+        }
+    }
+
+    let zeros_5k = vec!["0"; 5_000].join(" | ");
+    let src_r15_h1_lit = format!(
+        "{big_chain_9k}\
+         f-open-lit :: ({{ a :: Big9k, .. }} -> Int) & (Int -> Int)\n\
+         f-open-lit = v -> match v do\n\
+             | _ | {zeros_5k} -> 0\n\
+         end\n\
+         f-open-lit 0\n"
+    );
+    let t1b = Instant::now();
+    let bc_h1_lit = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r15_h1_lit,
+            Path::new("r15_h1_open_rec_lit.kk"),
+        ))
+        .expect("R15-A-H1 open record vs 5k literal 0 must reject concrete non-record in O(1)");
+    assert!(
+        t1b.elapsed().as_secs() < 5,
+        "R15-A-H1 open record vs 5k literal 0 took too long: {:?}",
+        t1b.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h1_lit)
+            .expect("evaluate R15-A-H1 open record lit"),
+        Data::Integer(0)
+    );
+
+    let list_rbs_40 = (0..40usize)
+        .map(|i| format!("List[Rb[{i}]]"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r15_h1_rec_union = format!(
+        "{big_chain_9k}\
+         record Rb[t] = {{ b :: t }}\n\
+         take-rbs :: ({list_rbs_40}) -> Int\n\
+         take-rbs = _ -> 0\n\
+         f-open-rec-union :: List[{{ a :: Big9k, .. }}] -> Int\n\
+         f-open-rec-union = xs -> take-rbs xs\n\
+         0\n"
+    );
+    let t1c = Instant::now();
+    let err_h1_rec_union = compile_err(&src_r15_h1_rec_union);
+    assert!(
+        t1c.elapsed().as_secs() < 5,
+        "R15-A-H1 open record list vs 40 List[Rb[i]] union took too long: {:?}",
+        t1c.elapsed()
+    );
+    assert!(
+        err_h1_rec_union.contains("unification complexity limit"),
+        "R15-A-H1 open record list vs 40 List[Rb[i]] must fail closed on MAX_UNIFY_STEPS, got: {err_h1_rec_union}"
+    );
+
+    let err_open_rec_diag = compile_err(
+        "f-need-rec :: { a :: Int, .. } -> Int\n\
+         f-need-rec = r -> r.a\n\
+         f-need-rec 1\n",
+    );
+    assert!(
+        err_open_rec_diag.contains("is not a record")
+            && err_open_rec_diag.contains("expected field(s): a"),
+        "non-silent open record mismatch must keep rich diagnostic, got: {err_open_rec_diag}"
+    );
+
+    // 2. R15-A-H2: boxed `Big36k` tuple paired with differing effectful functions (`E1` vs `E2`)
+    //    across repeated `Pattern::Or` alternatives trips `MAX_UNIFY_STEPS` swiftly in both
+    //    constructor-bound (`join_or_pattern_binder_ty`) and tuple-bound (`Pattern::Tuple`) forms.
+    let ok_err_20 = vec!["Ok x | Err x"; 20].join(" | ");
+    let src_r15_h2_ctor = format!(
+        "{t4_chain}\
+         effect E1\n\
+         effect E2\n\
+         f-join-ctor :: {big36k_expr} -> Int\n\
+         f-join-ctor = big -> do\n\
+             e1 :: () -> Int can E1\n\
+             e1 = () -> do\n\
+                 _ = E1 ()\n\
+                 1\n\
+             end\n\
+             e2 :: () -> Int can E2\n\
+             e2 = () -> do\n\
+                 _ = E2 ()\n\
+                 2\n\
+             end\n\
+             match (if true do Ok (big, e1) else Err (big, e2) end) do\n\
+                 | {ok_err_20} -> 0\n\
+             end\n\
+         end\n\
+         0\n"
+    );
+    let t2a = Instant::now();
+    let err_h2_ctor = compile_err(&src_r15_h2_ctor);
+    assert!(
+        t2a.elapsed().as_secs() < 5,
+        "R15-A-H2 boxed Big36k + E1/E2 Ok/Err join took too long: {:?}",
+        t2a.elapsed()
+    );
+    assert!(
+        err_h2_ctor.contains("unification complexity limit"),
+        "R15-A-H2 boxed Big36k + E1/E2 Ok/Err join must fail closed on MAX_UNIFY_STEPS, got: {err_h2_ctor}"
+    );
+
+    let tup_join_20 = vec!["(0, x, _) | (1, _, x)"; 20].join(" | ");
+    let src_r15_h2_tup = format!(
+        "{t4_chain}\
+         effect E1\n\
+         effect E2\n\
+         f-join-tup :: {big36k_expr} -> Int\n\
+         f-join-tup = big -> do\n\
+             e1 :: () -> Int can E1\n\
+             e1 = () -> do\n\
+                 _ = E1 ()\n\
+                 1\n\
+             end\n\
+             e2 :: () -> Int can E2\n\
+             e2 = () -> do\n\
+                 _ = E2 ()\n\
+                 2\n\
+             end\n\
+             match (0, (big, e1), (big, e2)) do\n\
+                 | {tup_join_20} -> 0\n\
+                 | _ -> 1\n\
+             end\n\
+         end\n\
+         0\n"
+    );
+    let t2b = Instant::now();
+    let err_h2_tup = compile_err(&src_r15_h2_tup);
+    assert!(
+        t2b.elapsed().as_secs() < 5,
+        "R15-A-H2 boxed Big36k + E1/E2 tuple join took too long: {:?}",
+        t2b.elapsed()
+    );
+    assert!(
+        err_h2_tup.contains("unification complexity limit"),
+        "R15-A-H2 boxed Big36k + E1/E2 tuple join must fail closed on MAX_UNIFY_STEPS, got: {err_h2_tup}"
+    );
+
+    // 3. R15-A-H3: `List[...]` wrapping a wide union against `List[(String, Big9k) | (Int, Int)]`
+    //    AND symmetric right-union `List[Big9k]` against `List[(Int, 0) | ... | (Int, 399)]`
+    //    both fail closed swiftly on `MAX_UNIFY_STEPS`.
+    let left_pairs_400 = (0..400usize)
+        .map(|i| format!("({i}, Int)"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r15_h3_left = format!(
+        "{big_chain_9k}\
+         check-list-left :: List[(String, Big9k) | (Int, Int)] -> Int\n\
+         check-list-left = _ -> 0\n\
+         f-list-left :: List[{left_pairs_400}] -> Int\n\
+         f-list-left = xs -> check-list-left xs\n\
+         f-list-left [(0, 1)]\n"
+    );
+    let t3a = Instant::now();
+    let err_h3_left = compile_err(&src_r15_h3_left);
+    assert!(
+        t3a.elapsed().as_secs() < 5,
+        "R15-A-H3 left-union List[wide] vs List[(String, Big9k) | (Int, Int)] took too long: {:?}",
+        t3a.elapsed()
+    );
+    assert!(
+        err_h3_left.contains("unification complexity limit"),
+        "R15-A-H3 left-union must fail closed on MAX_UNIFY_STEPS, got: {err_h3_left}"
+    );
+
+    let right_pairs_400 = (0..400usize)
+        .map(|i| format!("(Int, {i})"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r15_h3_right = format!(
+        "{big_chain_9k}\
+         check-list-right :: List[{right_pairs_400}] -> Int\n\
+         check-list-right = _ -> 0\n\
+         f-list-right :: List[Big9k] -> Int\n\
+         f-list-right = xs -> check-list-right xs\n\
+         0\n"
+    );
+    let t3b = Instant::now();
+    let err_h3_right = compile_err(&src_r15_h3_right);
+    assert!(
+        t3b.elapsed().as_secs() < 5,
+        "R15-A-H3 symmetric right-union List[Big9k] vs List[(Int, 0) | ...] took too long: {:?}",
+        t3b.elapsed()
+    );
+    assert!(
+        err_h3_right.contains("unification complexity limit"),
+        "R15-A-H3 symmetric right-union must fail closed on MAX_UNIFY_STEPS, got: {err_h3_right}"
+    );
+
+    // 4. R15-A-L1 & R15-B-L2: `Big9k` against a wide singleton union `0 | 1 | ... | 999 | Big9k`
+    //    and against a mixed disjoint scalar + singleton union + `Big9k` both reject disjoint
+    //    candidates in O(1) via hoisted `concrete_heads_provably_disjoint` under
+    //    `with_silent_mismatch` and succeed cleanly under budget.
+    let ints_1000 = (0..1_000usize)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r15_l1_singleton_union = format!(
+        "{big_chain_9k}\
+         {big9k_val}\
+         take-wide-sing :: ({ints_1000} | Big9k) -> Int\n\
+         take-wide-sing = _ -> 42\n\
+         pass-big-sing :: Big9k -> Int\n\
+         pass-big-sing = b -> take-wide-sing b\n\
+         pass-big-sing big9k\n"
+    );
+    let t4a = Instant::now();
+    let bc_l1_sing = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r15_l1_singleton_union,
+            Path::new("r15_l1_big9k_singleton_union.kk"),
+        ))
+        .expect("R15-A-L1 Big9k vs 0 | 1 | ... | 999 | Big9k must compile cleanly under budget");
+    assert!(
+        t4a.elapsed().as_secs() < 5,
+        "R15-A-L1 Big9k vs 1000-singleton union took too long: {:?}",
+        t4a.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_l1_sing)
+            .expect("evaluate R15-A-L1 Big9k singleton union"),
+        Data::Integer(42)
+    );
+
+    let mixed_disjoint_400 = (0..200usize)
+        .map(|i| format!("{i} | \"s{i}\" | :k{i}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r15_b_l2_mixed = format!(
+        "{big_chain_9k}\
+         {big9k_val}\
+         take-mixed :: (Float | Rat | Bytes | Regex | () | Bool | List[Int] | Set[Int] | Map[Int, Int] | (Int, Int, Int) | {mixed_disjoint_400} | Big9k) -> Int\n\
+         take-mixed = _ -> 77\n\
+         pass-mixed :: Big9k -> Int\n\
+         pass-mixed = b -> take-mixed b\n\
+         pass-mixed big9k\n"
+    );
+    let t4b = Instant::now();
+    let bc_b_l2_mixed = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r15_b_l2_mixed,
+            Path::new("r15_b_l2_hoisted_disjoint_mixed.kk"),
+        ))
+        .expect("R15-B-L2 Big9k vs wide disjoint scalar and singleton union must compile cleanly");
+    assert!(
+        t4b.elapsed().as_secs() < 5,
+        "R15-B-L2 Big9k vs wide mixed disjoint union took too long: {:?}",
+        t4b.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_b_l2_mixed)
+            .expect("evaluate R15-B-L2 mixed disjoint union"),
+        Data::Integer(77)
+    );
+
+    // 5. R15-A-L1 fallback metering: failing leaf `0` against a wide union of polymorphic
+    //    `Int & not 0 & not i & not a` instantiated at `Big9k` must meter the linked `Big9k`
+    //    inside `check_leaf_subtype_neg_or_inter_ref` and trip `MAX_UNIFY_STEPS` swiftly.
+    let neg_inter_arms = (1..=60usize)
+        .map(|i| format!("(Int & not 0 & not {i} & not a)"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r15_l1_fallback = format!(
+        "{big_chain_9k}\
+         {big9k_val}\
+         f-leaf-fb :: a -> ({neg_inter_arms}) -> Int\n\
+         f-leaf-fb = _ _ -> 0\n\
+         f-leaf-fb big9k 0\n"
+    );
+    let t5 = Instant::now();
+    let err_l1_fb = compile_err(&src_r15_l1_fallback);
+    assert!(
+        t5.elapsed().as_secs() < 5,
+        "R15-A-L1 linked leaf neg/inter fallback metering took too long: {:?}",
+        t5.elapsed()
+    );
+    assert!(
+        err_l1_fb.contains("unification complexity limit"),
+        "R15-A-L1 linked leaf neg/inter fallback must fail closed on MAX_UNIFY_STEPS, got: {err_l1_fb}"
+    );
+
+    // 6. R15-B-L2 negative controls at `silent_mismatch_depth == 0`:
+    //    assert rich mismatch diagnostics when a leaf literal violates `not 1` and `Int & not 1`.
+    let err_not_1 = compile_err(
+        "f-not-one :: (not 1) -> Int\n\
+         f-not-one = _ -> 0\n\
+         f-not-one 1\n",
+    );
+    assert!(
+        err_not_1.contains("violates") && err_not_1.contains("not 1"),
+        "R15-B-L2 silent_mismatch_depth == 0 leaf vs `not 1` must emit rich diagnostic, got: {err_not_1}"
+    );
+
+    let err_int_not_1 = compile_err(
+        "f-int-not-one :: (Int & not 1) -> Int\n\
+         f-int-not-one = _ -> 0\n\
+         f-int-not-one 1\n",
+    );
+    assert!(
+        err_int_not_1.contains("violates") && err_int_not_1.contains("not 1"),
+        "R15-B-L2 silent_mismatch_depth == 0 leaf vs `Int & not 1` must emit rich diagnostic, got: {err_int_not_1}"
     );
 }
