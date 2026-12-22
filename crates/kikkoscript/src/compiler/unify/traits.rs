@@ -542,41 +542,6 @@ impl Unifier {
         }
     }
 
-    /// Computes the string-weighted clone/scan cost of a [`DeferredSmartMatch`]
-    /// capped at `cap`, charging `lhs_ty`, `rhs_ty`, and `eff` tag names.
-    pub(super) fn smartmatch_clone_cost_capped(sm: &DeferredSmartMatch, cap: usize) -> usize {
-        if cap == 0 {
-            return 0;
-        }
-        let mut cost = 1usize;
-        if cost >= cap {
-            return cap;
-        }
-        cost = cost.saturating_add(Self::ty_instantiate_cost_capped(
-            &sm.lhs_ty,
-            cap.saturating_sub(cost),
-        ));
-        if cost >= cap {
-            return cap;
-        }
-        cost = cost.saturating_add(Self::ty_instantiate_cost_capped(
-            &sm.rhs_ty,
-            cap.saturating_sub(cost),
-        ));
-        if cost >= cap {
-            return cap;
-        }
-        let mut er = &sm.eff;
-        while let EffectRow::Extend { tag, tail } = er {
-            cost = cost.saturating_add(Self::ty_str_cost(&tag.name));
-            if cost >= cap {
-                return cap;
-            }
-            er = tail;
-        }
-        cost.min(cap)
-    }
-
     /// Charges the cumulative string-weighted cost of all pending
     /// `DeferredSmartMatch` entries across `smartmatch_stack` against
     /// `self.limits.unify_steps`, failing closed at `MAX_UNIFY_STEPS` before
@@ -585,14 +550,13 @@ impl Unifier {
         for frame in &self.traits.smartmatch_stack {
             for sm in frame {
                 let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                let cost = Self::smartmatch_clone_cost_capped(sm, rem.saturating_add(1));
-                self.limits.unify_steps = self.limits.unify_steps.saturating_add(cost);
-                if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
-                    return Err(Syntax::error(
-                        "Type inference exceeded unification complexity limit while resolving smartmatches",
-                        span,
-                    ));
-                }
+                let cost = super::cost::smartmatch_cost_capped(sm, rem.saturating_add(1));
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    cost,
+                    "Type inference exceeded unification complexity limit while resolving smartmatches",
+                    span,
+                )?;
             }
         }
         Ok(())
@@ -662,111 +626,10 @@ impl Unifier {
     }
 
     pub(super) fn ty_has_var_below_idx(&self, ty: &Ty, idx: usize) -> bool {
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.ty_has_var_below_idx_inner(ty, idx, &mut visited, &mut visited_row, 0)
-    }
-
-    fn ty_has_var_below_idx_inner(
-        &self,
-        ty: &Ty,
-        idx: usize,
-        visited: &mut HashSet<TyVarId>,
-        visited_row: &mut HashSet<RowVarId>,
-        depth: usize,
-    ) -> bool {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return true;
-        }
-        match ty {
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                loop {
-                    if !visited.insert(cur_id) {
-                        return false;
-                    }
-                    match self.arena.ty_vars.get(cur_id.0) {
-                        Some(super::TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = *next_id;
-                        }
-                        Some(super::TyVarState::Link(target)) => {
-                            return self.ty_has_var_below_idx_inner(
-                                target,
-                                idx,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            );
-                        }
-                        _ => return cur_id.0 < idx,
-                    }
-                }
-            }
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => xs
-                .iter()
-                .any(|x| self.ty_has_var_below_idx_inner(x, idx, visited, visited_row, depth + 1)),
-            Ty::Neg(inner) => {
-                self.ty_has_var_below_idx_inner(inner, idx, visited, visited_row, depth + 1)
-            }
-            Ty::List(e) | Ty::Set(e) => {
-                self.ty_has_var_below_idx_inner(e, idx, visited, visited_row, depth + 1)
-            }
-            Ty::Map(k, v) => {
-                self.ty_has_var_below_idx_inner(k, idx, visited, visited_row, depth + 1)
-                    || self.ty_has_var_below_idx_inner(v, idx, visited, visited_row, depth + 1)
-            }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_has_var_below_idx_inner(arg, idx, visited, visited_row, depth + 1)
-                    || self.ty_has_var_below_idx_inner(ret, idx, visited, visited_row, depth + 1)
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => return false,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if self.ty_has_var_below_idx_inner(
-                                v,
-                                idx,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            ) {
-                                return true;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                return false;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    return self.ty_has_var_below_idx_inner(
-                                        hom,
-                                        idx,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    );
-                                }
-                                _ => return false,
-                            }
-                        }
-                    }
-                }
-            }
-            Ty::Named(_, args) => args
-                .iter()
-                .any(|a| self.ty_has_var_below_idx_inner(a, idx, visited, visited_row, depth + 1)),
-            _ => false,
-        }
+        let opts = super::walk::TyDagWalkOpts::default_depth().with_record_constraints(false);
+        self.ty_dag_any(ty, opts, true, |ev| {
+            matches!(ev, super::walk::TyDagEvent::UnboundTyVar(id, _) if id.0 < idx)
+        })
     }
 
     pub(super) fn push_wanted_constraint(
@@ -2875,388 +2738,22 @@ impl Unifier {
     }
 
     pub(super) fn ty_mentions_var(&self, ty: &Ty, target: TyVarId) -> bool {
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.ty_mentions_var_inner(ty, target, &mut visited, &mut visited_row, 0)
-    }
-
-    fn ty_mentions_var_inner(
-        &self,
-        ty: &Ty,
-        target: TyVarId,
-        visited: &mut HashSet<TyVarId>,
-        visited_row: &mut HashSet<RowVarId>,
-        depth: usize,
-    ) -> bool {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return true;
-        }
-        match ty {
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                loop {
-                    if !visited.insert(cur_id) {
-                        return false;
-                    }
-                    match self.arena.ty_vars.get(cur_id.0) {
-                        Some(super::TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = *next_id;
-                        }
-                        Some(super::TyVarState::Link(target_ty)) => {
-                            return self.ty_mentions_var_inner(
-                                target_ty,
-                                target,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            );
-                        }
-                        Some(super::TyVarState::Unbound { record, .. }) => {
-                            if cur_id == target {
-                                return true;
-                            }
-                            if let Some(rc) = record {
-                                if rc.fields.values().any(|v| {
-                                    self.ty_mentions_var_inner(
-                                        v,
-                                        target,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    )
-                                }) {
-                                    return true;
-                                }
-                                if let Some(ref hom) = rc.homogeneous {
-                                    if self.ty_mentions_var_inner(
-                                        hom,
-                                        target,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    ) {
-                                        return true;
-                                    }
-                                }
-                            }
-                            return false;
-                        }
-                        None => return cur_id == target,
-                    }
-                }
-            }
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => xs
-                .iter()
-                .any(|x| self.ty_mentions_var_inner(x, target, visited, visited_row, depth + 1)),
-            Ty::Neg(inner) => {
-                self.ty_mentions_var_inner(inner, target, visited, visited_row, depth + 1)
-            }
-            Ty::List(e) | Ty::Set(e) => {
-                self.ty_mentions_var_inner(e, target, visited, visited_row, depth + 1)
-            }
-            Ty::Map(k, v) => {
-                self.ty_mentions_var_inner(k, target, visited, visited_row, depth + 1)
-                    || self.ty_mentions_var_inner(v, target, visited, visited_row, depth + 1)
-            }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_mentions_var_inner(arg, target, visited, visited_row, depth + 1)
-                    || self.ty_mentions_var_inner(ret, target, visited, visited_row, depth + 1)
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => return false,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if self.ty_mentions_var_inner(
-                                v,
-                                target,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            ) {
-                                return true;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                return false;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    return self.ty_mentions_var_inner(
-                                        hom,
-                                        target,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    );
-                                }
-                                _ => return false,
-                            }
-                        }
-                    }
-                }
-            }
-            Ty::Named(_, args) => args
-                .iter()
-                .any(|a| self.ty_mentions_var_inner(a, target, visited, visited_row, depth + 1)),
-            _ => false,
-        }
+        self.ty_dag_any(ty, super::walk::TyDagWalkOpts::default_depth(), true, |ev| {
+            matches!(ev, super::walk::TyDagEvent::UnboundTyVar(id, _) if id == target)
+        })
     }
 
     pub(super) fn ty_mentions_any_var_in_set(&self, ty: &Ty, set: &HashSet<TyVarId>) -> bool {
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.ty_mentions_any_var_in_set_inner(ty, set, &mut visited, &mut visited_row, 0)
-    }
-
-    fn ty_mentions_any_var_in_set_inner(
-        &self,
-        ty: &Ty,
-        set: &HashSet<TyVarId>,
-        visited: &mut HashSet<TyVarId>,
-        visited_row: &mut HashSet<RowVarId>,
-        depth: usize,
-    ) -> bool {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return true;
-        }
-        match ty {
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                loop {
-                    if !visited.insert(cur_id) {
-                        return false;
-                    }
-                    match self.arena.ty_vars.get(cur_id.0) {
-                        Some(super::TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = *next_id;
-                        }
-                        Some(super::TyVarState::Link(target_ty)) => {
-                            return self.ty_mentions_any_var_in_set_inner(
-                                target_ty,
-                                set,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            );
-                        }
-                        Some(super::TyVarState::Unbound { record, .. }) => {
-                            if set.contains(&cur_id) {
-                                return true;
-                            }
-                            if let Some(rc) = record {
-                                if rc.fields.values().any(|v| {
-                                    self.ty_mentions_any_var_in_set_inner(
-                                        v,
-                                        set,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    )
-                                }) {
-                                    return true;
-                                }
-                                if let Some(ref hom) = rc.homogeneous {
-                                    if self.ty_mentions_any_var_in_set_inner(
-                                        hom,
-                                        set,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    ) {
-                                        return true;
-                                    }
-                                }
-                            }
-                            return false;
-                        }
-                        None => return set.contains(&cur_id),
-                    }
-                }
-            }
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => xs.iter().any(|x| {
-                self.ty_mentions_any_var_in_set_inner(x, set, visited, visited_row, depth + 1)
-            }),
-            Ty::Neg(inner) => {
-                self.ty_mentions_any_var_in_set_inner(inner, set, visited, visited_row, depth + 1)
-            }
-            Ty::List(e) | Ty::Set(e) => {
-                self.ty_mentions_any_var_in_set_inner(e, set, visited, visited_row, depth + 1)
-            }
-            Ty::Map(k, v) => {
-                self.ty_mentions_any_var_in_set_inner(k, set, visited, visited_row, depth + 1)
-                    || self.ty_mentions_any_var_in_set_inner(
-                        v,
-                        set,
-                        visited,
-                        visited_row,
-                        depth + 1,
-                    )
-            }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_mentions_any_var_in_set_inner(arg, set, visited, visited_row, depth + 1)
-                    || self.ty_mentions_any_var_in_set_inner(
-                        ret,
-                        set,
-                        visited,
-                        visited_row,
-                        depth + 1,
-                    )
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => return false,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if self.ty_mentions_any_var_in_set_inner(
-                                v,
-                                set,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            ) {
-                                return true;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                return false;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    return self.ty_mentions_any_var_in_set_inner(
-                                        hom,
-                                        set,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    );
-                                }
-                                _ => return false,
-                            }
-                        }
-                    }
-                }
-            }
-            Ty::Named(_, args) => args.iter().any(|a| {
-                self.ty_mentions_any_var_in_set_inner(a, set, visited, visited_row, depth + 1)
-            }),
-            _ => false,
-        }
+        self.ty_dag_any(ty, super::walk::TyDagWalkOpts::default_depth(), true, |ev| {
+            matches!(ev, super::walk::TyDagEvent::UnboundTyVar(id, _) if set.contains(&id))
+        })
     }
 
     fn ty_has_unbound_var(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.ty_has_unbound_var_inner(ty, &mut visited, &mut visited_row, 0)
-    }
-
-    fn ty_has_unbound_var_inner(
-        &self,
-        ty: &Ty,
-        visited: &mut HashSet<TyVarId>,
-        visited_row: &mut HashSet<RowVarId>,
-        depth: usize,
-    ) -> bool {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return true;
-        }
-        match ty {
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                loop {
-                    if !visited.insert(cur_id) {
-                        return false;
-                    }
-                    match self.arena.ty_vars.get(cur_id.0) {
-                        Some(super::TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = *next_id;
-                        }
-                        Some(super::TyVarState::Link(target)) => {
-                            return self.ty_has_unbound_var_inner(
-                                target,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            );
-                        }
-                        _ => return true,
-                    }
-                }
-            }
-            Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => xs
-                .iter()
-                .any(|x| self.ty_has_unbound_var_inner(x, visited, visited_row, depth + 1)),
-            Ty::Neg(inner) => self.ty_has_unbound_var_inner(inner, visited, visited_row, depth + 1),
-            Ty::List(e) | Ty::Set(e) => {
-                self.ty_has_unbound_var_inner(e, visited, visited_row, depth + 1)
-            }
-            Ty::Map(k, v) => {
-                self.ty_has_unbound_var_inner(k, visited, visited_row, depth + 1)
-                    || self.ty_has_unbound_var_inner(v, visited, visited_row, depth + 1)
-            }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_has_unbound_var_inner(arg, visited, visited_row, depth + 1)
-                    || self.ty_has_unbound_var_inner(ret, visited, visited_row, depth + 1)
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => return false,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if self.ty_has_unbound_var_inner(v, visited, visited_row, depth + 1) {
-                                return true;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                return false;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    return self.ty_has_unbound_var_inner(
-                                        hom,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    );
-                                }
-                                _ => return false,
-                            }
-                        }
-                    }
-                }
-            }
-            Ty::Named(_, args) => args
-                .iter()
-                .any(|a| self.ty_has_unbound_var_inner(a, visited, visited_row, depth + 1)),
-            _ => false,
-        }
+        let opts = super::walk::TyDagWalkOpts::default_depth().with_record_constraints(false);
+        self.ty_dag_any(ty, opts, true, |ev| {
+            matches!(ev, super::walk::TyDagEvent::UnboundTyVar(_, _))
+        })
     }
 
     /// Normalizes a resolved template type while preserving placeholder
@@ -4703,126 +4200,12 @@ impl Unifier {
     /// (`warn`) effect tag in any reachable effect row or handle (`R20-B-C1`).
     /// Fails closed (`true`) if the iterative traversal exceeds `MAX_UNIFY_STEPS`.
     fn ty_mentions_condition_or_warning(&self, ty: &Ty) -> bool {
-        let mut ty_stack: Vec<&Ty> = vec![ty];
-        let mut eff_stack: Vec<&EffectRow> = Vec::new();
-        let mut field_stack: Vec<&FieldRow> = Vec::new();
-        let mut visited_ty: HashSet<TyVarId> = HashSet::new();
-        let mut visited_row: HashSet<RowVarId> = HashSet::new();
-        let mut steps: usize = 0;
-
-        while !ty_stack.is_empty() || !eff_stack.is_empty() || !field_stack.is_empty() {
-            if let Some(cur) = ty_stack.pop() {
-                steps += 1;
-                if steps > super::MAX_UNIFY_STEPS {
-                    return true;
-                }
-                match cur {
-                    Ty::Var(id) => {
-                        if !visited_ty.insert(*id) {
-                            continue;
-                        }
-                        match self.arena.ty_vars.get(id.0) {
-                            Some(super::TyVarState::Link(next)) => ty_stack.push(next),
-                            Some(super::TyVarState::Unbound {
-                                record: Some(rc), ..
-                            }) => {
-                                for fty in rc.fields.values() {
-                                    ty_stack.push(fty);
-                                }
-                                if let Some(ref hom) = rc.homogeneous {
-                                    ty_stack.push(hom);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ty::Function { arg, ret, effect } => {
-                        ty_stack.push(arg);
-                        ty_stack.push(ret);
-                        eff_stack.push(effect);
-                    }
-                    Ty::EffectHandle { tag, arg, ret } => {
-                        if tag.is_condition() || tag.is_warning() {
-                            return true;
-                        }
-                        ty_stack.push(arg);
-                        ty_stack.push(ret);
-                    }
-                    Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => ty_stack.push(e),
-                    Ty::Map(k, v) => {
-                        ty_stack.push(k);
-                        ty_stack.push(v);
-                    }
-                    Ty::Tuple(xs) | Ty::Named(_, xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                        for x in xs {
-                            ty_stack.push(x);
-                        }
-                    }
-                    Ty::Record(row) | Ty::Variant(row) => field_stack.push(row),
-                    _ => {}
-                }
-                continue;
-            }
-            if let Some(mut er) = eff_stack.pop() {
-                loop {
-                    steps += 1;
-                    if steps > super::MAX_UNIFY_STEPS {
-                        return true;
-                    }
-                    match er {
-                        EffectRow::Empty => break,
-                        EffectRow::Extend { tag, tail } => {
-                            if tag.is_condition() || tag.is_warning() {
-                                return true;
-                            }
-                            er = tail;
-                        }
-                        EffectRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkEffect(next)) => er = next,
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some(mut fr) = field_stack.pop() {
-                loop {
-                    steps += 1;
-                    if steps > super::MAX_UNIFY_STEPS {
-                        return true;
-                    }
-                    match fr {
-                        FieldRow::Empty => break,
-                        FieldRow::Extend { ty: fty, tail, .. } => {
-                            ty_stack.push(fty);
-                            fr = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkField(next)) => fr = next,
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    ty_stack.push(hom);
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
+        let opts = super::walk::TyDagWalkOpts::step_bounded(super::MAX_UNIFY_STEPS);
+        self.ty_dag_any(ty, opts, true, |ev| match ev {
+            super::walk::TyDagEvent::Ty(Ty::EffectHandle { tag, .. })
+            | super::walk::TyDagEvent::EffectTag(tag) => tag.is_condition() || tag.is_warning(),
+            _ => false,
+        })
     }
 
     /// Iterative worklist checking whether any reachable type, effect row, or
@@ -4830,137 +4213,46 @@ impl Unifier {
     /// (`R20-B-C1`). Fails closed (`true`) on step limit overflow.
     fn payload_worklist_mentions_impl_skolems<'a>(
         &'a self,
-        mut ty_stack: Vec<&'a Ty>,
-        mut eff_stack: Vec<&'a EffectRow>,
-        mut field_stack: Vec<&'a FieldRow>,
+        ty_stack: Vec<&'a Ty>,
+        eff_stack: Vec<&'a EffectRow>,
+        field_stack: Vec<&'a FieldRow>,
         pre_impl_skolem_id: u64,
         pre_impl_row_vars: usize,
         skolem_eff_tags: &[EffectTag],
     ) -> bool {
         let skolem_eff_ids: HashSet<u64> = skolem_eff_tags.iter().map(|t| t.id).collect();
-        let mut visited_ty: HashSet<TyVarId> = HashSet::new();
-        let mut visited_row: HashSet<RowVarId> = HashSet::new();
-        let mut steps: usize = 0;
-
-        while !ty_stack.is_empty() || !eff_stack.is_empty() || !field_stack.is_empty() {
-            if let Some(cur) = ty_stack.pop() {
-                steps += 1;
-                if steps > super::MAX_UNIFY_STEPS {
-                    return true;
+        let mut initial = Vec::with_capacity(ty_stack.len() + eff_stack.len() + field_stack.len());
+        initial.extend(field_stack.into_iter().map(super::walk::TyDagWork::FieldRow));
+        initial.extend(eff_stack.into_iter().map(super::walk::TyDagWork::EffectRow));
+        initial.extend(ty_stack.into_iter().map(super::walk::TyDagWork::Ty));
+        let mut visited = super::walk::TyDagVisited::default();
+        let mut steps = 0usize;
+        super::walk::visit_ty_dag_raw(
+            &self.arena,
+            initial,
+            super::walk::TyDagWalkOpts::step_bounded(super::MAX_UNIFY_STEPS),
+            &mut visited.ty_vars,
+            &mut visited.row_vars,
+            &mut steps,
+            || core::ops::ControlFlow::Break(true),
+            |ev| match ev {
+                super::walk::TyDagEvent::Ty(Ty::Skolem(id, _)) if *id >= pre_impl_skolem_id => {
+                    core::ops::ControlFlow::Break(true)
                 }
-                match cur {
-                    Ty::Skolem(id, _) if *id >= pre_impl_skolem_id => return true,
-                    Ty::Var(id) => {
-                        if !visited_ty.insert(*id) {
-                            continue;
-                        }
-                        match self.arena.ty_vars.get(id.0) {
-                            Some(super::TyVarState::Link(next)) => ty_stack.push(next),
-                            Some(super::TyVarState::Unbound {
-                                record: Some(rc), ..
-                            }) => {
-                                for fty in rc.fields.values() {
-                                    ty_stack.push(fty);
-                                }
-                                if let Some(ref hom) = rc.homogeneous {
-                                    ty_stack.push(hom);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Ty::Function { arg, ret, effect } => {
-                        ty_stack.push(arg);
-                        ty_stack.push(ret);
-                        eff_stack.push(effect);
-                    }
-                    Ty::EffectHandle { tag, arg, ret } => {
-                        if skolem_eff_ids.contains(&tag.id) {
-                            return true;
-                        }
-                        ty_stack.push(arg);
-                        ty_stack.push(ret);
-                    }
-                    Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => ty_stack.push(e),
-                    Ty::Map(k, v) => {
-                        ty_stack.push(k);
-                        ty_stack.push(v);
-                    }
-                    Ty::Tuple(xs) | Ty::Named(_, xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                        for x in xs {
-                            ty_stack.push(x);
-                        }
-                    }
-                    Ty::Record(row) | Ty::Variant(row) => field_stack.push(row),
-                    _ => {}
+                super::walk::TyDagEvent::Ty(Ty::EffectHandle { tag, .. })
+                | super::walk::TyDagEvent::EffectTag(tag)
+                    if skolem_eff_ids.contains(&tag.id) =>
+                {
+                    core::ops::ControlFlow::Break(true)
                 }
-                continue;
-            }
-            if let Some(mut er) = eff_stack.pop() {
-                loop {
-                    steps += 1;
-                    if steps > super::MAX_UNIFY_STEPS {
-                        return true;
-                    }
-                    match er {
-                        EffectRow::Empty => break,
-                        EffectRow::Extend { tag, tail } => {
-                            if skolem_eff_ids.contains(&tag.id) {
-                                return true;
-                            }
-                            er = tail;
-                        }
-                        EffectRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::LinkEffect(next)) => er = next,
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            if let Some(mut fr) = field_stack.pop() {
-                loop {
-                    steps += 1;
-                    if steps > super::MAX_UNIFY_STEPS {
-                        return true;
-                    }
-                    match fr {
-                        FieldRow::Empty => break,
-                        FieldRow::Extend { ty: fty, tail, .. } => {
-                            ty_stack.push(fty);
-                            fr = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(super::RowVarState::SkolemField { .. })
-                                    if rv.0 >= pre_impl_row_vars =>
-                                {
-                                    return true;
-                                }
-                                Some(super::RowVarState::LinkField(next)) => fr = next,
-                                Some(super::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    ty_stack.push(hom);
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
+                super::walk::TyDagEvent::FieldRowTail(
+                    rv,
+                    Some(super::RowVarState::SkolemField { .. }),
+                ) if rv.0 >= pre_impl_row_vars => core::ops::ControlFlow::Break(true),
+                _ => core::ops::ControlFlow::Continue(()),
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn escape_payloads_mention_impl_skolems(

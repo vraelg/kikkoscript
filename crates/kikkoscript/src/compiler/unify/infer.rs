@@ -222,16 +222,6 @@ impl Unifier {
                 });
             }
         }
-        if name == "True" || name == "False" {
-            let lower = if name == "True" { "true" } else { "false" };
-            return Err(Syntax::error(
-                &format!(
-                    "Unknown constructor `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
-                    name, lower
-                ),
-                span,
-            ));
-        }
         Err(Syntax::error(
             &format!(
                 "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
@@ -792,86 +782,36 @@ impl Unifier {
         explicit_has_vars: &[TyVarId],
     ) -> Vec<(TyVarId, BTreeSet<String>, bool, bool)> {
         let mut out = Vec::new();
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        let mut stack = vec![ty.clone()];
-        for &v in explicit_has_vars {
-            stack.push(Ty::Var(v));
+        let explicit_tys: Vec<Ty> = explicit_has_vars.iter().map(|&v| Ty::Var(v)).collect();
+        let mut initial = Vec::with_capacity(1 + explicit_tys.len());
+        initial.push(super::walk::TyDagWork::Ty(ty));
+        for ety in &explicit_tys {
+            initial.push(super::walk::TyDagWork::Ty(ety));
         }
-        while let Some(cur) = stack.pop() {
-            match cur {
-                Ty::Var(id) => {
-                    if !visited.insert(id) {
-                        continue;
-                    }
-                    match self.arena.ty_vars.get(id.0) {
-                        Some(super::TyVarState::Link(target)) => {
-                            stack.push(target.clone());
-                        }
-                        Some(super::TyVarState::Unbound {
-                            record: Some(rc), ..
-                        }) => {
-                            let fields: BTreeSet<String> = rc.fields.keys().cloned().collect();
-                            out.push((
-                                id,
-                                fields,
-                                rc.homogeneous.is_some(),
-                                explicit_has_vars.contains(&id),
-                            ));
-                            stack.extend(rc.fields.values().cloned());
-                            if let Some(ref hom) = rc.homogeneous {
-                                stack.push(hom.clone());
-                            }
-                        }
-                        _ => {}
-                    }
+        let mut visited = super::walk::TyDagVisited::default();
+        let mut steps = 0usize;
+        let opts = super::walk::TyDagWalkOpts::default_depth().with_max_depth(None);
+        let _ = super::walk::visit_ty_dag_raw(
+            &self.arena,
+            initial,
+            opts,
+            &mut visited.ty_vars,
+            &mut visited.row_vars,
+            &mut steps,
+            || core::ops::ControlFlow::<()>::Continue(()),
+            |ev| {
+                if let super::walk::TyDagEvent::UnboundTyVar(id, Some(rc)) = ev {
+                    let fields: BTreeSet<String> = rc.fields.keys().cloned().collect();
+                    out.push((
+                        id,
+                        fields,
+                        rc.homogeneous.is_some(),
+                        explicit_has_vars.contains(&id),
+                    ));
                 }
-                Ty::Tuple(xs)
-                | Ty::Named(_, xs)
-                | Ty::Union(xs)
-                | Ty::Intersection(xs) => stack.extend(xs),
-                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(*e),
-                Ty::Map(k, v) => {
-                    stack.push(*k);
-                    stack.push(*v);
-                }
-                Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                    stack.push(*arg);
-                    stack.push(*ret);
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut cur_row = &row;
-                    loop {
-                        match cur_row {
-                            FieldRow::Empty => break,
-                            FieldRow::Extend { ty: fty, tail, .. } => {
-                                stack.push((**fty).clone());
-                                cur_row = tail;
-                            }
-                            FieldRow::Var(rv) => {
-                                if !visited_row.insert(*rv) {
-                                    break;
-                                }
-                                match self.arena.row_vars.get(rv.0) {
-                                    Some(super::RowVarState::LinkField(next)) => {
-                                        cur_row = next;
-                                    }
-                                    Some(super::RowVarState::UnboundField {
-                                        homogeneous: Some(hom),
-                                        ..
-                                    }) => {
-                                        stack.push(hom.clone());
-                                        break;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+                core::ops::ControlFlow::Continue(())
+            },
+        );
         out
     }
 
@@ -4798,16 +4738,6 @@ impl Unifier {
                 }
                 return Ok(adt_ty);
             }
-            if tag == "True" || tag == "False" {
-                let lower = if tag == "True" { "true" } else { "false" };
-                return Err(Syntax::error(
-                    &format!(
-                        "Unknown constructor `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
-                        tag, lower
-                    ),
-                    &fun.span,
-                ));
-            }
             return Err(Syntax::error(
                 &format!(
                     "Unknown constructor `{}`: declare it with `type Name = | {} ...`",
@@ -5037,450 +4967,182 @@ impl Unifier {
             u: &Unifier,
             ty: &Ty,
             target: crate::common::RowVarId,
-            depth: usize,
-            visited: &mut HashSet<TyVarId>,
-            visited_row: &mut HashSet<RowVarId>,
+            start_depth: usize,
+            visited: &mut super::walk::TyDagVisited,
         ) -> bool {
-            if depth > 64 {
+            if start_depth > 64 {
                 return true;
             }
-            match ty {
-                Ty::Var(id) => {
-                    let mut cur_id = *id;
-                    loop {
-                        if !visited.insert(cur_id) {
-                            return false;
-                        }
-                        match u.arena.ty_vars.get(cur_id.0) {
-                            Some(super::TyVarState::Link(Ty::Var(next))) => {
-                                cur_id = *next;
-                            }
-                            Some(super::TyVarState::Link(target_ty)) => {
-                                return ty_contains_eff_rv(
-                                    u,
-                                    target_ty,
-                                    target,
-                                    depth + 1,
-                                    visited,
-                                    visited_row,
-                                );
-                            }
-                            Some(super::TyVarState::Unbound {
-                                record: Some(rc), ..
-                            }) => {
-                                return rc.fields.values().any(|ft| {
-                                    ty_contains_eff_rv(
-                                        u,
-                                        ft,
-                                        target,
-                                        depth + 1,
-                                        visited,
-                                        visited_row,
-                                    )
-                                }) || rc.homogeneous.as_ref().is_some_and(|h| {
-                                    ty_contains_eff_rv(
-                                        u,
-                                        h,
-                                        target,
-                                        depth + 1,
-                                        visited,
-                                        visited_row,
-                                    )
-                                });
-                            }
-                            _ => return false,
-                        }
+            let opts = super::walk::TyDagWalkOpts::default_depth()
+                .with_max_depth(Some(64 - start_depth))
+                .with_effect_rows(true);
+            let mut steps = 0usize;
+            super::walk::visit_ty_dag_raw(
+                &u.arena,
+                vec![super::walk::TyDagWork::Ty(ty)],
+                opts,
+                &mut visited.ty_vars,
+                &mut visited.row_vars,
+                &mut steps,
+                || core::ops::ControlFlow::Break(true),
+                |ev| match ev {
+                    super::walk::TyDagEvent::EffectRowTail(rv, _) if rv == target => {
+                        core::ops::ControlFlow::Break(true)
                     }
-                }
-                Ty::Function { arg, ret, effect } => {
-                    u.flatten_effect_row(effect).1 == Some(target)
-                        || ty_contains_eff_rv(u, arg, target, depth + 1, visited, visited_row)
-                        || ty_contains_eff_rv(u, ret, target, depth + 1, visited, visited_row)
-                }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => xs
-                    .iter()
-                    .any(|x| ty_contains_eff_rv(u, x, target, depth + 1, visited, visited_row)),
-                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => {
-                    ty_contains_eff_rv(u, e, target, depth + 1, visited, visited_row)
-                }
-                Ty::Map(k, v)
-                | Ty::EffectHandle {
-                    arg: k, ret: v, ..
-                } => {
-                    ty_contains_eff_rv(u, k, target, depth + 1, visited, visited_row)
-                        || ty_contains_eff_rv(u, v, target, depth + 1, visited, visited_row)
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut cur_row = row;
-                    loop {
-                        match cur_row {
-                            FieldRow::Empty => return false,
-                            FieldRow::Extend { ty: ft, tail, .. } => {
-                                if ty_contains_eff_rv(
-                                    u,
-                                    ft,
-                                    target,
-                                    depth + 1,
-                                    visited,
-                                    visited_row,
-                                ) {
-                                    return true;
-                                }
-                                cur_row = tail;
-                            }
-                            FieldRow::Var(rv) => {
-                                if !visited_row.insert(*rv) {
-                                    return false;
-                                }
-                                match u.arena.row_vars.get(rv.0) {
-                                    Some(super::RowVarState::LinkField(next)) => {
-                                        cur_row = next;
-                                    }
-                                    Some(super::RowVarState::UnboundField {
-                                        homogeneous: Some(h),
-                                        ..
-                                    }) => {
-                                        return ty_contains_eff_rv(
-                                            u,
-                                            h,
-                                            target,
-                                            depth + 1,
-                                            visited,
-                                            visited_row,
-                                        );
-                                    }
-                                    _ => return false,
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => false,
-            }
+                    _ => core::ops::ControlFlow::Continue(()),
+                },
+            )
+            .unwrap_or(false)
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn scan_polarity(
-            u: &Unifier,
-            ty: &Ty,
+        struct PolarityScanCtx<'a> {
             target: crate::common::RowVarId,
-            covariant: bool,
-            depth: usize,
-            pos: &mut bool,
-            non_cov: &mut bool,
-            visited_pol: &mut HashSet<(TyVarId, bool)>,
-            visited_eff: &mut HashSet<TyVarId>,
-            visited_row_pol: &mut HashSet<(RowVarId, bool)>,
-            visited_row_eff: &mut HashSet<RowVarId>,
-        ) {
-            if *non_cov {
-                return;
-            }
-            if depth > 64 {
-                *non_cov = true;
-                return;
-            }
-            match ty {
-                Ty::Var(id) => {
-                    let mut cur_id = *id;
-                    loop {
-                        if !visited_pol.insert((cur_id, covariant)) {
-                            return;
-                        }
-                        match u.arena.ty_vars.get(cur_id.0) {
-                            Some(super::TyVarState::Link(Ty::Var(next))) => {
-                                cur_id = *next;
-                            }
-                            Some(super::TyVarState::Link(target_ty)) => {
-                                scan_polarity(
-                                    u,
-                                    target_ty,
-                                    target,
-                                    covariant,
-                                    depth + 1,
-                                    pos,
-                                    non_cov,
-                                    visited_pol,
-                                    visited_eff,
-                                    visited_row_pol,
-                                    visited_row_eff,
-                                );
+            pos: bool,
+            non_cov: bool,
+            visited_pol: HashSet<(TyVarId, bool)>,
+            visited_row_pol: HashSet<(RowVarId, bool)>,
+            visited_eff: &'a mut super::walk::TyDagVisited,
+        }
+
+        impl PolarityScanCtx<'_> {
+            fn scan(&mut self, u: &Unifier, ty: &Ty, covariant: bool, depth: usize) {
+                if self.non_cov {
+                    return;
+                }
+                if depth > 64 {
+                    self.non_cov = true;
+                    return;
+                }
+                match ty {
+                    Ty::Var(id) => {
+                        let mut cur_id = *id;
+                        loop {
+                            if !self.visited_pol.insert((cur_id, covariant)) {
                                 return;
                             }
-                            Some(super::TyVarState::Unbound {
-                                record: Some(rc), ..
-                            }) => {
-                                for ft in rc.fields.values() {
-                                    scan_polarity(
-                                        u,
-                                        ft,
-                                        target,
-                                        covariant,
-                                        depth + 1,
-                                        pos,
-                                        non_cov,
-                                        visited_pol,
-                                        visited_eff,
-                                        visited_row_pol,
-                                        visited_row_eff,
-                                    );
+                            match u.arena.ty_vars.get(cur_id.0) {
+                                Some(super::TyVarState::Link(Ty::Var(next))) => cur_id = *next,
+                                Some(super::TyVarState::Link(target_ty)) => {
+                                    self.scan(u, target_ty, covariant, depth + 1);
+                                    return;
                                 }
-                                if let Some(ref h) = rc.homogeneous {
-                                    scan_polarity(
-                                        u,
-                                        h,
-                                        target,
-                                        covariant,
-                                        depth + 1,
-                                        pos,
-                                        non_cov,
-                                        visited_pol,
-                                        visited_eff,
-                                        visited_row_pol,
-                                        visited_row_eff,
-                                    );
-                                }
-                                return;
-                            }
-                            _ => return,
-                        }
-                    }
-                }
-                Ty::Function { arg, ret, effect } => {
-                    if u.flatten_effect_row(effect).1 == Some(target) {
-                        if covariant {
-                            *pos = true;
-                        } else {
-                            *non_cov = true;
-                            return;
-                        }
-                    }
-                    scan_polarity(
-                        u,
-                        arg,
-                        target,
-                        !covariant,
-                        depth + 1,
-                        pos,
-                        non_cov,
-                        visited_pol,
-                        visited_eff,
-                        visited_row_pol,
-                        visited_row_eff,
-                    );
-                    scan_polarity(
-                        u,
-                        ret,
-                        target,
-                        covariant,
-                        depth + 1,
-                        pos,
-                        non_cov,
-                        visited_pol,
-                        visited_eff,
-                        visited_row_pol,
-                        visited_row_eff,
-                    );
-                }
-                Ty::Neg(inner) => {
-                    scan_polarity(
-                        u,
-                        inner,
-                        target,
-                        !covariant,
-                        depth + 1,
-                        pos,
-                        non_cov,
-                        visited_pol,
-                        visited_eff,
-                        visited_row_pol,
-                        visited_row_eff,
-                    );
-                }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                    for x in xs {
-                        scan_polarity(
-                            u,
-                            x,
-                            target,
-                            covariant,
-                            depth + 1,
-                            pos,
-                            non_cov,
-                            visited_pol,
-                            visited_eff,
-                            visited_row_pol,
-                            visited_row_eff,
-                        );
-                    }
-                }
-                Ty::List(e) | Ty::Set(e) => {
-                    scan_polarity(
-                        u,
-                        e,
-                        target,
-                        covariant,
-                        depth + 1,
-                        pos,
-                        non_cov,
-                        visited_pol,
-                        visited_eff,
-                        visited_row_pol,
-                        visited_row_eff,
-                    );
-                }
-                Ty::Map(k, v) => {
-                    if ty_contains_eff_rv(u, k, target, depth + 1, visited_eff, visited_row_eff) {
-                        *non_cov = true;
-                        return;
-                    }
-                    scan_polarity(
-                        u,
-                        v,
-                        target,
-                        covariant,
-                        depth + 1,
-                        pos,
-                        non_cov,
-                        visited_pol,
-                        visited_eff,
-                        visited_row_pol,
-                        visited_row_eff,
-                    );
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut cur_row = row;
-                    loop {
-                        if *non_cov {
-                            break;
-                        }
-                        match cur_row {
-                            FieldRow::Empty => break,
-                            FieldRow::Extend { ty: ft, tail, .. } => {
-                                scan_polarity(
-                                    u,
-                                    ft,
-                                    target,
-                                    covariant,
-                                    depth + 1,
-                                    pos,
-                                    non_cov,
-                                    visited_pol,
-                                    visited_eff,
-                                    visited_row_pol,
-                                    visited_row_eff,
-                                );
-                                cur_row = tail;
-                            }
-                            FieldRow::Var(rv) => {
-                                if !visited_row_pol.insert((*rv, covariant)) {
-                                    break;
-                                }
-                                match u.arena.row_vars.get(rv.0) {
-                                    Some(super::RowVarState::LinkField(next)) => {
-                                        cur_row = next;
+                                Some(super::TyVarState::Unbound {
+                                    record: Some(rc), ..
+                                }) => {
+                                    for ft in rc.fields.values() {
+                                        self.scan(u, ft, covariant, depth + 1);
                                     }
-                                    Some(super::RowVarState::UnboundField {
-                                        homogeneous: Some(h),
-                                        ..
-                                    }) => {
-                                        scan_polarity(
-                                            u,
-                                            h,
-                                            target,
-                                            covariant,
-                                            depth + 1,
-                                            pos,
-                                            non_cov,
-                                            visited_pol,
-                                            visited_eff,
-                                            visited_row_pol,
-                                            visited_row_eff,
-                                        );
+                                    if let Some(ref h) = rc.homogeneous {
+                                        self.scan(u, h, covariant, depth + 1);
+                                    }
+                                    return;
+                                }
+                                _ => return,
+                            }
+                        }
+                    }
+                    Ty::Function { arg, ret, effect } => {
+                        if u.flatten_effect_row(effect).1 == Some(self.target) {
+                            if covariant {
+                                self.pos = true;
+                            } else {
+                                self.non_cov = true;
+                                return;
+                            }
+                        }
+                        self.scan(u, arg, !covariant, depth + 1);
+                        self.scan(u, ret, covariant, depth + 1);
+                    }
+                    Ty::Neg(inner) => self.scan(u, inner, !covariant, depth + 1),
+                    Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
+                        for x in xs {
+                            self.scan(u, x, covariant, depth + 1);
+                        }
+                    }
+                    Ty::List(e) | Ty::Set(e) => self.scan(u, e, covariant, depth + 1),
+                    Ty::Map(k, v) => {
+                        if ty_contains_eff_rv(u, k, self.target, depth + 1, self.visited_eff) {
+                            self.non_cov = true;
+                            return;
+                        }
+                        self.scan(u, v, covariant, depth + 1);
+                    }
+                    Ty::Record(row) | Ty::Variant(row) => {
+                        let mut cur_row = row;
+                        loop {
+                            if self.non_cov {
+                                break;
+                            }
+                            match cur_row {
+                                FieldRow::Empty => break,
+                                FieldRow::Extend { ty: ft, tail, .. } => {
+                                    self.scan(u, ft, covariant, depth + 1);
+                                    cur_row = tail;
+                                }
+                                FieldRow::Var(rv) => {
+                                    if !self.visited_row_pol.insert((*rv, covariant)) {
                                         break;
                                     }
-                                    _ => break,
-                                }
-                            }
-                        }
-                    }
-                }
-                Ty::Named(ref name, ref args) => {
-                    let variances = u.adt_param_variances_cached(name);
-                    if variances.len() == args.len() {
-                        for (arg, var) in args.iter().zip(variances) {
-                            match var {
-                                super::hybrid::Variance::Bivariant => {}
-                                super::hybrid::Variance::Covariant => {
-                                    scan_polarity(
-                                        u,
-                                        arg,
-                                        target,
-                                        covariant,
-                                        depth + 1,
-                                        pos,
-                                        non_cov,
-                                        visited_pol,
-                                        visited_eff,
-                                        visited_row_pol,
-                                        visited_row_eff,
-                                    );
-                                }
-                                super::hybrid::Variance::Contravariant => {
-                                    scan_polarity(
-                                        u,
-                                        arg,
-                                        target,
-                                        !covariant,
-                                        depth + 1,
-                                        pos,
-                                        non_cov,
-                                        visited_pol,
-                                        visited_eff,
-                                        visited_row_pol,
-                                        visited_row_eff,
-                                    );
-                                }
-                                super::hybrid::Variance::Invariant => {
-                                    if ty_contains_eff_rv(
-                                        u,
-                                        arg,
-                                        target,
-                                        depth + 1,
-                                        visited_eff,
-                                        visited_row_eff,
-                                    ) {
-                                        *non_cov = true;
+                                    match u.arena.row_vars.get(rv.0) {
+                                        Some(super::RowVarState::LinkField(next)) => cur_row = next,
+                                        Some(super::RowVarState::UnboundField {
+                                            homogeneous: Some(h),
+                                            ..
+                                        }) => {
+                                            self.scan(u, h, covariant, depth + 1);
+                                            break;
+                                        }
+                                        _ => break,
                                     }
                                 }
                             }
                         }
-                    } else if args.iter().any(|a| {
-                        ty_contains_eff_rv(u, a, target, depth + 1, visited_eff, visited_row_eff)
-                    }) {
-                        *non_cov = true;
                     }
+                    Ty::Named(ref name, ref args) => {
+                        let variances = u.adt_param_variances_cached(name);
+                        if variances.len() == args.len() {
+                            for (arg, var) in args.iter().zip(variances) {
+                                match var {
+                                    super::hybrid::Variance::Bivariant => {}
+                                    super::hybrid::Variance::Covariant => {
+                                        self.scan(u, arg, covariant, depth + 1);
+                                    }
+                                    super::hybrid::Variance::Contravariant => {
+                                        self.scan(u, arg, !covariant, depth + 1);
+                                    }
+                                    super::hybrid::Variance::Invariant => {
+                                        if ty_contains_eff_rv(
+                                            u,
+                                            arg,
+                                            self.target,
+                                            depth + 1,
+                                            self.visited_eff,
+                                        ) {
+                                            self.non_cov = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if args.iter().any(|a| {
+                            ty_contains_eff_rv(u, a, self.target, depth + 1, self.visited_eff)
+                        }) {
+                            self.non_cov = true;
+                        }
+                    }
+                    Ty::EffectHandle { arg, ret, .. }
+                        if ty_contains_eff_rv(u, arg, self.target, depth + 1, self.visited_eff)
+                            || ty_contains_eff_rv(
+                                u,
+                                ret,
+                                self.target,
+                                depth + 1,
+                                self.visited_eff,
+                            ) =>
+                    {
+                        self.non_cov = true;
+                    }
+                    _ => {}
                 }
-                Ty::EffectHandle { arg, ret, .. }
-                    if ty_contains_eff_rv(
-                        u,
-                        arg,
-                        target,
-                        depth + 1,
-                        visited_eff,
-                        visited_row_eff,
-                    ) || ty_contains_eff_rv(
-                        u,
-                        ret,
-                        target,
-                        depth + 1,
-                        visited_eff,
-                        visited_row_eff,
-                    ) =>
-                {
-                    *non_cov = true;
-                }
-                _ => {}
             }
         }
 
@@ -5501,9 +5163,8 @@ impl Unifier {
             if self.flatten_effect_row(ambient_eff).1 == Some(rv) {
                 continue;
             }
-            let mut visited_eff: HashSet<TyVarId> = HashSet::new();
-            let mut visited_row_eff: HashSet<RowVarId> = HashSet::new();
-            if ty_contains_eff_rv(self, arg_ty, rv, 0, &mut visited_eff, &mut visited_row_eff) {
+            let mut visited_eff = super::walk::TyDagVisited::default();
+            if ty_contains_eff_rv(self, arg_ty, rv, 0, &mut visited_eff) {
                 continue;
             }
             let escaped_ty = (0..ty_vars_before.min(self.arena.ty_vars.len())).any(|i| {
@@ -5513,14 +5174,7 @@ impl Unifier {
                         | super::TyVarState::Unbound {
                             record: Some(_), ..
                         },
-                    ) => ty_contains_eff_rv(
-                        self,
-                        &Ty::Var(TyVarId(i)),
-                        rv,
-                        0,
-                        &mut visited_eff,
-                        &mut visited_row_eff,
-                    ),
+                    ) => ty_contains_eff_rv(self, &Ty::Var(TyVarId(i)), rv, 0, &mut visited_eff),
                     _ => false,
                 }
             });
@@ -5544,7 +5198,6 @@ impl Unifier {
                         rv,
                         0,
                         &mut visited_eff,
-                        &mut visited_row_eff,
                     ),
                     _ => false,
                 }
@@ -5557,57 +5210,28 @@ impl Unifier {
                     wc.effect
                         .as_ref()
                         .is_some_and(|e| self.flatten_effect_row(e).1 == Some(rv))
-                        || ty_contains_eff_rv(
-                            self,
-                            &wc.ty,
-                            rv,
-                            0,
-                            &mut visited_eff,
-                            &mut visited_row_eff,
-                        )
+                        || ty_contains_eff_rv(self, &wc.ty, rv, 0, &mut visited_eff)
                 })
             }) || self.traits.smartmatch_stack.iter().any(|frame| {
                 frame.iter().any(|sm| {
                     self.flatten_effect_row(&sm.eff).1 == Some(rv)
-                        || ty_contains_eff_rv(
-                            self,
-                            &sm.lhs_ty,
-                            rv,
-                            0,
-                            &mut visited_eff,
-                            &mut visited_row_eff,
-                        )
-                        || ty_contains_eff_rv(
-                            self,
-                            &sm.rhs_ty,
-                            rv,
-                            0,
-                            &mut visited_eff,
-                            &mut visited_row_eff,
-                        )
+                        || ty_contains_eff_rv(self, &sm.lhs_ty, rv, 0, &mut visited_eff)
+                        || ty_contains_eff_rv(self, &sm.rhs_ty, rv, 0, &mut visited_eff)
                 })
             });
             if in_wanted {
                 continue;
             }
-            let mut pos = self.flatten_effect_row(fn_eff).1 == Some(rv);
-            let mut non_cov = false;
-            let mut visited_pol: HashSet<(TyVarId, bool)> = HashSet::new();
-            let mut visited_row_pol: HashSet<(RowVarId, bool)> = HashSet::new();
-            scan_polarity(
-                self,
-                fn_ret,
-                rv,
-                true,
-                0,
-                &mut pos,
-                &mut non_cov,
-                &mut visited_pol,
-                &mut visited_eff,
-                &mut visited_row_pol,
-                &mut visited_row_eff,
-            );
-            if pos && !non_cov {
+            let mut scan_ctx = PolarityScanCtx {
+                target: rv,
+                pos: self.flatten_effect_row(fn_eff).1 == Some(rv),
+                non_cov: false,
+                visited_pol: HashSet::new(),
+                visited_row_pol: HashSet::new(),
+                visited_eff: &mut visited_eff,
+            };
+            scan_ctx.scan(self, fn_ret, true, 0);
+            if scan_ctx.pos && !scan_ctx.non_cov {
                 self.set_row_var(rv, super::RowVarState::LinkEffect(EffectRow::Empty));
             }
         }

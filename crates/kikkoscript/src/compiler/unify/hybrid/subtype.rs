@@ -169,59 +169,18 @@ fn portable_covers_exact_lit(
 /// (used to flag set-theoretic negation / universal-union subsumption that
 /// could otherwise erase local `EffectTag`s in `R21-B-C2`).
 pub(super) fn ty_contains_neg(root: &Ty) -> bool {
-    let mut stack: Vec<&Ty> = vec![root];
-    let mut budget = 1024usize;
-    while let Some(cur) = stack.pop() {
-        if budget == 0 {
-            return true;
-        }
-        budget -= 1;
-        match cur {
-            Ty::Neg(_) => return true,
-            Ty::List(e) | Ty::Set(e) => stack.push(e),
-            Ty::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
+    crate::compiler::unify::walk::visit_ty_structural(
+        root,
+        Some(1024),
+        || core::ops::ControlFlow::Break(true),
+        |ev| match ev {
+            crate::compiler::unify::walk::StructuralEvent::Ty(Ty::Neg(_)) => {
+                core::ops::ControlFlow::Break(true)
             }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                stack.push(arg);
-                stack.push(ret);
-            }
-            Ty::Tuple(xs) | Ty::Named(_, xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                if xs.len() > budget {
-                    return true;
-                }
-                stack.extend(xs.iter());
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut r = row;
-                while let FieldRow::Extend { ty, tail, .. } = r {
-                    if budget == 0 {
-                        return true;
-                    }
-                    budget -= 1;
-                    stack.push(ty);
-                    r = tail;
-                }
-            }
-            Ty::Unit
-            | Ty::Int
-            | Ty::Float
-            | Ty::Rat
-            | Ty::Bool
-            | Ty::String
-            | Ty::Keyword
-            | Ty::Bytes
-            | Ty::FloatArray
-            | Ty::Regex
-            | Ty::Never
-            | Ty::Singleton(_)
-            | Ty::Var(_)
-            | Ty::Skolem(_, _)
-            | _ => {}
-        }
-    }
-    false
+            _ => core::ops::ControlFlow::Continue(()),
+        },
+    )
+    .unwrap_or(false)
 }
 
 /// Returns `true` if `root` structurally contains any `Ty::Intersection(_)`
@@ -229,59 +188,18 @@ pub(super) fn ty_contains_neg(root: &Ty) -> bool {
 /// could otherwise drop an intersection conjunct carrying a local `EffectTag`
 /// when wrapped inside a compound type such as a tuple in `R23-B-C1`).
 pub(super) fn ty_contains_intersection(root: &Ty) -> bool {
-    let mut stack: Vec<&Ty> = vec![root];
-    let mut budget = 1024usize;
-    while let Some(cur) = stack.pop() {
-        if budget == 0 {
-            return true;
-        }
-        budget -= 1;
-        match cur {
-            Ty::Intersection(_) => return true,
-            Ty::Neg(e) | Ty::List(e) | Ty::Set(e) => stack.push(e),
-            Ty::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
+    crate::compiler::unify::walk::visit_ty_structural(
+        root,
+        Some(1024),
+        || core::ops::ControlFlow::Break(true),
+        |ev| match ev {
+            crate::compiler::unify::walk::StructuralEvent::Ty(Ty::Intersection(_)) => {
+                core::ops::ControlFlow::Break(true)
             }
-            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-                stack.push(arg);
-                stack.push(ret);
-            }
-            Ty::Tuple(xs) | Ty::Named(_, xs) | Ty::Union(xs) => {
-                if xs.len() > budget {
-                    return true;
-                }
-                stack.extend(xs.iter());
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut r = row;
-                while let FieldRow::Extend { ty, tail, .. } = r {
-                    if budget == 0 {
-                        return true;
-                    }
-                    budget -= 1;
-                    stack.push(ty);
-                    r = tail;
-                }
-            }
-            Ty::Unit
-            | Ty::Int
-            | Ty::Float
-            | Ty::Rat
-            | Ty::Bool
-            | Ty::String
-            | Ty::Keyword
-            | Ty::Bytes
-            | Ty::FloatArray
-            | Ty::Regex
-            | Ty::Never
-            | Ty::Singleton(_)
-            | Ty::Var(_)
-            | Ty::Skolem(_, _)
-            | _ => {}
-        }
-    }
-    false
+            _ => core::ops::ControlFlow::Continue(()),
+        },
+    )
+    .unwrap_or(false)
 }
 
 impl Unifier {
@@ -823,709 +741,478 @@ impl Unifier {
         use crate::common::{RowVarId, TyVarId};
         use crate::compiler::unify::TyVarState;
 
-        fn tick_open(budget: &mut usize, unify_steps: &mut usize) -> Result<(), ()> {
-            if *budget == 0 || *unify_steps >= MAX_UNIFY_STEPS {
-                *budget = 0;
-                return Err(());
-            }
-            *budget -= 1;
-            *unify_steps += 1;
-            Ok(())
+        struct OpenEffectsCtx {
+            has_closed_ty: HashMap<TyVarId, Option<bool>>,
+            has_closed_row: HashMap<RowVarId, Option<bool>>,
+            visiting_vars: HashSet<TyVarId>,
+            unchanged_vars: HashSet<TyVarId>,
+            visiting_rows: HashSet<RowVarId>,
+            unchanged_rows: HashMap<RowVarId, bool>,
+            budget: usize,
         }
 
-        fn charge_clone_open(
-            ty: &Ty,
-            budget: &mut usize,
-            unify_steps: &mut usize,
-        ) -> Result<Ty, ()> {
-            let step_rem = MAX_UNIFY_STEPS.saturating_sub(*unify_steps);
-            let limit = (*budget).min(step_rem);
-            let cost = crate::common::ty_node_count_capped(ty, limit.saturating_add(1));
-            if cost > limit {
-                *budget = 0;
-                return Err(());
+        impl OpenEffectsCtx {
+            fn new() -> Self {
+                Self {
+                    has_closed_ty: HashMap::new(),
+                    has_closed_row: HashMap::new(),
+                    visiting_vars: HashSet::new(),
+                    unchanged_vars: HashSet::new(),
+                    visiting_rows: HashSet::new(),
+                    unchanged_rows: HashMap::new(),
+                    budget: 20_000,
+                }
             }
-            *budget -= cost;
-            *unify_steps += cost;
-            Ok(ty.clone())
-        }
 
-        fn charge_clone_field_row_open(
-            row: &FieldRow,
-            budget: &mut usize,
-            unify_steps: &mut usize,
-        ) -> Result<FieldRow, ()> {
-            let step_rem = MAX_UNIFY_STEPS.saturating_sub(*unify_steps);
-            let limit = (*budget).min(step_rem);
-            let mut cost = 0usize;
-            let mut cur = row;
-            loop {
-                cost = cost.saturating_add(1);
-                if cost > limit {
-                    *budget = 0;
+            #[inline]
+            fn tick(&mut self, unify_steps: &mut usize) -> Result<(), ()> {
+                if self.budget == 0 || *unify_steps >= MAX_UNIFY_STEPS {
+                    self.budget = 0;
                     return Err(());
                 }
-                match cur {
-                    FieldRow::Empty | FieldRow::Var(_) => break,
-                    FieldRow::Extend { ty, tail, .. } => {
-                        let rem = limit - cost;
-                        let tc = crate::common::ty_node_count_capped(ty, rem.saturating_add(1));
-                        if tc > rem {
-                            *budget = 0;
-                            return Err(());
-                        }
-                        cost += tc;
-                        cur = tail;
-                    }
-                }
+                self.budget -= 1;
+                *unify_steps += 1;
+                Ok(())
             }
-            *budget -= cost;
-            *unify_steps += cost;
-            Ok(row.clone())
-        }
 
-        fn effect_row_is_closed(
-            row_vars: &[RowVarState],
-            row: &EffectRow,
-            budget: &mut usize,
-            unify_steps: &mut usize,
-        ) -> Result<bool, ()> {
-            let mut cur = row;
-            loop {
-                tick_open(budget, unify_steps)?;
-                match cur {
-                    EffectRow::Empty => return Ok(true),
-                    EffectRow::Extend { tail, .. } => cur = tail,
-                    EffectRow::Var(rv) => match row_vars.get(rv.0) {
-                        Some(RowVarState::LinkEffect(next)) => cur = next,
-                        _ => return Ok(false),
-                    },
+            fn charge_clone_ty(&mut self, ty: &Ty, unify_steps: &mut usize) -> Result<Ty, ()> {
+                let limit = self.budget.min(MAX_UNIFY_STEPS.saturating_sub(*unify_steps));
+                let cost = crate::common::ty_node_count_capped(ty, limit.saturating_add(1));
+                if cost > limit {
+                    self.budget = 0;
+                    return Err(());
                 }
+                self.budget -= cost;
+                *unify_steps += cost;
+                Ok(ty.clone())
             }
-        }
 
-        #[allow(clippy::too_many_arguments)]
-        fn has_closed_eff_memo(
-            ty_vars: &[TyVarState],
-            row_vars: &[RowVarState],
-            ty: &Ty,
-            memo_ty: &mut HashMap<TyVarId, Option<bool>>,
-            memo_row: &mut HashMap<RowVarId, Option<bool>>,
-            budget: &mut usize,
-            unify_steps: &mut usize,
-            depth: usize,
-        ) -> Result<bool, ()> {
-            if depth > crate::compiler::unify::MAX_TY_WALK_DEPTH {
-                return Err(());
-            }
-            tick_open(budget, unify_steps)?;
-            match ty {
-                Ty::Var(start_id) => {
-                    if let Some(entry) = memo_ty.get(start_id) {
-                        return Ok(entry.unwrap_or(false));
+            fn charge_clone_field_row(
+                &mut self,
+                row: &FieldRow,
+                unify_steps: &mut usize,
+            ) -> Result<FieldRow, ()> {
+                let limit = self.budget.min(MAX_UNIFY_STEPS.saturating_sub(*unify_steps));
+                let mut cost = 0usize;
+                let mut cur = row;
+                loop {
+                    cost = cost.saturating_add(1);
+                    if cost > limit {
+                        self.budget = 0;
+                        return Err(());
                     }
-                    memo_ty.insert(*start_id, None);
-                    let res = match ty_vars.get(start_id.0) {
-                        Some(TyVarState::Link(target)) => has_closed_eff_memo(
-                            ty_vars,
-                            row_vars,
-                            target,
-                            memo_ty,
-                            memo_row,
-                            budget,
-                            unify_steps,
-                            depth + 1,
-                        )?,
-                        Some(TyVarState::Unbound {
-                            record: Some(rc), ..
-                        }) => {
-                            let mut found = false;
-                            for v in rc.fields.values() {
-                                if has_closed_eff_memo(
-                                    ty_vars,
-                                    row_vars,
-                                    v,
-                                    memo_ty,
-                                    memo_row,
-                                    budget,
-                                    unify_steps,
-                                    depth + 1,
-                                )? {
-                                    found = true;
-                                    break;
-                                }
+                    match cur {
+                        FieldRow::Empty | FieldRow::Var(_) => break,
+                        FieldRow::Extend { ty, tail, .. } => {
+                            let rem = limit - cost;
+                            let tc =
+                                crate::common::ty_node_count_capped(ty, rem.saturating_add(1));
+                            if tc > rem {
+                                self.budget = 0;
+                                return Err(());
                             }
-                            if !found {
-                                if let Some(ref hom) = rc.homogeneous {
-                                    found = has_closed_eff_memo(
+                            cost += tc;
+                            cur = tail;
+                        }
+                    }
+                }
+                self.budget -= cost;
+                *unify_steps += cost;
+                Ok(row.clone())
+            }
+
+            fn effect_row_is_closed(
+                &mut self,
+                row_vars: &[RowVarState],
+                row: &EffectRow,
+                unify_steps: &mut usize,
+            ) -> Result<bool, ()> {
+                let mut cur = row;
+                loop {
+                    self.tick(unify_steps)?;
+                    match cur {
+                        EffectRow::Empty => return Ok(true),
+                        EffectRow::Extend { tail, .. } => cur = tail,
+                        EffectRow::Var(rv) => match row_vars.get(rv.0) {
+                            Some(RowVarState::LinkEffect(next)) => cur = next,
+                            _ => return Ok(false),
+                        },
+                    }
+                }
+            }
+
+            fn has_closed_eff(
+                &mut self,
+                ty_vars: &[TyVarState],
+                row_vars: &[RowVarState],
+                ty: &Ty,
+                unify_steps: &mut usize,
+                depth: usize,
+            ) -> Result<bool, ()> {
+                if depth > crate::compiler::unify::MAX_TY_WALK_DEPTH {
+                    return Err(());
+                }
+                self.tick(unify_steps)?;
+                match ty {
+                    Ty::Var(start_id) => {
+                        if let Some(entry) = self.has_closed_ty.get(start_id) {
+                            return Ok(entry.unwrap_or(false));
+                        }
+                        self.has_closed_ty.insert(*start_id, None);
+                        let res = match ty_vars.get(start_id.0) {
+                            Some(TyVarState::Link(target)) => {
+                                self.has_closed_eff(ty_vars, row_vars, target, unify_steps, depth + 1)?
+                            }
+                            Some(TyVarState::Unbound {
+                                record: Some(rc), ..
+                            }) => {
+                                let mut found = false;
+                                for v in rc.fields.values() {
+                                    if self.has_closed_eff(
                                         ty_vars,
                                         row_vars,
-                                        hom,
-                                        memo_ty,
-                                        memo_row,
-                                        budget,
+                                        v,
                                         unify_steps,
                                         depth + 1,
-                                    )?;
-                                }
-                            }
-                            found
-                        }
-                        _ => false,
-                    };
-                    memo_ty.insert(*start_id, Some(res));
-                    Ok(res)
-                }
-                Ty::Union(ms) | Ty::Intersection(ms) | Ty::Tuple(ms) | Ty::Named(_, ms) => {
-                    for m in ms {
-                        if has_closed_eff_memo(
-                            ty_vars,
-                            row_vars,
-                            m,
-                            memo_ty,
-                            memo_row,
-                            budget,
-                            unify_steps,
-                            depth + 1,
-                        )? {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
-                }
-                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => has_closed_eff_memo(
-                    ty_vars,
-                    row_vars,
-                    inner,
-                    memo_ty,
-                    memo_row,
-                    budget,
-                    unify_steps,
-                    depth + 1,
-                ),
-                Ty::Map(k, v)
-                | Ty::EffectHandle {
-                    arg: k, ret: v, ..
-                } => Ok(has_closed_eff_memo(
-                    ty_vars,
-                    row_vars,
-                    k,
-                    memo_ty,
-                    memo_row,
-                    budget,
-                    unify_steps,
-                    depth + 1,
-                )? || has_closed_eff_memo(
-                    ty_vars,
-                    row_vars,
-                    v,
-                    memo_ty,
-                    memo_row,
-                    budget,
-                    unify_steps,
-                    depth + 1,
-                )?),
-                Ty::Function { arg, ret, effect } => {
-                    if effect_row_is_closed(row_vars, effect, budget, unify_steps)? {
-                        return Ok(true);
-                    }
-                    Ok(has_closed_eff_memo(
-                        ty_vars,
-                        row_vars,
-                        arg,
-                        memo_ty,
-                        memo_row,
-                        budget,
-                        unify_steps,
-                        depth + 1,
-                    )? || has_closed_eff_memo(
-                        ty_vars,
-                        row_vars,
-                        ret,
-                        memo_ty,
-                        memo_row,
-                        budget,
-                        unify_steps,
-                        depth + 1,
-                    )?)
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut pending_rvs: Vec<RowVarId> = Vec::new();
-                    let mut cur_row = row;
-                    let res = loop {
-                        tick_open(budget, unify_steps)?;
-                        match cur_row {
-                            FieldRow::Empty => break false,
-                            FieldRow::Extend { ty: fty, tail, .. } => {
-                                if has_closed_eff_memo(
-                                    ty_vars,
-                                    row_vars,
-                                    fty,
-                                    memo_ty,
-                                    memo_row,
-                                    budget,
-                                    unify_steps,
-                                    depth + 1,
-                                )? {
-                                    break true;
-                                }
-                                cur_row = tail;
-                            }
-                            FieldRow::Var(rv) => {
-                                if let Some(entry) = memo_row.get(rv) {
-                                    break entry.unwrap_or(false);
-                                }
-                                memo_row.insert(*rv, None);
-                                pending_rvs.push(*rv);
-                                match row_vars.get(rv.0) {
-                                    Some(RowVarState::LinkField(next)) => {
-                                        cur_row = next;
+                                    )? {
+                                        found = true;
+                                        break;
                                     }
-                                    Some(RowVarState::UnboundField {
-                                        homogeneous: Some(hom),
-                                        ..
-                                    }) => {
-                                        break has_closed_eff_memo(
+                                }
+                                if !found {
+                                    if let Some(ref hom) = rc.homogeneous {
+                                        found = self.has_closed_eff(
                                             ty_vars,
                                             row_vars,
                                             hom,
-                                            memo_ty,
-                                            memo_row,
-                                            budget,
                                             unify_steps,
                                             depth + 1,
                                         )?;
                                     }
-                                    _ => break false,
+                                }
+                                found
+                            }
+                            _ => false,
+                        };
+                        self.has_closed_ty.insert(*start_id, Some(res));
+                        Ok(res)
+                    }
+                    Ty::Union(ms) | Ty::Intersection(ms) | Ty::Tuple(ms) | Ty::Named(_, ms) => {
+                        for m in ms {
+                            if self.has_closed_eff(ty_vars, row_vars, m, unify_steps, depth + 1)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                        self.has_closed_eff(ty_vars, row_vars, inner, unify_steps, depth + 1)
+                    }
+                    Ty::Map(k, v) | Ty::EffectHandle { arg: k, ret: v, .. } => Ok(self
+                        .has_closed_eff(ty_vars, row_vars, k, unify_steps, depth + 1)?
+                        || self.has_closed_eff(ty_vars, row_vars, v, unify_steps, depth + 1)?),
+                    Ty::Function { arg, ret, effect } => {
+                        if self.effect_row_is_closed(row_vars, effect, unify_steps)? {
+                            return Ok(true);
+                        }
+                        Ok(
+                            self.has_closed_eff(ty_vars, row_vars, arg, unify_steps, depth + 1)?
+                                || self.has_closed_eff(
+                                    ty_vars,
+                                    row_vars,
+                                    ret,
+                                    unify_steps,
+                                    depth + 1,
+                                )?,
+                        )
+                    }
+                    Ty::Record(row) | Ty::Variant(row) => {
+                        let mut pending_rvs: Vec<RowVarId> = Vec::new();
+                        let mut cur_row = row;
+                        let res = loop {
+                            self.tick(unify_steps)?;
+                            match cur_row {
+                                FieldRow::Empty => break false,
+                                FieldRow::Extend { ty: fty, tail, .. } => {
+                                    if self.has_closed_eff(
+                                        ty_vars,
+                                        row_vars,
+                                        fty,
+                                        unify_steps,
+                                        depth + 1,
+                                    )? {
+                                        break true;
+                                    }
+                                    cur_row = tail;
+                                }
+                                FieldRow::Var(rv) => {
+                                    if let Some(entry) = self.has_closed_row.get(rv) {
+                                        break entry.unwrap_or(false);
+                                    }
+                                    self.has_closed_row.insert(*rv, None);
+                                    pending_rvs.push(*rv);
+                                    match row_vars.get(rv.0) {
+                                        Some(RowVarState::LinkField(next)) => cur_row = next,
+                                        Some(RowVarState::UnboundField {
+                                            homogeneous: Some(hom),
+                                            ..
+                                        }) => {
+                                            break self.has_closed_eff(
+                                                ty_vars,
+                                                row_vars,
+                                                hom,
+                                                unify_steps,
+                                                depth + 1,
+                                            )?;
+                                        }
+                                        _ => break false,
+                                    }
                                 }
                             }
+                        };
+                        for rv in pending_rvs {
+                            self.has_closed_row.insert(rv, Some(res));
                         }
-                    };
-                    for rv in pending_rvs {
-                        memo_row.insert(rv, Some(res));
+                        Ok(res)
                     }
-                    Ok(res)
+                    _ => Ok(false),
                 }
-                _ => Ok(false),
             }
-        }
 
-        #[allow(clippy::too_many_arguments)]
-        fn walk_field_row_open(
-            u: &mut Unifier,
-            row: &FieldRow,
-            depth: usize,
-            has_closed_ty: &mut HashMap<TyVarId, Option<bool>>,
-            has_closed_row: &mut HashMap<RowVarId, Option<bool>>,
-            visiting_vars: &mut HashSet<TyVarId>,
-            unchanged_vars: &mut HashSet<TyVarId>,
-            visiting_rows: &mut HashSet<RowVarId>,
-            unchanged_rows: &mut HashMap<RowVarId, bool>,
-            budget: &mut usize,
-        ) -> Result<(bool, Option<FieldRow>), ()> {
-            if depth > 64 {
-                return Err(());
-            }
-            tick_open(budget, &mut u.limits.unify_steps)?;
-            match row {
-                FieldRow::Empty => Ok((true, None)),
-                FieldRow::Var(rv) => {
-                    if visiting_rows.contains(rv) {
-                        return Ok((false, None));
-                    }
-                    if let Some(&is_closed) = unchanged_rows.get(rv) {
-                        return Ok((is_closed, None));
-                    }
-                    let next_row = match u.arena.row_vars.get(rv.0) {
-                        Some(RowVarState::LinkField(next)) => {
-                            charge_clone_field_row_open(next, budget, &mut u.limits.unify_steps)?
-                        }
-                        _ => {
-                            unchanged_rows.insert(*rv, false);
+            fn walk_field_row(
+                &mut self,
+                u: &mut Unifier,
+                row: &FieldRow,
+                depth: usize,
+            ) -> Result<(bool, Option<FieldRow>), ()> {
+                if depth > 64 {
+                    return Err(());
+                }
+                self.tick(&mut u.limits.unify_steps)?;
+                match row {
+                    FieldRow::Empty => Ok((true, None)),
+                    FieldRow::Var(rv) => {
+                        if self.visiting_rows.contains(rv) {
                             return Ok((false, None));
                         }
-                    };
-                    visiting_rows.insert(*rv);
-                    let res = walk_field_row_open(
-                        u,
-                        &next_row,
-                        depth + 1,
-                        has_closed_ty,
-                        has_closed_row,
-                        visiting_vars,
-                        unchanged_vars,
-                        visiting_rows,
-                        unchanged_rows,
-                        budget,
-                    );
-                    visiting_rows.remove(rv);
-                    let (is_closed, new_next) = res?;
-                    if !is_closed {
-                        unchanged_rows.insert(*rv, false);
-                        return Ok((false, None));
-                    }
-                    // Never memoize reopened rows: each distinct covariant
-                    // occurrence must receive independent fresh effect row vars.
-                    if let Some(opened_next) = new_next {
-                        let fresh_rv = RowVarId(u.arena.row_vars.len());
-                        u.arena.row_vars.push(RowVarState::LinkField(opened_next));
-                        Ok((true, Some(FieldRow::Var(fresh_rv))))
-                    } else {
-                        unchanged_rows.insert(*rv, true);
-                        Ok((true, None))
-                    }
-                }
-                FieldRow::Extend { label, ty, tail } => {
-                    let (is_closed, new_tail) = walk_field_row_open(
-                        u,
-                        tail,
-                        depth + 1,
-                        has_closed_ty,
-                        has_closed_row,
-                        visiting_vars,
-                        unchanged_vars,
-                        visiting_rows,
-                        unchanged_rows,
-                        budget,
-                    )?;
-                    if !is_closed {
-                        return Ok((false, None));
-                    }
-                    let new_ty = walk_open(
-                        u,
-                        ty,
-                        depth + 1,
-                        has_closed_ty,
-                        has_closed_row,
-                        visiting_vars,
-                        unchanged_vars,
-                        visiting_rows,
-                        unchanged_rows,
-                        budget,
-                    )?;
-                    if new_ty.is_none() && new_tail.is_none() {
-                        return Ok((true, None));
-                    }
-                    let out_ty = match new_ty {
-                        Some(t) => t,
-                        None => charge_clone_open(ty, budget, &mut u.limits.unify_steps)?,
-                    };
-                    let out_tail = match new_tail {
-                        Some(t) => t,
-                        None => {
-                            charge_clone_field_row_open(tail, budget, &mut u.limits.unify_steps)?
+                        if let Some(&is_closed) = self.unchanged_rows.get(rv) {
+                            return Ok((is_closed, None));
                         }
-                    };
-                    Ok((
-                        true,
-                        Some(FieldRow::Extend {
-                            label: label.clone(),
-                            ty: Box::new(out_ty),
-                            tail: Box::new(out_tail),
-                        }),
-                    ))
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn walk_open(
-            u: &mut Unifier,
-            ty: &Ty,
-            depth: usize,
-            has_closed_ty: &mut HashMap<TyVarId, Option<bool>>,
-            has_closed_row: &mut HashMap<RowVarId, Option<bool>>,
-            visiting_vars: &mut HashSet<TyVarId>,
-            unchanged_vars: &mut HashSet<TyVarId>,
-            visiting_rows: &mut HashSet<RowVarId>,
-            unchanged_rows: &mut HashMap<RowVarId, bool>,
-            budget: &mut usize,
-        ) -> Result<Option<Ty>, ()> {
-            if depth > 64 {
-                return Err(());
-            }
-            tick_open(budget, &mut u.limits.unify_steps)?;
-            if !has_closed_eff_memo(
-                &u.arena.ty_vars,
-                &u.arena.row_vars,
-                ty,
-                has_closed_ty,
-                has_closed_row,
-                budget,
-                &mut u.limits.unify_steps,
-                0,
-            )? {
-                return Ok(None);
-            }
-            match ty {
-                Ty::Var(id) => {
-                    if visiting_vars.contains(id) || unchanged_vars.contains(id) {
-                        return Ok(None);
-                    }
-                    match u.arena.ty_vars.get(id.0) {
-                        Some(TyVarState::Link(Ty::Var(next))) => {
-                            let next_ty = Ty::Var(*next);
-                            visiting_vars.insert(*id);
-                            let res = walk_open(
-                                u,
-                                &next_ty,
-                                depth + 1,
-                                has_closed_ty,
-                                has_closed_row,
-                                visiting_vars,
-                                unchanged_vars,
-                                visiting_rows,
-                                unchanged_rows,
-                                budget,
-                            );
-                            visiting_vars.remove(id);
-                            let opened = res?;
-                            if opened.is_none() {
-                                unchanged_vars.insert(*id);
+                        let next_row = match u.arena.row_vars.get(rv.0) {
+                            Some(RowVarState::LinkField(next)) => {
+                                self.charge_clone_field_row(next, &mut u.limits.unify_steps)?
                             }
-                            Ok(opened)
+                            _ => {
+                                self.unchanged_rows.insert(*rv, false);
+                                return Ok((false, None));
+                            }
+                        };
+                        self.visiting_rows.insert(*rv);
+                        let res = self.walk_field_row(u, &next_row, depth + 1);
+                        self.visiting_rows.remove(rv);
+                        let (is_closed, new_next) = res?;
+                        if !is_closed {
+                            self.unchanged_rows.insert(*rv, false);
+                            return Ok((false, None));
                         }
-                        Some(TyVarState::Link(target)) => {
-                            let target_cloned =
-                                charge_clone_open(target, budget, &mut u.limits.unify_steps)?;
-                            visiting_vars.insert(*id);
-                            let res = walk_open(
-                                u,
-                                &target_cloned,
-                                depth + 1,
-                                has_closed_ty,
-                                has_closed_row,
-                                visiting_vars,
-                                unchanged_vars,
-                                visiting_rows,
-                                unchanged_rows,
-                                budget,
-                            );
-                            visiting_vars.remove(id);
-                            // Never memoize reopened `Some(wrapped)` across
-                            // distinct covariant slots so each slot gets its
-                            // own independent fresh effect row variable.
-                            if let Some(new_target) = res? {
-                                let wrapped = u.box_mono_ty(new_target);
-                                Ok(Some(wrapped))
-                            } else {
-                                unchanged_vars.insert(*id);
+                        // Never memoize reopened rows: each distinct covariant
+                        // occurrence must receive independent fresh effect row vars.
+                        if let Some(opened_next) = new_next {
+                            let fresh_rv = RowVarId(u.arena.row_vars.len());
+                            u.arena.row_vars.push(RowVarState::LinkField(opened_next));
+                            Ok((true, Some(FieldRow::Var(fresh_rv))))
+                        } else {
+                            self.unchanged_rows.insert(*rv, true);
+                            Ok((true, None))
+                        }
+                    }
+                    FieldRow::Extend { label, ty, tail } => {
+                        let (is_closed, new_tail) = self.walk_field_row(u, tail, depth + 1)?;
+                        if !is_closed {
+                            return Ok((false, None));
+                        }
+                        let new_ty = self.walk_ty(u, ty, depth + 1)?;
+                        if new_ty.is_none() && new_tail.is_none() {
+                            return Ok((true, None));
+                        }
+                        let out_ty = match new_ty {
+                            Some(t) => t,
+                            None => self.charge_clone_ty(ty, &mut u.limits.unify_steps)?,
+                        };
+                        let out_tail = match new_tail {
+                            Some(t) => t,
+                            None => self.charge_clone_field_row(tail, &mut u.limits.unify_steps)?,
+                        };
+                        Ok((
+                            true,
+                            Some(FieldRow::Extend {
+                                label: label.clone(),
+                                ty: Box::new(out_ty),
+                                tail: Box::new(out_tail),
+                            }),
+                        ))
+                    }
+                }
+            }
+
+            fn walk_ty(
+                &mut self,
+                u: &mut Unifier,
+                ty: &Ty,
+                depth: usize,
+            ) -> Result<Option<Ty>, ()> {
+                if depth > 64 {
+                    return Err(());
+                }
+                self.tick(&mut u.limits.unify_steps)?;
+                if !self.has_closed_eff(
+                    &u.arena.ty_vars,
+                    &u.arena.row_vars,
+                    ty,
+                    &mut u.limits.unify_steps,
+                    0,
+                )? {
+                    return Ok(None);
+                }
+                match ty {
+                    Ty::Var(id) => {
+                        if self.visiting_vars.contains(id) || self.unchanged_vars.contains(id) {
+                            return Ok(None);
+                        }
+                        match u.arena.ty_vars.get(id.0) {
+                            Some(TyVarState::Link(Ty::Var(next))) => {
+                                let next_ty = Ty::Var(*next);
+                                self.visiting_vars.insert(*id);
+                                let res = self.walk_ty(u, &next_ty, depth + 1);
+                                self.visiting_vars.remove(id);
+                                let opened = res?;
+                                if opened.is_none() {
+                                    self.unchanged_vars.insert(*id);
+                                }
+                                Ok(opened)
+                            }
+                            Some(TyVarState::Link(target)) => {
+                                let target_cloned =
+                                    self.charge_clone_ty(target, &mut u.limits.unify_steps)?;
+                                self.visiting_vars.insert(*id);
+                                let res = self.walk_ty(u, &target_cloned, depth + 1);
+                                self.visiting_vars.remove(id);
+                                // Never memoize reopened `Some(wrapped)` across
+                                // distinct covariant slots so each slot gets its
+                                // own independent fresh effect row variable.
+                                if let Some(new_target) = res? {
+                                    Ok(Some(u.box_mono_ty(new_target)))
+                                } else {
+                                    self.unchanged_vars.insert(*id);
+                                    Ok(None)
+                                }
+                            }
+                            _ => {
+                                self.unchanged_vars.insert(*id);
                                 Ok(None)
                             }
                         }
-                        _ => {
-                            unchanged_vars.insert(*id);
-                            Ok(None)
-                        }
                     }
-                }
-                Ty::Function { arg, ret, effect } => {
-                    let (tags, tail) = u.flatten_effect_row(effect);
-                    let opened_eff = if tail.is_none() {
-                        let fresh = u.fresh_effect_row_var();
-                        Some(EffectRow::from_tags(tags, Some(fresh)))
-                    } else {
-                        None
-                    };
-                    let opened_ret = walk_open(
-                        u,
-                        ret,
-                        depth + 1,
-                        has_closed_ty,
-                        has_closed_row,
-                        visiting_vars,
-                        unchanged_vars,
-                        visiting_rows,
-                        unchanged_rows,
-                        budget,
-                    )?;
-                    if opened_eff.is_none() && opened_ret.is_none() {
-                        return Ok(None);
-                    }
-                    let out_arg = charge_clone_open(arg, budget, &mut u.limits.unify_steps)?;
-                    let out_ret = match opened_ret {
-                        Some(r) => r,
-                        None => charge_clone_open(ret, budget, &mut u.limits.unify_steps)?,
-                    };
-                    Ok(Some(Ty::Function {
-                        arg: Box::new(out_arg),
-                        ret: Box::new(out_ret),
-                        effect: opened_eff.unwrap_or_else(|| effect.clone()),
-                    }))
-                }
-                Ty::Tuple(xs) => {
-                    let mut results: Vec<Option<Ty>> = Vec::with_capacity(xs.len());
-                    let mut any_changed = false;
-                    for x in xs {
-                        let r = walk_open(
-                            u,
-                            x,
-                            depth + 1,
-                            has_closed_ty,
-                            has_closed_row,
-                            visiting_vars,
-                            unchanged_vars,
-                            visiting_rows,
-                            unchanged_rows,
-                            budget,
-                        )?;
-                        any_changed |= r.is_some();
-                        results.push(r);
-                    }
-                    if !any_changed {
-                        return Ok(None);
-                    }
-                    let mut out = Vec::with_capacity(xs.len());
-                    for (x, r) in xs.iter().zip(results) {
-                        match r {
-                            Some(nx) => out.push(nx),
-                            None => {
-                                out.push(charge_clone_open(x, budget, &mut u.limits.unify_steps)?)
-                            }
-                        }
-                    }
-                    Ok(Some(Ty::Tuple(out)))
-                }
-                Ty::List(e) => Ok(walk_open(
-                    u,
-                    e,
-                    depth + 1,
-                    has_closed_ty,
-                    has_closed_row,
-                    visiting_vars,
-                    unchanged_vars,
-                    visiting_rows,
-                    unchanged_rows,
-                    budget,
-                )?
-                .map(|ne| Ty::List(Box::new(ne)))),
-                Ty::Set(e) => Ok(walk_open(
-                    u,
-                    e,
-                    depth + 1,
-                    has_closed_ty,
-                    has_closed_row,
-                    visiting_vars,
-                    unchanged_vars,
-                    visiting_rows,
-                    unchanged_rows,
-                    budget,
-                )?
-                .map(|ne| Ty::Set(Box::new(ne)))),
-                Ty::Map(k, v) => {
-                    let Some(nv) = walk_open(
-                        u,
-                        v,
-                        depth + 1,
-                        has_closed_ty,
-                        has_closed_row,
-                        visiting_vars,
-                        unchanged_vars,
-                        visiting_rows,
-                        unchanged_rows,
-                        budget,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let nk = charge_clone_open(k, budget, &mut u.limits.unify_steps)?;
-                    Ok(Some(Ty::Map(Box::new(nk), Box::new(nv))))
-                }
-                Ty::Record(r) => {
-                    let (is_closed, new_row) = walk_field_row_open(
-                        u,
-                        r,
-                        depth + 1,
-                        has_closed_ty,
-                        has_closed_row,
-                        visiting_vars,
-                        unchanged_vars,
-                        visiting_rows,
-                        unchanged_rows,
-                        budget,
-                    )?;
-                    if is_closed {
-                        Ok(new_row.map(Ty::Record))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Ty::Named(name, args) => {
-                    let variances = u.adt_param_variances(name)?;
-                    if variances.len() != args.len() {
-                        return Ok(None);
-                    }
-                    let mut results: Vec<Option<Ty>> = Vec::with_capacity(args.len());
-                    let mut any_changed = false;
-                    for (a, var) in args.iter().zip(variances) {
-                        let r = match var {
-                            Variance::Covariant => walk_open(
-                                u,
-                                a,
-                                depth + 1,
-                                has_closed_ty,
-                                has_closed_row,
-                                visiting_vars,
-                                unchanged_vars,
-                                visiting_rows,
-                                unchanged_rows,
-                                budget,
-                            )?,
-                            _ => None,
+                    Ty::Function { arg, ret, effect } => {
+                        let (tags, tail) = u.flatten_effect_row(effect);
+                        let opened_eff = if tail.is_none() {
+                            let fresh = u.fresh_effect_row_var();
+                            Some(EffectRow::from_tags(tags, Some(fresh)))
+                        } else {
+                            None
                         };
-                        any_changed |= r.is_some();
-                        results.push(r);
+                        let opened_ret = self.walk_ty(u, ret, depth + 1)?;
+                        if opened_eff.is_none() && opened_ret.is_none() {
+                            return Ok(None);
+                        }
+                        let out_arg = self.charge_clone_ty(arg, &mut u.limits.unify_steps)?;
+                        let out_ret = match opened_ret {
+                            Some(r) => r,
+                            None => self.charge_clone_ty(ret, &mut u.limits.unify_steps)?,
+                        };
+                        Ok(Some(Ty::Function {
+                            arg: Box::new(out_arg),
+                            ret: Box::new(out_ret),
+                            effect: opened_eff.unwrap_or_else(|| effect.clone()),
+                        }))
                     }
-                    if !any_changed {
-                        return Ok(None);
-                    }
-                    let mut out = Vec::with_capacity(args.len());
-                    for (a, r) in args.iter().zip(results) {
-                        match r {
-                            Some(na) => out.push(na),
-                            None => {
-                                out.push(charge_clone_open(a, budget, &mut u.limits.unify_steps)?)
+                    Ty::Tuple(xs) => {
+                        let mut results: Vec<Option<Ty>> = Vec::with_capacity(xs.len());
+                        let mut any_changed = false;
+                        for x in xs {
+                            let r = self.walk_ty(u, x, depth + 1)?;
+                            any_changed |= r.is_some();
+                            results.push(r);
+                        }
+                        if !any_changed {
+                            return Ok(None);
+                        }
+                        let mut out = Vec::with_capacity(xs.len());
+                        for (x, r) in xs.iter().zip(results) {
+                            match r {
+                                Some(nx) => out.push(nx),
+                                None => out.push(self.charge_clone_ty(x, &mut u.limits.unify_steps)?),
                             }
                         }
+                        Ok(Some(Ty::Tuple(out)))
                     }
-                    Ok(Some(Ty::Named(name.clone(), out)))
+                    Ty::List(e) => Ok(self.walk_ty(u, e, depth + 1)?.map(|ne| Ty::List(Box::new(ne)))),
+                    Ty::Set(e) => Ok(self.walk_ty(u, e, depth + 1)?.map(|ne| Ty::Set(Box::new(ne)))),
+                    Ty::Map(k, v) => {
+                        let Some(nv) = self.walk_ty(u, v, depth + 1)? else {
+                            return Ok(None);
+                        };
+                        let nk = self.charge_clone_ty(k, &mut u.limits.unify_steps)?;
+                        Ok(Some(Ty::Map(Box::new(nk), Box::new(nv))))
+                    }
+                    Ty::Record(r) => {
+                        let (is_closed, new_row) = self.walk_field_row(u, r, depth + 1)?;
+                        Ok(if is_closed { new_row.map(Ty::Record) } else { None })
+                    }
+                    Ty::Named(name, args) => {
+                        let variances = u.adt_param_variances(name)?;
+                        if variances.len() != args.len() {
+                            return Ok(None);
+                        }
+                        let mut results: Vec<Option<Ty>> = Vec::with_capacity(args.len());
+                        let mut any_changed = false;
+                        for (a, var) in args.iter().zip(variances) {
+                            let r = match var {
+                                Variance::Covariant => self.walk_ty(u, a, depth + 1)?,
+                                _ => None,
+                            };
+                            any_changed |= r.is_some();
+                            results.push(r);
+                        }
+                        if !any_changed {
+                            return Ok(None);
+                        }
+                        let mut out = Vec::with_capacity(args.len());
+                        for (a, r) in args.iter().zip(results) {
+                            match r {
+                                Some(na) => out.push(na),
+                                None => out.push(self.charge_clone_ty(a, &mut u.limits.unify_steps)?),
+                            }
+                        }
+                        Ok(Some(Ty::Named(name.clone(), out)))
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
             }
         }
 
-        let mut has_closed_ty: HashMap<TyVarId, Option<bool>> = HashMap::new();
-        let mut has_closed_row: HashMap<RowVarId, Option<bool>> = HashMap::new();
-        let mut budget = 20_000usize;
-        match has_closed_eff_memo(
+        let mut ctx = OpenEffectsCtx::new();
+        match ctx.has_closed_eff(
             &self.arena.ty_vars,
             &self.arena.row_vars,
             &ty,
-            &mut has_closed_ty,
-            &mut has_closed_row,
-            &mut budget,
             &mut self.limits.unify_steps,
             0,
         ) {
             Ok(true) => {}
             Ok(false) | Err(()) => return ty,
         }
-        let mut visiting_vars: HashSet<TyVarId> = HashSet::new();
-        let mut unchanged_vars: HashSet<TyVarId> = HashSet::new();
-        let mut visiting_rows: HashSet<RowVarId> = HashSet::new();
-        let mut unchanged_rows: HashMap<RowVarId, bool> = HashMap::new();
-        match walk_open(
-            self,
-            &ty,
-            0,
-            &mut has_closed_ty,
-            &mut has_closed_row,
-            &mut visiting_vars,
-            &mut unchanged_vars,
-            &mut visiting_rows,
-            &mut unchanged_rows,
-            &mut budget,
-        ) {
+        match ctx.walk_ty(self, &ty, 0) {
             Ok(Some(opened)) => opened,
             Ok(None) | Err(()) => ty,
         }
@@ -1542,220 +1229,45 @@ impl Unifier {
     }
 
     pub(super) fn ty_contains_named_or_var(&self, ty: &Ty) -> bool {
-        fn walk(
-            u: &Unifier,
-            ty: &Ty,
-            depth: usize,
-            visited: &mut HashSet<crate::common::TyVarId>,
-            visited_row: &mut HashSet<crate::common::RowVarId>,
-        ) -> bool {
-            if depth > 16 {
-                return true;
-            }
-            match ty {
-                Ty::Var(start_id) => {
-                    let mut cur_id = *start_id;
-                    loop {
-                        if !visited.insert(cur_id) {
-                            return false;
-                        }
-                        match u.arena.ty_vars.get(cur_id.0) {
-                            Some(crate::compiler::unify::TyVarState::Link(Ty::Var(next_id))) => {
-                                cur_id = *next_id;
-                            }
-                            Some(crate::compiler::unify::TyVarState::Link(target)) => {
-                                return walk(u, target, depth + 1, visited, visited_row);
-                            }
-                            _ => return true,
-                        }
-                    }
-                }
-                Ty::Named(_, _) | Ty::Skolem(_, _) => true,
-                Ty::Union(ms) | Ty::Intersection(ms) | Ty::Tuple(ms) => {
-                    ms.iter().any(|m| walk(u, m, depth + 1, visited, visited_row))
-                }
-                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
-                    walk(u, inner, depth + 1, visited, visited_row)
-                }
-                Ty::Map(k, v) => {
-                    walk(u, k, depth + 1, visited, visited_row)
-                        || walk(u, v, depth + 1, visited, visited_row)
-                }
-                Ty::Function { arg, ret, effect } => {
-                    if walk(u, arg, depth + 1, visited, visited_row)
-                        || walk(u, ret, depth + 1, visited, visited_row)
-                    {
-                        return true;
-                    }
-                    let mut cur_eff = effect;
-                    loop {
-                        match cur_eff {
-                            EffectRow::Empty => return false,
-                            EffectRow::Extend { tail, .. } => cur_eff = tail,
-                            EffectRow::Var(rv) => {
-                                if !visited_row.insert(*rv) {
-                                    return false;
-                                }
-                                match u.arena.row_vars.get(rv.0) {
-                                    Some(RowVarState::LinkEffect(next)) => cur_eff = next,
-                                    _ => return true,
-                                }
-                            }
-                        }
-                    }
-                }
-                Ty::EffectHandle { arg, ret, .. } => {
-                    walk(u, arg, depth + 1, visited, visited_row)
-                        || walk(u, ret, depth + 1, visited, visited_row)
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut cur_row = row;
-                    loop {
-                        match cur_row {
-                            FieldRow::Empty => return false,
-                            FieldRow::Extend { ty: ft, tail, .. } => {
-                                if walk(u, ft, depth + 1, visited, visited_row) {
-                                    return true;
-                                }
-                                cur_row = tail;
-                            }
-                            FieldRow::Var(rv) => {
-                                if !visited_row.insert(*rv) {
-                                    return false;
-                                }
-                                match u.arena.row_vars.get(rv.0) {
-                                    Some(RowVarState::LinkField(next)) => {
-                                        cur_row = next;
-                                    }
-                                    _ => return true,
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => false,
-            }
-        }
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        walk(self, ty, 0, &mut visited, &mut visited_row)
+        let opts = crate::compiler::unify::walk::TyDagWalkOpts::default_depth()
+            .with_max_depth(Some(16))
+            .with_record_constraints(false)
+            .with_effect_rows(true)
+            .with_homogeneous_rows(false);
+        self.ty_dag_any(ty, opts, true, |ev| {
+            matches!(
+                ev,
+                crate::compiler::unify::walk::TyDagEvent::UnboundTyVar(_, _)
+                    | crate::compiler::unify::walk::TyDagEvent::Ty(
+                        Ty::Named(_, _) | Ty::Skolem(_, _)
+                    )
+                    | crate::compiler::unify::walk::TyDagEvent::EffectRowTail(_, _)
+                    | crate::compiler::unify::walk::TyDagEvent::FieldRowTail(_, _)
+            )
+        })
     }
 
     /// Charges `ctx.budget` once per AST node in `ty` before cloning a
     /// substituted `Ty` during read-only representation walks, failing closed
     /// (`false`) immediately if `ctx.budget` is exhausted.
     pub(in crate::compiler::unify) fn charge_ty_rep_nodes(ty: &Ty, ctx: &mut RepWalkCtx) -> bool {
-        let mut stack: Vec<&Ty> = vec![ty];
-        while let Some(cur) = stack.pop() {
-            if !ctx.tick() {
-                return false;
-            }
-            match cur {
-                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
-                    stack.push(inner);
-                }
-                Ty::Map(k, v) => {
-                    stack.push(k);
-                    stack.push(v);
-                }
-                Ty::Function { arg, ret, effect } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                    let mut er = effect;
-                    while let EffectRow::Extend { tail, .. } = er {
-                        if !ctx.tick() {
-                            return false;
-                        }
-                        er = tail;
-                    }
-                }
-                Ty::EffectHandle { arg, ret, .. } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) | Ty::Named(_, xs) => {
-                    if xs.len() > ctx.budget {
-                        ctx.budget = 0;
-                        return false;
-                    }
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut r = row;
-                    while let FieldRow::Extend { ty: fty, tail, .. } = r {
-                        if !ctx.tick() {
-                            return false;
-                        }
-                        stack.push(fty);
-                        r = tail;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
+        let cost = crate::common::ty_node_count_capped(ty, ctx.budget.saturating_add(1));
+        crate::compiler::unify::cost::debit_budget(&mut ctx.budget, cost).is_ok()
     }
 
-    /// Charges `ctx.budget` once per AST node in `pe` before cloning a
-    /// substituted `PortableTypeExpr` during read-only representation walks,
-    /// failing closed (`false`) immediately if `ctx.budget` is exhausted.
+    /// Charges `ctx.budget` for string-weighted AST nodes in `pe` before
+    /// cloning a substituted `PortableTypeExpr` during read-only
+    /// representation walks, failing closed (`false`) if `ctx.budget` is
+    /// exhausted.
     pub(super) fn charge_portable_rep_nodes(
         pe: &crate::compiler::interface::PortableTypeExpr,
         ctx: &mut RepWalkCtx,
     ) -> bool {
-        use crate::compiler::interface::PortableTypeExpr;
-        let mut stack: Vec<&PortableTypeExpr> = vec![pe];
-        while let Some(cur) = stack.pop() {
-            if !ctx.tick() {
-                return false;
-            }
-            match cur {
-                PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                    stack.push(inner);
-                }
-                PortableTypeExpr::Tuple(xs)
-                | PortableTypeExpr::Union(xs)
-                | PortableTypeExpr::Intersection(xs)
-                | PortableTypeExpr::Named(_, xs) => {
-                    if xs.len() > ctx.budget {
-                        ctx.budget = 0;
-                        return false;
-                    }
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                PortableTypeExpr::Record { fields, .. } => {
-                    if fields.len() > ctx.budget {
-                        ctx.budget = 0;
-                        return false;
-                    }
-                    for (_, fty) in fields {
-                        stack.push(fty);
-                    }
-                }
-                PortableTypeExpr::Function { arg, ret, .. } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                }
-                PortableTypeExpr::Constrained { has_fields, ty, .. } => {
-                    for hf in has_fields {
-                        if hf.fields.len() > ctx.budget {
-                            ctx.budget = 0;
-                            return false;
-                        }
-                        for (_, fty) in &hf.fields {
-                            stack.push(fty);
-                        }
-                    }
-                    stack.push(ty);
-                }
-                _ => {}
-            }
-        }
-        true
+        let cost = crate::compiler::unify::cost::portable_type_expr_cost_capped(
+            pe,
+            ctx.budget.saturating_add(1),
+        );
+        crate::compiler::unify::cost::debit_budget(&mut ctx.budget, cost).is_ok()
     }
 
     /// Converts a slice of `Ty` arguments into `Vec<PortableRepArg>` after

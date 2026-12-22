@@ -60,14 +60,14 @@ both = (true and not false, false or true, true != false)
         ])
     );
 
-    // Unbound `True` and `False` emit explicit migration hints in expressions, patterns, and types.
+    // Unbound `True` and `False` fail cleanly as unknown constructors or unknown types.
     for (src, needle) in [
-        ("x = True\nx", "did you mean `true`"),
-        ("x = False\nx", "did you mean `false`"),
-        ("match true do | True -> 1 | _ -> 0 end", "did you mean `true`"),
-        ("match false do | False -> 1 | _ -> 0 end", "did you mean `false`"),
-        ("x :: True\nx = true", "did you mean `true`"),
-        ("x :: False\nx = false", "did you mean `false`"),
+        ("x = True\nx", "Unknown constructor `True`"),
+        ("x = False\nx", "Unknown constructor `False`"),
+        ("match true do | True -> 1 | _ -> 0 end", "Unknown constructor `True`"),
+        ("match false do | False -> 1 | _ -> 0 end", "Unknown constructor `False`"),
+        ("x :: True\nx = true", "Unknown type `True`"),
+        ("x :: False\nx = false", "Unknown type `False`"),
     ] {
         let err = typecheck_with_prelude(Source::source(src))
             .expect_err(&format!("expected unbound uppercase bool error for:\n{}", src));
@@ -151,14 +151,14 @@ m4 = grammar-parse Ini-Line "list" "1,2,3,"
 
 #[test]
 fn wave1_backticks_removed_and_hygienic_std_os_cmd_macros() {
-    // Backtick literals must be rejected cleanly with migration guidance.
+    // Backtick literals must be rejected cleanly at lex time.
     for src in ["`echo hi`", "`ls -la /tmp`", "x = `uname -a`"] {
         let err = typecheck_with_prelude(Source::source(src))
             .expect_err(&format!("backtick syntax must fail: {}", src));
         let rendered = err.to_string();
         assert!(
-            rendered.contains("std.os.cmd") && rendered.contains("exec-proc"),
-            "expected migration hint for backticks, got:\n{}",
+            rendered.contains("not recognized in this context"),
+            "expected lex rejection for backticks, got:\n{}",
             rendered
         );
     }

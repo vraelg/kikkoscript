@@ -10,6 +10,34 @@ use crate::{
 
 use super::{RowVarState, TyVarState, TypeDef, Unifier, MAX_TY_WALK_DEPTH, MAX_UNIFY_STEPS};
 
+#[derive(Clone, Copy)]
+enum OccursTarget {
+    Ty(TyVarId),
+    Row(RowVarId),
+}
+
+struct OccursCtx<'a> {
+    target: OccursTarget,
+    target_level: usize,
+    visited_ty: HashSet<TyVarId>,
+    skolem_visited: HashSet<TyVarId>,
+    visited_row: HashSet<RowVarId>,
+    span: &'a Span,
+}
+
+impl<'a> OccursCtx<'a> {
+    fn new(target: OccursTarget, target_level: usize, span: &'a Span) -> Self {
+        Self {
+            target,
+            target_level,
+            visited_ty: HashSet::new(),
+            skolem_visited: HashSet::new(),
+            visited_row: HashSet::new(),
+            span,
+        }
+    }
+}
+
 impl Unifier {
     // -------------------------------------------------------------------------
     // Unification (Values, Constrained Kinds, Rémy Field Rows, Effect Rows)
@@ -987,163 +1015,63 @@ impl Unifier {
         steps: &mut usize,
         span: &Span,
     ) -> Result<(), Syntax> {
+        let initial: Vec<super::walk::TyDagWork<'a>> =
+            stack.drain(..).map(super::walk::TyDagWork::Ty).collect();
         let mut visited_row: HashSet<RowVarId> = HashSet::new();
-        while let Some(cur) = stack.pop() {
-            *steps = steps.saturating_add(1);
-            if *steps > MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
+        let opts = super::walk::TyDagWalkOpts::step_bounded(MAX_UNIFY_STEPS)
+            .with_effect_rows(!skolem_effect_levels.is_empty());
+        if let Some(err) = super::walk::visit_ty_dag_raw(
+            arena,
+            initial,
+            opts,
+            visited,
+            &mut visited_row,
+            steps,
+            || {
+                core::ops::ControlFlow::Break(Syntax::error(
                     "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
                     span,
-                ));
-            }
-            match cur {
-                Ty::Skolem(sk_id, sk_name) => {
-                    if let Some(&sk_level) = skolem_levels.get(sk_id) {
-                        if max_level < sk_level {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
-                                    sk_name
-                                ),
-                                span,
-                            ));
-                        }
-                    }
+                ))
+            },
+            |ev| match ev {
+                super::walk::TyDagEvent::Ty(Ty::Skolem(sk_id, sk_name))
+                    if skolem_levels.get(sk_id).is_some_and(|&l| max_level < l) =>
+                {
+                    core::ops::ControlFlow::Break(Syntax::error(
+                        &format!(
+                            "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
+                            sk_name
+                        ),
+                        span,
+                    ))
                 }
-                Ty::Var(vid) => {
-                    if !visited.insert(*vid) {
-                        continue;
-                    }
-                    match arena.ty_vars.get(vid.0) {
-                        Some(TyVarState::Link(target)) => {
-                            stack.push(target);
-                        }
-                        Some(TyVarState::Unbound {
-                            record: Some(rc), ..
-                        }) => {
-                            stack.extend(rc.fields.values());
-                            if let Some(ref h) = rc.homogeneous {
-                                stack.push(h);
-                            }
-                        }
-                        _ => {}
-                    }
+                super::walk::TyDagEvent::EffectTag(tag)
+                    if skolem_effect_levels
+                        .get(&tag.id)
+                        .is_some_and(|&l| max_level < l) =>
+                {
+                    core::ops::ControlFlow::Break(Syntax::error(
+                        &format!(
+                            "Rigid polymorphic effect variable `{}` cannot escape its lexical scope",
+                            tag.name
+                        ),
+                        span,
+                    ))
                 }
-                Ty::List(e) | Ty::Set(e) | Ty::Neg(e) => stack.push(e),
-                Ty::Map(k, v) => {
-                    stack.push(k);
-                    stack.push(v);
-                }
-                Ty::Tuple(xs)
-                | Ty::Named(_, xs)
-                | Ty::Union(xs)
-                | Ty::Intersection(xs) => stack.extend(xs.iter()),
-                Ty::EffectHandle { arg, ret, .. } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                }
-                Ty::Function { arg, ret, effect } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                    if !skolem_effect_levels.is_empty() {
-                        let mut cur_eff = effect;
-                        loop {
-                            match cur_eff {
-                                EffectRow::Empty => break,
-                                EffectRow::Extend { tag, tail } => {
-                                    if let Some(&sk_level) = skolem_effect_levels.get(&tag.id) {
-                                        if max_level < sk_level {
-                                            return Err(Syntax::error(
-                                                &format!(
-                                                    "Rigid polymorphic effect variable `{}` cannot escape its lexical scope",
-                                                    tag.name
-                                                ),
-                                                span,
-                                            ));
-                                        }
-                                    }
-                                    *steps = steps.saturating_add(1);
-                                    if *steps > MAX_UNIFY_STEPS {
-                                        return Err(Syntax::error(
-                                            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                            span,
-                                        ));
-                                    }
-                                    cur_eff = tail;
-                                }
-                                EffectRow::Var(rv) => {
-                                    if !visited_row.insert(*rv) {
-                                        break;
-                                    }
-                                    *steps = steps.saturating_add(1);
-                                    if *steps > MAX_UNIFY_STEPS {
-                                        return Err(Syntax::error(
-                                            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                            span,
-                                        ));
-                                    }
-                                    match arena.row_vars.get(rv.0) {
-                                        Some(RowVarState::LinkEffect(next)) => {
-                                            cur_eff = next;
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut cur_row = row;
-                    loop {
-                        match cur_row {
-                            FieldRow::Empty => break,
-                            FieldRow::Extend { ty: fty, tail, .. } => {
-                                stack.push(fty);
-                                cur_row = tail;
-                            }
-                            FieldRow::Var(rv) => {
-                                if !visited_row.insert(*rv) {
-                                    break;
-                                }
-                                *steps = steps.saturating_add(1);
-                                if *steps > MAX_UNIFY_STEPS {
-                                    return Err(Syntax::error(
-                                        "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                        span,
-                                    ));
-                                }
-                                match arena.row_vars.get(rv.0) {
-                                    Some(RowVarState::LinkField(next)) => {
-                                        cur_row = next;
-                                    }
-                                    Some(RowVarState::SkolemField { name, level }) => {
-                                        if max_level < *level {
-                                            return Err(Syntax::error(
-                                                &format!(
-                                                    "Rigid polymorphic record row `{}` cannot escape its lexical scope",
-                                                    name
-                                                ),
-                                                span,
-                                            ));
-                                        }
-                                        break;
-                                    }
-                                    Some(RowVarState::UnboundField {
-                                        homogeneous: Some(hom),
-                                        ..
-                                    }) => {
-                                        stack.push(hom);
-                                        break;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+                super::walk::TyDagEvent::FieldRowTail(
+                    _,
+                    Some(RowVarState::SkolemField { name, level }),
+                ) if max_level < *level => core::ops::ControlFlow::Break(Syntax::error(
+                    &format!(
+                        "Rigid polymorphic record row `{}` cannot escape its lexical scope",
+                        name
+                    ),
+                    span,
+                )),
+                _ => core::ops::ControlFlow::Continue(()),
+            },
+        ) {
+            return Err(err);
         }
         Ok(())
     }
@@ -1795,473 +1723,8 @@ impl Unifier {
         ty: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let mut visited: HashMap<TyVarId, usize> = HashMap::new();
-        let mut skolem_visited: HashSet<TyVarId> = HashSet::new();
-        let mut visited_row: HashSet<RowVarId> = HashSet::new();
-        self.occurs_and_adjust_ty_inner(
-            target_var,
-            target_level,
-            ty,
-            &mut visited,
-            &mut skolem_visited,
-            &mut visited_row,
-            span,
-            0,
-        )
-    }
-
-    #[inline]
-    pub(in crate::compiler::unify) fn charge_ty_str_unify_steps(
-        &mut self,
-        s: &str,
-        span: &Span,
-    ) -> Result<(), Syntax> {
-        let extra = Self::ty_str_cost(s).saturating_sub(1);
-        if extra > 0 {
-            self.limits.unify_steps = self.limits.unify_steps.saturating_add(extra);
-            if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                return Err(Syntax::error(
-                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                    span,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn occurs_and_adjust_ty_inner(
-        &mut self,
-        target_var: TyVarId,
-        target_level: usize,
-        ty: &Ty,
-        visited: &mut HashMap<TyVarId, usize>,
-        skolem_visited: &mut HashSet<TyVarId>,
-        visited_row: &mut HashSet<RowVarId>,
-        span: &Span,
-        depth: usize,
-    ) -> Result<(), Syntax> {
-        if depth > MAX_TY_WALK_DEPTH {
-            return Err(Syntax::error(
-                "Type inference exceeded maximum nesting depth during unification",
-                span,
-            ));
-        }
-        self.limits.unify_steps += 1;
-        if self.limits.unify_steps > MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                span,
-            ));
-        }
-        match ty {
-            Ty::Unit
-            | Ty::Int
-            | Ty::Float
-            | Ty::Rat
-            | Ty::Bool
-            | Ty::String
-            | Ty::Keyword
-            | Ty::Bytes
-            | Ty::FloatArray
-            | Ty::Regex => Ok(()),
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                let mut first = true;
-                loop {
-                    if cur_id == target_var {
-                        return Err(Syntax::error(
-                            "Infinite type detected during unification (occurs check failed)",
-                            span,
-                        ));
-                    }
-                    if visited
-                        .get(&cur_id)
-                        .is_some_and(|&prev_level| prev_level <= target_level)
-                    {
-                        return Ok(());
-                    }
-                    visited.insert(cur_id, target_level);
-                    if !first {
-                        self.limits.unify_steps += 1;
-                        if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                            return Err(Syntax::error(
-                                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                span,
-                            ));
-                        }
-                    }
-                    first = false;
-                    match self.arena.ty_vars.get(cur_id.0).cloned() {
-                        Some(TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = next_id;
-                        }
-                        Some(TyVarState::Link(target)) => {
-                            return self.occurs_and_adjust_ty_inner(
-                                target_var,
-                                target_level,
-                                &target,
-                                visited,
-                                skolem_visited,
-                                visited_row,
-                                span,
-                                depth + 1,
-                            );
-                        }
-                        Some(TyVarState::Unbound { .. }) => {
-                            return self.check_record_skolems_and_lower_inner(
-                                cur_id,
-                                target_level,
-                                skolem_visited,
-                                span,
-                            );
-                        }
-                        None => return Ok(()),
-                    }
-                }
-            }
-            Ty::Tuple(elems) => {
-                for e in elems {
-                    self.occurs_and_adjust_ty_inner(
-                        target_var,
-                        target_level,
-                        e,
-                        visited,
-                        skolem_visited,
-                        visited_row,
-                        span,
-                        depth + 1,
-                    )?;
-                }
-                Ok(())
-            }
-            Ty::List(elem) | Ty::Set(elem) => self.occurs_and_adjust_ty_inner(
-                target_var,
-                target_level,
-                elem,
-                visited,
-                skolem_visited,
-                visited_row,
-                span,
-                depth + 1,
-            ),
-            Ty::Map(k, v) => {
-                self.occurs_and_adjust_ty_inner(
-                    target_var,
-                    target_level,
-                    k,
-                    visited,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                self.occurs_and_adjust_ty_inner(
-                    target_var,
-                    target_level,
-                    v,
-                    visited,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )
-            }
-            Ty::Function { arg, ret, effect } => {
-                self.occurs_and_adjust_ty_inner(
-                    target_var,
-                    target_level,
-                    arg,
-                    visited,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                self.occurs_and_adjust_ty_inner(
-                    target_var,
-                    target_level,
-                    ret,
-                    visited,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                let mut tail_to_lower: Option<RowVarId> = None;
-                let mut cur_eff = effect;
-                loop {
-                    match cur_eff {
-                        EffectRow::Empty => break,
-                        EffectRow::Extend { tag, tail } => {
-                            let tag_cost = Self::ty_str_cost(&tag.name);
-                            self.limits.unify_steps =
-                                self.limits.unify_steps.saturating_add(tag_cost);
-                            if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                                return Err(Syntax::error(
-                                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                    span,
-                                ));
-                            }
-                            if let Some(&sk_level) = self.effects.skolem_effect_levels.get(&tag.id)
-                            {
-                                if target_level < sk_level {
-                                    return Err(Syntax::error(
-                                        &format!(
-                                            "Rigid polymorphic effect variable `{}` cannot escape its lexical scope",
-                                            tag.name
-                                        ),
-                                        span,
-                                    ));
-                                }
-                            }
-                            cur_eff = tail;
-                        }
-                        EffectRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                break;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(RowVarState::LinkEffect(next)) => cur_eff = next,
-                                Some(RowVarState::UnboundEffect { .. }) => {
-                                    tail_to_lower = Some(*rv);
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                if let Some(rv) = tail_to_lower {
-                    self.lower_row_var_level(rv, target_level);
-                }
-                Ok(())
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                let mut next_rv: Option<RowVarId> = None;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => break,
-                        FieldRow::Extend {
-                            label,
-                            ty: fty,
-                            tail,
-                        } => {
-                            self.charge_ty_str_unify_steps(label, span)?;
-                            self.occurs_and_adjust_ty_inner(
-                                target_var,
-                                target_level,
-                                fty,
-                                visited,
-                                skolem_visited,
-                                visited_row,
-                                span,
-                                depth + 1,
-                            )?;
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            next_rv = Some(*rv);
-                            break;
-                        }
-                    }
-                }
-                while let Some(rv) = next_rv.take() {
-                    if !visited_row.insert(rv) {
-                        break;
-                    }
-                    enum RowStep {
-                        Done,
-                        LowerAndHom(Option<Ty>),
-                        Linked {
-                            fields: Vec<Ty>,
-                            tail: Option<RowVarId>,
-                        },
-                    }
-                    let step = match self.arena.row_vars.get(rv.0) {
-                        Some(RowVarState::LinkField(linked)) => {
-                            let mut fields = Vec::new();
-                            let mut c = linked;
-                            let mut tail = None;
-                            loop {
-                                match c {
-                                    FieldRow::Empty => break,
-                                    FieldRow::Var(nrv) => {
-                                        tail = Some(*nrv);
-                                        break;
-                                    }
-                                    FieldRow::Extend {
-                                        label,
-                                        ty: fty,
-                                        tail: t,
-                                    } => {
-                                        self.limits.unify_steps = self
-                                            .limits
-                                            .unify_steps
-                                            .saturating_add(Self::ty_str_cost(label));
-                                        if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                                            return Err(Syntax::error(
-                                                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                                span,
-                                            ));
-                                        }
-                                        fields.push((**fty).clone());
-                                        c = t;
-                                    }
-                                }
-                            }
-                            RowStep::Linked { fields, tail }
-                        }
-                        Some(RowVarState::UnboundField { homogeneous, .. }) => {
-                            RowStep::LowerAndHom(homogeneous.clone())
-                        }
-                        Some(RowVarState::SkolemField { name, level }) => {
-                            if target_level < *level {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Rigid polymorphic record row `{}` cannot escape its lexical scope",
-                                        name
-                                    ),
-                                    span,
-                                ));
-                            }
-                            let extra = Self::ty_str_cost(name).saturating_sub(1);
-                            if extra > 0 {
-                                self.limits.unify_steps =
-                                    self.limits.unify_steps.saturating_add(extra);
-                                if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                                    return Err(Syntax::error(
-                                        "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                        span,
-                                    ));
-                                }
-                            }
-                            RowStep::Done
-                        }
-                        _ => RowStep::Done,
-                    };
-                    match step {
-                        RowStep::Done => {}
-                        RowStep::LowerAndHom(hom) => {
-                            self.lower_row_var_level(rv, target_level);
-                            if let Some(elem_ty) = hom {
-                                self.occurs_and_adjust_ty_inner(
-                                    target_var,
-                                    target_level,
-                                    &elem_ty,
-                                    visited,
-                                    skolem_visited,
-                                    visited_row,
-                                    span,
-                                    depth + 1,
-                                )?;
-                            }
-                        }
-                        RowStep::Linked { fields, tail } => {
-                            for fty in fields {
-                                self.occurs_and_adjust_ty_inner(
-                                    target_var,
-                                    target_level,
-                                    &fty,
-                                    visited,
-                                    skolem_visited,
-                                    visited_row,
-                                    span,
-                                    depth + 1,
-                                )?;
-                            }
-                            next_rv = tail;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Ty::Named(name, args) => {
-                self.charge_ty_str_unify_steps(name, span)?;
-                for a in args {
-                    self.occurs_and_adjust_ty_inner(
-                        target_var,
-                        target_level,
-                        a,
-                        visited,
-                        skolem_visited,
-                        visited_row,
-                        span,
-                        depth + 1,
-                    )?;
-                }
-                Ok(())
-            }
-            Ty::EffectHandle { tag, arg, ret } => {
-                self.charge_ty_str_unify_steps(&tag.name, span)?;
-                self.occurs_and_adjust_ty_inner(
-                    target_var,
-                    target_level,
-                    arg,
-                    visited,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                self.occurs_and_adjust_ty_inner(
-                    target_var,
-                    target_level,
-                    ret,
-                    visited,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )
-            }
-            Ty::Skolem(sk_id, sk_name) => {
-                self.charge_ty_str_unify_steps(sk_name, span)?;
-                if let Some(&sk_level) = self.effects.skolem_levels.get(sk_id) {
-                    if target_level < sk_level {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
-                                sk_name
-                            ),
-                            span,
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            Ty::Singleton(
-                crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
-            ) => self.charge_ty_str_unify_steps(s, span),
-            Ty::Never | Ty::Singleton(_) => Ok(()),
-            Ty::Neg(inner) => self.occurs_and_adjust_ty_inner(
-                target_var,
-                target_level,
-                inner,
-                visited,
-                skolem_visited,
-                visited_row,
-                span,
-                depth + 1,
-            ),
-            Ty::Union(members) | Ty::Intersection(members) => {
-                for m in members {
-                    self.occurs_and_adjust_ty_inner(
-                        target_var,
-                        target_level,
-                        m,
-                        visited,
-                        skolem_visited,
-                        visited_row,
-                        span,
-                        depth + 1,
-                    )?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        let mut ctx = OccursCtx::new(OccursTarget::Ty(target_var), target_level, span);
+        self.occurs_ty_inner(ty, &mut ctx, 0)
     }
 
     pub(super) fn occurs_row_in_ty(
@@ -2271,50 +1734,29 @@ impl Unifier {
         ty: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        let mut visited_ty = HashSet::new();
-        let mut skolem_visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.occurs_row_in_ty_inner(
-            target_row,
-            target_level,
-            ty,
-            &mut visited_ty,
-            &mut skolem_visited,
-            &mut visited_row,
-            span,
-            0,
-        )
+        let mut ctx = OccursCtx::new(OccursTarget::Row(target_row), target_level, span);
+        self.occurs_ty_inner(ty, &mut ctx, 0)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn occurs_row_in_ty_inner(
+    fn occurs_ty_inner(
         &mut self,
-        target_row: RowVarId,
-        target_level: usize,
         ty: &Ty,
-        visited_ty: &mut HashSet<TyVarId>,
-        skolem_visited: &mut HashSet<TyVarId>,
-        visited_row: &mut HashSet<RowVarId>,
-        span: &Span,
+        ctx: &mut OccursCtx<'_>,
         depth: usize,
     ) -> Result<(), Syntax> {
+        const COMPLEXITY_MSG: &str =
+            "Type inference exceeded unification complexity limit (type is too large or deeply nested)";
         if depth > MAX_TY_WALK_DEPTH {
             return Err(Syntax::error(
                 "Type inference exceeded maximum nesting depth during unification",
-                span,
+                ctx.span,
             ));
         }
-        self.limits.unify_steps += 1;
-        if self.limits.unify_steps > MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                span,
-            ));
-        }
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, 1, COMPLEXITY_MSG, ctx.span)?;
         match ty {
             Ty::Singleton(
                 crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
-            ) => self.charge_ty_str_unify_steps(s, span),
+            ) => self.charge_ty_str_unify_steps(s, ctx.span),
             Ty::Unit
             | Ty::Int
             | Ty::Float
@@ -2328,95 +1770,63 @@ impl Unifier {
             | Ty::Never
             | Ty::Singleton(_) => Ok(()),
             Ty::Skolem(sk_id, sk_name) => {
-                self.charge_ty_str_unify_steps(sk_name, span)?;
+                self.charge_ty_str_unify_steps(sk_name, ctx.span)?;
                 if let Some(&sk_level) = self.effects.skolem_levels.get(sk_id) {
-                    if target_level < sk_level {
+                    if ctx.target_level < sk_level {
                         return Err(Syntax::error(
                             &format!(
                                 "Rigid polymorphic type variable `{}` cannot escape its lexical handler scope",
                                 sk_name
                             ),
-                            span,
+                            ctx.span,
                         ));
                     }
                 }
                 Ok(())
             }
-            Ty::Neg(inner) => self.occurs_row_in_ty_inner(
-                target_row,
-                target_level,
-                inner,
-                visited_ty,
-                skolem_visited,
-                visited_row,
-                span,
-                depth + 1,
-            ),
             Ty::Var(start_id) => {
                 let mut cur_id = *start_id;
                 let mut first = true;
                 loop {
-                    if !visited_ty.insert(cur_id) {
+                    if matches!(ctx.target, OccursTarget::Ty(tv) if cur_id == tv) {
+                        return Err(Syntax::error(
+                            "Infinite type detected during unification (occurs check failed)",
+                            ctx.span,
+                        ));
+                    }
+                    if !ctx.visited_ty.insert(cur_id) {
                         return Ok(());
                     }
                     if !first {
-                        self.limits.unify_steps += 1;
-                        if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                            return Err(Syntax::error(
-                                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                span,
-                            ));
-                        }
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            1,
+                            COMPLEXITY_MSG,
+                            ctx.span,
+                        )?;
                     }
                     first = false;
                     match self.arena.ty_vars.get(cur_id.0).cloned() {
-                        Some(TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = next_id;
-                        }
+                        Some(TyVarState::Link(Ty::Var(next_id))) => cur_id = next_id,
                         Some(TyVarState::Link(target)) => {
-                            return self.occurs_row_in_ty_inner(
-                                target_row,
-                                target_level,
-                                &target,
-                                visited_ty,
-                                skolem_visited,
-                                visited_row,
-                                span,
-                                depth + 1,
-                            );
+                            return self.occurs_ty_inner(&target, ctx, depth + 1);
                         }
                         Some(TyVarState::Unbound { record, .. }) => {
                             self.check_record_skolems_and_lower_inner(
                                 cur_id,
-                                target_level,
-                                skolem_visited,
-                                span,
+                                ctx.target_level,
+                                &mut ctx.skolem_visited,
+                                ctx.span,
                             )?;
-                            if let Some(rc) = record {
-                                for (k, fty) in &rc.fields {
-                                    self.charge_ty_str_unify_steps(k, span)?;
-                                    self.occurs_row_in_ty_inner(
-                                        target_row,
-                                        target_level,
-                                        fty,
-                                        visited_ty,
-                                        skolem_visited,
-                                        visited_row,
-                                        span,
-                                        depth + 1,
-                                    )?;
-                                }
-                                if let Some(ref hom) = rc.homogeneous {
-                                    self.occurs_row_in_ty_inner(
-                                        target_row,
-                                        target_level,
-                                        hom,
-                                        visited_ty,
-                                        skolem_visited,
-                                        visited_row,
-                                        span,
-                                        depth + 1,
-                                    )?;
+                            if matches!(ctx.target, OccursTarget::Row(_)) {
+                                if let Some(rc) = record {
+                                    for (k, fty) in &rc.fields {
+                                        self.charge_ty_str_unify_steps(k, ctx.span)?;
+                                        self.occurs_ty_inner(fty, ctx, depth + 1)?;
+                                    }
+                                    if let Some(ref hom) = rc.homogeneous {
+                                        self.occurs_ty_inner(hom, ctx, depth + 1)?;
+                                    }
                                 }
                             }
                             return Ok(());
@@ -2425,111 +1835,68 @@ impl Unifier {
                     }
                 }
             }
-            Ty::Tuple(elems) => {
+            Ty::Tuple(elems) | Ty::Union(elems) | Ty::Intersection(elems) => {
                 for e in elems {
-                    self.occurs_row_in_ty_inner(
-                        target_row,
-                        target_level,
-                        e,
-                        visited_ty,
-                        skolem_visited,
-                        visited_row,
-                        span,
-                        depth + 1,
-                    )?;
+                    self.occurs_ty_inner(e, ctx, depth + 1)?;
                 }
                 Ok(())
             }
-            Ty::List(elem) | Ty::Set(elem) => self.occurs_row_in_ty_inner(
-                target_row,
-                target_level,
-                elem,
-                visited_ty,
-                skolem_visited,
-                visited_row,
-                span,
-                depth + 1,
-            ),
+            Ty::List(elem) | Ty::Set(elem) | Ty::Neg(elem) => {
+                self.occurs_ty_inner(elem, ctx, depth + 1)
+            }
             Ty::Map(k, v) => {
-                self.occurs_row_in_ty_inner(
-                    target_row,
-                    target_level,
-                    k,
-                    visited_ty,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                self.occurs_row_in_ty_inner(
-                    target_row,
-                    target_level,
-                    v,
-                    visited_ty,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )
+                self.occurs_ty_inner(k, ctx, depth + 1)?;
+                self.occurs_ty_inner(v, ctx, depth + 1)
+            }
+            Ty::Named(name, args) => {
+                self.charge_ty_str_unify_steps(name, ctx.span)?;
+                for a in args {
+                    self.occurs_ty_inner(a, ctx, depth + 1)?;
+                }
+                Ok(())
+            }
+            Ty::EffectHandle { tag, arg, ret } => {
+                self.charge_ty_str_unify_steps(&tag.name, ctx.span)?;
+                self.occurs_ty_inner(arg, ctx, depth + 1)?;
+                self.occurs_ty_inner(ret, ctx, depth + 1)
             }
             Ty::Function { arg, ret, effect } => {
-                self.occurs_row_in_ty_inner(
-                    target_row,
-                    target_level,
-                    arg,
-                    visited_ty,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                self.occurs_row_in_ty_inner(
-                    target_row,
-                    target_level,
-                    ret,
-                    visited_ty,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
+                self.occurs_ty_inner(arg, ctx, depth + 1)?;
+                self.occurs_ty_inner(ret, ctx, depth + 1)?;
                 let mut tail_to_lower: Option<RowVarId> = None;
                 let mut cur_eff = effect;
                 loop {
                     match cur_eff {
                         EffectRow::Empty => break,
                         EffectRow::Extend { tag, tail } => {
-                            let tag_cost = Self::ty_str_cost(&tag.name);
-                            self.limits.unify_steps =
-                                self.limits.unify_steps.saturating_add(tag_cost);
-                            if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                                return Err(Syntax::error(
-                                    "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                    span,
-                                ));
-                            }
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                Self::ty_str_cost(&tag.name),
+                                COMPLEXITY_MSG,
+                                ctx.span,
+                            )?;
                             if let Some(&sk_level) = self.effects.skolem_effect_levels.get(&tag.id)
                             {
-                                if target_level < sk_level {
+                                if ctx.target_level < sk_level {
                                     return Err(Syntax::error(
                                         &format!(
                                             "Rigid polymorphic effect variable `{}` cannot escape its lexical scope",
                                             tag.name
                                         ),
-                                        span,
+                                        ctx.span,
                                     ));
                                 }
                             }
                             cur_eff = tail;
                         }
                         EffectRow::Var(rv) => {
-                            if *rv == target_row {
+                            if matches!(ctx.target, OccursTarget::Row(tr) if *rv == tr) {
                                 return Err(Syntax::error(
                                     "Infinite effect row cycle detected during unification",
-                                    span,
+                                    ctx.span,
                                 ));
                             }
-                            if !visited_row.insert(*rv) {
+                            if !ctx.visited_row.insert(*rv) {
                                 break;
                             }
                             match self.arena.row_vars.get(rv.0) {
@@ -2544,7 +1911,7 @@ impl Unifier {
                     }
                 }
                 if let Some(rv) = tail_to_lower {
-                    self.lower_row_var_level(rv, target_level);
+                    self.lower_row_var_level(rv, ctx.target_level);
                 }
                 Ok(())
             }
@@ -2559,17 +1926,8 @@ impl Unifier {
                             ty: fty,
                             tail,
                         } => {
-                            self.charge_ty_str_unify_steps(label, span)?;
-                            self.occurs_row_in_ty_inner(
-                                target_row,
-                                target_level,
-                                fty,
-                                visited_ty,
-                                skolem_visited,
-                                visited_row,
-                                span,
-                                depth + 1,
-                            )?;
+                            self.charge_ty_str_unify_steps(label, ctx.span)?;
+                            self.occurs_ty_inner(fty, ctx, depth + 1)?;
                             cur_row = tail;
                         }
                         FieldRow::Var(rv) => {
@@ -2579,13 +1937,13 @@ impl Unifier {
                     }
                 }
                 while let Some(rv) = next_rv.take() {
-                    if rv == target_row {
+                    if matches!(ctx.target, OccursTarget::Row(tr) if rv == tr) {
                         return Err(Syntax::error(
                             "Infinite row type cycle detected during unification",
-                            span,
+                            ctx.span,
                         ));
                     }
-                    if !visited_row.insert(rv) {
+                    if !ctx.visited_row.insert(rv) {
                         break;
                     }
                     enum RowStep {
@@ -2613,16 +1971,12 @@ impl Unifier {
                                         ty: fty,
                                         tail: t,
                                     } => {
-                                        self.limits.unify_steps = self
-                                            .limits
-                                            .unify_steps
-                                            .saturating_add(Self::ty_str_cost(label));
-                                        if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                                            return Err(Syntax::error(
-                                                "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                                span,
-                                            ));
-                                        }
+                                        super::cost::charge_unify_steps(
+                                            &mut self.limits.unify_steps,
+                                            Self::ty_str_cost(label),
+                                            COMPLEXITY_MSG,
+                                            ctx.span,
+                                        )?;
                                         fields.push((**fty).clone());
                                         c = t;
                                     }
@@ -2634,25 +1988,23 @@ impl Unifier {
                             RowStep::LowerAndHom(homogeneous.clone())
                         }
                         Some(RowVarState::SkolemField { name, level }) => {
-                            if target_level < *level {
+                            if ctx.target_level < *level {
                                 return Err(Syntax::error(
                                     &format!(
                                         "Rigid polymorphic record row `{}` cannot escape its lexical scope",
                                         name
                                     ),
-                                    span,
+                                    ctx.span,
                                 ));
                             }
                             let extra = Self::ty_str_cost(name).saturating_sub(1);
                             if extra > 0 {
-                                self.limits.unify_steps =
-                                    self.limits.unify_steps.saturating_add(extra);
-                                if self.limits.unify_steps > MAX_UNIFY_STEPS {
-                                    return Err(Syntax::error(
-                                        "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
-                                        span,
-                                    ));
-                                }
+                                super::cost::charge_unify_steps(
+                                    &mut self.limits.unify_steps,
+                                    extra,
+                                    COMPLEXITY_MSG,
+                                    ctx.span,
+                                )?;
                             }
                             RowStep::Done
                         }
@@ -2661,90 +2013,18 @@ impl Unifier {
                     match step {
                         RowStep::Done => {}
                         RowStep::LowerAndHom(hom) => {
-                            self.lower_row_var_level(rv, target_level);
+                            self.lower_row_var_level(rv, ctx.target_level);
                             if let Some(elem_ty) = hom {
-                                self.occurs_row_in_ty_inner(
-                                    target_row,
-                                    target_level,
-                                    &elem_ty,
-                                    visited_ty,
-                                    skolem_visited,
-                                    visited_row,
-                                    span,
-                                    depth + 1,
-                                )?;
+                                self.occurs_ty_inner(&elem_ty, ctx, depth + 1)?;
                             }
                         }
                         RowStep::Linked { fields, tail } => {
                             for fty in fields {
-                                self.occurs_row_in_ty_inner(
-                                    target_row,
-                                    target_level,
-                                    &fty,
-                                    visited_ty,
-                                    skolem_visited,
-                                    visited_row,
-                                    span,
-                                    depth + 1,
-                                )?;
+                                self.occurs_ty_inner(&fty, ctx, depth + 1)?;
                             }
                             next_rv = tail;
                         }
                     }
-                }
-                Ok(())
-            }
-            Ty::Named(name, args) => {
-                self.charge_ty_str_unify_steps(name, span)?;
-                for a in args {
-                    self.occurs_row_in_ty_inner(
-                        target_row,
-                        target_level,
-                        a,
-                        visited_ty,
-                        skolem_visited,
-                        visited_row,
-                        span,
-                        depth + 1,
-                    )?;
-                }
-                Ok(())
-            }
-            Ty::EffectHandle { tag, arg, ret } => {
-                self.charge_ty_str_unify_steps(&tag.name, span)?;
-                self.occurs_row_in_ty_inner(
-                    target_row,
-                    target_level,
-                    arg,
-                    visited_ty,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )?;
-                self.occurs_row_in_ty_inner(
-                    target_row,
-                    target_level,
-                    ret,
-                    visited_ty,
-                    skolem_visited,
-                    visited_row,
-                    span,
-                    depth + 1,
-                )
-            }
-            Ty::Union(members) | Ty::Intersection(members) => {
-                for m in members {
-                    self.occurs_row_in_ty_inner(
-                        target_row,
-                        target_level,
-                        m,
-                        visited_ty,
-                        skolem_visited,
-                        visited_row,
-                        span,
-                        depth + 1,
-                    )?;
                 }
                 Ok(())
             }

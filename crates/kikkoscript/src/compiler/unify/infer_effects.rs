@@ -887,16 +887,6 @@ impl Unifier {
                         self.bind_pattern(inner, &payload_ty, out, allow_open_label)
                     }
                 } else {
-                    if tag == "True" || tag == "False" {
-                        let lower = if tag == "True" { "true" } else { "false" };
-                        return Err(Syntax::error(
-                            &format!(
-                                "Unknown constructor `{}` in pattern: boolean literals are lowercase in KikkoScript (did you mean `{}`?)",
-                                tag, lower
-                            ),
-                            span,
-                        ));
-                    }
                     Err(Syntax::error(
                         &format!(
                             "Unknown constructor `{}` in pattern: declare it with `type Name = | {} ...`",

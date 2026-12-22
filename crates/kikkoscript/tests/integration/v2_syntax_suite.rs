@@ -453,16 +453,14 @@ div-vals = (a / b, 10/2, (a + b) / 6)
 
 #[test]
 fn v2_shell_free_backticks_zero_sh_and_injection_immunity() {
-    // 0. Legacy backtick command syntax is removed and rejected at lex time with
-    //    a clear migration diagnostic pointing to `std.os.cmd` / `std.os.exec-proc`.
+    // 0. Backtick command syntax is rejected at lex time as an unrecognized character.
     for legacy in ["`echo hi`", "`rg --fixed-strings ${evil} ${file}`"] {
         let err = compile_with_prelude_checked(Source::source(legacy))
             .expect_err("backtick command syntax must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("Backtick command syntax was removed")
-                && msg.contains("std.os.cmd"),
-            "expected backtick migration diagnostic for `{}`, got:\n{}",
+            msg.contains("not recognized in this context"),
+            "expected lex rejection for `{}`, got:\n{}",
             legacy,
             msg
         );

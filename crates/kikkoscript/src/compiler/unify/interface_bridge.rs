@@ -14,7 +14,7 @@ use crate::{
         interface::{
             ModuleId, ModuleInterface, PortableAdtDef, PortableEffectExport, PortableImplDef,
             PortableModuleShape, PortableRecordDef, PortableTraitDef, PortableTraitExports,
-            PortableTypeDef, PortableTypeExpr,
+            PortableTypeDef,
         },
         syntax::Syntax,
     },
@@ -1073,464 +1073,6 @@ impl Unifier {
         Ok(iface)
     }
 
-    pub(super) fn str_export_cost(s: &str) -> usize {
-        1usize.saturating_add(s.len() / 64)
-    }
-
-    /// Computes string-weighted export cost of a resolved [`Ty`] iteratively up
-    /// to `cap`, charging every node plus every embedded string (`SingletonTy`,
-    /// `Named`, `Skolem`, `EffectTag.name`, and `FieldRow::Extend` labels).
-    pub(super) fn ty_export_cost_capped(ty: &Ty, cap: usize) -> usize {
-        if cap == 0 {
-            return 0;
-        }
-        let mut cost = 0usize;
-        let mut stack: Vec<&Ty> = vec![ty];
-        while let Some(cur) = stack.pop() {
-            cost = cost.saturating_add(1);
-            if cost >= cap {
-                return cap;
-            }
-            match cur {
-                Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
-                    stack.push(inner);
-                }
-                Ty::Map(k, v) => {
-                    stack.push(k);
-                    stack.push(v);
-                }
-                Ty::EffectHandle { tag, arg, ret } => {
-                    cost = cost.saturating_add(Self::str_export_cost(&tag.name));
-                    if cost >= cap {
-                        return cap;
-                    }
-                    stack.push(arg);
-                    stack.push(ret);
-                }
-                Ty::Function { arg, ret, effect } => {
-                    stack.push(arg);
-                    stack.push(ret);
-                    let mut er = effect;
-                    while let crate::common::EffectRow::Extend { tag, tail } = er {
-                        cost = cost.saturating_add(Self::str_export_cost(&tag.name));
-                        if cost >= cap {
-                            return cap;
-                        }
-                        er = tail;
-                    }
-                }
-                Ty::Tuple(xs) | Ty::Union(xs) | Ty::Intersection(xs) => {
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                Ty::Named(name, xs) => {
-                    cost = cost.saturating_add(Self::str_export_cost(name));
-                    if cost >= cap {
-                        return cap;
-                    }
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                Ty::Record(row) | Ty::Variant(row) => {
-                    let mut r = row;
-                    while let FieldRow::Extend {
-                        label,
-                        ty: fty,
-                        tail,
-                    } = r
-                    {
-                        cost = cost.saturating_add(Self::str_export_cost(label));
-                        if cost >= cap {
-                            return cap;
-                        }
-                        stack.push(fty);
-                        r = tail;
-                    }
-                }
-                Ty::Singleton(
-                    crate::common::SingletonTy::String(s) | crate::common::SingletonTy::Keyword(s),
-                ) => {
-                    cost = cost.saturating_add(Self::str_export_cost(s));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-                Ty::Skolem(_, name) => {
-                    cost = cost.saturating_add(Self::str_export_cost(name));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-                _ => {}
-            }
-        }
-        cost.min(cap)
-    }
-
-    pub(super) fn debit_export_budget(
-        budget: &mut usize,
-        cost: usize,
-        span: &Span,
-    ) -> Result<(), Syntax> {
-        if cost > *budget {
-            *budget = 0;
-            return Err(Syntax::error(
-                "Module interface export exceeded complexity limit (possible exponential nested module re-export DAG)",
-                span,
-            ));
-        }
-        *budget -= cost;
-        Ok(())
-    }
-
-    fn portable_type_expr_cost(te: &PortableTypeExpr, cap: usize) -> usize {
-        if cap == 0 {
-            return 0;
-        }
-        let mut cost = 0usize;
-        let mut stack: Vec<&PortableTypeExpr> = vec![te];
-        while let Some(cur) = stack.pop() {
-            cost = cost.saturating_add(1);
-            if cost >= cap {
-                return cap;
-            }
-            match cur {
-                PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                    stack.push(inner);
-                }
-                PortableTypeExpr::Tuple(xs)
-                | PortableTypeExpr::Union(xs)
-                | PortableTypeExpr::Intersection(xs) => {
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                PortableTypeExpr::Named(name, xs) => {
-                    cost = cost.saturating_add(Self::str_export_cost(name));
-                    if cost >= cap {
-                        return cap;
-                    }
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                PortableTypeExpr::Record { fields, .. } => {
-                    for (k, fte) in fields {
-                        cost = cost.saturating_add(Self::str_export_cost(k));
-                        if cost >= cap {
-                            return cap;
-                        }
-                        stack.push(fte);
-                    }
-                }
-                PortableTypeExpr::Function { arg, ret, effects } => {
-                    if let Some(eff) = effects {
-                        for tag in &eff.tags {
-                            cost = cost.saturating_add(Self::str_export_cost(tag));
-                            if cost >= cap {
-                                return cap;
-                            }
-                        }
-                        if let Some(ref resolved) = eff.resolved_tags {
-                            for tag in resolved {
-                                cost = cost.saturating_add(Self::str_export_cost(&tag.name));
-                                if cost >= cap {
-                                    return cap;
-                                }
-                            }
-                        }
-                    }
-                    stack.push(arg);
-                    stack.push(ret);
-                }
-                PortableTypeExpr::Constrained {
-                    constraints,
-                    has_fields,
-                    ty,
-                } => {
-                    for c in constraints {
-                        cost = cost
-                            .saturating_add(1)
-                            .saturating_add(Self::str_export_cost(&c.trait_name))
-                            .saturating_add(c.type_vars.len());
-                        if let Some(ref eff) = c.effect {
-                            for tag in &eff.tags {
-                                cost = cost.saturating_add(Self::str_export_cost(tag));
-                                if cost >= cap {
-                                    return cap;
-                                }
-                            }
-                            if let Some(ref resolved) = eff.resolved_tags {
-                                for tag in resolved {
-                                    cost = cost.saturating_add(Self::str_export_cost(&tag.name));
-                                    if cost >= cap {
-                                        return cap;
-                                    }
-                                }
-                            }
-                        }
-                        if cost >= cap {
-                            return cap;
-                        }
-                    }
-                    for hf in has_fields {
-                        cost = cost.saturating_add(1);
-                        if cost >= cap {
-                            return cap;
-                        }
-                        for (k, fte) in &hf.fields {
-                            cost = cost.saturating_add(Self::str_export_cost(k));
-                            if cost >= cap {
-                                return cap;
-                            }
-                            stack.push(fte);
-                        }
-                    }
-                    stack.push(ty);
-                }
-                PortableTypeExpr::LitString(s) | PortableTypeExpr::LitKeyword(s) => {
-                    cost = cost.saturating_add(Self::str_export_cost(s));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-                PortableTypeExpr::Unit
-                | PortableTypeExpr::Int
-                | PortableTypeExpr::Float
-                | PortableTypeExpr::Bool
-                | PortableTypeExpr::String
-                | PortableTypeExpr::Wildcard
-                | PortableTypeExpr::Var(_)
-                | PortableTypeExpr::Never
-                | PortableTypeExpr::LitBool(_)
-                | PortableTypeExpr::LitInt(_) => {}
-            }
-        }
-        cost
-    }
-
-    fn type_def_export_cost(
-        tdef: &TypeDef,
-        ctors: &[(String, String)],
-        cap: usize,
-    ) -> usize {
-        let mut cost = 1usize;
-        for (c_name, adt_name) in ctors {
-            cost = cost
-                .saturating_add(Self::str_export_cost(c_name))
-                .saturating_add(Self::str_export_cost(adt_name));
-            if cost >= cap {
-                return cap;
-            }
-        }
-        match tdef {
-            TypeDef::Adt(adt) => {
-                cost = cost
-                    .saturating_add(Self::str_export_cost(&adt.name))
-                    .saturating_add(Self::str_export_cost(&adt.qualified_name));
-                if cost >= cap {
-                    return cap;
-                }
-                for cname in &adt.ctor_order {
-                    cost = cost.saturating_add(Self::str_export_cost(cname));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-                for (cname, payload) in &adt.constructors {
-                    cost = cost.saturating_add(Self::str_export_cost(cname));
-                    if cost >= cap {
-                        return cap;
-                    }
-                    if let Some(p) = payload {
-                        let rem = cap.saturating_sub(cost);
-                        cost = cost.saturating_add(Self::portable_type_expr_cost(p, rem));
-                        if cost >= cap {
-                            return cap;
-                        }
-                    }
-                }
-            }
-            TypeDef::Record(rec) => {
-                cost = cost
-                    .saturating_add(Self::str_export_cost(&rec.name))
-                    .saturating_add(Self::str_export_cost(&rec.qualified_name));
-                if let Some((_, ref cf)) = rec.contract {
-                    cost = cost.saturating_add(Self::str_export_cost(cf));
-                }
-                if cost >= cap {
-                    return cap;
-                }
-                for (fname, fte) in &rec.fields {
-                    cost = cost.saturating_add(Self::str_export_cost(fname));
-                    if cost >= cap {
-                        return cap;
-                    }
-                    let rem = cap.saturating_sub(cost);
-                    cost = cost.saturating_add(Self::portable_type_expr_cost(fte, rem));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-            }
-            TypeDef::Alias {
-                name,
-                qualified_name,
-                target,
-                ..
-            } => {
-                cost = cost
-                    .saturating_add(Self::str_export_cost(name))
-                    .saturating_add(Self::str_export_cost(qualified_name));
-                if cost >= cap {
-                    return cap;
-                }
-                let rem = cap.saturating_sub(cost);
-                cost = cost.saturating_add(Self::portable_type_expr_cost(target, rem));
-            }
-            TypeDef::Contract {
-                name,
-                qualified_name,
-                base,
-                check_field_name,
-                ..
-            } => {
-                cost = cost
-                    .saturating_add(Self::str_export_cost(name))
-                    .saturating_add(Self::str_export_cost(qualified_name))
-                    .saturating_add(Self::str_export_cost(check_field_name));
-                if cost >= cap {
-                    return cap;
-                }
-                let rem = cap.saturating_sub(cost);
-                cost = cost.saturating_add(Self::portable_type_expr_cost(base, rem));
-            }
-        }
-        cost.min(cap)
-    }
-
-    fn trait_def_export_cost(tdef: &TraitDef, cap: usize) -> usize {
-        let mut cost = 1usize.saturating_add(Self::str_export_cost(&tdef.name));
-        if cost >= cap {
-            return cap;
-        }
-        for (mname, sig) in &tdef.methods {
-            cost = cost.saturating_add(Self::str_export_cost(mname));
-            if cost >= cap {
-                return cap;
-            }
-            let rem = cap.saturating_sub(cost);
-            cost = cost.saturating_add(Self::portable_type_expr_cost(sig, rem));
-            if cost >= cap {
-                return cap;
-            }
-        }
-        cost.min(cap)
-    }
-
-    fn impl_def_export_cost(imp: &ImplDef, cap: usize) -> usize {
-        let mut cost = 1usize
-            .saturating_add(Self::str_export_cost(&imp.trait_name))
-            .saturating_add(Self::str_export_cost(&imp.dict_field_name));
-        for tag in &imp.effect_tags {
-            cost = cost.saturating_add(Self::str_export_cost(&tag.name));
-            if cost >= cap {
-                return cap;
-            }
-        }
-        if cost >= cap {
-            return cap;
-        }
-        for (c_trait, c_vars, c_eff) in &imp.constraints {
-            cost = cost
-                .saturating_add(1)
-                .saturating_add(Self::str_export_cost(c_trait))
-                .saturating_add(c_vars.len());
-            if let super::ConstraintEffect::Concrete(tags) = c_eff {
-                for tag in tags {
-                    cost = cost.saturating_add(Self::str_export_cost(&tag.name));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-            }
-            if cost >= cap {
-                return cap;
-            }
-        }
-        let rem = cap.saturating_sub(cost);
-        cost = cost.saturating_add(Self::ty_export_cost_capped(&imp.target_template, rem));
-        cost.min(cap)
-    }
-
-    fn scheme_export_cost(sch: &Scheme, cap: usize) -> usize {
-        let mut cost = 1usize
-            .saturating_add(sch.ty_vars.len())
-            .saturating_add(sch.row_vars.len())
-            .saturating_add(sch.escape_sink_ty_vars.len())
-            .saturating_add(sch.escape_sink_row_vars.len());
-        if cost >= cap {
-            return cap;
-        }
-        for bound in &sch.trait_bounds {
-            cost = cost
-                .saturating_add(1)
-                .saturating_add(Self::str_export_cost(&bound.trait_name))
-                .saturating_add(bound.ty_vars.len());
-            if cost >= cap {
-                return cap;
-            }
-        }
-        for (_, lacks) in &sch.lacks_rows {
-            cost = cost.saturating_add(1);
-            for field in lacks {
-                cost = cost.saturating_add(Self::str_export_cost(field));
-                if cost >= cap {
-                    return cap;
-                }
-            }
-        }
-        let rem = cap.saturating_sub(cost);
-        cost = cost.saturating_add(Self::ty_export_cost_capped(&sch.ty, rem));
-        if cost >= cap {
-            return cap;
-        }
-        for (_, rc) in &sch.record_constraints {
-            cost = cost.saturating_add(1);
-            if cost >= cap {
-                return cap;
-            }
-            for (k, fty) in &rc.fields {
-                cost = cost.saturating_add(Self::str_export_cost(k));
-                if cost >= cap {
-                    return cap;
-                }
-                let rem = cap.saturating_sub(cost);
-                cost = cost.saturating_add(Self::ty_export_cost_capped(fty, rem));
-                if cost >= cap {
-                    return cap;
-                }
-            }
-            if let Some(ref hom) = rc.homogeneous {
-                let rem = cap.saturating_sub(cost);
-                cost = cost.saturating_add(Self::ty_export_cost_capped(hom, rem));
-                if cost >= cap {
-                    return cap;
-                }
-            }
-        }
-        for (_, hty) in &sch.homogeneous_rows {
-            let rem = cap.saturating_sub(cost);
-            cost = cost.saturating_add(Self::ty_export_cost_capped(hty, rem));
-            if cost >= cap {
-                return cap;
-            }
-        }
-        cost.min(cap)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn extract_exports_recursive(
         &self,
@@ -1556,11 +1098,11 @@ impl Unifier {
                 span,
             ));
         }
-        Self::debit_export_budget(budget, Self::str_export_cost(&canonical_name), span)?;
+        Self::debit_export_budget(budget, Self::ty_str_cost(&canonical_name), span)?;
         let mut value_schemes = BTreeMap::new();
         let mut effect_exports = BTreeMap::new();
         for (name, sch) in &exports.schemes {
-            Self::debit_export_budget(budget, Self::str_export_cost(name), span)?;
+            Self::debit_export_budget(budget, Self::ty_str_cost(name), span)?;
             let resolved = self.resolve_scheme_for_export(sch, budget, span)?;
             self.collect_scheme_free_constraints(
                 &resolved,
@@ -1577,10 +1119,10 @@ impl Unifier {
             )?;
             if let Ty::EffectHandle { tag, .. } = self.prune_ty(&resolved.ty) {
                 let eff_cost =
-                    Self::scheme_export_cost(&resolved, (*budget).saturating_add(1)).max(1);
+                    super::cost::scheme_cost_capped(&resolved, (*budget).saturating_add(1)).max(1);
                 Self::debit_export_budget(
                     budget,
-                    eff_cost.saturating_add(Self::str_export_cost(name)),
+                    eff_cost.saturating_add(Self::ty_str_cost(name)),
                     span,
                 )?;
                 let is_poly = self.effects.poly_effect_schemes.contains_key(&tag);
@@ -1599,37 +1141,37 @@ impl Unifier {
 
         let mut trait_exports = PortableTraitExports::default();
         for (tname, tdef) in &exports.traits.traits {
-            let cost = Self::trait_def_export_cost(tdef, (*budget).saturating_add(1))
-                .saturating_add(Self::str_export_cost(tname));
+            let cost = super::cost::trait_def_cost_capped(tdef, (*budget).saturating_add(1))
+                .saturating_add(Self::ty_str_cost(tname));
             Self::debit_export_budget(budget, cost, span)?;
             trait_exports
                 .traits
                 .insert(tname.clone(), tdef.to_portable());
         }
         for (mname, pair) in &exports.traits.method_to_trait {
-            let cost = Self::str_export_cost(mname)
-                .saturating_add(Self::str_export_cost(&pair.0))
-                .saturating_add(Self::str_export_cost(&pair.1));
+            let cost = Self::ty_str_cost(mname)
+                .saturating_add(Self::ty_str_cost(&pair.0))
+                .saturating_add(Self::ty_str_cost(&pair.1));
             Self::debit_export_budget(budget, cost, span)?;
             trait_exports
                 .method_to_trait
                 .insert(mname.clone(), pair.clone());
         }
         for imp in &exports.traits.impls {
-            let cost = Self::impl_def_export_cost(imp, (*budget).saturating_add(1));
+            let cost = super::cost::impl_def_cost_capped(imp, (*budget).saturating_add(1));
             Self::debit_export_budget(budget, cost, span)?;
             trait_exports.impls.push(imp.to_portable(id));
         }
         for (cname, cinfo) in &exports.traits.contracts {
-            let cost = Self::str_export_cost(cname).saturating_add(Self::str_export_cost(&cinfo.0));
+            let cost = Self::ty_str_cost(cname).saturating_add(Self::ty_str_cost(&cinfo.0));
             Self::debit_export_budget(budget, cost, span)?;
             trait_exports.contracts.insert(cname.clone(), cinfo.clone());
         }
         let mut type_exports = BTreeMap::new();
         for (tname, (tdef, ctors)) in &exports.traits.types {
             let single_cost =
-                Self::type_def_export_cost(tdef, ctors, (*budget).saturating_add(1))
-                    .saturating_add(Self::str_export_cost(tname));
+                super::cost::type_def_cost_capped(tdef, ctors, (*budget).saturating_add(1))
+                    .saturating_add(Self::ty_str_cost(tname));
             Self::debit_export_budget(budget, single_cost.saturating_mul(2), span)?;
             let portable = tdef.to_portable();
             trait_exports
@@ -1651,9 +1193,9 @@ impl Unifier {
                     Self::debit_export_budget(budget, 1, span)?;
                     continue;
                 }
-                let cost = Self::type_def_export_cost(cdef_ref, &[], (*budget).saturating_add(1))
-                    .saturating_add(Self::str_export_cost(qname))
-                    .saturating_add(Self::str_export_cost(field_name));
+                let cost = super::cost::type_def_cost_capped(cdef_ref, &[], (*budget).saturating_add(1))
+                    .saturating_add(Self::ty_str_cost(qname))
+                    .saturating_add(Self::ty_str_cost(field_name));
                 Self::debit_export_budget(budget, cost, span)?;
                 let mut portable = cdef_ref.to_portable();
                 match &mut portable {
@@ -1676,10 +1218,10 @@ impl Unifier {
         }
         let mut effect_aliases_cost = 0usize;
         for (aname, tags) in &exports.traits.effect_aliases {
-            effect_aliases_cost = effect_aliases_cost.saturating_add(Self::str_export_cost(aname));
+            effect_aliases_cost = effect_aliases_cost.saturating_add(Self::ty_str_cost(aname));
             for tag in tags {
                 effect_aliases_cost =
-                    effect_aliases_cost.saturating_add(Self::str_export_cost(&tag.name));
+                    effect_aliases_cost.saturating_add(Self::ty_str_cost(&tag.name));
                 if effect_aliases_cost > *budget {
                     break;
                 }
@@ -1698,7 +1240,7 @@ impl Unifier {
 
         let mut nested = BTreeMap::new();
         for (sub_name, sub_exports) in &exports.nested {
-            let name_cost = Self::str_export_cost(sub_name).saturating_add(
+            let name_cost = Self::ty_str_cost(sub_name).saturating_add(
                 1usize.saturating_add(
                     canonical_name
                         .len()
@@ -2129,7 +1671,7 @@ impl Unifier {
         // only when recursing into nested field types.
         let mut cur = row;
         while let FieldRow::Extend { label, ty, tail } = cur {
-            Self::debit_export_budget(budget, Self::str_export_cost(label), span)?;
+            Self::debit_export_budget(budget, Self::ty_str_cost(label), span)?;
             self.collect_free_vars_in_ty(
                 ty,
                 bound_ty,
@@ -2187,7 +1729,7 @@ impl Unifier {
                     if !lacks.is_empty() && !free_lacks_rows.contains_key(rv) {
                         let mut lacks_cost = 1usize;
                         for f in lacks {
-                            lacks_cost = lacks_cost.saturating_add(Self::str_export_cost(f));
+                            lacks_cost = lacks_cost.saturating_add(Self::ty_str_cost(f));
                             if lacks_cost > *budget {
                                 break;
                             }

@@ -328,9 +328,10 @@ end
         .eval_str("`echo denied`")
         .expect_err("backtick syntax must be rejected at lex time");
     assert!(
-        backtick_err.to_string().contains("Backtick")
-            && backtick_err.to_string().contains("std.os.cmd"),
-        "expected backtick removal diagnostic, got:\n{}",
+        backtick_err
+            .to_string()
+            .contains("not recognized in this context"),
+        "expected lex rejection for backtick syntax, got:\n{}",
         backtick_err
     );
     assert!(

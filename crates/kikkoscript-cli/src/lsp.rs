@@ -13,7 +13,7 @@
 //!   effects, modules, functions, parameters, mutable bindings, macros,
 //!   strings, numbers, regexes, operators, and comments
 //! - `textDocument/codeAction` offering `quickfix` edits for unused bindings,
-//!   typo suggestions (`did you mean`), `True`/`False`, string/sequence `+`,
+//!   typo suggestions (`did you mean`), string/sequence `+`,
 //!   asymmetric operator spacing, `mut` declarations, and unhandled `can ()`
 //! - `textDocument/prepareRename` & `textDocument/rename` supporting
 //!   scope-aware lexical rename, record field punning expansion, aliased `use`
@@ -2681,12 +2681,6 @@ mod tests {
                 "@pub { ok }\nunused-val = 1\nok = 2\n",
                 "Prefix unused binding",
                 "_unused-val = 1",
-            ),
-            (
-                "file:///qf/bool.kk",
-                "flag = True\n",
-                "Replace `True` with `true`",
-                "flag = true",
             ),
             (
                 "file:///qf/strcat.kk",

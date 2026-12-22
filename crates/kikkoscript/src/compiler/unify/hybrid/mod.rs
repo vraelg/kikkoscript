@@ -264,140 +264,22 @@ impl Unifier {
     /// Returns `true` if `ty` (after pruning links) contains any set-theoretic
     /// construct (`Union`, `Intersection`, `Neg`, `Singleton`, or `Never`).
     pub(super) fn ty_contains_union(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.ty_contains_union_inner(ty, &mut visited, &mut visited_row, 0)
-    }
-
-    fn ty_contains_union_inner(
-        &self,
-        ty: &Ty,
-        visited: &mut HashSet<crate::common::TyVarId>,
-        visited_row: &mut HashSet<crate::common::RowVarId>,
-        depth: usize,
-    ) -> bool {
-        if depth > crate::compiler::unify::MAX_TY_WALK_DEPTH {
-            return false;
-        }
-        match ty {
-            Ty::Union(_)
-            | Ty::Intersection(_)
-            | Ty::Neg(_)
-            | Ty::Singleton(_)
-            | Ty::Never => true,
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                loop {
-                    if !visited.insert(cur_id) {
-                        return false;
-                    }
-                    match self.arena.ty_vars.get(cur_id.0) {
-                        Some(crate::compiler::unify::TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = *next_id;
-                        }
-                        Some(crate::compiler::unify::TyVarState::Link(target)) => {
-                            return self.ty_contains_union_inner(
-                                target,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            );
-                        }
-                        Some(crate::compiler::unify::TyVarState::Unbound {
-                            record: Some(rc), ..
-                        }) => {
-                            if rc.fields.values().any(|v| {
-                                self.ty_contains_union_inner(v, visited, visited_row, depth + 1)
-                            }) {
-                                return true;
-                            }
-                            if let Some(ref hom) = rc.homogeneous {
-                                if self.ty_contains_union_inner(
-                                    hom,
-                                    visited,
-                                    visited_row,
-                                    depth + 1,
-                                ) {
-                                    return true;
-                                }
-                            }
-                            return false;
-                        }
-                        _ => return false,
-                    }
+        self.ty_dag_any(ty, super::walk::TyDagWalkOpts::default_depth(), false, |ev| {
+            match ev {
+                super::walk::TyDagEvent::Ty(
+                    Ty::Union(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Singleton(_) | Ty::Never,
+                ) => true,
+                super::walk::TyDagEvent::Ty(Ty::Named(name, _)) => {
+                    self.is_unsealed_bidirectional_opaque(name)
                 }
+                _ => false,
             }
-            Ty::Tuple(xs) => xs
-                .iter()
-                .any(|x| self.ty_contains_union_inner(x, visited, visited_row, depth + 1)),
-            Ty::List(e) | Ty::Set(e) => {
-                self.ty_contains_union_inner(e, visited, visited_row, depth + 1)
-            }
-            Ty::Map(k, v) => {
-                self.ty_contains_union_inner(k, visited, visited_row, depth + 1)
-                    || self.ty_contains_union_inner(v, visited, visited_row, depth + 1)
-            }
-            Ty::Function { arg, ret, .. } => {
-                self.ty_contains_union_inner(arg, visited, visited_row, depth + 1)
-                    || self.ty_contains_union_inner(ret, visited, visited_row, depth + 1)
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => return false,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if self.ty_contains_union_inner(v, visited, visited_row, depth + 1) {
-                                return true;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                return false;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(crate::compiler::unify::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(crate::compiler::unify::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    return self.ty_contains_union_inner(
-                                        hom,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    );
-                                }
-                                _ => return false,
-                            }
-                        }
-                    }
-                }
-            }
-            Ty::Named(name, args) => {
-                self.is_unsealed_bidirectional_opaque(name)
-                    || args
-                        .iter()
-                        .any(|a| self.ty_contains_union_inner(a, visited, visited_row, depth + 1))
-            }
-            Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_contains_union_inner(arg, visited, visited_row, depth + 1)
-                    || self.ty_contains_union_inner(ret, visited, visited_row, depth + 1)
-            }
-            _ => false,
-        }
+        })
     }
 
     fn clone_ty_budgeted(ty: &Ty, budget: &mut usize) -> Result<Ty, ()> {
         let cost = crate::common::ty_node_count_capped(ty, (*budget).saturating_add(1));
-        if cost > *budget {
-            *budget = 0;
-            return Err(());
-        }
-        *budget -= cost;
+        super::cost::debit_budget(budget, cost)?;
         Ok(ty.clone())
     }
 
@@ -716,131 +598,12 @@ impl Unifier {
     }
 
     /// Returns `true` if `ty` contains any function with a closed (exact) effect row
-    /// (`/ {}`, `/ <>`, `/ <Ask>`), which requires covariant effect-row checking.
+    /// (`can ()`, `can Ask`), which requires covariant effect-row checking.
     pub(super) fn ty_has_closed_effect(&self, ty: &Ty) -> bool {
-        let mut visited = HashSet::new();
-        let mut visited_row = HashSet::new();
-        self.ty_has_closed_effect_inner(ty, &mut visited, &mut visited_row, 0)
-    }
-
-    fn ty_has_closed_effect_inner(
-        &self,
-        ty: &Ty,
-        visited: &mut HashSet<crate::common::TyVarId>,
-        visited_row: &mut HashSet<crate::common::RowVarId>,
-        depth: usize,
-    ) -> bool {
-        if depth > crate::compiler::unify::MAX_TY_WALK_DEPTH {
-            return false;
-        }
-        match ty {
-            Ty::Var(start_id) => {
-                let mut cur_id = *start_id;
-                loop {
-                    if !visited.insert(cur_id) {
-                        return false;
-                    }
-                    match self.arena.ty_vars.get(cur_id.0) {
-                        Some(crate::compiler::unify::TyVarState::Link(Ty::Var(next_id))) => {
-                            cur_id = *next_id;
-                        }
-                        Some(crate::compiler::unify::TyVarState::Link(target)) => {
-                            return self.ty_has_closed_effect_inner(
-                                target,
-                                visited,
-                                visited_row,
-                                depth + 1,
-                            );
-                        }
-                        Some(crate::compiler::unify::TyVarState::Unbound {
-                            record: Some(rc), ..
-                        }) => {
-                            if rc.fields.values().any(|v| {
-                                self.ty_has_closed_effect_inner(v, visited, visited_row, depth + 1)
-                            }) {
-                                return true;
-                            }
-                            if let Some(ref hom) = rc.homogeneous {
-                                if self.ty_has_closed_effect_inner(
-                                    hom,
-                                    visited,
-                                    visited_row,
-                                    depth + 1,
-                                ) {
-                                    return true;
-                                }
-                            }
-                            return false;
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-            Ty::Union(ms) | Ty::Intersection(ms) => ms
-                .iter()
-                .any(|m| self.ty_has_closed_effect_inner(m, visited, visited_row, depth + 1)),
-            Ty::Neg(inner) => self.ty_has_closed_effect_inner(inner, visited, visited_row, depth + 1),
-            Ty::Tuple(xs) => xs
-                .iter()
-                .any(|x| self.ty_has_closed_effect_inner(x, visited, visited_row, depth + 1)),
-            Ty::List(e) | Ty::Set(e) => {
-                self.ty_has_closed_effect_inner(e, visited, visited_row, depth + 1)
-            }
-            Ty::Map(k, v) => {
-                self.ty_has_closed_effect_inner(k, visited, visited_row, depth + 1)
-                    || self.ty_has_closed_effect_inner(v, visited, visited_row, depth + 1)
-            }
-            Ty::Function { arg, ret, effect } => {
-                let (_, tail) = self.flatten_effect_row(effect);
-                tail.is_none()
-                    || self.ty_has_closed_effect_inner(arg, visited, visited_row, depth + 1)
-                    || self.ty_has_closed_effect_inner(ret, visited, visited_row, depth + 1)
-            }
-            Ty::Record(row) | Ty::Variant(row) => {
-                let mut cur_row = row;
-                loop {
-                    match cur_row {
-                        FieldRow::Empty => return false,
-                        FieldRow::Extend { ty: v, tail, .. } => {
-                            if self.ty_has_closed_effect_inner(v, visited, visited_row, depth + 1) {
-                                return true;
-                            }
-                            cur_row = tail;
-                        }
-                        FieldRow::Var(rv) => {
-                            if !visited_row.insert(*rv) {
-                                return false;
-                            }
-                            match self.arena.row_vars.get(rv.0) {
-                                Some(crate::compiler::unify::RowVarState::LinkField(next)) => {
-                                    cur_row = next;
-                                }
-                                Some(crate::compiler::unify::RowVarState::UnboundField {
-                                    homogeneous: Some(hom),
-                                    ..
-                                }) => {
-                                    return self.ty_has_closed_effect_inner(
-                                        hom,
-                                        visited,
-                                        visited_row,
-                                        depth + 1,
-                                    );
-                                }
-                                _ => return false,
-                            }
-                        }
-                    }
-                }
-            }
-            Ty::Named(_, args) => args
-                .iter()
-                .any(|a| self.ty_has_closed_effect_inner(a, visited, visited_row, depth + 1)),
-            Ty::EffectHandle { arg, ret, .. } => {
-                self.ty_has_closed_effect_inner(arg, visited, visited_row, depth + 1)
-                    || self.ty_has_closed_effect_inner(ret, visited, visited_row, depth + 1)
-            }
-            _ => false,
-        }
+        let opts = super::walk::TyDagWalkOpts::default_depth().with_effect_rows(true);
+        self.ty_dag_any(ty, opts, false, |ev| {
+            matches!(ev, super::walk::TyDagEvent::ClosedEffectRow)
+        })
     }
 
     /// Returns `true` if checking/subtyping against `ty` should use bidirectional

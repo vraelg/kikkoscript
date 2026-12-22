@@ -1958,13 +1958,6 @@ impl Lexer {
                 (Token::Op(op_str, spacing), len)
             }
 
-            '`' => {
-                return Err(Syntax::error(
-                    "Backtick command syntax was removed; use `std.os.cmd [...]` or `std.os.exec-proc` instead",
-                    &Span::point(&self.source, self.index),
-                ))
-            }
-
             unknown => {
                 return Err(Syntax::error(
                     &format!(

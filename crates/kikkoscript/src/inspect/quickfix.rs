@@ -146,16 +146,11 @@ fn collect_diag_quick_fixes(
 ) {
     let msg = d.message.as_str();
 
-    // A. `did you mean \`...\`` (covers True/False, typos in unbound vars, missing
+    // A. `did you mean \`...\`` (covers typos in unbound vars, missing
     //    record/module fields, `use` imports, and unknown trait impl methods).
-    if let Some(raw_suggestion) = extract_did_you_mean(msg)
+    if let Some(suggestion) = extract_did_you_mean(msg)
         .or_else(|| d.hint.as_deref().and_then(extract_did_you_mean))
     {
-        let suggestion = if msg.starts_with("Unknown type `") && msg.contains("or type `Bool`?") {
-            "Bool"
-        } else {
-            raw_suggestion
-        };
         let slice_opt = text.get(d.range.start_byte..d.range.end_byte);
         let has_dot = slice_opt.is_some_and(|s| s.contains('.'));
         let target_range = if let Some(slice) = slice_opt {

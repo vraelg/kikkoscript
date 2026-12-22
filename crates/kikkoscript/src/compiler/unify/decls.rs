@@ -38,19 +38,6 @@ struct EscapeDeliveryCache {
 }
 
 impl Unifier {
-    #[inline]
-    pub(super) fn debit_resolve_type_budget(budget: &mut usize, cost: usize, span: &Span) -> Result<(), Syntax> {
-        if cost > *budget {
-            *budget = 0;
-            return Err(Syntax::error(
-                "Type resolution exceeded maximum complexity limit (possible exponential type alias expansion)",
-                span,
-            ));
-        }
-        *budget -= cost;
-        Ok(())
-    }
-
     /// Lowers a surface [`TypeExpr`] annotation into a unification [`Ty`],
     /// sharing lowercase type variables (`a`, `b`) within the current lexical
     /// annotation scope.
@@ -247,24 +234,13 @@ impl Unifier {
                 }
                 let (qname_cost, action) = {
                     let Some(def) = self.scopes.type_defs.get(name) else {
-                        return Err(if name == "True" || name == "False" {
-                            let lower = if name == "True" { "true" } else { "false" };
-                            Syntax::error(
-                                &format!(
-                                    "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
-                                    name, lower
-                                ),
-                                &te.span,
-                            )
-                        } else {
-                            Syntax::error(
-                                &format!(
-                                    "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
-                                    name, name, name
-                                ),
-                                &te.span,
-                            )
-                        });
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                name, name, name
+                            ),
+                            &te.span,
+                        ));
                     };
                     let (kind_label, param_count, is_transparent, is_contract) = match def {
                         TypeDef::Adt(adt) => ("Type", adt.param_count, false, false),
@@ -959,24 +935,13 @@ impl Unifier {
                         .or_else(|| self.scopes.type_defs.get(name))
                     else {
                         let display = crate::common::nominal_display_name(name);
-                        return Err(if display == "True" || display == "False" {
-                            let lower = if display == "True" { "true" } else { "false" };
-                            Syntax::error(
-                                &format!(
-                                    "Unknown type `{}`: boolean literals are lowercase in KikkoScript (did you mean `{}` or type `Bool`?)",
-                                    display, lower
-                                ),
-                                span,
-                            )
-                        } else {
-                            Syntax::error(
-                                &format!(
-                                    "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
-                                    display, display, display
-                                ),
-                                span,
-                            )
-                        });
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                display, display, display
+                            ),
+                            span,
+                        ));
                     };
                     let (kind_label, disp_name, param_count, is_transparent, is_contract) =
                         match def {
@@ -1359,41 +1324,13 @@ impl Unifier {
         clean: &mut HashSet<String>,
         budget: &mut usize,
     ) -> bool {
-        if depth >= 32 || *budget == 0 {
-            return true;
-        }
-        *budget -= 1;
-        match te {
-            PortableTypeExpr::Tuple(xs)
-            | PortableTypeExpr::Union(xs)
-            | PortableTypeExpr::Intersection(xs) => xs.iter().any(|x| {
-                self.portable_ty_contains_non_opaque_contract_inner(x, depth + 1, clean, budget)
-            }),
-            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                self.portable_ty_contains_non_opaque_contract_inner(inner, depth + 1, clean, budget)
+        super::walk::visit_portable_ty(te, depth, false, |node, d| {
+            if d >= 32 || *budget == 0 {
+                return super::walk::PortableVisit::Break(true);
             }
-            PortableTypeExpr::Record { fields, .. } => fields.iter().any(|(_, f)| {
-                self.portable_ty_contains_non_opaque_contract_inner(f, depth + 1, clean, budget)
-            }),
-            PortableTypeExpr::Function { arg, ret, .. } => {
-                self.portable_ty_contains_non_opaque_contract_inner(arg, depth + 1, clean, budget)
-                    || self.portable_ty_contains_non_opaque_contract_inner(
-                        ret,
-                        depth + 1,
-                        clean,
-                        budget,
-                    )
-            }
-            PortableTypeExpr::Constrained { ty, .. } => {
-                self.portable_ty_contains_non_opaque_contract_inner(ty, depth + 1, clean, budget)
-            }
-            PortableTypeExpr::Named(name, args) => {
-                if args.iter().any(|a| {
-                    self.portable_ty_contains_non_opaque_contract_inner(a, depth + 1, clean, budget)
-                }) {
-                    return true;
-                }
-                match self.lookup_canonical_type_def(name) {
+            *budget -= 1;
+            if let PortableTypeExpr::Named(name, _) = node {
+                let hit = match self.lookup_canonical_type_def(name) {
                     Some(TypeDef::Contract { is_opaque: false, .. }) => true,
                     Some(TypeDef::Record(rec)) => rec.contract.is_some(),
                     Some(TypeDef::Alias {
@@ -1403,24 +1340,29 @@ impl Unifier {
                         ..
                     }) => {
                         if clean.contains(qualified_name) {
-                            return false;
+                            false
+                        } else {
+                            let has = self.portable_ty_contains_non_opaque_contract_inner(
+                                target,
+                                d + 1,
+                                clean,
+                                budget,
+                            );
+                            if !has {
+                                clean.insert(qualified_name.clone());
+                            }
+                            has
                         }
-                        let has = self.portable_ty_contains_non_opaque_contract_inner(
-                            target,
-                            depth + 1,
-                            clean,
-                            budget,
-                        );
-                        if !has {
-                            clean.insert(qualified_name.clone());
-                        }
-                        has
                     }
                     _ => false,
+                };
+                if hit {
+                    return super::walk::PortableVisit::Break(true);
                 }
             }
-            _ => false,
-        }
+            super::walk::PortableVisit::Descend
+        })
+        .unwrap_or(false)
     }
 
     /// Shared lockstep predicate determining whether `def` may be unsealed into its
@@ -1457,251 +1399,6 @@ impl Unifier {
     /// If `name` resolves to a contract-free transparent `type` alias OR an
     /// unsealed `opaque` alias or contract inside its defining module, resolves
     /// and returns its underlying representation type. Returns `None` for
-    /// nominal `record`s, ADTs, and sealed `opaque` types outside their defining `mod`.
-    /// Computes string-weighted clone cost of a slice of [`EffectTag`]s,
-    /// capped at `cap` to prevent unbounded OOM during `@pub` / `use` copying (`R18-A-C3`).
-    pub(super) fn effect_tags_clone_cost_capped(tags: &[EffectTag], cap: usize) -> usize {
-        let mut cost = 1usize;
-        for tag in tags {
-            cost = cost.saturating_add(Self::ty_str_cost(&tag.name));
-            if cost >= cap {
-                return cap;
-            }
-        }
-        cost
-    }
-
-    /// Computes string-weighted clone cost of a [`PortableTypeExpr`] iteratively,
-    /// capped at `cap` (`R18-A-C3`, `R18-A-H2`).
-    pub(super) fn portable_type_expr_clone_cost_capped(
-        root: &PortableTypeExpr,
-        cap: usize,
-    ) -> usize {
-        let mut cost = 0usize;
-        let mut stack: Vec<&PortableTypeExpr> = vec![root];
-        while let Some(cur) = stack.pop() {
-            cost = cost.saturating_add(1);
-            match cur {
-                PortableTypeExpr::LitString(s) | PortableTypeExpr::LitKeyword(s) => {
-                    cost = cost.saturating_add(Self::ty_str_cost(s));
-                }
-                PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                    stack.push(inner);
-                }
-                PortableTypeExpr::Tuple(xs)
-                | PortableTypeExpr::Union(xs)
-                | PortableTypeExpr::Intersection(xs) => {
-                    for x in xs {
-                        stack.push(x);
-                    }
-                }
-                PortableTypeExpr::Record { fields, .. } => {
-                    for (k, v) in fields {
-                        cost = cost.saturating_add(Self::ty_str_cost(k));
-                        stack.push(v);
-                    }
-                }
-                PortableTypeExpr::Named(name, args) => {
-                    cost = cost.saturating_add(Self::ty_str_cost(name));
-                    for a in args {
-                        stack.push(a);
-                    }
-                }
-                PortableTypeExpr::Function { arg, ret, effects } => {
-                    if let Some(ref eff) = effects {
-                        if let Some(ref resolved) = eff.resolved_tags {
-                            cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
-                                resolved,
-                                cap.saturating_sub(cost),
-                            ));
-                        } else {
-                            for name in &eff.tags {
-                                cost = cost.saturating_add(Self::ty_str_cost(name));
-                                if cost >= cap {
-                                    return cap;
-                                }
-                            }
-                        }
-                    }
-                    stack.push(arg);
-                    stack.push(ret);
-                }
-                PortableTypeExpr::Constrained {
-                    constraints,
-                    has_fields,
-                    ty,
-                } => {
-                    for c in constraints {
-                        cost = cost.saturating_add(Self::ty_str_cost(&c.trait_name));
-                        if let Some(ref eff) = c.effect {
-                            if let Some(ref resolved) = eff.resolved_tags {
-                                cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
-                                    resolved,
-                                    cap.saturating_sub(cost),
-                                ));
-                            } else {
-                                for name in &eff.tags {
-                                    cost = cost.saturating_add(Self::ty_str_cost(name));
-                                    if cost >= cap {
-                                        return cap;
-                                    }
-                                }
-                            }
-                        }
-                        if cost >= cap {
-                            return cap;
-                        }
-                    }
-                    for hf in has_fields {
-                        for (k, v) in &hf.fields {
-                            cost = cost.saturating_add(Self::ty_str_cost(k));
-                            stack.push(v);
-                        }
-                    }
-                    stack.push(ty);
-                }
-                _ => {}
-            }
-            if cost >= cap {
-                return cap;
-            }
-        }
-        cost.max(1)
-    }
-
-    /// Computes string-weighted clone cost of a [`TypeDef`] capped at `cap` (`R18-A-C3`).
-    pub(super) fn type_def_clone_cost_capped(tdef: &TypeDef, cap: usize) -> usize {
-        let mut cost = 1usize;
-        match tdef {
-            TypeDef::Adt(adt) => {
-                cost = cost
-                    .saturating_add(Self::ty_str_cost(&adt.name))
-                    .saturating_add(Self::ty_str_cost(&adt.qualified_name))
-                    .saturating_add(adt.ctor_order.len());
-                if cost >= cap {
-                    return cap;
-                }
-                for (cname, payload_opt) in &adt.constructors {
-                    cost = cost.saturating_add(Self::ty_str_cost(cname));
-                    if let Some(pte) = payload_opt {
-                        cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
-                            pte,
-                            cap.saturating_sub(cost),
-                        ));
-                    }
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-            }
-            TypeDef::Record(rec) => {
-                cost = cost
-                    .saturating_add(Self::ty_str_cost(&rec.name))
-                    .saturating_add(Self::ty_str_cost(&rec.qualified_name));
-                if cost >= cap {
-                    return cap;
-                }
-                for (fname, fte) in &rec.fields {
-                    cost = cost.saturating_add(Self::ty_str_cost(fname));
-                    cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
-                        fte,
-                        cap.saturating_sub(cost),
-                    ));
-                    if cost >= cap {
-                        return cap;
-                    }
-                }
-            }
-            TypeDef::Alias {
-                name,
-                qualified_name,
-                target,
-                ..
-            } => {
-                cost = cost
-                    .saturating_add(Self::ty_str_cost(name))
-                    .saturating_add(Self::ty_str_cost(qualified_name));
-                cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
-                    target,
-                    cap.saturating_sub(cost),
-                ));
-            }
-            TypeDef::Contract {
-                name,
-                qualified_name,
-                base,
-                check_field_name,
-                ..
-            } => {
-                cost = cost
-                    .saturating_add(Self::ty_str_cost(name))
-                    .saturating_add(Self::ty_str_cost(qualified_name))
-                    .saturating_add(Self::ty_str_cost(check_field_name));
-                cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
-                    base,
-                    cap.saturating_sub(cost),
-                ));
-            }
-        }
-        cost.min(cap)
-    }
-
-    /// Computes string-weighted clone cost of a [`TraitDef`] capped at `cap` (`R18-A-C3`).
-    pub(super) fn trait_def_clone_cost_capped(tdef: &super::TraitDef, cap: usize) -> usize {
-        let mut cost = Self::ty_str_cost(&tdef.name);
-        if cost >= cap {
-            return cap;
-        }
-        for (mname, pte) in &tdef.methods {
-            cost = cost.saturating_add(Self::ty_str_cost(mname));
-            cost = cost.saturating_add(Self::portable_type_expr_clone_cost_capped(
-                pte,
-                cap.saturating_sub(cost),
-            ));
-            if cost >= cap {
-                return cap;
-            }
-        }
-        cost.min(cap)
-    }
-
-    /// Computes string-weighted clone cost of an [`ImplDef`] capped at `cap` (`R19-A-C3`).
-    pub(super) fn impl_def_clone_cost_capped(imp: &super::ImplDef, cap: usize) -> usize {
-        let mut cost = 1usize
-            .saturating_add(Self::ty_str_cost(&imp.trait_name))
-            .saturating_add(Self::ty_str_cost(&imp.dict_field_name))
-            .saturating_add(Self::ty_str_cost(&imp.origin.1));
-        if cost >= cap {
-            return cap;
-        }
-        cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
-            &imp.effect_tags,
-            cap.saturating_sub(cost),
-        ));
-        if cost >= cap {
-            return cap;
-        }
-        for (cname, vars, ceff) in &imp.constraints {
-            cost = cost
-                .saturating_add(Self::ty_str_cost(cname))
-                .saturating_add(vars.len());
-            if let super::ConstraintEffect::Concrete(tags) = ceff {
-                cost = cost.saturating_add(Self::effect_tags_clone_cost_capped(
-                    tags,
-                    cap.saturating_sub(cost),
-                ));
-            }
-            if cost >= cap {
-                return cap;
-            }
-        }
-        cost = cost.saturating_add(Self::ty_instantiate_cost_capped(
-            &imp.target_template,
-            cap.saturating_sub(cost),
-        ));
-        cost.min(cap)
-    }
-
     pub(super) fn unseal_opaque_alias_ty(&mut self, name: &str, args: &[Ty]) -> Option<Ty> {
         if self.limits.resolve_type_budget == 0 || self.limits.alias_depth >= 32 {
             return None;
@@ -1804,16 +1501,11 @@ impl Unifier {
             return false;
         }
         let pte_needs_bidir = |te: &PortableTypeExpr, seen: &mut HashSet<String>| -> bool {
-            fn walk(
-                u: &Unifier,
-                te: &PortableTypeExpr,
-                depth: usize,
-                seen: &mut HashSet<String>,
-            ) -> bool {
-                if depth >= 32 {
-                    return false;
+            super::walk::visit_portable_ty(te, depth, false, |node, d| {
+                if d >= 32 {
+                    return super::walk::PortableVisit::SkipChildren;
                 }
-                match te {
+                match node {
                     PortableTypeExpr::Union(_)
                     | PortableTypeExpr::Intersection(_)
                     | PortableTypeExpr::Neg(_)
@@ -1821,28 +1513,22 @@ impl Unifier {
                     | PortableTypeExpr::LitBool(_)
                     | PortableTypeExpr::LitInt(_)
                     | PortableTypeExpr::LitString(_)
-                    | PortableTypeExpr::LitKeyword(_) => true,
-                    PortableTypeExpr::Function { arg, ret, effects } => {
-                        matches!(
-                            effects,
-                            Some(spec) if matches!(spec.tail, PortableEffectTail::Closed)
-                        ) || walk(u, arg, depth + 1, seen)
-                            || walk(u, ret, depth + 1, seen)
+                    | PortableTypeExpr::LitKeyword(_) => super::walk::PortableVisit::Break(true),
+                    PortableTypeExpr::Function {
+                        effects: Some(spec),
+                        ..
+                    } if matches!(spec.tail, PortableEffectTail::Closed) => {
+                        super::walk::PortableVisit::Break(true)
                     }
-                    PortableTypeExpr::Tuple(xs) => xs.iter().any(|x| walk(u, x, depth + 1, seen)),
-                    PortableTypeExpr::List(inner) => walk(u, inner, depth + 1, seen),
-                    PortableTypeExpr::Record { fields, .. } => {
-                        fields.iter().any(|(_, f)| walk(u, f, depth + 1, seen))
+                    PortableTypeExpr::Named(n, _)
+                        if self.is_unsealed_bidirectional_opaque_inner(n, d + 1, seen) =>
+                    {
+                        super::walk::PortableVisit::Break(true)
                     }
-                    PortableTypeExpr::Named(n, args) => {
-                        args.iter().any(|a| walk(u, a, depth + 1, seen))
-                            || u.is_unsealed_bidirectional_opaque_inner(n, depth + 1, seen)
-                    }
-                    PortableTypeExpr::Constrained { ty, .. } => walk(u, ty, depth + 1, seen),
-                    _ => false,
+                    _ => super::walk::PortableVisit::Descend,
                 }
-            }
-            walk(self, te, depth, seen)
+            })
+            .unwrap_or(false)
         };
         let Some(def) = self.lookup_canonical_type_def(name) else {
             return false;
@@ -2523,18 +2209,18 @@ impl Unifier {
         depth: usize,
         span: &Span,
     ) -> Result<bool, Syntax> {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return Err(Syntax::error(
-                "Type alias declaration exceeded maximum nesting depth",
-                span,
-            ));
-        }
-        if *budget == 0 {
-            return Ok(true);
-        }
-        *budget -= 1;
-        match te {
-            PortableTypeExpr::Named(name, args) => {
+        super::walk::visit_portable_ty(te, depth, true, |node, d| {
+            if d > super::MAX_TY_WALK_DEPTH {
+                return super::walk::PortableVisit::Break(Err(Syntax::error(
+                    "Type alias declaration exceeded maximum nesting depth",
+                    span,
+                )));
+            }
+            if *budget == 0 {
+                return super::walk::PortableVisit::Break(Ok(true));
+            }
+            *budget -= 1;
+            if let PortableTypeExpr::Named(name, _) = node {
                 let def = if name.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
                     self.lookup_canonical_type_def(name)
                 } else {
@@ -2557,7 +2243,7 @@ impl Unifier {
                 ) = def
                 {
                     if visiting.contains(qualified_name) {
-                        return Ok(true);
+                        return super::walk::PortableVisit::Break(Ok(true));
                     }
                     if !acyclic.contains(qualified_name) {
                         visiting.insert(qualified_name.clone());
@@ -2566,119 +2252,23 @@ impl Unifier {
                             visiting,
                             acyclic,
                             budget,
-                            depth + 1,
+                            d + 1,
                             span,
                         );
                         visiting.remove(qualified_name);
-                        if has_cycle? {
-                            return Ok(true);
-                        }
-                        acyclic.insert(qualified_name.clone());
-                    }
-                }
-                for arg in args {
-                    if self.portable_alias_has_cycle(
-                        arg,
-                        visiting,
-                        acyclic,
-                        budget,
-                        depth + 1,
-                        span,
-                    )? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                let mut cur = inner.as_ref();
-                let mut cur_depth = depth + 1;
-                loop {
-                    if cur_depth > super::MAX_TY_WALK_DEPTH {
-                        return Err(Syntax::error(
-                            "Type alias declaration exceeded maximum nesting depth",
-                            span,
-                        ));
-                    }
-                    match cur {
-                        PortableTypeExpr::List(next) | PortableTypeExpr::Neg(next) => {
-                            if *budget == 0 {
-                                return Ok(true);
+                        match has_cycle {
+                            Ok(true) => return super::walk::PortableVisit::Break(Ok(true)),
+                            Err(e) => return super::walk::PortableVisit::Break(Err(e)),
+                            Ok(false) => {
+                                acyclic.insert(qualified_name.clone());
                             }
-                            *budget -= 1;
-                            cur = next.as_ref();
-                            cur_depth += 1;
-                        }
-                        _ => {
-                            return self.portable_alias_has_cycle(
-                                cur,
-                                visiting,
-                                acyclic,
-                                budget,
-                                cur_depth,
-                                span,
-                            );
                         }
                     }
                 }
             }
-            PortableTypeExpr::Tuple(xs)
-            | PortableTypeExpr::Union(xs)
-            | PortableTypeExpr::Intersection(xs) => {
-                for x in xs {
-                    if self.portable_alias_has_cycle(
-                        x,
-                        visiting,
-                        acyclic,
-                        budget,
-                        depth + 1,
-                        span,
-                    )? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            PortableTypeExpr::Record { fields, .. } => {
-                for (_, v) in fields {
-                    if self.portable_alias_has_cycle(
-                        v,
-                        visiting,
-                        acyclic,
-                        budget,
-                        depth + 1,
-                        span,
-                    )? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            PortableTypeExpr::Function { arg, ret, .. } => {
-                if self.portable_alias_has_cycle(arg, visiting, acyclic, budget, depth + 1, span)? {
-                    return Ok(true);
-                }
-                self.portable_alias_has_cycle(ret, visiting, acyclic, budget, depth + 1, span)
-            }
-            PortableTypeExpr::Constrained { ty, has_fields, .. } => {
-                for hf in has_fields {
-                    for (_, v) in &hf.fields {
-                        if self.portable_alias_has_cycle(
-                            v,
-                            visiting,
-                            acyclic,
-                            budget,
-                            depth + 1,
-                            span,
-                        )? {
-                            return Ok(true);
-                        }
-                    }
-                }
-                self.portable_alias_has_cycle(ty, visiting, acyclic, budget, depth + 1, span)
-            }
-            _ => Ok(false),
-        }
+            super::walk::PortableVisit::Descend
+        })
+        .unwrap_or(Ok(false))
     }
 
     /// Validates that a nominal type declaration (`record`, `type` ADT, or
@@ -2686,504 +2276,311 @@ impl Unifier {
     /// wildcards (`_`), open structural records (`{ .. }`), or unbound effect
     /// variables (`can e`), including through any referenced transparent type
     /// aliases or contracts.
-    #[allow(clippy::too_many_arguments)]
     fn validate_nominal_type_expr_closed(
         &self,
         te: &Spanned<TypeExpr>,
         decl_name: &str,
-        bound_vars: &mut HashSet<SharedSymbol>,
+        bound_vars: &HashSet<SharedSymbol>,
         visiting_aliases: &mut HashSet<String>,
-        depth: usize,
         unify_steps: &mut usize,
     ) -> Result<(), Syntax> {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return Err(Syntax::error(
-                "Type declaration exceeded maximum nesting depth",
-                &te.span,
-            ));
+        enum Work<'a> {
+            Surface(&'a Spanned<TypeExpr>, usize),
+            Portable(&'a PortableTypeExpr, usize, &'a Span, usize),
+            CheckAlias(&'a str, bool, &'a Span, usize),
+            ExitAlias(String),
         }
-        *unify_steps = unify_steps.saturating_add(1);
-        if *unify_steps > super::MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
-                "Type declaration exceeded complexity limit during validation",
-                &te.span,
-            ));
-        }
-        match &te.item {
-            TypeExpr::Var(sym) => {
-                if !bound_vars.contains(sym) {
-                    let vname = te.span.as_str().unwrap_or("_");
-                    return Err(Syntax::error(
-                        &format!(
-                            "Undeclared type variable `{}` in nominal type declaration `{}`",
-                            vname, decl_name
-                        ),
-                        &te.span,
-                    ));
-                }
-                Ok(())
-            }
-            TypeExpr::Wildcard => Err(Syntax::error(
-                &format!(
-                    "Wildcard type `_` is not allowed in nominal type declaration `{}`",
-                    decl_name
-                ),
-                &te.span,
-            )),
-            TypeExpr::Record { fields, open } => {
-                if *open {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Open structural record `{{ .. }}` is not allowed in nominal type declaration `{}`",
-                            decl_name
-                        ),
-                        &te.span,
-                    ));
-                }
-                for (_, fte) in fields {
-                    self.validate_nominal_type_expr_closed(
-                        fte,
-                        decl_name,
-                        bound_vars,
-                        visiting_aliases,
-                        depth + 1,
-                        unify_steps,
-                    )?;
-                }
-                Ok(())
-            }
-            TypeExpr::Function { arg, ret, effects } => {
-                if let Some(ref eff_row) = effects {
-                    if matches!(eff_row.tail, TypeEffectTail::OpenVar(_)) {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Unbound effect variable in nominal type declaration `{}`",
-                                decl_name
-                            ),
-                            &te.span,
-                        ));
-                    }
-                }
-                self.validate_nominal_type_expr_closed(
-                    arg,
-                    decl_name,
-                    bound_vars,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                )?;
-                self.validate_nominal_type_expr_closed(
-                    ret,
-                    decl_name,
-                    bound_vars,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                )
-            }
-            TypeExpr::List(inner) | TypeExpr::Neg(inner) => self
-                .validate_nominal_type_expr_closed(
-                    inner,
-                    decl_name,
-                    bound_vars,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                ),
-            TypeExpr::Tuple(xs) | TypeExpr::Union(xs) | TypeExpr::Intersection(xs) => {
-                for x in xs {
-                    self.validate_nominal_type_expr_closed(
-                        x,
-                        decl_name,
-                        bound_vars,
-                        visiting_aliases,
-                        depth + 1,
-                        unify_steps,
-                    )?;
-                }
-                Ok(())
-            }
-            TypeExpr::Named(name, args) => {
-                for arg in args {
-                    self.validate_nominal_type_expr_closed(
-                        arg,
-                        decl_name,
-                        bound_vars,
-                        visiting_aliases,
-                        depth + 1,
-                        unify_steps,
-                    )?;
-                }
-                if crate::common::builtin_type_arity(name).is_none() {
-                    if let Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            param_count,
-                            target,
-                            is_opaque: false,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            param_count,
-                            base: target,
-                            is_opaque: false,
-                            ..
-                        },
-                    ) = self.scopes.type_defs.get(name)
-                    {
-                        if visiting_aliases.insert(qualified_name.clone()) {
-                            let mut local_bound = HashSet::new();
-                            let res = self.validate_nominal_portable_type_expr_closed(
-                                target,
-                                *param_count,
-                                decl_name,
-                                &mut local_bound,
-                                visiting_aliases,
-                                depth + 1,
-                                unify_steps,
-                                &te.span,
-                            );
-                            visiting_aliases.remove(qualified_name);
-                            res?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            TypeExpr::Constrained {
-                constraints,
-                has_fields,
-                ty,
-            } => {
-                for hf in has_fields {
-                    if !bound_vars.contains(&hf.var) {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Undeclared type variable in record field constraint `has` of nominal type declaration `{}`",
-                                decl_name
-                            ),
-                            &hf.span,
-                        ));
-                    }
-                }
-                for c in constraints {
-                    for &tv in &c.type_vars {
-                        if !bound_vars.contains(&tv) {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Undeclared type variable in trait constraint `{}` of nominal type declaration `{}`",
-                                    c.trait_name, decl_name
-                                ),
-                                &c.span,
-                            ));
-                        }
-                    }
-                    if let Some(ref eff_row) = c.effect {
-                        if matches!(eff_row.tail, TypeEffectTail::OpenVar(_)) {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Unbound effect variable in trait constraint `{}` of nominal type declaration `{}`",
-                                    c.trait_name, decl_name
-                                ),
-                                &c.span,
-                            ));
-                        }
-                    }
-                }
-                for hf in has_fields {
-                    for (_, fte) in &hf.fields {
-                        self.validate_nominal_type_expr_closed(
-                            fte,
-                            decl_name,
-                            bound_vars,
-                            visiting_aliases,
-                            depth + 1,
-                            unify_steps,
-                        )?;
-                    }
-                }
-                self.validate_nominal_type_expr_closed(
-                    ty,
-                    decl_name,
-                    bound_vars,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                )
-            }
-            TypeExpr::Unit
-            | TypeExpr::Int
-            | TypeExpr::Float
-            | TypeExpr::Bool
-            | TypeExpr::String
-            | TypeExpr::Never
-            | TypeExpr::LitBool(_)
-            | TypeExpr::LitInt(_)
-            | TypeExpr::LitString(_)
-            | TypeExpr::LitKeyword(_) => Ok(()),
-        }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn validate_nominal_portable_type_expr_closed(
-        &self,
-        pte: &PortableTypeExpr,
-        param_count: usize,
-        decl_name: &str,
-        bound_local: &mut HashSet<u32>,
-        visiting_aliases: &mut HashSet<String>,
-        depth: usize,
-        unify_steps: &mut usize,
-        span: &Span,
-    ) -> Result<(), Syntax> {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            return Err(Syntax::error(
-                "Type declaration exceeded maximum nesting depth",
-                span,
-            ));
-        }
-        *unify_steps = unify_steps.saturating_add(1);
-        if *unify_steps > super::MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
-                "Type declaration exceeded complexity limit during validation",
-                span,
-            ));
-        }
-        match pte {
-            PortableTypeExpr::Var(idx) => {
-                if (*idx as usize) >= param_count && !bound_local.contains(idx) {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Undeclared type variable in transparent alias referenced by nominal type declaration `{}`",
-                            decl_name
-                        ),
-                        span,
-                    ));
-                }
-                Ok(())
-            }
-            PortableTypeExpr::Wildcard => Err(Syntax::error(
+        let err_wildcard = |sp: &Span| {
+            Syntax::error(
                 &format!(
                     "Wildcard type `_` is not allowed in nominal type declaration `{}`",
                     decl_name
                 ),
-                span,
-            )),
-            PortableTypeExpr::Record { fields, open } => {
-                if *open {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Open structural record `{{ .. }}` is not allowed in nominal type declaration `{}`",
-                            decl_name
-                        ),
-                        span,
-                    ));
-                }
-                for (_, fte) in fields {
-                    self.validate_nominal_portable_type_expr_closed(
-                        fte,
-                        param_count,
-                        decl_name,
-                        bound_local,
-                        visiting_aliases,
-                        depth + 1,
-                        unify_steps,
-                        span,
-                    )?;
-                }
-                Ok(())
-            }
-            PortableTypeExpr::Function { arg, ret, effects } => {
-                if let Some(ref eff_row) = effects {
-                    if matches!(eff_row.tail, PortableEffectTail::OpenVar(_)) {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Unbound effect variable in nominal type declaration `{}`",
-                                decl_name
-                            ),
-                            span,
-                        ));
-                    }
-                }
-                self.validate_nominal_portable_type_expr_closed(
-                    arg,
-                    param_count,
-                    decl_name,
-                    bound_local,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                    span,
-                )?;
-                self.validate_nominal_portable_type_expr_closed(
-                    ret,
-                    param_count,
-                    decl_name,
-                    bound_local,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                    span,
-                )
-            }
-            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => self
-                .validate_nominal_portable_type_expr_closed(
-                    inner,
-                    param_count,
-                    decl_name,
-                    bound_local,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
-                    span,
+                sp,
+            )
+        };
+        let err_open_rec = |sp: &Span| {
+            Syntax::error(
+                &format!(
+                    "Open structural record `{{ .. }}` is not allowed in nominal type declaration `{}`",
+                    decl_name
                 ),
-            PortableTypeExpr::Tuple(xs)
-            | PortableTypeExpr::Union(xs)
-            | PortableTypeExpr::Intersection(xs) => {
-                for x in xs {
-                    self.validate_nominal_portable_type_expr_closed(
-                        x,
-                        param_count,
-                        decl_name,
-                        bound_local,
-                        visiting_aliases,
-                        depth + 1,
-                        unify_steps,
-                        span,
-                    )?;
+                sp,
+            )
+        };
+        let err_eff = |sp: &Span| {
+            Syntax::error(
+                &format!(
+                    "Unbound effect variable in nominal type declaration `{}`",
+                    decl_name
+                ),
+                sp,
+            )
+        };
+        let err_has_var = |sp: &Span| {
+            Syntax::error(
+                &format!(
+                    "Undeclared type variable in record field constraint `has` of nominal type declaration `{}`",
+                    decl_name
+                ),
+                sp,
+            )
+        };
+        let err_trait_var = |tr: &str, sp: &Span| {
+            Syntax::error(
+                &format!(
+                    "Undeclared type variable in trait constraint `{}` of nominal type declaration `{}`",
+                    tr, decl_name
+                ),
+                sp,
+            )
+        };
+        let err_trait_eff = |tr: &str, sp: &Span| {
+            Syntax::error(
+                &format!(
+                    "Unbound effect variable in trait constraint `{}` of nominal type declaration `{}`",
+                    tr, decl_name
+                ),
+                sp,
+            )
+        };
+
+        let mut stack: Vec<Work<'_>> = vec![Work::Surface(te, 0)];
+        while let Some(item) = stack.pop() {
+            let (span, depth) = match item {
+                Work::ExitAlias(qname) => {
+                    visiting_aliases.remove(&qname);
+                    continue;
                 }
-                Ok(())
-            }
-            PortableTypeExpr::Named(sub_name, sub_args) => {
-                for arg in sub_args {
-                    self.validate_nominal_portable_type_expr_closed(
-                        arg,
-                        param_count,
-                        decl_name,
-                        bound_local,
-                        visiting_aliases,
-                        depth + 1,
-                        unify_steps,
-                        span,
-                    )?;
-                }
-                if crate::common::builtin_type_arity(sub_name).is_none() {
-                    let sub_def = self
-                        .lookup_canonical_type_def(sub_name)
-                        .or_else(|| self.scopes.type_defs.get(sub_name));
-                    if let Some(
-                        TypeDef::Alias {
-                            qualified_name,
-                            param_count: sub_param_count,
-                            target,
-                            is_opaque: false,
-                            ..
-                        }
-                        | TypeDef::Contract {
-                            qualified_name,
-                            param_count: sub_param_count,
-                            base: target,
-                            is_opaque: false,
-                            ..
-                        },
-                    ) = sub_def
-                    {
-                        if visiting_aliases.insert(qualified_name.clone()) {
-                            let mut sub_bound = HashSet::new();
-                            let res = self.validate_nominal_portable_type_expr_closed(
+                Work::CheckAlias(alias_name, prefer_canonical, sp, next_depth) => {
+                    if crate::common::builtin_type_arity(alias_name).is_none() {
+                        let def = if prefer_canonical {
+                            self.lookup_canonical_type_def(alias_name)
+                                .or_else(|| self.scopes.type_defs.get(alias_name))
+                        } else {
+                            self.scopes.type_defs.get(alias_name)
+                        };
+                        if let Some(
+                            TypeDef::Alias {
+                                qualified_name,
+                                param_count: sub_param_count,
                                 target,
-                                *sub_param_count,
-                                decl_name,
-                                &mut sub_bound,
-                                visiting_aliases,
-                                depth + 1,
-                                unify_steps,
-                                span,
-                            );
-                            visiting_aliases.remove(qualified_name);
-                            res?;
+                                is_opaque: false,
+                                ..
+                            }
+                            | TypeDef::Contract {
+                                qualified_name,
+                                param_count: sub_param_count,
+                                base: target,
+                                is_opaque: false,
+                                ..
+                            },
+                        ) = def
+                        {
+                            if visiting_aliases.insert(qualified_name.clone()) {
+                                stack.push(Work::ExitAlias(qualified_name.clone()));
+                                stack.push(Work::Portable(
+                                    target,
+                                    *sub_param_count,
+                                    sp,
+                                    next_depth,
+                                ));
+                            }
                         }
                     }
+                    continue;
                 }
-                Ok(())
-            }
-            PortableTypeExpr::Constrained {
-                constraints,
-                has_fields,
-                ty,
-            } => {
-                for hf in has_fields {
-                    if (hf.var as usize) >= param_count {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Undeclared type variable in record field constraint `has` of nominal type declaration `{}`",
-                                decl_name
-                            ),
-                            span,
-                        ));
-                    }
-                }
-                for c in constraints {
-                    for &tv in &c.type_vars {
-                        if (tv as usize) >= param_count {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Undeclared type variable in trait constraint `{}` of nominal type declaration `{}`",
-                                    c.trait_name, decl_name
-                                ),
-                                span,
-                            ));
-                        }
-                    }
-                    if let Some(ref eff_row) = c.effect {
-                        if matches!(eff_row.tail, PortableEffectTail::OpenVar(_)) {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Unbound effect variable in trait constraint `{}` of nominal type declaration `{}`",
-                                    c.trait_name, decl_name
-                                ),
-                                span,
-                            ));
-                        }
-                    }
-                }
-                for hf in has_fields {
-                    for (_, fte) in &hf.fields {
-                        self.validate_nominal_portable_type_expr_closed(
-                            fte,
-                            param_count,
-                            decl_name,
-                            bound_local,
-                            visiting_aliases,
-                            depth + 1,
-                            unify_steps,
-                            span,
-                        )?;
-                    }
-                }
-                self.validate_nominal_portable_type_expr_closed(
-                    ty,
-                    param_count,
-                    decl_name,
-                    bound_local,
-                    visiting_aliases,
-                    depth + 1,
-                    unify_steps,
+                Work::Surface(s, d) => (&s.span, d),
+                Work::Portable(_, _, sp, d) => (sp, d),
+            };
+            if depth > super::MAX_TY_WALK_DEPTH {
+                return Err(Syntax::error(
+                    "Type declaration exceeded maximum nesting depth",
                     span,
-                )
+                ));
             }
-            PortableTypeExpr::Unit
-            | PortableTypeExpr::Int
-            | PortableTypeExpr::Float
-            | PortableTypeExpr::Bool
-            | PortableTypeExpr::String
-            | PortableTypeExpr::Never
-            | PortableTypeExpr::LitBool(_)
-            | PortableTypeExpr::LitInt(_)
-            | PortableTypeExpr::LitString(_)
-            | PortableTypeExpr::LitKeyword(_) => Ok(()),
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type declaration exceeded complexity limit during validation",
+                span,
+            )?;
+            let next_depth = depth + 1;
+            match item {
+                Work::ExitAlias(_) | Work::CheckAlias(..) => unreachable!(),
+                Work::Surface(s, _) => match &s.item {
+                    TypeExpr::Var(sym) => {
+                        if !bound_vars.contains(sym) {
+                            let vname = s.span.as_str().unwrap_or("_");
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Undeclared type variable `{}` in nominal type declaration `{}`",
+                                    vname, decl_name
+                                ),
+                                &s.span,
+                            ));
+                        }
+                    }
+                    TypeExpr::Wildcard => return Err(err_wildcard(&s.span)),
+                    TypeExpr::Record { fields, open } => {
+                        if *open {
+                            return Err(err_open_rec(&s.span));
+                        }
+                        for (_, fte) in fields.iter().rev() {
+                            stack.push(Work::Surface(fte, next_depth));
+                        }
+                    }
+                    TypeExpr::Function { arg, ret, effects } => {
+                        if effects
+                            .as_ref()
+                            .is_some_and(|e| matches!(e.tail, TypeEffectTail::OpenVar(_)))
+                        {
+                            return Err(err_eff(&s.span));
+                        }
+                        stack.push(Work::Surface(ret, next_depth));
+                        stack.push(Work::Surface(arg, next_depth));
+                    }
+                    TypeExpr::List(inner) | TypeExpr::Neg(inner) => {
+                        stack.push(Work::Surface(inner, next_depth));
+                    }
+                    TypeExpr::Tuple(xs) | TypeExpr::Union(xs) | TypeExpr::Intersection(xs) => {
+                        for x in xs.iter().rev() {
+                            stack.push(Work::Surface(x, next_depth));
+                        }
+                    }
+                    TypeExpr::Named(name, args) => {
+                        stack.push(Work::CheckAlias(name.as_str(), false, &s.span, next_depth));
+                        for arg in args.iter().rev() {
+                            stack.push(Work::Surface(arg, next_depth));
+                        }
+                    }
+                    TypeExpr::Constrained {
+                        constraints,
+                        has_fields,
+                        ty,
+                    } => {
+                        for hf in has_fields {
+                            if !bound_vars.contains(&hf.var) {
+                                return Err(err_has_var(&hf.span));
+                            }
+                        }
+                        for c in constraints {
+                            if c.type_vars.iter().any(|tv| !bound_vars.contains(tv)) {
+                                return Err(err_trait_var(&c.trait_name, &c.span));
+                            }
+                            if c.effect
+                                .as_ref()
+                                .is_some_and(|e| matches!(e.tail, TypeEffectTail::OpenVar(_)))
+                            {
+                                return Err(err_trait_eff(&c.trait_name, &c.span));
+                            }
+                        }
+                        stack.push(Work::Surface(ty, next_depth));
+                        for hf in has_fields.iter().rev() {
+                            for (_, fte) in hf.fields.iter().rev() {
+                                stack.push(Work::Surface(fte, next_depth));
+                            }
+                        }
+                    }
+                    TypeExpr::Unit
+                    | TypeExpr::Int
+                    | TypeExpr::Float
+                    | TypeExpr::Bool
+                    | TypeExpr::String
+                    | TypeExpr::Never
+                    | TypeExpr::LitBool(_)
+                    | TypeExpr::LitInt(_)
+                    | TypeExpr::LitString(_)
+                    | TypeExpr::LitKeyword(_) => {}
+                },
+                Work::Portable(pte, param_count, sp, _) => match pte {
+                    PortableTypeExpr::Var(idx) => {
+                        if (*idx as usize) >= param_count {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Undeclared type variable in transparent alias referenced by nominal type declaration `{}`",
+                                    decl_name
+                                ),
+                                sp,
+                            ));
+                        }
+                    }
+                    PortableTypeExpr::Wildcard => return Err(err_wildcard(sp)),
+                    PortableTypeExpr::Record { fields, open } => {
+                        if *open {
+                            return Err(err_open_rec(sp));
+                        }
+                        for (_, fte) in fields.iter().rev() {
+                            stack.push(Work::Portable(fte, param_count, sp, next_depth));
+                        }
+                    }
+                    PortableTypeExpr::Function { arg, ret, effects } => {
+                        if effects
+                            .as_ref()
+                            .is_some_and(|e| matches!(e.tail, PortableEffectTail::OpenVar(_)))
+                        {
+                            return Err(err_eff(sp));
+                        }
+                        stack.push(Work::Portable(ret, param_count, sp, next_depth));
+                        stack.push(Work::Portable(arg, param_count, sp, next_depth));
+                    }
+                    PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                        stack.push(Work::Portable(inner, param_count, sp, next_depth));
+                    }
+                    PortableTypeExpr::Tuple(xs)
+                    | PortableTypeExpr::Union(xs)
+                    | PortableTypeExpr::Intersection(xs) => {
+                        for x in xs.iter().rev() {
+                            stack.push(Work::Portable(x, param_count, sp, next_depth));
+                        }
+                    }
+                    PortableTypeExpr::Named(sub_name, sub_args) => {
+                        stack.push(Work::CheckAlias(sub_name.as_str(), true, sp, next_depth));
+                        for arg in sub_args.iter().rev() {
+                            stack.push(Work::Portable(arg, param_count, sp, next_depth));
+                        }
+                    }
+                    PortableTypeExpr::Constrained {
+                        constraints,
+                        has_fields,
+                        ty,
+                    } => {
+                        if has_fields.iter().any(|hf| (hf.var as usize) >= param_count) {
+                            return Err(err_has_var(sp));
+                        }
+                        for c in constraints {
+                            if c.type_vars.iter().any(|&tv| (tv as usize) >= param_count) {
+                                return Err(err_trait_var(&c.trait_name, sp));
+                            }
+                            if c.effect
+                                .as_ref()
+                                .is_some_and(|e| matches!(e.tail, PortableEffectTail::OpenVar(_)))
+                            {
+                                return Err(err_trait_eff(&c.trait_name, sp));
+                            }
+                        }
+                        stack.push(Work::Portable(ty, param_count, sp, next_depth));
+                        for hf in has_fields.iter().rev() {
+                            for (_, fte) in hf.fields.iter().rev() {
+                                stack.push(Work::Portable(fte, param_count, sp, next_depth));
+                            }
+                        }
+                    }
+                    PortableTypeExpr::Unit
+                    | PortableTypeExpr::Int
+                    | PortableTypeExpr::Float
+                    | PortableTypeExpr::Bool
+                    | PortableTypeExpr::String
+                    | PortableTypeExpr::Never
+                    | PortableTypeExpr::LitBool(_)
+                    | PortableTypeExpr::LitInt(_)
+                    | PortableTypeExpr::LitString(_)
+                    | PortableTypeExpr::LitKeyword(_) => {}
+                },
+            }
         }
+        Ok(())
     }
 
     pub(super) fn validate_type_decl(
@@ -3197,60 +2594,43 @@ impl Unifier {
                 TypeDeclBody::Record { .. } | TypeDeclBody::Adt(_)
             );
         if is_nominal {
-            let mut bound_vars: HashSet<SharedSymbol> = td.params.iter().copied().collect();
+            let bound_vars: HashSet<SharedSymbol> = td.params.iter().copied().collect();
             let mut visiting_aliases: HashSet<String> = HashSet::new();
             let mut unify_steps = self.limits.unify_steps;
             let closed_res = match &td.body {
-                TypeDeclBody::Adt(variants) => {
-                    let mut out = Ok(());
-                    for v in variants {
-                        if let Some(payload_te) = &v.payload {
-                            if let Err(err) = self.validate_nominal_type_expr_closed(
-                                payload_te,
-                                &td.name,
-                                &mut bound_vars,
-                                &mut visiting_aliases,
-                                0,
-                                &mut unify_steps,
-                            ) {
-                                out = Err(err);
-                                break;
-                            }
-                        }
-                    }
-                    out
-                }
-                TypeDeclBody::Record { fields, .. } => {
-                    let mut out = Ok(());
-                    for (_, fte) in fields {
-                        if let Err(err) = self.validate_nominal_type_expr_closed(
-                            fte,
+                TypeDeclBody::Adt(variants) => variants
+                    .iter()
+                    .filter_map(|v| v.payload.as_ref())
+                    .try_for_each(|payload_te| {
+                        self.validate_nominal_type_expr_closed(
+                            payload_te,
                             &td.name,
-                            &mut bound_vars,
+                            &bound_vars,
                             &mut visiting_aliases,
-                            0,
                             &mut unify_steps,
-                        ) {
-                            out = Err(err);
-                            break;
-                        }
-                    }
-                    out
-                }
+                        )
+                    }),
+                TypeDeclBody::Record { fields, .. } => fields.iter().try_for_each(|(_, fte)| {
+                    self.validate_nominal_type_expr_closed(
+                        fte,
+                        &td.name,
+                        &bound_vars,
+                        &mut visiting_aliases,
+                        &mut unify_steps,
+                    )
+                }),
                 TypeDeclBody::Alias(target) => self.validate_nominal_type_expr_closed(
                     target,
                     &td.name,
-                    &mut bound_vars,
+                    &bound_vars,
                     &mut visiting_aliases,
-                    0,
                     &mut unify_steps,
                 ),
                 TypeDeclBody::Contract { base, .. } => self.validate_nominal_type_expr_closed(
                     base,
                     &td.name,
-                    &mut bound_vars,
+                    &bound_vars,
                     &mut visiting_aliases,
-                    0,
                     &mut unify_steps,
                 ),
             };
@@ -4638,63 +4018,27 @@ impl Unifier {
         unify_steps: &mut usize,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if depth > super::MAX_TY_WALK_DEPTH {
-            disallowed.fill(true);
-            return Ok(());
-        }
-        *unify_steps = unify_steps.saturating_add(1);
-        if *unify_steps > super::MAX_UNIFY_STEPS {
-            return Err(Syntax::error(
+        super::walk::visit_portable_ty(pte, depth, true, |node, d| {
+            if d > super::MAX_TY_WALK_DEPTH {
+                disallowed.fill(true);
+                return super::walk::PortableVisit::SkipChildren;
+            }
+            if let Err(err) = super::cost::charge_unify_steps(
+                unify_steps,
+                1,
                 "Type inference exceeded unification complexity limit while checking local effect escape",
                 span,
-            ));
-        }
-        match pte {
-            PortableTypeExpr::Var(idx) => {
+            ) {
+                return super::walk::PortableVisit::Break(Err(err));
+            }
+            if let PortableTypeExpr::Var(idx) = node {
                 if (*idx as usize) < param_count {
                     disallowed[*idx as usize] = true;
                 }
-                Ok(())
             }
-            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
-                self.mark_pte_vars_disallowed(inner, param_count, disallowed, depth + 1, unify_steps, span)
-            }
-            PortableTypeExpr::Tuple(xs)
-            | PortableTypeExpr::Union(xs)
-            | PortableTypeExpr::Intersection(xs)
-            | PortableTypeExpr::Named(_, xs) => {
-                for x in xs {
-                    self.mark_pte_vars_disallowed(x, param_count, disallowed, depth + 1, unify_steps, span)?;
-                }
-                Ok(())
-            }
-            PortableTypeExpr::Record { fields, .. } => {
-                for (_, fty) in fields {
-                    self.mark_pte_vars_disallowed(fty, param_count, disallowed, depth + 1, unify_steps, span)?;
-                }
-                Ok(())
-            }
-            PortableTypeExpr::Function { arg, ret, .. } => {
-                self.mark_pte_vars_disallowed(arg, param_count, disallowed, depth + 1, unify_steps, span)?;
-                self.mark_pte_vars_disallowed(ret, param_count, disallowed, depth + 1, unify_steps, span)
-            }
-            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
-                for hf in has_fields {
-                    for (_, fty) in &hf.fields {
-                        self.mark_pte_vars_disallowed(
-                            fty,
-                            param_count,
-                            disallowed,
-                            depth + 1,
-                            unify_steps,
-                            span,
-                        )?;
-                    }
-                }
-                self.mark_pte_vars_disallowed(ty, param_count, disallowed, depth + 1, unify_steps, span)
-            }
-            _ => Ok(()),
-        }
+            super::walk::PortableVisit::Descend
+        })
+        .unwrap_or(Ok(()))
     }
 
     #[allow(clippy::too_many_arguments)]

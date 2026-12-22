@@ -2486,10 +2486,6 @@ impl Parser {
                     Mul => self.binop(left, cur, true, Mul, |l, r| {
                         AST::Base(Base::binop(BinOp::Mul, l, r))
                     }),
-                    Div if self.in_type_expr => Err(Syntax::error(
-                        "Legacy `/` effect-row syntax was removed; use `can` (e.g. `Int -> String can Io` or `Int -> Int can ()`)",
-                        &tree.span,
-                    )),
                     Div => self.binop(left, cur, true, Div, |l, r| {
                         AST::Base(Base::binop(BinOp::Div, l, r))
                     }),
@@ -2600,10 +2596,6 @@ impl Parser {
                     sp,
                 ))
             }
-            TokenTree::Brace(lines) if lines.is_empty() => Err(Syntax::error(
-                "Use `can ()` (or omit `can`) for pure functions instead of `can {}`",
-                &start_span,
-            )),
             TokenTree::Op(op, _) if op == ".." => {
                 if !allow_open {
                     return Err(Syntax::error(

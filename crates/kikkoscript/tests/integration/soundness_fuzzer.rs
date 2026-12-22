@@ -413,14 +413,14 @@ fn proptest_string_interpolation_escape_and_shell_quote_safety() {
         ..Config::with_cases(128)
     });
 
-    // 0. Backtick command syntax is removed and rejected at lex time with the migration diagnostic.
+    // 0. Backtick command syntax is rejected at lex time.
     let backtick_err = typecheck_with_prelude(Source::source("`echo hi`"))
         .expect_err("backtick command syntax must be rejected");
     assert!(
         backtick_err
             .to_string()
-            .contains("Backtick command syntax was removed"),
-        "expected backtick migration diagnostic, got:\n{}",
+            .contains("not recognized in this context"),
+        "expected lex rejection for backtick syntax, got:\n{}",
         backtick_err
     );
 
