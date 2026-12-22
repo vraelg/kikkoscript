@@ -456,6 +456,11 @@ impl<K, V> TrailMap<K, V> {
         self.map.is_empty()
     }
 
+    #[inline]
+    pub(in crate::compiler::unify) fn len(&self) -> usize {
+        self.map.len()
+    }
+
     pub(in crate::compiler::unify) fn clear(&mut self) {
         debug_assert_eq!(self.recording_depth, 0);
         self.map.clear();
@@ -880,7 +885,7 @@ pub(in crate::compiler::unify) struct DeclScopeMark {
     impls_len: usize,
     wanted_len: usize,
     sm_len: usize,
-    ti_len: usize,
+    ti_start_id: usize,
     prev_scope_id: usize,
     live_mut_syms_len: usize,
     live_mod_syms_len: usize,
@@ -1306,7 +1311,7 @@ impl Unifier {
             impls_len: self.traits.impl_defs.len(),
             wanted_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
             sm_len: self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-            ti_len: self.traits.tuple_index_stack.last().map_or(0, Vec::len),
+            ti_start_id: self.traits.next_constraint_id,
             prev_scope_id,
             live_mut_syms_len: self.scopes.live_mut_syms.len(),
             live_mod_syms_len: self.scopes.live_mod_syms.len(),
@@ -1564,13 +1569,31 @@ impl Unifier {
             let has_local_trait = !local_trait_names.is_empty();
             if has_impls || has_local_trait {
                 resolve_res = (|| {
-                    if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
-                        if top_ti.len() > mark.ti_len {
-                            let new_tis = top_ti.split_off(mark.ti_len);
-                            let pending_ti = self.drain_resolved_tuple_indices(new_tis)?;
-                            if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
-                                top_ti.extend(pending_ti);
+                    let new_tis = if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
+                        if top_ti.iter().any(|ti| ti.id >= mark.ti_start_id) {
+                            let mut kept = Vec::with_capacity(top_ti.len());
+                            let mut extracted = Vec::new();
+                            for ti in core::mem::take(top_ti) {
+                                if ti.id >= mark.ti_start_id {
+                                    if self.traits.solved_tuple_indices.remove(&ti.id).is_none() {
+                                        extracted.push(ti);
+                                    }
+                                } else {
+                                    kept.push(ti);
+                                }
                             }
+                            *top_ti = kept;
+                            extracted
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !new_tis.is_empty() {
+                        let pending_ti = self.drain_resolved_tuple_indices(new_tis)?;
+                        if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
+                            top_ti.extend(pending_ti);
                         }
                     }
                     if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {

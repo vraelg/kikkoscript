@@ -64,6 +64,43 @@ enum BlockKind {
     Match,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FmtDoOwner {
+    /// `with`, `handler`, `on-restart`, `on-raise`, `on-warn`, `on-effect`:
+    /// the next `do` in this delimiter scope opens a `BlockKind::Match` block.
+    ImmediateMatch,
+    /// `match` waiting for its arms `do ... end` block (after any scrutinee
+    /// expression, including a `do ... end` scrutinee block).
+    Match {
+        has_expr: bool,
+        prev_is_op: bool,
+        match_idx: usize,
+    },
+    /// `handle` or `restart` waiting for its matching `with`.
+    HandleBeforeWith,
+    /// `if-let` or `when-match` waiting for its top-level `=`.
+    BindBeforeEq,
+    /// Construct expecting a `BlockKind::Normal` `do ... end` block.
+    ExpectNormalDo {
+        needs_expr: bool,
+        has_expr: bool,
+        prev_is_op: bool,
+    },
+}
+
+#[derive(Default)]
+struct ScanCaches {
+    /// Per-delimiter-depth same-line `=` lookahead cache `(stop_idx, last_eq_idx)`,
+    /// cleared on every newline so `has_assign_ahead_on_line` stays O(N) overall.
+    assign_scopes: Vec<Option<(usize, Option<usize>)>>,
+    /// Cached contiguous `|`-block `(start_idx, end_idx, is_arm)` verdict for
+    /// `is_match_arm_bar_line` so multi-line union continuations stay O(N).
+    bar_block: Option<(usize, usize, bool)>,
+    /// Lazy O(N) map from `do` opener index to matching `end` closer index,
+    /// built on demand when inspecting `match do ... end`.
+    do_to_end: Option<HashMap<usize, usize>>,
+}
+
 #[derive(Debug, Clone)]
 struct OpenDelim {
     delim: Delim,
@@ -79,6 +116,9 @@ struct OpenDelim {
     /// Tracks same-line `else if ... do` / `else if-let ... do` / `else when-match ... do`
     /// chains inside `Delim::DoEnd` so chained `do` openers share the enclosing `end`.
     else_tracker: DoEndElseTracker,
+    /// Pending keyword owners (`match`, `with`, `handle`, `if`, etc.) inside this
+    /// delimiter frame so nested scrutinee `do ... end` blocks never steal `BlockKind::Match`.
+    pending_do_owners: Vec<FmtDoOwner>,
 }
 
 /// Escapes an arbitrary Rust string into a safe KikkoScript double-quoted
@@ -326,7 +366,8 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut prev_tok_was_do_open = false;
     let mut line_tok_count: usize = 0;
     let mut type_mode = TypeMode::Value;
-    let mut pending_block_kind = BlockKind::Normal;
+    let mut root_do_owners: Vec<FmtDoOwner> = Vec::new();
+    let mut caches = ScanCaches::default();
 
     for (idx, tok) in tokens.iter().enumerate() {
         let gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
@@ -350,6 +391,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         d.else_tracker.on_sep();
                     }
                 }
+                caches.assign_scopes.clear();
                 out.push('\n');
                 at_line_start = true;
                 prev_on_line = None;
@@ -368,6 +410,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         tokens,
                         idx,
                         had_blank_line,
+                        &mut caches,
                     );
                 }
 
@@ -486,6 +529,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     outer_type_mode,
                     block_kind: BlockKind::Normal,
                     else_tracker: DoEndElseTracker::default(),
+                    pending_do_owners: Vec::new(),
                 });
                 if is_record_body {
                     type_mode = TypeMode::Value;
@@ -495,11 +539,16 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 if let Some(popped) = delim_stack.pop() {
                     type_mode = popped.outer_type_mode;
                 }
+                caches.assign_scopes.truncate(delim_stack.len() + 1);
                 if let Some(d) = delim_stack.last_mut() {
                     if d.delim == Delim::DoEnd {
                         d.else_tracker.on_nested_group_complete();
                     }
                 }
+                do_owners_on_nested_group_complete(active_do_owners(
+                    &mut root_do_owners,
+                    &mut delim_stack,
+                ));
             }
             _ if is_do_open_token(tokens, idx, &delim_stack) => {
                 cur_tok_was_do_open = true;
@@ -507,7 +556,6 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     .last_mut()
                     .is_some_and(|d| d.delim == Delim::DoEnd && d.else_tracker.on_do());
                 if is_chain_do {
-                    pending_block_kind = BlockKind::Normal;
                     type_mode = TypeMode::Value;
                 } else {
                     let (is_type_delim, block_kind) = match type_mode {
@@ -515,11 +563,12 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         TypeMode::TraitHeader => (false, BlockKind::Trait),
                         TypeMode::ImplHeader => (false, BlockKind::Normal),
                         _ => {
-                            let bk = pending_block_kind;
+                            let owners =
+                                active_do_owners(&mut root_do_owners, &mut delim_stack);
+                            let bk = consume_do_owner(src, tokens, idx, owners, &mut caches);
                             (false, bk)
                         }
                     };
-                    pending_block_kind = BlockKind::Normal;
                     delim_stack.push(OpenDelim {
                         delim: Delim::DoEnd,
                         close_indent: current_line_indent,
@@ -528,6 +577,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         outer_type_mode: TypeMode::Value,
                         block_kind,
                         else_tracker: DoEndElseTracker::default(),
+                        pending_do_owners: Vec::new(),
                     });
                     type_mode = TypeMode::Value;
                 }
@@ -536,14 +586,24 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 if let Some(popped) = delim_stack.pop() {
                     type_mode = popped.outer_type_mode;
                 }
+                caches.assign_scopes.truncate(delim_stack.len() + 1);
                 if let Some(d) = delim_stack.last_mut() {
                     if d.delim == Delim::DoEnd {
                         d.else_tracker.on_nested_group_complete();
                     }
                 }
-                pending_block_kind = BlockKind::Normal;
+                do_owners_on_nested_group_complete(active_do_owners(
+                    &mut root_do_owners,
+                    &mut delim_stack,
+                ));
             }
             _ => {
+                let next_is_field_op = next_tok.is_some_and(|n| {
+                    matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::")
+                });
+                let is_else_chain_head = delim_stack
+                    .last()
+                    .is_some_and(|d| d.delim == Delim::DoEnd && d.else_tracker.is_after_else());
                 if !delim_stack.last().is_some_and(|d| d.is_type_delim) {
                     update_type_mode_for_token(
                         src,
@@ -555,14 +615,22 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         line_tok_count,
                         &delim_stack,
                         &mut type_mode,
-                        &mut pending_block_kind,
+                        &mut caches,
                     );
+                    if type_mode == TypeMode::Value {
+                        let owners = active_do_owners(&mut root_do_owners, &mut delim_stack);
+                        update_do_owners_for_token(
+                            owners,
+                            &tok.token,
+                            idx,
+                            prev_tok_is_dot,
+                            next_is_field_op,
+                            is_else_chain_head,
+                        );
+                    }
                 }
                 if let Some(d) = delim_stack.last_mut() {
                     if d.delim == Delim::DoEnd {
-                        let next_is_field_op = next_tok.is_some_and(|n| {
-                            matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::")
-                        });
                         d.else_tracker
                             .on_token(&tok.token, prev_tok_is_dot, next_is_field_op);
                     }
@@ -625,7 +693,7 @@ fn push_indent(out: &mut String, level: usize) {
     }
 }
 
-fn is_do_open_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
+fn is_do_open_with_curly(tokens: &[RawToken<'_>], idx: usize, in_curly: bool) -> bool {
     if !matches!(&tokens[idx].token, Token::Iden(s) if s == "do") {
         return false;
     }
@@ -647,8 +715,6 @@ fn is_do_open_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDeli
             _ => {}
         }
     }
-    let enclosing = delim_stack.last();
-    let in_curly = enclosing.is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
     let next_is_eq = tokens
         .get(idx + 1)
         .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "="));
@@ -665,7 +731,14 @@ fn is_do_open_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDeli
     true
 }
 
-fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
+fn is_do_open_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
+    let in_curly = delim_stack
+        .last()
+        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+    is_do_open_with_curly(tokens, idx, in_curly)
+}
+
+fn is_end_close_with_curly(tokens: &[RawToken<'_>], idx: usize, in_curly: bool) -> bool {
     if !matches!(&tokens[idx].token, Token::Iden(s) if s == "end") {
         return false;
     }
@@ -687,9 +760,6 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
             _ => {}
         }
     }
-    let in_curly = delim_stack
-        .last()
-        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
     let next_is_eq = tokens
         .get(idx + 1)
         .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "="));
@@ -697,6 +767,324 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
         return false;
     }
     true
+}
+
+fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
+    let in_curly = delim_stack
+        .last()
+        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+    is_end_close_with_curly(tokens, idx, in_curly)
+}
+
+fn active_do_owners<'a>(
+    root: &'a mut Vec<FmtDoOwner>,
+    delim_stack: &'a mut [OpenDelim],
+) -> &'a mut Vec<FmtDoOwner> {
+    if let Some(top) = delim_stack.last_mut() {
+        &mut top.pending_do_owners
+    } else {
+        root
+    }
+}
+
+fn do_owners_on_nested_group_complete(owners: &mut [FmtDoOwner]) {
+    if let Some(
+        FmtDoOwner::Match {
+            ref mut has_expr,
+            ref mut prev_is_op,
+            ..
+        }
+        | FmtDoOwner::ExpectNormalDo {
+            ref mut has_expr,
+            ref mut prev_is_op,
+            ..
+        },
+    ) = owners.last_mut()
+    {
+        *has_expr = true;
+        *prev_is_op = false;
+    }
+}
+
+fn update_do_owners_for_token(
+    owners: &mut Vec<FmtDoOwner>,
+    tok: &Token,
+    idx: usize,
+    prev_is_dot: bool,
+    next_is_field_op: bool,
+    is_else_chain_head: bool,
+) {
+    match tok {
+        Token::Label(_) | Token::Lit(_) => do_owners_on_nested_group_complete(owners),
+        Token::Op(op, _) => {
+            if op == "=" && matches!(owners.last(), Some(FmtDoOwner::BindBeforeEq)) {
+                *owners.last_mut().unwrap() = FmtDoOwner::ExpectNormalDo {
+                    needs_expr: true,
+                    has_expr: false,
+                    prev_is_op: true,
+                };
+            } else if let Some(
+                FmtDoOwner::Match {
+                    ref mut prev_is_op, ..
+                }
+                | FmtDoOwner::ExpectNormalDo {
+                    ref mut prev_is_op, ..
+                },
+            ) = owners.last_mut()
+            {
+                *prev_is_op = true;
+            }
+        }
+        Token::Iden(word) => {
+            if prev_is_dot || next_is_field_op {
+                do_owners_on_nested_group_complete(owners);
+                return;
+            }
+            match word.as_str() {
+                "with" => {
+                    if matches!(owners.last(), Some(FmtDoOwner::HandleBeforeWith)) {
+                        *owners.last_mut().unwrap() = FmtDoOwner::ImmediateMatch;
+                    } else {
+                        owners.push(FmtDoOwner::ImmediateMatch);
+                    }
+                }
+                "handler" | "on-restart" | "on-raise" | "on-warn" | "on-effect" => {
+                    owners.push(FmtDoOwner::ImmediateMatch);
+                }
+                "match" => {
+                    owners.push(FmtDoOwner::Match {
+                        has_expr: false,
+                        prev_is_op: true,
+                        match_idx: idx,
+                    });
+                }
+                "handle" | "restart" => {
+                    owners.push(FmtDoOwner::HandleBeforeWith);
+                }
+                "if-let" | "when-match" => {
+                    if !is_else_chain_head {
+                        owners.push(FmtDoOwner::BindBeforeEq);
+                    }
+                }
+                "if" => {
+                    if !is_else_chain_head
+                        && !matches!(owners.last(), Some(FmtDoOwner::BindBeforeEq))
+                    {
+                        owners.push(FmtDoOwner::ExpectNormalDo {
+                            needs_expr: true,
+                            has_expr: false,
+                            prev_is_op: true,
+                        });
+                    }
+                }
+                "when-pipe" | "some-pipe" => {
+                    owners.push(FmtDoOwner::ExpectNormalDo {
+                        needs_expr: true,
+                        has_expr: false,
+                        prev_is_op: true,
+                    });
+                }
+                "mod" => {
+                    owners.push(FmtDoOwner::ExpectNormalDo {
+                        needs_expr: false,
+                        has_expr: false,
+                        prev_is_op: false,
+                    });
+                }
+                "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where" => {
+                    if let Some(
+                        FmtDoOwner::Match {
+                            ref mut prev_is_op, ..
+                        }
+                        | FmtDoOwner::ExpectNormalDo {
+                            ref mut prev_is_op, ..
+                        },
+                    ) = owners.last_mut()
+                    {
+                        *prev_is_op = true;
+                    }
+                }
+                _ => do_owners_on_nested_group_complete(owners),
+            }
+        }
+        Token::Open(_) | Token::Close(_) | Token::Sep | Token::Discard => {}
+    }
+}
+
+fn build_do_to_end_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    let mut stack: Vec<(Delim, usize, DoEndElseTracker)> = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if i > 0
+            && tokens[i - 1].end <= tok.start
+            && src[tokens[i - 1].end..tok.start].contains('\n')
+        {
+            if let Some((Delim::DoEnd, _, tr)) = stack.last_mut() {
+                tr.on_sep();
+            }
+        }
+        let in_curly = stack
+            .last()
+            .is_some_and(|(d, _, _)| matches!(d, Delim::Curly | Delim::NsCurly(_)));
+        let prev_tok_is_dot =
+            i > 0 && matches!(&tokens[i - 1].token, Token::Op(op, _) if op == ".");
+        let next_is_field_op = tokens
+            .get(i + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
+        match &tok.token {
+            Token::Open(d) => stack.push((d.clone(), i, DoEndElseTracker::default())),
+            Token::Close(_) => {
+                stack.pop();
+                if let Some((Delim::DoEnd, _, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
+            }
+            _ if is_do_open_with_curly(tokens, i, in_curly) => {
+                let is_chain = stack
+                    .last_mut()
+                    .is_some_and(|(d, _, tr)| *d == Delim::DoEnd && tr.on_do());
+                if !is_chain {
+                    stack.push((Delim::DoEnd, i, DoEndElseTracker::default()));
+                }
+            }
+            _ if is_end_close_with_curly(tokens, i, in_curly) => {
+                if let Some((Delim::DoEnd, open_idx, _)) = stack.pop() {
+                    map.insert(open_idx, i);
+                }
+                if let Some((Delim::DoEnd, _, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
+            }
+            _ => {
+                if let Some((Delim::DoEnd, _, tr)) = stack.last_mut() {
+                    tr.on_token(&tok.token, prev_tok_is_dot, next_is_field_op);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn do_block_has_following_match_do(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    do_idx: usize,
+    caches: &mut ScanCaches,
+) -> bool {
+    let map = caches
+        .do_to_end
+        .get_or_insert_with(|| build_do_to_end_map(src, tokens));
+    let Some(&end_idx) = map.get(&do_idx) else {
+        return false;
+    };
+    let mut i = end_idx + 1;
+    let mut stack: Vec<(Delim, DoEndElseTracker)> = Vec::new();
+    while i < tokens.len() {
+        let prev = &tokens[i - 1];
+        let curr = &tokens[i];
+        if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
+            if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                tr.on_sep();
+            }
+            if stack.is_empty() {
+                return false;
+            }
+        }
+        let in_curly = stack
+            .last()
+            .is_some_and(|(d, _)| matches!(d, Delim::Curly | Delim::NsCurly(_)));
+        let prev_tok_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
+        let next_is_field_op = tokens
+            .get(i + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
+        match &curr.token {
+            Token::Open(d) => stack.push((d.clone(), DoEndElseTracker::default())),
+            Token::Close(_) => {
+                if stack.is_empty() {
+                    return false;
+                }
+                stack.pop();
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
+            }
+            _ if is_do_open_with_curly(tokens, i, in_curly) => {
+                if stack.is_empty() {
+                    return true;
+                }
+                let is_chain = stack
+                    .last_mut()
+                    .is_some_and(|(d, tr)| *d == Delim::DoEnd && tr.on_do());
+                if !is_chain {
+                    stack.push((Delim::DoEnd, DoEndElseTracker::default()));
+                }
+            }
+            _ if is_end_close_with_curly(tokens, i, in_curly) => {
+                if stack.is_empty() {
+                    return false;
+                }
+                stack.pop();
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
+            }
+            Token::Op(op, _)
+                if stack.is_empty()
+                    && matches!(op.as_str(), "," | "=" | "->" | "|>" | "|?>") =>
+            {
+                return false;
+            }
+            _ => {
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_token(&curr.token, prev_tok_is_dot, next_is_field_op);
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn consume_do_owner(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    do_idx: usize,
+    owners: &mut Vec<FmtDoOwner>,
+    caches: &mut ScanCaches,
+) -> BlockKind {
+    match owners.last().copied() {
+        Some(FmtDoOwner::ImmediateMatch) => {
+            owners.pop();
+            BlockKind::Match
+        }
+        Some(FmtDoOwner::Match {
+            has_expr,
+            prev_is_op,
+            match_idx,
+        }) => {
+            let is_arms_block = (has_expr && !prev_is_op)
+                || (!has_expr
+                    && do_idx == match_idx + 1
+                    && !do_block_has_following_match_do(src, tokens, do_idx, caches));
+            if is_arms_block {
+                owners.pop();
+                BlockKind::Match
+            } else {
+                BlockKind::Normal
+            }
+        }
+        Some(FmtDoOwner::ExpectNormalDo {
+            needs_expr,
+            has_expr,
+            prev_is_op,
+        }) => {
+            if !needs_expr || (has_expr && !prev_is_op) {
+                owners.pop();
+            }
+            BlockKind::Normal
+        }
+        Some(FmtDoOwner::HandleBeforeWith | FmtDoOwner::BindBeforeEq) | None => BlockKind::Normal,
+    }
 }
 
 /// Returns `true` when an interpolated multi-quote double-quoted string body
@@ -909,47 +1297,103 @@ fn is_decl_head_keyword(tok: &RawToken<'_>) -> bool {
     ) || matches!(&tok.token, Token::Op(op, _) if op == "@")
 }
 
-/// Returns `true` when `tokens[bar_idx]` is a leading `|` introducing a new
-/// `match`/`handle`/`restart` arm (including stacked cross-line arms) rather
-/// than a multiline union-type continuation after an inline `::` annotation.
-fn is_match_arm_bar_line(src: &str, tokens: &[RawToken<'_>], bar_idx: usize) -> bool {
+/// Scans a contiguous `|`-prefixed block starting at `bar_idx` and returns
+/// `(end_idx, is_match_arm)` using delimiter- and `else if`-aware `do`/`end`
+/// tracking so `.do`, `{ do = ... }`, `{ do :: ... }`, and chained `else if`
+/// blocks never desynchronize depth.
+fn scan_match_arm_bar_line(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    bar_idx: usize,
+) -> (usize, bool) {
     if !matches!(&tokens[bar_idx].token, Token::Op(op, _) if op == "|") {
-        return false;
+        return (bar_idx, false);
     }
-    let mut depth: usize = 0;
+    let mut stack: Vec<(Delim, DoEndElseTracker)> = Vec::new();
     let mut i = bar_idx + 1;
     while i < tokens.len() {
         let prev = &tokens[i - 1];
         let curr = &tokens[i];
-        if depth == 0 && prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
-            if matches!(&curr.token, Token::Op(op, _) if op == "|") {
-                i += 1;
-                continue;
+        if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
+            if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                tr.on_sep();
             }
-            break;
+            if stack.is_empty() {
+                if matches!(&curr.token, Token::Op(op, _) if op == "|") {
+                    i += 1;
+                    continue;
+                }
+                return (i, false);
+            }
         }
+        let in_curly = stack
+            .last()
+            .is_some_and(|(d, _)| matches!(d, Delim::Curly | Delim::NsCurly(_)));
+        let prev_tok_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
+        let next_is_field_op = tokens
+            .get(i + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
         match &curr.token {
-            Token::Open(_) => depth += 1,
+            Token::Open(d) => stack.push((d.clone(), DoEndElseTracker::default())),
             Token::Close(_) => {
-                if depth == 0 {
-                    break;
+                if stack.is_empty() {
+                    return (i, false);
                 }
-                depth -= 1;
-            }
-            Token::Iden(kw) if kw == "do" => depth += 1,
-            Token::Iden(kw) if kw == "end" => {
-                if depth == 0 {
-                    break;
+                stack.pop();
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
                 }
-                depth -= 1;
             }
-            Token::Op(op, _) if depth == 0 && op == "->" => return true,
-            Token::Op(op, _) if depth == 0 && op == "=" => return false,
-            _ => {}
+            _ if is_do_open_with_curly(tokens, i, in_curly) => {
+                let is_chain = stack
+                    .last_mut()
+                    .is_some_and(|(d, tr)| *d == Delim::DoEnd && tr.on_do());
+                if !is_chain {
+                    stack.push((Delim::DoEnd, DoEndElseTracker::default()));
+                }
+            }
+            _ if is_end_close_with_curly(tokens, i, in_curly) => {
+                if stack.is_empty() {
+                    return (i, false);
+                }
+                stack.pop();
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
+            }
+            Token::Op(op, _) if stack.is_empty() && op == "->" => return (i, true),
+            Token::Op(op, _) if stack.is_empty() && op == "=" => return (i, false),
+            _ => {
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_token(&curr.token, prev_tok_is_dot, next_is_field_op);
+                }
+            }
         }
         i += 1;
     }
-    false
+    (tokens.len(), false)
+}
+
+/// Returns `true` when `tokens[bar_idx]` is a leading `|` introducing a new
+/// `match`/`handle`/`restart` arm (including stacked cross-line arms) rather
+/// than a multiline union-type continuation after an inline `::` annotation.
+fn is_match_arm_bar_line(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    bar_idx: usize,
+    caches: &mut ScanCaches,
+) -> bool {
+    if !matches!(&tokens[bar_idx].token, Token::Op(op, _) if op == "|") {
+        return false;
+    }
+    if let Some((s, e, verdict)) = caches.bar_block {
+        if s <= bar_idx && bar_idx < e {
+            return verdict;
+        }
+    }
+    let (end_idx, verdict) = scan_match_arm_bar_line(src, tokens, bar_idx);
+    caches.bar_block = Some((bar_idx, end_idx, verdict));
+    verdict
 }
 
 fn transition_type_mode_on_newline(
@@ -959,6 +1403,7 @@ fn transition_type_mode_on_newline(
     tokens: &[RawToken<'_>],
     next_idx: usize,
     had_blank_line: bool,
+    caches: &mut ScanCaches,
 ) -> TypeMode {
     let next_first = &tokens[next_idx];
     if had_blank_line {
@@ -1026,7 +1471,7 @@ fn transition_type_mode_on_newline(
             }
         }
         TypeMode::InlineTypeAnn => {
-            if is_match_arm_bar_line(src, tokens, next_idx) {
+            if is_match_arm_bar_line(src, tokens, next_idx, caches) {
                 return TypeMode::Value;
             }
             let prev_cont = prev_last.is_some_and(|p| {
@@ -1044,36 +1489,97 @@ fn transition_type_mode_on_newline(
     }
 }
 
-fn has_assign_ahead_on_line(src: &str, tokens: &[RawToken<'_>], colon_idx: usize) -> bool {
-    let mut depth: usize = 0;
+fn scan_assign_ahead_on_line(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    colon_idx: usize,
+    enclosing_in_curly: bool,
+) -> (usize, Option<usize>) {
+    let mut stack: Vec<(Delim, DoEndElseTracker)> = Vec::new();
+    let mut last_eq: Option<usize> = None;
     let mut i = colon_idx + 1;
     while i < tokens.len() {
         let prev = &tokens[i - 1];
         let curr = &tokens[i];
-        if depth == 0 && prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
-            break;
+        if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
+            if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                tr.on_sep();
+            }
+            if stack.is_empty() {
+                break;
+            }
         }
+        let in_curly = stack.last().map_or(enclosing_in_curly, |(d, _)| {
+            matches!(d, Delim::Curly | Delim::NsCurly(_))
+        });
+        let prev_tok_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
+        let next_is_field_op = tokens
+            .get(i + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
         match &curr.token {
-            Token::Open(_) => depth += 1,
+            Token::Open(d) => stack.push((d.clone(), DoEndElseTracker::default())),
             Token::Close(_) => {
-                if depth == 0 {
+                if stack.is_empty() {
                     break;
                 }
-                depth -= 1;
+                stack.pop();
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
             }
-            Token::Iden(kw) if kw == "do" => depth += 1,
-            Token::Iden(kw) if kw == "end" => {
-                if depth == 0 {
+            _ if is_do_open_with_curly(tokens, i, in_curly) => {
+                let is_chain = stack
+                    .last_mut()
+                    .is_some_and(|(d, tr)| *d == Delim::DoEnd && tr.on_do());
+                if !is_chain {
+                    stack.push((Delim::DoEnd, DoEndElseTracker::default()));
+                }
+            }
+            _ if is_end_close_with_curly(tokens, i, in_curly) => {
+                if stack.is_empty() {
                     break;
                 }
-                depth -= 1;
+                stack.pop();
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_nested_group_complete();
+                }
             }
-            Token::Op(op, _) if depth == 0 && op == "=" => return true,
-            _ => {}
+            Token::Op(op, _) if stack.is_empty() && op == "," => break,
+            Token::Op(op, _) if stack.is_empty() && op == "=" => last_eq = Some(i),
+            _ => {
+                if let Some((Delim::DoEnd, tr)) = stack.last_mut() {
+                    tr.on_token(&curr.token, prev_tok_is_dot, next_is_field_op);
+                }
+            }
         }
         i += 1;
     }
-    false
+    (i, last_eq)
+}
+
+fn has_assign_ahead_on_line(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    colon_idx: usize,
+    delim_stack: &[OpenDelim],
+    caches: &mut ScanCaches,
+) -> bool {
+    let scope_depth = delim_stack.len();
+    if let Some(Some((stop_idx, last_eq))) = caches.assign_scopes.get(scope_depth).copied() {
+        if colon_idx < stop_idx {
+            return last_eq.is_some_and(|p| p > colon_idx);
+        }
+    }
+    let enclosing_in_curly = delim_stack
+        .last()
+        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+    let (stop_idx, last_eq) =
+        scan_assign_ahead_on_line(src, tokens, colon_idx, enclosing_in_curly);
+    if caches.assign_scopes.len() <= scope_depth {
+        caches.assign_scopes.resize(scope_depth + 1, None);
+    }
+    caches.assign_scopes[scope_depth] = Some((stop_idx, last_eq));
+    last_eq.is_some_and(|p| p > colon_idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1087,7 +1593,7 @@ fn update_type_mode_for_token(
     line_tok_count: usize,
     delim_stack: &[OpenDelim],
     type_mode: &mut TypeMode,
-    pending_block_kind: &mut BlockKind,
+    caches: &mut ScanCaches,
 ) {
     let tok = &tokens[idx];
     let next_is_label = next_tok.is_some_and(|n| matches!(n.token, Token::Label(_)));
@@ -1109,22 +1615,6 @@ fn update_type_mode_for_token(
             Token::Iden(kw) if !prev_is_dot && kw == "impl" && !next_is_eq_or_colon => {
                 *type_mode = TypeMode::ImplHeader;
             }
-            Token::Iden(kw)
-                if !prev_is_dot
-                    && !next_is_eq_or_colon
-                    && matches!(
-                        kw.as_str(),
-                        "match"
-                            | "with"
-                            | "handler"
-                            | "on-restart"
-                            | "on-raise"
-                            | "on-warn"
-                            | "on-effect"
-                    ) =>
-            {
-                *pending_block_kind = BlockKind::Match;
-            }
             Token::Op(op, _) if op == "::" => {
                 let enclosing_block = delim_stack.last();
                 let in_trait = enclosing_block
@@ -1141,7 +1631,9 @@ fn update_type_mode_for_token(
                     *type_mode = TypeMode::FullTypeSig;
                 } else if in_match {
                     *type_mode = TypeMode::InlineTypeAnn;
-                } else if standalone_sig_head || has_assign_ahead_on_line(src, tokens, idx) {
+                } else if standalone_sig_head
+                    || has_assign_ahead_on_line(src, tokens, idx, delim_stack, caches)
+                {
                     *type_mode = TypeMode::FullTypeSig;
                 } else {
                     *type_mode = TypeMode::InlineTypeAnn;
@@ -1781,6 +2273,72 @@ end
         assert_eq!(
             once, twice,
             "tuple projection and or-pattern formatting must be idempotent"
+        );
+    }
+
+    #[test]
+    fn r1_b_m2_formats_match_scrutinee_do_block_and_do_record_fields_idempotently() {
+        let scrut_do = "\
+match do
+    f :: List[Int] -> Option[Int]
+    f = xs -> Some [1]
+    f []
+end do
+    | Some _ -> 1
+    | None -> 0
+end
+";
+        let s1 = format_source(scrut_do).expect("format match do scrutinee");
+        assert_eq!(s1, scrut_do);
+        let s2 = format_source(&s1).expect("reformat match do scrutinee");
+        assert_eq!(s1, s2);
+
+        let rec_do_sig = "mut r :: { do :: List[Int] } -> Option[Int] = f\n";
+        let r1 = format_source(rec_do_sig).expect("format mut sig with do field");
+        assert_eq!(r1, rec_do_sig);
+        let r2 = format_source(&r1).expect("reformat mut sig with do field");
+        assert_eq!(r1, r2);
+
+        let bar_rec_do = "\
+m = x -> match x do
+    | 0 -> y :: Int | String
+    | Span { do = 1 } | Some [1] -> 2
+end
+";
+        let b1 = format_source(bar_rec_do).expect("format match arm with do field");
+        assert_eq!(b1, bar_rec_do);
+        let b2 = format_source(&b1).expect("reformat match arm with do field");
+        assert_eq!(b1, b2);
+    }
+
+    #[test]
+    fn r1_a_m1_linear_lookahead_for_stacked_bar_unions_and_inline_colons() {
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+
+        let mut stacked = String::from("x = y :: Int\n");
+        for _ in 0..3_000 {
+            stacked.push_str("| Int\n");
+        }
+        let s_out = format_source(&stacked).expect("format 3000 stacked bar lines");
+        assert!(s_out.contains("x = y :: Int"));
+
+        let mut inline_colons = String::from("z = ");
+        for i in 0..1_500 {
+            if i > 0 {
+                inline_colons.push_str(" + ");
+            }
+            inline_colons.push_str("a :: Int");
+        }
+        inline_colons.push('\n');
+        let c_out = format_source(&inline_colons).expect("format 1500 inline :: on one line");
+        assert!(c_out.starts_with("z = a :: Int"));
+
+        #[cfg(feature = "std")]
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "R1-A-M1 formatter lookahead took too long: {:?}",
+            t0.elapsed()
         );
     }
 }

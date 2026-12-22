@@ -74,7 +74,18 @@ pub(super) fn visit_ty_structural<'a, R>(
                 loop {
                     match er {
                         EffectRow::Empty => break,
-                        EffectRow::Extend { tail, .. } => er = tail,
+                        EffectRow::Extend { tail, .. } => {
+                            if let Some(ref mut b) = budget {
+                                if *b == 0 {
+                                    if let ControlFlow::Break(r) = on_exhausted() {
+                                        return Some(r);
+                                    }
+                                    break;
+                                }
+                                *b -= 1;
+                            }
+                            er = tail;
+                        }
                         EffectRow::Var(rv) => {
                             if let ControlFlow::Break(r) = visit(StructuralEvent::EffectRowVar(*rv))
                             {
@@ -126,8 +137,8 @@ pub(super) fn visit_ty_structural<'a, R>(
             | Ty::Never
             | Ty::Singleton(_)
             | Ty::Var(_)
-            | Ty::Skolem(_, _)
-            | _ => {}
+            | Ty::Skolem(_, _) => {}
+            _ => unreachable!("unhandled Ty variant in visit_ty_structural"),
         }
     }
     None
@@ -318,6 +329,24 @@ fn visit_ty_dag_raw_cf<'a, R>(
                                     visit(TyDagEvent::UnboundTyVar(cur_id, record.as_deref()))?;
                                     if opts.follow_record_constraints {
                                         if let Some(rc) = record {
+                                            let add_len = rc
+                                                .fields
+                                                .len()
+                                                .saturating_add(usize::from(rc.homogeneous.is_some()));
+                                            if opts.bound_stack_by_steps
+                                                && opts.step_limit.is_some_and(|limit| {
+                                                    steps
+                                                        .saturating_add(stack.len())
+                                                        .saturating_add(add_len)
+                                                        > limit
+                                                })
+                                            {
+                                                if let Some(limit) = opts.step_limit {
+                                                    *steps = limit;
+                                                }
+                                                on_limit()?;
+                                                break;
+                                            }
                                             for fty in rc.fields.values() {
                                                 stack.push((TyDagWork::Ty(fty), depth + 1));
                                             }
@@ -380,8 +409,8 @@ fn visit_ty_dag_raw_cf<'a, R>(
                     | Ty::Regex
                     | Ty::Never
                     | Ty::Singleton(_)
-                    | Ty::Skolem(_, _)
-                    | _ => {}
+                    | Ty::Skolem(_, _) => {}
+                    _ => unreachable!("unhandled Ty variant in visit_ty_dag_raw_cf"),
                 }
             }
             TyDagWork::EffectRow(start_er) => {

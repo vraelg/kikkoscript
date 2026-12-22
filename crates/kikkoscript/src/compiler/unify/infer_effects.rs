@@ -1027,6 +1027,7 @@ impl Unifier {
             Ty::Union(ms) => Some(ms),
             _ => None,
         };
+        let all_root_whole_binders = alts.iter().all(|a| is_root_whole_binder(&a.item));
         let mut matched_alt_bounds: Vec<Vec<(UniqueSymbol, Ty)>> =
             Vec::with_capacity(alts.len());
         let mut matched_typed_domains: Vec<Ty> = Vec::new();
@@ -1046,32 +1047,103 @@ impl Unifier {
                 (union_members.as_ref(), &alt.item)
             {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
-                let matching: Vec<Ty> = members
-                    .iter()
-                    .filter(|m| self.check_subtype_speculative(m, &ann_ty, &ty_expr.span))
-                    .cloned()
-                    .collect();
-                if matching.is_empty() {
-                    let err = Syntax::error(
+                if all_root_whole_binders {
+                    // Bare root whole-scrutinee typed union splitting: every
+                    // alternative binds at the exact same root position, so
+                    // runtime erasure of `::` cannot bind a subpattern from the
+                    // wrong union member provided `expected <: covered`.
+                    let matching: Vec<Ty> = members
+                        .iter()
+                        .filter(|m| self.check_subtype_speculative(m, &ann_ty, &ty_expr.span))
+                        .cloned()
+                        .collect();
+                    if matching.is_empty() {
+                        let err = Syntax::error(
+                            &format!(
+                                "Pattern type annotation `{}` does not match any member of union `{}`",
+                                self.resolve_ty(&ann_ty),
+                                self.resolve_ty(expected)
+                            ),
+                            &ty_expr.span,
+                        );
+                        if in_inter {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    has_runtime_irrefutable_typed = true;
+                    matched_typed_domains.push(ann_ty.clone());
+                    if in_inter {
+                        let mark = self.begin_trail();
+                        match self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label) {
+                            Ok(()) => {
+                                self.commit_trail(mark);
+                                matched_alt_bounds.push(alt_bound);
+                            }
+                            Err(err) => {
+                                self.rollback_trail(mark);
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    } else {
+                        self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label)?;
+                        matched_alt_bounds.push(alt_bound);
+                    }
+                    continue;
+                }
+
+                // Structural or mixed `Pattern::Typed(inner, ann_ty)` over a
+                // union: inline `::` annotations are erased at runtime, so we
+                // narrow `expected` strictly via runtime-discriminated
+                // structure and require `runtime_narrowed <: ann_ty`.
+                self.check_untagged_record_union_overlap_for_pat(
+                    &inner.item,
+                    members,
+                    &inner.span,
+                )?;
+                let runtime_narrowed = match self.filter_union_for_pattern(members, &inner.item) {
+                    Some(matched) if matched.is_empty() => {
+                        let err = Syntax::error(
+                            &format!(
+                                "Pattern does not match any member of union `{}`",
+                                self.resolve_ty(expected)
+                            ),
+                            &inner.span,
+                        );
+                        if in_inter {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Some(matched) => Ty::union(matched),
+                    None => expected.clone(),
+                };
+                let sub_mark = self.begin_trail();
+                let sub_ok = self
+                    .check_subtype(&runtime_narrowed, &ann_ty, &ty_expr.span)
+                    .is_ok();
+                if sub_ok {
+                    self.commit_trail(sub_mark);
+                } else {
+                    self.rollback_trail(sub_mark);
+                    return Err(Syntax::error(
                         &format!(
-                            "Pattern type annotation `{}` does not match any member of union `{}`",
+                            "Pattern type annotation `{}` cannot narrow union `{}`: runtime pattern can match `{}` (inline `::` annotations are erased at runtime and cannot discriminate overlapping union members)",
                             self.resolve_ty(&ann_ty),
-                            self.resolve_ty(expected)
+                            self.resolve_ty(expected),
+                            self.resolve_ty(&runtime_narrowed)
                         ),
                         &ty_expr.span,
-                    );
-                    if in_inter {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                        continue;
-                    }
-                    return Err(err);
+                    ));
                 }
-                if is_unconditional_wildcard(&inner.item) {
-                    has_runtime_irrefutable_typed = true;
-                }
-                matched_typed_domains.push(ann_ty.clone());
                 if in_inter {
                     let mark = self.begin_trail();
                     match self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label) {
@@ -1081,9 +1153,7 @@ impl Unifier {
                         }
                         Err(err) => {
                             self.rollback_trail(mark);
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
+                            return Err(err);
                         }
                     }
                 } else {
@@ -1098,13 +1168,26 @@ impl Unifier {
                 match self.bind_pattern(alt, expected, &mut alt_bound, allow_open_label) {
                     Ok(()) => {
                         self.commit_trail(mark);
-                        if is_unconditional_wildcard(&alt.item) {
+                        if all_root_whole_binders {
                             matched_typed_domains.push(expected.clone());
                         }
                         matched_alt_bounds.push(alt_bound);
                     }
                     Err(err) => {
                         self.rollback_trail(mark);
+                        if !all_root_whole_binders
+                            && pattern_contains_typed(&alt.item)
+                            && self.pat_can_match_ty_conservative(&alt.item, expected)
+                        {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern type annotation cannot narrow `{}` at runtime: {} (inline `::` annotations are erased at runtime and cannot discriminate overlapping union or intersection cases)",
+                                    self.resolve_ty(expected),
+                                    err.reason()
+                                ),
+                                &alt.span,
+                            ));
+                        }
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -1112,7 +1195,7 @@ impl Unifier {
                 }
             } else {
                 self.bind_pattern(alt, expected, &mut alt_bound, allow_open_label)?;
-                if is_unconditional_wildcard(&alt.item) {
+                if all_root_whole_binders {
                     matched_typed_domains.push(expected.clone());
                 }
                 matched_alt_bounds.push(alt_bound);
@@ -1422,5 +1505,33 @@ pub(super) fn is_unconditional_wildcard(pat: &Pattern<UniqueSymbol>) -> bool {
         Pattern::Typed(inner, _) | Pattern::As(_, inner) => is_unconditional_wildcard(&inner.item),
         Pattern::Or(alts) => alts.iter().any(|a| is_unconditional_wildcard(&a.item)),
         _ => false,
+    }
+}
+
+fn is_root_whole_binder(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Wildcard | Pattern::Symbol(_) => true,
+        Pattern::Typed(inner, _) | Pattern::As(_, inner) => is_root_whole_binder(&inner.item),
+        _ => false,
+    }
+}
+
+fn pattern_contains_typed(pat: &Pattern<UniqueSymbol>) -> bool {
+    match pat {
+        Pattern::Typed(_, _) => true,
+        Pattern::Label(_, inner) | Pattern::As(_, inner) => pattern_contains_typed(&inner.item),
+        Pattern::Tuple(elems) | Pattern::Or(elems) => {
+            elems.iter().any(|e| pattern_contains_typed(&e.item))
+        }
+        Pattern::List { head, rest } => {
+            head.iter().any(|e| pattern_contains_typed(&e.item))
+                || rest
+                    .as_deref()
+                    .is_some_and(|r| pattern_contains_typed(&r.item))
+        }
+        Pattern::Record { fields, .. } => {
+            fields.iter().any(|(_, p)| pattern_contains_typed(&p.item))
+        }
+        Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => false,
     }
 }

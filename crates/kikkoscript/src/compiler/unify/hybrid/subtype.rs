@@ -3647,6 +3647,12 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (f1, t1) = self.flatten_field_row(r1);
         let (f2, t2) = self.flatten_field_row(r2);
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            f1.len().saturating_add(f2.len()),
+            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+            span,
+        )?;
         for k in f1.keys() {
             self.charge_ty_str_unify_steps(k, span)?;
         }
@@ -3681,6 +3687,12 @@ impl Unifier {
             Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
             None => (BTreeMap::new(), None),
         };
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            extra1.len().saturating_add(extra2.len()),
+            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+            span,
+        )?;
         for k in extra1.keys() {
             self.charge_ty_str_unify_steps(k, span)?;
         }
@@ -3755,6 +3767,12 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (f1, t1) = self.flatten_field_row(r1);
         let (f2, t2) = self.flatten_field_row(r2);
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            f1.len().saturating_add(f2.len()),
+            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+            span,
+        )?;
         for tag in f1.keys() {
             self.charge_ty_str_unify_steps(tag, span)?;
         }
@@ -3790,6 +3808,12 @@ impl Unifier {
             Some(v) => self.flatten_field_row(&FieldRow::Var(v)),
             None => (BTreeMap::new(), None),
         };
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            more1.len().saturating_add(more2.len()),
+            "Type inference exceeded unification complexity limit (type is too large or deeply nested)",
+            span,
+        )?;
         for tag in more1.keys() {
             self.charge_ty_str_unify_steps(tag, span)?;
         }
@@ -4675,6 +4699,38 @@ mod r22_r23_subtype_metering_tests {
         assert!(
             hit_var_limit,
             "repeated shared-label variant subtyping must trip MAX_UNIFY_STEPS"
+        );
+    }
+
+    #[test]
+    fn r1_a_l1_short_labels_meter_field_counts_in_record_and_variant_subtyping() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let mut fields = BTreeMap::new();
+        for i in 0..100usize {
+            fields.insert(format!("f{}", i), Ty::Int);
+        }
+        let row = FieldRow::from_fields(fields, None);
+        let meta = crate::compiler::hoist::HoistMeta::default();
+
+        let mut u_rec = Unifier::new(&meta);
+        let before_rec = u_rec.limits.unify_steps;
+        u_rec
+            .check_subtype_record_record(&row, &row, &span)
+            .expect("100-field record subtype fits within MAX_UNIFY_STEPS");
+        assert!(
+            u_rec.limits.unify_steps - before_rec >= 200,
+            "expected record subtyping to charge f1.len() + f2.len() steps"
+        );
+
+        let mut u_var = Unifier::new(&meta);
+        let before_var = u_var.limits.unify_steps;
+        u_var
+            .check_subtype_variant_variant(&row, &row, &span)
+            .expect("100-tag variant subtype fits within MAX_UNIFY_STEPS");
+        assert!(
+            u_var.limits.unify_steps - before_var >= 200,
+            "expected variant subtyping to charge f1.len() + f2.len() steps"
         );
     }
 }

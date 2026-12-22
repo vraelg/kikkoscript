@@ -49,7 +49,7 @@ assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 ;   bind at `Prec::Field` (tighter than calls and `**`):
 ;   `add -5 +3` -> `(add (-5)) (+3)`, `-2 ** 2 == 4`, `-(2 ** 2) == -4`.
 ; - `~` is strictly binary `String -> String -> String` (no unary `~`, no auto-coercion).
-; - `++` is strictly binary sequence concatenation (`[a] ++ [a]`, `Bytes ++ Bytes`).
+; - `++` is strictly binary sequence concatenation (`List[a] ++ List[a]`, `Bytes ++ Bytes`).
 ; - Purely binary ops accept symmetric spacing (`a ~ b` or `a~b`, multiline `a ~\n b`)
 ;   and reject asymmetric spacing typos (`a ~b`, `a~ b`, `a* b`).
 sum-two = a b -> a + b

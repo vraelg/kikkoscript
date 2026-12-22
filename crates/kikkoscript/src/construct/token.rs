@@ -587,8 +587,13 @@ enum InnerDoOwner {
     HandleBeforeWith,
     /// Nested `if-let` or `when-match` waiting for its `=`.
     BindBeforeEq,
-    /// Construct expecting a single `do ... end` block.
-    ExpectDo,
+    /// Construct expecting a single `do ... end` block (after an expression
+    /// when `needs_expr` is `true`).
+    ExpectDo {
+        needs_expr: bool,
+        has_expr: bool,
+        prev_is_op: bool,
+    },
 }
 
 /// Tracks same-line `else if ... do` / `else if-let ... do` / `else when-match ... do`
@@ -603,6 +608,11 @@ pub struct DoEndElseTracker {
 
 impl DoEndElseTracker {
     #[inline]
+    pub fn is_after_else(&self) -> bool {
+        self.state == ElseChainState::AfterElse
+    }
+
+    #[inline]
     pub fn on_sep(&mut self) {
         if self.state == ElseChainState::AfterElse {
             self.state = ElseChainState::None;
@@ -611,6 +621,15 @@ impl DoEndElseTracker {
 
     #[inline]
     pub fn on_nested_group_complete(&mut self) {
+        if let Some(InnerDoOwner::ExpectDo {
+            ref mut has_expr,
+            ref mut prev_is_op,
+            ..
+        }) = self.inner.last_mut()
+        {
+            *has_expr = true;
+            *prev_is_op = false;
+        }
         match self.state {
             ElseChainState::AfterElse => self.state = ElseChainState::None,
             ElseChainState::ReadingCond {
@@ -630,8 +649,15 @@ impl DoEndElseTracker {
     /// `else if-let` / `else when-match` chain (sharing the enclosing `end`),
     /// or `false` when it opens a normal nested `do ... end` block.
     pub fn on_do(&mut self) -> bool {
-        if matches!(self.inner.last(), Some(InnerDoOwner::ExpectDo)) {
-            self.inner.pop();
+        if let Some(&InnerDoOwner::ExpectDo {
+            needs_expr,
+            has_expr,
+            prev_is_op,
+        }) = self.inner.last()
+        {
+            if !needs_expr || (has_expr && !prev_is_op) {
+                self.inner.pop();
+            }
             return false;
         }
         if !self.inner.is_empty() {
@@ -707,7 +733,11 @@ impl DoEndElseTracker {
             }
             "with" => {
                 if matches!(self.inner.last(), Some(InnerDoOwner::HandleBeforeWith)) {
-                    *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo;
+                    *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
+                        needs_expr: false,
+                        has_expr: false,
+                        prev_is_op: false,
+                    };
                 }
                 sets_prev_op = true;
             }
@@ -717,18 +747,50 @@ impl DoEndElseTracker {
             }
             "if" => {
                 if !in_bind_before_eq {
-                    self.inner.push(InnerDoOwner::ExpectDo);
+                    self.inner.push(InnerDoOwner::ExpectDo {
+                        needs_expr: true,
+                        has_expr: false,
+                        prev_is_op: true,
+                    });
                 }
                 sets_prev_op = true;
             }
-            "match" | "handler" | "mod" | "when-pipe" | "some-pipe" => {
-                self.inner.push(InnerDoOwner::ExpectDo);
+            "match" | "when-pipe" | "some-pipe" => {
+                self.inner.push(InnerDoOwner::ExpectDo {
+                    needs_expr: true,
+                    has_expr: false,
+                    prev_is_op: true,
+                });
+                sets_prev_op = true;
+            }
+            "handler" | "mod" => {
+                self.inner.push(InnerDoOwner::ExpectDo {
+                    needs_expr: false,
+                    has_expr: false,
+                    prev_is_op: false,
+                });
                 sets_prev_op = true;
             }
             "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where" => {
+                if let Some(InnerDoOwner::ExpectDo {
+                    ref mut prev_is_op, ..
+                }) = self.inner.last_mut()
+                {
+                    *prev_is_op = true;
+                }
                 sets_prev_op = true;
             }
-            _ => {}
+            _ => {
+                if let Some(InnerDoOwner::ExpectDo {
+                    ref mut has_expr,
+                    ref mut prev_is_op,
+                    ..
+                }) = self.inner.last_mut()
+                {
+                    *has_expr = true;
+                    *prev_is_op = false;
+                }
+            }
         }
 
         if let ElseChainState::ReadingCond {
@@ -751,14 +813,28 @@ impl DoEndElseTracker {
         }
         if op == "=" {
             if matches!(self.inner.last(), Some(InnerDoOwner::BindBeforeEq)) {
-                *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo;
+                *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
+                    needs_expr: true,
+                    has_expr: false,
+                    prev_is_op: true,
+                };
             } else if self.inner.is_empty() && self.state == ElseChainState::BindBeforeEq {
                 self.state = ElseChainState::ReadingCond {
                     has_tok: false,
                     prev_is_op: true,
                 };
                 return;
+            } else if let Some(InnerDoOwner::ExpectDo {
+                ref mut prev_is_op, ..
+            }) = self.inner.last_mut()
+            {
+                *prev_is_op = true;
             }
+        } else if let Some(InnerDoOwner::ExpectDo {
+            ref mut prev_is_op, ..
+        }) = self.inner.last_mut()
+        {
+            *prev_is_op = true;
         }
         if let ElseChainState::ReadingCond {
             ref mut prev_is_op, ..
@@ -770,6 +846,15 @@ impl DoEndElseTracker {
 
     #[inline]
     pub fn on_atom(&mut self) {
+        if let Some(InnerDoOwner::ExpectDo {
+            ref mut has_expr,
+            ref mut prev_is_op,
+            ..
+        }) = self.inner.last_mut()
+        {
+            *has_expr = true;
+            *prev_is_op = false;
+        }
         match self.state {
             ElseChainState::AfterElse => self.state = ElseChainState::None,
             ElseChainState::ReadingCond {

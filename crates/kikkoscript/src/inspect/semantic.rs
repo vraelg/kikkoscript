@@ -364,12 +364,32 @@ fn scan_decl_type_params(
     i
 }
 
+const MAX_SEMANTIC_SCAN_DEPTH: usize = 128;
+
+fn skip_curly_group(tokens: &[Spanned<Token>], open_curly_idx: usize) -> usize {
+    let mut i = open_curly_idx + 1;
+    let mut depth = 1usize;
+    while i < tokens.len() && depth > 0 {
+        match tokens[i].item {
+            Token::Open(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => depth += 1,
+            Token::Close(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
 fn scan_record_type_brace(
     tokens: &[Spanned<Token>],
     open_curly_idx: usize,
     source: &Arc<Source>,
     out: &mut TypeContextMap,
+    depth: usize,
 ) -> usize {
+    if depth >= MAX_SEMANTIC_SCAN_DEPTH {
+        return skip_curly_group(tokens, open_curly_idx);
+    }
     let mut i = open_curly_idx + 1;
     while i < tokens.len() {
         match &tokens[i].item {
@@ -400,10 +420,11 @@ fn scan_record_type_brace(
                     },
                     source,
                     out,
+                    depth + 1,
                 );
             }
             Token::Open(Delim::Curly) => {
-                i = scan_record_type_brace(tokens, i, source, out);
+                i = scan_record_type_brace(tokens, i, source, out, depth + 1);
             }
             _ => {
                 i += 1;
@@ -419,6 +440,7 @@ fn scan_type_expr_region(
     mode: TypeStopMode,
     source: &Arc<Source>,
     out: &mut TypeContextMap,
+    depth: usize,
 ) -> usize {
     let mut i = start;
     let mut paren_depth = 0usize;
@@ -428,6 +450,8 @@ fn scan_type_expr_region(
     while i < tokens.len() {
         let at_top = paren_depth == 0 && square_depth == 0;
         if at_top {
+            let prev_is_dot = i > 0
+                && matches!(&tokens[i - 1].item, Token::Op(op, _) if op == ".");
             match &tokens[i].item {
                 Token::Close(Delim::DoEnd) => {
                     return if matches!(mode, TypeStopMode::AdtBody { in_do_end: true }) {
@@ -463,7 +487,8 @@ fn scan_type_expr_region(
                     return i;
                 }
                 Token::Iden(s)
-                    if s == "if"
+                    if !prev_is_dot
+                        && s == "if"
                         && matches!(
                             mode,
                             TypeStopMode::ColonColon {
@@ -475,11 +500,41 @@ fn scan_type_expr_region(
                     return i;
                 }
                 Token::Iden(s)
-                    if s == "where"
+                    if !prev_is_dot
+                        && s == "where"
                         && matches!(
                             mode,
                             TypeStopMode::TypeAliasOrContract | TypeStopMode::ColonColon { .. }
                         ) =>
+                {
+                    return i;
+                }
+                Token::Iden(s)
+                    if !prev_is_dot
+                        && matches!(mode, TypeStopMode::ColonColon { .. })
+                        && matches!(s.as_str(), "else" | "and" | "or" | "with" | "as") =>
+                {
+                    return i;
+                }
+                Token::Op(op, spacing)
+                    if matches!(mode, TypeStopMode::ColonColon { .. })
+                        && (matches!(
+                            op.as_str(),
+                            "*" | "/"
+                                | "%"
+                                | "**"
+                                | "~"
+                                | "++"
+                                | "|>"
+                                | "|?>"
+                                | "=="
+                                | "!="
+                                | "<"
+                                | "<="
+                                | ">"
+                                | ">="
+                                | "~~"
+                        ) || (matches!(op.as_str(), "+" | "-") && !spacing.is_prefix())) =>
                 {
                     return i;
                 }
@@ -490,75 +545,78 @@ fn scan_type_expr_region(
                             continue;
                         }
                         TypeStopMode::AdtBody { in_do_end: false } => {
+                            let Some(next_i) = next_non_sep_idx(tokens, i + 1) else {
+                                return tokens.len();
+                            };
                             if after_cont_op {
-                                i += 1;
+                                i = next_i;
                                 continue;
                             }
-                            if let Some(next_i) = next_non_sep_idx(tokens, i + 1) {
-                                let continues = match &tokens[next_i].item {
-                                    Token::Op(op, _) => {
-                                        matches!(op.as_str(), "|" | "->" | "=>" | "&")
-                                    }
-                                    Token::Iden(kw) => kw == "can",
-                                    _ => false,
-                                };
-                                if continues {
-                                    i += 1;
-                                    continue;
+                            let continues = match &tokens[next_i].item {
+                                Token::Op(op, _) => {
+                                    matches!(op.as_str(), "|" | "->" | "=>" | "&")
                                 }
+                                Token::Iden(kw) => kw == "can",
+                                _ => false,
+                            };
+                            if continues {
+                                i = next_i;
+                                continue;
                             }
-                            return i + 1;
+                            return next_i - 1;
                         }
                         TypeStopMode::ImplHeader => {
-                            if let Some(next_i) = next_non_sep_idx(tokens, i + 1) {
-                                if matches!(
-                                    &tokens[next_i].item,
-                                    Token::Iden(kw)
-                                        if matches!(
-                                            kw.as_str(),
-                                            "type"
-                                                | "record"
-                                                | "opaque"
-                                                | "trait"
-                                                | "impl"
-                                                | "effect"
-                                                | "macro"
-                                                | "use"
-                                        )
-                                ) {
-                                    return i + 1;
-                                }
+                            let Some(next_i) = next_non_sep_idx(tokens, i + 1) else {
+                                return tokens.len();
+                            };
+                            if matches!(
+                                &tokens[next_i].item,
+                                Token::Iden(kw)
+                                    if matches!(
+                                        kw.as_str(),
+                                        "type"
+                                            | "record"
+                                            | "opaque"
+                                            | "trait"
+                                            | "impl"
+                                            | "effect"
+                                            | "macro"
+                                            | "use"
+                                    )
+                            ) {
+                                return next_i - 1;
                             }
-                            i += 1;
+                            i = next_i;
                             continue;
                         }
                         TypeStopMode::ColonColon { .. }
                         | TypeStopMode::TypeAliasOrContract => {
+                            let Some(next_i) = next_non_sep_idx(tokens, i + 1) else {
+                                return tokens.len();
+                            };
+                            if after_cont_op {
+                                i = next_i;
+                                continue;
+                            }
                             let is_bar = matches!(
                                 mode,
                                 TypeStopMode::ColonColon {
                                     in_bar_pattern: true,
                                 }
                             );
-                            if after_cont_op {
-                                i += 1;
+                            let continues = match &tokens[next_i].item {
+                                Token::Op(op, _) => {
+                                    matches!(op.as_str(), "->" | "=>" | "&")
+                                        || (op == "|" && !is_bar)
+                                }
+                                Token::Iden(kw) => kw == "can",
+                                _ => false,
+                            };
+                            if continues {
+                                i = next_i;
                                 continue;
                             }
-                            if let Some(next_i) = next_non_sep_idx(tokens, i + 1) {
-                                let continues = match &tokens[next_i].item {
-                                    Token::Op(op, _) => {
-                                        matches!(op.as_str(), "->" | "=>" | "&")
-                                            || (op == "|" && !is_bar)
-                                    }
-                                    Token::Iden(kw) => kw == "can",
-                                    _ => false,
-                                };
-                                if continues {
-                                    i += 1;
-                                    continue;
-                                }
-                            }
-                            return i + 1;
+                            return next_i - 1;
                         }
                     }
                 }
@@ -568,7 +626,7 @@ fn scan_type_expr_region(
 
         match &tokens[i].item {
             Token::Open(Delim::Curly) => {
-                i = scan_record_type_brace(tokens, i, source, out);
+                i = scan_record_type_brace(tokens, i, source, out, depth + 1);
                 after_cont_op = false;
                 continue;
             }
@@ -628,33 +686,55 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
         type_record_fields: HashSet::new(),
     };
     let mut i = 0usize;
-    let mut at_line_start = true;
-    let mut line_started_with_bar = false;
+    let mut delim_depth = 0usize;
+    let mut bar_depth: Option<usize> = None;
     while i < tokens.len() {
         let prev_is_dot = i > 0
             && matches!(&tokens[i - 1].item, Token::Op(op, _) if op == ".");
         match &tokens[i].item {
             Token::Sep => {
-                at_line_start = true;
-                line_started_with_bar = false;
+                bar_depth = None;
                 i += 1;
                 continue;
             }
-            Token::Open(_) | Token::Close(_) => {
-                at_line_start = true;
-                line_started_with_bar = false;
+            Token::Open(Delim::DoEnd) | Token::Close(Delim::DoEnd) => {
+                bar_depth = None;
                 i += 1;
                 continue;
             }
-            Token::Op(op, _) if op == "|" && at_line_start => {
-                line_started_with_bar = true;
-                at_line_start = false;
+            Token::Open(_) => {
+                delim_depth += 1;
+                i += 1;
+                continue;
+            }
+            Token::Close(_) => {
+                delim_depth = delim_depth.saturating_sub(1);
+                if bar_depth.is_some_and(|d| delim_depth < d) {
+                    bar_depth = None;
+                }
+                i += 1;
+                continue;
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && (kw == "do" || kw == "end")
+                    && !tokens.get(i + 1).is_some_and(|t| {
+                        matches!(&t.item, Token::Op(op, _) if op == "=" || op == "::")
+                    }) =>
+            {
+                bar_depth = None;
+                i += 1;
+                continue;
+            }
+            Token::Op(op, _) if op == "|" => {
+                bar_depth = Some(delim_depth);
                 i += 1;
                 continue;
             }
             Token::Op(op, _) if op == "->" => {
-                line_started_with_bar = false;
-                at_line_start = false;
+                if bar_depth == Some(delim_depth) {
+                    bar_depth = None;
+                }
                 i += 1;
                 continue;
             }
@@ -663,7 +743,6 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                     && kw == "type"
                     && matches!(tokens.get(i + 1).map(|t| &t.item), Some(Token::Label(_))) =>
             {
-                at_line_start = false;
                 let mut j = i + 2;
                 if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Open(Delim::Square))) {
                     j = scan_decl_type_params(tokens, j, source, &mut out);
@@ -678,6 +757,7 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                                 TypeStopMode::AdtBody { in_do_end: true },
                                 source,
                                 &mut out,
+                                0,
                             ),
                             Token::Iden(s) if s == "do" => scan_type_expr_region(
                                 tokens,
@@ -685,6 +765,7 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                                 TypeStopMode::AdtBody { in_do_end: true },
                                 source,
                                 &mut out,
+                                0,
                             ),
                             Token::Op(op, _) if op == "|" => scan_type_expr_region(
                                 tokens,
@@ -692,6 +773,7 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                                 TypeStopMode::AdtBody { in_do_end: false },
                                 source,
                                 &mut out,
+                                0,
                             ),
                             _ => scan_type_expr_region(
                                 tokens,
@@ -699,6 +781,7 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                                 TypeStopMode::TypeAliasOrContract,
                                 source,
                                 &mut out,
+                                0,
                             ),
                         };
                     }
@@ -722,7 +805,6 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                     _ => false,
                 };
                 if is_decl {
-                    at_line_start = false;
                     let mut j = i + 2;
                     if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Open(Delim::Square))) {
                         j = scan_decl_type_params(tokens, j, source, &mut out);
@@ -731,7 +813,7 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                         j += 1;
                         if let Some(brace_start) = next_non_sep_idx(tokens, j) {
                             if matches!(tokens[brace_start].item, Token::Open(Delim::Curly)) {
-                                j = scan_record_type_brace(tokens, brace_start, source, &mut out);
+                                j = scan_record_type_brace(tokens, brace_start, source, &mut out, 0);
                             }
                         }
                     }
@@ -744,7 +826,6 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                     && kw == "trait"
                     && matches!(tokens.get(i + 1).map(|t| &t.item), Some(Token::Label(_))) =>
             {
-                at_line_start = false;
                 let mut j = i + 2;
                 if matches!(tokens.get(j).map(|t| &t.item), Some(Token::Open(Delim::Square))) {
                     j = scan_decl_type_params(tokens, j, source, &mut out);
@@ -766,26 +847,31 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                 continue;
             }
             Token::Iden(kw) if !prev_is_dot && kw == "impl" => {
-                at_line_start = false;
-                i = scan_type_expr_region(tokens, i + 1, TypeStopMode::ImplHeader, source, &mut out);
+                i = scan_type_expr_region(
+                    tokens,
+                    i + 1,
+                    TypeStopMode::ImplHeader,
+                    source,
+                    &mut out,
+                    0,
+                );
                 continue;
             }
             Token::Op(op, _) if op == "::" => {
-                at_line_start = false;
                 i = scan_type_expr_region(
                     tokens,
                     i + 1,
                     TypeStopMode::ColonColon {
-                        in_bar_pattern: line_started_with_bar,
+                        in_bar_pattern: bar_depth == Some(delim_depth),
                     },
                     source,
                     &mut out,
+                    0,
                 );
                 continue;
             }
             _ => {}
         }
-        at_line_start = false;
         i += 1;
     }
     out

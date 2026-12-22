@@ -10,7 +10,10 @@ use crate::{
     construct::token::{Delim, DoEndElseTracker, Token},
 };
 
-use super::{byte_to_utf16_line_col, DiagnosticInfo, DocumentAnalysis, TextRange};
+use super::{
+    byte_to_utf16_line_col, DiagnosticInfo, DocumentAnalysis, OccurrenceRole, SymbolTargetKey,
+    TextRange,
+};
 
 /// A single text replacement edit inside the active document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +92,10 @@ pub(super) fn compute_quick_fixes(
 ) -> Vec<QuickFix> {
     let mut out = Vec::new();
 
-    // 1. Unused-binding warnings -> prefix with `_` (or `field = _` for punning).
+    // 1. Unused-binding warnings -> prefix with `_` (or `field = _` for punning),
+    //    synchronizing all occurrences that share the same `SymbolTargetKey`
+    //    (such as `Pattern::Or` alternatives `| Ok x | Err x -> 0` or punned
+    //    `| Rec-A { x } | Rec-B { x } -> 0`).
     for w in &analysis.warnings {
         if !ranges_intersect(w.range, selection) {
             continue;
@@ -100,7 +106,81 @@ pub(super) fn compute_quick_fixes(
             .or_else(|| w.message.strip_prefix("Unused binding `"))
             .and_then(|s| s.split('`').next())
         {
-            if w.hint.as_deref().is_some_and(|h| h.contains("= _")) {
+            let target_occ = analysis
+                .occurrences
+                .iter()
+                .find(|o| o.range == w.range && o.name == name)
+                .or_else(|| {
+                    analysis
+                        .occurrence_at(w.range.start_line, w.range.start_col)
+                        .filter(|o| o.name == name)
+                });
+            let mut linked_occs: Vec<&super::SymbolOccurrence> = match target_occ {
+                Some(occ) if occ.key != SymbolTargetKey::Local(usize::MAX) => analysis
+                    .occurrences
+                    .iter()
+                    .filter(|o| o.key == occ.key)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            linked_occs.sort_by_key(|o| (o.range.start_byte, o.range.end_byte));
+            linked_occs.dedup_by_key(|o| (o.range.start_byte, o.range.end_byte));
+
+            if !linked_occs.is_empty() {
+                let all_punned = linked_occs
+                    .iter()
+                    .all(|o| o.role == OccurrenceRole::PunnedFieldPat);
+                if all_punned {
+                    let edits = linked_occs
+                        .iter()
+                        .map(|o| QuickFixEdit {
+                            range: o.range,
+                            new_text: format!("{} = _", name),
+                        })
+                        .collect();
+                    out.push(QuickFix {
+                        title: format!("Ignore unused field (`{} = _`)", name),
+                        edits,
+                        diagnostic_message: w.message.clone(),
+                        diagnostic_range: w.range,
+                        is_preferred: true,
+                    });
+                } else {
+                    let edits = linked_occs
+                        .iter()
+                        .map(|o| match o.role {
+                            OccurrenceRole::PunnedFieldPat | OccurrenceRole::PunnedFieldVal => {
+                                QuickFixEdit {
+                                    range: o.range,
+                                    new_text: format!("{} = _{}", name, name),
+                                }
+                            }
+                            OccurrenceRole::UseImport => QuickFixEdit {
+                                range: o.range,
+                                new_text: format!("{} as _{}", name, name),
+                            },
+                            _ => {
+                                let insert_pos = byte_range_to_text_range(
+                                    text,
+                                    o.range.start_byte,
+                                    o.range.start_byte,
+                                );
+                                QuickFixEdit {
+                                    range: insert_pos,
+                                    new_text: "_".to_string(),
+                                }
+                            }
+                        })
+                        .collect();
+                    out.push(QuickFix {
+                        title: format!("Prefix unused binding with `_` (`_{}`)", name),
+                        edits,
+                        diagnostic_message: w.message.clone(),
+                        diagnostic_range: w.range,
+                        is_preferred: true,
+                    });
+                }
+            } else if w.hint.as_deref().is_some_and(|h| h.contains("= _")) {
                 out.push(QuickFix {
                     title: format!("Ignore unused field (`{} = _`)", name),
                     edits: vec![QuickFixEdit {

@@ -1623,7 +1623,11 @@ impl Unifier {
         }
     }
 
-    fn pat_can_match_ty_conservative(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
+    pub(in crate::compiler::unify) fn pat_can_match_ty_conservative(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        ty: &Ty,
+    ) -> bool {
         let mut ctx = RepWalkCtx::new();
         self.pat_can_match_ty_conservative_inner(pat, ty, 0, &mut ctx)
     }

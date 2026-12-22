@@ -283,6 +283,29 @@ impl FieldRow {
             }
         }
     }
+
+    fn flatten_refs_capped(
+        &self,
+        max_steps: Option<usize>,
+    ) -> (BTreeMap<&str, &Ty>, Option<RowVarId>, bool) {
+        let mut fields = BTreeMap::new();
+        let mut cur = self;
+        let mut steps = 0usize;
+        loop {
+            match cur {
+                FieldRow::Empty => return (fields, None, false),
+                FieldRow::Var(v) => return (fields, Some(*v), false),
+                FieldRow::Extend { label, ty, tail } => {
+                    if max_steps.is_some_and(|cap| steps >= cap) {
+                        return (fields, None, true);
+                    }
+                    steps += 1;
+                    fields.entry(label.as_str()).or_insert(ty.as_ref());
+                    cur = tail;
+                }
+            }
+        }
+    }
 }
 
 /// Koka-style extensible set-based effect row `<Eff1, Eff2 | e>`.
@@ -419,6 +442,45 @@ impl EffectRow {
                 }
             }
         }
+    }
+
+    fn flatten_refs_capped(
+        &self,
+        max_steps: Option<usize>,
+    ) -> (BTreeSet<&EffectTag>, Option<RowVarId>, bool) {
+        let mut tags: BTreeSet<&EffectTag> = BTreeSet::new();
+        let mut cur = self;
+        let mut steps = 0usize;
+        let mut truncated = false;
+        let mut has_cond = false;
+        let mut has_warn = false;
+        let tail = loop {
+            match cur {
+                EffectRow::Empty => break None,
+                EffectRow::Var(v) => break Some(*v),
+                EffectRow::Extend { tag, tail } => {
+                    if max_steps.is_some_and(|cap| steps >= cap) {
+                        truncated = true;
+                        break None;
+                    }
+                    steps += 1;
+                    if tag.id == EffectTag::CONDITION_ID {
+                        has_cond = true;
+                    } else if tag.id == EffectTag::WARNING_ID {
+                        has_warn = true;
+                    }
+                    tags.insert(tag);
+                    cur = tail;
+                }
+            }
+        };
+        if has_cond {
+            tags.retain(|t| t.id != EffectTag::CONDITION_NAMED_ID);
+        }
+        if has_warn {
+            tags.retain(|t| t.id != EffectTag::WARNING_NAMED_ID);
+        }
+        (tags, tail, truncated)
     }
 }
 
@@ -1760,19 +1822,41 @@ impl Display for Ty {
 }
 
 fn format_effect_tag_names(tags: &BTreeSet<EffectTag>) -> Vec<String> {
+    let refs: BTreeSet<&EffectTag> = tags.iter().collect();
+    format_effect_tag_names_refs_capped(&refs, None)
+}
+
+fn format_effect_tag_names_refs_capped(
+    tags: &BTreeSet<&EffectTag>,
+    mut byte_budget: Option<&mut usize>,
+) -> Vec<String> {
     let mut name_counts: HashMap<&str, usize> = HashMap::new();
-    for tag in tags {
-        *name_counts.entry(tag.name.as_str()).or_insert(0) += 1;
+    if let Some(ref rem) = byte_budget {
+        let cap = (**rem).max(64);
+        for tag in tags.iter().take(cap) {
+            *name_counts.entry(tag.name.as_str()).or_insert(0) += 1;
+        }
+    } else {
+        for tag in tags {
+            *name_counts.entry(tag.name.as_str()).or_insert(0) += 1;
+        }
     }
-    tags.iter()
-        .map(|tag| {
-            if name_counts[tag.name.as_str()] > 1 {
-                format!("{}#{}", tag.name, tag.id)
-            } else {
-                tag.name.clone()
+    let mut out = Vec::with_capacity(tags.len().min(64));
+    for tag in tags {
+        if let Some(ref mut rem) = byte_budget {
+            if **rem == 0 {
+                out.push("...".to_string());
+                break;
             }
-        })
-        .collect()
+            **rem = rem.saturating_sub(tag.name.len().max(1));
+        }
+        if name_counts.get(tag.name.as_str()).copied().unwrap_or(0) > 1 {
+            out.push(format!("{}#{}", tag.name, tag.id));
+        } else {
+            out.push(tag.name.clone());
+        }
+    }
+    out
 }
 
 struct PrettyPrinter {
@@ -1829,17 +1913,32 @@ impl PrettyPrinter {
         byte_budget: Option<usize>,
         max_depth: Option<usize>,
     ) -> Self {
+        let mut eff_steps = byte_budget.map(|b| b.saturating_mul(8).max(4_096));
         let mut eff_var_counts = HashMap::new();
-        count_eff_vars_in_ty(root, &mut eff_var_counts);
+        count_eff_vars_in_ty(root, &mut eff_var_counts, max_depth, eff_steps.as_mut());
         for (_, rc) in record_constraints {
+            if eff_steps == Some(0) {
+                break;
+            }
             for fty in rc.fields.values() {
-                count_eff_vars_in_ty(fty, &mut eff_var_counts);
+                if eff_steps == Some(0) {
+                    break;
+                }
+                count_eff_vars_in_ty(fty, &mut eff_var_counts, max_depth, eff_steps.as_mut());
             }
             if let Some(ref hom) = rc.homogeneous {
-                count_eff_vars_in_ty(hom, &mut eff_var_counts);
+                if eff_steps != Some(0) {
+                    count_eff_vars_in_ty(hom, &mut eff_var_counts, max_depth, eff_steps.as_mut());
+                }
             }
         }
         for bound in trait_bounds {
+            if eff_steps == Some(0) {
+                break;
+            }
+            if let Some(ref mut rem) = eff_steps {
+                *rem = rem.saturating_sub(1);
+            }
             if let Some(ev) = bound.eff_var {
                 *eff_var_counts.entry(ev).or_insert(0) += 1;
             }
@@ -1852,11 +1951,18 @@ impl PrettyPrinter {
         // that occurs exactly once (and has no `VarKind` or `TraitBound` constraint)
         // inlines cleanly as `{ field :: T, .. }` (or `{ .. }` when empty), while
         // multi-position constrained variables emit `a has { field :: T } => ...`.
+        let mut ty_steps = byte_budget.map(|b| b.saturating_mul(8).max(4_096));
         let mut ty_var_counts: HashMap<TyVarId, usize> = HashMap::new();
-        count_ty_vars_in_ty(root, &mut ty_var_counts);
+        count_ty_vars_in_ty(root, &mut ty_var_counts, max_depth, ty_steps.as_mut());
         for (_, rc) in record_constraints {
+            if ty_steps == Some(0) {
+                break;
+            }
             for fty in rc.fields.values() {
-                count_ty_vars_in_ty(fty, &mut ty_var_counts);
+                if ty_steps == Some(0) {
+                    break;
+                }
+                count_ty_vars_in_ty(fty, &mut ty_var_counts, max_depth, ty_steps.as_mut());
             }
         }
         let mut bound_in_trait: BTreeSet<TyVarId> = BTreeSet::new();
@@ -1915,10 +2021,16 @@ impl PrettyPrinter {
     fn visit_constraint_vars(&mut self) {
         let mut idx = 0usize;
         while idx < self.ty_order.len() {
+            if self.budget_exhausted() {
+                break;
+            }
             let id = self.ty_order[idx];
             idx += 1;
             if let Some(rc) = self.record_constraints.get(&id).cloned() {
-                for fty in rc.fields.values() {
+                for (k, fty) in &rc.fields {
+                    if self.budget_exhausted() || !self.charge_fmt(k.len().max(1)) {
+                        return;
+                    }
                     let _ = self.fmt_ty(fty, false);
                 }
             }
@@ -1946,27 +2058,46 @@ impl PrettyPrinter {
         let mut parts = Vec::new();
         let order_snapshot = self.ty_order.clone();
         for id in &order_snapshot {
+            if self.budget_exhausted() {
+                parts.push("...".to_string());
+                break;
+            }
             if let Some(kind) = self.ty_kinds.get(id) {
                 let name = &self.ty_names[id];
-                match kind {
-                    VarKind::Fractional => parts.push(format!("Frac[{}]", name)),
-                    VarKind::Numeric => parts.push(format!("Num[{}]", name)),
-                    VarKind::Seq => parts.push(format!("Seq[{}]", name)),
-                    VarKind::DeepMergeClosed => parts.push(format!("Mergeable[{}]", name)),
-                    VarKind::Any => {}
+                let rendered = match kind {
+                    VarKind::Fractional => Some(format!("Frac[{}]", name)),
+                    VarKind::Numeric => Some(format!("Num[{}]", name)),
+                    VarKind::Seq => Some(format!("Seq[{}]", name)),
+                    VarKind::DeepMergeClosed => Some(format!("Mergeable[{}]", name)),
+                    VarKind::Any => None,
+                };
+                if let Some(item) = rendered {
+                    if !self.charge_fmt(item.len().max(1)) {
+                        parts.push("...".to_string());
+                        break;
+                    }
+                    parts.push(item);
                 }
             }
             if !self.inline_record_vars.contains(id) {
                 if let Some(rc) = self.record_constraints.get(id).cloned() {
                     let name = self.ty_names[id].clone();
                     if rc.fields.is_empty() {
-                        parts.push(format!("{} has {{}}", name));
+                        let item = format!("{} has {{}}", name);
+                        if !self.charge_fmt(item.len().max(1)) {
+                            parts.push("...".to_string());
+                            break;
+                        }
+                        parts.push(item);
                     } else {
-                        let fparts: Vec<String> = rc
-                            .fields
-                            .iter()
-                            .map(|(k, v)| format!("{} :: {}", k, self.fmt_ty(v, false)))
-                            .collect();
+                        let mut fparts = Vec::with_capacity(rc.fields.len().min(64));
+                        for (k, v) in &rc.fields {
+                            if self.budget_exhausted() || !self.charge_fmt(k.len().max(1)) {
+                                fparts.push("...".to_string());
+                                break;
+                            }
+                            fparts.push(format!("{} :: {}", k, self.fmt_ty(v, false)));
+                        }
                         parts.push(format!("{} has {{ {} }}", name, fparts.join(", ")));
                     }
                 }
@@ -1974,6 +2105,12 @@ impl PrettyPrinter {
         }
         let bounds = self.trait_bounds.clone();
         for bound in &bounds {
+            if self.budget_exhausted() {
+                if parts.last().map(String::as_str) != Some("...") {
+                    parts.push("...".to_string());
+                }
+                break;
+            }
             if !bound.ty_vars.is_empty()
                 && bound.ty_vars.iter().all(|v| self.ty_names.contains_key(v))
             {
@@ -1983,12 +2120,19 @@ impl PrettyPrinter {
                     .map(|v| self.ty_names[v].clone())
                     .collect();
                 let args = names.join(", ");
-                if let Some(ev) = bound.eff_var {
+                let item = if let Some(ev) = bound.eff_var {
                     let ename = self.name_eff_var(ev);
-                    parts.push(format!("{}[{}] can {}", bound.trait_name, args, ename));
+                    format!("{}[{}] can {}", bound.trait_name, args, ename)
                 } else {
-                    parts.push(format!("{}[{}]", bound.trait_name, args));
+                    format!("{}[{}]", bound.trait_name, args)
+                };
+                if !self.charge_fmt(item.len().max(1)) {
+                    if parts.last().map(String::as_str) != Some("...") {
+                        parts.push("...".to_string());
+                    }
+                    break;
                 }
+                parts.push(item);
             }
         }
         if parts.len() == 1 {
@@ -2115,7 +2259,7 @@ impl PrettyPrinter {
                         } else {
                             let mut parts = Vec::with_capacity(rc.fields.len().min(64));
                             for (k, v) in &rc.fields {
-                                if self.budget_exhausted() {
+                                if self.budget_exhausted() || !self.charge_fmt(k.len().max(1)) {
                                     parts.push("...".to_string());
                                     break;
                                 }
@@ -2169,14 +2313,18 @@ impl PrettyPrinter {
                 }
             }
             Ty::Record(row) => {
-                let (fields, tail) = row.flatten();
+                let cap = self.byte_budget.map(|b| b.saturating_mul(2).max(64));
+                let (fields, tail, truncated) = row.flatten_refs_capped(cap);
                 let mut parts = Vec::with_capacity(fields.len().min(64));
-                for (k, v) in &fields {
-                    if self.budget_exhausted() {
+                for (k, v) in fields {
+                    if self.budget_exhausted() || !self.charge_fmt(k.len().max(1)) {
                         parts.push("...".to_string());
                         break;
                     }
                     parts.push(format!("{} :: {}", k, self.fmt_ty(v, false)));
+                }
+                if truncated && parts.last().map(String::as_str) != Some("...") {
+                    parts.push("...".to_string());
                 }
                 match tail {
                     Some(v) => {
@@ -2198,18 +2346,22 @@ impl PrettyPrinter {
                 }
             }
             Ty::Variant(row) => {
-                let (fields, tail) = row.flatten();
+                let cap = self.byte_budget.map(|b| b.saturating_mul(2).max(64));
+                let (fields, tail, truncated) = row.flatten_refs_capped(cap);
                 let mut parts = Vec::with_capacity(fields.len().min(64));
-                for (k, v) in &fields {
-                    if self.budget_exhausted() {
+                for (k, v) in fields {
+                    if self.budget_exhausted() || !self.charge_fmt(k.len().max(1)) {
                         parts.push("...".to_string());
                         break;
                     }
                     parts.push(if matches!(v, Ty::Unit) {
-                        k.clone()
+                        k.to_string()
                     } else {
                         format!("{} {}", k, self.fmt_ty(v, true))
                     });
+                }
+                if truncated && parts.last().map(String::as_str) != Some("...") {
+                    parts.push("...".to_string());
                 }
                 match tail {
                     Some(v) => {
@@ -2268,7 +2420,8 @@ impl PrettyPrinter {
     }
 
     fn fmt_eff_row(&mut self, row: &EffectRow) -> Option<String> {
-        let (tags, tail) = row.flatten();
+        let cap = self.byte_budget.map(|b| b.saturating_mul(2).max(64));
+        let (tags, tail, truncated) = row.flatten_refs_capped(cap);
         match (tags.is_empty(), tail) {
             // Pure closed functions omit `can` completely (`Port -> Int`).
             (true, None) => None,
@@ -2282,7 +2435,11 @@ impl PrettyPrinter {
                 }
             }
             (false, None) => {
-                let names = format_effect_tag_names(&tags);
+                let mut names =
+                    format_effect_tag_names_refs_capped(&tags, self.byte_budget.as_mut());
+                if truncated && names.last().map(String::as_str) != Some("...") {
+                    names.push("...".to_string());
+                }
                 if names.len() == 1 {
                     Some(names[0].clone())
                 } else {
@@ -2290,7 +2447,11 @@ impl PrettyPrinter {
                 }
             }
             (false, Some(v)) => {
-                let names = format_effect_tag_names(&tags);
+                let mut names =
+                    format_effect_tag_names_refs_capped(&tags, self.byte_budget.as_mut());
+                if truncated && names.last().map(String::as_str) != Some("...") {
+                    names.push("...".to_string());
+                }
                 if self.eff_var_counts.get(&v).copied().unwrap_or(0) <= 1 {
                     if names.len() == 1 {
                         Some(names[0].clone())
@@ -2333,110 +2494,172 @@ fn format_singleton_string(s: &str) -> String {
     out
 }
 
-fn count_ty_vars_in_ty(ty: &Ty, counts: &mut HashMap<TyVarId, usize>) {
-    match ty {
-        Ty::Unit
-        | Ty::Int
-        | Ty::Float
-        | Ty::Rat
-        | Ty::Bool
-        | Ty::String
-        | Ty::Keyword
-        | Ty::Bytes
-        | Ty::FloatArray
-        | Ty::Regex
-        | Ty::Never
-        | Ty::Singleton(_)
-        | Ty::Skolem(_, _) => {}
-        Ty::Var(id) => {
-            *counts.entry(*id).or_insert(0) += 1;
-        }
-        Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => count_ty_vars_in_ty(inner, counts),
-        Ty::Intersection(members) | Ty::Union(members) | Ty::Tuple(members) => {
-            for m in members {
-                count_ty_vars_in_ty(m, counts);
+fn count_ty_vars_in_ty(
+    root: &Ty,
+    counts: &mut HashMap<TyVarId, usize>,
+    max_depth: Option<usize>,
+    mut step_budget: Option<&mut usize>,
+) {
+    let mut stack: Vec<(&Ty, usize)> = alloc::vec![(root, 0)];
+    while let Some((ty, depth)) = stack.pop() {
+        if let Some(ref mut rem) = step_budget {
+            if **rem == 0 {
+                break;
             }
+            **rem -= 1;
         }
-        Ty::Named(_, args) => {
-            for a in args {
-                count_ty_vars_in_ty(a, counts);
+        if max_depth.is_some_and(|max_d| depth > max_d) {
+            continue;
+        }
+        match ty {
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(_)
+            | Ty::Skolem(_, _) => {}
+            Ty::Var(id) => {
+                *counts.entry(*id).or_insert(0) += 1;
             }
-        }
-        Ty::Map(k, v) => {
-            count_ty_vars_in_ty(k, counts);
-            count_ty_vars_in_ty(v, counts);
-        }
-        Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
-            count_ty_vars_in_ty(arg, counts);
-            count_ty_vars_in_ty(ret, counts);
-        }
-        Ty::Record(row) | Ty::Variant(row) => {
-            let (fields, _) = row.flatten();
-            for v in fields.values() {
-                count_ty_vars_in_ty(v, counts);
+            Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                stack.push((inner, depth + 1));
+            }
+            Ty::Intersection(members) | Ty::Union(members) | Ty::Tuple(members) => {
+                for m in members {
+                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
+                        break;
+                    }
+                    stack.push((m, depth + 1));
+                }
+            }
+            Ty::Named(_, args) => {
+                for a in args {
+                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
+                        break;
+                    }
+                    stack.push((a, depth + 1));
+                }
+            }
+            Ty::Map(k, v) => {
+                stack.push((k, depth + 1));
+                stack.push((v, depth + 1));
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                stack.push((arg, depth + 1));
+                stack.push((ret, depth + 1));
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut cur = row;
+                while let FieldRow::Extend { ty: fty, tail, .. } = cur {
+                    if let Some(ref mut rem) = step_budget {
+                        if **rem == 0 {
+                            break;
+                        }
+                        **rem -= 1;
+                    }
+                    stack.push((fty, depth + 1));
+                    cur = tail;
+                }
             }
         }
     }
 }
 
-fn count_eff_vars_in_ty(ty: &Ty, counts: &mut HashMap<RowVarId, usize>) {
-    match ty {
-        Ty::Unit
-        | Ty::Int
-        | Ty::Float
-        | Ty::Rat
-        | Ty::Bool
-        | Ty::String
-        | Ty::Keyword
-        | Ty::Bytes
-        | Ty::FloatArray
-        | Ty::Regex
-        | Ty::Never
-        | Ty::Singleton(_)
-        | Ty::Var(_) => {}
-        Ty::Neg(inner) => count_eff_vars_in_ty(inner, counts),
-        Ty::Intersection(members) => {
-            for m in members {
-                count_eff_vars_in_ty(m, counts);
+fn count_eff_vars_in_ty(
+    root: &Ty,
+    counts: &mut HashMap<RowVarId, usize>,
+    max_depth: Option<usize>,
+    mut step_budget: Option<&mut usize>,
+) {
+    let mut stack: Vec<(&Ty, usize)> = alloc::vec![(root, 0)];
+    while let Some((ty, depth)) = stack.pop() {
+        if let Some(ref mut rem) = step_budget {
+            if **rem == 0 {
+                break;
             }
+            **rem -= 1;
         }
-        Ty::Tuple(elems) => {
-            for e in elems {
-                count_eff_vars_in_ty(e, counts);
+        if max_depth.is_some_and(|max_d| depth > max_d) {
+            continue;
+        }
+        match ty {
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Singleton(_)
+            | Ty::Var(_)
+            | Ty::Skolem(_, _) => {}
+            Ty::Neg(inner) | Ty::List(inner) | Ty::Set(inner) => {
+                stack.push((inner, depth + 1));
             }
-        }
-        Ty::List(elem) | Ty::Set(elem) => count_eff_vars_in_ty(elem, counts),
-        Ty::Map(k, v) => {
-            count_eff_vars_in_ty(k, counts);
-            count_eff_vars_in_ty(v, counts);
-        }
-        Ty::Function { arg, ret, effect } => {
-            count_eff_vars_in_ty(arg, counts);
-            count_eff_vars_in_ty(ret, counts);
-            let (_, tail) = effect.flatten();
-            if let Some(v) = tail {
-                *counts.entry(v).or_insert(0) += 1;
+            Ty::Intersection(members) | Ty::Tuple(members) | Ty::Union(members) => {
+                for m in members {
+                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
+                        break;
+                    }
+                    stack.push((m, depth + 1));
+                }
             }
-        }
-        Ty::Record(row) | Ty::Variant(row) => {
-            let (fields, _) = row.flatten();
-            for v in fields.values() {
-                count_eff_vars_in_ty(v, counts);
+            Ty::Map(k, v) | Ty::EffectHandle { arg: k, ret: v, .. } => {
+                stack.push((k, depth + 1));
+                stack.push((v, depth + 1));
             }
-        }
-        Ty::Named(_, args) => {
-            for a in args {
-                count_eff_vars_in_ty(a, counts);
+            Ty::Function { arg, ret, effect } => {
+                stack.push((arg, depth + 1));
+                stack.push((ret, depth + 1));
+                let mut er = effect;
+                loop {
+                    if let Some(ref mut rem) = step_budget {
+                        if **rem == 0 {
+                            break;
+                        }
+                        **rem -= 1;
+                    }
+                    match er {
+                        EffectRow::Empty => break,
+                        EffectRow::Var(v) => {
+                            *counts.entry(*v).or_insert(0) += 1;
+                            break;
+                        }
+                        EffectRow::Extend { tail, .. } => er = tail,
+                    }
+                }
             }
-        }
-        Ty::EffectHandle { arg, ret, .. } => {
-            count_eff_vars_in_ty(arg, counts);
-            count_eff_vars_in_ty(ret, counts);
-        }
-        Ty::Skolem(_, _) => {}
-        Ty::Union(members) => {
-            for m in members {
-                count_eff_vars_in_ty(m, counts);
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut cur = row;
+                while let FieldRow::Extend { ty: fty, tail, .. } = cur {
+                    if let Some(ref mut rem) = step_budget {
+                        if **rem == 0 {
+                            break;
+                        }
+                        **rem -= 1;
+                    }
+                    stack.push((fty, depth + 1));
+                    cur = tail;
+                }
+            }
+            Ty::Named(_, args) => {
+                for a in args {
+                    if step_budget.as_deref().is_some_and(|&r| stack.len() >= r) {
+                        break;
+                    }
+                    stack.push((a, depth + 1));
+                }
             }
         }
     }
@@ -2977,6 +3200,97 @@ mod tests {
                 Ty::Singleton(SingletonTy::String(b)),
             ) => assert!(Arc::ptr_eq(a, b)),
             other => panic!("expected Arc-backed String singletons, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn r1_m2_format_capped_bounds_variants_deep_tys_and_constraints() {
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+
+        // 1. 5,000-tag nullary `Ty::Variant` must respect byte budget and finish quickly.
+        let mut tags = BTreeMap::new();
+        for i in 0..5_000usize {
+            tags.insert(format!("Tag{:04}", i), Ty::Unit);
+        }
+        let variant_scheme = Scheme::mono(Ty::Variant(FieldRow::from_fields(tags, None)));
+        let rendered_var = variant_scheme.format_capped(128);
+        assert!(
+            rendered_var.len() <= 128,
+            "variant format_capped exceeded budget: len={}",
+            rendered_var.len()
+        );
+        assert!(
+            rendered_var.ends_with("..."),
+            "truncated variant must end with ellipsis, got: {}",
+            rendered_var
+        );
+
+        // 2. Deeply nested `Ty` must not overflow stack or exceed budget during var counting/formatting.
+        let mut deep = Ty::Int;
+        for _ in 0..800 {
+            deep = Ty::List(Box::new(deep));
+        }
+        let deep_scheme = Scheme::mono(deep);
+        let rendered_deep = deep_scheme.format_capped(128);
+        assert!(
+            rendered_deep.len() <= 128,
+            "deep format_capped exceeded budget: len={}",
+            rendered_deep.len()
+        );
+        assert!(
+            rendered_deep.contains("..."),
+            "deep type must truncate with ellipsis, got: {}",
+            rendered_deep
+        );
+
+        // 3. Large `RecordConstraint` and huge `EffectRow` must stay bounded.
+        let mut rc_fields = BTreeMap::new();
+        for i in 0..2_000usize {
+            rc_fields.insert(format!("field_{:04}", i), Ty::Int);
+        }
+        let mut eff_tags = BTreeSet::new();
+        for i in 0..2_000usize {
+            eff_tags.insert(EffectTag::user(100 + i as u64, format!("Eff{:04}", i)));
+        }
+        let big_scheme = Scheme {
+            ty_vars: alloc::vec![(TyVarId(0), VarKind::Any)],
+            row_vars: Vec::new(),
+            homogeneous_rows: Vec::new(),
+            lacks_rows: Vec::new(),
+            record_constraints: alloc::vec![(
+                TyVarId(0),
+                RecordConstraint::from_fields(rc_fields),
+            )],
+            trait_bounds: Vec::new(),
+            escape_sink_ty_vars: Vec::new(),
+            escape_sink_row_vars: Vec::new(),
+            ty: Ty::Function {
+                arg: Box::new(Ty::Var(TyVarId(0))),
+                ret: Box::new(Ty::Var(TyVarId(0))),
+                effect: EffectRow::from_tags(eff_tags, None),
+            },
+        };
+        let rendered_big = big_scheme.format_capped(128);
+        assert!(
+            rendered_big.len() <= 128,
+            "constrained effectful format_capped exceeded budget: len={}",
+            rendered_big.len()
+        );
+        assert!(
+            rendered_big.ends_with("..."),
+            "truncated big scheme must end with ellipsis, got: {}",
+            rendered_big
+        );
+
+        #[cfg(feature = "std")]
+        {
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed.as_millis() < 2_000,
+                "R1-A-M2 format_capped should stay fast, took {:?}",
+                elapsed
+            );
         }
     }
 }

@@ -388,7 +388,10 @@ impl Unifier {
     ) {
         let wanted = self.traits.wanted_stack.pop().unwrap_or_default();
         let smartmatches = self.traits.smartmatch_stack.pop().unwrap_or_default();
-        let tuple_indices = self.traits.tuple_index_stack.pop().unwrap_or_default();
+        let mut tuple_indices = self.traits.tuple_index_stack.pop().unwrap_or_default();
+        if !self.traits.solved_tuple_indices.is_empty() {
+            tuple_indices.retain(|ti| self.traits.solved_tuple_indices.remove(&ti.id).is_none());
+        }
         (wanted, smartmatches, tuple_indices)
     }
 
@@ -402,10 +405,9 @@ impl Unifier {
 
     #[inline]
     pub(super) fn has_pending_tuple_indices(&self) -> bool {
-        self.traits
-            .tuple_index_stack
-            .iter()
-            .any(|frame| !frame.is_empty())
+        let total: usize = self.traits.tuple_index_stack.iter().map(Vec::len).sum();
+        debug_assert!(total >= self.traits.solved_tuple_indices.len());
+        total > self.traits.solved_tuple_indices.len()
     }
 
     pub(super) fn push_deferred_tuple_index(
@@ -638,6 +640,12 @@ impl Unifier {
         for frame in &self.traits.tuple_index_stack {
             for ti in frame {
                 if self.traits.solved_tuple_indices.contains_key(&ti.id) {
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1,
+                        "Type inference exceeded unification complexity limit while resolving tuple indices",
+                        span,
+                    )?;
                     continue;
                 }
                 let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
@@ -878,7 +886,7 @@ impl Unifier {
                         }
                     }
                 }
-                if !any_changed {
+                if !any_changed || !self.has_pending_tuple_indices() {
                     break;
                 }
             }

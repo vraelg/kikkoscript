@@ -102,15 +102,23 @@ macro comment = [.._] -> Lit ()
 ;;; `if-let port = map-get :port cfg do port else 8080 end`
 ;;; `if-let port = map-get :port cfg do log port end`
 macro if-let = [..args] -> do
+    is-eq = tok -> match tok.item do
+        | Op "=" -> true
+        | Op-Tight "=" -> true
+        | Op-Prefix "=" -> true
+        | Op-Postfix "=" -> true
+        | _ -> false
+    end
     split-eq = (toks, acc) -> match toks do
         | [] -> Err "`if-let` expects `<pat> = <expr> do <body> [else <alt>] end`"
-        | [t, ..more] -> match t.item do
-            | Op "=" -> if acc == [] or more == [] do
+        | [t, ..more] -> if is-eq t do
+            if acc == [] or more == [] do
                 Err "`if-let` expects a non-empty pattern before `=` and expression after `=`"
             else
                 Ok (acc, more)
             end
-            | _ -> split-eq (more, [..acc, t])
+        else
+            split-eq (more, [..acc, t])
         end
     end
     split-last = (toks, acc) -> match toks do
@@ -208,15 +216,23 @@ end
 ;;; `when-match Ok val = parse-port text do val else 8080 end`
 ;;; `when-match [head, .._] = items do handle-head head end`
 macro when-match = [..args] -> do
+    is-eq = tok -> match tok.item do
+        | Op "=" -> true
+        | Op-Tight "=" -> true
+        | Op-Prefix "=" -> true
+        | Op-Postfix "=" -> true
+        | _ -> false
+    end
     split-eq = (toks, acc) -> match toks do
         | [] -> Err "`when-match` expects `<pat> [if <guard>] = <expr> do <body> [else <alt>] end`"
-        | [t, ..more] -> match t.item do
-            | Op "=" -> if acc == [] or more == [] do
+        | [t, ..more] -> if is-eq t do
+            if acc == [] or more == [] do
                 Err "`when-match` expects a non-empty pattern before `=` and expression after `=`"
             else
                 Ok (acc, more)
             end
-            | _ -> split-eq (more, [..acc, t])
+        else
+            split-eq (more, [..acc, t])
         end
     end
     split-last = (toks, acc) -> match toks do

@@ -8,7 +8,8 @@ use kikkoscript::{
     common::{Data, Source},
     format::format_source,
     host::{Host, HostBytecode},
-    inspect::{analyze_document, OccurrenceRole},
+    inspect::{analyze_document, OccurrenceRole, SEMANTIC_TOKEN_TYPES},
+    session::is_balanced_input,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -815,4 +816,363 @@ fn or_patterns_adversarial_combinatorial_bomb_is_bounded_and_2mib_stack_safe() {
     handle
         .join()
         .expect("2 MiB stack thread must not overflow or panic");
+}
+
+#[test]
+fn r1_c1_erased_typed_or_pattern_soundness_rejects_overlapping_unions_and_allows_valid() {
+    // Trigger 1: structural tuple union with erased `::` annotations on overlapping shapes
+    let err1 = compile_err(
+        r#"
+f :: ((Int, String) | (String, Int)) -> Int
+f = v -> match v do
+    | ((x, _) :: (Int, String)) | ((_, x) :: (String, Int)) -> x + 1
+end
+f ("boom", 1)
+"#,
+    );
+    assert!(
+        err1.contains("erased at runtime") || err1.contains("cannot narrow"),
+        "Trigger 1 must reject overlapping tuple typed or-pattern, got: {err1}"
+    );
+
+    // Trigger 2: mixed bare root typed binder + structural typed tuple alternative
+    let err2 = compile_err(
+        r#"
+f :: (Int | (Int, String)) -> Int
+f = v -> match v do
+    | (x :: Int) | ((x, _) :: (Int, String)) -> x + 1
+end
+f (1, "boom")
+"#,
+    );
+    assert!(
+        err2.contains("erased at runtime") || err2.contains("cannot narrow"),
+        "Trigger 2 must reject mixed root/structural typed or-pattern, got: {err2}"
+    );
+
+    // Trigger 3: duplicate constructor typed alternative attempting union downcast
+    let err3 = compile_err(
+        r#"
+boom :: (Option[Int] | Option[String]) -> Int
+boom = v -> match v do
+    | (Some x :: Option[Int]) | (Some x :: Option[Int]) -> x + 1
+    | _ -> 0
+end
+boom (Some "boom")
+"#,
+    );
+    assert!(
+        err3.contains("erased at runtime") || err3.contains("cannot narrow"),
+        "Trigger 3 must reject overlapping Option typed or-pattern, got: {err3}"
+    );
+
+    // Trigger 4: duplicate tuple typed alternative attempting union downcast
+    let err4 = compile_err(
+        r#"
+boom2 :: ((Int, Int) | (String, Int)) -> Int
+boom2 = v -> match v do
+    | ((x, _) :: (Int, Int)) | ((x, _) :: (Int, Int)) -> x + 1
+    | _ -> 0
+end
+boom2 ("boom", 1)
+"#,
+    );
+    assert!(
+        err4.contains("erased at runtime") || err4.contains("cannot narrow"),
+        "Trigger 4 must reject overlapping tuple typed or-pattern, got: {err4}"
+    );
+
+    // Extra trigger: mixed bare root + structural typed or-pattern inside intersection function
+    let err5 = compile_err(
+        r#"
+bad-inter :: (Int -> Int) & ((Int, String) -> Int)
+bad-inter = v -> match v do
+    | (x :: Int) | ((x, _) :: (Int, String)) -> x + 1
+end
+bad-inter (1, "boom")
+"#,
+    );
+    assert!(
+        err5.contains("erased at runtime") || err5.contains("cannot narrow"),
+        "Intersection trigger must reject mixed root/structural typed or-pattern, got: {err5}"
+    );
+
+    // Positive tests: bare root `(x :: Int) | (x :: String)` over `Int | String`,
+    // intersection `(Int -> Int) & (String -> String)`, and genuinely runtime-disjoint
+    // structural typed alternatives `((x, _) :: (Int, Int)) | (Some x :: Option[Int])`.
+    let pos_src = r#"
+bare :: (Int | String) -> Int | String
+bare = v -> match v do
+    | (x :: Int) | (x :: String) -> x
+end
+
+inter :: (Int -> Int) & (String -> String)
+inter = v -> match v do
+    | (x :: Int) | (x :: String) -> x
+end
+
+disjoint :: ((Int, Int) | Option[Int]) -> Int
+disjoint = v -> match v do
+    | ((x, _) :: (Int, Int)) | (Some x :: Option[Int]) -> x + 1
+    | None -> 0
+end
+
+(bare 7, bare "hi", inter 9, inter "ok", disjoint (10, 20), disjoint (Some 41), disjoint None)
+"#;
+    let out = eval(pos_src);
+    assert_eq!(format!("{out}"), "(7, hi, 9, ok, 11, 42, 0)");
+}
+
+#[test]
+fn r1_a_c2_parse_if_single_slice_no_mutual_recursion_sigsegv() {
+    let cases = [
+        ("fn_clause_then", "if true do f 0 = 1 end"),
+        ("sig_then", "if true do f :: Int -> Int end"),
+        ("phaser_then", "if true do ENTER 1 end"),
+        ("fn_clause_else", "if true do 1 else f 0 = 1 end"),
+        ("multiline_phaser", "if true do\n  ENTER 1\nend"),
+    ];
+    let handle = std::thread::Builder::new()
+        .name("r1-a-c2-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for (label, src) in cases {
+                let _ = Host::sandbox(1_000_000)
+                    .compile_bytecode(Source::new(src, Path::new("r1_a_c2.kk")));
+                let _ = analyze_document(Source::new(src, Path::new(&format!("{label}.kk"))));
+            }
+        })
+        .expect("spawn 2 MiB stack thread");
+    handle
+        .join()
+        .expect("R1-A-C2 cases must not overflow the stack");
+}
+
+#[test]
+fn r1_a_h1_semantic_scan_bounded_depth_and_linear_blank_lines_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("r1-a-h1-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let t0 = Instant::now();
+            let s1 = format!("x :: {}", "{".repeat(20_000));
+            let _ = analyze_document(Source::new(&s1, Path::new("curly_ann.kk")));
+
+            let s2 = format!("record R = {}", "{".repeat(20_000));
+            let _ = analyze_document(Source::new(&s2, Path::new("curly_rec.kk")));
+
+            let s3 = format!("x :: {}", "{ a :: ".repeat(10_000));
+            let _ = analyze_document(Source::new(&s3, Path::new("nested_rec.kk")));
+
+            let s4 = format!("impl{}", "\n".repeat(20_000));
+            let _ = analyze_document(Source::new(&s4, Path::new("blank_impl.kk")));
+
+            let s5 = format!("x :: Int{}", "\n".repeat(20_000));
+            let _ = analyze_document(Source::new(&s5, Path::new("blank_sig.kk")));
+
+            assert!(
+                t0.elapsed().as_secs() < 5,
+                "R1-A-H1 semantic scans took too long: {:?}",
+                t0.elapsed()
+            );
+        })
+        .expect("spawn 2 MiB stack thread");
+    handle
+        .join()
+        .expect("R1-A-H1 semantic scans must not overflow 2 MiB stack");
+}
+
+#[test]
+fn r1_a_h2_tuple_index_compaction_preserves_compound_assign_clamping() {
+    let ok_src = r#"
+h = p -> p.0
+(f, g) = (t -> t.0, () -> h (1, 2))
+f (1, "ok")
+"#;
+    assert_eq!(eval(ok_src), Data::Integer(1));
+
+    let bad_src = r#"
+h = p -> p.0
+(f, g) = (t -> t.0, () -> h (1, 2))
+f 42
+"#;
+    let err = compile_err(bad_src);
+    assert!(
+        err.contains("tuple") || err.contains("Tuple") || err.contains("mismatch"),
+        "calling f 42 must be rejected as a type error, got: {err}"
+    );
+}
+
+#[test]
+fn r1_b_m1_if_let_and_when_match_accept_tight_equals() {
+    let src = r#"
+a = if-let x=Some 42 do x else 0 end
+b = if-let x=None do x else 99 end
+c = when-match Ok v=Ok 7 do v else 0 end
+d = when-match Ok v=Err "no" do v else -1 end
+(a, b, c, d)
+"#;
+    assert_eq!(
+        eval(src),
+        Data::tuple(vec![
+            Data::Integer(42),
+            Data::Integer(99),
+            Data::Integer(7),
+            Data::Integer(-1),
+        ])
+    );
+}
+
+#[test]
+fn r1_b_m3_else_if_chain_with_nested_match_and_if_do_scrutinee() {
+    let match_chain =
+        "if a do 1 else if match do 1 end do | 1 -> true | _ -> false end do 2 else 3 end";
+    let if_chain =
+        "if a do 1 else if if do true end do false else true end do 2 else 3 end";
+
+    for (label, expr) in [("match_chain", match_chain), ("if_chain", if_chain)] {
+        assert!(
+            is_balanced_input(expr),
+            "{label}: complete expression must report balanced"
+        );
+        let incomplete = expr.strip_suffix(" end").expect("ends with end");
+        assert!(
+            !is_balanced_input(incomplete),
+            "{label}: missing closing end must report unbalanced"
+        );
+        let fmt1 = format_source(expr).unwrap_or_else(|e| panic!("{label}: format failed: {e}"));
+        let fmt2 =
+            format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: reformat failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: formatting must be idempotent");
+    }
+
+    let eval_src = format!(
+        "f = a -> {match_chain}\ng = a -> {if_chain}\n(f true, f false, g true, g false)\n"
+    );
+    assert_eq!(
+        eval(&eval_src),
+        Data::tuple(vec![
+            Data::Integer(1),
+            Data::Integer(2),
+            Data::Integer(1),
+            Data::Integer(3),
+        ])
+    );
+}
+
+fn apply_quick_fix_edits(src: &str, edits: &[kikkoscript::inspect::QuickFixEdit]) -> String {
+    let mut sorted: Vec<_> = edits.iter().collect();
+    sorted.sort_by_key(|e| std::cmp::Reverse((e.range.start_byte, e.range.end_byte)));
+    let mut out = src.to_string();
+    for e in sorted {
+        out.replace_range(e.range.start_byte..e.range.end_byte, &e.new_text);
+    }
+    out
+}
+
+#[test]
+fn r1_b_m4_unused_variable_quickfix_synchronizes_or_pattern_alternatives() {
+    // 1. Non-punned or-pattern: `| Ok x | Err x -> 0` -> `| Ok _x | Err _x -> 0`
+    let src1 = "\
+f = r -> match r do
+    | Ok x | Err x -> 0
+end
+f (Ok 1)
+";
+    let analysis1 = analyze_document(Source::new(src1, Path::new("qf_or1.kk")));
+    assert!(analysis1.diagnostics.is_empty());
+    let warn1 = analysis1
+        .warnings
+        .iter()
+        .find(|w| w.message.contains("`x`"))
+        .expect("expected unused variable warning for x");
+    let fixes1 = analysis1.quick_fixes_for_range(src1, warn1.range);
+    assert!(!fixes1.is_empty(), "expected quickfix for unused or-pattern binder");
+    let fixed1 = apply_quick_fix_edits(src1, &fixes1[0].edits);
+    assert!(
+        fixed1.contains("| Ok _x | Err _x -> 0"),
+        "expected synchronized `_x` rename across both alternatives, got:\n{fixed1}"
+    );
+    let after1 = analyze_document(Source::new(&fixed1, Path::new("qf_or1_fixed.kk")));
+    assert!(
+        after1.diagnostics.is_empty() && after1.warnings.is_empty(),
+        "fixed source must compile with zero diagnostics and warnings: diags={:?}, warns={:?}",
+        after1.diagnostics,
+        after1.warnings
+    );
+
+    // 2. Punned record or-pattern: `| Rec-A { x } | Rec-B { x } -> 0`
+    //    -> `| Rec-A { x = _ } | Rec-B { x = _ } -> 0`
+    let src2 = "\
+type Rec = | Rec-A { x :: Int } | Rec-B { x :: Int }
+g = r -> match r do
+    | Rec-A { x } | Rec-B { x } -> 0
+end
+g (Rec-A { x = 1 })
+";
+    let analysis2 = analyze_document(Source::new(src2, Path::new("qf_or2.kk")));
+    assert!(analysis2.diagnostics.is_empty());
+    let warn2 = analysis2
+        .warnings
+        .iter()
+        .find(|w| w.message.contains("`x`"))
+        .expect("expected unused variable warning for punned x");
+    let fixes2 = analysis2.quick_fixes_for_range(src2, warn2.range);
+    assert!(
+        !fixes2.is_empty(),
+        "expected quickfix for unused punned or-pattern binder"
+    );
+    let fixed2 = apply_quick_fix_edits(src2, &fixes2[0].edits);
+    assert!(
+        fixed2.contains("| Rec-A { x = _ } | Rec-B { x = _ } -> 0"),
+        "expected synchronized `x = _` rewrite across both alternatives, got:\n{fixed2}"
+    );
+    let after2 = analyze_document(Source::new(&fixed2, Path::new("qf_or2_fixed.kk")));
+    assert!(
+        after2.diagnostics.is_empty() && after2.warnings.is_empty(),
+        "fixed punned source must compile with zero diagnostics and warnings: diags={:?}, warns={:?}",
+        after2.diagnostics,
+        after2.warnings
+    );
+}
+
+#[test]
+fn r1_b_l1_semantic_tokens_single_line_match_and_inline_colon_value_ops() {
+    // 1. Single-line match with typed arms: `a` and `b` must NOT be typeParameter
+    let src1 = "f = v -> match v do | x :: Int -> a | y :: String -> b end\n";
+    let analysis1 = analyze_document(Source::new(src1, Path::new("sem_single_match.kk")));
+    let a_col1 = src1.find("-> a").unwrap() as u32 + 3;
+    let b_col1 = src1.find("-> b").unwrap() as u32 + 3;
+    let tok_a1 = analysis1
+        .semantic_tokens
+        .iter()
+        .find(|t| t.line == 0 && t.start_char == a_col1)
+        .expect("token for `a`");
+    let tok_b1 = analysis1
+        .semantic_tokens
+        .iter()
+        .find(|t| t.line == 0 && t.start_char == b_col1)
+        .expect("token for `b`");
+    assert_ne!(
+        SEMANTIC_TOKEN_TYPES[tok_a1.token_type as usize], "typeParameter",
+        "`a` in match arm body must not be classified as typeParameter"
+    );
+    assert_ne!(
+        SEMANTIC_TOKEN_TYPES[tok_b1.token_type as usize], "typeParameter",
+        "`b` in second match arm body must not be classified as typeParameter"
+    );
+
+    // 2. Inline `::` followed by binary `+ b`: `b` must NOT be typeParameter
+    let src2 = "g = a -> a :: Int + b\n";
+    let analysis2 = analyze_document(Source::new(src2, Path::new("sem_inline_op.kk")));
+    let b_col2 = src2.find("+ b").unwrap() as u32 + 2;
+    let tok_b2 = analysis2
+        .semantic_tokens
+        .iter()
+        .find(|t| t.line == 0 && t.start_char == b_col2)
+        .expect("token for `b`");
+    assert_ne!(
+        SEMANTIC_TOKEN_TYPES[tok_b2.token_type as usize], "typeParameter",
+        "`b` after `a :: Int +` must not be classified as typeParameter"
+    );
 }

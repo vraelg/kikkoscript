@@ -48,12 +48,6 @@ fn has_newline_between_spans(prev: &Span, curr: &Span) -> bool {
         .is_some_and(|gap| gap.contains('\n'))
 }
 
-/// Returns `true` when `rest` contains at least one top-level `->` token.
-fn has_arrow_ahead(rest: &[Spanned<TokenTree>]) -> bool {
-    rest.iter()
-        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
-}
-
 /// Returns `true` when the token slice immediately following a same-line
 /// top-level `|` begins a new `match` / `handle` / `restart` arm (reaching a
 /// top-level `->` before any unannotated `|` delimiter) rather than continuing
@@ -80,6 +74,9 @@ fn starts_new_arm(rest: &[Spanned<TokenTree>]) -> bool {
 ///   typed or-patterns (`| (x :: Int) | (x :: String) -> ...`)
 /// - Arm-body union annotations (`| 1 | 2 -> y :: Int | String\n| 3 | 4 -> z`)
 pub(crate) fn split_arm_ranges(tokens: &[Spanned<TokenTree>]) -> Vec<(usize, usize)> {
+    let last_arrow_idx = tokens
+        .iter()
+        .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
     let mut arm_ranges: Vec<(usize, usize)> = Vec::new();
     let mut cur_start: Option<usize> = None;
     let mut in_type_ann = false;
@@ -120,9 +117,10 @@ pub(crate) fn split_arm_ranges(tokens: &[Spanned<TokenTree>]) -> Vec<(usize, usi
                     } else if idx > 0
                         && has_newline_between_spans(&tokens[idx - 1].span, &tok.span)
                     {
-                        has_arrow_ahead(&tokens[idx + 1..])
+                        last_arrow_idx.is_some_and(|p| p > idx)
                     } else {
-                        starts_new_arm(&tokens[idx + 1..])
+                        last_arrow_idx.is_some_and(|p| p > idx)
+                            && starts_new_arm(&tokens[idx + 1..])
                     };
                     if starts_next {
                         arm_ranges.push((cur_start.unwrap(), idx));
@@ -166,13 +164,18 @@ fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]
 /// while preserving commas inside tuple patterns (`1, 2 -> ...`) and tuple bodies
 /// (`1 -> a, b`).
 fn split_comma_match_arms(slice: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]> {
+    let last_arrow_idx = slice
+        .iter()
+        .rposition(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"));
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut saw_arrow = false;
     for (idx, tok) in slice.iter().enumerate() {
         match &tok.item {
             TokenTree::Op(op, _) if op == "->" => saw_arrow = true,
-            TokenTree::Op(op, _) if op == "," && saw_arrow && has_arrow_ahead(&slice[idx + 1..]) => {
+            TokenTree::Op(op, _)
+                if op == "," && saw_arrow && last_arrow_idx.is_some_and(|p| p > idx) =>
+            {
                 if idx > start {
                     parts.push(&slice[start..idx]);
                 }
@@ -562,6 +565,29 @@ fn split_if_block_lines<'a>(
 
 impl Parser {
     #[inline(never)]
+    fn parse_if_block_lines(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let block = self.parse_block(lines, span)?;
+        let unwrap_single = matches!(
+            &block.item,
+            AST::Base(Base::Block(stmts))
+                if stmts.len() == 1 && !ast_contains_direct_defer(&stmts[0].item)
+        );
+        if unwrap_single {
+            if let crate::construct::tree::AstParts::Base(Base::Block(mut stmts)) =
+                block.item.into_parts()
+            {
+                return Ok(stmts.pop().unwrap());
+            }
+            unreachable!();
+        }
+        Ok(block)
+    }
+
+    #[inline(never)]
     fn parse_if_single_slice(
         &mut self,
         slice: &[Spanned<TokenTree>],
@@ -580,7 +606,7 @@ impl Parser {
         }
         let sp = Spanned::build(slice).unwrap_or_else(|| fallback_span.clone());
         let line = Spanned::new(slice.to_vec(), sp.clone());
-        self.parse_if_branch(&[line], &sp)
+        self.parse_if_block_lines(&[line], &sp)
     }
 
     #[inline(never)]
@@ -592,21 +618,7 @@ impl Parser {
         if lines.len() == 1 {
             return self.parse_if_single_slice(&lines[0].item, span);
         }
-        let block = self.parse_block(lines, span)?;
-        let unwrap_single = matches!(
-            &block.item,
-            AST::Base(Base::Block(stmts))
-                if stmts.len() == 1 && !ast_contains_direct_defer(&stmts[0].item)
-        );
-        if unwrap_single {
-            if let crate::construct::tree::AstParts::Base(Base::Block(mut stmts)) =
-                block.item.into_parts()
-            {
-                return Ok(stmts.pop().unwrap());
-            }
-            unreachable!();
-        }
-        Ok(block)
+        self.parse_if_block_lines(lines, span)
     }
 
     /// Parses `if <cond> do <then-body> [else [if <cond2> do ...] <else-body>] end`.
@@ -796,10 +808,9 @@ impl Parser {
         cur.idx += 1; // consume `match`
 
         let scrut_start = cur.idx;
-        let scrut_end = if matches!(cur.trees.get(scrut_start).map(|t| &t.item), Some(TokenTree::Block(_)))
-        {
-            scrut_start
-        } else {
+        let first_is_block =
+            matches!(cur.trees.get(scrut_start).map(|t| &t.item), Some(TokenTree::Block(_)));
+        let scrut_end = {
             let mut inner: Vec<IfInnerOwner> = Vec::new();
             let mut found = cur.trees.len();
             for (k, tok) in cur.trees.iter().enumerate().skip(scrut_start) {
@@ -820,7 +831,10 @@ impl Parser {
                         if !inner.is_empty() {
                             continue;
                         }
-                        if k > scrut_start && is_if_cond_prefix_tok(&cur.trees[k - 1].item) {
+                        if k == scrut_start {
+                            continue;
+                        }
+                        if is_if_cond_prefix_tok(&cur.trees[k - 1].item) {
                             continue;
                         }
                         found = k;
@@ -865,7 +879,13 @@ impl Parser {
                     _ => {}
                 }
             }
-            found
+            if found < cur.trees.len() {
+                found
+            } else if first_is_block {
+                scrut_start
+            } else {
+                cur.trees.len()
+            }
         };
         if scrut_end >= cur.trees.len() {
             let err_span = if scrut_end == scrut_start {

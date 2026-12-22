@@ -1429,7 +1429,7 @@ impl Unifier {
             let wanted_len = (
                 self.traits.wanted_stack.last().map_or(0, Vec::len),
                 self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-                self.traits.tuple_index_stack.last().map_or(0, Vec::len),
+                self.traits.next_constraint_id,
             );
             self.arena.level += 1;
             for &sym in &forward_syms {
@@ -1531,7 +1531,7 @@ impl Unifier {
         prev_lens: (usize, usize, usize),
         span: &Span,
     ) -> Result<(), Syntax> {
-        let (prev_wanted_len, prev_sm_len, prev_ti_len) = prev_lens;
+        let (prev_wanted_len, prev_sm_len, prev_ti_id) = prev_lens;
         let new_constraints: Vec<super::traits::WantedConstraint> = self
             .traits
             .wanted_stack
@@ -1576,9 +1576,11 @@ impl Unifier {
             .tuple_index_stack
             .last()
             .map(|s| {
-                s.get(prev_ti_len..)
-                    .unwrap_or(&[])
-                    .iter()
+                s.iter()
+                    .filter(|ti| {
+                        ti.id >= prev_ti_id
+                            && !self.traits.solved_tuple_indices.contains_key(&ti.id)
+                    })
                     .map(|ti| (ti.target_ty.clone(), ti.elem_ty.clone()))
                     .collect()
             })
@@ -2556,7 +2558,7 @@ impl Unifier {
         let prev_wanted_len = (
             self.traits.wanted_stack.last().map_or(0, Vec::len),
             self.traits.smartmatch_stack.last().map_or(0, Vec::len),
-            self.traits.tuple_index_stack.last().map_or(0, Vec::len),
+            self.traits.next_constraint_id,
         );
         if non_exp {
             self.arena.level += 1;
