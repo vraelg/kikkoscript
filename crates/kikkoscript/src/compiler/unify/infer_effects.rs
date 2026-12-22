@@ -743,20 +743,50 @@ impl Unifier {
     }
 
     fn join_or_pattern_binder_ty(&mut self, t1: &Ty, t2: &Ty, span: &Span) -> Result<Ty, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while joining or-pattern binder types";
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, 1, LIMIT_MSG, span)?;
+        if let (Some(id1), Some(id2)) = (
+            self.follow_ty_var_link_chain(t1),
+            self.follow_ty_var_link_chain(t2),
+        ) {
+            if id1 == id2 {
+                return Ok(Ty::Var(id1));
+            }
+        }
+        let rem1 = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let c1 = super::cost::ty_cost_capped(self.prune_ty_ref(t1), rem1.saturating_add(1));
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, c1, LIMIT_MSG, span)?;
+        let rem2 = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let c2 = super::cost::ty_cost_capped(self.prune_ty_ref(t2), rem2.saturating_add(1));
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, c2, LIMIT_MSG, span)?;
         let p1 = self.prune_ty(t1);
         let p2 = self.prune_ty(t2);
         if p1 == p2 {
-            return Ok(p1);
+            return Ok(self.box_mono_ty(p1));
         }
         let mark = self.begin_trail();
-        if let Ok(joined) = self.join_effect_types(&p1, &p2, span) {
-            self.commit_trail(mark);
-            return Ok(joined);
+        match self.join_effect_types(t1, t2, span) {
+            Ok(joined) => {
+                self.commit_trail(mark);
+                return Ok(self.box_mono_ty(joined));
+            }
+            Err(err) => {
+                self.rollback_trail(mark);
+                if err.reason().contains("exceeded") {
+                    return Err(err);
+                }
+            }
         }
-        self.rollback_trail(mark);
-        let r1 = self.resolve_ty(&p1);
-        let r2 = self.resolve_ty(&p2);
-        Ok(Ty::union(vec![r1, r2]))
+        let joined = Ty::union(vec![p1, p2]);
+        let rem_j = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let joined_cost = match &joined {
+            Ty::Union(ms) => 1usize.saturating_add(ms.len()),
+            _ => 1,
+        }
+        .max(super::cost::ty_cost_capped(&joined, rem_j.saturating_add(1)));
+        super::cost::charge_unify_steps(&mut self.limits.unify_steps, joined_cost, LIMIT_MSG, span)?;
+        Ok(self.box_mono_ty(joined))
     }
 
     pub(super) fn bind_pattern(

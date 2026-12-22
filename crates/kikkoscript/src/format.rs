@@ -91,7 +91,8 @@ enum FmtDoOwner {
 #[derive(Default)]
 struct ScanCaches {
     /// Per-delimiter-depth same-line `=` lookahead cache `(stop_idx, last_eq_idx)`,
-    /// cleared on every newline so `has_assign_ahead_on_line` stays O(N) overall.
+    /// cleared at the active delimiter depth on every newline and truncated on
+    /// delimiter close so outer scopes stay cached across multiline inner groups.
     assign_scopes: Vec<Option<(usize, Option<usize>)>>,
     /// Per-delimiter-depth cached contiguous `|`-block `(start_idx, end_idx, is_arm)`
     /// verdict for `is_match_arm_bar_line`, truncated on delimiter close so nested
@@ -102,6 +103,10 @@ struct ScanCaches {
     /// its matching `Token::Close` or `end` closer index, built on demand so
     /// forward scanners skip balanced nested groups in O(1).
     open_to_close: Option<HashMap<usize, usize>>,
+    /// Memoized verdicts of `do_block_has_following_match_do` keyed by the
+    /// candidate scrutinee `do` token index so repeated barless `match do ... end`
+    /// chains stay O(N) overall.
+    match_do_follow: HashMap<usize, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -394,7 +399,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         d.else_tracker.on_sep();
                     }
                 }
-                caches.assign_scopes.clear();
+                if let Some(slot) = caches.assign_scopes.get_mut(delim_stack.len()) {
+                    *slot = None;
+                }
                 out.push('\n');
                 at_line_start = true;
                 prev_on_line = None;
@@ -989,6 +996,85 @@ fn build_open_to_close_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize,
     map
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanMatchInnerOwner {
+    ImmediateMatch,
+    Match {
+        match_idx: usize,
+        first_barless_do: Option<usize>,
+        has_expr: bool,
+        prev_is_op: bool,
+    },
+    HandleBeforeWith,
+    BindBeforeEq,
+    ExpectNormalDo {
+        needs_expr: bool,
+        has_expr: bool,
+        prev_is_op: bool,
+    },
+}
+
+fn scan_match_complete_expr(inner: &mut [ScanMatchInnerOwner], outer_prev_is_prefix: &mut bool) {
+    match inner.last_mut() {
+        Some(
+            ScanMatchInnerOwner::Match {
+                ref mut has_expr,
+                ref mut prev_is_op,
+                ..
+            }
+            | ScanMatchInnerOwner::ExpectNormalDo {
+                ref mut has_expr,
+                ref mut prev_is_op,
+                ..
+            },
+        ) => {
+            *has_expr = true;
+            *prev_is_op = false;
+        }
+        Some(_) => {}
+        None => {
+            *outer_prev_is_prefix = false;
+        }
+    }
+}
+
+fn scan_match_mark_prefix(inner: &mut [ScanMatchInnerOwner], outer_prev_is_prefix: &mut bool) {
+    match inner.last_mut() {
+        Some(
+            ScanMatchInnerOwner::Match {
+                ref mut prev_is_op, ..
+            }
+            | ScanMatchInnerOwner::ExpectNormalDo {
+                ref mut prev_is_op, ..
+            },
+        ) => {
+            *prev_is_op = true;
+        }
+        Some(_) => {}
+        None => {
+            *outer_prev_is_prefix = true;
+        }
+    }
+}
+
+fn scan_match_finish_false(
+    do_idx: usize,
+    inner: &[ScanMatchInnerOwner],
+    follow_cache: &mut HashMap<usize, bool>,
+) -> bool {
+    follow_cache.insert(do_idx, false);
+    for owner in inner {
+        if let ScanMatchInnerOwner::Match {
+            first_barless_do: Some(d),
+            ..
+        } = *owner
+        {
+            follow_cache.insert(d, false);
+        }
+    }
+    false
+}
+
 fn do_block_has_following_match_do(
     src: &str,
     tokens: &[RawToken<'_>],
@@ -996,40 +1082,227 @@ fn do_block_has_following_match_do(
     enclosing_in_curly: bool,
     caches: &mut ScanCaches,
 ) -> bool {
+    if let Some(&cached) = caches.match_do_follow.get(&do_idx) {
+        return cached;
+    }
     let map = caches
         .open_to_close
         .get_or_insert_with(|| build_open_to_close_map(src, tokens));
+    let follow_cache = &mut caches.match_do_follow;
     let Some(&end_idx) = map.get(&do_idx) else {
+        follow_cache.insert(do_idx, false);
         return false;
     };
+    let mut inner: Vec<ScanMatchInnerOwner> = Vec::new();
+    let mut outer_prev_is_prefix = false;
     let mut i = end_idx + 1;
     while i < tokens.len() {
         let prev = &tokens[i - 1];
         let curr = &tokens[i];
         if prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
-            return false;
+            let continues = matches!(
+                &curr.token,
+                Token::Op(op, _) if matches!(op.as_str(), "|>" | "|?>")
+            ) || matches!(
+                &prev.token,
+                Token::Op(op, _) if matches!(op.as_str(), "|>" | "|?>")
+            );
+            if !continues {
+                return scan_match_finish_false(do_idx, &inner, follow_cache);
+            }
         }
+        let prev_is_dot = matches!(&prev.token, Token::Op(op, _) if op == ".");
+        let next_is_field_op = tokens
+            .get(i + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
         match &curr.token {
             Token::Open(_) => {
                 if let Some(&close_idx) = map.get(&i) {
+                    scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
                     i = close_idx + 1;
                     continue;
                 }
-                return false;
+                return scan_match_finish_false(do_idx, &inner, follow_cache);
             }
-            Token::Close(_) => return false,
+            Token::Close(_) => {
+                return scan_match_finish_false(do_idx, &inner, follow_cache);
+            }
             _ if is_do_open_with_curly(tokens, i, enclosing_in_curly) => {
-                return map.contains_key(&i);
+                let Some(&close_idx) = map.get(&i) else {
+                    return scan_match_finish_false(do_idx, &inner, follow_cache);
+                };
+                match inner.last_mut() {
+                    Some(ScanMatchInnerOwner::ImmediateMatch) => {
+                        inner.pop();
+                        scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    Some(ScanMatchInnerOwner::Match {
+                        match_idx,
+                        first_barless_do,
+                        has_expr,
+                        prev_is_op,
+                    }) => {
+                        let next_is_bar = tokens
+                            .get(i + 1)
+                            .is_some_and(|t| matches!(&t.token, Token::Op(op, _) if op == "|"));
+                        let is_point_free_bar_arms =
+                            !*has_expr && i == *match_idx + 1 && next_is_bar;
+                        if is_point_free_bar_arms {
+                            inner.pop();
+                            scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+                        } else if *has_expr && !*prev_is_op {
+                            if let Some(d) = *first_barless_do {
+                                follow_cache.insert(d, true);
+                            }
+                            inner.pop();
+                            scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+                        } else {
+                            if !*has_expr && i == *match_idx + 1 && !next_is_bar {
+                                *first_barless_do = Some(i);
+                            }
+                            *has_expr = true;
+                            *prev_is_op = false;
+                        }
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    Some(ScanMatchInnerOwner::ExpectNormalDo {
+                        needs_expr,
+                        has_expr,
+                        prev_is_op,
+                    }) => {
+                        if !*needs_expr || (*has_expr && !*prev_is_op) {
+                            inner.pop();
+                            scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+                        } else {
+                            *has_expr = true;
+                            *prev_is_op = false;
+                        }
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    Some(
+                        ScanMatchInnerOwner::HandleBeforeWith | ScanMatchInnerOwner::BindBeforeEq,
+                    ) => {
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    None => {
+                        if outer_prev_is_prefix {
+                            outer_prev_is_prefix = false;
+                            i = close_idx + 1;
+                            continue;
+                        }
+                        follow_cache.insert(do_idx, true);
+                        return true;
+                    }
+                }
             }
-            _ if is_end_close_with_curly(tokens, i, enclosing_in_curly) => return false,
-            Token::Op(op, _) if matches!(op.as_str(), "," | "=" | "->" | "|>" | "|?>") => {
-                return false;
+            _ if is_end_close_with_curly(tokens, i, enclosing_in_curly) => {
+                return scan_match_finish_false(do_idx, &inner, follow_cache);
             }
-            _ => {}
+            Token::Op(op, _) => match op.as_str() {
+                "=" if matches!(inner.last(), Some(ScanMatchInnerOwner::BindBeforeEq)) => {
+                    *inner.last_mut().unwrap() = ScanMatchInnerOwner::ExpectNormalDo {
+                        needs_expr: true,
+                        has_expr: false,
+                        prev_is_op: true,
+                    };
+                }
+                "," | "=" | "->" => {
+                    return scan_match_finish_false(do_idx, &inner, follow_cache);
+                }
+                _ => {
+                    scan_match_mark_prefix(&mut inner, &mut outer_prev_is_prefix);
+                }
+            },
+            Token::Iden(word) => {
+                if prev_is_dot || next_is_field_op {
+                    scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+                } else {
+                    match word.as_str() {
+                        "else" => {
+                            return scan_match_finish_false(do_idx, &inner, follow_cache);
+                        }
+                        "with" => {
+                            if let Some(pos) = inner
+                                .iter()
+                                .rposition(|o| matches!(o, ScanMatchInnerOwner::HandleBeforeWith))
+                            {
+                                for popped in inner.drain(pos + 1..) {
+                                    if let ScanMatchInnerOwner::Match {
+                                        first_barless_do: Some(d),
+                                        ..
+                                    } = popped
+                                    {
+                                        follow_cache.insert(d, false);
+                                    }
+                                }
+                                *inner.last_mut().unwrap() = ScanMatchInnerOwner::ImmediateMatch;
+                            } else {
+                                return scan_match_finish_false(do_idx, &inner, follow_cache);
+                            }
+                        }
+                        "handler" | "on-restart" | "on-raise" | "on-warn" | "on-effect" => {
+                            inner.push(ScanMatchInnerOwner::ImmediateMatch);
+                        }
+                        "match" => {
+                            inner.push(ScanMatchInnerOwner::Match {
+                                match_idx: i,
+                                first_barless_do: None,
+                                has_expr: false,
+                                prev_is_op: true,
+                            });
+                        }
+                        "handle" | "restart" => {
+                            inner.push(ScanMatchInnerOwner::HandleBeforeWith);
+                        }
+                        "if-let" | "when-match" => {
+                            inner.push(ScanMatchInnerOwner::BindBeforeEq);
+                        }
+                        "if" => {
+                            if !matches!(inner.last(), Some(ScanMatchInnerOwner::BindBeforeEq)) {
+                                inner.push(ScanMatchInnerOwner::ExpectNormalDo {
+                                    needs_expr: true,
+                                    has_expr: false,
+                                    prev_is_op: true,
+                                });
+                            }
+                        }
+                        "when-pipe" | "some-pipe" => {
+                            inner.push(ScanMatchInnerOwner::ExpectNormalDo {
+                                needs_expr: true,
+                                has_expr: false,
+                                prev_is_op: true,
+                            });
+                        }
+                        "mod" => {
+                            inner.push(ScanMatchInnerOwner::ExpectNormalDo {
+                                needs_expr: false,
+                                has_expr: false,
+                                prev_is_op: false,
+                            });
+                        }
+                        "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn"
+                        | "where" => {
+                            scan_match_mark_prefix(&mut inner, &mut outer_prev_is_prefix);
+                        }
+                        _ => {
+                            scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+                        }
+                    }
+                }
+            }
+            Token::Label(_) | Token::Lit(_) => {
+                scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
+            }
+            Token::Sep | Token::Discard => {}
         }
         i += 1;
     }
-    false
+    scan_match_finish_false(do_idx, &inner, follow_cache)
 }
 
 fn consume_do_owner(
@@ -2400,5 +2673,119 @@ end }
         );
         let r2 = format_source(&r1).expect("reformat record update do block");
         assert_eq!(r1, r2, "R2-B-M1 formatting must be idempotent");
+    }
+
+    #[test]
+    fn r3_a_m1_assign_scopes_cache_stays_linear_across_multiline_inner_groups() {
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+
+        let mut src = String::from("z = ");
+        for i in 0..2_000 {
+            if i > 0 {
+                src.push_str(" + ");
+            }
+            src.push_str("a :: Int + (\n)");
+        }
+        src.push('\n');
+
+        let once = format_source(&src).expect("format 2000 repeated inline :: + (newline) groups");
+        let twice = format_source(&once).expect("reformat R3-A-M1 sequence");
+        assert_eq!(once, twice, "R3-A-M1 formatting must be idempotent");
+        assert!(once.starts_with("z = a :: Int + (\n)"));
+
+        // Verify inner newlines clear only the inner depth while preserving outer depth accuracy.
+        let mixed = "a :: Option[Int] + (\n    b :: List[Int] = []\n    b\n) + c :: Option[Int]\n";
+        let m1 = format_source(mixed).expect("format mixed depth colons");
+        assert_eq!(m1, mixed);
+        assert_eq!(format_source(&m1).unwrap(), m1);
+
+        #[cfg(feature = "std")]
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "R3-A-M1 cross-depth assign_scopes formatting took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn r3_b_m1_piped_block_scrutinee_match_and_piped_barless_point_free_match() {
+        // Piped `|>` block-scrutinee with `|` arms
+        let piped_barred = "\
+match do
+    f :: List[Int] -> Option[Int]
+    f = xs -> Some [1]
+    f []
+end |> id do
+    | Some [1] -> 1
+    | _ -> 0
+end
+";
+        let p1 = format_source(piped_barred).expect("format piped match scrutinee (barred)");
+        assert_eq!(p1, piped_barred);
+        assert_eq!(format_source(&p1).unwrap(), p1);
+
+        // Piped `|>` block-scrutinee with barless trailing arm `x :: Option[Int] -> Some [1]`
+        let piped_barless = "\
+match do
+    f :: List[Int] -> Option[Int]
+    f = xs -> Some [1]
+    f []
+end |> id do
+    x :: Option[Int] -> Some [1]
+end
+";
+        let pb1 = format_source(piped_barless).expect("format piped match scrutinee (barless)");
+        assert_eq!(pb1, piped_barless);
+        assert_eq!(format_source(&pb1).unwrap(), pb1);
+
+        // Piped `|?>` block-scrutinee with barless trailing arm
+        let opt_piped = "\
+match do
+    f :: List[Int] -> Option[Int]
+    f = xs -> Some [1]
+    f []
+end |?> id do
+    x :: Option[Int] -> Some [1]
+end
+";
+        let op1 = format_source(opt_piped).expect("format |?> piped match scrutinee");
+        assert_eq!(op1, opt_piped);
+        assert_eq!(format_source(&op1).unwrap(), op1);
+
+        // Barless point-free `match` piped into another `match do | ... end`
+        let pf_simple = "match do 1 -> :a end |> match do | :a -> 1 end\n";
+        let pf1 = format_source(pf_simple).expect("format barless point-free piped into match");
+        assert_eq!(pf1, pf_simple);
+        assert_eq!(format_source(&pf1).unwrap(), pf1);
+
+        // Barless point-free `match` with typed arm piped into `match do | ... end`
+        // must keep the first block as `BlockKind::Match` (`Option[Int]` tight, `Some [1]` spaced).
+        let pf_typed =
+            "match do x :: Option[Int] -> Some [1] end |> match do | Some [1] -> 1 | _ -> 0 end\n";
+        let pt1 = format_source(pf_typed).expect("format typed barless point-free piped into match");
+        assert_eq!(pt1, pf_typed);
+        assert_eq!(format_source(&pt1).unwrap(), pt1);
+
+        // Linear-time stress check on long chained barless point-free matches
+        #[cfg(feature = "std")]
+        let t0 = std::time::Instant::now();
+        let mut chain = String::new();
+        for i in 0..1_200 {
+            if i > 0 {
+                chain.push_str(" |> ");
+            }
+            chain.push_str("match do 1 -> 1 end");
+        }
+        chain.push('\n');
+        let ch1 = format_source(&chain).expect("format 1200 chained barless point-free matches");
+        assert_eq!(ch1, chain);
+        assert_eq!(format_source(&ch1).unwrap(), ch1);
+        #[cfg(feature = "std")]
+        assert!(
+            t0.elapsed().as_secs() < 5,
+            "R3-B-M1 chained barless match lookahead took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

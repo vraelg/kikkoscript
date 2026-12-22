@@ -1491,3 +1491,272 @@ f ()
         after2.warnings
     );
 }
+
+#[test]
+fn r3_a_c1_or_pattern_binder_join_preserves_dag_effects_types_and_unify_budget() {
+    // Use expansive `id (d_k, d_k)` bindings so the value restriction keeps each
+    // `d_k` monomorphic and DAG-shared via `box_mono_ty` (15 nodes in the arena,
+    // 65,535 nodes if eagerly flattened — well above `MAX_RESOLVE_NODES = 20_000`).
+    let dag15 = "\
+id = x -> x
+d0 = id (1, 1)
+d1 = id (d0, d0)
+d2 = id (d1, d1)
+d3 = id (d2, d2)
+d4 = id (d3, d3)
+d5 = id (d4, d4)
+d6 = id (d5, d5)
+d7 = id (d6, d6)
+d8 = id (d7, d7)
+d9 = id (d8, d8)
+d10 = id (d9, d9)
+d11 = id (d10, d10)
+d12 = id (d11, d11)
+d13 = id (d12, d12)
+d14 = id (d13, d13)
+";
+
+    // (a1) Preserve IO (`Write` via `std.io.println`) effect across 15-step pair-doubling
+    // DAG or-pattern join: must reject `can ()` bypass in return and argument positions.
+    let io_ret_bypass = format!(
+        r#"use std.io.{{ println }}
+{dag15}
+call-pure :: (() -> a can ()) -> a
+call-pure = cb -> cb ()
+leak :: () -> Int can ()
+leak = () -> do
+    f-io = id (() -> do
+        println "leak"
+        (d14, 1)
+    end)
+    f-pure = id (() -> (d14, "ok"))
+    match (true, f-io, f-pure) do
+        | (true, g, _) | (false, _, g) -> do
+            _ = call-pure g
+            0
+        end
+    end
+end
+leak ()
+"#
+    );
+    let err_io_ret = compile_err(&io_ret_bypass);
+    assert!(
+        !err_io_ret.contains("inferred type too large"),
+        "R3-A-C1 (a1) must reach the or-pattern join rather than failing in dag15 setup, got: {err_io_ret}"
+    );
+    assert!(
+        err_io_ret.contains("Write") || err_io_ret.contains("effect") || err_io_ret.contains("union"),
+        "R3-A-C1 (a1) must reject IO bypass via BigDag return or-pattern join, got: {err_io_ret}"
+    );
+
+    let io_arg_bypass = format!(
+        r#"use std.io.{{ println }}
+{dag15}
+leak :: () -> Int can ()
+leak = () -> do
+    f-io = id (x -> do
+        _ = if true do x else d14 end
+        println "leak"
+        1
+    end)
+    f-str = id (x -> do
+        _ = if true do x else d14 end
+        "ok"
+    end)
+    match (true, f-io, f-str) do
+        | (true, g, _) | (false, _, g) -> do
+            _ = g d14
+            0
+        end
+    end
+end
+leak ()
+"#
+    );
+    let err_io_arg = compile_err(&io_arg_bypass);
+    assert!(
+        !err_io_arg.contains("inferred type too large"),
+        "R3-A-C1 (a1) arg test must reach the or-pattern join, got: {err_io_arg}"
+    );
+    assert!(
+        err_io_arg.contains("Write")
+            || err_io_arg.contains("effect")
+            || err_io_arg.contains("union")
+            || err_io_arg.contains("Type mismatch"),
+        "R3-A-C1 (a1) must reject IO bypass via BigDag arg or-pattern join, got: {err_io_arg}"
+    );
+
+    // Same return type (`Int`) with `Write` on one branch and pure on the other:
+    // `join_effect_types` joins them directly while preserving `Write`, so `can ()`
+    // must reject calling `g d14`.
+    let io_same_ret = format!(
+        r#"use std.io.{{ println }}
+{dag15}
+leak :: () -> Int can ()
+leak = () -> do
+    f-io = id (x -> do
+        _ = if true do x else d14 end
+        println "leak"
+        1
+    end)
+    f-pure = id (x -> do
+        _ = if true do x else d14 end
+        2
+    end)
+    match (true, f-io, f-pure) do
+        | (true, g, _) | (false, _, g) -> g d14
+    end
+end
+leak ()
+"#
+    );
+    let err_io_same_ret = compile_err(&io_same_ret);
+    assert!(
+        err_io_same_ret.contains("Write") || err_io_same_ret.contains("effect"),
+        "R3-A-C1 (a1) same-ret BigDag join must preserve Write effect against `can ()`, got: {err_io_same_ret}"
+    );
+
+    // (a2) Preserve local effect across 15-step pair-doubling DAG or-pattern join:
+    // must reject local effect escaping its declaring block / `handle` boundary.
+    let local_eff_escape = format!(
+        r#"{dag15}
+escaped = do
+    effect Secret
+    handle (do
+        f-eff = id (x -> do
+            _ = if true do x else d14 end
+            _ = Secret ()
+            1
+        end)
+        f-str = id (x -> do
+            _ = if true do x else d14 end
+            "ok"
+        end)
+        match (true, f-eff, f-str) do
+            | (true, g, _) | (false, _, g) -> g
+        end
+    end) with k do
+        | Secret _ -> k.resume ()
+    end
+end
+escaped
+"#
+    );
+    let err_local = compile_err(&local_eff_escape);
+    assert!(
+        err_local.contains("escapes its declaring scope"),
+        "R3-A-C1 (a2) must reject local effect escape via BigDag or-pattern join, got: {err_local}"
+    );
+
+    // (b) Reject passing `BigDag -> String` to `(BigDag -> Int) -> Int`
+    // (zero lossy `Ty::Named("...", [])` type confusion across single or double joins).
+    let ty_confusion_single = format!(
+        r#"{dag15}
+take-int-fn = id (cb -> cb d14 + 1)
+f-str = id (x -> do
+    _ = if true do x else d14 end
+    "not-an-int"
+end)
+f-int = id (x -> do
+    _ = if true do x else d14 end
+    1
+end)
+match (true, f-str, f-int) do
+    | (true, g, _) | (false, _, g) -> take-int-fn g
+end
+"#
+    );
+    let err_conf1 = compile_err(&ty_confusion_single);
+    assert!(
+        !err_conf1.contains("inferred type too large"),
+        "R3-A-C1 (b) single-join must reach take-int-fn call, got: {err_conf1}"
+    );
+    assert!(
+        err_conf1.contains("Type mismatch")
+            || err_conf1.contains("cannot unify")
+            || err_conf1.contains("union"),
+        "R3-A-C1 (b) single-join must reject passing `BigDag -> String` to `(BigDag -> Int) -> Int`, got: {err_conf1}"
+    );
+
+    let ty_confusion_double = format!(
+        r#"{dag15}
+take-int-fn = id (cb -> cb d14 + 1)
+take-bool-fn = id (cb -> if cb d14 do 1 else 0 end)
+f-str = id (x -> do
+    _ = if true do x else d14 end
+    "not-an-int"
+end)
+f-bool = id (x -> do
+    _ = if true do x else d14 end
+    true
+end)
+match (true, f-str, f-bool, take-int-fn, take-bool-fn) do
+    | (true, g, _, h, _) | (false, _, g, _, h) -> h g
+end
+"#
+    );
+    let err_conf2 = compile_err(&ty_confusion_double);
+    assert!(
+        !err_conf2.contains("inferred type too large"),
+        "R3-A-C1 (b) double-join must reach h g call, got: {err_conf2}"
+    );
+    assert!(
+        err_conf2.contains("cannot unify")
+            || err_conf2.contains("Type mismatch")
+            || err_conf2.contains("union"),
+        "R3-A-C1 (b) double-join must reject passing `BigDag -> String` to `(BigDag -> Int) -> Int`, got: {err_conf2}"
+    );
+
+    // (c) Positive fast-path without DAG flattening AND strict `MAX_UNIFY_STEPS` metering.
+    let t0 = Instant::now();
+    let valid_dag_join = format!(
+        r#"{dag15}
+take-int-fn = id (cb -> cb d14 + 1)
+f-a = id (x -> do
+    _ = if true do x else d14 end
+    10
+end)
+f-b = id (x -> do
+    _ = if true do x else d14 end
+    20
+end)
+match (false, f-a, f-b) do
+    | (true, g, _) | (false, _, g) -> take-int-fn g
+end
+"#
+    );
+    assert_eq!(eval(&valid_dag_join), Data::Integer(21));
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "R3-A-C1 (c) shared BigDag or-pattern join took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // Two independent 18-step pair-doubling DAGs exceed `MAX_UNIFY_STEPS` during
+    // `join_effect_types` inside `join_or_pattern_binder_ty`; the complexity limit error
+    // must propagate fail-closed rather than being swallowed into a lossy fallback.
+    let mut two_dags = String::from("id = x -> x\na0 = id (1, 1)\nb0 = id (1, 1)\n");
+    for i in 1..=18 {
+        two_dags.push_str(&format!("a{i} = id (a{p}, a{p})\n", p = i - 1));
+        two_dags.push_str(&format!("b{i} = id (b{p}, b{p})\n", p = i - 1));
+    }
+    two_dags.push_str(
+        r#"
+match (true, a18, b18) do
+    | (true, x, _) | (false, _, x) -> 0
+end
+"#,
+    );
+    let t1 = Instant::now();
+    let err_budget = compile_err(&two_dags);
+    assert!(
+        err_budget.contains("exceeded"),
+        "R3-A-C1 (c) independent 18-step DAG join must propagate MAX_UNIFY_STEPS exceeded error, got: {err_budget}"
+    );
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "R3-A-C1 (c) independent 18-step DAG budget enforcement took too long: {:?}",
+        t1.elapsed()
+    );
+}

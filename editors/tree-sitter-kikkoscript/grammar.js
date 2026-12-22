@@ -816,7 +816,7 @@ module.exports = grammar({
       '}',
     ),
 
-    record_field: $ => seq(choice($._ident, 'do', 'end'), optional(seq('=', $._expression))),
+    record_field: $ => seq(choice($._ident, 'do', 'end', 'else'), optional(seq('=', $._expression))),
 
     pattern: $ => choice(
       '_',
