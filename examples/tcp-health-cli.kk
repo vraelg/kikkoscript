@@ -19,21 +19,26 @@ record Health-Result = {
 }
 
 read-response = s sock acc attempts ->
-    if attempts <= 0 then
-    if str-len acc > 0 then acc else "timeout"
-else match Tcp-Try-Read (Tcp-Read-Req { handle = sock, max-bytes = 512 }) do
-    | Tcp-Data chunk -> do
-        next = acc ~ chunk
-        if str-contains "\n" next then next
-        else read-response s sock next (attempts - 1)
+    if attempts <= 0 do
+        if str-len acc > 0 do acc else "timeout" end
+    else
+        match Tcp-Try-Read (Tcp-Read-Req { handle = sock, max-bytes = 512 }) do
+            | Tcp-Data chunk -> do
+                next = acc ~ chunk
+                if str-contains "\n" next do
+                    next
+                else
+                    read-response s sock next (attempts - 1)
+                end
+            end
+            | Tcp-Eof -> acc
+            | Tcp-Err msg -> "err:" ~ msg
+            | Tcp-Would-Block -> do
+                yield s
+                read-response s sock acc (attempts - 1)
+            end
+        end
     end
-    | Tcp-Eof -> acc
-    | Tcp-Err msg -> "err:" ~ msg
-    | Tcp-Would-Block -> do
-        yield s
-        read-response s sock acc (attempts - 1)
-    end
-end
 
 probe-endpoint = s target -> do
     t0 = clock-monotonic ()

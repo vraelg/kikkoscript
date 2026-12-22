@@ -55,7 +55,7 @@ run-b = into-list top-two [1, 15, 25, 35]
 
 ; 3. `sink-both` + `sink-map`: single-pass sum, count, and exact rational mean
 ;    with zero intermediate lists.
-to-mean = sink-map ((total, n) -> if n == 0 then rat 0 1 else rat total n) (sink-both to-sum to-count)
+to-mean = sink-map ((total, n) -> if n == 0 do rat 0 1 else rat total n end) (sink-both to-sum to-count)
 stats = collect (sink-both (sink-both to-sum to-count) to-mean) (filtering is-even) [1, 2, 3, 4, 5, 6]
 
 ; 4. `sink-both` asymmetric early stop: left (`to-first`) stops at item 1 while
@@ -77,7 +77,7 @@ end)
 
 ; 5. `keeping`, `flat-mapping` mid-sublist stop, `dropping`, `taking-while`,
 ;    `dropping-while`, `dedupe`, and `chunk` (flushing trailing partial batch).
-kept = into-list (keeping (n -> if is-even n then Some (n / 2) else None)) [1, 2, 3, 4, 5, 6]
+kept = into-list (keeping (n -> if is-even n do Some (n / 2) else None end)) [1, 2, 3, 4, 5, 6]
 flat-cut = into-list (flat-mapping (n -> [n, n * 10, n * 100]) |> then-flow (taking 5)) [1, 2, 3]
 sliced = into-list (dropping 2 |> then-flow (taking-while (n -> n < 8))) [1, 2, 3, 5, 7, 9, 4]
 dropped-w = into-list (dropping-while (n -> n < 5)) [1, 3, 5, 2, 6]
@@ -98,13 +98,13 @@ custom-min-max = Sink {
     init = -> None,
     step = acc n -> match acc do
         | None          -> Continue (Some (n, n))
-        | Some (lo, hi) -> Continue (Some (if n < lo then n else lo, if n > hi then n else hi))
+        | Some (lo, hi) -> Continue (Some (if n < lo do n else lo end, if n > hi do n else hi end))
     end,
     complete = identity,
 }
 mm = collect-raw custom-min-max [4, 1, 9, 2, 7]
 
-transduced = transduce (filtering is-even) (acc n -> if acc + n > 10 then reduced acc else Continue (acc + n)) 0 [2, 4, 6, 8]
+transduced = transduce (filtering is-even) (acc n -> if acc + n > 10 do reduced acc else Continue (acc + n) end) 0 [2, 4, 6, 8]
 
 (_, emitted-code) = run-state 0 (-> run-stream (filtering is-odd |> then-flow (taking 2)) (n -> modify-state (acc -> acc * 10 + n)) [2, 3, 4, 5, 7, 9])
 

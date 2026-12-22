@@ -330,13 +330,14 @@ with-mock-rust-vault = thunk -> do
                 | 'backup-key' -> k.resume (Ok (Secret-Entry { key-name = 'backup-key', version = 2 }))
                 | 'transient-key' -> do
                     transient-calls := transient-calls + 1
-                    if transient-calls == 1 then
+                    if transient-calls == 1 do
                         k.resume (Err (Rate-Limited (Rate-Limit-Info {
                             retry-after-ms = 25
                             message = 'slow down'
                         })))
                     else
                         k.resume (Ok (Secret-Entry { key-name = 'transient-key', version = 9 }))
+                    end
                 end
                 | missing -> k.resume (Err (Not-Found (Vault-Fail {
                     key = missing

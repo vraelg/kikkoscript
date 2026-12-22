@@ -279,11 +279,12 @@ fn conditionals_recursion_mutual_recursion_and_tco() {
     // Native if / else if / else and omitted else
     let src_if = r#"
 classify = n ->
-    if n < 0 then "neg"
-    else if n == 0 then "zero"
+    if n < 0 do "neg"
+    else if n == 0 do "zero"
     else "pos"
+    end
 
-(classify (-5), classify 0, classify 7, if false then 1)
+(classify (-5), classify 0, classify 7, if false do 1 end)
 "#;
     let val = run(compile(Source::source(src_if)).unwrap()).unwrap();
     assert_eq!(
@@ -298,7 +299,7 @@ classify = n ->
 
     // Recursive Fibonacci
     let src_fib = r#"
-fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end
 fib 15
 "#;
     let closure = compile(Source::source(src_fib)).unwrap();
@@ -307,8 +308,8 @@ fib 15
 
     // Mutual recursion (even / odd) via hoisting
     let src_mutual = r#"
-even = n -> if n == 0 then true else odd (n - 1)
-odd  = n -> if n == 0 then false else even (n - 1)
+even = n -> if n == 0 do true else odd (n - 1) end
+odd  = n -> if n == 0 do false else even (n - 1) end
 (even 34, even 35, odd 35)
 "#;
     assert_eq!(
@@ -322,7 +323,7 @@ odd  = n -> if n == 0 then false else even (n - 1)
 
     // Deep tail recursion (10,000 steps) proves TCO inside `else` branch
     let src_tco = r#"
-countdown = n -> if n == 0 then 0 else countdown (n - 1)
+countdown = n -> if n == 0 do 0 else countdown (n - 1) end
 countdown 10000
 "#;
     assert_eq!(
@@ -331,7 +332,7 @@ countdown 10000
     );
 
     // Non-boolean condition returns a clean runtime Type Trace
-    let bad = compile(Source::source("if 123 then 1 else 2")).unwrap();
+    let bad = compile(Source::source("if 123 do 1 else 2 end")).unwrap();
     let err = run(bad).expect_err("non-boolean condition must return Trace");
     assert!(err.to_string().contains("Boolean"));
 }
@@ -631,8 +632,8 @@ math = mod do
     count = count + 4
     square = n -> n * n
     cube = n -> n * square n
-    even = n -> if n == 0 then true else odd (n - 1)
-    odd  = n -> if n == 0 then false else even (n - 1)
+    even = n -> if n == 0 do true else odd (n - 1) end
+    odd  = n -> if n == 0 do false else even (n - 1) end
     derived = match x do
         | secret -> secret * 2
     end
@@ -921,7 +922,7 @@ macro rot = [a, b, c] -> Block [
 macro defconst = [name, val] -> Form [name, Op "=", val]
 
 macro or_else = [a, b] -> Form [
-    Iden "if", a, Iden "then", Lit true, Iden "else", b,
+    Iden "if", a, Block [[Lit true], [Iden "else"], [b]],
 ]
 
 macro sum_all = do
@@ -1077,7 +1078,7 @@ fn recursive_closures_drop_with_zero_leaks() {
         // 1. Tier 1 (`Opcode::LoadSelf`): direct self-recursion + equality check (no stack overflow)
         (
             r#"
-fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end
 (fib 12, fib == fib)
 "#,
             Data::tuple(vec![Data::Integer(144), Data::Boolean(true)]),
@@ -1085,8 +1086,8 @@ fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
         // 2. Tier 2 (`RecGroup`): top-level mutual recursion + equality comparison
         (
             r#"
-even = n -> if n == 0 then true else odd (n - 1)
-odd  = n -> if n == 0 then false else even (n - 1)
+even = n -> if n == 0 do true else odd (n - 1) end
+odd  = n -> if n == 0 do false else even (n - 1) end
 (even 20, odd 21, even == even, even != odd)
 "#,
             Data::tuple(vec![
@@ -1100,8 +1101,8 @@ odd  = n -> if n == 0 then false else even (n - 1)
         (
             r#"
 make_even = -> do
-    even = n -> if n == 0 then true else odd (n - 1)
-    odd  = n -> if n == 0 then false else even (n - 1)
+    even = n -> if n == 0 do true else odd (n - 1) end
+    odd  = n -> if n == 0 do false else even (n - 1) end
     even
 end
 e = make_even ()
@@ -1113,8 +1114,8 @@ e 34
         (
             r#"
 make_checker = k -> do
-    even = n -> if n == 0 then true else odd (n - 1)
-    odd  = n -> if n == 0 then false else even (n - 1)
+    even = n -> if n == 0 do true else odd (n - 1) end
+    odd  = n -> if n == 0 do false else even (n - 1) end
     -> even k
 end
 check = make_checker 18
@@ -1127,7 +1128,7 @@ check ()
             r#"
 countdown = n -> do
     step = -> countdown (n - 1)
-    if n == 0 then 0 else step ()
+    if n == 0 do 0 else step () end
 end
 countdown 25
 "#,
@@ -1138,8 +1139,8 @@ countdown 25
             r#"
 make_parity = -> mod do
     @pub { even, odd }
-    even = n -> if n == 0 then true else odd (n - 1)
-    odd  = n -> if n == 0 then false else even (n - 1)
+    even = n -> if n == 0 do true else odd (n - 1) end
+    odd  = n -> if n == 0 do false else even (n - 1) end
 end
 p = make_parity ()
 (p.even 10, p.odd 11)
@@ -1175,8 +1176,8 @@ p = make_parity ()
     // 7. Also verify returning a live recursive closure keeps it alive until dropped.
     let src_live = r#"
 make_even = -> do
-    even = n -> if n == 0 then true else odd (n - 1)
-    odd  = n -> if n == 0 then false else even (n - 1)
+    even = n -> if n == 0 do true else odd (n - 1) end
+    odd  = n -> if n == 0 do false else even (n - 1) end
     even
 end
 make_even ()
@@ -1282,10 +1283,10 @@ fn cross_file_and_module_macro_exports() {
 helpers = mod do
     @pub { when, unless, triple }
     macro when = [cond, body] -> Form [
-        Iden "if", cond, Iden "then", body, Iden "else", Lit (),
+        Iden "if", cond, Block [[body], [Iden "else"], [Lit ()]],
     ]
     macro unless = [cond, body] -> Form [
-        Iden "if", cond, Iden "then", Lit (), Iden "else", body,
+        Iden "if", cond, Block [[Lit ()], [Iden "else"], [body]],
     ]
     triple = n -> n * 3
 end
@@ -1323,10 +1324,10 @@ end
             r#"
 @pub { when, or-else }
 macro when = [cond, body] -> Form [
-    Iden "if", cond, Iden "then", body, Iden "else", Lit (),
+    Iden "if", cond, Block [[body], [Iden "else"], [Lit ()]],
 ]
 macro or-else = [a, b] -> Form [
-    Iden "if", a, Iden "then", Lit true, Iden "else", b,
+    Iden "if", a, Block [[Lit true], [Iden "else"], [b]],
 ]
 "#,
             &PathBuf::from("src/ctrl.kk"),
@@ -1463,9 +1464,9 @@ r1 = match Box-X { x = 41 } do
     | Box-X { x } -> x + 1
 end
 a = Box-X { x = 1 }
-r2 = if a == Box-X { x = 1 } then 10 else 20
+r2 = if a == Box-X { x = 1 } do 10 else 20 end
 f = (v :: Int | String) -> match v do
-    | x :: Int | String -> if is-int x then x else str-len x
+    | x :: Int | String -> if is-int x do x else str-len x end
 end
 (r1, r2, f 7, f "hi")
 "#;

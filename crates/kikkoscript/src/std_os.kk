@@ -191,21 +191,23 @@ std = mod do
         ;;; `/bin/sh -c` shell interpretation.
         macro cmd = [..args] -> do
             split-commas = (toks, cur, acc) -> match toks do
-                | [] -> Ok (if cur == [] then acc else [..acc, cur])
+                | [] -> Ok (if cur == [] do acc else [..acc, cur] end)
                 | [t, ..more] -> match t.item do
-                    | Op "," -> if cur == [] then
+                    | Op "," -> if cur == [] do
                         Err "Unexpected empty element before `,` in `cmd [...]`"
                     else
                         split-commas (more, [], [..acc, cur])
+                    end
                     | _ -> split-commas (more, [..cur, t], acc)
                 end
             end
             wrap-slice = slice -> match slice do
                 | [head, ..tail] -> match head.item do
-                    | Op ".." -> if tail == [] then
+                    | Op ".." -> if tail == [] do
                         Err "Expected a list expression after `..` in `cmd [...]`"
                     else
                         Ok [head, Form [Iden "__cmd-args", Form tail]]
+                    end
                     | _ -> Ok [Iden "__cmd-arg", Form slice]
                 end
                 | [] -> Ok []
@@ -255,21 +257,23 @@ std = mod do
                 | [x, ..more] -> split-last (more, [..acc, x])
             end
             split-commas = (toks, cur, acc) -> match toks do
-                | [] -> Ok (if cur == [] then acc else [..acc, cur])
+                | [] -> Ok (if cur == [] do acc else [..acc, cur] end)
                 | [t, ..more] -> match t.item do
-                    | Op "," -> if cur == [] then
+                    | Op "," -> if cur == [] do
                         Err "Unexpected empty element before `,` in `cmd-in [...]`"
                     else
                         split-commas (more, [], [..acc, cur])
+                    end
                     | _ -> split-commas (more, [..cur, t], acc)
                 end
             end
             wrap-slice = slice -> match slice do
                 | [head, ..tail] -> match head.item do
-                    | Op ".." -> if tail == [] then
+                    | Op ".." -> if tail == [] do
                         Err "Expected a list expression after `..` in `cmd-in [...]`"
                     else
                         Ok [head, Form [Iden "__cmd-args", Form tail]]
+                    end
                     | _ -> Ok [Iden "__cmd-arg", Form slice]
                 end
                 | [] -> Ok []
@@ -287,9 +291,9 @@ std = mod do
             end
             match split-last (args, []) do
                 | None -> Err "`cmd-in` expects a directory and an argv list (e.g. `cmd-in \"/tmp\" [\"ls\"]`)"
-                | Some (dir-toks, argv) -> if dir-toks == [] then
+                | Some (dir-toks, argv) -> if dir-toks == [] do
                     Err "`cmd-in` expects a directory and an argv list (e.g. `cmd-in \"/tmp\" [\"ls\"]`)"
-                else do
+                else
                     dir-expr = Form dir-toks
                     match argv.item do
                         | List items -> match split-commas (items, [], []) do
@@ -367,15 +371,15 @@ std = mod do
         sleep-ms = ms -> Clock-Sleep ms
 
         ; Pure Howard Hinnant civil-from-days UTC ISO-8601 formatter (zero `mut`).
-        pad2 = n -> if n < 10 then "0${n}" else to-string n
-        pad3 = n -> if n < 10 then "00${n}" else if n < 100 then "0${n}" else to-string n
-        pad4 = n -> if n < 10 then "000${n}" else if n < 100 then "00${n}" else if n < 1000 then "0${n}" else to-string n
+        pad2 = n -> if n < 10 do "0${n}" else to-string n end
+        pad3 = n -> if n < 10 do "00${n}" else if n < 100 do "0${n}" else to-string n end
+        pad4 = n -> if n < 10 do "000${n}" else if n < 100 do "00${n}" else if n < 1000 do "0${n}" else to-string n end
 
         ;;; Formats Unix epoch milliseconds `epoch-ms` as a UTC RFC 3339 / ISO-8601
         ;;; timestamp (`"YYYY-MM-DDTHH:MM:SS.sssZ"`), purely with zero `mut`.
         format-utc-iso8601 :: Int -> String
         format-utc-iso8601 = epoch-ms -> do
-            floor-div = (a, b) -> if a >= 0 then a / b else -(((-a) + b - 1) / b)
+            floor-div = (a, b) -> if a >= 0 do a / b else -(((-a) + b - 1) / b) end
             ms-day = 86400000
             days = floor-div (epoch-ms, ms-day)
             rem-ms = epoch-ms - (days * ms-day)
@@ -393,8 +397,8 @@ std = mod do
             doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100))
             mp = ((5 * doy) + 2) / 153
             day = doy - (((153 * mp) + 2) / 5) + 1
-            month = if mp < 10 then mp + 3 else mp - 9
-            year = if month <= 2 then y0 + 1 else y0
+            month = if mp < 10 do mp + 3 else mp - 9 end
+            year = if month <= 2 do y0 + 1 else y0 end
             str-concat [pad4 year, "-", pad2 month, "-", pad2 day, "T", pad2 hour, ":", pad2 min, ":", pad2 sec, ".", pad3 ms, "Z"]
         end
 

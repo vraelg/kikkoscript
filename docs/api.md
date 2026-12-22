@@ -55,7 +55,7 @@ type Port = Int where n -> n >= 1 and n <= 65535
 recovered = do
     on-raise err do
         | :std/contract-failed (Contract-Fail { contract, .. }) ->
-            err.try-restart :use-value (if contract == 'Port' then 8080 else 1) 0
+            err.try-restart :use-value (if contract == 'Port' do 8080 else 1 end) 0
     end
     p :: Port = 99999
     p
@@ -68,7 +68,7 @@ assert-eq ((-> first []) |> with-default 42) 42
 
 ## 2. Core Combinators & Control Macros (`prelude.kk`)
 
-- **Control & pipeline macros**: `when cond do ... end`, `unless cond do ... end`, `if-not cond then-expr else-expr`, `if-let pat = opt then body [else alt]` (or `do ... end`), `when-match pat = expr do ... end [else alt]`, `when-pipe init do | cond -> fn ... end` (Clojure `cond->>`), `some-pipe opt do step1 ... end` (Clojure `some->>`), `comment do ... end` (compile-time zero-eval block discard).
+- **Control & pipeline macros**: `when cond do ... end`, `unless cond do ... end`, `if-not cond then-expr else-expr`, `if-let pat = opt do ... [else ...] end`, `when-match pat [if guard] = expr do ... [else ...] end`, `when-pipe init do | cond -> fn ... end` (Clojure `cond->>`), `some-pipe opt do step1 ... end` (Clojure `some->>`), `comment do ... end` (compile-time zero-eval block discard).
 - **Optional chaining operator (`|?>`)**: Short-circuiting `Option` pipeline at `|>` precedence (`opt |?> f` evaluates `f v` only on `Some v`, short-circuiting to `None` without evaluating `f` on `None`).
 - **Diagnostic tap**: `tap val` (`a -> a can warn :tap/value`), emitting an advisory `:tap/value` warning and returning `val` unchanged in `|>` pipelines.
 - **Function combinators**: `identity x`, `constantly v _`, `flip f a b`, `not b`, `complement pred x`, `compose f g x`.
@@ -78,8 +78,8 @@ assert-eq ((-> first []) |> with-default 42) 42
 assert-eq (compose inc (n -> n * 2) 20) 41
 assert-eq (flip sub 3 10) 7
 assert-eq (if-not (is-even 3) 'odd' 'even') 'odd'
-assert-eq (if-let n = Some 20 then n + 1 else 0) 21
-assert-eq (when-match Ok v = Ok 7 then v * 6 else 0) 42
+assert-eq (if-let n = Some 20 do n + 1 else 0 end) 21
+assert-eq (when-match Ok v = Ok 7 do v * 6 else 0 end) 42
 assert-eq (when-pipe [1, 2, 3, 4] do | true -> filter is-even | true -> map inc end) [3, 5]
 assert-eq ({ :db { :host 'kikko.local' } } |> :db |?> :host) (Some 'kikko.local')
 assert-eq (comment do unbound-ignored 1 + 'x' end) ()

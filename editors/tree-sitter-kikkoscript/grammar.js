@@ -39,6 +39,7 @@ module.exports = grammar({
     [$.list_literal, $.pattern],
     [$._primary_expression, $.nominal_record_literal],
     [$.match_expression, $.block],
+    [$._if_body, $.block],
     [$.when_pipe_expression, $.block],
     [$.some_pipe_expression, $.block],
     [$._statement, $.some_pipe_expression],
@@ -54,6 +55,7 @@ module.exports = grammar({
     [$.function_clause, $._primary_expression, $.pattern],
     [$.record_field, $.block],
     [$.assignment, $.block],
+    [$.assignment, $._if_body],
     [$._ident, $.actions_declaration],
     [$._ident, $.grammar_declaration],
     [$.type_has_fields, $.type_primary],
@@ -433,17 +435,10 @@ module.exports = grammar({
 
     thunk: $ => prec.right(1, seq('->', repeat('\n'), $._expression)),
 
-    if_expression: $ => prec.right(2, seq(
+    if_expression: $ => prec(1, seq(
       'if',
       $._expression,
-      repeat('\n'),
-      'then',
-      repeat('\n'),
-      $._expression,
-      repeat('\n'),
-      'else',
-      repeat('\n'),
-      $._expression,
+      $._if_body,
     )),
 
     when_unless_expression: $ => prec(2, seq(
@@ -452,34 +447,70 @@ module.exports = grammar({
       $.block,
     )),
 
-    if_let_expression: $ => prec.right(2, seq(
+    if_let_expression: $ => prec(1, seq(
       'if-let',
       $.pattern,
       '=',
       repeat('\n'),
       $._expression,
-      repeat('\n'),
-      choice(
-        seq('then', repeat('\n'), $._expression),
-        $.block,
-      ),
-      optional(seq(repeat('\n'), 'else', repeat('\n'), $._expression)),
+      $._if_body,
     )),
 
-    when_match_expression: $ => prec.right(2, seq(
+    when_match_expression: $ => prec(1, seq(
       'when-match',
       $.pattern,
       optional(seq('if', $._expression)),
       '=',
       repeat('\n'),
       $._expression,
-      repeat('\n'),
-      choice(
-        seq('then', repeat('\n'), $._expression),
-        $.block,
-      ),
-      optional(seq(repeat('\n'), 'else', repeat('\n'), $._expression)),
+      $._if_body,
     )),
+
+    _if_body: $ => seq(
+      'do',
+      repeat(choice('\n', $._statement)),
+      choice(
+        'end',
+        $._if_else,
+      ),
+    ),
+
+    _if_else: $ => seq(
+      'else',
+      choice(
+        $.else_if_clause,
+        $.else_if_let_clause,
+        $.else_when_match_clause,
+        seq($.else_clause, 'end'),
+      ),
+    ),
+
+    else_if_clause: $ => prec(2, seq(
+      'if',
+      $._expression,
+      $._if_body,
+    )),
+
+    else_if_let_clause: $ => prec(2, seq(
+      'if-let',
+      $.pattern,
+      '=',
+      repeat('\n'),
+      $._expression,
+      $._if_body,
+    )),
+
+    else_when_match_clause: $ => prec(2, seq(
+      'when-match',
+      $.pattern,
+      optional(seq('if', $._expression)),
+      '=',
+      repeat('\n'),
+      $._expression,
+      $._if_body,
+    )),
+
+    else_clause: $ => prec(1, repeat1(choice('\n', $._statement))),
 
     when_pipe_expression: $ => prec(1, seq(
       'when-pipe',
@@ -667,7 +698,7 @@ module.exports = grammar({
       prec.left(1, seq($._expression, $.block)),
     ),
 
-    _field_name: $ => choice($._ident, $.label, 'do', 'end'),
+    _field_name: $ => choice($._ident, $.label, 'do', 'end', 'else'),
 
     tuple_index_access: _ => token(seq('.', /[0-9]+/)),
 

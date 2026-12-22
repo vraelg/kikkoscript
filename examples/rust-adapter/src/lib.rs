@@ -290,10 +290,11 @@ record Audit-Envelope[a] = {
     payload :: a,
 }
 
-verdict = if incoming.port == 443 and incoming.max-cpu <= 4.0 then
+verdict = if incoming.port == 443 and incoming.max-cpu <= 4.0 do
     Verdict-Allow "approved:${incoming.host}"
 else
     Verdict-Deny (Deny-Detail { reason = "port-or-cpu", code = 403 })
+end
 
 Audit-Envelope {
     actor = "kikko-gate",

@@ -134,7 +134,7 @@ end
 lint-line :: Lint-Config -> (Int, String) -> List[Lint-Finding]
 lint-line = cfg (line-no, raw-line) -> do
     trimmed = str-trim raw-line
-    f-len = if str-display-width raw-line > cfg.max-line-len then
+    f-len = if str-display-width raw-line > cfg.max-line-len do
         [Lint-Finding {
             line = line-no,
             rule = :lint/line-too-long,
@@ -143,8 +143,9 @@ lint-line = cfg (line-no, raw-line) -> do
         }]
     else
         []
+    end
 
-    f-mut = if cfg.forbid-mut and (trimmed ~~ /^ 'mut' \s+ /) then
+    f-mut = if cfg.forbid-mut and (trimmed ~~ /^ 'mut' \s+ /) do
         [Lint-Finding {
             line = line-no,
             rule = :lint/mut-in-pure,
@@ -153,8 +154,9 @@ lint-line = cfg (line-no, raw-line) -> do
         }]
     else
         []
+    end
 
-    f-shell = if cfg.forbid-shell and not (str-starts-with ";" trimmed) and str-contains "exec-shell" trimmed then
+    f-shell = if cfg.forbid-shell and not (str-starts-with ";" trimmed) and str-contains "exec-shell" trimmed do
         [Lint-Finding {
             line = line-no,
             rule = :lint/exec-shell,
@@ -163,8 +165,9 @@ lint-line = cfg (line-no, raw-line) -> do
         }]
     else
         []
+    end
 
-    f-bang = if cfg.forbid-comment-bang then
+    f-bang = if cfg.forbid-comment-bang do
         match line-comment-part raw-line do
             | Some body if str-contains "!" body and not (str-contains "!=" body) -> [Lint-Finding {
                 line = line-no,
@@ -176,8 +179,9 @@ lint-line = cfg (line-no, raw-line) -> do
         end
     else
         []
+    end
 
-    f-naming = if cfg.check-naming and not (str-starts-with ";" trimmed) and is-ok (grammar-parse-result Naming-Grammar "TOP" trimmed) then
+    f-naming = if cfg.check-naming and not (str-starts-with ";" trimmed) and is-ok (grammar-parse-result Naming-Grammar "TOP" trimmed) do
         [Lint-Finding {
             line = line-no,
             rule = :lint/non-kebab-ident,
@@ -186,6 +190,7 @@ lint-line = cfg (line-no, raw-line) -> do
         }]
     else
         []
+    end
 
     f-len ++ f-mut ++ f-shell ++ f-bang ++ f-naming
 end
@@ -214,10 +219,11 @@ lint-source = cfg src -> do
     all-findings = line-findings ++ balance-findings
     (stats, _total-n) = collect (sink-both (mapping finding-stats to-sum) to-count) identity all-findings
 
-    rendered = if is-empty all-findings then
+    rendered = if is-empty all-findings do
         "ok: 0 findings"
     else
         map to-string all-findings |> str-join "\n"
+    end
 
     ii-doc = II-Map {
         (II-Keyword :lint/passed) (II-Bool (stats.errors == 0))

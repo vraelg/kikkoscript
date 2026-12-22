@@ -200,7 +200,9 @@ end
     // 3. 10,000 tail-resumptive effects run in O(1) stack space via TCO
     let src_tco_eff = r#"
 effect Tick
-count = n -> if n == 0 then 0 else do
+count = n -> if n == 0 do
+    0
+else
     Tick ()
     count (n - 1)
 end
@@ -290,10 +292,11 @@ with-introspect = handle (parse-all entries) with k do
         observed-restarts := k.restarts
         has-skip := k.has-restart :skip-entry
         has-nope := k.has-restart :does-not-exist
-        if k.has-restart :use-value then
+        if k.has-restart :use-value do
             k.restart :use-value 99
         else
             k.restart :skip-entry ()
+        end
     end
 end
 
@@ -639,10 +642,10 @@ v-res = v 41
 
 ; 4. Branch-scoped shadowing in `if` and `match` never leaks out
 base = 100
-from-if = if true then do
+from-if = if true do
     base = 200
     base
-end else do
+else
     300
 end
 from-match = match Some 5 do
@@ -670,7 +673,7 @@ shadow-not-mutate = () -> do
 end
 inc ()
 shadowed-count = shadow-not-mutate ()
-if true then do count := count + 1 end
+if true do count := count + 1 end
 mut (a, b) = (10, 20)
 (a, b) := (b, a)
 
@@ -934,7 +937,7 @@ not-even = complement is-even
 
 nums = range 1 6
 odds = remove is-even nums
-kept = keep (n -> if is-even n then Some (inc n) else None) nums
+kept = keep (n -> if is-even n do Some (inc n) else None end) nums
 flattened = concat [[1, 2], [3], [4, 5]]
 spaced = interpose 0 [1, 2, 3]
 branched = if-not (0 == 0) "no" "yes"
@@ -1069,11 +1072,11 @@ end
 
     // 4. Redefining a recursive function recurses into the NEW definition
     session
-        .eval_str("f = n -> if n == 0 then 0 else 1 + f (n - 1)")
+        .eval_str("f = n -> if n == 0 do 0 else 1 + f (n - 1) end")
         .unwrap();
     assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(3));
     session
-        .eval_str("f = n -> if n == 0 then 0 else 10 + f (n - 1)")
+        .eval_str("f = n -> if n == 0 do 0 else 10 + f (n - 1) end")
         .unwrap();
     assert_eq!(session.eval_str("f 3").unwrap(), Data::Integer(30));
 
@@ -2001,10 +2004,10 @@ use std.concurrency.{..}
 scope (s -> do
     q = make-queue s 16
     producer = fork s (() -> do
-        send-n = i -> if i < 150 then do
+        send-n = i -> if i < 150 do
             q.send i
             send-n (i + 1)
-        end else do
+        else
             q.close ()
         end
         send-n 0
@@ -2012,10 +2015,11 @@ scope (s -> do
     consumer = fork s (() -> do
         recv-all = (expected, acc) -> match q.recv () do
             | None -> (expected, acc)
-            | Some v -> if v == expected then
+            | Some v -> if v == expected do
                 recv-all (expected + 1, acc + v)
             else
                 raise :out-of-order (expected, v)
+            end
         end
         recv-all (0, 0)
     end)
@@ -2238,7 +2242,7 @@ record Kw-Rec = { do :: Int, with :: Int }
 
 ; First-class row-polymorphic helper operating directly on capability record `k`
 try-use = (k, fallback) ->
-    if k.has-restart :use-value then k.restart :use-value fallback else fallback
+    if k.has-restart :use-value do k.restart :use-value fallback else fallback end
 
 ; First-class polymorphic handlers composed via `|>` and `compose`
 with-ask = v -> handler k do
@@ -2256,10 +2260,10 @@ silence-dep = handler k do
 end
 
 parse-port :: (String -> Int can (raise :invalid-port, warn :deprecated)) = raw -> restart do
-    if raw == "8080" then do
+    if raw == "8080" do
         warn :deprecated (Dep-Flag { flag = "plain-8080" })
         8080
-    end else do
+    else
         raise :invalid-port (Port-Err { raw = raw })
     end
 end with do
@@ -2313,10 +2317,11 @@ end) with k do
     | raise :need-fix n if n == 0 -> k.restart :use-value 0
     | raise :need-fix _ -> do
         use k.{ restart as invoke, has-restart, restarts }
-        if has-restart :skip and count restarts == 2 then
+        if has-restart :skip and count restarts == 2 do
             invoke :skip ()
         else
             0
+        end
     end
 end
 
@@ -2352,7 +2357,7 @@ r8 = handle (first [])
 
     // 2. Row-typed condition & warning precision, selective discharge, and subsumption.
     let two_conds = r#"
-both = flag -> if flag then raise :invalid-port "x" else first []
+both = flag -> if flag do raise :invalid-port "x" else first [] end
 only-port-handled = flag -> handle (both flag) with do
     | raise :invalid-port -> 80
 end
@@ -2367,7 +2372,7 @@ only-port-handled
     );
 
     let both_handled = r#"
-both = flag -> if flag then raise :invalid-port "x" else first []
+both = flag -> if flag do raise :invalid-port "x" else first [] end
 handle (both true) with do
     | raise :invalid-port   -> 80
     | raise :std/empty-list -> 0
@@ -2390,7 +2395,7 @@ f
 
     // Subsumption: `can raise :invalid-port <: can Condition` and `can warn :deprecated <: can Warning` succeed.
     let subsumption_ok = r#"
-f :: (Int -> Int can Condition) = n -> if n == 0 then raise :invalid-port n else n
+f :: (Int -> Int can Condition) = n -> if n == 0 do raise :invalid-port n else n end
 g :: (Int -> Int can Warning) = n -> do
     warn :deprecated n
     n
@@ -2437,7 +2442,7 @@ only-dep
         ("lowercase restart arm name", "restart 1 with do | use-value v -> v end"),
         ("bare magic `resume` without `with k`", "effect Ask\nhandle (Ask ()) with do | Ask () -> resume 1 end"),
         ("stringly-typed `k.restart`", "handle (raise :bad 1) with k do | raise :bad _ -> k.restart \"use-value\" () end"),
-        ("stringly-typed `k.has-restart`", "handle (raise :bad 1) with k do | raise :bad _ -> if k.has-restart \"use-value\" then 1 else 0 end"),
+        ("stringly-typed `k.has-restart`", "handle (raise :bad 1) with k do | raise :bad _ -> if k.has-restart \"use-value\" do 1 else 0 end end"),
         ("bare condition keyword without `raise`", "handle (raise :bad 1) with do | :bad _ -> 0 end"),
         ("undeclared open Title-Kebab constructor", "Unknown-Tag 1"),
         ("legacy Title-Kebab raise annotation", "f :: Int -> Int can raise Invalid-Port = n -> n\nf"),
@@ -2792,7 +2797,7 @@ restart-res = do
             end
         end
         steps := [..steps, "before-raise"]
-        if x < 0 then raise :bad-step x else x
+        if x < 0 do raise :bad-step x else x end
     end
     run-step (-4)
 end
@@ -2805,7 +2810,7 @@ mut tag = "http"
 tuple-contract-res = do
     on-raise err do
         | :std/contract-failed (Contract-Fail { contract, .. }) ->
-            err.try-restart :use-value (if contract == "Port" then 443 else 1) (0, "")
+            err.try-restart :use-value (if contract == "Port" do 443 else 1 end) (0, "")
     end
     (p-single, tag) := (99999, "https")
     (p-single, tag)
@@ -3017,9 +3022,9 @@ dense   = f64-from-list [1.0, 2.0, 3.0]
 helper  = a b -> a * table.scale + b
 
 x -> do
-    tag = if x % 2 == 0 then "lo" else "hi"
+    tag = if x % 2 == 0 do "lo" else "hi" end
     w   = weights |> map-get tag |> unwrap-or 1
-    bonus = if set-has x special then 100 else 0
+    bonus = if set-has x special do 100 else 0 end
     sub = scope (s -> do
         t1 = fork s (-> helper x w + bytes-len raw-buf)
         t2 = fork s (-> floor (f64-sum dense) + table.base)
@@ -3092,7 +3097,7 @@ parse-port :: String -> Int can raise :invalid-port = raw-str -> do
 end
 
 parse-strict :: String -> Int can raise (:empty-input, :invalid-port) = raw-str ->
-    if raw-str == '' then raise :empty-input else parse-port raw-str
+    if raw-str == '' do raise :empty-input else parse-port raw-str end
 
 fetch-port :: String -> Port can (Ask-Config, raise :invalid-port, Condition, ..e) = key -> do
     raw-str = Ask-Config key
@@ -3120,7 +3125,7 @@ probe :: String -> Int can App-IO = host -> do
     sock = Tcp-Open host
     _ = Tcp-Write sock
     _ = Tcp-Close sock
-    if host == '' then raise :invalid-port host else 200
+    if host == '' do raise :invalid-port host else 200 end
 end
 
 ; Partial discharge on an alias: handling Clock-Now and :invalid-port leaves ONLY Net-IO tags.

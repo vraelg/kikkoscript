@@ -349,7 +349,7 @@ fn wave4_sandbox_budgets_shared_dag_and_host_tag_limits() {
     let mut dag_host = Host::new().with_step_budget(2_000);
     let dag_script = r#"
 use std.ii.{ stringify }
-build = (n, acc) -> if n == 0 then acc else build (n - 1, II-List [acc, acc])
+build = (n, acc) -> if n == 0 do acc else build (n - 1, II-List [acc, acc]) end
 big = build (24, II-Int 1)
 stringify big
 "#;

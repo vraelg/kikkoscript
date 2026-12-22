@@ -58,7 +58,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| \"kikko\" -> 4",
                 "| n if is-int n -> n + 1",
                 "| s if is-string s -> str-len s",
-                "| b if is-bool b -> if b then 1 else 0",
+                "| b if is-bool b -> if b do 1 else 0 end",
                 "| s if is-string s and str-len s > 0 -> str-len s",
                 "| x if not (is-int x) -> 7",
                 "| _ -> 99",
@@ -74,7 +74,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| (false, true) -> 3",
                 "| (false, false) -> 4",
                 "| (false, _) -> 5",
-                "| (a, b) -> if a then 10 else if b then 11 else 12",
+                "| (a, b) -> if a do 10 else if b do 11 else 12 end",
                 "| s if is-string s -> str-len s",
                 "| s -> str-len s",
                 "| _ -> 99",
@@ -87,7 +87,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
             arm_pool: &[
                 "| ((), b) -> b",
                 "| (0, b) -> b + 1",
-                "| (a, b) -> if is-int a then a + b else b",
+                "| (a, b) -> if is-int a do a + b else b end",
                 "| s if is-string s -> str-len s",
                 "| _ -> 99",
             ],
@@ -100,7 +100,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
                 "| Just true -> 1",
                 "| Just false -> 2",
                 "| Just () -> 3",
-                "| Just v -> if is-bool v then 4 else 5",
+                "| Just v -> if is-bool v do 4 else 5 end",
                 "| Nothing -> 6",
                 "| s if is-string s -> str-len s",
                 "| s -> str-len s",
@@ -126,7 +126,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
             inhabitants: &["[]", "[1, 2]", "[\"ab\"]", "\"cd\""],
             arm_pool: &[
                 "| [] -> 0",
-                "| [h, .._] -> if is-int h then h else str-len h",
+                "| [h, .._] -> if is-int h do h else str-len h end",
                 "| [..xs] -> count xs",
                 "| s if is-string s -> str-len s",
                 "| _ -> 99",
@@ -202,14 +202,14 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
         prop_oneof![
             Just("x + 1"),
             Just("str-len x"),
-            Just("if x then 1 else 0"),
+            Just("if x do 1 else 0 end"),
             Just("str-len (inspect x)"),
             Just("0"),
         ],
         prop_oneof![
             Just("x + 2"),
             Just("str-len x"),
-            Just("if x then 3 else 4"),
+            Just("if x do 3 else 4 end"),
             Just("str-len (inspect x)"),
             Just("0"),
         ],
@@ -242,12 +242,12 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
                 // Attempt to mutate `x` inside condition or body: if `mut`,
                 // occurrence narrowing MUST be disabled.
                 format!(
-                    "f = (init :: {}) -> do\n    mut x :: {} = init\n    if {} then {} else {}\nend\n",
+                    "f = (init :: {}) -> do\n    mut x :: {} = init\n    if {} do {} else {} end\nend\n",
                     union_ty, union_ty, cond, then_e, else_e
                 )
             } else {
                 format!(
-                    "f = (x :: {}) -> if {} then {} else {}\n",
+                    "f = (x :: {}) -> if {} do {} else {} end\n",
                     union_ty, cond, then_e, else_e
                 )
             };
@@ -282,7 +282,7 @@ fn proptest_adt_variance_and_bidirectional_containers_soundness() {
             Just((
                 "SinkWide",
                 "type Sink[a] = | Sink (a -> Int)\n",
-                "Sink (x -> if is-int x then x + 1 else str-len x)",
+                "Sink (x -> if is-int x do x + 1 else str-len x end)",
                 "match dst do | Sink g -> g 41 end"
             )),
             Just((
@@ -1146,14 +1146,14 @@ scores-via-mac = pick-scores active-items
 
 ; Postfix whole-pattern `as` aliases across record, nested tuple, list, lambda, match, and mut
 describe = Item {{ meta = Meta {{ score, pair = (s0, b0) as p }} as m, idx, .. }} as whole ->
-    score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and idx >= 0 then 0 else 9999)
+    score + b0 + whole.meta.score + (if m.score == s0 and p == (s0, b0) and idx >= 0 do 0 else 9999 end)
 
 weighted = active-items |> map describe |> sum
 
 first-score = match items do
     | [Item {{ meta = Meta {{ score, .. }}, .. }} as head, .._] as all -> do
         m-score = read-score head
-        if count all == count items and m-score == score then score else -9999
+        if count all == count items and m-score == score do score else -9999 end
     end
     | [] -> 0
 end

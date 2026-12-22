@@ -26,25 +26,33 @@ c1 = comment 1 2 3
         .expect("`comment` macro must discard bodies without typechecking or evaluating");
     assert_eq!(comment_out, (42, ()));
 
-    // 2. `if-let` (then/else, optional else, do...end, nested if, tuple & record patterns, multiline).
+    // 2. `if-let` (`do ... [else ...] end`, chaining `else if` / `else if-let` / `else when-match`, tuple & record patterns, multiline).
     let if_let_out: Vec<i64> = Host::sandbox(100_000)
         .eval_str_as(
             r#"
 record Cfg = { port :: Int, host :: String }
 m = { :port 8080 }
 
-a = if-let p = map-get :port m then p + 1 else 0
-b = if-let p = map-get :missing m then p + 1 else 99
-c = if-let p = Some (-7) then
-    if p > 0 then p else -p
+a = if-let p = map-get :port m do p + 1 else 0 end
+b = if-let p = map-get :missing m do p + 1 else 99 end
+c = if-let p = Some (-7) do
+    if p > 0 do p else -p end
 else
     0
+end
 d = if-let (x, y) = Some (10, 20) do
     x + y
-end else do
+else
     0
 end
-e = if-let Cfg { port = p, .. } = Some (Cfg { port = 443, host = "kikko" }) then p else 0
+e = if-let Cfg { port = p, .. } = Some (Cfg { port = 443, host = "kikko" }) do p else 0 end
+f = if-let p = map-get :missing m do
+    p
+else if-let q = map-get :port m do
+    q + 2
+else
+    -1
+end
 
 mut hit = 0
 if-let v = Some 5 do
@@ -54,34 +62,45 @@ if-let v = None do
     hit := 999
 end
 
-[a, b, c, d, e, hit]
+[a, b, c, d, e, f, hit]
 "#,
         )
         .expect("`if-let` macro forms must compile and evaluate cleanly");
-    assert_eq!(if_let_out, vec![8081, 99, 7, 30, 443, 10]);
+    assert_eq!(if_let_out, vec![8081, 99, 7, 30, 443, 8082, 10]);
 
     // `if-let` statically rejects non-`Option` RHS expressions.
     assert!(
         Host::sandbox(50_000)
-            .eval_str("if-let x = 42 then x else 0")
+            .eval_str("if-let x = 42 do x else 0 end")
             .is_err(),
         "`if-let` must statically reject non-Option scrutinees"
     );
 
-    // 3. `when-match` (Result, list, guard, optional else, do...end, hygiene).
+    // 3. `when-match` (Result, list, guard, optional else, chaining, hygiene).
     let when_match_out: Vec<i64> = Host::sandbox(100_000)
         .eval_str_as(
             r#"
-r1 = when-match Ok v = Ok 12 then v * 3 else 0
-r2 = when-match Ok v = Err "nope" then v * 3 else -1
+r1 = when-match Ok v = Ok 12 do v * 3 else 0 end
+r2 = when-match Ok v = Err "nope" do v * 3 else -1 end
 r3 = when-match [h, .._] = [7, 8, 9] do
     h + 10
-end else 0
+else
+    0
+end
 r4 = when-match [h, .._] = [] do
     h + 10
-end else 5
-r5 = when-match Some n if n > 10 = Some 25 then n else 0
-r6 = when-match Some n if n > 10 = Some 3 then n else 0
+else
+    5
+end
+r5 = when-match Some n if n > 10 = Some 25 do n else 0 end
+r6 = when-match Some n if n > 10 = Some 3 do n else 0 end
+r7 = when-match Ok v if v > 100 = Ok 50 do
+    v
+else when-match Ok v if v > 10 = Ok 50 do
+    v + 1
+else
+    0
+end
 
 mut side = 0
 when-match Ok v = Ok 4 do
@@ -91,11 +110,11 @@ when-match Ok v = Err "x" do
     side := 999
 end
 
-[r1, r2, r3, r4, r5, r6, side]
+[r1, r2, r3, r4, r5, r6, r7, side]
 "#,
         )
         .expect("`when-match` macro forms must compile and evaluate cleanly");
-    assert_eq!(when_match_out, vec![36, -1, 17, 5, 25, 0, 4]);
+    assert_eq!(when_match_out, vec![36, -1, 17, 5, 25, 0, 51, 4]);
 
     // 4. `when-pipe` (`cond->>`): evaluates init once, skips disabled steps, preserves hygiene.
     let when_pipe_out: (Vec<i64>, i64, i64, Vec<i64>) = Host::sandbox(100_000)
@@ -133,7 +152,7 @@ untouched = when-pipe [9, 8] do end
     let opt_pipe_out: ((String, String), Option<i64>, Option<i64>, Option<String>) = Host::sandbox(100_000)
         .eval_str_as(
             r#"
-strip-https = s -> if str-starts-with "https://" s then Some (str-slice 8 (str-len s) s) else None
+strip-https = s -> if str-starts-with "https://" s do Some (str-slice 8 (str-len s) s) else None end
 cfg = { :db { :host "https://kikko.local", :port "5432" } }
 host-ok = cfg
     |> :db
@@ -152,7 +171,7 @@ short-circuited = None |?> (_ -> raise :should/never-run ())
 
 chain-some = some-pipe (Some 5) do
     | n -> Some (n * 2)
-    | n -> if n > 5 then Some (n + 1) else None
+    | n -> if n > 5 do Some (n + 1) else None end
 end
 
 pipe-macro = some-pipe (map-get :db cfg) do
@@ -258,7 +277,7 @@ p2 = partition-all 2 [1, 2, 3, 4, 5]
 p0 = partition 0 [1, 2, 3]
 dd = dedupe [1, 1, 2, 2, 2, 1, 3, 3]
 ds = distinct [3, 1, 2, 1, 3, 4, 2]
-kp = keep (n -> if is-even n then Some (n * 10) else None) [1, 2, 3, 4]
+kp = keep (n -> if is-even n do Some (n * 10) else None end) [1, 2, 3, 4]
 sm1 = [{ :a 1 }, { :b 2 }, { :b 9 }] |> some :b
 sm2 = [{ :a 1 }] |> some :z
 
@@ -515,11 +534,11 @@ assert-eq (is-valid (named :custom/port port-spec) 80) true
 
 ; Data-driven `spec-keys` (Clojure `s/keys`) with `spec-prism` on heterogeneous maps.
 as-str :: (String | Int | Bool) -> Option[String]
-as-str = x -> if is-string x then Some x else None
+as-str = x -> if is-string x do Some x else None end
 as-int :: (String | Int | Bool) -> Option[Int]
-as-int = x -> if is-int x then Some x else None
+as-int = x -> if is-int x do Some x else None end
 as-bool :: (String | Int | Bool) -> Option[Bool]
-as-bool = x -> if is-bool x then Some x else None
+as-bool = x -> if is-bool x do Some x else None end
 
 db-keys-spec = spec-keys :db/config (Keys-Spec {
     req = [:db/host, :db/port],
@@ -688,8 +707,8 @@ check-port = port -> is-valid (pred :net/port "valid port" (p -> p > 0)) port
 
     // 4. Buggy Wave 3 scripts produce clean, non-panicking LSP diagnostics.
     let buggy_cases = [
-        ("bad-if-let", "if-let x = 42 then x else 0"),
-        ("bad-if-let-syntax", "if-let x then 1 else 2"),
+        ("bad-if-let", "if-let x = 42 do x else 0 end"),
+        ("bad-if-let-syntax", "if-let x do 1 else 2 end"),
         ("bad-when-pipe", "when-pipe [1, 2] do | true end"),
         ("bad-some-pipe", "some-pipe 42 do :a end"),
         ("bad-opt-pipe-spacing", "Some 1 |?>Some"),
@@ -948,43 +967,43 @@ mark = _ -> do
 end
 comment 123 |> mark
 assert-eq ran false
-if-let _ = None then () |> mark
+if-let _ = None do () |> mark end
 assert-eq ran false
-when-match Ok _ = Err "e" then () |> mark
+when-match Ok _ = Err "e" do () |> mark end
 assert-eq ran false
 
-; Matches `if true then 10 else 20 |> inc` == 10.
-assert-eq (if-let p = Some 5 then 10 else 20 |> inc) 10
+; Matches `if true do 10 else 20 |> inc end` == 10.
+assert-eq (if-let p = Some 5 do 10 else 20 |> inc end) 10
 
 ; 2. Idiomatic pipelines inside macro expressions and branches.
 cfg-ports = { :port 8080 }
 cfg-db = { :db { :host "db.local" } }
-assert-eq (if-let p = cfg-ports |> map-get :port then p else 3000) 8080
-assert-eq (if-let p = map-get :port cfg-ports then p |> inc else 0) 8081
-assert-eq (when-match Ok v = "42" |> parse-int then v else 0) 42
+assert-eq (if-let p = cfg-ports |> map-get :port do p else 3000 end) 8080
+assert-eq (if-let p = map-get :port cfg-ports do p |> inc else 0 end) 8081
+assert-eq (when-match Ok v = "42" |> parse-int do v else 0 end) 42
 assert-eq (when-pipe [1, 2, 3, 4] |> filter is-even do | true -> map inc end) [3, 5]
 assert-eq (when-pipe [1, 2, 3, 4] |> filter is-even do | true -> map inc end |> sum) 8
 assert-eq (some-pipe cfg-db |> :db do :host end) (Some "db.local")
 assert-eq (some-pipe cfg-db |> :db do :host end |> option-or "none") "db.local"
 
-; 3. Nested `if-let` / `when-match` inside `if ... then ... else ...` and `if` conditions.
+; 3. Nested `if-let` / `when-match` inside `if ... do ... else ... end` and `if` conditions.
 cond = true
-assert-eq (if cond then if-let x = Some 1 then x else 0 else 99) 1
-assert-eq (if false then if-let x = Some 1 then x else 0 else 99) 99
-assert-eq (if cond then when-match Ok x = Ok 1 then x else 0 else 99) 1
-assert-eq (if false then when-match Ok x = Ok 1 then x else 0 else 99) 99
-assert-eq (if cond then if-let x = Some 1 do x end else 0 else 99) 1
-assert-eq (if false then if-let x = Some 1 do x end else 0 else 99) 99
-assert-eq (if if-let x = Some true then x else false then 1 else 2) 1
-assert-eq (if if-let x = Some false then x else true then 1 else 2) 2
-assert-eq (if if-let x = Some true do x end else false then 1 else 2) 1
-assert-eq (if (if-let _ = Some 1 do () end) == () then 1 else 2) 1
+assert-eq (if cond do if-let x = Some 1 do x else 0 end else 99 end) 1
+assert-eq (if false do if-let x = Some 1 do x else 0 end else 99 end) 99
+assert-eq (if cond do when-match Ok x = Ok 1 do x else 0 end else 99 end) 1
+assert-eq (if false do when-match Ok x = Ok 1 do x else 0 end else 99 end) 99
+assert-eq (if if-let x = Some true do x else false end do 1 else 2 end) 1
+assert-eq (if if-let x = Some false do x else true end do 1 else 2 end) 2
+assert-eq (if (if-let _ = Some 1 do () end) == () do 1 else 2 end) 1
 
 ; 4. Optional-`else` `do ... end` nested inside an outer `if-let` / `when-match` scrutinee.
-assert-eq (if-let x = if-let _ = Some 1 do () end |> (_ -> Some 7) then x else 0) 7
-assert-eq (when-match Some x = when-match Some _ = Some 1 do () end |> (_ -> Some 8) then x else 0) 8
-assert-eq (if-let x = if-let y = Some 1 do Some y end else None then x else 0) 1
-assert-eq (when-match Some x = when-match Some y = Some 7 do Some (y + 1) end else None then x else 0) 8
+assert-eq (if-let x = if-let _ = Some 1 do () end |> (_ -> Some 7) do x else 0 end) 7
+assert-eq (when-match Some x = when-match Some _ = Some 1 do () end |> (_ -> Some 8) do x else 0 end) 8
+assert-eq (if-let x = if-let y = Some 1 do Some y else None end do x else 0 end) 1
+assert-eq (when-match Some x = when-match Some y = Some 7 do Some (y + 1) else None end do x else 0 end) 8
+; 5. Mixed `if` / `if-let` / `when-match` chains sharing ONE closing `end`.
+assert-eq (if false do 1 else if-let x = None do x else when-match Ok v = Ok 42 do v else 0 end) 42
+assert-eq (if-let x = None do x else if true do 77 else 0 end) 77
 true
 "#,
         )
@@ -1232,14 +1251,14 @@ impl Boom for U2[a, b, c, d, e, f, g]   do boom = _ -> 2 end
     let m1_ok: bool = Host::sandbox(500_000)
         .eval_str_as(
             r#"
-assert-eq (if-let x = do Some 1 end then x else 0) 1
-assert-eq (when-match Ok v = do Ok 1 end then v else 0) 1
-assert-eq (if-let x = do Some 1 end do x + 1 end else 0) 2
-assert-eq (if if-let x = do Some true end then x else false then 1 else 2) 1
-assert-eq (if-let x = if-let y = do Some 1 end then Some y else None then x else 0) 1
-assert-eq (if-let x = do Some 1 end |> map-option inc then x else 0) 2
+assert-eq (if-let x = do Some 1 end do x else 0 end) 1
+assert-eq (when-match Ok v = do Ok 1 end do v else 0 end) 1
+assert-eq (if-let x = do Some 1 end do x + 1 else 0 end) 2
+assert-eq (if if-let x = do Some true end do x else false end do 1 else 2 end) 1
+assert-eq (if-let x = if-let y = do Some 1 end do Some y else None end do x else 0 end) 1
+assert-eq (if-let x = do Some 1 end |> map-option inc do x else 0 end) 2
 assert-eq (when-pipe do [1, 2, 3, 4] end do | true -> filter is-even end) [2, 4]
-assert-eq (if if-let _ = Some 1 do () end == () then 1 else 2) 1
+assert-eq (if if-let _ = Some 1 do () end == () do 1 else 2 end) 1
 mut seen = 0
 if-let x = do Some 9 end do
     seen := x

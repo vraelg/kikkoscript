@@ -190,7 +190,7 @@ fn inspect_typed_side_table_powers_record_field_and_narrowed_symbol_hovers() {
             "cfg = Cfg { host = \"localhost\", port = 8080 }\n",
             "h = cfg.host\n",
             "describe :: Int | String -> String\n",
-            "describe x = if is-int x then to-string (x + 1) else x\n",
+            "describe x = if is-int x do to-string (x + 1) else x end\n",
             "h\n",
         ),
         "side_table.kk",
@@ -212,10 +212,10 @@ fn inspect_typed_side_table_powers_record_field_and_narrowed_symbol_hovers() {
         field_hover.contents
     );
 
-    // Line 4 (`describe x = if is-int x then to-string (x + 1) else x`):
-    // Hover over narrowed `x` inside `then` branch (col 41) shows `Int`, and in `else` (col 53) shows `String`.
+    // Line 4 (`describe x = if is-int x do to-string (x + 1) else x end`):
+    // Hover over narrowed `x` inside `do` branch (col 39) shows `Int`, and in `else` (col 51) shows `String`.
     let then_hover = analysis
-        .hover_at(4, 41)
+        .hover_at(4, 39)
         .expect("hover on occurrence-narrowed `x` in then branch");
     assert!(
         then_hover.contents.contains("x :: Int"),
@@ -223,7 +223,7 @@ fn inspect_typed_side_table_powers_record_field_and_narrowed_symbol_hovers() {
         then_hover.contents
     );
     let else_hover = analysis
-        .hover_at(4, 53)
+        .hover_at(4, 51)
         .expect("hover on occurrence-narrowed `x` in else branch");
     assert!(
         else_hover.contents.contains("x :: String"),

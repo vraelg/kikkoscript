@@ -306,6 +306,17 @@ mod tests {
         assert!(!is_balanced("f = match do\n  | :ok -> 1\n"));
         assert!(is_balanced("f = match do\n  | :ok -> 1\nend"));
         assert!(is_balanced("@pub { foo, bar as baz }"));
+
+        // Option I pure `do ... [else ...] end` balance checks.
+        assert!(!is_balanced("if a do\n    1\nelse if b do\n    2\n"));
+        assert!(is_balanced("if a do\n    1\nelse if b do\n    2\nelse\n    3\nend"));
+        assert!(is_balanced("if a do 1 else if b do 2 else 3 end"));
+        assert!(!is_balanced("if a do\n    1\nelse\n    if b do\n        2\n    end\n"));
+        assert!(is_balanced("if a do\n    1\nelse\n    if b do\n        2\n    end\nend"));
+        assert!(is_balanced("if a do\n    1\nelse if match x do | 1 -> true | _ -> false end do\n    2\nend"));
+        assert!(!is_balanced("if-let x = o do\n    x\nelse if-let y = p do\n    y\n"));
+        assert!(is_balanced("if-let x = o do\n    x\nelse if-let y = p do\n    y\nelse\n    0\nend"));
+        assert!(is_balanced("when-match Ok v if v > 0 = r do\n    v\nelse\n    0\nend"));
     }
 
     #[test]
@@ -316,7 +327,7 @@ mod tests {
         assert_eq!(session.eval("effect Write", &mut out).unwrap(), None);
         assert_eq!(
             session
-                .eval("fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)", &mut out)
+                .eval("fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end", &mut out)
                 .unwrap(),
             None
         );

@@ -427,13 +427,14 @@ grammar Multi-G do
     token r5 { <r4> | 'e' }
     rule top { ^ <r5> $ }
 end
-loop-parse = (n, acc) -> if n <= 0 then
+loop-parse = (n, acc) -> if n <= 0 do
     acc
 else
     match grammar-parse-spans Multi-G "top" "a" do
         | Ok _  -> loop-parse (n - 1, acc + 1)
         | Err _ -> acc
     end
+end
 assert-eq (loop-parse (150, 0)) 150
 :ok
 "#,
@@ -615,7 +616,7 @@ type Lit-Val =
 actions Eval for Calc do
     num = ctx -> unwrap-or 0 (parse-int ctx.text)
     ;; `op` omitted intentionally: defaults cleanly to `String` (`ctx.text`).
-    pair = ctx -> if ctx.op == "+" then ctx.lhs + ctx.rhs else ctx.lhs - ctx.rhs
+    pair = ctx -> if ctx.op == "+" do ctx.lhs + ctx.rhs else ctx.lhs - ctx.rhs end
     opt-pair = ctx -> (ctx.first, ctx.second)
     nums = ctx -> sum ctx.num
     lit:sym<int> = ctx -> L-Int (unwrap-or 0 (parse-int ctx.text))
@@ -814,7 +815,7 @@ actions Op-Eval for Op-Lang do
     op:sym<+> = ctx ->
         do
             x = ctx.text
-            if x == "+" then "plus" else "other"
+            if x == "+" do "plus" else "other" end
         end
     op:sym<==> = ctx -> match ctx.text do
         | "==" -> "eq"

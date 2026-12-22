@@ -99,9 +99,9 @@ fn hm_type_inference_polymorphism_and_constrained_operators() {
 id = x -> x
 add = (a, b) -> a + b
 sq = x -> x * x
-fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
-even = n -> if n == 0 then true else odd (n - 1)
-odd  = n -> if n == 0 then false else even (n - 1)
+fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end
+even = n -> if n == 0 do true else odd (n - 1) end
+odd  = n -> if n == 0 do false else even (n - 1) end
 
 (
     id 1,
@@ -152,8 +152,8 @@ odd  = n -> if n == 0 then false else even (n - 1)
     assert!(typecheck(Source::source("true + false")).is_err());
     assert!(typecheck(Source::source("\"a\" + \"b\"")).is_err());
     assert!(typecheck(Source::source("\"a\" - \"b\"")).is_err());
-    assert!(typecheck(Source::source("if 123 then 1 else 2")).is_err());
-    assert!(typecheck(Source::source("if true then 1 else \"no\"")).is_err());
+    assert!(typecheck(Source::source("if 123 do 1 else 2 end")).is_err());
+    assert!(typecheck(Source::source("if true do 1 else \"no\" end")).is_err());
     assert!(typecheck(Source::source("(1, 2) == (1, 2, 3)")).is_err());
 
     // 3. Occurs check catches unguarded infinite type (`x -> x x`)
@@ -384,10 +384,11 @@ handle (
         | :skip        -> 0
     end
 ) with k do
-    | raise :bad _ -> if k.has-restart :use-value then
+    | raise :bad _ -> if k.has-restart :use-value do
         k.restart :use-value 42
     else
         k.restart :skip ()
+    end
 end
 "#,
     ))
@@ -548,7 +549,7 @@ safe-run = (f :: (() -> Int can Condition)) -> with-default 0 f
 
 ; Unparenthesized typed parameter (`x :: Int -> ...`) & recursive signature annotation
 inc = x :: Int -> x + 1
-fact :: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)
+fact :: (Int -> Int) = n -> if n <= 1 do 1 else n * fact (n - 1) end
 
 ; Block containing a single annotated binding
 from-block = do
@@ -675,9 +676,9 @@ prod = Server-Cfg { ..cfg, port = 443, tls = true }
 
 ; Branch liveness: `xs` moved in BOTH branches when dead after `if`,
 ; and preserved in BOTH branches when live after `if`.
-pick = (flag, xs) -> if flag then [..xs, 1] else [..xs, 2]
+pick = (flag, xs) -> if flag do [..xs, 1] else [..xs, 2] end
 keep = (flag, xs) -> do
-    next = if flag then [..xs, 1] else [..xs, 2]
+    next = if flag do [..xs, 1] else [..xs, 2] end
     (xs, next)
 end
 
@@ -732,10 +733,11 @@ record Counter = { count :: Int, tag :: String }
 xs = range 0 10000
 evens = filter (n -> n % 2 == 0) xs
 
-bump = (n, rec) -> if n == 0 then
+bump = (n, rec) -> if n == 0 do
     rec
 else
     bump (n - 1, Counter { ..rec, count = rec.count + 1 })
+end
 final-rec = bump (5000, Counter { count = 0, tag = "fbip" })
 
 (count xs, count evens, final-rec.count, final-rec.tag)
@@ -996,16 +998,18 @@ s-inter = set-intersect s3 s-other
 s-diff = s3 |> set-diff s-other
 
 ; 3. Vaporized scale test: 5,000-entry Map and 5,000-element Set built via TCO
-build-map = (n, acc) -> if n == 0 then
+build-map = (n, acc) -> if n == 0 do
     acc
 else
     build-map (n - 1, map-assoc n (n * 2) acc)
+end
 big-map = build-map (5000, map-empty ())
 
-build-set = (n, acc) -> if n == 0 then
+build-set = (n, acc) -> if n == 0 do
     acc
 else
     build-set (n - 1, set-conj n acc)
+end
 big-set = build-set (5000, set-empty ())
 
 ; 4. Built-ins are 100% shadowable inside lexical closure scopes
@@ -1267,7 +1271,7 @@ wrap-desc = x -> describe [x]
 
 ; Directly self-recursive constrained polymorphic function
 repeat-desc = (n, x) ->
-    if n <= 1 then describe x else describe x ~ "|" ~ repeat-desc (n - 1, x)
+    if n <= 1 do describe x else describe x ~ "|" ~ repeat-desc (n - 1, x) end
 
 ; Nested constrained function referencing both outer and inner dictionaries
 outer-inner = x -> do
@@ -1703,7 +1707,7 @@ fn o1_list_slice_on_linear_traversals_rat_rem_pow_and_dag_format_budget() {
     //    fits effortlessly inside a tight 256 KB memory budget (the previous
     //    O(N^2) `to_vec()` tail copy would have needed ~64 MB).
     let linear_src = r#"
-build = (n, acc) -> if n == 0 then acc else build (n - 1, [..acc, n])
+build = (n, acc) -> if n == 0 do acc else build (n - 1, [..acc, n]) end
 xs = build (2000, [])
 len = count xs
 rev = reverse xs
@@ -1765,7 +1769,7 @@ end
 type Tree =
     | Leaf String
     | Node (Tree, Tree)
-dup = (n, x) -> if n == 0 then x else dup (n - 1, Node (x, x))
+dup = (n, x) -> if n == 0 do x else dup (n - 1, Node (x, x)) end
 boom = dup (30, Leaf "abcdef")
 inspect boom
 "#;
@@ -1799,7 +1803,7 @@ record Tagged = { tag :: String, id :: Int }
 
 with-tls = cfg -> Server-Cfg { ..cfg, tls = true, port = 443 }
 with-metrics = cfg -> Server-Cfg { ..cfg, metrics = "/metrics" }
-with-firewall = cfg -> Server-Cfg { ..cfg, firewall = if cfg.tls then [cfg.port] else [80] }
+with-firewall = cfg -> Server-Cfg { ..cfg, firewall = if cfg.tls do [cfg.port] else [80] end }
 
 base = Server-Cfg {
     host = "kikko.local",
@@ -1815,8 +1819,8 @@ final-cfg = base |> with-tls |> with-metrics |> with-firewall
 retype-port = r -> Str-Port-Cfg { host = r.host, port = to-string r.port, workers = r.workers }
 str-cfg = retype-port base
 
-; Conditional branch `if flag then Tagged { ..r, tag = "yes" } else r` requires `r :: Tagged`
-maybe-tag = (flag, r) -> if flag then Tagged { ..r, tag = "yes" } else r
+; Conditional branch `if flag do Tagged { ..r, tag = "yes" } else r end` requires `r :: Tagged`
+maybe-tag = (flag, r) -> if flag do Tagged { ..r, tag = "yes" } else r end
 tagged = maybe-tag (true, Tagged { tag = "init", id = 1 })
 
 (final-cfg.host, final-cfg.port, final-cfg.tls, final-cfg.metrics, final-cfg.workers, final-cfg.firewall, str-cfg.port, str-cfg.host, tagged.tag, tagged.id)
@@ -1849,7 +1853,7 @@ tagged = maybe-tag (true, Tagged { tag = "init", id = 1 })
             r#"
 record Tagged = { tag :: String, id :: Int }
 record Id-Only = { id :: Int }
-maybe-tag = (flag, r) -> if flag then Tagged { ..r, tag = "yes" } else r
+maybe-tag = (flag, r) -> if flag do Tagged { ..r, tag = "yes" } else r end
 maybe-tag (false, Id-Only { id = 1 })
 "#
         ))
@@ -1984,9 +1988,9 @@ read-x = (f :: ({ x :: Int, .. } -> Int)) -> f (With-X { x = 10, extra = "ok" })
 
     // 7. Typed self-recursion & mutual recursion (unwrapping `Pattern::Typed` & `TypeAscribe`)
     let rec_src = r#"
-fact :: (Int -> Int) = n -> if n <= 1 then 1 else n * fact (n - 1)
-is-ev :: (Int -> Bool) = n -> if n == 0 then true else is-od (n - 1)
-is-od :: (Int -> Bool) = n -> if n == 0 then false else is-ev (n - 1)
+fact :: (Int -> Int) = n -> if n <= 1 do 1 else n * fact (n - 1) end
+is-ev :: (Int -> Bool) = n -> if n == 0 do true else is-od (n - 1) end
+is-od :: (Int -> Bool) = n -> if n == 0 do false else is-ev (n - 1) end
 (fact 5, is-ev 6, is-od 5)
 "#;
     let (rec_closure, _) = compile_with_prelude_checked(Source::source(rec_src))
@@ -2213,10 +2217,11 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
 
     let fixed_idiom_c = r#"
 is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
-    if is-string s then
+    if is-string s do
         s == "a"
     else
         s != 0
+    end
 (is-a "a", is-a "z", is-a 0, is-a 99)
 "#;
     let (cl_c, _) = compile_with_prelude_checked(Source::source(fixed_idiom_c))
@@ -2832,54 +2837,86 @@ step "first" |> (x -> pair (step "second", x))
         );
     }
 
-    // 4. Exhaustive ML `if <cond> then <expr> else <expr>` coverage:
-    //    one-liners, unparenthesized nested `if` in cond/then/else, multi-line
-    //    layouts, block branches, branchless `if`, record keys `then`/`else`,
-    //    record literal in cond, inline macros, unary minus, pipes, and lambdas.
+    // 4. Exhaustive Option I `if <cond> do ... [else ...] end` coverage:
+    //    one-liners, nested `if` in cond/branch/else, chained `else if`, multi-line
+    //    layouts, multi-statement branches, omitted `else`, `defer` in branches,
+    //    `then` as ordinary identifier and record key, `.else` field access,
+    //    `else if match ... do ... end do`, inline macros, unary minus, pipes, and lambdas.
     let if_src = r#"
 record Open-Ports = { open :: List[Int] }
 record Tls-Cfg = { tls :: Bool, port :: Int }
 record Kw-Rec = { cond :: Bool, then :: Int, else :: Int }
 record Ok-Rec = { ok :: Bool }
 
-one-liner = cfg -> Open-Ports { open = if cfg.tls then [cfg.port] else [80] }
-nested-cond = (a, b, c) -> if if a then b else c then 1 else 2
-nested-then = (a, b) -> if a then if b then 1 else 2 else 3
-else-if = n -> if n < 0 then -1 else if n == 0 then 0 else 1
+one-liner = cfg -> Open-Ports { open = if cfg.tls do [cfg.port] else [80] end }
+nested-cond = (a, b, c) -> if if a do b else c end do 1 else 2 end
+nested-then = (a, b) -> if a do if b do 1 else 2 end else 3 end
+else-if = n -> if n < 0 do -1 else if n == 0 do 0 else 1 end
 
 ml-layout-1 = flag ->
-    if flag
-        then 10
-        else 20
-
-ml-layout-2 = flag ->
-    if flag then
+    if flag do
         10
     else
         20
+    end
 
-block-branches = flag -> if flag then do
+ml-layout-2 = (a, b) ->
+    if a do
+        10
+    else
+        if b do
+            20
+        else
+            30
+        end
+    end
+
+block-branches = flag -> if flag do
     a = 10
     a + 5
-end else do
+else
     b = 20
     b + 7
 end
 
+match-in-else-if = x ->
+    if x == 0 do
+        "zero"
+    else if match x do | 1 -> true | _ -> false end do
+        "one"
+    else
+        "other"
+    end
+
 mut hit = 0
-if true then do hit := 1 end
+if true do hit := 1 end
 
-; `then` and `else` remain legal as record keys and field accesses
-rec = Kw-Rec { cond = true, then = 41, else = 99 }
-rec-cond = if (Ok-Rec { ok = true }).ok then rec.then + 1 else rec.else
+; Branch-scoped `defer` runs on exit of the taken `if` branch
+mut defer-log = []
+_ = if true do
+    defer (defer-log := [..defer-log, :then-defer])
+    defer-log := [..defer-log, :then-body]
+    1
+else
+    defer (defer-log := [..defer-log, :else-defer])
+    2
+end
+defer-log := [..defer-log, :after]
 
-; Inline macros after `if`, `then`, and `else`
-mac-if = (a, b, c, d, e) -> if if-not a false b then if-not c d true else if-not e true false
+; `then` is an ordinary identifier and record key; `.else` remains a legal field access
+then = 41
+rec = Kw-Rec { cond = true, then = then, else = 99 }
+rec-cond = if (Ok-Rec { ok = true }).ok do rec.then + 1 else rec.else end
+else-field = if false do rec.then else rec.else end
 
-; Unary minus, pipes, and lambdas directly inside branches
-neg-branch = c -> if c then -1 else -2
-pipe-branch = c -> if c then [1, 2] |> map inc else [0]
-lam-branch = c -> if c then x -> x + 1 else x -> x - 1
+; Inline macros in `if` condition and branches
+mac-if = (a, b, c, d, e) -> if if-not a false b do if-not c d true else if-not e true false end
+
+; Unary minus, pipes, binary ops, and lambdas directly inside branches
+neg-branch = c -> if c do -1 else -2 end
+pipe-branch = c -> if c do [1, 2] |> map inc else [0] end
+lam-branch = c -> if c do x -> x + 1 else x -> x - 1 end
+in-expr = (if true do 10 else 20 end) + 5 + if false do 1 else 2 end
 
 (
     (one-liner (Tls-Cfg { tls = true, port = 443 })).open,
@@ -2892,11 +2929,15 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
     else-if 0,
     else-if 9,
     ml-layout-1 true,
-    ml-layout-2 false,
+    ml-layout-2 (false, true),
+    ml-layout-2 (false, false),
     block-branches true,
     block-branches false,
+    match-in-else-if 1,
     hit,
+    defer-log,
     rec-cond,
+    else-field,
     mac-if (true, true, false, true, false),
     mac-if (true, false, false, false, false),
     neg-branch true,
@@ -2904,10 +2945,11 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
     pipe-branch true,
     (lam-branch true) 10,
     (lam-branch false) 10,
+    in-expr,
 )
 "#;
     let (if_closure, _) = compile_with_prelude_checked(Source::source(if_src))
-        .expect("ML `if ... then ... else ...` suite must typecheck");
+        .expect("Option I `if ... do ... [else ...] end` suite must typecheck");
     assert!(if_closure.lambda.verify_detailed().is_ok());
     assert_eq!(
         run(if_closure).unwrap(),
@@ -2923,10 +2965,18 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
             Data::Integer(1),
             Data::Integer(10),
             Data::Integer(20),
+            Data::Integer(30),
             Data::Integer(15),
             Data::Integer(27),
+            Data::string("one"),
             Data::Integer(1),
+            Data::list(vec![
+                Data::keyword("then-body"),
+                Data::keyword("then-defer"),
+                Data::keyword("after"),
+            ]),
             Data::Integer(42),
+            Data::Integer(99),
             Data::Boolean(true),
             Data::Boolean(true),
             Data::Integer(-1),
@@ -2934,34 +2984,57 @@ lam-branch = c -> if c then x -> x + 1 else x -> x - 1
             Data::list(vec![Data::Integer(2), Data::Integer(3)]),
             Data::Integer(11),
             Data::Integer(9),
+            Data::Integer(17),
         ])
     );
 
-    // 5. Reject block-delimited `if` without `then` and stray `then`/`else` with actionable errors.
-    let legacy_err = typecheck_with_prelude(Source::source("if true do 1 end else do 2 end\n"))
-        .expect_err("block-delimited `if` without `then` must be rejected")
+    // 5. Reject retired `then` syntax, malformed `if`/`else`, and adversarial deep `else if` chains
+    //    cleanly with zero migration hints and zero stack overflow.
+    for (label, bad_src) in [
+        ("retired `if ... then`", "if true then 1 else 2\n"),
+        ("retired `if ... do ... end else ...`", "if true do 1 end else do 2 end\n"),
+        ("retired `if-let ... then`", "if-let x = Some 1 then x else 0\n"),
+        ("retired `if-let ... do ... end else`", "if-let x = Some 1 do x end else 0\n"),
+        ("retired `when-match ... then`", "when-match Ok v = Ok 1 then v else 0\n"),
+        ("duplicate `else`", "if true do 1 else 2 else 3 end\n"),
+        ("`else if` after `else`", "if true do 1 else 2 else if false do 3 end\n"),
+        ("missing condition", "if do 1 end\n"),
+        ("missing `do`", "if true 1 end\n"),
+        ("empty then branch before `else`", "if true do else 2 end\n"),
+        ("empty `else` branch", "if true do 1 else end\n"),
+        ("stray `else`", "else 2\n"),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("{label} must be rejected"))
+            .to_string();
+        let lower = err.to_lowercase();
+        assert!(
+            !lower.contains("migrat") && !lower.contains("retired") && !lower.contains("instead of"),
+            "{label} error must not contain migration hints, got:\n{err}"
+        );
+    }
+
+    // Adversarial deep `else if` chain bomb (500 chained branches) returns clean `Err` without stack overflow.
+    let mut deep_chain = String::from("if false do 0");
+    for i in 1..500 {
+        deep_chain.push_str(&format!(" else if false do {i}"));
+    }
+    deep_chain.push_str(" else 500 end\n");
+    let deep_err = typecheck_with_prelude(Source::source(&deep_chain))
+        .expect_err("deep 500-branch else-if chain must hit nesting cap cleanly")
         .to_string();
     assert!(
-        legacy_err.contains("Expected `then`"),
-        "expected actionable `then` hint for `if` missing `then`, got:\n{}",
-        legacy_err
-    );
-    assert!(
-        typecheck_with_prelude(Source::source("then 1\n")).is_err(),
-        "stray `then` must be rejected"
-    );
-    assert!(
-        typecheck_with_prelude(Source::source("else 2\n")).is_err(),
-        "stray `else` must be rejected"
+        deep_err.contains("nesting depth") || deep_err.contains("Syntax Error"),
+        "expected clean nesting-depth syntax error, got:\n{deep_err}"
     );
 
-    // 6. Formatter idempotence on pure `|>`, ML `if ... then ... else ...`, and infix `and`/`or`.
-    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0\n        and n < 100\n        and -n < 0 then\n        1\n    else\n        -1\n\ntags = Flags {\n    and = true,\n    or = false,\n}\n";
-    let once = format_source(fmt_src).expect("format pure pipe, ML if, and infix and/or");
-    let twice = format_source(&once).expect("format pure pipe, ML if, and infix and/or twice");
-    assert_eq!(once, twice, "formatting pure `|>`, ML `if`, and infix `and`/`or` must be idempotent");
+    // 6. Formatter idempotence on pure `|>`, Option I `if ... do ... else ... end`, and infix `and`/`or`.
+    let fmt_src = "top = users\n    |> filter (u -> u.active)\n    |> map (u -> u.score)\n\nclassify = n ->\n    if n > 0\n        and n < 100\n        and -n < 0 do\n        1\n    else\n        -1\n    end\n\ntags = Flags {\n    and = true,\n    or = false,\n}\n";
+    let once = format_source(fmt_src).expect("format pure pipe, if do/end, and infix and/or");
+    let twice = format_source(&once).expect("format pure pipe, if do/end, and infix and/or twice");
+    assert_eq!(once, twice, "formatting pure `|>`, Option I `if`, and infix `and`/`or` must be idempotent");
     assert!(once.contains("filter (u -> u.active)"));
-    assert!(once.contains("and -n < 0 then"));
+    assert!(once.contains("and -n < 0 do"));
     assert!(once.contains("    and = true,"));
 
     // 7. Comprehensive built-in short-circuiting infix `and` / `or` coverage:
@@ -2993,10 +3066,11 @@ sc-or = true or (1 / 0 == 0)
 
 ; Chained occurrence narrowing through right-associative `and` and `or`
 narrow-and = (x :: Int | String) ->
-    if is-string x and str-len x > 0 and str-starts-with "k" x then
+    if is-string x and str-len x > 0 and str-starts-with "k" x do
         str-len x
     else
         0
+    end
 narrow-or = (x :: Int | String) ->
     not (is-string x) or str-len x == 0 or str-starts-with "k" x
 
@@ -3651,7 +3725,7 @@ pure-val :: String = render [1, 2]
 pure-list :: List[String] = pure-render-all [3, 4]
 
 eff-val = do
-    on-effect k do | Ask-Config key -> k.resume (if key == 'prefix' then 'usr' else key) end
+    on-effect k do | Ask-Config key -> k.resume (if key == 'prefix' do 'usr' else key end) end
     on-effect k do | Audit () -> k.resume () end
     on-effect k do | Tcp-Open h -> k.resume h end
     on-effect k do | Tcp-Close _ -> k.resume () end

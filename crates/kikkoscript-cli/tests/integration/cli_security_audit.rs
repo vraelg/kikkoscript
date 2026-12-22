@@ -352,11 +352,12 @@ assert-eq (is-ok (dir-mkdir 448 out "subdir")) true
 assert-eq (is-ok (dir-chmod 488 out "subdir")) true
 
 ;; FIFO lstat & write rejection
-fifo-check = if {has_fifo} then
+fifo-check = if {has_fifo} do
     (match (dir-lstat out "out.fifo") do | Ok s -> s.kind == Fs-Fifo | Err _ -> false end)
     and (is-err (dir-write-bytes-mode 420 out "out.fifo" raw))
 else
     true
+end
 assert-eq fifo-check true
 "DIR_AUDIT_OK"
 "#,

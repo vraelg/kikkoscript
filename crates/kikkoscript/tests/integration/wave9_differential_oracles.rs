@@ -164,7 +164,7 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
                      {ind}res = handle do\n\
                      {ind}  defer (acc := acc ++ [1])\n\
                      {ind}  v = Ask ()\n\
-                     {ind}  if v < 0 then raise (:err/neg, v) else v + {a}\n\
+                     {ind}  if v < 0 do raise (:err/neg, v) else v + {a} end\n\
                      {ind}end with k do\n\
                      {ind}  | Ask () -> k.resume ({b})\n\
                      {ind}  | raise (:err/neg, n) -> k.resume (0 - n)\n\
@@ -932,12 +932,14 @@ to-string b
     // 2. `impl` inside an `if` branch must NOT leak to outer scope.
     let escaping_if_impl = r#"
 record Box = { val :: Int }
-_ = if false then do
+_ = if false do
     impl To-String for Box = do
         to-string = b -> to-string b.val
     end
     ()
-end else ()
+else
+    ()
+end
 to-string (Box { val = 7 })
 "#;
     assert!(
@@ -1019,10 +1021,12 @@ fn wave9_reaudit_r1_hoister_unifier_type_soundness_regressions() {
     let c2_opaque = r#"
 opaque record Tok = { n :: Int }
 unbox = (t :: Tok) -> t.n + 1
-_ = if false then do
+_ = if false do
     type Tok = String
     0
-end else 0
+else
+    0
+end
 make = (s :: String) -> (s :: Tok)
 unbox (make "boom")
 "#;
@@ -1064,7 +1068,7 @@ end
     let c3_shadow_not = r#"
 not = (b: Bool) -> "boom"
 f :: (true -> false) & (false -> true) = x -> not x
-if f true then 1 else 2
+if f true do 1 else 2 end
 "#;
     assert!(
         typecheck_with_prelude(Source::source(c3_shadow_not)).is_err(),
@@ -1262,7 +1266,7 @@ m = mod do
 end
 use m.{ PubShow, local-show }
 impl PubShow for Bool do
-    local-show = b -> if b then "yes" else "no"
+    local-show = b -> if b do "yes" else "no" end
 end
 (local-show 7, local-show true)
 "#;
@@ -1561,7 +1565,7 @@ end
 v :: ((String -> String) & (Int -> String), :bad) | (Int -> Int, :ok) = (
     x -> do
         g = y -> do
-            _ = if is-int x then (y == x) else true
+            _ = if is-int x do (y == x) else true end
             foo y
         end
         g 42
@@ -2624,7 +2628,7 @@ peek = _ -> do
     true
 end
 run = () -> do
-    xs := xs ++ [if 1 ~~ peek then 30 else 0]
+    xs := xs ++ [if 1 ~~ peek do 30 else 0 end]
 end
 run ()
 (observed, xs)
@@ -2959,11 +2963,13 @@ bad = (a, b) -> do
     (a, b)
 end
 xs = map (i -> (i, i + 1)) (range 0 2000)
-loop-d = n -> if n > 0 then do
+loop-d = n -> if n > 0 do
     defer (loop-d (n - 1))
     _ = par-map bad xs
     ()
-end else ()
+else
+    ()
+end
 loop-d 400
 "#,
         )
@@ -3423,7 +3429,7 @@ f (make-shape "boom")
         r#"
 use vault.{ Secret-Rec, make-rec }
 f :: (Secret-Rec -> String) & ({ x :: Int } -> Int)
-f = x -> if is-record x then 42 else "ok"
+f = x -> if is-record x do 42 else "ok" end
 f (make-rec 1)
 "#,
     )
@@ -3445,7 +3451,7 @@ f = x -> match x do
     | _ -> "ok"
 end
 g :: (Secret-Adt -> String) & (Int -> Int)
-g = x -> if is-int x then 42 else "ok"
+g = x -> if is-int x do 42 else "ok" end
 (f (make-adt "hi"), f 1, g (make-adt "hi"), g 7)
 "#,
     )
@@ -3605,20 +3611,22 @@ fn wave9b_r2_h1_h4_h5_vm_decls_cont_str_index_and_par_regressions() {
 
     // --- R2-H1 (c): Repeated yield/resume inside a large-`decls` frame charges step_budget ---
     let mut big_decls_src = String::from(
-        "effect Tick\ntick-loop = n -> if n > 0 then do\n    _ = Tick ()\n    tick-loop (n - 1)\nend else 0\nworker = () -> do\n    _ = if false then do\n",
+        "effect Tick\ntick-loop = n -> if n > 0 do\n    _ = Tick ()\n    tick-loop (n - 1)\nelse\n    0\nend\nworker = () -> do\n    _ = if false do\n",
     );
     for i in 0..2048usize {
         big_decls_src.push_str(&format!("        v{} = {}\n", i, i));
     }
     big_decls_src.push_str(
-        "        0\n    end else 0\n    res = tick-loop 80\n    res + 1\nend\nhandle (worker ()) with k do\n    | Tick () -> k.resume ()\nend\n",
+        "        0\n    else\n        0\n    end\n    res = tick-loop 80\n    res + 1\nend\nhandle (worker ()) with k do\n    | Tick () -> k.resume ()\nend\n",
     );
     let small_decls_src = r#"
 effect Tick
-tick-loop = n -> if n > 0 then do
+tick-loop = n -> if n > 0 do
     _ = Tick ()
     tick-loop (n - 1)
-end else 0
+else
+    0
+end
 worker = () -> do
     res = tick-loop 80
     res + 1
@@ -3968,7 +3976,7 @@ f = match do
     | _ -> 1
 end
 g :: (Int -> String) & (not Int -> Int)
-g = x -> if is-int x then "int" else 2
+g = x -> if is-int x do "int" else 2 end
 b :: Int = f (make-adt 0)
 c :: Int = f true
 d :: Int = g (make-adt 0)
@@ -4140,7 +4148,7 @@ make-d = _ -> 0
             r#"
 use dag.{ D12 }
 f :: (D12[Int] -> Int)
-f = x -> if is-int x then 1 else 2
+f = x -> if is-int x do 1 else 2 end
 0
 "#,
             Path::new("src/main.kk"),
@@ -4182,7 +4190,7 @@ f 0
             r#"
 g :: (Bool -> Int)
 g = x -> match x do
-    | true as b -> if b then 10 else 0
+    | true as b -> if b do 10 else 0 end
     | false -> 20
 end
 (g true, g false)
@@ -4417,7 +4425,7 @@ par-map (needle -> str-index-of needle hay) ["target", "missing", "c\u{0301}", "
     let par_str_tight_src = r#"
 use std.par.{ par-map }
 unit = "a\u{0301}"
-mk = n -> s -> if n <= 0 then s else mk (n - 1) (s ~ s)
+mk = n -> s -> if n <= 0 do s else mk (n - 1) (s ~ s) end
 hay = mk 11 unit
 needle = (mk 10 unit) ~ "a"
 par-map (_ -> str-index-of needle hay) [1, 2, 3, 4]
@@ -4686,7 +4694,7 @@ f (make 1)
     let err_c4_1 = compile_standalone(
         r#"
 f :: ((Int -> Bool) | Set[String]) -> Bool
-f = x -> if is-set x then set-has "a" x else false
+f = x -> if is-set x do set-has "a" x else false end
 f #{1, 2}
 "#,
     )
@@ -4702,7 +4710,7 @@ f #{1, 2}
     let err_c4_2 = compile_standalone(
         r#"
 f :: ((Map[Keyword, Int] -> Option[Int]) | Int) -> Int
-f = x -> if is-keyword x then x + 1 else 0
+f = x -> if is-keyword x do x + 1 else 0 end
 f :foo
 "#,
     )
@@ -4736,7 +4744,7 @@ f :foo
     let err_c4_3a = compile_standalone(
         r#"
 f :: ((String -> Option[String]) | Int) -> Int
-f = x -> if is-regex x then x + 1 else 0
+f = x -> if is-regex x do x + 1 else 0 end
 f 1
 "#,
     )
@@ -4876,7 +4884,7 @@ end
 record A = { x :: Int }
 f :: (((Int, A) | (String, A)) -> Int) & ((Bool, A) -> Int)
 f = p -> match p do
-    | (v, A { x }) -> if is-bool v then (if v then x + 100 else x) else x + 1
+    | (v, A { x }) -> if is-bool v do (if v do x + 100 else x end) else x + 1 end
 end
 (f (1, A { x = 5 }), f ("hi", A { x = 6 }), f (true, A { x = 7 }))
 "#,
@@ -7284,7 +7292,7 @@ handle (
                 handle (
                     handle (
                         handle (
-                            handle (if false then E1 () else 7) with c1 do
+                            handle (if false do E1 () else 7 end) with c1 do
                                 | E1 _ -> c1.resume 1
                             end
                         ) with c2 do
@@ -7340,8 +7348,8 @@ end
     r8_c3_tup.push_str(
         "z = do\n  _ = id 0\n  (r18, p)\nend\n\
          w = do\n  _ = id 0\n  (s18, p)\nend\n\
-         _ = if true then z else z\n\
-         _ = if true then z else w\n0\n",
+         _ = if true do z else z end\n\
+         _ = if true do z else w end\n0\n",
     );
     let t_c3_tup = Instant::now();
     let res_c3_tup = compile_standalone(&r8_c3_tup);
@@ -7376,7 +7384,7 @@ end
     }
     r8_c3_rec.push_str(
         "  z = do\n    _ = id 0\n    (m15, p)\n  end\n\
-           _ = if true then z else z\n  0\nend\n0\n",
+           _ = if true do z else z end\n  0\nend\n0\n",
     );
     let t_c3_rec = Instant::now();
     let res_c3_rec = compile_standalone(&r8_c3_rec);
@@ -9038,7 +9046,7 @@ y :: Swap[Int | String, Bool | Int]
 y = x
 match y do
     | MkA _ -> 0
-    | Flip (MkA b) -> if is-bool b then 1 else 2
+    | Flip (MkA b) -> if is-bool b do 1 else 2 end
     | Flip (Flip _) -> 3
 end
 "#;
@@ -10195,7 +10203,7 @@ w :: Even[Int | String]
 w = e
 match w do
     | Even-Nil -> 0
-    | Even-Cons (x, _) -> if is-int x then x else 0
+    | Even-Cons (x, _) -> if is-int x do x else 0 end
 end
 "#;
     assert_eq!(
@@ -12462,7 +12470,7 @@ record Sink[a, b] = { h :: List[a], set :: b -> () }
 leak = do
     effect Secret
     r -> do
-        _ = if false then [Secret] else r.h
+        _ = if false do [Secret] else r.h end
         r.set (() -> Secret ())
         ()
     end
@@ -12484,7 +12492,7 @@ leak = do
     s = Sink {
         h = [],
         set = x -> do
-            _ = if false then Secret else x
+            _ = if false do Secret else x end
             ()
         end,
     }
@@ -12504,7 +12512,7 @@ end
 leak = do
     effect Secret
     sink = h -> do
-        _ = if false then Secret else h
+        _ = if false do Secret else h end
         ()
     end
     (sink, () -> Secret ())
@@ -12523,7 +12531,7 @@ end
 leak = do
     effect Secret
     f = cb -> do
-        _ = if false then cb Secret else ()
+        _ = if false do cb Secret else () end
         ()
     end
     (f, () -> Secret ())
@@ -12543,7 +12551,7 @@ type Inv[a] = | Inv (a -> a)
 leak1 = do
     effect Secret
     i = Inv (x -> do
-        _ = if false then Secret else x
+        _ = if false do Secret else x end
         x
     end)
     (i, () -> Secret ())
@@ -12746,10 +12754,12 @@ end
     // --- R14-H1: Arm-scoped contract/impl/use declarations must not leak into ModulePubContext ---
     // 1. Top-level conditional contract + subsequent `sub = mod do ... end`.
     let h1_top_cond = r#"
-_ = if false then do
+_ = if false do
     type Pos = Int where x -> x > 0
     1
-end else 0
+else
+    0
+end
 sub = mod do
     @pub { y }
     y = 1
@@ -12765,10 +12775,12 @@ sub.y
     let h1_mod_cond = r#"
 m = mod do
     @pub { y }
-    _ = if false then do
+    _ = if false do
         type Pos = Int where x -> x > 0
         1
-    end else 0
+    else
+        0
+    end
     y = 2
 end
 m.y
@@ -12785,12 +12797,14 @@ trait Tag[a] do
 end
 m = mod do
     @pub { y }
-    _ = if false then do
+    _ = if false do
         impl Tag for Int do
             tag = x -> x + 1
         end
         1
-    end else 0
+    else
+        0
+    end
     y = 3
 end
 m.y
@@ -12806,12 +12820,14 @@ m0 = mod do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
-_ = if false then do
+_ = if false do
     use m0.{ Pos }
     p :: Pos
     p = 1
     p
-end else 0
+else
+    0
+end
 sub = mod do
     @pub { y }
     y = 4
@@ -12845,7 +12861,7 @@ sub.y
 
     // 6. `if/else` where BOTH branches declare a local contract and return a `mod` (tested both ways).
     let h1_both_branches = r#"
-pick = flag -> if flag then do
+pick = flag -> if flag do
     type Pos = Int where x -> x > 0
     mod do
         @pub { v }
@@ -12853,7 +12869,7 @@ pick = flag -> if flag then do
         p = 10
         v = p
     end
-end else do
+else
     type Neg = Int where x -> x < 0
     mod do
         @pub { v }
@@ -12875,12 +12891,14 @@ m0 = mod do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
-_ = if false then do
+_ = if false do
     use m0.{..}
     p :: Pos
     p = 1
     p
-end else 0
+else
+    0
+end
 sub = mod do
     @pub { y }
     y = 6
@@ -12895,10 +12913,12 @@ sub.y
     let h1_arm_pub_err = compile_standalone(
         r#"
 m = mod do
-    _ = if true then do
+    _ = if true do
         @pub { x }
         x = 1
-    end else 0
+    else
+        0
+    end
     1
 end
 m
@@ -13185,7 +13205,7 @@ type DoubleNeg[a] = | DN ((a -> ()) -> ())
 leak = do
     effect Secret
     dn = DN (cb -> do
-        _ = if false then cb Secret else ()
+        _ = if false do cb Secret else () end
         ()
     end)
     (dn, () -> Secret ())
@@ -13201,7 +13221,7 @@ end
 type DNeg[a] = | DNeg (not (not a))
 leak = do
     effect Secret
-    d = DNeg (if false then Secret else Secret)
+    d = DNeg (if false do Secret else Secret end)
     (d, () -> Secret ())
 end
 0
@@ -13322,7 +13342,7 @@ v1 + v2 + v3
 leak = do
     effect Secret
     id_h = x -> do
-        _ = if false then Secret else x
+        _ = if false do Secret else x end
         x
     end
     (id_h, () -> Secret ())
@@ -13352,7 +13372,7 @@ end
         r#"
 leak = r -> do
     effect Secret
-    _ = if false then Secret else r.h
+    _ = if false do Secret else r.h end
     (r, () -> Secret ())
 end
 0
@@ -13368,7 +13388,7 @@ leak = r -> do
     effect Secret
     _ = record-merge (A { a = 1 }) r
     m = record-to-map r
-    _ = if false then map-assoc "k" Secret m else m
+    _ = if false do map-assoc "k" Secret m else m end
     (r, () -> Secret ())
 end
 0
@@ -13382,7 +13402,7 @@ end
 leak = do
     effect Secret
     h_or_int :: _ | Int
-    h_or_int = if false then Secret else 1
+    h_or_int = if false do Secret else 1 end
     (h_or_int, () -> Secret ())
 end
 0
@@ -13394,7 +13414,7 @@ end
 leak = do
     effect Secret
     res :: _ | (() -> () can Secret)
-    res = if false then Secret else (() -> Secret ())
+    res = if false do Secret else (() -> Secret ()) end
     res
 end
 0
@@ -13407,7 +13427,7 @@ end
         r#"
 leak = do
     effect Secret
-    (if false then Some Secret else None, () -> Secret ())
+    (if false do Some Secret else None end, () -> Secret ())
 end
 0
 "#,
@@ -13417,7 +13437,7 @@ end
         r#"
 leak = do
     effect Secret
-    (if false then [Secret] else [], () -> Secret ())
+    (if false do [Secret] else [] end, () -> Secret ())
 end
 0
 "#,
@@ -13427,7 +13447,7 @@ end
         r#"
 leak = do
     effect Secret
-    (if false then Ok Secret else Err 0, () -> Secret ())
+    (if false do Ok Secret else Err 0 end, () -> Secret ())
 end
 0
 "#,
@@ -13437,7 +13457,7 @@ end
         r#"
 leak = do
     effect Secret
-    if false then Ok Secret else Err (() -> Secret ())
+    if false do Ok Secret else Err (() -> Secret ()) end
 end
 0
 "#,
@@ -13447,7 +13467,7 @@ end
         r#"
 leak = do
     effect Secret
-    (if false then { "k" Secret } else {}, () -> Secret ())
+    (if false do { "k" Secret } else {} end, () -> Secret ())
 end
 0
 "#,
@@ -13468,7 +13488,7 @@ end
 leak = do
     effect Secret
     t = () -> Secret ()
-    (if false then Some (Secret, t) else None, t)
+    (if false do Some (Secret, t) else None end, t)
 end
 0
 "#,
@@ -13603,7 +13623,7 @@ val = do
         | Secret _ -> k.resume ()
     end
 end
-if is-bool val then (if val then 42 else 0) else 0
+if is-bool val do (if val do 42 else 0 end) else 0 end
 "#;
     assert_eq!(run_checked(c3_pos, "R15-C3 speculative union arm handled positive control"), Data::Integer(42));
 
@@ -13755,7 +13775,7 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
     {
         let mut src = String::with_capacity(32_000);
         src.push_str(
-            "big = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)\ng :: (Int -> Int) & (String -> String)\ng = x -> if is-int x then do\n  f = p -> do\n",
+            "big = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)\ng :: (Int -> Int) & (String -> String)\ng = x -> if is-int x do\n  f = p -> do\n",
         );
         for _ in 0..40 {
             src.push_str("    _ = big ~~ p\n");
@@ -13763,7 +13783,7 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
         for _ in 0..25 {
             src.push_str("    _ = do\n      effect Local-E\n      1\n    end\n");
         }
-        src.push_str("    1\n  end\n  _ = f\n  x\nend else x\ng 42\n");
+        src.push_str("    1\n  end\n  _ = f\n  x\nelse\n  x\nend\ng 42\n");
         let t = Instant::now();
         let val = run_checked(&src, "R15-C5 S=40 B=25 speculative intersection");
         assert!(
@@ -14284,7 +14304,7 @@ end
             src.push_str(&format!("type T{i}[a] = | C{i} (T{prev}[a])\n"));
         }
         src.push_str(
-            "leak = (x :: T800[_]) -> do\n    effect Secret\n    f = () -> Secret ()\n    _ = if false then (x :: T800[() -> () can Secret]) else x\n    (x, f)\nend\n0\n",
+            "leak = (x :: T800[_]) -> do\n    effect Secret\n    f = () -> Secret ()\n    _ = if false do (x :: T800[() -> () can Secret]) else x end\n    (x, f)\nend\n0\n",
         );
         let handle = std::thread::Builder::new()
             .name("r16-c5-2mib-t800".to_string())
@@ -14311,7 +14331,7 @@ end
             src.push_str(&format!("type T{i}[a] = | C{i} (T{prev}[a]) | E{i}\n"));
         }
         src.push_str(
-            "leak = do\n    effect Secret\n    x :: T5000[_]\n    x = if false then C5000 E4999 else E5000\n    (x, () -> Secret ())\nend\n0\n",
+            "leak = do\n    effect Secret\n    x :: T5000[_]\n    x = if false do C5000 E4999 else E5000 end\n    (x, () -> Secret ())\nend\n0\n",
         );
         let t = Instant::now();
         let err = compile_standalone(&src)
@@ -14914,7 +14934,7 @@ a + b + c
         let big = "y".repeat(65_536);
         let mut src = String::with_capacity(160_000);
         src.push_str(&format!(
-            "s :: \"{big}\"\ns = \"{big}\"\nbig = (s, s, s, s, s, s, s, s, s, s)\ng :: (Int -> Int) & (String -> String)\ng = x -> if is-int x then do\n  f = p -> do\n"
+            "s :: \"{big}\"\ns = \"{big}\"\nbig = (s, s, s, s, s, s, s, s, s, s)\ng :: (Int -> Int) & (String -> String)\ng = x -> if is-int x do\n  f = p -> do\n"
         ));
         for _ in 0..15 {
             src.push_str("    _ = big ~~ p\n");
@@ -14922,7 +14942,7 @@ a + b + c
         for _ in 0..250 {
             src.push_str("    _ = do\n      effect Local-E\n      1\n    end\n");
         }
-        src.push_str("    1\n  end\n  _ = f\n  x\nend else x\ng 42\n");
+        src.push_str("    1\n  end\n  _ = f\n  x\nelse\n  x\nend\ng 42\n");
         let t = Instant::now();
         let err = compile_standalone(&src)
             .expect_err("R16-H1 speculative intersection S=15 B=250 with 10x 65 KiB strings must hit complexity limit");
@@ -15169,7 +15189,7 @@ type Bad[a, b] = | Leaf a | Hidden (HideSnd[b]) | Swap (Bad[b, a])
 leak = () -> do
     effect Secret
     thunk = () -> Secret ()
-    v = if false then Leaf (Secret, thunk) else Swap (Hidden (HideSnd (() -> ())))
+    v = if false do Leaf (Secret, thunk) else Swap (Hidden (HideSnd (() -> ()))) end
     (v, thunk)
 end
 leak
@@ -15189,7 +15209,7 @@ type Bad[a, b] = | Leaf a | Hidden (HideSnd[b]) | Swap (Bad[b, a])
 leak = () -> do
     effect Secret
     thunk = () -> Secret ()
-    if false then Leaf (Secret, thunk) else Swap (Hidden (HideSnd (() -> ())))
+    if false do Leaf (Secret, thunk) else Swap (Hidden (HideSnd (() -> ()))) end
 end
 leak
 "#;
@@ -15208,7 +15228,7 @@ type Odd[a, b] = | OHide (HideSnd[b]) | OToE (Even[a, b])
 leak = () -> do
     effect Secret
     thunk = () -> Secret ()
-    if false then ELeaf (Secret, thunk) else EToO (OHide (HideSnd (() -> ())))
+    if false do ELeaf (Secret, thunk) else EToO (OHide (HideSnd (() -> ()))) end
 end
 leak
 "#;
@@ -15463,18 +15483,18 @@ end
                 let make_nested_if = |depth: usize, chain_len: usize| -> String {
                     let mut src = String::with_capacity(chain_len * 48 + depth * 32);
                     for _ in 0..depth {
-                        src.push_str("if true then ");
+                        src.push_str("if true do ");
                     }
                     src.push_str("do\n");
                     for i in 0..chain_len {
                         src.push_str(&format!("mut v{i} = []\n"));
                     }
                     for i in 0..(chain_len - 1) {
-                        src.push_str(&format!("_ = if false then v{i} else v{}\n", i + 1));
+                        src.push_str(&format!("_ = if false do v{i} else v{} end\n", i + 1));
                     }
                     src.push_str("0\nend");
                     for _ in 0..depth {
-                        src.push_str(" else 0");
+                        src.push_str(" else 0 end");
                     }
                     src.push('\n');
                     src
@@ -16961,7 +16981,7 @@ end)
                         gen_nested("match 0 do | x -> y -> ", " end", "1", 128),
                     ),
                     ("assign_d100".into(), format!("{}1", "a = ".repeat(100))),
-                    ("if_d100".into(), gen_nested("if true then ", " else 0", "1", 100)),
+                    ("if_d100".into(), gen_nested("if true do ", " else 0 end", "1", 100)),
                     ("pow_d100".into(), format!("{}1", "2 ** ".repeat(100))),
                     ("thunk_d100".into(), format!("{}0", "-> ".repeat(100))),
                     ("vlambda_d100".into(), format!("{}x", "x -> ".repeat(100))),
@@ -17245,7 +17265,9 @@ end
         "R20-B-C1 Castagna intersection row-var",
         r#"
 f :: ((() -> Int can e) -> Int can Condition) & (Int -> Int)
-f = x -> if is-int x then x else do
+f = x -> if is-int x do
+    x
+else
     raise x
     0
 end
@@ -17462,7 +17484,7 @@ end
         }
         lines.push("        0".to_string());
         lines.push("    end".to_string());
-        lines.push("    if false then go p11 else 0".to_string());
+        lines.push("    if false do go p11 else 0 end".to_string());
         lines.push("end".to_string());
         lines.push("f 1".to_string());
         let src = lines.join("\n");
@@ -17676,12 +17698,12 @@ end
                 let mut s_uif = "1".to_string();
                 let mut s_umatch = "1".to_string();
                 for _ in 0..120 {
-                    s_if = format!("if true then {s_if} else 0");
+                    s_if = format!("if true do {s_if} else 0 end");
                     s_match = format!("match 1 do | 1 -> {s_match} | _ -> 0 end");
                     s_do = format!("do {s_do} end");
                     s_handle = format!("handle ({s_handle}) with do | raise _ -> 0 end");
                     s_restart = format!("restart ({s_restart}) with do | :r _ -> 0 end");
-                    s_uif = format!("(if true then {s_uif} else \"a\")");
+                    s_uif = format!("if true do {s_uif} else \"a\" end");
                     s_umatch = format!("match true do | true -> {s_umatch} | false -> \"a\" end");
                 }
                 cases.push(("if_120", s_if));
@@ -18233,7 +18255,7 @@ fn wave9b_r21_regressions() {
                         format!(
                             "f :: (Int | String) -> Int | String\nf = x -> {}\nf 1\n",
                             wrap_n(d, "1", &|inner| format!(
-                                "if is-int x then {inner} else \"a\""
+                                "if is-int x do {inner} else \"a\" end"
                             ))
                         ),
                     ),
@@ -18242,7 +18264,7 @@ fn wave9b_r21_regressions() {
                         format!(
                             "f :: (Int -> Int) & (String -> String)\nf = x -> {}\nf 1\n",
                             wrap_n(d, "1", &|inner| format!(
-                                "if is-int x then {inner} else x"
+                                "if is-int x do {inner} else x end"
                             ))
                         ),
                     ),
@@ -18574,7 +18596,7 @@ end
                 "Castagna intersection (not Int) -> ()",
                 r#"
 sink :: (Int -> ()) & (not Int -> () can Condition)
-sink = x -> if is-int x then () else raise x
+sink = x -> if is-int x do () else raise x end
 handle (do
     effect Secret
     sink (-> Secret ())
@@ -18685,7 +18707,7 @@ leak ()
 leak = () -> do
     effect Secret
     f :: (Option[Int] -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: Int | not Int
     g = f
     g
@@ -18701,7 +18723,7 @@ record R = { a :: Int }
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: R | not R
     g = f
     g
@@ -18716,7 +18738,7 @@ leak ()
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: (String -> ()) | Int
     g = f
     g
@@ -18731,7 +18753,7 @@ leak ()
 handle (do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: String -> ()
     g = f
     raise g
@@ -18747,7 +18769,7 @@ end
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: String -> ()
     g = f
     g
@@ -18764,7 +18786,7 @@ drop-arm = f -> f
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     drop-arm f
 end
 leak ()
@@ -18777,7 +18799,7 @@ leak ()
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: (String -> ()) & (String -> ())
     g = f
     g
@@ -18792,7 +18814,7 @@ leak ()
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     b :: Bool = true
     p = (f, b)
     g :: (String -> (), true) | (String -> (), false)
@@ -18809,7 +18831,7 @@ leak ()
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     b1 :: Bool = true
     b2 :: Bool = false
     p = ((f, b1), b2)
@@ -18828,7 +18850,7 @@ record R = { a :: Int }
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     b :: Bool = true
     p = (f, b)
     g :: (String -> (), true) | (String -> (), false) | R
@@ -18843,7 +18865,7 @@ leak ()
                 "R23-B-C1 Bonus A: apply_intersection_arrows Case 1 concrete fn into not Int",
                 r#"
 sink :: (Int -> ()) & ((not Int) -> (not Int))
-sink = x -> if is-int x then () else x
+sink = x -> if is-int x do () else x end
 leak = () -> do
     effect Secret
     f :: () -> () can Secret
@@ -18858,11 +18880,11 @@ leak ()
                 "R23-B-C1 Bonus B: apply_intersection_arrows Case 1 intersection conjunct drop",
                 r#"
 sink :: (Int -> ()) & ((String -> ()) -> (String -> ()))
-sink = x -> if is-int x then () else x
+sink = x -> if is-int x do () else x end
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     sink f
 end
 leak ()
@@ -18877,7 +18899,7 @@ sink = p -> p
 leak = () -> do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     b :: Bool = true
     sink (f, b)
 end
@@ -18916,7 +18938,7 @@ b :: not Int = (-> 42)
 do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     f "hi"
     42
 end
@@ -18931,7 +18953,7 @@ end
 do
     effect Secret
     f :: (String -> ()) & (Int -> () can Secret)
-    f = x -> if is-int x then Secret () else ()
+    f = x -> if is-int x do Secret () else () end
     g :: (String -> ()) & (Int -> () can Secret)
     g = f
     g "hi"
@@ -18951,7 +18973,7 @@ end
             eval_standalone(
                 r#"
 f :: (String -> ()) & (Int -> ())
-f = x -> if is-int x then () else ()
+f = x -> if is-int x do () else () end
 b :: Bool = true
 p = (f, b)
 g :: (String -> (), true) | (String -> (), false)
@@ -19348,7 +19370,9 @@ scope (s1 -> do
     t = fork s1 (-> sub-scope s1 (s2 -> do
         c = fork s2 (-> do
             defer do child-defer := true end
-            spin = n -> if n <= 0 then 99 else do
+            spin = n -> if n <= 0 do
+                99
+            else
                 yield s1
                 spin (n - 1)
             end

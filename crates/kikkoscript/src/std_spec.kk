@@ -94,10 +94,11 @@ std = mod do
         end
 
         fmt-path :: List[Keyword | Int | String] -> String
-        fmt-path = path -> if is-empty path then
+        fmt-path = path -> if is-empty path do
             "<root>"
         else
             str-join " " (map fmt-path-seg path)
+        end
 
         fmt-via :: List[Keyword] -> String
         fmt-via = via -> "[" ~ str-join " " (map to-string via) ~ "]"
@@ -110,7 +111,7 @@ std = mod do
         explain-data :: Spec[a] -> a -> Option[Spec-Report]
         explain-data = s val -> do
             probs = s.check [] [] val
-            if is-empty probs then
+            if is-empty probs do
                 None
             else
                 Some (Spec-Report {
@@ -118,6 +119,7 @@ std = mod do
                     value = inspect val,
                     problems = probs,
                 })
+            end
         end
 
         ;;; Returns `true` when `val` satisfies `spec`.
@@ -164,9 +166,9 @@ std = mod do
         spec-pred = tag desc check-fn -> Spec {
             name = tag,
             desc = desc,
-            check = path via val -> if check-fn val then
+            check = path via val -> if check-fn val do
                 []
-            else do
+            else
                 rendered = inspect val
                 [mk-problem path [..via, tag] desc rendered (
                     "Value " ~ rendered ~ " failed " ~ desc
@@ -181,9 +183,9 @@ std = mod do
         matching = tag desc pat -> Spec {
             name = tag,
             desc = desc,
-            check = path via val -> if accepts pat val then
+            check = path via val -> if accepts pat val do
                 []
-            else do
+            else
                 rendered = inspect val
                 [mk-problem path [..via, tag] desc rendered (
                     "Value " ~ rendered ~ " did not match " ~ desc
@@ -223,7 +225,7 @@ std = mod do
                     | [] -> []
                     | [s, ..more] -> do
                         probs = s.check path next-via val
-                        if is-empty probs then go more else probs
+                        if is-empty probs do go more else probs end
                     end
                 end
                 go specs
@@ -252,18 +254,20 @@ std = mod do
             check = path via val -> do
                 next-via = [..via, tag]
                 go = (acc, remaining) -> match remaining do
-                    | [] -> if is-empty acc then
+                    | [] -> if is-empty acc do
                         [mk-problem path next-via ("or " ~ to-string tag) (inspect val) (
                             "No branches defined for " ~ to-string tag
                         )]
                     else
                         acc
+                    end
                     | [(branch-tag, s), ..more] -> do
                         probs = s.check path [..next-via, branch-tag] val
-                        if is-empty probs then
+                        if is-empty probs do
                             []
                         else
                             go (acc ++ probs, more)
+                        end
                     end
                 end
                 go ([], branches)
@@ -346,7 +350,7 @@ std = mod do
             check = path via xs -> do
                 next-via = [..via, tag]
                 len = count xs
-                min-probs = if len < min-len then
+                min-probs = if len < min-len do
                     [mk-problem path [..next-via, :std.spec/min-count] (
                         "min-count " ~ to-string min-len
                     ) (inspect xs) (
@@ -354,6 +358,7 @@ std = mod do
                     )]
                 else
                     []
+                end
                 max-probs = match max-len do
                     | Some limit if len > limit ->
                         [mk-problem path [..next-via, :std.spec/max-count] (
@@ -454,12 +459,13 @@ std = mod do
                 name = :std.spec/closed-keys,
                 desc = "closed keys",
                 check = path via m -> concat (map (
-                    (k, v) -> if set-has k allowed then
+                    (k, v) -> if set-has k allowed do
                         []
                     else
                         [mk-problem (push-key k path) [..via, :std.spec/unknown-key] "known key" (inspect v) (
                             "Unexpected unknown key " ~ to-string k
                         )]
+                    end
                 ) (map-entries m)),
             }
         end
@@ -478,7 +484,7 @@ std = mod do
                 check = path via m -> do
                     next-via = [..via, tag]
                     missing-probs = concat (map (
-                        k -> if map-has k m then
+                        k -> if map-has k m do
                             []
                         else
                             [mk-problem (push-key k path) [..next-via, :std.spec/missing-key] (
@@ -486,6 +492,7 @@ std = mod do
                             ) (inspect m) (
                                 "Missing required key " ~ to-string k
                             )]
+                        end
                     ) req-keys)
                     value-probs = concat (map (
                         (k, val-spec) -> match map-get k m do
@@ -493,17 +500,19 @@ std = mod do
                             | None -> []
                         end
                     ) (map-entries ks.specs))
-                    unknown-probs = if ks.closed then
+                    unknown-probs = if ks.closed do
                         concat (map (
-                            (k, v) -> if set-has k allowed then
+                            (k, v) -> if set-has k allowed do
                                 []
                             else
                                 [mk-problem (push-key k path) [..next-via, :std.spec/unknown-key] "known key" (inspect v) (
                                     "Unexpected unknown key " ~ to-string k
                                 )]
+                            end
                         ) (map-entries m))
                     else
                         []
+                    end
                     missing-probs ++ value-probs ++ unknown-probs
                 end,
             }

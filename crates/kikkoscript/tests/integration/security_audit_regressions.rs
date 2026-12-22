@@ -78,7 +78,9 @@ fn c1_independent_deep_dag_ord_comparison_in_map_and_set_finishes_fast() {
 type Dag =
     | Leaf Int
     | Node (Dag, Dag)
-mk = n -> if n == 0 then Leaf 1 else do
+mk = n -> if n == 0 do
+    Leaf 1
+else
     sub = mk (n - 1)
     Node (sub, sub)
 end
@@ -207,7 +209,7 @@ fn c4_deep_regex_named_capture_rejected_and_closure_chain_drops_safely() {
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let src = r#"
-build = n f -> if n == 0 then f else build (n - 1) (x -> f x)
+build = n f -> if n == 0 do f else build (n - 1) (x -> f x) end
 c = build 8000 (x -> x)
 42
 "#;
@@ -252,7 +254,9 @@ fn c5_deep_dag_debug_unhandled_condition_host_error_and_io_stay_bounded() {
 type Dag =
     | Leaf Int
     | Node (Dag, Dag)
-mk = n -> if n == 0 then Leaf 1 else do
+mk = n -> if n == 0 do
+    Leaf 1
+else
     sub = mk (n - 1)
     Node (sub, sub)
 end
@@ -309,8 +313,8 @@ fn c6_lexer_unclosed_raku_interpolation_bomb_finishes_fast() {
 fn h1_mutually_recursive_closures_inside_map_and_set_do_not_panic() {
     let src = r#"
 make-pair = () -> do
-    is-even = n -> if n == 0 then true else is-odd (n - 1)
-    is-odd  = n -> if n == 0 then false else is-even (n - 1)
+    is-even = n -> if n == 0 do true else is-odd (n - 1) end
+    is-odd  = n -> if n == 0 do false else is-even (n - 1) end
     m = map-empty () |> map-assoc "even" is-even |> map-assoc "odd" is-odd
     s = set-empty () |> set-conj is-even |> set-conj is-odd
     (m, set-count s)
@@ -525,7 +529,7 @@ fn v1_tarjan_scc_handles_large_mutually_recursive_scope_fast() {
     for i in 0..n {
         let next = (i + 1) % n;
         src.push_str(&format!(
-            "f{i} = k -> if k == 0 then {i} else f{next} (k - 1)\n"
+            "f{i} = k -> if k == 0 do {i} else f{next} (k - 1) end\n"
         ));
     }
     src.push_str("f0 10\n");
@@ -857,7 +861,7 @@ bad :: () -> Result Parse-Node Parse-Error | Int = _ ->
         .with_memory_budget(4 * 1024 * 1024)
         .eval_str(
             r#"
-mk = (i, acc) -> if i >= 2000 then acc else mk (i + 1, [..acc, ("k", i)])
+mk = (i, acc) -> if i >= 2000 do acc else mk (i + 1, [..acc, ("k", i)]) end
 pairs = mk (0, [])
 grouped = __grammar-group-made pairs
 match map-get "k" grouped do | Some xs -> count xs | None -> -1 end
@@ -967,7 +971,7 @@ fn vm_and_par_redteam_round_2_all_p0_p1_p2_regressions() {
 use std.par.{ par-map }
 effect Write
 defer (Write "must-not-run")
-spin = n -> if n <= 0 then 1 else spin (n - 1)
+spin = n -> if n <= 0 do 1 else spin (n - 1) end
 par-map (_ -> spin 4000) (range 0 200)
 "#,
         )
@@ -1204,11 +1208,11 @@ end
             r#"
 effect Write
 dive = n ->
-    if n == 0 then do
+    if n == 0 do
         defer (Write "d1,")
         defer (Write "d2,")
         99
-    end else do
+    else
         1 + dive (n - 1)
     end
 dive 10
@@ -1277,12 +1281,14 @@ fn hardening_redteam_round_3_all_p0_p1_p2_regressions() {
         .eval_str(
             r#"
 use std.par.{ par-map }
-spin = n -> if n <= 0 then (1 / 0) else spin (n - 1)
-loop-d = n -> if n > 0 then do
+spin = n -> if n <= 0 do (1 / 0) else spin (n - 1) end
+loop-d = n -> if n > 0 do
     defer (loop-d (n - 1))
     _ = par-map (_ -> spin 400) [1]
     ()
-end else ()
+else
+    ()
+end
 loop-d 500
 "#,
         )
@@ -1301,7 +1307,7 @@ loop-d 500
             r#"
 use std.par.{ par-map }
 effect Write
-spin = n -> if n <= 0 then 0 else spin (n - 1)
+spin = n -> if n <= 0 do 0 else spin (n - 1) end
 defer (Write "must-not-run")
 par-map (_ -> spin 5000) [1, 2, 3, 4]
 "#,
@@ -1809,7 +1815,7 @@ end
             r#"
 not = b -> b
 f = (v :: Int | String) ->
-    if not (is-string v) then v + 1 else 0
+    if not (is-string v) do v + 1 else 0 end
 f "boom"
 "#,
         )
@@ -2056,7 +2062,7 @@ end
         "Session::with_allow_macros(false) must reject user macros"
     );
     let mem_err = sess
-        .eval_str("grow = n s -> if n == 0 then s else grow (n - 1) (s ~ s)\ngrow 18 \"x\"")
+        .eval_str("grow = n s -> if n == 0 do s else grow (n - 1) (s ~ s) end\ngrow 18 \"x\"")
         .expect_err("Session::with_memory_budget must catch exponential string growth");
     assert!(
         mem_err.to_string().contains("Memory budget exceeded"),
@@ -2214,12 +2220,12 @@ end
             .eval_str_as(
                 r#"
 use std.os.{ mktemp-dir }
-loop = n -> if n == 0 then
+loop = n -> if n == 0 do
     match (mktemp-dir "over") do
         | Err msg -> str-contains "limit" msg
         | Ok _ -> false
     end
-else do
+else
     _ = mktemp-dir "ok"
     loop (n - 1)
 end
@@ -2301,9 +2307,9 @@ fn wave_4_vm_perf_json_concurrency_par_and_supervisor_regressions() {
     // 1. Static TailCall / CallSelf / TailCallSelf / TailCallSelfN emission & CFG verifier hardening.
     let compiled = compile_with_prelude(Source::source(
         r#"
-fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
-count-down = n -> if n <= 0 then 0 else count-down (n - 1)
-sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
+fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end
+count-down = n -> if n <= 0 do 0 else count-down (n - 1) end
+sum-down = (n, acc) -> if n == 0 do acc else sum-down (n - 1, acc + n) end
 (fib 10, count-down 100, sum-down (5000, 0))
 "#,
     ))
@@ -2323,8 +2329,8 @@ sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
     let val: (i64, i64) = Host::new()
         .eval_str_as(
             r#"
-fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
-sum-down = (n, acc) -> if n == 0 then acc else sum-down (n - 1, acc + n)
+fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end
+sum-down = (n, acc) -> if n == 0 do acc else sum-down (n - 1, acc + n) end
 (fib 10, sum-down (5000, 0))
 "#,
         )
@@ -2558,7 +2564,7 @@ rep1 = supervise default-supervisor-opts [
     child-spec "flaky" Transient (s -> do
         tries-a := tries-a + 1
         yield s
-        if tries-a < 3 then raise :worker/boom "retry" else "ok-3"
+        if tries-a < 3 do raise :worker/boom "retry" else "ok-3" end
     end),
     child-spec "steady" Temporary (s -> do
         b-starts := b-starts + 1
@@ -2588,7 +2594,7 @@ rep2 = supervise (Supervisor-Opts { strategy = Rest-For-One, max-restarts = 3, w
     child-spec "c1" Transient (s -> do
         c1-runs := c1-runs + 1
         yield s
-        if c1-runs == 1 then raise :worker/crash "first" else 1
+        if c1-runs == 1 do raise :worker/crash "first" else 1 end
     end),
     child-spec "c2" Transient (s -> do
         defer do c2-defers := c2-defers + 1 end

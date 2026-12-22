@@ -222,7 +222,7 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
         });
     }
     for kw in [
-        "true", "false", "if", "then", "else", "match", "type", "record", "opaque", "trait",
+        "true", "false", "if", "else", "match", "type", "record", "opaque", "trait",
         "impl", "for", "where", "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect",
         "handle", "handler", "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as",
         "@pub", "mut", "macro", "quote", "grammar", "actions",

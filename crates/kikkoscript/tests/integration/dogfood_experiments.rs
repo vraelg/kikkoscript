@@ -169,7 +169,7 @@ fn raku_heredocs_string_interpolation_and_utf8_graphemes() {
     let code = r#"
 name = "Kikko"
 port = 8080
-greeting = "Hello, ${name}! Port=${port + 1}, nested=${if port > 8000 then "hi-${name}" else "lo"}"
+greeting = "Hello, ${name}! Port=${port + 1}, nested=${if port > 8000 do "hi-${name}" else "lo" end}"
 escaped = "literal \${not-interpolated}"
 
 heredoc = '''
@@ -454,10 +454,11 @@ type TomlVal =
 strip-quotes = s -> do
     t = str-trim s
     n = str-len t
-    if n >= 2 and str-starts-with "\"" t and str-ends-with "\"" t then
+    if n >= 2 and str-starts-with "\"" t and str-ends-with "\"" t do
         str-slice 1 (n - 1) t
     else
         raise :parse-error "Expected quoted string: ${t}"
+    end
 end
 
 parse-val = raw -> do
@@ -469,9 +470,9 @@ parse-val = raw -> do
         | s if str-starts-with "[" s -> do
             n = str-len s
             inner = str-trim (str-slice 1 (n - 1) s)
-            if str-is-empty inner then
+            if str-is-empty inner do
                 TArr []
-            else do
+            else
                 parts = str-split "," inner
                 TArr (map parse-val parts)
             end
@@ -501,10 +502,11 @@ parse-toml = text -> do
                     parts = str-split "=" s
                     match parts do
                         | [k, v] -> do
-                            key = if str-is-empty section then
+                            key = if str-is-empty section do
                                 str-trim k
                             else
                                 "${section}.${str-trim k}"
+                            end
                             go (section, map-assoc key (parse-val v) acc, rest)
                         end
                         | _ -> raise :parse-error "Malformed TOML line: ${s}"
@@ -609,7 +611,7 @@ fire-rules [
     // --- Experiment #9 (Kikko / NixOS Config Module Evaluator) ---------------
     let nix_cfg = r#"
 record Service-Cfg = { host :: String, port :: Int, tls :: Bool, workers :: Int }
-enable-tls = cfg -> Service-Cfg { ..cfg, tls = true, port = if cfg.port == 80 then 443 else cfg.port }
+enable-tls = cfg -> Service-Cfg { ..cfg, tls = true, port = if cfg.port == 80 do 443 else cfg.port end }
 base = Service-Cfg { host = "kikko.local", port = 80, tls = false, workers = 4 }
 prod = enable-tls base
 (prod.host, prod.port, prod.tls, prod.workers)
@@ -639,10 +641,11 @@ type Json =
 jq-step = (node, seg) -> match node do
     | JObj m -> map-get seg m
     | JArr xs -> match parse-int seg do
-        | Ok idx -> if idx >= 0 and idx < count xs then
+        | Ok idx -> if idx >= 0 and idx < count xs do
             Some (nth idx xs)
         else
             None
+        end
         | Err _ -> None
     end
     | _ -> None
@@ -782,15 +785,16 @@ end
 mut trace = []
 check-branch = (a, b, c) -> do
     defer when a do trace := [..trace, "cleaned"] end
-    if a and b then
+    if a and b do
         "both"
-    else if b or c then
+    else if b or c do
         "either"
     else if-not c "neither" "unreachable"
+    end
 end
 
 ; 5. Single-identifier `do x end` in expression position behaves as a block.
-blk-val = if true then do only-one end else 0
+blk-val = if true do do only-one end else 0 end
 
 (
     host,
@@ -1135,11 +1139,12 @@ clobber = () -> do
     x := "boom"
     ()
 end
-if is-int x then do
+if is-int x do
     clobber ()
     x + 1
-end else
+else
     0
+end
 "#;
     assert!(
         kikkoscript::typecheck_with_prelude(Source::source(mut_narrow_exploit)).is_err(),
@@ -1154,11 +1159,12 @@ clobber = () -> do
     ()
 end
 v = x
-if is-int v then do
+if is-int v do
     clobber ()
     v + 1
-end else
+else
     0
+end
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(mut_snapshot_safe))
         .expect("immutable snapshot of mutable union must narrow safely");
@@ -1167,7 +1173,7 @@ end else
     // Non-narrowing `if is-int mut_x` still works cleanly
     let mut_check_only = r#"
 mut x :: Int | String = 42
-if is-int x then "int" else "str"
+if is-int x do "int" else "str" end
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(mut_check_only))
         .expect("testing is-int on mut union without narrowed use must succeed");
@@ -1222,7 +1228,7 @@ effect Ask
 record Endpoint[p] = { host :: String, port :: p }
 
 handled :: Int | String = handle do
-    if Ask () then 42 else "from-body"
+    if Ask () do 42 else "from-body" end
 end with do
     | Ask _ -> "from-handler"
 end
@@ -1238,18 +1244,18 @@ updated :: Endpoint[Int | String] = Endpoint { ..base, port = "8080" }
 
 joined :: List[Int | String] = [1] ++ ["two"]
 
-(p1, p2) :: (Int | String, Int | String) = (if true then 1 else "a", if false then 2 else "b")
-(q1 :: Int | String, q2 :: Int) = (if false then 1 else "q", 9)
+(p1, p2) :: (Int | String, Int | String) = (if true do 1 else "a" end, if false do 2 else "b" end)
+(q1 :: Int | String, q2 :: Int) = (if false do 1 else "q" end, 9)
 
 wrap = x -> [x]
-wrapped :: List[Int | String] = wrap (if true then 7 else "seven")
+wrapped :: List[Int | String] = wrap (if true do 7 else "seven" end)
 
 m1 :: Map[String, Int | String] = map-from [("a", 1), ("b", "two")]
 m2 :: Map[String, Int | String] = map-assoc "c" 3 m1
 s1 :: Set[Int | String] = set-from [1, "two"]
 
 type Boxed[a] = | Boxed a
-b1 :: Boxed[Int | String] = Boxed (if true then 10 else "ten")
+b1 :: Boxed[Int | String] = Boxed (if true do 10 else "ten" end)
 
 (
     handled,
@@ -1263,7 +1269,7 @@ b1 :: Boxed[Int | String] = Boxed (if true then 10 else "ten")
     count wrapped,
     map-count m2,
     set-count s1,
-    match b1 do | Boxed v -> if is-int v then v else 0 end,
+    match b1 do | Boxed v -> if is-int v do v else 0 end end,
 )
 "#;
     kikkoscript::typecheck_with_prelude(Source::source(bidir_code))
@@ -1291,15 +1297,17 @@ b1 :: Boxed[Int | String] = Boxed (if true then 10 else "ten")
     let occurrence_code = r#"
 record Host-Port = { host :: String, port :: Int }
 
-not-narrow = (x :: Int | String) -> if not (is-string x) then
+not-narrow = (x :: Int | String) -> if not (is-string x) do
     x + 1
 else
     str-len x
+end
 
-and-narrow = (x :: Int | String) -> if is-string x and str-len x > 2 then
+and-narrow = (x :: Int | String) -> if is-string x and str-len x > 2 do
     str-len x
 else
     0
+end
 
 castagna-bool = (x :: Bool | Int | String) -> match x do
     | true  -> 1
@@ -1320,12 +1328,13 @@ castagna-rec-tup = (x :: Host-Port | (Int, Int) | String) -> match x do
     | s if is-string s -> str-len s
 end
 
-narrow-bytes = (x :: Bytes | String) -> if is-bytes x then bytes-len x else str-len x
-narrow-f64 = (x :: F64Array | List[Float]) -> if is-f64-array x then f64-len x else count x
-narrow-rx = (x :: Regex | String) -> if is-regex x then
+narrow-bytes = (x :: Bytes | String) -> if is-bytes x do bytes-len x else str-len x end
+narrow-f64 = (x :: F64Array | List[Float]) -> if is-f64-array x do f64-len x else count x end
+narrow-rx = (x :: Regex | String) -> if is-regex x do
     match regex-match x "123" do | Some m -> str-len m.text | None -> 0 end
 else
     str-len x
+end
 
 (
     not-narrow 10,
@@ -1362,7 +1371,7 @@ else
 
     // Dead-branch diagnostic on impossible `is-bool` over `Int | String`
     let impossible_guard = r#"
-f = (x :: Int | String) -> if is-bool x then 1 else 2
+f = (x :: Int | String) -> if is-bool x do 1 else 2 end
 f 1
 "#;
     let dead_err = kikkoscript::typecheck_with_prelude(Source::source(impossible_guard))
@@ -1375,10 +1384,11 @@ f 1
 
     // `and` else-branch MUST NOT unsoundly narrow `x`
     let bad_and_else = r#"
-f = (x :: Int | String) -> if is-string x and str-len x > 0 then
+f = (x :: Int | String) -> if is-string x and str-len x > 0 do
     str-len x
 else
     x + 1
+end
 f ""
 "#;
     assert!(
@@ -1445,7 +1455,7 @@ fn proptest_hybrid_b_soundness_fuzzer() {
                 format!("{} v", pred)
             };
             format!(
-                "v :: {} = if {} then {} else {}\nif {} then inspect v else inspect v\n",
+                "v :: {} = if {} do {} else {} end\nif {} do inspect v else inspect v end\n",
                 union_ty, cond, a, b, guard
             )
         });
@@ -1569,23 +1579,27 @@ extract-let-env = root -> match root do
     | Parse-Node info -> reduce (
         env kid -> match kid do
             | Parse-Node kinfo ->
-                if kinfo.rule == "let-block" then
+                if kinfo.rule == "let-block" do
                     reduce (
                         e2 entry -> match entry do
                             | Parse-Node einfo -> reduce (
                                 e3 inner -> match inner do
                                     | Parse-Node iinfo ->
-                                        if iinfo.rule == "has-brick-def" then
+                                        if iinfo.rule == "has-brick-def" do
                                             Walk-Env { ..e3, has-brick = true }
-                                        else if iinfo.rule == "let-binding" then do
+                                        else if iinfo.rule == "let-binding" do
                                             nm = iinfo.captures |> map-get "name" |> unwrap-or ""
                                             Walk-Env { ..e3, vars = set-conj nm e3.vars }
-                                        end else e3
+                                        else
+                                            e3
+                                        end
                                 end
                             ) e2 einfo.children
                         end
                     ) env kinfo.children
-                else env
+                else
+                    env
+                end
         end
     ) (Walk-Env { has-brick = false, vars = set-empty (), lambda-param = "" }) info.children
 end
@@ -1596,26 +1610,39 @@ validate-kikko-options :: String -> Sem-Res = src ->
         | Ok root -> do
             env0 = extract-let-env root
             enter = env info ->
-                if info.rule == "pkg-lambda" then
+                if info.rule == "pkg-lambda" do
                     Walk-Env { ..env, lambda-param = info.captures |> map-get "param" |> unwrap-or "" }
-                else env
+                else
+                    env
+                end
             actions = Nix-Actions {
                 attr-assign = ctx -> do
                     k = ctx.captures |> map-get "key" |> unwrap-or ""
-                    if k == "__functor" then Sem-Err "forbidden attribute key '__functor'"
-                    else first-err (map ((_, v) -> v) ctx.children-made)
+                    if k == "__functor" do
+                        Sem-Err "forbidden attribute key '__functor'"
+                    else
+                        first-err (map ((_, v) -> v) ctx.children-made)
+                    end
                 end,
                 var-ref = ctx ->
-                    if set-has ctx.text ctx.env.vars then Sem-Ok ctx.text
-                    else Sem-Err "undeclared let-var '${ctx.text}'",
+                    if set-has ctx.text ctx.env.vars do
+                        Sem-Ok ctx.text
+                    else
+                        Sem-Err "undeclared let-var '${ctx.text}'"
+                    end,
                 opt-attrs = ctx ->
-                    if not ctx.env.has-brick then
+                    if not ctx.env.has-brick do
                         Sem-Err "lib.optionalAttrs requires canonical hasBrick definition"
-                    else first-err (map ((_, v) -> v) ctx.children-made),
+                    else
+                        first-err (map ((_, v) -> v) ctx.children-made)
+                    end,
                 pkg-item = ctx -> do
                     p = ctx.captures |> map-get "param" |> unwrap-or ""
-                    if p == ctx.env.lambda-param then Sem-Ok ctx.text
-                    else Sem-Err "packages item '${ctx.text}' must use bound param '${ctx.env.lambda-param}'"
+                    if p == ctx.env.lambda-param do
+                        Sem-Ok ctx.text
+                    else
+                        Sem-Err "packages item '${ctx.text}' must use bound param '${ctx.env.lambda-param}'"
+                    end
                 end,
             }
             fallback = ctx -> first-err (map ((_, v) -> v) ctx.children-made)
@@ -1682,8 +1709,7 @@ grammar deep-g do
     token:a list { '[' <list>? ']' }
 end
 mk-deep = (n, pre, post) ->
-    if n <= 0 then pre ~ post
-    else mk-deep (n - 1, pre ~ "[", post ~ "]")
+    if n <= 0 do pre ~ post else mk-deep (n - 1, pre ~ "[", post ~ "]") end
 deep-src = mk-deep (80, "", "")
 use std.grammar.{ default-grammar-opts, grammar-reduce-spans }
 depth-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-grammar-opts, max-depth = 24 }) deep-g "list" deep-src do
@@ -1697,8 +1723,7 @@ end
 
 ; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `grammar-reduce-spans`
 mk-big = (i, acc) ->
-    if i >= 1000 then acc ~ "}\n"
-    else mk-big (i + 1, acc ~ "  k_${i} = ${i};\n")
+    if i >= 1000 do acc ~ "}\n" else mk-big (i + 1, acc ~ "  k_${i} = ${i};\n") end
 big-nix = mk-big (0, "{\n")
 big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix do
     | Ok root -> grammar-reduce-spans (Count-Actions {

@@ -14,12 +14,18 @@ use crate::{
     },
     compat::*,
     compiler::syntax::{Note, Syntax},
-    construct::token::{Delim, OpSpacing, Token, Tokens},
+    construct::token::{Delim, DoEndElseTracker, OpSpacing, Token, Tokens},
 };
 
 const OP_CHARS: &str = "!$%&*+,-./:<=>?@^|~";
 const MAX_INTERPOLATION_DEPTH: usize = 64;
 const MAX_INTERP_SCAN_DEPTH: usize = 32;
+
+#[derive(Debug)]
+enum LexDelim {
+    DoEnd(DoEndElseTracker),
+    Other,
+}
 
 macro_rules! RemainingIter {
     () => { Peekable<impl Iterator<Item = char>> };
@@ -35,6 +41,7 @@ pub struct Lexer {
     tokens: Tokens,
     do_depth: usize,
     curly_depth: usize,
+    delim_stack: Vec<LexDelim>,
     grammar_depths: Vec<usize>,
     actions_depths: Vec<usize>,
 }
@@ -74,6 +81,7 @@ impl Lexer {
             tokens: vec![],
             do_depth: 0,
             curly_depth: 0,
+            delim_stack: vec![],
             grammar_depths: vec![],
             actions_depths: vec![],
         };
@@ -120,6 +128,7 @@ impl Lexer {
                     lexer.tokens.push(Spanned::new(tok, sp));
                     lexer.index += len;
                 }
+                lexer.on_lexed_atom();
             } else if rest.starts_with('\'') {
                 let qcount = count_leading_byte(rest, b'\'');
                 if qcount >= 3 {
@@ -139,11 +148,13 @@ impl Lexer {
                     lexer.tokens.push(Spanned::new(tok, sp));
                     lexer.index += len;
                 }
+                lexer.on_lexed_atom();
             } else if rest.starts_with('/') && lexer.can_start_ad_hoc_regex() {
                 let (tok, len) = lexer.lex_ad_hoc_regex()?;
                 let sp = Span::new(&lexer.source, lexer.index, len);
                 lexer.tokens.push(Spanned::new(tok, sp));
                 lexer.index += len;
+                lexer.on_lexed_atom();
             } else {
                 let token = lexer.next_token()?;
                 lexer.track_do_end(&token);
@@ -336,16 +347,39 @@ impl Lexer {
         }
     }
 
+    fn on_lexed_atom(&mut self) {
+        if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+            tracker.on_atom();
+        }
+    }
+
     /// Tracks `do ... end` nesting in the lexer strictly to know when we are
     /// inside a `grammar [Name] do ... end` or `actions Name for Grammar do ... end` body.
     fn track_do_end(&mut self, tok: &Spanned<Token>) {
         match &tok.item {
-            Token::Open(Delim::Curly | Delim::NsCurly(_)) => {
-                self.curly_depth += 1;
+            Token::Open(delim) => {
+                if matches!(delim, Delim::Curly | Delim::NsCurly(_)) {
+                    self.curly_depth += 1;
+                }
+                self.delim_stack.push(LexDelim::Other);
                 return;
             }
-            Token::Close(Delim::Curly) => {
-                self.curly_depth = self.curly_depth.saturating_sub(1);
+            Token::Close(delim) => {
+                if matches!(delim, Delim::Curly) {
+                    self.curly_depth = self.curly_depth.saturating_sub(1);
+                }
+                if matches!(self.delim_stack.last(), Some(LexDelim::Other)) {
+                    self.delim_stack.pop();
+                    if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
+                }
+                return;
+            }
+            Token::Sep => {
+                if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                    tracker.on_sep();
+                }
                 return;
             }
             _ => {}
@@ -354,68 +388,83 @@ impl Lexer {
             .tokens
             .last()
             .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "."));
-        if prev_is_dot {
-            return;
-        }
         // Look ahead past horizontal whitespace to avoid misclassifying field or
         // action rule names such as `end = ...` or `{ end :: Int }`. Note that
         // `end :: Type` outside `{ ... }` is a block type ascription and MUST close `do`.
         let after = self.source.contents[self.index..self.end].trim_start_matches([' ', '\t']);
         let followed_by_field_op = (self.curly_depth > 0 && after.starts_with("::"))
             || (after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>"));
-        if followed_by_field_op {
-            return;
+        if !prev_is_dot && !followed_by_field_op {
+            match &tok.item {
+                Token::Iden(s) if s == "do" => {
+                    let is_chain_do = match self.delim_stack.last_mut() {
+                        Some(LexDelim::DoEnd(tracker)) => tracker.on_do(),
+                        _ => false,
+                    };
+                    if is_chain_do {
+                        return;
+                    }
+                    let is_grammar = match self.tokens.as_slice() {
+                        [.., last] if matches!(&last.item, Token::Iden(k) if k == "grammar") => true,
+                        [.., prev, last]
+                            if matches!(&prev.item, Token::Iden(k) if k == "grammar")
+                                && matches!(last.item, Token::Label(_) | Token::Iden(_)) =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    let is_actions = match self.tokens.as_slice() {
+                        [prefix @ .., kw_act, name, kw_for, gram]
+                            if matches!(&kw_act.item, Token::Iden(k) if k == "actions")
+                                && matches!(name.item, Token::Label(_) | Token::Iden(_))
+                                && matches!(&kw_for.item, Token::Iden(k) if k == "for")
+                                && matches!(gram.item, Token::Label(_) | Token::Iden(_)) =>
+                        {
+                            let prev = prefix.last().map(|t| &t.item);
+                            matches!(prev, None | Some(Token::Sep))
+                                || matches!(
+                                    prev,
+                                    Some(Token::Iden(k)) if matches!(k.as_str(), "do" | "else")
+                                )
+                                || matches!(
+                                    prev,
+                                    Some(Token::Op(op, _)) if op == "=" || op == "->"
+                                )
+                        }
+                        _ => false,
+                    };
+                    self.do_depth += 1;
+                    self.delim_stack.push(LexDelim::DoEnd(DoEndElseTracker::default()));
+                    if is_grammar {
+                        self.grammar_depths.push(self.do_depth);
+                    }
+                    if is_actions {
+                        self.actions_depths.push(self.do_depth);
+                    }
+                    return;
+                }
+                Token::Iden(s) if s == "end" && self.do_depth > 0 => {
+                    if self.grammar_depths.last() == Some(&self.do_depth) {
+                        self.grammar_depths.pop();
+                    }
+                    if self.actions_depths.last() == Some(&self.do_depth) {
+                        self.actions_depths.pop();
+                    }
+                    self.do_depth -= 1;
+                    if matches!(self.delim_stack.last(), Some(LexDelim::DoEnd(_))) {
+                        self.delim_stack.pop();
+                        if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+                            tracker.on_nested_group_complete();
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
-        match &tok.item {
-            Token::Iden(s) if s == "do" => {
-                let is_grammar = match self.tokens.as_slice() {
-                    [.., last] if matches!(&last.item, Token::Iden(k) if k == "grammar") => true,
-                    [.., prev, last]
-                        if matches!(&prev.item, Token::Iden(k) if k == "grammar")
-                            && matches!(last.item, Token::Label(_) | Token::Iden(_)) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                };
-                let is_actions = match self.tokens.as_slice() {
-                    [prefix @ .., kw_act, name, kw_for, gram]
-                        if matches!(&kw_act.item, Token::Iden(k) if k == "actions")
-                            && matches!(name.item, Token::Label(_) | Token::Iden(_))
-                            && matches!(&kw_for.item, Token::Iden(k) if k == "for")
-                            && matches!(gram.item, Token::Label(_) | Token::Iden(_)) =>
-                    {
-                        let prev = prefix.last().map(|t| &t.item);
-                        matches!(prev, None | Some(Token::Sep))
-                            || matches!(
-                                prev,
-                                Some(Token::Iden(k)) if matches!(k.as_str(), "do" | "then" | "else")
-                            )
-                            || matches!(
-                                prev,
-                                Some(Token::Op(op, _)) if op == "=" || op == "->"
-                            )
-                    }
-                    _ => false,
-                };
-                self.do_depth += 1;
-                if is_grammar {
-                    self.grammar_depths.push(self.do_depth);
-                }
-                if is_actions {
-                    self.actions_depths.push(self.do_depth);
-                }
-            }
-            Token::Iden(s) if s == "end" && self.do_depth > 0 => {
-                if self.grammar_depths.last() == Some(&self.do_depth) {
-                    self.grammar_depths.pop();
-                }
-                if self.actions_depths.last() == Some(&self.do_depth) {
-                    self.actions_depths.pop();
-                }
-                self.do_depth -= 1;
-            }
-            _ => {}
+        if let Some(LexDelim::DoEnd(tracker)) = self.delim_stack.last_mut() {
+            tracker.on_token(&tok.item, prev_is_dot, followed_by_field_op);
         }
     }
 

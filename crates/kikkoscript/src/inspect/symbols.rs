@@ -4,7 +4,7 @@ use crate::{
     compiler::lex::Lexer,
     construct::{
         symbol::UniqueSymbol,
-        token::{Delim, Token, TokenTree},
+        token::{Delim, DoEndElseTracker, Token, TokenTree},
         tree::{Base, HandleArmMatch, Pattern, TypeDeclBody, SST},
     },
     prelude::is_std_source_path,
@@ -1511,6 +1511,54 @@ fn is_block_opener_tok(toks: &[Spanned<Token>], idx: usize) -> bool {
     ) || (idx < toks.len() && is_do_or_end_keyword(toks, idx, "do"))
 }
 
+enum TokenScanFrame {
+    DoEnd(DoEndElseTracker),
+    Other,
+}
+
+fn step_scan_stack(stack: &mut Vec<TokenScanFrame>, toks: &[Spanned<Token>], idx: usize) {
+    if is_do_or_end_keyword(toks, idx, "do") {
+        let is_chain = match stack.last_mut() {
+            Some(TokenScanFrame::DoEnd(tracker)) => tracker.on_do(),
+            _ => false,
+        };
+        if !is_chain {
+            stack.push(TokenScanFrame::DoEnd(DoEndElseTracker::default()));
+        }
+        return;
+    }
+    if is_do_or_end_keyword(toks, idx, "end") {
+        if matches!(stack.last(), Some(TokenScanFrame::DoEnd(_))) {
+            stack.pop();
+            if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                tracker.on_nested_group_complete();
+            }
+        }
+        return;
+    }
+    match &toks[idx].item {
+        Token::Open(_) => stack.push(TokenScanFrame::Other),
+        Token::Close(_) => {
+            if matches!(stack.last(), Some(TokenScanFrame::Other)) {
+                stack.pop();
+                if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_nested_group_complete();
+                }
+            }
+        }
+        other => {
+            if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                let prev_is_dot = idx > 0
+                    && matches!(&toks[idx - 1].item, Token::Op(op, _) if op == ".");
+                let next_is_field_op = toks
+                    .get(idx + 1)
+                    .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "=" || op == "::"));
+                tracker.on_token(other, prev_is_dot, next_is_field_op);
+            }
+        }
+    }
+}
+
 /// Token-aware lookup for the capture binder `cap_name` in
 /// `handle ... with <cap> do`, `handler <cap> do`, or
 /// `on-raise/on-warn/on-effect <cap> do/{ ... }`, skipping nested `match k do`
@@ -1527,50 +1575,41 @@ fn find_handle_cap_range(stmt_span: &Span, cap_name: &str) -> Option<TextRange> 
     let first = toks.first()?;
     match &first.item {
         Token::Iden(kw) if kw == "handle" => {
-            let mut delim_depth = 0usize;
+            let mut scan_stack: Vec<TokenScanFrame> = Vec::new();
             let mut handle_nest = 0usize;
             let mut j = 1usize;
             while j < toks.len() {
-                if is_do_or_end_keyword(&toks, j, "do") {
-                    delim_depth += 1;
-                    j += 1;
-                    continue;
-                }
-                if is_do_or_end_keyword(&toks, j, "end") {
-                    delim_depth = delim_depth.saturating_sub(1);
-                    j += 1;
-                    continue;
-                }
-                match &toks[j].item {
-                    Token::Open(_) => {
-                        delim_depth += 1;
-                    }
-                    Token::Close(_) => {
-                        delim_depth = delim_depth.saturating_sub(1);
-                    }
-                    Token::Iden(s) if delim_depth == 0 && (s == "handle" || s == "restart") => {
-                        handle_nest += 1;
-                    }
-                    Token::Iden(s) if delim_depth == 0 && s == "with" => {
-                        if handle_nest == 0 {
-                            let cap_ok = toks
-                                .get(j + 1)
-                                .is_some_and(|t| matches!(&t.item, Token::Iden(n) if n == cap_name));
-                            let block_ok = is_block_opener_tok(&toks, j + 2);
-                            if cap_ok && block_ok {
-                                let ct = &toks[j + 1];
-                                return Some(span_to_text_range(&Span::new(
-                                    stmt_span.source(),
-                                    start + ct.span.start(),
-                                    ct.span.len(),
-                                )));
-                            }
-                            return None;
+                if scan_stack.is_empty() {
+                    match &toks[j].item {
+                        Token::Iden(s) if s == "handle" || s == "restart" => {
+                            handle_nest += 1;
+                            j += 1;
+                            continue;
                         }
-                        handle_nest -= 1;
+                        Token::Iden(s) if s == "with" => {
+                            if handle_nest == 0 {
+                                let cap_ok = toks.get(j + 1).is_some_and(|t| {
+                                    matches!(&t.item, Token::Iden(n) if n == cap_name)
+                                });
+                                let block_ok = is_block_opener_tok(&toks, j + 2);
+                                if cap_ok && block_ok {
+                                    let ct = &toks[j + 1];
+                                    return Some(span_to_text_range(&Span::new(
+                                        stmt_span.source(),
+                                        start + ct.span.start(),
+                                        ct.span.len(),
+                                    )));
+                                }
+                                return None;
+                            }
+                            handle_nest -= 1;
+                            j += 1;
+                            continue;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                step_scan_stack(&mut scan_stack, &toks, j);
                 j += 1;
             }
             None
@@ -1607,10 +1646,10 @@ fn find_pub_alias_export_range(
     exported_name: &str,
 ) -> Option<TextRange> {
     let toks = Lexer::lex(Arc::clone(sib_src)).ok()?.item;
-    let mut delim_depth = 0usize;
+    let mut scan_stack: Vec<TokenScanFrame> = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
-        if delim_depth == 0
+        if scan_stack.is_empty()
             && matches!(&toks[i].item, Token::Op(op, _) if op == "@")
             && toks
                 .get(i + 1)
@@ -1664,17 +1703,7 @@ fn find_pub_alias_export_range(
             i = j;
             continue;
         }
-        if is_do_or_end_keyword(&toks, i, "do") {
-            delim_depth += 1;
-        } else if is_do_or_end_keyword(&toks, i, "end") {
-            delim_depth = delim_depth.saturating_sub(1);
-        } else {
-            match &toks[i].item {
-                Token::Open(_) => delim_depth += 1,
-                Token::Close(_) => delim_depth = delim_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
+        step_scan_stack(&mut scan_stack, &toks, i);
         i += 1;
     }
     None

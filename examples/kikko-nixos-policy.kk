@@ -120,8 +120,8 @@ type Rule-Ast =
 parse-firewall-rule :: String -> Result[Firewall-Rule, Parse-Error]
 parse-firewall-rule = text -> do
     actions = {
-        "action" (ctx -> if ctx.text == "allow" then Ast-Action :fw/allow else Ast-Action :fw/deny)
-        "proto" (ctx -> if ctx.text == "tcp" then Ast-Proto Proto-Tcp else Ast-Proto Proto-Udp)
+        "action" (ctx -> if ctx.text == "allow" do Ast-Action :fw/allow else Ast-Action :fw/deny end)
+        "proto" (ctx -> if ctx.text == "tcp" do Ast-Proto Proto-Tcp else Ast-Proto Proto-Udp end)
         "port" (ctx -> match parse-int ctx.text do
             | Ok n -> Ast-Port n
             | Err _ -> Ast-Port 0
@@ -295,7 +295,7 @@ render-host-nix = h -> do
         |> distinct
     tcp-str = map to-string tcp-ports |> str-join " "
     udp-str = map to-string udp-ports |> str-join " "
-    extra-block = if str-is-empty h.nix-extra then "" else "\n    ${h.nix-extra}"
+    extra-block = if str-is-empty h.nix-extra do "" else "\n    ${h.nix-extra}" end
     "  \"${h.name}\" = { tier = \"${to-string h.tier}\"; cpu = ${rat-to-float h.quota.cpu}; memMiB = ${h.quota.mem-mib}; tcpPorts = [ ${tcp-str} ]; udpPorts = [ ${udp-str} ];${extra-block} };"
 end
 
@@ -318,10 +318,10 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
 
     ; Emit an advisory warning for disabled hosts via `tap`-compatible `warn`.
     (_, collected-warns) = collect-warnings (-> do
-        _ = map (h -> if not h.enabled then do
+        _ = map (h -> if not h.enabled do
             warn :kikko/host-disabled h.name
             ()
-        end else ()) hosts
+        end) hosts
         ()
     end)
 

@@ -104,7 +104,7 @@ fn main() {
     let mut large_mod = String::with_capacity(32_000);
     for i in 0..250 {
         large_mod.push_str(&format!(
-            "fn-{} :: (Int, Int) -> Int\nfn-{} = (a, b) -> if a > b then a + {} else b * 2\nval-{} = fn-{} ({}, {})\n\n",
+            "fn-{} :: (Int, Int) -> Int\nfn-{} = (a, b) -> if a > b do a + {} else b * 2 end\nval-{} = fn-{} ({}, {})\n\n",
             i,
             i,
             i,
@@ -140,7 +140,7 @@ impl Describe for Shape do
     end
 end
 inspect-val :: Int | String -> String
-inspect-val = v -> if is-int v then to-string (v + 1) else v
+inspect-val = v -> if is-int v do to-string (v + 1) else v end
 run-check :: Config -> String can Audit
 run-check = cfg -> do
     Audit (cfg.host ~ ":" ~ to-string cfg.port)
@@ -203,7 +203,7 @@ run-check (Config { host = "127.0.0.1", port = 8443, retries = 3 })
     let fib_bc = host
         .compile_bytecode(Source::source(
             r#"
-fib = n -> if n <= 1 then n else fib (n - 1) + fib (n - 2)
+fib = n -> if n <= 1 do n else fib (n - 1) + fib (n - 2) end
 fib 24
 "#,
         ))
@@ -223,7 +223,7 @@ fib 24
     let tco_bc = host
         .compile_bytecode(Source::source(
             r#"
-sum-to = (n, acc) -> if n <= 0 then acc else sum-to (n - 1, acc + n)
+sum-to = (n, acc) -> if n <= 0 do acc else sum-to (n - 1, acc + n) end
 sum-to (50000, 0)
 "#,
         ))
@@ -244,7 +244,7 @@ sum-to (50000, 0)
     let cow_unique_bc = host
         .compile_bytecode(Source::source(
             r#"
-build = (n, xs) -> if n <= 0 then xs else build (n - 1, xs ++ [n])
+build = (n, xs) -> if n <= 0 do xs else build (n - 1, xs ++ [n]) end
 count (build (5000, []))
 "#,
         ))
@@ -264,7 +264,7 @@ count (build (5000, []))
     let cow_map_bc = host
         .compile_bytecode(Source::source(
             r#"
-fill = (n, m) -> if n <= 0 then m else fill (n - 1, map-assoc n (n * 2) m)
+fill = (n, m) -> if n <= 0 do m else fill (n - 1, map-assoc n (n * 2) m) end
 map-count (fill (2000, map-empty ()))
 "#,
         ))
@@ -317,11 +317,12 @@ count ((build (St { xs = [] }, 2000)).xs)
     let shared_map_bc = host
         .compile_bytecode(Source::source(
             r#"
-fill = (n, m) -> if n <= 0 then m else fill (n - 1, map-assoc n n m)
-patch = (n, base, m) -> if n <= 0 then m else patch (n - 1, base, map-assoc (base + n) n m)
+fill = (n, m) -> if n <= 0 do m else fill (n - 1, map-assoc n n m) end
+patch = (n, base, m) -> if n <= 0 do m else patch (n - 1, base, map-assoc (base + n) n m) end
 run-branches = (b, base-map, acc) ->
-    if b <= 0 then acc
-    else do
+    if b <= 0 do
+        acc
+    else
         branch = patch (200, b * 10000, base-map)
         run-branches (b - 1, base-map, acc + map-count branch)
     end
@@ -348,8 +349,9 @@ run-branches (10, base, 0)
             r#"
 payload = "{\"service\":\"kikko\",\"ports\":[80,443,8080],\"flags\":{\"tls\":true,\"ipv6\":false,\"retries\":3},\"tags\":[\"edge\",\"prod\",\"eu\"]}"
 run-n = (n, acc) ->
-    if n <= 0 then acc
-    else do
+    if n <= 0 do
+        acc
+    else
         out = match std.json.parse payload do
             | Ok doc -> std.json.stringify doc
             | Err _ -> ""
@@ -382,8 +384,9 @@ grammar G do
 end
 line = "host=10.0.0.1,port=8443,env=prod,region=eu-west-1"
 run-n = (n, ok) ->
-    if n <= 0 then ok
-    else do
+    if n <= 0 do
+        ok
+    else
         m = grammar-parse G "top" line
         hit = match m do
             | Some _ -> 1
@@ -607,8 +610,9 @@ scope (s -> do
     q = make-queue s 16
     p = fork s (-> do
         loop-send = n ->
-            if n <= 0 then q.close ()
-            else do
+            if n <= 0 do
+                q.close ()
+            else
                 q.send n
                 loop-send (n - 1)
             end

@@ -568,3 +568,229 @@ impl ResOp {
         })
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ElseChainState {
+    #[default]
+    None,
+    /// Immediately after `else` on the same line (no newline separator yet).
+    AfterElse,
+    /// Inside same-line `else if-let` or `else when-match` before the top-level `=`.
+    BindBeforeEq,
+    /// Scanning `<cond>` of `else if` or `<expr>` after `=` of `else if-let` / `else when-match`.
+    ReadingCond { has_tok: bool, prev_is_op: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InnerDoOwner {
+    /// `handle` or `restart` waiting for its matching `with`.
+    HandleBeforeWith,
+    /// Nested `if-let` or `when-match` waiting for its `=`.
+    BindBeforeEq,
+    /// Construct expecting a single `do ... end` block.
+    ExpectDo,
+}
+
+/// Tracks same-line `else if ... do` / `else if-let ... do` / `else when-match ... do`
+/// headers within a single `Delim::DoEnd` frame so chained `do` openers share
+/// the enclosing `end` identically across the lexer, reader, formatter, REPL
+/// balancer, and LSP scanners.
+#[derive(Debug, Clone, Default)]
+pub struct DoEndElseTracker {
+    state: ElseChainState,
+    inner: Vec<InnerDoOwner>,
+}
+
+impl DoEndElseTracker {
+    #[inline]
+    pub fn on_sep(&mut self) {
+        if self.state == ElseChainState::AfterElse {
+            self.state = ElseChainState::None;
+        }
+    }
+
+    #[inline]
+    pub fn on_nested_group_complete(&mut self) {
+        match self.state {
+            ElseChainState::AfterElse => self.state = ElseChainState::None,
+            ElseChainState::ReadingCond {
+                ref mut has_tok,
+                ref mut prev_is_op,
+            } => {
+                *has_tok = true;
+                *prev_is_op = false;
+            }
+            ElseChainState::None | ElseChainState::BindBeforeEq => {}
+        }
+    }
+
+    /// Handles a `do` opener directly inside this `Delim::DoEnd` frame.
+    ///
+    /// Returns `true` when this `do` belongs to a same-line `else if` /
+    /// `else if-let` / `else when-match` chain (sharing the enclosing `end`),
+    /// or `false` when it opens a normal nested `do ... end` block.
+    pub fn on_do(&mut self) -> bool {
+        if matches!(self.inner.last(), Some(InnerDoOwner::ExpectDo)) {
+            self.inner.pop();
+            return false;
+        }
+        if !self.inner.is_empty() {
+            return false;
+        }
+        match self.state {
+            ElseChainState::ReadingCond {
+                has_tok: true,
+                prev_is_op: false,
+            } => {
+                self.state = ElseChainState::None;
+                true
+            }
+            ElseChainState::AfterElse => {
+                self.state = ElseChainState::None;
+                false
+            }
+            ElseChainState::None
+            | ElseChainState::BindBeforeEq
+            | ElseChainState::ReadingCond { .. } => false,
+        }
+    }
+
+    pub fn on_word(&mut self, word: &str, prev_is_dot: bool, next_is_field_op: bool) {
+        if prev_is_dot || next_is_field_op {
+            self.on_atom();
+            return;
+        }
+
+        if self.state == ElseChainState::AfterElse {
+            match word {
+                "if" => {
+                    self.state = ElseChainState::ReadingCond {
+                        has_tok: false,
+                        prev_is_op: true,
+                    };
+                    self.inner.clear();
+                }
+                "if-let" | "when-match" => {
+                    self.state = ElseChainState::BindBeforeEq;
+                    self.inner.clear();
+                }
+                "else" => {
+                    self.state = ElseChainState::AfterElse;
+                }
+                _ => {
+                    self.state = ElseChainState::None;
+                }
+            }
+            return;
+        }
+
+        if self.state == ElseChainState::None {
+            if word == "else" {
+                self.state = ElseChainState::AfterElse;
+            }
+            return;
+        }
+
+        if word == "else" && self.inner.is_empty() {
+            self.state = ElseChainState::AfterElse;
+            return;
+        }
+
+        let in_bind_before_eq = matches!(self.inner.last(), Some(InnerDoOwner::BindBeforeEq))
+            || (self.inner.is_empty() && self.state == ElseChainState::BindBeforeEq);
+
+        let mut sets_prev_op = false;
+        match word {
+            "handle" | "restart" => {
+                self.inner.push(InnerDoOwner::HandleBeforeWith);
+                sets_prev_op = true;
+            }
+            "with" => {
+                if matches!(self.inner.last(), Some(InnerDoOwner::HandleBeforeWith)) {
+                    *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo;
+                }
+                sets_prev_op = true;
+            }
+            "if-let" | "when-match" => {
+                self.inner.push(InnerDoOwner::BindBeforeEq);
+                sets_prev_op = true;
+            }
+            "if" => {
+                if !in_bind_before_eq {
+                    self.inner.push(InnerDoOwner::ExpectDo);
+                }
+                sets_prev_op = true;
+            }
+            "match" | "handler" | "mod" | "grammar" | "actions" | "when-pipe" | "some-pipe"
+            | "on-restart" | "on-raise" | "on-warn" | "on-effect" => {
+                self.inner.push(InnerDoOwner::ExpectDo);
+                sets_prev_op = true;
+            }
+            "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where" => {
+                sets_prev_op = true;
+            }
+            _ => {}
+        }
+
+        if let ElseChainState::ReadingCond {
+            ref mut has_tok,
+            ref mut prev_is_op,
+        } = self.state
+        {
+            *has_tok = true;
+            *prev_is_op = sets_prev_op;
+        }
+    }
+
+    pub fn on_op(&mut self, op: &str) {
+        if self.state == ElseChainState::AfterElse {
+            self.state = ElseChainState::None;
+            return;
+        }
+        if self.state == ElseChainState::None {
+            return;
+        }
+        if op == "=" {
+            if matches!(self.inner.last(), Some(InnerDoOwner::BindBeforeEq)) {
+                *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo;
+            } else if self.inner.is_empty() && self.state == ElseChainState::BindBeforeEq {
+                self.state = ElseChainState::ReadingCond {
+                    has_tok: false,
+                    prev_is_op: true,
+                };
+                return;
+            }
+        }
+        if let ElseChainState::ReadingCond {
+            ref mut prev_is_op, ..
+        } = self.state
+        {
+            *prev_is_op = true;
+        }
+    }
+
+    #[inline]
+    pub fn on_atom(&mut self) {
+        match self.state {
+            ElseChainState::AfterElse => self.state = ElseChainState::None,
+            ElseChainState::ReadingCond {
+                ref mut has_tok,
+                ref mut prev_is_op,
+            } => {
+                *has_tok = true;
+                *prev_is_op = false;
+            }
+            ElseChainState::None | ElseChainState::BindBeforeEq => {}
+        }
+    }
+
+    pub fn on_token(&mut self, tok: &Token, prev_is_dot: bool, next_is_field_op: bool) {
+        match tok {
+            Token::Sep => self.on_sep(),
+            Token::Iden(s) => self.on_word(s, prev_is_dot, next_is_field_op),
+            Token::Op(op, _) => self.on_op(op),
+            Token::Label(_) | Token::Lit(_) => self.on_atom(),
+            Token::Open(_) | Token::Close(_) | Token::Discard => {}
+        }
+    }
+}

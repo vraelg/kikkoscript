@@ -27,7 +27,7 @@ Unions are flattened, deduplicated, and canonically sorted (`A | B == B | A`,
   closed-effect subtyping so narrower callbacks can safely enter wider effectful
   containers without polluting their own inferred row.
 - **Zero implicit widening**: Without an explicit union annotation, branch
-  mismatches (`if flag then 443 else "8080"`) always fail in synthesis mode
+  mismatches (`if flag do 443 else "8080" end`) always fail in synthesis mode
   at the definition site.
 - **Static Single- and Multi-Parameter Traits (`trait` / `impl`)**: Traits (`trait To-String[a] = do ... end`, `trait Accepts[pat, val] can e = do ... end`)
   and constrained implementations (`impl To-String for List[a] where To-String[a] do ... end`)
@@ -61,7 +61,7 @@ and checks `S <: T`):
 |---|---|
 | `x :: T = e`, `(a, b) :: T = e`, `e :: T`, standalone `x :: T` above `x = e` | Enters checking mode `e <= T` |
 | `do s1; ...; sn end` | Synthesizes `s1 .. s(n-1)`, checks `sn <= T` |
-| `if c then t else f` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` |
+| `if c do t [else f] end` | Synthesizes `c => Bool`, applies occurrence narrowing, checks `t <= T` and `f <= T` (or `Unit <= T` when `else` is omitted) |
 | `match s do arms end` | Synthesizes `s`; checks every arm body `<= T` |
 | `handle b with [k] do arms end` / `restart b with do arms end` (and `on-*` phasers) | Checks `b <= T` and every arm body `<= T` (with optional `k.resume` / `k.decline` / `k.restart` returning `T`, plus `if` guard checks `<= Bool`) |
 | `p -> b <= A -> R can Ef` | Binds `p :: A`, checks `b <= R can Ef` |
@@ -108,7 +108,7 @@ type Val = Bool | Int | String | Keyword
 ; Bidirectional checking across handle, list `++`, bare `{ :k v }` / `#:ns{...}` maps, and `record-to-map`
 effect Flag
 chosen :: Val = handle do
-    if Flag () then 42 else "from-body"
+    if Flag () do 42 else "from-body" end
 end with do
     | Flag () -> "from-handler"
 end
@@ -130,7 +130,7 @@ describe-val = (v :: Val) -> match v do
 end
 
 pair-sum = (p :: (Int, Int) | (Int, String)) -> match p do
-    | (a, b) -> if is-int b then a + b else a + str-len b
+    | (a, b) -> if is-int b do a + b else a + str-len b end
 end
 
 assert-eq (describe-val chosen) "from-handler"
@@ -163,7 +163,7 @@ fixed-zip = handle do
     bad
 end with k do
     | raise :std/contract-failed (Contract-Fail { contract, .. }) ->
-        k.restart :use-value (if contract == "Zip" then "00000" else "99999")
+        k.restart :use-value (if contract == "Zip" do "00000" else "99999" end)
 end
 assert-eq (ok-zip, fixed-zip) ("94107", "00000")
 ```

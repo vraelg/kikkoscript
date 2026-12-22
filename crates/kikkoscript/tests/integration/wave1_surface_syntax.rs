@@ -520,7 +520,7 @@ println (vault.make "pw")
         .eval_str(
             r#"
 type Tree = | Leaf String | Node (Tree, Tree)
-grow = (n, t) -> if n <= 0 then t else grow (n - 1, Node (t, t))
+grow = (n, t) -> if n <= 0 do t else grow (n - 1, Node (t, t)) end
 boom = grow (30, Leaf "xxxxxxxx")
 inspect boom
 "#,
@@ -876,7 +876,7 @@ test-hygiene = () -> do
     p1 = (cmd ["echo", "a"] |> extract, 1)
     p2 = (2, cmd ["echo", "b"] |> extract)
     xs = [cmd ["echo", "x"] |> extract, cmd ["echo", "y"] |> extract]
-    c = if cmd ["echo", "z"] == Ok (Proc-Output { stdout = bytes-from-str "echo|z@NONE#0", stderr = bytes-from-str "", exit-code = 0 }) then 1 else 0
+    c = if cmd ["echo", "z"] == Ok (Proc-Output { stdout = bytes-from-str "echo|z@NONE#0", stderr = bytes-from-str "", exit-code = 0 }) do 1 else 0 end
     param-fn = (a, cmd) -> a + cmd
     param-fn2 = (cmd, b) -> cmd + b
     _ = (map, to-string, bytes-empty)
@@ -1051,7 +1051,7 @@ end
             .eval_str(
                 r#"
 big = str-repeat 1024 "a"
-go = (n, s) -> if n <= 0 then str-len s else go (n - 1, s ~ "")
+go = (n, s) -> if n <= 0 do str-len s else go (n - 1, s ~ "") end
 (go (200, big), str-len big)
 "#,
             )

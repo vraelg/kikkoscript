@@ -24,19 +24,19 @@ std = mod do
 
         ;;; Polymorphic numeric comparator across `Int`, `Float`, and `Rat` with
         ;;; total ordering (`NaN == NaN`, `NaN > +Inf`, `-0.0 == 0.0`).
-        compare-num = a b -> if a < b then -1 else if a > b then 1 else 0
+        compare-num = a b -> if a < b do -1 else if a > b do 1 else 0 end
 
         ;;; Total ordering comparator on `Int` values (`-1`, `0`, or `1`).
         compare-int :: Int -> Int -> Int
-        compare-int = a b -> if a < b then -1 else if a > b then 1 else 0
+        compare-int = a b -> if a < b do -1 else if a > b do 1 else 0 end
 
         ;;; Total ordering comparator on `Float` (`NaN == NaN`, `NaN > +Inf`, `-0.0 == 0.0`).
         compare-float :: Float -> Float -> Int
-        compare-float = a b -> if a < b then -1 else if a > b then 1 else 0
+        compare-float = a b -> if a < b do -1 else if a > b do 1 else 0 end
 
         ;;; Total ordering comparator on exact `Rat` rationals.
         compare-rat :: Rat -> Rat -> Int
-        compare-rat = a b -> if a < b then -1 else if a > b then 1 else 0
+        compare-rat = a b -> if a < b do -1 else if a > b do 1 else 0 end
 
         ;;; Total ordering comparator on `Bool` (`false < true`).
         compare-bool :: Bool -> Bool -> Int
@@ -71,7 +71,7 @@ std = mod do
         ;;; `compare-by .host compare-str |> then-ord (compare-by .port compare-int)`.
         then-ord = secondary primary -> a b -> do
             r = primary a b
-            if r == 0 then secondary a b else r
+            if r == 0 do secondary a b else r end
         end
 
         ;;; Stable O(N log N) merge sort parameterized by a 3-way comparator.
@@ -103,17 +103,17 @@ std = mod do
 
             eq = a b -> spec.compare a b == 0
 
-            min = a b -> if spec.compare a b <= 0 then a else b
+            min = a b -> if spec.compare a b <= 0 do a else b end
 
-            max = a b -> if spec.compare a b >= 0 then a else b
+            max = a b -> if spec.compare a b >= 0 do a else b end
 
-            clamp = lo hi x ->
-                if spec.compare x lo < 0 then
+            clamp = lo hi x -> if spec.compare x lo < 0 do
                 lo
-            else if spec.compare x hi > 0 then
+            else if spec.compare x hi > 0 do
                 hi
             else
                 x
+            end
 
             sort = coll -> list-sort-by (a b -> spec.compare a b <= 0) coll
 
@@ -122,10 +122,11 @@ std = mod do
                 | [first-item, ..rest-items] -> do
                     go = (prev, remaining) -> match remaining do
                         | [] -> true
-                        | [next-item, ..tail] -> if spec.compare prev next-item <= 0 then
+                        | [next-item, ..tail] -> if spec.compare prev next-item <= 0 do
                             go (next-item, tail)
                         else
                             false
+                        end
                     end
                     go (first-item, rest-items)
                 end
@@ -134,14 +135,14 @@ std = mod do
             min-in = coll -> match coll do
                 | [] -> None
                 | [first-item, ..rest-items] -> Some (reduce (
-                    best item -> if spec.compare item best < 0 then item else best
+                    best item -> if spec.compare item best < 0 do item else best end
                 ) first-item rest-items)
             end
 
             max-in = coll -> match coll do
                 | [] -> None
                 | [first-item, ..rest-items] -> Some (reduce (
-                    best item -> if spec.compare item best > 0 then item else best
+                    best item -> if spec.compare item best > 0 do item else best end
                 ) first-item rest-items)
             end
         end

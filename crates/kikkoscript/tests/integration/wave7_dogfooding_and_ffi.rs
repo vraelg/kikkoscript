@@ -739,7 +739,7 @@ end
 effect Ask
 pure-inc-m :: Int -> Int can ()
 pure-inc-m = x -> x + 1
-choose-if = flag -> if flag then map pure-inc-m else map (x -> x + Ask ())
+choose-if = flag -> if flag do map pure-inc-m else map (x -> x + Ask ()) end
 choose-match = flag -> match flag do
     | true -> map pure-inc-m
     | false -> map (x -> x + Ask ())
@@ -773,7 +773,7 @@ r2-no-pollute :: () -> ((Int, Int, Int), (Int, Int)) can ()
 r2-no-pollute = -> handle do
     g-local = x -> x + Ping-Val ()
     _ = handle do
-        chosen = if true then ask-closed else g-local
+        chosen = if true do ask-closed else g-local end
         chosen 10
     end with k do
         | Ask () -> k.resume 5
@@ -782,7 +782,7 @@ r2-no-pollute = -> handle do
     r-param = ((g -> do
         _ = g 0
         _ = handle do
-            chosen = if true then ask-closed else g
+            chosen = if true do ask-closed else g end
             chosen 10
         end with k do
             | Ask () -> k.resume 5
@@ -791,7 +791,7 @@ r2-no-pollute = -> handle do
     end) (x -> x + Ping-Val ()))
     r-param-direct = ((g -> do
         _ = handle do
-            chosen = if true then ask-closed else g
+            chosen = if true do ask-closed else g end
             chosen 10
         end with k do
             | Ask () -> k.resume 5
@@ -832,7 +832,7 @@ end
 ; 8. Audit R2-MEDIUM-3: union-narrowed `if`, union `match`, and `restart` arms
 ;    all join closed-pure and effectful HOFs covariantly.
 choose-u-if = (mode :: :pure | :ask) ->
-    if mode == :pure then map pure-inc-m else map (x -> x + Ask ())
+    if mode == :pure do map pure-inc-m else map (x -> x + Ask ()) end
 choose-u-match = (mode :: :pure | :ask) -> match mode do
     | :pure -> map pure-inc-m
     | :ask -> map (x -> x + Ask ())
@@ -897,7 +897,7 @@ m := map (x -> x + Ask ())
     // (c) Zero implicit union widening on distinct base types in `if`.
     assert!(
         Host::sandbox(500_000)
-            .check_str("f = b -> if b then 1 else \"a\"")
+            .check_str("f = b -> if b do 1 else \"a\" end")
             .is_err(),
         "if must never implicitly widen Int and String into a union"
     );

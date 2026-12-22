@@ -12,7 +12,7 @@ fn src(code: &str) -> std::sync::Arc<Source> {
 #[test]
 fn hybrid_b_catches_accidental_branch_mismatch_at_definition_site() {
     let buggy = r#"
-default-port = custom -> if custom then 443 else "8080"
+default-port = custom -> if custom do 443 else "8080" end
 default-port
 "#;
     let err = typecheck_with_prelude(src(buggy))
@@ -71,7 +71,7 @@ end
 
     let mut session = Session::with_prelude().expect("prelude session");
     session
-        .eval_str("pick :: (Bool -> Int | String) = f -> if f then 42 else \"ok\"")
+        .eval_str("pick :: (Bool -> Int | String) = f -> if f do 42 else \"ok\" end")
         .expect("session eval");
     let inferred = session
         .type_of("pick")
@@ -82,7 +82,7 @@ end
 #[test]
 fn hybrid_b_soundness_rejects_unnarrowed_operations_and_incomplete_matches() {
     let bad_arith = r#"
-pick :: (Bool -> Int | String) = flag -> if flag then 42 else "oops"
+pick :: (Bool -> Int | String) = flag -> if flag do 42 else "oops" end
 pick true + 1
 "#;
     assert!(
@@ -171,12 +171,12 @@ handle-rec = (x :: Rec-A | Rec-B) -> match x do
 end
 
 handle-tup = (x :: (Int, Int) | (Int, String)) -> match x do
-    | (a, b) -> if is-int b then a + b else a + str-len b
+    | (a, b) -> if is-int b do a + b else a + str-len b end
 end
 
 handle-list = (x :: List[Int] | List[String]) -> match x do
     | [] -> 0
-    | [h, .._] -> if is-int h then h else str-len h
+    | [h, .._] -> if is-int h do h else str-len h end
 end
 
 (
@@ -309,7 +309,7 @@ end
 
 h = (p :: (Int | (), Int)) -> match p do
     | ((), b) -> b
-    | (n, b)  -> if is-int n then n + b else b
+    | (n, b)  -> if is-int n do n + b else b end
 end
 
 (g (Just true), g (Just ()), g Nothing, g "kikko", h ((), 7), h (35, 7))
@@ -362,7 +362,7 @@ match g do | Sink h -> h "boom" end
 
     let sound_sink = r#"
 type Sink[a] = | Sink (a -> Int)
-f :: Sink[Int | String] = Sink (x -> if is-int x then x + 1 else str-len x)
+f :: Sink[Int | String] = Sink (x -> if is-int x do x + 1 else str-len x end)
 g :: Sink[Int] = f
 match g do | Sink h -> h 41 end
 "#;
@@ -389,7 +389,7 @@ bad
 type Box[a] = | Box a
 b :: Box[Int] = Box 42
 w :: Box[Int | String] = b
-match w do | Box v -> if is-int v then v else str-len v end
+match w do | Box v -> if is-int v do v else str-len v end end
 "#;
     assert_eq!(
         typecheck_with_prelude(src(sound_box))

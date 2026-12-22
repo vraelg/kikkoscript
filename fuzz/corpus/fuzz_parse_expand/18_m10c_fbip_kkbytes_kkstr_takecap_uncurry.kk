@@ -3,10 +3,11 @@ use std.path.{ normalize }
 record Acc-State = { xs :: List[Int], count :: Int, tag :: Int }
 record Pt-Pair = { x :: Int, y :: Int }
 
-step-rec = (n, st) -> if n == 0 then
+step-rec = (n, st) -> if n == 0 do
     st
 else
     step-rec (n - 1, Acc-State { ..st, xs = st.xs ++ [n], count = st.count + 1 })
+end
 
 st-final = step-rec (25, Acc-State { xs = [], count = 0, tag = 7 })
 
@@ -16,9 +17,9 @@ mut cap-map = {}
 mut cap-set = #{}
 mut cap-rec = Acc-State { xs = [], count = 0, tag = 1 }
 
-push-cap = k -> if k == 0 then
+push-cap = k -> if k == 0 do
     ()
-else do
+else
     cap-xs := [..cap-xs, k]
     cap-buf := cap-buf ~ "ab"
     cap-map := map-assoc k k cap-map
@@ -30,8 +31,8 @@ end
 snap-xs = cap-xs
 push-cap 20
 
-go-pair = (a, b) n -> if n == 0 then a + b else go-pair (a + 1, b + 2) (n - 1)
-go-pt = Pt-Pair { x, y } n -> if n == 0 then x + y else go-pt (Pt-Pair { x = x + 1, y = y + 2 }) (n - 1)
+go-pair = (a, b) n -> if n == 0 do a + b else go-pair (a + 1, b + 2) (n - 1) end
+go-pt = Pt-Pair { x, y } n -> if n == 0 do x + y else go-pt (Pt-Pair { x = x + 1, y = y + 2 }) (n - 1) end
 
 big-bytes = bytes-from-str (str-repeat 512 "0123456789abcdef")
 tiny-slice = bytes-slice 16 32 big-bytes

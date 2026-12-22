@@ -75,24 +75,27 @@ end
 
 upsert-host = incoming hosts -> do
     exists = any (h -> h.name == incoming.name) hosts
-    if exists then
-        map (h -> if h.name == incoming.name then incoming else h) hosts
+    if exists do
+        map (h -> if h.name == incoming.name do incoming else h end) hosts
     else
         [..hosts, incoming]
+    end
 end
 
-drain-available = (queue, hosts, limit, acc-count) -> if limit <= 0 then
+drain-available = (queue, hosts, limit, acc-count) -> if limit <= 0 do
     (hosts, acc-count)
-else match try-recv queue do
-    | Some ev -> drain-available (queue, upsert-host ev hosts, limit - 1, acc-count + 1)
-    | None -> (hosts, acc-count)
+else
+    match try-recv queue do
+        | Some ev -> drain-available (queue, upsert-host ev hosts, limit - 1, acc-count + 1)
+        | None -> (hosts, acc-count)
+    end
 end
 
 render-dashboard = model -> do
     w = max 48 model.cols
     shown = visible-hosts model
     shown-len = count shown
-    sel = if shown-len == 0 then 0 else clamp 0 (shown-len - 1) model.selected
+    sel = if shown-len == 0 do 0 else clamp 0 (shown-len - 1) model.selected end
 
     ; Single-pass `std.stream` + `trait Arith` summary over all fleet hosts.
     (total-cpu, (total-mem, healthy-n)) = collect (
@@ -103,20 +106,21 @@ render-dashboard = model -> do
     header = render-status-bar model.no-color w "Kikko Fleet Monitor" "filter:${filter-label model.filter-mode}  ticks:${model.ticks}  events:${model.ingested}"
     health-bar = "Health " ~ render-progress 12 healthy-n (max 1 total-n) ~ " (${healthy-n}/${total-n})  CPU:${total-cpu}  MEM:${total-mem}MiB"
 
-    list-items = if shown-len == 0 then
+    list-items = if shown-len == 0 do
         ["(no hosts match filter)"]
     else
         map (h -> do
-            badge = if h.healthy then "[OK]" else "[DEGRADED]"
+            badge = if h.healthy do "[OK]" else "[DEGRADED]" end
             "${badge} ${h.name} (${h.region}) ${h.latency-ms}ms"
         end) shown
+    end
     list-lines = render-list model.no-color sel (w - 4) list-items
     list-box = draw-box w "Fleet Hosts" list-lines
 
     table-rows = map (h -> [
         h.name,
         h.region,
-        if h.healthy then "up" else "degraded",
+        if h.healthy do "up" else "degraded" end,
         to-string h.cpu-load,
         "${h.mem-mib}MiB",
     ]) shown

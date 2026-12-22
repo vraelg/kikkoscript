@@ -460,7 +460,7 @@ impl Parser {
             || ResIden::try_new(name).is_some()
             || matches!(
                 name.as_str(),
-                "then" | "else" | "and" | "or" | "with" | "do" | "end" | "as"
+                "else" | "and" | "or" | "with" | "do" | "end" | "as"
             )
         {
             return None;
@@ -507,8 +507,7 @@ impl Parser {
             || ResIden::try_new(name).is_some()
             || matches!(
                 name.as_str(),
-                "then"
-                    | "else"
+                "else"
                     | "and"
                     | "or"
                     | "with"
@@ -556,7 +555,7 @@ impl Parser {
                 {
                     return None
                 }
-                TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "then" | "else") => {
+                TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "else") => {
                     return None
                 }
                 _ => {}
@@ -1155,7 +1154,7 @@ impl Parser {
                 &entry[0].item,
                 TokenTree::Iden(s)
                     if s != "_"
-                        && !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with")
+                        && !matches!(s.as_str(), "else" | "and" | "or" | "with")
                         && ResIden::try_new(s).is_none()
             );
         is_eq || is_pun
@@ -1713,11 +1712,8 @@ impl Parser {
     #[cold]
     #[inline(never)]
     fn prefix_keyword_error(iden: &str, span: &Span) -> Syntax {
-        if iden == "then" || iden == "else" {
-            Syntax::error(
-                &format!("Unexpected `{}` without a matching `if`", iden),
-                span,
-            )
+        if iden == "else" {
+            Syntax::error("Unexpected `else` without a matching `if`", span)
         } else {
             Syntax::error(
                 &format!(
@@ -1866,8 +1862,7 @@ impl Parser {
                 ),
                 &cur.trees[cur.idx].span,
             ))
-        } else if iden == "then"
-            || iden == "else"
+        } else if iden == "else"
             || (!self.in_type_expr && matches!(iden, "and" | "or" | "as"))
         {
             Err(Self::prefix_keyword_error(iden, &cur.trees[cur.idx].span))
@@ -2194,8 +2189,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let mut spine_depth = 0usize;
         while cur.idx < cur.trees.len() {
-            if matches!(&cur.trees[cur.idx].item, TokenTree::Iden(kw) if kw == "then" || kw == "else")
-            {
+            if matches!(&cur.trees[cur.idx].item, TokenTree::Iden(kw) if kw == "else") {
                 break;
             }
             if self.prec(&cur.trees[cur.idx], cur.trees.get(cur.idx + 1))? < prec {
@@ -3062,36 +3056,6 @@ impl Parser {
                     let rhs = self.expr(cur, Prec::Or)?;
                     let combined = Span::combine(&pat.span, &rhs.span);
                     return Ok(Spanned::new(AST::Base(Base::mut_assign(pat, rhs)), combined));
-                }
-            }
-        }
-        Ok(lhs)
-    }
-
-    /// Parses an expression inside an `if`/`else` branch or lambda body,
-    /// allowing direct mutation (`x := expr`) while stopping before `,` and `else`.
-    pub(super) fn expr_in_branch_or_lambda(
-        &mut self,
-        cur: &mut Cursor<'_>,
-    ) -> Result<Spanned<AST>, Syntax> {
-        let lhs = self.expr(cur, Prec::Or)?;
-        if cur.idx < cur.trees.len() {
-            if let TokenTree::Op(op, spacing) = &cur.trees[cur.idx].item {
-                if op == ":=" {
-                    if !spacing.is_symmetric() {
-                        return Err(Syntax::error(
-                            "Asymmetric whitespace around binary operator `:=`: put spaces on both sides (`a := b`) or neither side (`a:=b`)",
-                            &cur.trees[cur.idx].span,
-                        ));
-                    }
-                    let pat = self.ast_to_pattern(lhs)?;
-                    cur.idx += 1;
-                    let rhs = self.expr_in_branch_or_lambda(cur)?;
-                    let combined = Span::combine(&pat.span, &rhs.span);
-                    return Ok(Spanned::new(
-                        AST::Base(Base::mut_assign(pat, rhs)),
-                        combined,
-                    ));
                 }
             }
         }

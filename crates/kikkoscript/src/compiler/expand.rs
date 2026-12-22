@@ -646,7 +646,7 @@ impl Expander {
             return Ok(None);
         };
         let is_binding_lhs = is_lambda_or_eq_lhs(&name, tokens, head_len);
-        let end_idx = find_macro_arg_end(&name, tokens, head_len, false, false);
+        let end_idx = find_macro_arg_end(&name, tokens, head_len, false, true);
         let has_args = end_idx > head_len;
         if is_binding_lhs || !(has_args || macro_fn.accepts_zero_args) {
             return Ok(None);
@@ -769,6 +769,19 @@ impl Expander {
     }
 
     #[inline(never)]
+    fn reset_branch_local_scopes(&mut self) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.clear();
+        }
+        if let Some(s) = self.shadowed_scopes.last_mut() {
+            s.clear();
+        }
+        if let Some(s) = self.module_scopes.last_mut() {
+            s.clear();
+        }
+    }
+
+    #[inline(never)]
     fn expand_block(
         &mut self,
         lines: Vec<Spanned<TokenTrees>>,
@@ -794,7 +807,58 @@ impl Expander {
                 continue;
             }
 
-            self.expand_block_ordinary_line(tokens, line_span, depth, &mut out_lines, &mut pub_state)?;
+            // Find the first top-level `else` on this line (ignoring `.else` field access)
+            // so `then` and `else` branches of `if cond do ... else ... end` isolate local
+            // macro definitions, variable shadows, and module aliases cleanly.
+            let top_else_idx = tokens.iter().enumerate().position(|(idx, tok)| {
+                let prev_is_dot = idx > 0
+                    && matches!(&tokens[idx - 1].item, TokenTree::Op(op, _) if op == ".");
+                !prev_is_dot && matches!(&tok.item, TokenTree::Iden(s) if s == "else")
+            });
+
+            match top_else_idx {
+                Some(0) => {
+                    self.reset_branch_local_scopes();
+                    self.expand_block_ordinary_line(
+                        tokens,
+                        line_span,
+                        depth,
+                        &mut out_lines,
+                        &mut pub_state,
+                    )?;
+                }
+                Some(else_idx) => {
+                    let mut left = tokens;
+                    let right = left.split_off(else_idx);
+                    let left_span = Spanned::build(&left).unwrap_or_else(|| line_span.clone());
+                    let right_span = Spanned::build(&right).unwrap_or_else(|| line_span.clone());
+                    let mut left_lines = Vec::with_capacity(1);
+                    self.expand_block_ordinary_line(
+                        left,
+                        left_span,
+                        depth,
+                        &mut left_lines,
+                        &mut pub_state,
+                    )?;
+                    self.reset_branch_local_scopes();
+                    let right_expanded = self.expand_inline_macros(right, &right_span, depth)?;
+                    let mut combined = Vec::new();
+                    for l in left_lines {
+                        combined.extend(l.item);
+                    }
+                    combined.extend(right_expanded);
+                    out_lines.push(Spanned::new(combined, line_span));
+                }
+                None => {
+                    self.expand_block_ordinary_line(
+                        tokens,
+                        line_span,
+                        depth,
+                        &mut out_lines,
+                        &mut pub_state,
+                    )?;
+                }
+            }
         }
 
         Ok((out_lines, block_span, pub_state))
@@ -970,7 +1034,7 @@ impl Expander {
         for i in 0..tokens.len() - 1 {
             let is_trigger = match &tokens[i].item {
                 TokenTree::Iden(s) => {
-                    matches!(s.as_str(), "if" | "match" | "then" | "else" | "defer" | "and" | "or")
+                    matches!(s.as_str(), "if" | "match" | "else" | "defer" | "and" | "or")
                 }
                 TokenTree::Op(op, _) => {
                     matches!(
@@ -1370,9 +1434,9 @@ impl Expander {
 
     /// Lowers `quote do ... end` / `quote { ... }` templates and expands
     /// unambiguous inline macros within a token sequence:
-    /// - `if <macro> <args...> then ...` and match guards `| pat if <macro> <args...> -> ...`
+    /// - `if <macro> <args...> do ... end` and match guards `| pat if <macro> <args...> -> ...`
     /// - `match <macro> <args...> do ... end`
-    /// - `then <macro> <args...>` and `else <macro> <args...>`
+    /// - `else <macro> <args...>`
     /// - `defer <macro> <args...>`
     /// - RHS of `=`, `:=`, `::`, `->`, `|>`, `|?>`, and `,`
     ///   (e.g., `res = unless false do 42 end`, `5 |> adder 10`, `(1, cmd ["echo", "hi"])`)
@@ -1498,7 +1562,6 @@ impl Expander {
         &mut self,
         lowered: &TokenTrees,
         i: usize,
-        is_then: bool,
         line_span: &Span,
         depth: usize,
         out: &mut TokenTrees,
@@ -1507,7 +1570,7 @@ impl Expander {
             return Ok(None);
         };
         let arg_start = i + 1 + head_len;
-        let end_idx = find_macro_arg_end(&name, lowered, arg_start, true, is_then);
+        let end_idx = find_macro_arg_end(&name, lowered, arg_start, true, true);
         let has_args = end_idx > arg_start;
         if is_lambda_or_eq_lhs(&name, &lowered[i + 1..], head_len)
             || !(has_args || macro_fn.accepts_zero_args)
@@ -1581,7 +1644,7 @@ impl Expander {
                             && matches!(op.as_str(), "|>" | "|?>"))
             );
         let arg_start = i + 1 + head_len;
-        let end_idx = find_macro_arg_end(&name, lowered, arg_start, true, false);
+        let end_idx = find_macro_arg_end(&name, lowered, arg_start, true, true);
         let has_args = end_idx > arg_start;
         let zero_arg_ok = !is_comma_trigger && macro_fn.accepts_zero_args;
         if is_non_call_rhs || !(has_args || zero_arg_ok) {
@@ -1668,10 +1731,10 @@ impl Expander {
                 in_type_ann = false;
                 expr_start = i + 1;
             } else if matches!(&lowered[i].item, TokenTree::Op(op, _) if matches!(op.as_str(), "=" | ":=" | "|>" | "|?>"))
-                || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "then" | "else" | "if" | "match"))
+                || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "else" | "if" | "match"))
             {
                 if matches!(&lowered[i].item, TokenTree::Op(op, _) if op == "=")
-                    || matches!(&lowered[i].item, TokenTree::Iden(kw) if matches!(kw.as_str(), "then" | "else"))
+                    || matches!(&lowered[i].item, TokenTree::Iden(kw) if kw == "else")
                 {
                     in_type_ann = false;
                 }
@@ -1698,13 +1761,12 @@ impl Expander {
                 }
             }
 
-            if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "then" || s == "else")
+            if matches!(&lowered[i].item, TokenTree::Iden(s) if s == "else")
                 && i + 1 < lowered.len()
             {
-                let is_then = matches!(&lowered[i].item, TokenTree::Iden(s) if s == "then");
-                if let Some(next_i) = self.try_expand_inline_branch_macro(
-                    &lowered, i, is_then, line_span, depth, &mut out,
-                )? {
+                if let Some(next_i) =
+                    self.try_expand_inline_branch_macro(&lowered, i, line_span, depth, &mut out)?
+                {
                     i = next_i;
                     continue;
                 }
@@ -2709,7 +2771,7 @@ fn raw_span_union(nodes: &[RawTree], fallback: &Span) -> Span {
 fn is_non_renameable(name: &str) -> bool {
     matches!(
         name,
-        "_" | "then" | "else" | "and" | "or" | "with" | "do" | "end" | "as"
+        "_" | "else" | "and" | "or" | "with" | "do" | "end" | "as"
     ) || ResIden::try_new(name).is_some()
 }
 
@@ -3195,7 +3257,7 @@ fn is_lambda_or_eq_lhs(name: &str, tokens: &[Spanned<TokenTree>], head_len: usiz
         match &tok.item {
             TokenTree::Op(op, _) if op == "->" || op == "=" => return saw_param,
             TokenTree::Iden(kw)
-                if matches!(kw.as_str(), "then" | "else" | "and" | "or" | "match" | "do") =>
+                if matches!(kw.as_str(), "else" | "and" | "or" | "match" | "do") =>
             {
                 return false;
             }
@@ -4029,7 +4091,7 @@ fn validate_quote_brace(lines: &[&Spanned<TokenTrees>], span: &Span) -> Result<(
                                         | "~~"
                                 ))
                     }
-                    TokenTree::Iden(kw) => matches!(kw.as_str(), "and" | "or" | "then" | "else"),
+                    TokenTree::Iden(kw) => matches!(kw.as_str(), "and" | "or" | "else"),
                     _ => false,
                 });
                 if has_stmt_or_expr_op {
@@ -4345,72 +4407,120 @@ fn macro_syntax_kind(name: &str) -> MacroSyntaxKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CondFrame {
-    IfHead,
-    LetHead,
-    AfterThen,
-    BlockOwner,
+enum MacroInnerOwner {
+    HandleBeforeWith,
+    BindBeforeEq,
+    ExpectDo { min_expr_start: Option<usize> },
 }
 
-fn step_cond_stack(
-    stack: &mut Vec<CondFrame>,
+fn is_block_prefix_tok(tok: &TokenTree) -> bool {
+    matches!(tok, TokenTree::Op(_, _))
+        || matches!(
+            tok,
+            TokenTree::Iden(s)
+                if matches!(
+                    s.as_str(),
+                    "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where"
+                )
+        )
+}
+
+fn find_block_terminated_end(
     tokens: &[Spanned<TokenTree>],
     arg_start: usize,
-    k: usize,
-) {
-    match &tokens[k].item {
-        TokenTree::Iden(s) if s == "if" => stack.push(CondFrame::IfHead),
-        TokenTree::Iden(s) if s == "if-let" || s == "when-match" => stack.push(CondFrame::LetHead),
-        TokenTree::Iden(s)
-            if matches!(
-                s.as_str(),
-                "match" | "handle" | "mod" | "when-pipe" | "some-pipe"
-            ) =>
-        {
-            stack.push(CondFrame::BlockOwner);
-        }
-        TokenTree::Iden(s) if s == "then" => {
-            if matches!(stack.last(), Some(CondFrame::AfterThen)) {
-                stack.pop();
+    starts_before_eq: bool,
+    stop_at_comma: bool,
+    stop_at_else: bool,
+) -> Option<usize> {
+    let mut waiting_eq = starts_before_eq;
+    let mut expr_start = arg_start;
+    let mut inner: Vec<MacroInnerOwner> = Vec::new();
+
+    for (k, tok) in tokens.iter().enumerate().skip(arg_start) {
+        let prev_is_dot =
+            k > arg_start && matches!(&tokens[k - 1].item, TokenTree::Op(op, _) if op == ".");
+
+        if inner.is_empty() {
+            if stop_at_comma && matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
+                return Some(k);
             }
-            if let Some(top @ (CondFrame::IfHead | CondFrame::LetHead)) = stack.last_mut() {
-                *top = CondFrame::AfterThen;
-            }
-        }
-        TokenTree::Iden(s) if s == "else" => {
-            if matches!(stack.last(), Some(CondFrame::AfterThen)) {
-                stack.pop();
+            if stop_at_else
+                && !prev_is_dot
+                && matches!(&tok.item, TokenTree::Iden(kw) if kw == "else")
+            {
+                return Some(k);
             }
         }
-        TokenTree::Block(_) => match stack.last() {
-            Some(CondFrame::BlockOwner) => {
-                stack.pop();
-            }
-            Some(CondFrame::LetHead) => {
-                // A `do ... end` block immediately after `=`/an operator, immediately
-                // before another `do ... end`, or (for the outer macro itself) immediately
-                // before `then` is part of the scrutinee expression, not the body block.
-                let prev_is_op = k <= arg_start
-                    || matches!(tokens[k - 1].item, TokenTree::Op(_, _));
-                let next_tok = tokens.get(k + 1).map(|t| &t.item);
-                let next_is_block = matches!(next_tok, Some(TokenTree::Block(_)));
-                let next_is_then = matches!(next_tok, Some(TokenTree::Iden(s)) if s == "then");
-                let next_is_else = matches!(next_tok, Some(TokenTree::Iden(s)) if s == "else");
-                if prev_is_op || next_is_block || (stack.len() == 1 && next_is_then) {
-                    return;
-                }
-                if next_is_else {
-                    if let Some(top) = stack.last_mut() {
-                        *top = CondFrame::AfterThen;
+
+        match &tok.item {
+            TokenTree::Block(_) => {
+                if let Some(&MacroInnerOwner::ExpectDo { min_expr_start }) = inner.last() {
+                    let is_inner_expr_block = min_expr_start == Some(k)
+                        || (min_expr_start.is_some()
+                            && k > arg_start
+                            && is_block_prefix_tok(&tokens[k - 1].item));
+                    if !is_inner_expr_block {
+                        inner.pop();
                     }
-                } else {
-                    stack.pop();
+                    continue;
+                }
+                if !inner.is_empty() || waiting_eq {
+                    continue;
+                }
+                let is_expr_block =
+                    k == expr_start || is_block_prefix_tok(&tokens[k - 1].item);
+                if !is_expr_block {
+                    return Some(k + 1);
+                }
+            }
+            TokenTree::Op(op, _) if op == "=" => {
+                if matches!(inner.last(), Some(MacroInnerOwner::BindBeforeEq)) {
+                    *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
+                        min_expr_start: Some(k + 1),
+                    };
+                } else if inner.is_empty() && waiting_eq {
+                    waiting_eq = false;
+                    expr_start = k + 1;
+                }
+            }
+            TokenTree::Iden(s) if !prev_is_dot => {
+                let in_bind_before_eq =
+                    matches!(inner.last(), Some(MacroInnerOwner::BindBeforeEq))
+                        || (inner.is_empty() && waiting_eq);
+                match s.as_str() {
+                    "handle" | "restart" => inner.push(MacroInnerOwner::HandleBeforeWith),
+                    "with" => {
+                        if matches!(inner.last(), Some(MacroInnerOwner::HandleBeforeWith)) {
+                            *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
+                                min_expr_start: None,
+                            };
+                        }
+                    }
+                    "if-let" | "when-match" => inner.push(MacroInnerOwner::BindBeforeEq),
+                    "if" => {
+                        if !in_bind_before_eq {
+                            inner.push(MacroInnerOwner::ExpectDo {
+                                min_expr_start: Some(k + 1),
+                            });
+                        }
+                    }
+                    "match" | "grammar" | "actions" | "when-pipe" | "some-pipe" => {
+                        inner.push(MacroInnerOwner::ExpectDo {
+                            min_expr_start: Some(k + 1),
+                        });
+                    }
+                    "handler" | "mod" => {
+                        inner.push(MacroInnerOwner::ExpectDo {
+                            min_expr_start: None,
+                        });
+                    }
+                    _ => {}
                 }
             }
             _ => {}
-        },
-        _ => {}
+        }
     }
+    None
 }
 
 fn find_macro_arg_end(
@@ -4423,84 +4533,33 @@ fn find_macro_arg_end(
     match macro_syntax_kind(name) {
         MacroSyntaxKind::Default => tokens[arg_start..]
             .iter()
-            .position(|t| {
+            .enumerate()
+            .position(|(rel, t)| {
+                let prev_is_dot = rel > 0
+                    && matches!(&tokens[arg_start + rel - 1].item, TokenTree::Op(op, _) if op == ".");
                 matches!(&t.item, TokenTree::Op(op, _) if op == "|>" || op == "|?>" || (stop_at_comma && op == ","))
-                    || (stop_at_else && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
+                    || (stop_at_else && !prev_is_dot && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
             })
             .map(|rel| arg_start + rel)
             .unwrap_or(tokens.len()),
         MacroSyntaxKind::DiscardAll => tokens[arg_start..]
             .iter()
-            .position(|t| {
+            .enumerate()
+            .position(|(rel, t)| {
+                let prev_is_dot = rel > 0
+                    && matches!(&tokens[arg_start + rel - 1].item, TokenTree::Op(op, _) if op == ".");
                 (stop_at_comma && matches!(&t.item, TokenTree::Op(op, _) if op == ","))
-                    || (stop_at_else && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
+                    || (stop_at_else && !prev_is_dot && matches!(&t.item, TokenTree::Iden(kw) if kw == "else"))
             })
             .map(|rel| arg_start + rel)
             .unwrap_or(tokens.len()),
         MacroSyntaxKind::BlockTerminated => {
-            let mut block_owners = 0usize;
-            for (k, tok) in tokens.iter().enumerate().skip(arg_start) {
-                if block_owners == 0 {
-                    if matches!(&tok.item, TokenTree::Block(_)) {
-                        let is_init_block = k == arg_start
-                            || matches!(tokens[k - 1].item, TokenTree::Op(_, _))
-                            || matches!(
-                                tokens.get(k + 1).map(|t| &t.item),
-                                Some(TokenTree::Block(_))
-                            );
-                        if !is_init_block {
-                            return k + 1;
-                        }
-                    }
-                    if stop_at_comma && matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
-                        return k;
-                    }
-                    if stop_at_else && matches!(&tok.item, TokenTree::Iden(kw) if kw == "else") {
-                        return k;
-                    }
-                } else if matches!(&tok.item, TokenTree::Block(_)) {
-                    block_owners -= 1;
-                    continue;
-                }
-                if matches!(
-                    &tok.item,
-                    TokenTree::Iden(s)
-                        if matches!(
-                            s.as_str(),
-                            "match" | "handle" | "mod" | "when-pipe" | "some-pipe"
-                        )
-                ) {
-                    block_owners += 1;
-                }
-            }
-            tokens.len()
+            find_block_terminated_end(tokens, arg_start, false, stop_at_comma, stop_at_else)
+                .unwrap_or(tokens.len())
         }
         MacroSyntaxKind::ConditionalBind => {
-            let mut stack = vec![CondFrame::LetHead];
-            for k in arg_start..tokens.len() {
-                if stop_at_comma && matches!(&tokens[k].item, TokenTree::Op(op, _) if op == ",") {
-                    return k;
-                }
-                if stack.is_empty()
-                    && stop_at_else
-                    && matches!(&tokens[k].item, TokenTree::Iden(kw) if kw == "else")
-                {
-                    return k;
-                }
-                let was_outer_let_head =
-                    stack.len() == 1 && matches!(stack[0], CondFrame::LetHead);
-                step_cond_stack(&mut stack, tokens, arg_start, k);
-                // A self-contained `if-let ... do ... end` / `when-match ... do ... end`
-                // with no trailing `else` finishes immediately after its `Block`, leaving
-                // any following `|>` / `|?>` / operators outside the macro call.
-                if was_outer_let_head
-                    && stack.is_empty()
-                    && matches!(&tokens[k].item, TokenTree::Block(_))
-                {
-                    return k + 1;
-                }
-            }
-            tokens.len()
+            find_block_terminated_end(tokens, arg_start, true, stop_at_comma, stop_at_else)
+                .unwrap_or(tokens.len())
         }
     }
 }
@@ -4512,64 +4571,16 @@ fn find_if_cond_macro_end(
 ) -> Option<usize> {
     match macro_syntax_kind(name) {
         MacroSyntaxKind::BlockTerminated => {
-            let mut block_owners = 0usize;
-            for (k, tok) in tokens.iter().enumerate().skip(arg_start) {
-                if block_owners == 0 {
-                    if matches!(&tok.item, TokenTree::Block(_)) {
-                        let is_init_block = k == arg_start
-                            || matches!(tokens[k - 1].item, TokenTree::Op(_, _))
-                            || matches!(
-                                tokens.get(k + 1).map(|t| &t.item),
-                                Some(TokenTree::Block(_))
-                            );
-                        if !is_init_block {
-                            return Some(k + 1);
-                        }
-                    }
-                } else if matches!(&tok.item, TokenTree::Block(_)) {
-                    block_owners -= 1;
-                    continue;
-                }
-                if matches!(
-                    &tok.item,
-                    TokenTree::Iden(s)
-                        if matches!(
-                            s.as_str(),
-                            "match" | "handle" | "mod" | "when-pipe" | "some-pipe"
-                        )
-                ) {
-                    block_owners += 1;
-                }
-            }
-            None
+            find_block_terminated_end(tokens, arg_start, false, false, false)
         }
         MacroSyntaxKind::ConditionalBind => {
-            let mut stack = vec![CondFrame::LetHead];
-            for k in arg_start..tokens.len() {
-                let is_outer_term = matches!(&tokens[k].item, TokenTree::Iden(kw) if kw == "then")
-                    || matches!(&tokens[k].item, TokenTree::Op(op, _) if op == "->");
-                if is_outer_term
-                    && (stack.is_empty()
-                        || (stack.len() == 1 && matches!(stack[0], CondFrame::AfterThen)))
-                {
-                    return Some(k);
-                }
-                let was_outer_let_head =
-                    stack.len() == 1 && matches!(stack[0], CondFrame::LetHead);
-                step_cond_stack(&mut stack, tokens, arg_start, k);
-                if was_outer_let_head
-                    && stack.is_empty()
-                    && matches!(&tokens[k].item, TokenTree::Block(_))
-                {
-                    return Some(k + 1);
-                }
-            }
-            None
+            find_block_terminated_end(tokens, arg_start, true, false, false)
         }
         MacroSyntaxKind::Default | MacroSyntaxKind::DiscardAll => tokens[arg_start..]
             .iter()
             .position(|t| {
-                matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "then" | "and" | "or"))
+                matches!(&t.item, TokenTree::Block(_))
+                    || matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "and" | "or"))
                     || matches!(
                         &t.item,
                         TokenTree::Op(op, _)

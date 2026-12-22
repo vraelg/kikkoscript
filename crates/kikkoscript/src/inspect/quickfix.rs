@@ -7,7 +7,7 @@ use crate::{
     common::Source,
     compat::*,
     compiler::Lexer,
-    construct::token::{Delim, Token},
+    construct::token::{Delim, DoEndElseTracker, Token},
 };
 
 use super::{byte_to_utf16_line_col, DiagnosticInfo, DocumentAnalysis, TextRange};
@@ -383,6 +383,7 @@ fn find_enclosing_immutable_binding_start(
         /// `Some(Some(pos))` = immutable `var_name = ...` binding at `pos`;
         /// `Some(None)` = non-mutable shadowing binder (lambda/arm/handler param).
         binding: Option<Option<usize>>,
+        else_tracker: DoEndElseTracker,
     }
 
     let toks = Lexer::lex(Source::named(text, "<quickfix>")).ok()?.item;
@@ -392,6 +393,7 @@ fn find_enclosing_immutable_binding_start(
     let mut scopes: Vec<ScopeFrame> = vec![ScopeFrame {
         kind: ScopeKind::Root,
         binding: None,
+        else_tracker: DoEndElseTracker::default(),
     }];
     let mut pending_do_shadow = false;
     let mut at_stmt_start = true;
@@ -401,11 +403,25 @@ fn find_enclosing_immutable_binding_start(
         if tok.span.start() >= before_byte {
             break;
         }
+        let in_top_do = brace_depth == 0
+            && bracket_depth == 0
+            && scopes.last().is_some_and(|s| s.kind == ScopeKind::DoBlock);
         if is_do_opener(&toks, i) {
-            scopes.push(ScopeFrame {
-                kind: ScopeKind::DoBlock,
-                binding: pending_do_shadow.then_some(None),
-            });
+            let is_chain = in_top_do
+                && scopes
+                    .last_mut()
+                    .is_some_and(|s| s.else_tracker.on_do());
+            if is_chain {
+                if let Some(frame) = scopes.last_mut() {
+                    frame.binding = None;
+                }
+            } else {
+                scopes.push(ScopeFrame {
+                    kind: ScopeKind::DoBlock,
+                    binding: pending_do_shadow.then_some(None),
+                    else_tracker: DoEndElseTracker::default(),
+                });
+            }
             pending_do_shadow = false;
             at_stmt_start = true;
             i += 1;
@@ -424,9 +440,31 @@ fn find_enclosing_immutable_binding_start(
                     _ => break,
                 }
             }
+            if brace_depth == 0 && bracket_depth == 0 {
+                if let Some(frame) = scopes.last_mut() {
+                    if frame.kind == ScopeKind::DoBlock {
+                        frame.else_tracker.on_nested_group_complete();
+                    }
+                }
+            }
             at_stmt_start = false;
             i += 1;
             continue;
+        }
+        if in_top_do {
+            let prev_is_dot = i > 0
+                && matches!(&toks[i - 1].item, Token::Op(op, _) if op == ".");
+            let next_is_field_op = toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "=" || op == "::"));
+            if !prev_is_dot && matches!(&tok.item, Token::Iden(s) if s == "else") {
+                if let Some(frame) = scopes.last_mut() {
+                    frame.binding = None;
+                }
+            }
+            if let Some(frame) = scopes.last_mut() {
+                frame.else_tracker.on_token(&tok.item, prev_is_dot, next_is_field_op);
+            }
         }
         match &tok.item {
             Token::Sep => {
@@ -442,6 +480,13 @@ fn find_enclosing_immutable_binding_start(
             }
             Token::Close(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => {
                 brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 && bracket_depth == 0 {
+                    if let Some(frame) = scopes.last_mut() {
+                        if frame.kind == ScopeKind::DoBlock {
+                            frame.else_tracker.on_nested_group_complete();
+                        }
+                    }
+                }
                 at_stmt_start = false;
             }
             Token::Open(Delim::Paren) => {
@@ -449,6 +494,7 @@ fn find_enclosing_immutable_binding_start(
                 scopes.push(ScopeFrame {
                     kind: ScopeKind::Paren,
                     binding: None,
+                    else_tracker: DoEndElseTracker::default(),
                 });
                 at_stmt_start = false;
             }
@@ -466,6 +512,13 @@ fn find_enclosing_immutable_binding_start(
                         _ => break,
                     }
                 }
+                if brace_depth == 0 && bracket_depth == 0 {
+                    if let Some(frame) = scopes.last_mut() {
+                        if frame.kind == ScopeKind::DoBlock {
+                            frame.else_tracker.on_nested_group_complete();
+                        }
+                    }
+                }
                 at_stmt_start = false;
             }
             Token::Open(Delim::Square) => {
@@ -474,6 +527,13 @@ fn find_enclosing_immutable_binding_start(
             }
             Token::Close(Delim::Square) => {
                 bracket_depth = bracket_depth.saturating_sub(1);
+                if brace_depth == 0 && bracket_depth == 0 {
+                    if let Some(frame) = scopes.last_mut() {
+                        if frame.kind == ScopeKind::DoBlock {
+                            frame.else_tracker.on_nested_group_complete();
+                        }
+                    }
+                }
                 at_stmt_start = false;
             }
             Token::Op(op, _) if op == "|" => {
@@ -490,6 +550,7 @@ fn find_enclosing_immutable_binding_start(
                         scopes.push(ScopeFrame {
                             kind: ScopeKind::LineArrow,
                             binding: Some(None),
+                            else_tracker: DoEndElseTracker::default(),
                         });
                     }
                 }
@@ -508,6 +569,7 @@ fn find_enclosing_immutable_binding_start(
                         scopes.push(ScopeFrame {
                             kind: ScopeKind::LineArrow,
                             binding: Some(None),
+                            else_tracker: DoEndElseTracker::default(),
                         });
                     }
                 }
@@ -665,7 +727,6 @@ fn fn_eq_header_binds_var(
             | "use"
             | "macro"
             | "if"
-            | "then"
             | "else"
             | "match"
             | "handle"

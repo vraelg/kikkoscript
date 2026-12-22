@@ -210,7 +210,9 @@ s18 = s17 ~ s17
 k1 = s18 ~ "1"
 k2 = s18 ~ "2"
 m = { k1 1 }
-loop = n -> if n <= 0 then 0 else do
+loop = n -> if n <= 0 do
+    0
+else
     _ = map-get k2 m
     loop (n - 1)
 end
@@ -229,7 +231,7 @@ loop 500
     // 2. Deep shift-DAG key (> 256 shared compound nodes) inserted into a Map
     //    must fail Budget cleanly without overflowing `seen_pairs` or hanging.
     let dag_map_src = r#"
-mk = n acc -> if n <= 0 then acc else mk (n - 1) [acc, acc]
+mk = n acc -> if n <= 0 do acc else mk (n - 1) [acc, acc] end
 p = mk 270 [1, 2]
 map-assoc p 1 {}
 "#;
@@ -376,8 +378,10 @@ fn sec_06_rec_group_escaped_container_upvalue_preserved_on_fiber_drop() {
     let src = r#"
 make-pair = () -> do
     mut acc = 10
-    even = n -> if n == 0 then acc else odd (n - 1)
-    odd = n -> if n == 0 then 0 else do
+    even = n -> if n == 0 do acc else odd (n - 1) end
+    odd = n -> if n == 0 do
+        0
+    else
         acc := acc + 1
         even (n - 1)
     end
@@ -742,7 +746,7 @@ fn sec_15_kkstr_slice_retention_compaction_and_boot_budget_debit() {
     // 2. Tight step budget debits boot work so user loop cannot exceed total budget.
     let err = Host::sandbox(150)
         .with_prelude(false)
-        .eval_str("loop = n -> if n <= 0 then 0 else loop (n - 1)\nloop 200")
+        .eval_str("loop = n -> if n <= 0 do 0 else loop (n - 1) end\nloop 200")
         .expect_err("tight step budget must abort cleanly");
     assert!(err.to_string().contains("Budget"), "got: {}", err);
 }

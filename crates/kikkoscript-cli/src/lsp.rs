@@ -937,7 +937,6 @@ fn is_reserved_rename_name(name: &str) -> bool {
             | "if"
             | "if-let"
             | "if-not"
-            | "then"
             | "else"
             | "when"
             | "when-match"

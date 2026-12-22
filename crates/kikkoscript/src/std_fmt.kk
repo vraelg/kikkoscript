@@ -43,21 +43,21 @@ std = mod do
         fmt-indent :: Int -> String -> String
         fmt-indent = spaces text -> do
             pad = str-repeat (max 0 spaces) " "
-            str-join "\n" (map (line -> if str-is-empty line then "" else pad ~ line) (str-lines text))
+            str-join "\n" (map (line -> if str-is-empty line do "" else pad ~ line end) (str-lines text))
         end
 
         ;;; Left-pads `text` with ASCII spaces to at least `width` grapheme columns.
         fmt-pad-left :: Int -> String -> String
         fmt-pad-left = width text -> do
             w = str-display-width text
-            if w >= width then text else str-repeat (width - w) " " ~ text
+            if w >= width do text else str-repeat (width - w) " " ~ text end
         end
 
         ;;; Right-pads `text` with ASCII spaces to at least `width` grapheme columns.
         fmt-pad-right :: Int -> String -> String
         fmt-pad-right = width text -> do
             w = str-display-width text
-            if w >= width then text else text ~ str-repeat (width - w) " "
+            if w >= width do text else text ~ str-repeat (width - w) " " end
         end
 
         ;;; Transfers the casing style of `template` onto `target` (approximating
@@ -66,31 +66,31 @@ std = mod do
         ;;; and mixed case -> per-grapheme case mirroring (extending the last cased
         ;;; grapheme's mode across any remaining tail of `target`).
         transfer-case :: String -> String -> String
-        transfer-case = template target -> if str-is-empty template or str-is-empty target then
+        transfer-case = template target -> if str-is-empty template or str-is-empty target do
             target
-        else do
+        else
             has-case = s -> str-upper s != str-lower s
             is-upper = s -> has-case s and str-upper s == s
             is-lower = s -> has-case s and str-lower s == s
-            if not (has-case template) then
+            if not (has-case template) do
                 target
-            else if is-upper template then
+            else if is-upper template do
                 str-upper target
-            else if is-lower template then
+            else if is-lower template do
                 str-lower target
-            else do
+            else
                 t-gs = str-graphemes template
                 r-gs = str-graphemes target
                 is-title = match t-gs do
                     | [th, ..tt] -> is-upper th and is-lower (str-concat tt)
                     | [] -> false
                 end
-                if is-title then
+                if is-title do
                     match r-gs do
                         | [rh, ..rt] -> str-upper rh ~ str-lower (str-concat rt)
                         | [] -> target
                     end
-                else do
+                else
                     apply-mode = (mode, g) -> match mode do
                         | :upper -> str-upper g
                         | :lower -> str-lower g
@@ -100,12 +100,13 @@ std = mod do
                         | (_, []) -> str-concat acc
                         | ([], [rg, ..r-more]) -> go ([], r-more, last-mode, [..acc, apply-mode (last-mode, rg)])
                         | ([tg, ..t-more], [rg, ..r-more]) ->
-                            if is-upper tg then
-                            go (t-more, r-more, :upper, [..acc, str-upper rg])
-                        else if is-lower tg then
-                            go (t-more, r-more, :lower, [..acc, str-lower rg])
-                        else
-                            go (t-more, r-more, last-mode, [..acc, rg])
+                            if is-upper tg do
+                                go (t-more, r-more, :upper, [..acc, str-upper rg])
+                            else if is-lower tg do
+                                go (t-more, r-more, :lower, [..acc, str-lower rg])
+                            else
+                                go (t-more, r-more, last-mode, [..acc, rg])
+                            end
                     end
                     go (t-gs, r-gs, :none, [])
                 end

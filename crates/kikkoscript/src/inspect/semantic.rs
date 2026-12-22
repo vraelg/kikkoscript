@@ -5,7 +5,7 @@
 use crate::{
     common::{Lit, Source, Spanned},
     compat::*,
-    construct::token::{Delim, Token, Tokens},
+    construct::token::{Delim, DoEndElseTracker, Token, Tokens},
 };
 
 use super::{OccurrenceRole, SymbolKindTag, SymbolOccurrence};
@@ -81,7 +81,6 @@ fn is_keyword_ident(name: &str) -> bool {
         name,
         "if" | "if-let"
             | "if-not"
-            | "then"
             | "else"
             | "when"
             | "when-match"
@@ -313,10 +312,9 @@ pub(super) fn build_semantic_tokens(
 
     let mut raw: Vec<SemanticTokenInfo> = Vec::new();
     let mut occupied_ranges: Vec<(usize, usize)> = Vec::new();
-    #[derive(Clone, Copy, PartialEq, Eq)]
     enum DelimFrame {
         Curly,
-        DoEnd,
+        DoEnd(DoEndElseTracker),
         Other,
     }
     let mut delim_stack: Vec<DelimFrame> = Vec::new();
@@ -329,6 +327,11 @@ pub(super) fn build_semantic_tokens(
         let b_start = tok.span.start();
         let b_end = tok.span.end();
         if b_start >= b_end {
+            if matches!(tok.item, Token::Sep) {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_sep();
+                }
+            }
             continue;
         }
         occupied_ranges.push((b_start, b_end));
@@ -339,12 +342,21 @@ pub(super) fn build_semantic_tokens(
 
         match &tok.item {
             Token::Open(Delim::DoEnd) => {
-                delim_stack.push(DelimFrame::DoEnd);
+                let is_chain = match delim_stack.last_mut() {
+                    Some(DelimFrame::DoEnd(tracker)) => tracker.on_do(),
+                    _ => false,
+                };
+                if !is_chain {
+                    delim_stack.push(DelimFrame::DoEnd(DoEndElseTracker::default()));
+                }
                 line_idx.push_byte_range_tokens(b_start, b_end, TOK_KEYWORD, 0, &mut raw);
             }
             Token::Close(Delim::DoEnd) => {
-                if delim_stack.last() == Some(&DelimFrame::DoEnd) {
+                if matches!(delim_stack.last(), Some(DelimFrame::DoEnd(_))) {
                     delim_stack.pop();
+                    if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
                 }
                 line_idx.push_byte_range_tokens(b_start, b_end, TOK_KEYWORD, 0, &mut raw);
             }
@@ -366,17 +378,31 @@ pub(super) fn build_semantic_tokens(
                 delim_stack.push(DelimFrame::Other);
             }
             Token::Close(Delim::Curly | Delim::Set) => {
-                if delim_stack.last() == Some(&DelimFrame::Curly) {
+                if matches!(delim_stack.last(), Some(DelimFrame::Curly)) {
                     delim_stack.pop();
+                    if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
                 }
             }
             Token::Close(_) => {
-                if delim_stack.last() == Some(&DelimFrame::Other) {
+                if matches!(delim_stack.last(), Some(DelimFrame::Other)) {
                     delim_stack.pop();
+                    if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
                 }
             }
-            Token::Sep => {}
-            Token::Lit(lit) => match lit {
+            Token::Sep => {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_sep();
+                }
+            }
+            Token::Lit(lit) => {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_atom();
+                }
+                match lit {
                 Lit::Integer(_) if prev_is_dot => {
                     line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
                 }
@@ -408,8 +434,12 @@ pub(super) fn build_semantic_tokens(
                     );
                 }
                 Lit::Unit => {}
-            },
+                }
+            }
             Token::Op(op, _) => {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_op(op);
+                }
                 if op == "," {
                     continue;
                 }
@@ -420,7 +450,7 @@ pub(super) fn build_semantic_tokens(
                 }
             }
             Token::Iden(name) => {
-                let in_curly = delim_stack.last() == Some(&DelimFrame::Curly);
+                let in_curly = matches!(delim_stack.last(), Some(DelimFrame::Curly));
                 let is_contextual_has = name == "has"
                     && !prev_is_dot
                     && !occ_by_start.contains_key(&b_start)
@@ -433,39 +463,66 @@ pub(super) fn build_semantic_tokens(
                     || (is_keyword_ident(name) && !prev_is_dot && !is_do_or_end_field_or_var)
                 {
                     if name == "do" {
-                        delim_stack.push(DelimFrame::DoEnd);
-                    } else if name == "end" && delim_stack.last() == Some(&DelimFrame::DoEnd) {
+                        let is_chain = match delim_stack.last_mut() {
+                            Some(DelimFrame::DoEnd(tracker)) => tracker.on_do(),
+                            _ => false,
+                        };
+                        if !is_chain {
+                            delim_stack.push(DelimFrame::DoEnd(DoEndElseTracker::default()));
+                        }
+                    } else if name == "end" && matches!(delim_stack.last(), Some(DelimFrame::DoEnd(_))) {
                         delim_stack.pop();
+                        if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                            tracker.on_nested_group_complete();
+                        }
+                    } else if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        let next_is_field_op = matches!(
+                            next_tok,
+                            Some(Token::Op(op, _)) if op == "=" || op == "::"
+                        );
+                        tracker.on_word(name, prev_is_dot, next_is_field_op);
                     }
                     line_idx.push_byte_range_tokens(b_start, b_end, TOK_KEYWORD, 0, &mut raw);
-                } else if let Some(occ) = occ_by_start.get(&b_start) {
-                    let (ty, mods) = classify_occurrence(occ);
-                    line_idx.push_byte_range_tokens(b_start, b_end, ty, mods, &mut raw);
-                } else if is_do_or_end_field_or_var {
-                    line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
-                } else if name.contains(":sym<") {
-                    line_idx.push_byte_range_tokens(
-                        b_start,
-                        b_end,
-                        TOK_FUNCTION,
-                        MOD_DECLARATION | MOD_DEFINITION,
-                        &mut raw,
-                    );
-                } else if prev_is_dot {
-                    line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
-                } else if name == "std" {
-                    line_idx.push_byte_range_tokens(
-                        b_start,
-                        b_end,
-                        TOK_NAMESPACE,
-                        MOD_DEFAULT_LIBRARY,
-                        &mut raw,
-                    );
                 } else {
-                    line_idx.push_byte_range_tokens(b_start, b_end, TOK_VARIABLE, 0, &mut raw);
+                    if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        let next_is_field_op = matches!(
+                            next_tok,
+                            Some(Token::Op(op, _)) if op == "=" || op == "::"
+                        );
+                        tracker.on_word(name, prev_is_dot, next_is_field_op);
+                    }
+                    if let Some(occ) = occ_by_start.get(&b_start) {
+                        let (ty, mods) = classify_occurrence(occ);
+                        line_idx.push_byte_range_tokens(b_start, b_end, ty, mods, &mut raw);
+                    } else if is_do_or_end_field_or_var {
+                        line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
+                    } else if name.contains(":sym<") {
+                        line_idx.push_byte_range_tokens(
+                            b_start,
+                            b_end,
+                            TOK_FUNCTION,
+                            MOD_DECLARATION | MOD_DEFINITION,
+                            &mut raw,
+                        );
+                    } else if prev_is_dot {
+                        line_idx.push_byte_range_tokens(b_start, b_end, TOK_PROPERTY, 0, &mut raw);
+                    } else if name == "std" {
+                        line_idx.push_byte_range_tokens(
+                            b_start,
+                            b_end,
+                            TOK_NAMESPACE,
+                            MOD_DEFAULT_LIBRARY,
+                            &mut raw,
+                        );
+                    } else {
+                        line_idx.push_byte_range_tokens(b_start, b_end, TOK_VARIABLE, 0, &mut raw);
+                    }
                 }
             }
             Token::Label(name) => {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_atom();
+                }
                 if let Some(occ) = occ_by_start.get(&b_start) {
                     let (ty, mods) = classify_occurrence(occ);
                     line_idx.push_byte_range_tokens(b_start, b_end, ty, mods, &mut raw);

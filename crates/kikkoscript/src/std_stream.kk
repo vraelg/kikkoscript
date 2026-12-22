@@ -65,10 +65,11 @@ std = mod do
         ;;; Forwards only elements satisfying `pred`.
         filtering = pred downstream -> Sink {
             init = downstream.init,
-            step = acc item -> if pred item then
+            step = acc item -> if pred item do
                 downstream.step acc item
             else
-                Continue acc,
+                Continue acc
+            end,
             complete = downstream.complete,
         }
 
@@ -103,52 +104,57 @@ std = mod do
         ;;; so upstream stops immediately without scanning the remainder.
         taking = limit downstream -> Sink {
             init = -> (limit, downstream.init ()),
-            step = (rem, acc) item -> if rem <= 0 then
+            step = (rem, acc) item -> if rem <= 0 do
                 Reduced (0, acc)
             else
                 match downstream.step acc item do
-                    | Continue next -> if rem - 1 <= 0 then
+                    | Continue next -> if rem - 1 <= 0 do
                         Reduced (0, next)
                     else
                         Continue (rem - 1, next)
+                    end
                     | Reduced done -> Reduced (0, done)
-                end,
+                end
+            end,
             complete = (_, acc) -> downstream.complete acc,
         }
 
         ;;; Skips the first `limit` items and forwards all subsequent items.
         dropping = limit downstream -> Sink {
             init = -> (limit, downstream.init ()),
-            step = (rem, acc) item -> if rem > 0 then
+            step = (rem, acc) item -> if rem > 0 do
                 Continue (rem - 1, acc)
             else
                 match downstream.step acc item do
                     | Continue next -> Continue (0, next)
                     | Reduced done -> Reduced (0, done)
-                end,
+                end
+            end,
             complete = (_, acc) -> downstream.complete acc,
         }
 
         ;;; Forwards items while `pred item` holds, stopping immediately on the first `false`.
         taking-while = pred downstream -> Sink {
             init = downstream.init,
-            step = acc item -> if pred item then
+            step = acc item -> if pred item do
                 downstream.step acc item
             else
-                Reduced acc,
+                Reduced acc
+            end,
             complete = downstream.complete,
         }
 
         ;;; Drops leading items while `pred item` holds, then forwards all remaining items.
         dropping-while = pred downstream -> Sink {
             init = -> (true, downstream.init ()),
-            step = (still-dropping, acc) item -> if still-dropping and pred item then
+            step = (still-dropping, acc) item -> if still-dropping and pred item do
                 Continue (true, acc)
             else
                 match downstream.step acc item do
                     | Continue next -> Continue (false, next)
                     | Reduced done -> Reduced (false, done)
-                end,
+                end
+            end,
             complete = (_, acc) -> downstream.complete acc,
         }
 
@@ -168,26 +174,28 @@ std = mod do
         ;;; Groups items into fixed-size `List[a]` batches of `size` (clamped to `>= 1`),
         ;;; flushing any trailing partial batch when the stream completes.
         chunk = size downstream -> do
-            cap = if size <= 0 then 1 else size
+            cap = if size <= 0 do 1 else size end
             Sink {
                 init = -> ([], downstream.init ()),
                 step = (buf, acc) item -> do
                     next-buf = [..buf, item]
-                    if count next-buf >= cap then
+                    if count next-buf >= cap do
                         match downstream.step acc next-buf do
                             | Continue next -> Continue ([], next)
                             | Reduced done -> Reduced ([], done)
                         end
                     else
                         Continue (next-buf, acc)
+                    end
                 end,
-                complete = (buf, acc) -> if is-empty buf then
+                complete = (buf, acc) -> if is-empty buf do
                     downstream.complete acc
                 else
                     match downstream.step acc buf do
                         | Continue next -> downstream.complete next
                         | Reduced done -> downstream.complete done
-                    end,
+                    end
+                end,
             }
         end
 
@@ -266,14 +274,14 @@ std = mod do
         ;;; Returns `true` as soon as any surviving item satisfies `pred` (short-circuiting).
         to-any = pred -> Sink {
             init = -> false,
-            step = _ item -> if pred item then Reduced true else Continue false,
+            step = _ item -> if pred item do Reduced true else Continue false end,
             complete = identity,
         }
 
         ;;; Returns `false` as soon as any surviving item fails `pred` (short-circuiting).
         to-all = pred -> Sink {
             init = -> true,
-            step = _ item -> if pred item then Continue true else Reduced false,
+            step = _ item -> if pred item do Continue true else Reduced false end,
             complete = identity,
         }
 

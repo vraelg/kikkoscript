@@ -112,8 +112,7 @@ pub(super) fn extract_call_context_at(text: &str, target_line: usize, target_col
 fn is_non_callee_keyword(s: &str) -> bool {
     matches!(
         s,
-        "if" | "then"
-            | "else"
+        "if" | "else"
             | "match"
             | "type"
             | "record"
@@ -285,7 +284,7 @@ fn parse_flat_call_segment(segment: &str) -> Option<CallContext> {
         parts.push(&clause[s..]);
     }
 
-    // Strip leading control keywords like `if`, `then`, `else`, `raise`, `warn`, `defer`.
+    // Strip leading control keywords like `if`, `else`, `raise`, `warn`, `defer`.
     let mut head_idx = 0usize;
     while head_idx < parts.len() && is_non_callee_keyword(parts[head_idx]) {
         head_idx += 1;

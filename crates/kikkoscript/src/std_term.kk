@@ -109,10 +109,11 @@ std = mod do
 
         ;;; Wraps `text` in ANSI SGR `code` unless `no-color` is `true`.
         style-wrap :: Bool -> String -> String -> String
-        style-wrap = no-color code text -> if no-color then
+        style-wrap = no-color code text -> if no-color do
             text
         else
             "\x1B[${code}m${text}\x1B[0m"
+        end
 
         ;;; Applies ANSI bold styling unless `no-color` is `true`.
         style-bold :: Bool -> String -> String
@@ -167,7 +168,7 @@ std = mod do
 
         ;;; ANSI SGR reset escape sequence (`""` when `no-color` is `true`).
         style-reset :: Bool -> String
-        style-reset = no-color -> if no-color then "" else "\x1B[0m"
+        style-reset = no-color -> if no-color do "" else "\x1B[0m" end
 
         ;;; ANSI cursor movement escape sequence to 1-based `(row, col)`.
         move-to :: Int -> Int -> String
@@ -184,20 +185,21 @@ std = mod do
         ;;; Truncates plain UTF-8 `text` cleanly at UAX #29 grapheme boundaries
         ;;; so its terminal display width (`str-display-width`) never exceeds `max-w`.
         truncate-width :: Int -> String -> String
-        truncate-width = max-w text -> if max-w <= 0 then
+        truncate-width = max-w text -> if max-w <= 0 do
             ""
-        else if str-display-width text <= max-w then
+        else if str-display-width text <= max-w do
             text
-        else do
+        else
             clusters = str-graphemes (str-scrub-ansi text)
             go = (rem, used, acc) -> match rem do
                 | [] -> acc
                 | [g, ..tail] -> do
                     gw = str-display-width g
-                    if used + gw > max-w then
+                    if used + gw > max-w do
                         acc
                     else
                         go (tail, used + gw, acc ~ g)
+                    end
                 end
             end
             go (clusters, 0, "")
@@ -207,20 +209,22 @@ std = mod do
         pad-right :: Int -> String -> String
         pad-right = width text -> do
             w = str-display-width text
-            if w >= width then
+            if w >= width do
                 truncate-width width text
             else
                 text ~ (str-repeat (width - w) " ")
+            end
         end
 
         ;;; Pads `text` on the left with spaces to terminal display width `width`.
         pad-left :: Int -> String -> String
         pad-left = width text -> do
             w = str-display-width text
-            if w >= width then
+            if w >= width do
                 truncate-width width text
             else
                 (str-repeat (width - w) " ") ~ text
+            end
         end
 
         ;;; Draws a Unicode box (`┌─┐│└─┘`) of total width `width` around `lines`
@@ -228,9 +232,9 @@ std = mod do
         draw-box :: Int -> String -> List[String] -> String
         draw-box = width title lines -> do
             inner = max 2 (width - 2)
-            top = if str-is-empty title then
+            top = if str-is-empty title do
                 "┌" ~ (str-repeat inner "─") ~ "┐"
-            else do
+            else
                 label = " " ~ (truncate-width (max 1 (inner - 2)) title) ~ " "
                 rem = max 0 (inner - str-display-width label)
                 "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
@@ -247,9 +251,9 @@ std = mod do
                 | [] -> list-reverse acc
                 | [item, ..tail] -> do
                     is-sel = idx == selected
-                    prefix = if is-sel then "> " else "  "
+                    prefix = if is-sel do "> " else "  " end
                     line = pad-right width (prefix ~ item)
-                    styled = if is-sel then style-bold no-color (style-fg no-color :cyan line) else line
+                    styled = if is-sel do style-bold no-color (style-fg no-color :cyan line) else line end
                     go (idx + 1, tail, [styled, ..acc])
                 end
             end

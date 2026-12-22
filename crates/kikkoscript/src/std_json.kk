@@ -56,9 +56,9 @@ std = mod do
             | Json-Arr xs -> do
                 go = (i, rem) -> match rem do
                     | [] -> None
-                    | [x, ..more] -> if i == 0 then Some x else go (i - 1, more)
+                    | [x, ..more] -> if i == 0 do Some x else go (i - 1, more) end
                 end
-                if idx < 0 then None else go (idx, xs)
+                if idx < 0 do None else go (idx, xs) end
             end
             | _ -> None
         end
@@ -87,11 +87,13 @@ std = mod do
         as-int :: Json -> Option[Int]
         as-int = val -> match val do
             | Json-Int n -> Some n
-            | Json-Num f ->
-                if not (f <= f) then None
-            else match float-to-int-opt f do
-                | Some n if int-to-float n == f -> Some n
-                | _ -> None
+            | Json-Num f -> if not (f <= f) do
+                None
+            else
+                match float-to-int-opt f do
+                    | Some n if int-to-float n == f -> Some n
+                    | _ -> None
+                end
             end
             | _ -> None
         end

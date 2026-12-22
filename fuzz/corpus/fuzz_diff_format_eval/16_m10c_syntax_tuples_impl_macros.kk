@@ -39,7 +39,7 @@ first-of :: (Int, String) -> Int
 first-of = .0
 
 mut acc = 0
-if true then acc := acc + 5 else acc := acc + 99
+if true do acc := acc + 5 else acc := acc + 99 end
 _ = map (x -> acc := acc + x) [1, 2, 3]
 
 (

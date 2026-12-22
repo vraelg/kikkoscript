@@ -68,10 +68,11 @@ std = mod do
                 | [] -> Ok acc
                 | [x, ..more] -> match resolve-inner (strict, handlers, x) do
                     | Ok rx ->
-                        if set-has rx acc then
-                        Err "Duplicate element in set after tag resolution"
-                    else
-                        resolve-set (more, set-conj rx acc)
+                        if set-has rx acc do
+                            Err "Duplicate element in set after tag resolution"
+                        else
+                            resolve-set (more, set-conj rx acc)
+                        end
                     | Err e -> Err e
                 end
             end
@@ -80,12 +81,14 @@ std = mod do
                 | [(k, v), ..more] -> match resolve-inner (strict, handlers, k) do
                     | Err e -> Err e
                     | Ok rk ->
-                        if map-has rk acc then
-                        Err "Duplicate key in map after tag resolution"
-                    else match resolve-inner (strict, handlers, v) do
-                        | Err e -> Err e
-                        | Ok rv -> resolve-map (more, map-assoc rk rv acc)
-                    end
+                        if map-has rk acc do
+                            Err "Duplicate key in map after tag resolution"
+                        else
+                            match resolve-inner (strict, handlers, v) do
+                                | Err e -> Err e
+                                | Ok rv -> resolve-map (more, map-assoc rk rv acc)
+                            end
+                        end
                 end
             end
             resolve-fields = (rem, acc) -> match rem do
@@ -121,10 +124,11 @@ std = mod do
                     | Ok ri -> match map-get tag handlers do
                         | Some f -> f ri
                         | None ->
-                            if strict and tag != "inst" and tag != "uuid" then
-                            Err ("Unknown ii tag `#" ~ tag ~ "`")
-                        else
-                            Ok (II-Tag (tag, ri))
+                            if strict and tag != "inst" and tag != "uuid" do
+                                Err ("Unknown ii tag `#" ~ tag ~ "`")
+                            else
+                                Ok (II-Tag (tag, ri))
+                            end
                     end
                 end
                 | other -> Ok other
@@ -183,9 +187,9 @@ std = mod do
             | II-List xs -> do
                 go = (i, rem) -> match rem do
                     | [] -> None
-                    | [x, ..more] -> if i == 0 then Some x else go (i - 1, more)
+                    | [x, ..more] -> if i == 0 do Some x else go (i - 1, more) end
                 end
-                if idx < 0 then None else go (idx, xs)
+                if idx < 0 do None else go (idx, xs) end
             end
             | _ -> None
         end

@@ -387,7 +387,7 @@ hang
     let oom_err = mem_sandbox
         .eval_str(
             r#"
-blow = (n, s) -> if n == 0 then s else blow (n - 1, s ~ s)
+blow = (n, s) -> if n == 0 do s else blow (n - 1, s ~ s) end
 blow (30, "AAAA")
 "#,
         )
@@ -477,7 +477,7 @@ inert
 
     // Cumulative macro step budget halts repeated near-limit macro invocations.
     let mut many_calls = String::from(
-        "macro burn = [] -> do\n    go = n -> if n == 0 then Lit 1 else go (n - 1)\n    go 20000\nend\n",
+        "macro burn = [] -> do\n    go = n -> if n == 0 do Lit 1 else go (n - 1) end\n    go 20000\nend\n",
     );
     for i in 0..30 {
         many_calls.push_str(&format!("x{} = (burn)\n", i));
@@ -854,7 +854,7 @@ end
     // 2. Macro DAG amplification bomb is caught by MAX_DECODED_NODES.
     let macro_dag_dos = r#"
 macro boom = [_] -> do
-    dup = (n, t) -> if n == 0 then t else dup (n - 1, Form [t, t])
+    dup = (n, t) -> if n == 0 do t else dup (n - 1, Form [t, t]) end
     dup (22, Lit 1)
 end
 boom 0
@@ -909,7 +909,7 @@ loop 0
 
     // 5. Map/Set allocations respect sandbox memory budget.
     let map_bomb = r#"
-build = (n, m) -> if n == 0 then m else build (n - 1, map-assoc n n m)
+build = (n, m) -> if n == 0 do m else build (n - 1, map-assoc n n m) end
 build (500, map-empty ())
 "#;
     let mut mem_host = Host::sandbox(200_000).with_memory_budget(4096);
@@ -1210,10 +1210,10 @@ fn rounds_9_and_10_type_soundness_and_host_ffi_derive() {
     use kikkoscript::{typecheck_with_prelude, Data, Host, Inject, Source};
 
     // 1. Round 9 (#19): bare label unified as function closes its variant tail
-    //    so a multi-variant value (`if true then None else Some 42`) cannot
+    //    so a multi-variant value (`if true do None else Some 42 end`) cannot
     //    be called as a constructor and crash at runtime.
     let bad_label_call = r#"
-x = if true then None else Some 42
+x = if true do None else Some 42 end
 map x [1, 2]
 "#;
     assert!(
@@ -1296,7 +1296,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
 
     // 2. Round 11 (#21): typed recursive redefinition in Session works cleanly.
     sess.eval_str("fact = n -> n").unwrap();
-    sess.eval_str("fact :: Int -> Int\nfact = n -> if n <= 1 then 1 else n * fact (n - 1)")
+    sess.eval_str("fact :: Int -> Int\nfact = n -> if n <= 1 do 1 else n * fact (n - 1) end")
         .unwrap();
     assert_eq!(sess.eval_str("fact 5").unwrap(), Data::Integer(120));
 
@@ -1933,15 +1933,18 @@ tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} 
         defer do Tcp-Close sock end
         _ = Tcp-Write (Tcp-Write-Req {{ handle = sock, data = "HI\n" }})
         read-all = acc n ->
-            if n <= 0 then acc
-            else match Tcp-Try-Read (Tcp-Read-Req {{ handle = sock, max-bytes = 128 }}) do
-                | Tcp-Data chunk -> do
-                    next = acc ~ chunk
-                    if str-contains "\n" next then next else read-all next (n - 1)
+            if n <= 0 do
+                acc
+            else
+                match Tcp-Try-Read (Tcp-Read-Req {{ handle = sock, max-bytes = 128 }}) do
+                    | Tcp-Data chunk -> do
+                        next = acc ~ chunk
+                        if str-contains "\n" next do next else read-all next (n - 1) end
+                    end
+                    | Tcp-Eof -> acc
+                    | Tcp-Would-Block -> read-all acc (n - 1)
+                    | Tcp-Err m -> "err:" ~ m
                 end
-                | Tcp-Eof -> acc
-                | Tcp-Would-Block -> read-all acc (n - 1)
-                | Tcp-Err m -> "err:" ~ m
             end
         str-trim (read-all "" 64)
     end

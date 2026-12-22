@@ -1,7 +1,7 @@
 @pub { run-all, Pt }
 record Pt = { x :: Int, y :: Int }
 mut log = []
-go-pt = Pt { x, y } n -> if n == 0 then x + y else go-pt (Pt { x = x + 1, y = y + 2 }) (n - 1)
+go-pt = Pt { x, y } n -> if n == 0 do x + y else go-pt (Pt { x = x + 1, y = y + 2 }) (n - 1) end
 run-all = k -> do
     res = do
         defer (log := [..log, "done"])

@@ -94,8 +94,8 @@ assert-eq ("kikko" ~ "-" ~ "script", "a"~"b", [1, 2] ++ [3, 4]) ("kikko-script",
 - Bindings are immutable by default (`x = 10`). Shadowing an immutable binding creates a new lexical binding (`x = x + 1`), whereas accidentally writing `x = ...` to shadow a live `mut x` in the same scope is rejected statically (use `x := ...` to mutate or choose a distinct name).
 - Standalone type signature lines (`name :: A -> B can Eff`) may appear directly above `[mut] name = ...` or above the first clause of a multi-clause function without outer parentheses.
 - Adjacent multi-clause and guarded function equations (`fact 0 = 1` / `fact n = n * fact (n - 1)`, `abs-val n if n < 0 = -n` / `abs-val n = n`) group automatically into a curried function + exhaustive `match`.
-- Explicit local mutability requires `mut` at declaration and `:=` at mutation. Direct `:=` statements are valid in `if ... then x := 1 else x := 2` branches and lambda bodies (`d -> total := total + d`) without wrapping in a single-statement `do ... end` block.
-- All code blocks use `do ... end` (newline-delimited), evaluating statements sequentially and yielding the final expression.
+- Explicit local mutability requires `mut` at declaration and `:=` at mutation. Direct `:=` statements are valid in `if ... do x := 1 else x := 2 end` branches and lambda bodies (`d -> total := total + d`) without wrapping in a nested `do ... end` block.
+- All code blocks and conditionals use `do ... end` (newline-delimited), evaluating statements sequentially and yielding the final expression; `if cond do ... [else if cond2 do ...]* [else ...] end` shares a single closing `end` across the chain and yields `()` when `else` is omitted.
 - Parameterless thunks use `-> expr` or `-> do ... end` (desugaring to `() -> ...`).
 - `defer expr` (or `defer do ... end`) is **lexically block-scoped**: deferred actions run in LIFO order when the immediately enclosing `do ... end` block exits normally or unwinds through an unhandled condition or effect (not delayed until the enclosing function returns).
 - Static tooling (`kk check` and `kk lsp`) emits unused-variable warnings on unread local bindings, unread pattern bindings (including nominal record punning such as `Secret-Cfg { secret, host } -> host`), and unread private bindings inside `@pub` modules; silence intentionally ignored bindings with `_`, `_name`, or `field = _`.
@@ -109,7 +109,7 @@ fact 0 = 1
 fact n = n * fact (n - 1)
 
 mut total = 0
-if true then total := total + 10 else total := 0
+if true do total := total + 10 else total := 0 end
 bump = d -> total := total + d
 bump 31
 mut log = []
@@ -172,11 +172,11 @@ assert-eq (ports, [:dev, :qa, :prod] |> filter allowed) ([80, 443], [:dev, :prod
 
 KikkoScript combines strict Hindley-Milner inference with Rémy row polymorphism, unified structural `HasFields` constraints, opt-in Dotty-style Hybrid B unions (`A | B`), singleton literal types (`:prod`, `'prod'`, `0`, `true`), Castagna function intersections (`(A -> B) & (C -> D)` or `[&] (A -> B) (C -> D)`), and flow-sensitive occurrence typing inside `if` and `match` branches.
 
-- Unannotated branches unify strictly (`if cond then 1 else "a"` is a compile-time error).
-- Annotated union/base return types widen cleanly (`x :: Int | String = if cond then 1 else "a"`).
+- Unannotated branches unify strictly (`if cond do 1 else "a" end` is a compile-time error).
+- Annotated union/base return types widen cleanly (`x :: Int | String = if cond do 1 else "a" end`).
 - **Unified `HasFields` constraints (`r has { field :: T } => ...`)**: Structural record polymorphism preserves the caller's exact concrete nominal record type across function boundaries using `r has { field :: T } => r -> ...` (combinable with traits as `(To-String[a], r has { val :: a }) => r -> String`, or `r has {} => ...` for any non-opaque record). Open record annotations (`{ field :: T, .. }`) desugar to the same unified `HasFields` constraint machinery, while `opaque record` types are rejected by `HasFields` outside their defining module.
 - **Untagged record union narrowing**: Matching a union of a record and non-record (or distinct nominal records) emits runtime `IsRecord` guards so `match` and `if is-record x` narrow cleanly without requiring wrapper ADTs.
-- Type aliases, nominal ADTs, nominal records, opaque types/records (`opaque type Token = | Token String`, `opaque record Handle = { id :: Int }`), `where` boundary contracts (`type Port = Int where p -> p >= 1 and p <= 65535`, `type Zip = String where /^ \d ** 5 $/`, `record Range = { lo :: Int, hi :: Int } where r -> r.lo <= r.hi`), inline parameter guards (`n :: Int where n > 0 -> n`), and singleton equality guard narrowing (`if env == :prod then ...`) enforce invariants across module boundaries.
+- Type aliases, nominal ADTs, nominal records, opaque types/records (`opaque type Token = | Token String`, `opaque record Handle = { id :: Int }`), `where` boundary contracts (`type Port = Int where p -> p >= 1 and p <= 65535`, `type Zip = String where /^ \d ** 5 $/`, `record Range = { lo :: Int, hi :: Int } where r -> r.lo <= r.hi`), inline parameter guards (`n :: Int where n > 0 -> n`), and singleton equality guard narrowing (`if env == :prod do ... end`) enforce invariants across module boundaries.
 
 ```kk
 type Port = Int where p -> p >= 1 and p <= 65535
@@ -264,7 +264,7 @@ safe-div = (a, b) -> do
     on-restart do
         | :use-value v -> v
     end
-    if b == 0 then raise :math/zero-div a else a / b
+    if b == 0 do raise :math/zero-div a else a / b end
 end
 
 with-fallback = fallback thunk -> do

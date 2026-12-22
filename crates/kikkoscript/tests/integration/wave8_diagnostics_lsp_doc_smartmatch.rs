@@ -256,7 +256,7 @@ res = zip-with (a b -> a ~~ b) [1, 2] [/foo/, /bar/]
 #[test]
 fn wave8_diagnostics_cover_hybrid_traits_contracts_effects_modules_and_typos() {
     // 1. Unannotated `if` branch widening hint.
-    let e_if = expect_type_err(r#"f = flag -> if flag then 42 else "nope""#);
+    let e_if = expect_type_err(r#"f = flag -> if flag do 42 else "nope" end"#);
     assert!(
         e_if.contains("annotate with `Int | String`"),
         "missing union opt-in hint:\n{}",

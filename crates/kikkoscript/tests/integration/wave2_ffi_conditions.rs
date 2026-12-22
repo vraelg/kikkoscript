@@ -401,7 +401,9 @@ end
     let progress_script = format!(
         r#"
 effect Ping
-loop = n -> acc -> if n <= 0 then acc else do
+loop = n -> acc -> if n <= 0 do
+    acc
+else
     step = do
         on-raise err do
             | (:iter/abort, k) -> k
@@ -1529,7 +1531,7 @@ effect Snap
 type Nest = | Base (() -> Int) | Wrap List[Nest]
 mut x = 55
 getter = -> x
-wrap = n -> v -> if n <= 0 then v else wrap (n - 1) (Wrap [v])
+wrap = n -> v -> if n <= 0 do v else wrap (n - 1) (Wrap [v]) end
 w = wrap 70 (Base getter)
 echoed = Snap w
 x := 999

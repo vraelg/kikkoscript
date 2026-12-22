@@ -9,7 +9,7 @@ get-score = r -> r.score
 handle-union :: (Metric-A | Metric-B | String) -> Int
 handle-union = x -> match x do
     | Metric-A { score, name } -> score + str-len name
-    | Metric-B { weight } -> if weight > 0.0e0 then 1 else 0
+    | Metric-B { weight } -> if weight > 0.0e0 do 1 else 0 end
     | s -> str-len s
 end
 

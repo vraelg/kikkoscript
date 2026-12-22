@@ -117,35 +117,37 @@ std = mod do
 
         pad-col = width text -> do
             len = str-len text
-            if len >= width then
+            if len >= width do
                 text ~ "  "
             else
                 text ~ (str-repeat (width - len) " ")
+            end
         end
 
         ;;; Renders clean, deterministic `--help` text for `spec`.
         format-help :: Cmd-Spec -> String
         format-help = spec -> match spec do
             | Cmd-Spec info -> do
-                header = if str-is-empty info.about then
+                header = if str-is-empty info.about do
                     info.name
                 else
                     info.name ~ " -- " ~ info.about
-                arg-usage = str-join " " (map (a -> if a.required then "<" ~ a.name ~ ">" else "[" ~ a.name ~ "]") info.args)
-                sub-usage = if is-empty info.subcommands then "" else "<SUBCOMMAND>"
+                end
+                arg-usage = str-join " " (map (a -> if a.required do "<" ~ a.name ~ ">" else "[" ~ a.name ~ "]" end) info.args)
+                sub-usage = if is-empty info.subcommands do "" else "<SUBCOMMAND>" end
                 usage-parts = filter (s -> not (str-is-empty s)) [info.name, "[OPTIONS]", sub-usage, arg-usage]
                 usage = "USAGE:\n    " ~ (str-join " " usage-parts)
-                sub-sec = if is-empty info.subcommands then
+                sub-sec = if is-empty info.subcommands do
                     ""
-                else do
+                else
                     rows = map (sub -> match sub do
                         | Cmd-Spec s -> "    " ~ (pad-col 20 s.name) ~ s.about
                     end) info.subcommands
                     "\n\nSUBCOMMANDS:\n" ~ (str-join "\n" rows)
                 end
-                arg-sec = if is-empty info.args then
+                arg-sec = if is-empty info.args do
                     ""
-                else do
+                else
                     rows = map (a -> "    " ~ (pad-col 20 a.name) ~ a.help) info.args
                     "\n\nARGS:\n" ~ (str-join "\n" rows)
                 end
@@ -161,14 +163,15 @@ std = mod do
                         | Some sh -> "-" ~ sh ~ ", --" ~ o.name ~ " <" ~ o.value-name ~ ">"
                         | None -> "    --" ~ o.name ~ " <" ~ o.value-name ~ ">"
                     end
-                    req-note = if o.required then " (required)" else ""
+                    req-note = if o.required do " (required)" else "" end
                     "    " ~ (pad-col 24 lhs) ~ o.help ~ req-note
                 end) info.opts
                 help-row = "    " ~ (pad-col 24 "-h, --help") ~ "Print help information"
-                ver-rows = if str-is-empty info.version then
+                ver-rows = if str-is-empty info.version do
                     []
                 else
                     ["    " ~ (pad-col 24 "-V, --version") ~ "Print version information"]
+                end
                 all-opt-rows = flag-rows ++ opt-rows ++ [help-row] ++ ver-rows
                 opt-sec = "\n\nOPTIONS:\n" ~ (str-join "\n" all-opt-rows)
                 str-concat [header, "\n\n", usage, sub-sec, arg-sec, opt-sec]
@@ -177,7 +180,7 @@ std = mod do
 
         nth-opt = (idx, xs) -> match xs do
             | [] -> None
-            | [h, ..t] -> if idx == 0 then Some h else if idx < 0 then None else nth-opt (idx - 1, t)
+            | [h, ..t] -> if idx == 0 do Some h else if idx < 0 do None else nth-opt (idx - 1, t) end
         end
 
         append-opt = (key, val, opt-map) -> do
@@ -196,10 +199,11 @@ std = mod do
                     | Some _ -> check-opts (tail, cur-opts)
                     | None -> match o.default do
                         | Some d -> check-opts (tail, map-assoc o.name [d] cur-opts)
-                        | None -> if o.required then
+                        | None -> if o.required do
                             Err ("Missing required option `--" ~ o.name ~ "`")
                         else
                             check-opts (tail, cur-opts)
+                        end
                     end
                 end
             end
@@ -207,13 +211,13 @@ std = mod do
                 | Err msg -> Cli-Err msg
                 | Ok final-opts -> do
                     req-count = count (filter (a -> a.required) info.args)
-                    if count pos-args < req-count then do
+                    if count pos-args < req-count do
                         missing-name = match nth-opt (count pos-args, info.args) do
                             | Some a -> a.name
                             | None -> "ARG"
                         end
                         Cli-Err ("Missing required argument `<" ~ missing-name ~ ">`")
-                    end else if not (is-empty info.subcommands) and is-empty pos-args then
+                    else if not (is-empty info.subcommands) and is-empty pos-args do
                         Cli-Err ("Expected a subcommand for `" ~ info.name ~ "` (run with `--help` for usage)")
                     else
                         Cli-Ok (Parsed-Cli {
@@ -223,6 +227,7 @@ std = mod do
                             args = pos-args,
                             rest = rest-args,
                         })
+                    end
                 end
             end
         end
@@ -268,26 +273,28 @@ std = mod do
                             | [ch, ..rest-cs] -> match find-flag-short (ch, info.flags) do
                                 | Some f -> consume-short (rest-cs, set-conj f.name fs, om, rem-argv)
                                 | None -> match find-opt-short (ch, info.opts) do
-                                    | Some o -> if is-empty rest-cs then
+                                    | Some o -> if is-empty rest-cs do
                                         match rem-argv do
                                             | [val, ..tail2] -> step (tail2, fs, append-opt (o.name, val, om), pos-args)
                                             | [] -> Cli-Err ("Option `-" ~ ch ~ "` requires a value")
                                         end
                                     else
                                         step (rem-argv, fs, append-opt (o.name, str-join "" rest-cs, om), pos-args)
+                                    end
                                     | None -> Cli-Err ("Unknown short flag `-" ~ ch ~ "`")
                                 end
                             end
                         end
                         consume-short (chars, flags-set, opt-map, tail)
                     end
-                    | [tok, ..tail] -> if is-empty pos-args and not (is-empty info.subcommands) then
+                    | [tok, ..tail] -> if is-empty pos-args and not (is-empty info.subcommands) do
                         match find-subcmd (tok, info.subcommands) do
                             | Some sub -> parse-with-path (sub, [..cmd-path, tok], tail)
                             | None -> Cli-Err ("Unknown subcommand `" ~ tok ~ "`")
                         end
                     else
                         step (tail, flags-set, opt-map, [..pos-args, tok])
+                    end
                 end
                 step (argv, #{}, {}, [])
             end

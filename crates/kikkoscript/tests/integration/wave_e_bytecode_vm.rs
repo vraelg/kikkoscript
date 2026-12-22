@@ -15,7 +15,7 @@ use kikkoscript::{
 #[test]
 fn wave_e_uncurry_tier1_tail_call_self_n_and_superinstructions() {
     let src = r#"
-sum-to = n acc -> if n == 0 then acc else sum-to (n - 1) (acc + n)
+sum-to = n acc -> if n == 0 do acc else sum-to (n - 1) (acc + n) end
 sum-to 10000 0
 "#;
     let (lambda, _) = compile_source_checked(Source::source(src)).expect("compile");
@@ -72,7 +72,7 @@ f 10 3
 fn wave_e_partial_application_paps_host_call_fn_and_par_purity() {
     let src = r#"
 add3 = a b c -> a + b * 10 + c * 100
-sum-to = n acc -> if n == 0 then acc else sum-to (n - 1) (acc + n)
+sum-to = n acc -> if n == 0 do acc else sum-to (n - 1) (acc + n) end
 p1 = add3 1
 p2 = add3 1 2
 g = sum-to 5
@@ -143,7 +143,7 @@ r4 = do
 end
 
 ; Over-applied tail recursion loop (1,500 iterations in O(1) stack).
-loop-over = n acc -> if n == 0 then acc else id loop-over (n - 1) (acc + n)
+loop-over = n acc -> if n == 0 do acc else id loop-over (n - 1) (acc + n) end
 r5 = loop-over 1500 0
 
 ; Over-applied `resume`: `handle` body returns a closure, handler calls `(k.resume 10) 32`.
@@ -292,7 +292,7 @@ open-x = r -> r.x
 fn wave_e_move_add_con_preserves_vaporization_cow_linearity() {
     // 1. Dead-local numeric `acc + 1` fuses to `Opcode::MoveAddCon`.
     let add_src = r#"
-count-up = n acc -> if n == 0 then acc else count-up (n - 1) (acc + 1)
+count-up = n acc -> if n == 0 do acc else count-up (n - 1) (acc + 1) end
 count-up 4000 0
 "#;
     let (add_lambda, _) = compile_source_checked(Source::source(add_src)).expect("compile add");
@@ -308,7 +308,7 @@ count-up 4000 0
 
     // 2. Dead-local string `acc ~ "a"` emits `Move` + `Concat`, preserving FBIP CoW linearity.
     let src = r#"
-build = n acc -> if n == 0 then acc else build (n - 1) (acc ~ "a")
+build = n acc -> if n == 0 do acc else build (n - 1) (acc ~ "a") end
 str-len (build 4000 "")
 "#;
     let (lambda, _) = compile_source_checked(Source::source(src)).expect("compile");
@@ -371,10 +371,10 @@ fn wave10_tuple_worker_wrapper_move_add_and_same_closure_suspend_soundness() {
     //    (both zero-capture and capturing outer variables, plus non-tail tuple recursion).
     let src = r#"
 make-summer = offset -> do
-    go = (n, acc) -> if n <= 0 then acc + offset else go (n - 1, acc + n)
+    go = (n, acc) -> if n <= 0 do acc + offset else go (n - 1, acc + n) end
     go
 end
-tree = (n, k) -> if n <= 1 then k else tree (n - 1, k) + tree (n - 2, k)
+tree = (n, k) -> if n <= 1 do k else tree (n - 1, k) + tree (n - 2, k) end
 s = make-summer 7
 (s (2000, 0), tree (10, 2))
 "#;
@@ -400,7 +400,7 @@ s = make-summer 7
     // 2. First-class self-reference falls back cleanly without breaking ABI.
     let escape_src = r#"
 apply = (g, pair) -> g pair
-f = (n, acc) -> if n <= 0 then acc else apply (f, (n - 1, acc + n))
+f = (n, acc) -> if n <= 0 do acc else apply (f, (n - 1, acc + n)) end
 (f (10, 0), f (5, 0))
 "#;
     let esc: (i64, i64) = Host::sandbox(500_000)
@@ -414,21 +414,27 @@ f = (n, acc) -> if n <= 0 then acc else apply (f, (n - 1, acc + n))
 effect Ping
 mut log = []
 helper = x -> x + 100
-deep = n -> if n == 0 then helper (Ping ()) else do
+deep = n -> if n == 0 do
+    helper (Ping ())
+else
     defer do log := log ++ [n] end
-    if n == 2 then do
+    if n == 2 do
         on-effect k do | Ping () -> k.resume 5 end
         deep (n - 1)
-    end else deep (n - 1)
+    else
+        deep (n - 1)
+    end
 end
 r1 = deep 4
 
 r2 = do
     on-restart do | :escape v -> v end
-    rec-abort = n -> if n == 0 then do
+    rec-abort = n -> if n == 0 do
         on-effect k do | Ping () -> k.restart :escape 77 end
         Ping ()
-    end else rec-abort (n - 1)
+    else
+        rec-abort (n - 1)
+    end
     rec-abort 5
 end
 (r1, r2, log)
@@ -508,7 +514,7 @@ end
     // 2. Seam 2: RecordUpdate field move (`TakeFieldAt`) runs O(N) within 512 KiB.
     let rec_src = r#"
 record St = { xs :: List[Int] }
-build = (n, st) -> if n <= 0 then st else build (n - 1, St { ..st, xs = st.xs ++ [n] })
+build = (n, st) -> if n <= 0 do st else build (n - 1, St { ..st, xs = st.xs ++ [n] }) end
 list-len ((build (3000, St { xs = [] })).xs)
 "#;
     let (rec_lam, _) = compile_source_checked(Source::source(rec_src)).expect("compile rec");
@@ -575,7 +581,7 @@ step = (st, n) -> do
     Tick ()
     St { ..st, xs = append-one (st.xs, n) }
 end
-build = (n, st) -> if n <= 0 then st else build (n - 1, step (st, n))
+build = (n, st) -> if n <= 0 do st else build (n - 1, step (st, n)) end
 count ((build (3000, St { xs = [] })).xs)
 "#;
     let n4: i64 = Host::sandbox(25_000_000)
@@ -707,7 +713,7 @@ do
     before = f 5
     f := x -> do
         h = () -> f (x - 1)
-        if x <= 0 then 0 else h ()
+        if x <= 0 do 0 else h () end
     end
     before + f 2
 end
@@ -721,13 +727,15 @@ end
 mut f = x -> x + 100
 do
     on-raise do | _ -> -1 end
-    if false then do
+    if false do
         f := x -> do
             h = () -> f (x - 1)
-            if x <= 0 then 0 else h ()
+            if x <= 0 do 0 else h () end
         end
         ()
-    end else ()
+    else
+        ()
+    end
     f 5
 end
 "#;

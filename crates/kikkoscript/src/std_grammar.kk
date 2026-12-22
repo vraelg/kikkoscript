@@ -145,7 +145,7 @@ __grammar-typed-one = red rule-name alias-opt kids -> do
     go = rem -> match rem do
         | [] -> Err ("Missing expected child `" ~ rule-name ~ "` in CST")
         | [k, ..rest] ->
-            if __grammar-typed-child-matches rule-name alias-opt k then red k else go rest
+            if __grammar-typed-child-matches rule-name alias-opt k do red k else go rest end
     end
     go kids
 end
@@ -154,10 +154,11 @@ __grammar-typed-opt = red rule-name alias-opt kids -> do
     go = rem -> match rem do
         | [] -> Ok None
         | [k, ..rest] ->
-            if __grammar-typed-child-matches rule-name alias-opt k then
-            __grammar-typed-bind (red k) (v -> Ok (Some v))
-        else
-            go rest
+            if __grammar-typed-child-matches rule-name alias-opt k do
+                __grammar-typed-bind (red k) (v -> Ok (Some v))
+            else
+                go rest
+            end
     end
     go kids
 end
@@ -166,10 +167,11 @@ __grammar-typed-many = red rule-name alias-opt kids -> do
     go = (acc, rem) -> match rem do
         | [] -> Ok acc
         | [k, ..rest] ->
-            if __grammar-typed-child-matches rule-name alias-opt k then
-            __grammar-typed-bind (red k) (v -> go ([..acc, v], rest))
-        else
-            go (acc, rest)
+            if __grammar-typed-child-matches rule-name alias-opt k do
+                __grammar-typed-bind (red k) (v -> go ([..acc, v], rest))
+            else
+                go (acc, rest)
+            end
     end
     go ([], kids)
 end

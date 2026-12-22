@@ -327,10 +327,10 @@ stream-empty-rat = (collect-raw to-sum ([] :: List[Rat]), collect-raw to-product
     // them away, while unconstrained forward-referenced functions still generalize.
     let fwd_ok = r#"
 ping = x -> pong (inc x)
-pong = y -> if false then ping y else y
+pong = y -> if false do ping y else y end
 
 fmt-a = x -> fmt-b x
-fmt-b = y -> if false then fmt-a y else to-string y
+fmt-b = y -> if false do fmt-a y else to-string y end
 
 use-id = x -> fwd-id x
 fwd-id = x -> x
@@ -352,7 +352,7 @@ fwd-id = x -> x
 
     let bad_fwd_poly = r#"
 ping = x -> pong (inc x)
-pong = y -> if false then ping y else y
+pong = y -> if false do ping y else y end
 (ping 41, pong 1.5)
 "#;
     assert!(

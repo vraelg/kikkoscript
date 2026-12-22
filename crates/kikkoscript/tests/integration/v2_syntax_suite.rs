@@ -253,7 +253,7 @@ prod = Server-Cfg { ..base, port = 443, tls = true }
 
 ; Polymorphic record with bidirectional union field
 b :: Box[Int | String]
-b = Box { val = if false then 1 else "ok" }
+b = Box { val = if false do 1 else "ok" end }
 
 ; `end` as a record field name inside `do ... end`
 seg = Range-Span { start = 2, end = 9 }
@@ -755,11 +755,13 @@ parse-port = raw -> do
         | :use-value v -> v
         | :skip        -> -1
     end
-    if raw == "" then
+    if raw == "" do
         raise :net/empty-port
-    else match parse-int raw do
-        | Ok n  -> n
-        | Err _ -> raise :net/bad-port { :raw raw }
+    else
+        match parse-int raw do
+            | Ok n  -> n
+            | Err _ -> raise :net/bad-port { :raw raw }
+        end
     end
 end
 
@@ -780,10 +782,11 @@ r-patched = do
             has-uv = err.has-restart :use-value
             has-sk = err.has-restart :skip
             has-no = err.has-restart :missing
-            if has-uv and has-sk and not has-no and count err.restarts == 2 then
-                err.try-restart :use-value (if :raw info == Some "https" then 443 else 8080) 0
+            if has-uv and has-sk and not has-no and count err.restarts == 2 do
+                err.try-restart :use-value (if :raw info == Some "https" do 443 else 8080 end) 0
             else
                 -99
+            end
         end
     end
     handle-empty-only "https"
@@ -1531,7 +1534,7 @@ r3 = (do
 end) (step :c1 3) (step :c2 4)
 r4 = make-pair (step :over1 5) (step :over2 6)
 
-rec-sum = n acc -> if n <= 0 then acc else rec-sum (step :rec-n (n - 1)) (step :rec-acc (acc + n))
+rec-sum = n acc -> if n <= 0 do acc else rec-sum (step :rec-n (n - 1)) (step :rec-acc (acc + n)) end
 r5 = rec-sum 2 0
 
 (r1, r2, r3, r4, r5, log)
@@ -1626,7 +1629,9 @@ end
     // Tail-recursive loop with inner `do defer ... end` executes in O(1) stack frames.
     let tco_defer_src = r#"
 mut cleanups = 0
-loop-work = n acc -> if n <= 0 then acc else do
+loop-work = n acc -> if n <= 0 do
+    acc
+else
     step-val = do
         defer do cleanups := cleanups + 1 end
         1
@@ -1679,7 +1684,7 @@ total = loop-work 2000 0
     let warn_src = r#"
 loop-bad = n -> do
     defer ()
-    if n <= 0 then 0 else loop-bad (n - 1)
+    if n <= 0 do 0 else loop-bad (n - 1) end
 end
 loop-bad 5
 "#;
@@ -1738,7 +1743,7 @@ loop-bad 5
     // 4. `=` shadowing an active `mut` binding in the same function scope fails with `:=` hint.
     for bad_mut_shadow in [
         "mut x = 0\nx = 1\nx",
-        "mut x = 0\nif true then do\n    x = 1\n    x\nend else 0",
+        "mut x = 0\nif true do\n    x = 1\n    x\nelse\n    0\nend",
         "mut x = 0\n(x, y) = (1, 2)\nx + y",
     ] {
         let err = host
@@ -1760,11 +1765,11 @@ loop-bad 5
 mut x = 10
 f = x -> x + 1
 m = match Some 5 do | Some x -> x | None -> 0 end
-d = if false then do
+d = if false do
     mut y = 1
     y := 2
     y
-end else do
+else
     y = 3
     y
 end
@@ -2286,8 +2291,8 @@ first-of = t -> t.0
 
 ; 12d. Direct `:=` in `if` branches and lambda bodies
 mut total = 0
-if true then total := total + 5 else total := total + 100
-if false then total := total + 100 else total := total + 7
+if true do total := total + 5 else total := total + 100 end
+if false do total := total + 100 else total := total + 7 end
 _ = map (x -> total := total + x) [1, 2, 3]
 (bump, tag) = (x -> total := total + x, 99)
 bump 4
@@ -2381,7 +2386,7 @@ mut when = 10
 when := when + 5
 
 f-param = comment -> comment
-g-param = unless -> if true then unless else 0
+g-param = unless -> if true do unless else 0 end
 m-arm = s -> match s do
     | comment if comment != "" -> comment
     | _ -> "empty"
@@ -2548,7 +2553,7 @@ use helper-mod.{ secret-triple }
     let rat_ovf = host
         .eval_str(
             r#"
-step = (w, n) -> if n == 0 then w else step (w * 0.99 + 0.01, n - 1)
+step = (w, n) -> if n == 0 do w else step (w * 0.99 + 0.01, n - 1) end
 step (0.5, 40)
 "#,
         )
@@ -2888,7 +2893,7 @@ oob-restarted = do
     nth 99999 xs
 end
 ; 500 lookups at index 19,999 would exceed 10M steps if `nth` were O(N).
-loop-nth = (i, acc) -> if i == 0 then acc else loop-nth (i - 1, acc + nth 19999 xs)
+loop-nth = (i, acc) -> if i == 0 do acc else loop-nth (i - 1, acc + nth 19999 xs) end
 sum-nth = loop-nth (500, 0)
 basic == (true, true, true, true, true, true)
     and neg-msg == "List index cannot be negative"
@@ -2906,9 +2911,9 @@ basic == (true, true, true, true, true, true)
         .eval_str_as(
             r#"
 big = str-repeat 10000 "0123456789"
-loop-str = (i, acc) -> if i == 0 then
+loop-str = (i, acc) -> if i == 0 do
     acc
-else do
+else
     n = str-len big
     sn = str-scalar-len big
     ch = str-at 99999 big |> option-or ""
@@ -2946,9 +2951,9 @@ fast-ok and non-ascii-ok == (true, true, true, true, true, true, true, true, tru
 big-str = str-repeat 1024 "0123456789abcdef"
 big = bytes-from-str big-str
 ; 400 half-buffer slices (400 * 8 KiB = 3.2 MiB if copied) stay well under 512 KiB via zero-copy sharing.
-slice-loop = (i, acc) -> if i == 0 then
+slice-loop = (i, acc) -> if i == 0 do
     acc
-else do
+else
     s = bytes-slice 100 8292 big
     slice-loop (i - 1, acc + bytes-len s)
 end
@@ -2976,10 +2981,11 @@ total-sliced == 400 * 8192
     // 4. Multi-field `RecordUpdate` `TakeField` FBIP regardless of field order + soundness guards.
     let multi_field_src = r#"
 record St = { xs :: List[Int], count :: Int, tag :: Int }
-step = (n, st) -> if n == 0 then
+step = (n, st) -> if n == 0 do
     st
 else
     step (n - 1, St { ..st, xs = st.xs ++ [n], count = st.count + 1 })
+end
 res = step (4000, St { xs = [], count = 0, tag = 7 })
 (list-len res.xs, res.count, res.tag)
 "#;
@@ -3022,9 +3028,9 @@ mut m = {}
 mut s = #{}
 mut acc = Acc { n = 0, tag = "ok" }
 
-push-all = k -> if k == 0 then
+push-all = k -> if k == 0 do
     ()
-else do
+else
     xs := [..xs, k]
     buf := buf ~ "ab"
     m := map-assoc k k m
@@ -3126,7 +3132,7 @@ edge-ok = (
     normalize "///a/./b//../c" == "/a/c",
     normalize "" == ".",
 )
-deep-segs = map (i -> if i % 5 == 0 then ".." else "seg") (range 0 1500)
+deep-segs = map (i -> if i % 5 == 0 do ".." else "seg" end) (range 0 1500)
 deep-path = "/" ~ str-join "/" deep-segs
 deep-norm = normalize deep-path
 ; 1500 segments: 300 ".." (indices 0,5,10,...,1495). Index 0 clamps at root; 299 cancel 299 "seg"s;
@@ -3143,8 +3149,8 @@ edge-ok == (true, true, true, true, true, true, true, true, true) and deep-ok
     let uncurry_src = r#"
 record Pt = { x :: Int, y :: Int }
 
-go-pair = (a, b) n -> if n == 0 then a + b else go-pair (a + 1, b + 2) (n - 1)
-go-rec = Pt { x, y } n -> if n == 0 then x + y else go-rec (Pt { x = x + 1, y = y + 2 }) (n - 1)
+go-pair = (a, b) n -> if n == 0 do a + b else go-pair (a + 1, b + 2) (n - 1) end
+go-rec = Pt { x, y } n -> if n == 0 do x + y else go-rec (Pt { x = x + 1, y = y + 2 }) (n - 1) end
 
 partial-pair = go-pair (10, 20)
 partial-rec = go-rec (Pt { x = 10, y = 20 })

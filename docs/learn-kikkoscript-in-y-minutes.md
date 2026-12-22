@@ -127,13 +127,13 @@ mut (lo, hi) = (10, 20)
 (lo, hi) := (hi, lo)
 assert-eq (retries, lo, hi) (1, 20, 10)
 
-; ML-style `if ... then ... else ...` plus prelude macros
+; Elixir-style `if ... do ... [else ...] end` plus prelude macros
 ; (`when`, `unless`, `if-not`, `if-let`, `when-match`, `when-pipe`, `some-pipe`, `comment`)
-label = if retries > 0 then 'retried' else 'first-try'
+label = if retries > 0 do 'retried' else 'first-try' end
 assert-eq label 'retried'
 assert-eq (if-not (retries == 0) 'has-retries' 'none') 'has-retries'
-assert-eq (if-let n = Some 10 then n + 5 else 0) 15
-assert-eq (when-match Ok v = Ok 7 then v * 2 else 0) 14
+assert-eq (if-let n = Some 10 do n + 5 else 0 end) 15
+assert-eq (when-match Ok v = Ok 7 do v * 2 else 0 end) 14
 assert-eq (comment do ignored-scratch-code 1 + 'x' end) ()
 when (retries > 0) do
     retries := retries + 1
@@ -493,7 +493,7 @@ Rust requires wrapping heterogeneous values in a nominal `enum` (`Val::Int(443)`
 Clojure skips wrappers and puts raw values straight into open maps. KikkoScript
 takes **Scala 3 (Dotty)'s** middle path (**Hybrid B**):
 
-- Unannotated code stays **strict Hindley-Milner** (accidental `if c then 443 else "8080"` fails immediately).
+- Unannotated code stays **strict Hindley-Milner** (accidental `if c do 443 else "8080" end` fails immediately).
 - Annotating a union `A | B` opts into **untagged set-theoretic unions** (open heterogeneous maps without wrapper enums), narrowed safely via flow-sensitive `is-*` occurrence typing and Castagna subtraction.
 - Singleton `:keyword` unions (`:prod | :dev`) also check exhaustively with zero wildcard boilerplate.
 
@@ -534,22 +534,26 @@ assert-eq (tier-port :prod, tier-port :dev) (443, 8080)
 
 ; Conjunctive `and` / `not` occurrence narrowing in `if`
 score-val = (x :: Int | String) ->
-    if is-string x and str-len x > 0 then str-len x
-    else if not (is-string x) then x + 1
-    else 0
+    if is-string x and str-len x > 0 do
+        str-len x
+    else if not (is-string x) do
+        x + 1
+    else
+        0
+    end
 assert-eq (score-val 'kikko', score-val 41, score-val '') (5, 42, 0)
 ```
 
 Accidental unannotated branch mismatches and un-narrowed union ops are rejected statically:
 
 ```kk,compile_fail
-bad = flag -> if flag then 443 else "8080"
+bad = flag -> if flag do 443 else "8080" end
 bad
 ```
 
 ```kk,compile_fail
 pick :: Bool -> Int | String
-pick = flag -> if flag then 42 else "oops"
+pick = flag -> if flag do 42 else "oops" end
 (pick false) + 1
 ```
 
@@ -634,7 +638,7 @@ end
 ; duplicates, cap at 3 entries, and compute names + `(total-weight, count)` in ONE pass
 live-flow = filtering is-live |> then-flow dedupe |> then-flow (taking 3)
 stats-sink = sink-both (mapping service-weight to-sum) to-count
-    |> sink-map ((total, n) -> (total, if n == 0 then 0 else total / n))
+    |> sink-map ((total, n) -> (total, if n == 0 do 0 else total / n end))
 dual-sink = sink-both (mapping service-label to-list) stats-sink
 (live-names, (total-weight, avg-weight)) = services |> collect dual-sink live-flow
 assert-eq (live-names, total-weight, avg-weight) (['edge-api', 'canary', 'billing'], 100, 33)
@@ -722,7 +726,7 @@ type Zip = String where /^ \d ** 5 $/
 recovered = do
     on-raise err do
         | :std/contract-failed (Contract-Fail { contract, .. }) ->
-            err.restart :use-value (if contract == 'Zip' then '00000' else '')
+            err.restart :use-value (if contract == 'Zip' do '00000' else '' end)
     end
     z :: Zip = 'not-a-zip'
     z

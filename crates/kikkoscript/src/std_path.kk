@@ -31,16 +31,17 @@ std = mod do
         ; Internal O(N) helper collapsing `.` and `..` segments cleanly via
         ; right-to-left parent-skip cancellation and O(1) amortized CoW append.
         collapse-segments = (abs, segs) -> do
-            push-ups = (n, acc) -> if n <= 0 then acc else push-ups (n - 1, [..acc, ".."])
+            push-ups = (n, acc) -> if n <= 0 do acc else push-ups (n - 1, [..acc, ".."]) end
             step = (remaining, skip, acc) -> match remaining do
-                | [] -> list-reverse (if abs then acc else push-ups (skip, acc))
+                | [] -> list-reverse (if abs do acc else push-ups (skip, acc) end)
                 | ["", ..rest] -> step (rest, skip, acc)
                 | [".", ..rest] -> step (rest, skip, acc)
                 | ["..", ..rest] -> step (rest, skip + 1, acc)
-                | [seg, ..rest] -> if skip > 0 then
+                | [seg, ..rest] -> if skip > 0 do
                     step (rest, skip - 1, acc)
                 else
                     step (rest, 0, [..acc, seg])
+                end
             end
             step (list-reverse segs, 0, [])
         end
@@ -48,18 +49,19 @@ std = mod do
         ;;; Normalizes a POSIX path by collapsing duplicate `/` separators and
         ;;; resolving `.` and `..` segments purely lexically (no filesystem IO).
         normalize :: String -> String
-        normalize = p -> if str-is-empty p then
+        normalize = p -> if str-is-empty p do
             "."
-        else do
+        else
             abs = is-abs p
             segs = collapse-segments (abs, str-split "/" p)
             joined = str-join "/" segs
-            if abs then
+            if abs do
                 "/" ~ joined
-            else if str-is-empty joined then
+            else if str-is-empty joined do
                 "."
             else
                 joined
+            end
         end
 
         ;;; Alias for `normalize`.
@@ -69,14 +71,15 @@ std = mod do
         ;;; Joins two POSIX path segments (`a` and `b`) and normalizes the result.
         ;;; If `b` is absolute, returns `normalize b`.
         join :: String -> String -> String
-        join = a b -> if is-abs b then
+        join = a b -> if is-abs b do
             normalize b
-        else if str-is-empty a then
+        else if str-is-empty a do
             normalize b
-        else if str-is-empty b then
+        else if str-is-empty b do
             normalize a
         else
             normalize (a ~ "/" ~ b)
+        end
 
         ;;; Alias for `join`.
         path-join :: String -> String -> String
@@ -106,28 +109,31 @@ std = mod do
 
         ; Strips trailing `/` characters except when the entire path is `/`.
         strip-trailing-slashes = p -> do
-            go = s -> if str-scalar-len s > 1 and str-ends-with "/" s then
+            go = s -> if str-scalar-len s > 1 and str-ends-with "/" s do
                 go (str-scalar-slice 0 (str-scalar-len s - 1) s)
             else
                 s
+            end
             go p
         end
 
         ;;; Splits a POSIX path into `(dirname, basename)`.
         split :: String -> (String, String)
-        split = p -> if str-is-empty p then
+        split = p -> if str-is-empty p do
             (".", "")
-        else do
+        else
             cleaned = strip-trailing-slashes p
-            if cleaned == "/" then
+            if cleaned == "/" do
                 ("/", "")
-            else match last-slash-index cleaned do
-                | None -> (".", cleaned)
-                | Some 0 -> ("/", str-scalar-slice 1 (str-scalar-len cleaned) cleaned)
-                | Some idx -> (
-                    str-scalar-slice 0 idx cleaned,
-                    str-scalar-slice (idx + 1) (str-scalar-len cleaned) cleaned,
-                )
+            else
+                match last-slash-index cleaned do
+                    | None -> (".", cleaned)
+                    | Some 0 -> ("/", str-scalar-slice 1 (str-scalar-len cleaned) cleaned)
+                    | Some idx -> (
+                        str-scalar-slice 0 idx cleaned,
+                        str-scalar-slice (idx + 1) (str-scalar-len cleaned) cleaned,
+                    )
+                end
             end
         end
 
@@ -206,19 +212,21 @@ std = mod do
         with-ext = new-ext p -> do
             (d, b) = split p
             base-stem = stem b
-            suffix = if str-is-empty new-ext then
+            suffix = if str-is-empty new-ext do
                 ""
-            else if str-starts-with "." new-ext then
+            else if str-starts-with "." new-ext do
                 new-ext
             else
                 "." ~ new-ext
+            end
             file = base-stem ~ suffix
-            if d == "." and not (str-starts-with "./" p) then
+            if d == "." and not (str-starts-with "./" p) do
                 file
-            else if d == "/" then
+            else if d == "/" do
                 "/" ~ file
             else
                 d ~ "/" ~ file
+            end
         end
 
         ;;; Alias for `with-ext`.
@@ -237,17 +245,18 @@ std = mod do
         relative = base target -> do
             nb = normalize base
             nt = normalize target
-            if is-abs nb != is-abs nt then
+            if is-abs nb != is-abs nt do
                 nt
-            else do
-                to-segs = p -> if p == "/" or p == "." then
+            else
+                to-segs = p -> if p == "/" or p == "." do
                     []
                 else
                     filter (s -> not (str-is-empty s)) (str-split "/" p)
+                end
                 (rem-base, rem-target) = drop-common-prefix (to-segs nb, to-segs nt)
                 ups = map (_ -> "..") rem-base
                 all-segs = ups ++ rem-target
-                if is-empty all-segs then "." else str-join "/" all-segs
+                if is-empty all-segs do "." else str-join "/" all-segs end
             end
         end
 

@@ -82,7 +82,7 @@ outer-wrap 42
 #[test]
 fn snapshot_bytecode_disassembly() {
     let src = r#"
-sum-to = n acc -> if n == 0 then acc else sum-to (n - 1) (acc + n)
+sum-to = n acc -> if n == 0 do acc else sum-to (n - 1) (acc + n) end
 sum-to 10 0
 "#;
     let (lambda, _) = compile_source_checked(Source::named(src, "sum_to.kk"))

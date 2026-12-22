@@ -90,8 +90,362 @@ fn split_arms_on_bar(tokens: &[Spanned<TokenTree>]) -> Vec<&[Spanned<TokenTree>]
     arm_slices
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IfInnerOwner {
+    HandleBeforeWith,
+    BindBeforeEq,
+    ExpectDo { min_expr_start: Option<usize> },
+}
+
+fn is_if_cond_prefix_tok(tok: &TokenTree) -> bool {
+    matches!(tok, TokenTree::Op(_, _))
+        || matches!(
+            tok,
+            TokenTree::Iden(s)
+                if matches!(
+                    s.as_str(),
+                    "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where"
+                )
+        )
+}
+
+#[inline(never)]
+fn ast_contains_direct_defer(root: &AST) -> bool {
+    let mut stack = vec![root];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            AST::Base(base) => match base {
+                Base::Defer(_) => return true,
+                Base::Block(_)
+                | Base::Module(_, _)
+                | Base::Handle { .. }
+                | Base::Restart { .. } => {}
+                Base::Tuple(xs) | Base::List(xs) => {
+                    for x in xs {
+                        stack.push(&x.item);
+                    }
+                }
+                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                    for (_, v) in fs {
+                        stack.push(&v.item);
+                    }
+                }
+                Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
+                    stack.push(&b.item);
+                    for (_, v) in fs {
+                        stack.push(&v.item);
+                    }
+                }
+                Base::Assign(_, e)
+                | Base::DeclareMut(_, e)
+                | Base::MutAssign(_, e)
+                | Base::Field(e, _)
+                | Base::UnaryOp(_, e)
+                | Base::TypeAscribe(e, _)
+                | Base::Raise(e)
+                | Base::Warn(e) => stack.push(&e.item),
+                Base::TypeUse(tu) => stack.push(&tu.0.item),
+                Base::Call(a, b) | Base::BinOp(_, a, b) => {
+                    stack.push(&a.item);
+                    stack.push(&b.item);
+                }
+                Base::If(c, t, e) => {
+                    stack.push(&c.item);
+                    stack.push(&t.item);
+                    stack.push(&e.item);
+                }
+                Base::Match(s, arms) => {
+                    stack.push(&s.item);
+                    for a in arms {
+                        if let Some(g) = &a.guard {
+                            stack.push(&g.item);
+                        }
+                        stack.push(&a.body.item);
+                    }
+                }
+                _ => {}
+            },
+            AST::Lambda(_) => {}
+            AST::Sugar(sugar) => match sugar {
+                crate::construct::tree::Sugar::Group(e) => stack.push(&e.item),
+                crate::construct::tree::Sugar::Form(xs) => {
+                    for x in xs {
+                        stack.push(&x.item);
+                    }
+                }
+                crate::construct::tree::Sugar::Comp(a, b)
+                | crate::construct::tree::Sugar::Is(a, b) => {
+                    stack.push(&a.item);
+                    stack.push(&b.item);
+                }
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn find_if_body_block(
+    trees: &[Spanned<TokenTree>],
+    cond_start: usize,
+    kw_span: &Span,
+) -> Result<usize, Syntax> {
+    let mut inner: Vec<IfInnerOwner> = Vec::new();
+    for (k, tok) in trees.iter().enumerate().skip(cond_start) {
+        let prev_is_dot =
+            k > cond_start && matches!(&trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
+        match &tok.item {
+            TokenTree::Block(_) => {
+                if let Some(&IfInnerOwner::ExpectDo { min_expr_start }) = inner.last() {
+                    let is_inner_expr_block = min_expr_start == Some(k)
+                        || (min_expr_start.is_some()
+                            && k > cond_start
+                            && is_if_cond_prefix_tok(&trees[k - 1].item));
+                    if !is_inner_expr_block {
+                        inner.pop();
+                    }
+                    continue;
+                }
+                if !inner.is_empty() {
+                    continue;
+                }
+                if k == cond_start {
+                    if k + 1 >= trees.len() {
+                        return Err(Syntax::error("Expected a condition after `if`", kw_span));
+                    }
+                    continue;
+                }
+                if is_if_cond_prefix_tok(&trees[k - 1].item) {
+                    continue;
+                }
+                return Ok(k);
+            }
+            TokenTree::Op(op, _) if op == "=" => {
+                if matches!(inner.last(), Some(IfInnerOwner::BindBeforeEq)) {
+                    *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
+                        min_expr_start: Some(k + 1),
+                    };
+                }
+            }
+            TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
+                "handle" | "restart" => inner.push(IfInnerOwner::HandleBeforeWith),
+                "with" => {
+                    if matches!(inner.last(), Some(IfInnerOwner::HandleBeforeWith)) {
+                        *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
+                            min_expr_start: None,
+                        };
+                    }
+                }
+                "if-let" | "when-match" => inner.push(IfInnerOwner::BindBeforeEq),
+                "if" => {
+                    if !matches!(inner.last(), Some(IfInnerOwner::BindBeforeEq)) {
+                        inner.push(IfInnerOwner::ExpectDo {
+                            min_expr_start: Some(k + 1),
+                        });
+                    }
+                }
+                "match" | "grammar" | "actions" | "when-pipe" | "some-pipe" => {
+                    inner.push(IfInnerOwner::ExpectDo {
+                        min_expr_start: Some(k + 1),
+                    });
+                }
+                "handler" | "mod" => {
+                    inner.push(IfInnerOwner::ExpectDo {
+                        min_expr_start: None,
+                    });
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if cond_start < trees.len() && matches!(&trees[cond_start].item, TokenTree::Block(_)) {
+        return Err(Syntax::error("Expected a condition after `if`", kw_span));
+    }
+    let err_span = trees
+        .last()
+        .map(|t| t.span.clone())
+        .unwrap_or_else(|| kw_span.clone());
+    Err(Syntax::error(
+        "Expected `do ... end` block after `if` condition",
+        &err_span,
+    ))
+}
+
+enum SplitIfBlock<'a> {
+    SingleLine {
+        then_slice: &'a [Spanned<TokenTree>],
+        else_slice: Option<&'a [Spanned<TokenTree>]>,
+    },
+    MultiLine {
+        then_lines: Vec<Spanned<Vec<Spanned<TokenTree>>>>,
+        else_lines: Option<Vec<Spanned<Vec<Spanned<TokenTree>>>>>,
+    },
+}
+
+#[inline(never)]
+fn split_if_block_lines<'a>(
+    lines: &'a [Spanned<Vec<Spanned<TokenTree>>>],
+) -> Result<SplitIfBlock<'a>, Syntax> {
+    if lines.len() == 1 {
+        let line = &lines[0];
+        let mut else_pos: Option<usize> = None;
+        for (tok_idx, tok) in line.item.iter().enumerate() {
+            let prev_is_dot = tok_idx > 0
+                && matches!(&line.item[tok_idx - 1].item, TokenTree::Op(op, _) if op == ".");
+            if !prev_is_dot && matches!(&tok.item, TokenTree::Iden(s) if s == "else") {
+                if else_pos.is_some() {
+                    return Err(Syntax::error(
+                        "Duplicate `else` branch in `if` expression",
+                        &tok.span,
+                    ));
+                }
+                else_pos = Some(tok_idx);
+            }
+        }
+        if let Some(pos) = else_pos {
+            let else_sp = &line.item[pos].span;
+            let before = &line.item[..pos];
+            if before.is_empty() {
+                return Err(Syntax::error(
+                    "Expected an expression before `else` in `if` expression",
+                    else_sp,
+                ));
+            }
+            let after = &line.item[pos + 1..];
+            if after.is_empty() {
+                return Err(Syntax::error(
+                    "Expected an expression after `else` in `if` expression",
+                    else_sp,
+                ));
+            }
+            return Ok(SplitIfBlock::SingleLine {
+                then_slice: before,
+                else_slice: Some(after),
+            });
+        }
+        return Ok(SplitIfBlock::SingleLine {
+            then_slice: &line.item,
+            else_slice: None,
+        });
+    }
+
+    let mut then_lines: Vec<Spanned<Vec<Spanned<TokenTree>>>> = Vec::new();
+    let mut else_lines: Vec<Spanned<Vec<Spanned<TokenTree>>>> = Vec::new();
+    let mut else_kw_span: Option<Span> = None;
+
+    for line in lines {
+        let mut else_pos: Option<usize> = None;
+        for (tok_idx, tok) in line.item.iter().enumerate() {
+            let prev_is_dot = tok_idx > 0
+                && matches!(&line.item[tok_idx - 1].item, TokenTree::Op(op, _) if op == ".");
+            if !prev_is_dot && matches!(&tok.item, TokenTree::Iden(s) if s == "else") {
+                if else_kw_span.is_some() || else_pos.is_some() {
+                    return Err(Syntax::error(
+                        "Duplicate `else` branch in `if` expression",
+                        &tok.span,
+                    ));
+                }
+                else_pos = Some(tok_idx);
+            }
+        }
+
+        if let Some(pos) = else_pos {
+            else_kw_span = Some(line.item[pos].span.clone());
+            let before = &line.item[..pos];
+            if !before.is_empty() {
+                let sp = Spanned::build(before).unwrap_or_else(|| line.span.clone());
+                then_lines.push(Spanned::new(before.to_vec(), sp));
+            }
+            let after = &line.item[pos + 1..];
+            if !after.is_empty() {
+                let sp = Spanned::build(after).unwrap_or_else(|| line.span.clone());
+                else_lines.push(Spanned::new(after.to_vec(), sp));
+            }
+        } else if else_kw_span.is_some() {
+            else_lines.push(line.clone());
+        } else {
+            then_lines.push(line.clone());
+        }
+    }
+
+    if let Some(else_sp) = else_kw_span {
+        if then_lines.is_empty() {
+            return Err(Syntax::error(
+                "Expected an expression before `else` in `if` expression",
+                &else_sp,
+            ));
+        }
+        if else_lines.is_empty() {
+            return Err(Syntax::error(
+                "Expected an expression after `else` in `if` expression",
+                &else_sp,
+            ));
+        }
+        Ok(SplitIfBlock::MultiLine {
+            then_lines,
+            else_lines: Some(else_lines),
+        })
+    } else {
+        Ok(SplitIfBlock::MultiLine {
+            then_lines,
+            else_lines: None,
+        })
+    }
+}
+
 impl Parser {
-    /// Parses ML-style `if <cond> then <then-expr> [else <else-expr>]`.
+    #[inline(never)]
+    fn parse_if_single_slice(
+        &mut self,
+        slice: &[Spanned<TokenTree>],
+        fallback_span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if Self::block_phaser_keyword(slice).is_none()
+            && Self::as_standalone_sig_line(slice).is_none()
+            && Self::as_fn_clause_line(slice).is_none()
+        {
+            let expr = self.expr(&mut Cursor::new(slice), Prec::None)?;
+            if ast_contains_direct_defer(&expr.item) {
+                let sp = expr.span.clone();
+                return Ok(Spanned::new(AST::Base(Base::Block(vec![expr])), sp));
+            }
+            return Ok(expr);
+        }
+        let sp = Spanned::build(slice).unwrap_or_else(|| fallback_span.clone());
+        let line = Spanned::new(slice.to_vec(), sp.clone());
+        self.parse_if_branch(&[line], &sp)
+    }
+
+    #[inline(never)]
+    fn parse_if_branch(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if lines.len() == 1 {
+            return self.parse_if_single_slice(&lines[0].item, span);
+        }
+        let block = self.parse_block(lines, span)?;
+        let unwrap_single = matches!(
+            &block.item,
+            AST::Base(Base::Block(stmts))
+                if stmts.len() == 1 && !ast_contains_direct_defer(&stmts[0].item)
+        );
+        if unwrap_single {
+            if let crate::construct::tree::AstParts::Base(Base::Block(mut stmts)) =
+                block.item.into_parts()
+            {
+                return Ok(stmts.pop().unwrap());
+            }
+            unreachable!();
+        }
+        Ok(block)
+    }
+
+    /// Parses `if <cond> do <then-body> [else [if <cond2> do ...] <else-body>] end`.
+    #[inline(never)]
     pub(super) fn parse_if(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -100,64 +454,66 @@ impl Parser {
         cur.idx += 1; // consume `if`
 
         if cur.idx >= cur.trees.len()
-            || matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "then" || s == "else")
+            || matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "else")
         {
             return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
 
-        let cond = self.expr(cur, Prec::Or)?;
-
-        if cur.idx >= cur.trees.len()
-            || !matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "then")
-        {
-            let err_span = cur.trees
-                .get(cur.idx)
-                .map(|t| t.span.clone())
-                .unwrap_or_else(|| cond.span.clone());
-            return Err(Syntax::error(
-                "Expected `then` after `if` condition (e.g. `if cond then expr else other`)",
-                &err_span,
-            ));
+        let cond_start = cur.idx;
+        let block_idx = find_if_body_block(cur.trees, cond_start, &kw_span)?;
+        if block_idx == cond_start {
+            return Err(Syntax::error("Expected a condition after `if`", &kw_span));
         }
-        let then_kw_span = cur.trees[cur.idx].span.clone();
-        cur.idx += 1; // consume `then`
 
-        if cur.idx >= cur.trees.len()
-            || matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "else")
-        {
+        let mut cond_cur = Cursor::new(&cur.trees[cond_start..block_idx]);
+        let cond = self.expr(&mut cond_cur, Prec::Or)?;
+        if !cond_cur.is_eof() {
             return Err(Syntax::error(
-                "Expected an expression after `then`",
-                &then_kw_span,
+                "Unexpected token in `if` condition before `do`",
+                &cur.trees[cond_start + cond_cur.idx].span,
             ));
         }
 
-        let then_branch = self.expr_in_branch_or_lambda(cur)?;
+        let block_tree = &cur.trees[block_idx];
+        let block_span = block_tree.span.clone();
+        let lines = match &block_tree.item {
+            TokenTree::Block(lines) => lines,
+            _ => unreachable!(),
+        };
+        cur.idx = block_idx + 1;
 
-        let (else_branch, end_span) = if cur.idx < cur.trees.len()
-            && matches!(&cur.trees[cur.idx].item, TokenTree::Iden(s) if s == "else")
-        {
-            let else_kw_span = cur.trees[cur.idx].span.clone();
-            cur.idx += 1; // consume `else`
-            if cur.idx >= cur.trees.len() {
-                return Err(Syntax::error(
-                    "Expected an expression after `else`",
-                    &else_kw_span,
-                ));
+        let (then_branch, else_branch) = match split_if_block_lines(lines)? {
+            SplitIfBlock::SingleLine {
+                then_slice,
+                else_slice,
+            } => {
+                let tb = self.parse_if_single_slice(then_slice, &block_span)?;
+                let eb = match else_slice {
+                    Some(es) => self.parse_if_single_slice(es, &block_span)?,
+                    None => Spanned::new(AST::Base(Base::Lit(Lit::Unit)), block_span.clone()),
+                };
+                (tb, eb)
             }
-            let branch = self.expr_in_branch_or_lambda(cur)?;
-            let span = branch.span.clone();
-            (branch, span)
-        } else {
-            let span = then_branch.span.clone();
-            (
-                Spanned::new(AST::Base(Base::Lit(Lit::Unit)), span.clone()),
-                span,
-            )
+            SplitIfBlock::MultiLine {
+                then_lines,
+                else_lines,
+            } => {
+                let then_span = Spanned::build(&then_lines).unwrap_or_else(|| block_span.clone());
+                let tb = self.parse_if_branch(&then_lines, &then_span)?;
+                let eb = match else_lines {
+                    Some(el) => {
+                        let else_span = Spanned::build(&el).unwrap_or_else(|| block_span.clone());
+                        self.parse_if_branch(&el, &else_span)?
+                    }
+                    None => Spanned::new(AST::Base(Base::Lit(Lit::Unit)), block_span.clone()),
+                };
+                (tb, eb)
+            }
         };
 
         Ok(Spanned::new(
             AST::Base(Base::if_expr(cond, then_branch, else_branch)),
-            Span::combine(&kw_span, &end_span),
+            Span::combine(&kw_span, &block_span),
         ))
     }
 
@@ -415,7 +771,7 @@ impl Parser {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
-                    "then" | "else" | "and" | "or" | "with" | "do" | "end" | "_"
+                    "else" | "and" | "or" | "with" | "do" | "end" | "_"
                 )
             {
                 return Err(Syntax::error(
@@ -747,7 +1103,7 @@ impl Parser {
                 | TokenTree::Set(_)
                 | TokenTree::Block(_) => true,
                 TokenTree::Iden(s) => {
-                    !matches!(s.as_str(), "then" | "else" | "and" | "or" | "with" | "as")
+                    !matches!(s.as_str(), "else" | "and" | "or" | "with" | "as")
                 }
                 TokenTree::Op(op, spacing) => {
                     matches!(op.as_str(), "-" | "+" | ".")
@@ -968,7 +1324,7 @@ impl Parser {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
-                    "then" | "else" | "and" | "or" | "with" | "do" | "end" | "_"
+                    "else" | "and" | "or" | "with" | "do" | "end" | "_"
                 )
             {
                 return Err(Syntax::error(

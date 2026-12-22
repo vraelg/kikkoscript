@@ -9,7 +9,7 @@ use crate::{
     common::Source,
     compat::*,
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
-    construct::token::{Delim, Token},
+    construct::token::{Delim, DoEndElseTracker, Token},
 };
 
 const INDENT_WIDTH: usize = 4;
@@ -76,6 +76,9 @@ struct OpenDelim {
     outer_type_mode: TypeMode,
     /// Kind of `do ... end` block (`Normal`, `Trait`, `TypeAdt`, or `Match`).
     block_kind: BlockKind,
+    /// Tracks same-line `else if ... do` / `else if-let ... do` / `else when-match ... do`
+    /// chains inside `Delim::DoEnd` so chained `do` openers share the enclosing `end`.
+    else_tracker: DoEndElseTracker,
 }
 
 /// Escapes an arbitrary Rust string into a safe KikkoScript double-quoted
@@ -320,6 +323,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut prev_on_line: Option<&RawToken<'_>> = None;
     let mut prev_was_unary_sign = false;
     let mut prev_line_last_tok: Option<&RawToken<'_>> = None;
+    let mut prev_tok_was_do_open = false;
     let mut line_tok_count: usize = 0;
     let mut type_mode = TypeMode::Value;
     let mut pending_block_kind = BlockKind::Normal;
@@ -339,13 +343,13 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             if gap.has_newline {
                 // Record the last token of the finishing line for continuation heuristics.
                 prev_line_last_tok = Some(&tokens[idx - 1]);
-                let delim_just_opened_on_prev_line = matches!(tokens[idx - 1].token, Token::Open(_))
-                    || is_do_open_token(
-                        tokens,
-                        idx - 1,
-                        &delim_stack,
-                        /* after_push */ true,
-                    );
+                let delim_just_opened_on_prev_line =
+                    matches!(tokens[idx - 1].token, Token::Open(_)) || prev_tok_was_do_open;
+                if let Some(d) = delim_stack.last_mut() {
+                    if d.delim == Delim::DoEnd {
+                        d.else_tracker.on_sep();
+                    }
+                }
                 out.push('\n');
                 at_line_start = true;
                 prev_on_line = None;
@@ -408,9 +412,17 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         if at_line_start {
             // Compute the indentation for this new line.
             let leading_closes = count_leading_closes(src, tokens, idx, &delim_stack);
+            let is_do_end_else_line = leading_closes == 0
+                && delim_stack.last().is_some_and(|d| d.delim == Delim::DoEnd)
+                && matches!(&tok.token, Token::Iden(kw) if kw == "else")
+                && !tokens
+                    .get(idx + 1)
+                    .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
             let base_indent = if leading_closes > 0 {
                 let target_idx = delim_stack.len().saturating_sub(leading_closes);
                 delim_stack.get(target_idx).map_or(0, |d| d.close_indent)
+            } else if is_do_end_else_line {
+                delim_stack.last().map_or(0, |d| d.close_indent)
             } else {
                 let mut indent = delim_stack.last().map_or(0, |d| d.inner_indent);
                 if should_continuation_indent(
@@ -450,7 +462,10 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         // Update delimiter stack and type-context state machine.
         let prev_is_dot = prev_on_line
             .is_some_and(|p| matches!(&p.token, Token::Op(op, _) if op == "."));
+        let prev_tok_is_dot =
+            idx > 0 && matches!(&tokens[idx - 1].token, Token::Op(op, _) if op == ".");
         let next_tok = tokens.get(idx + 1);
+        let mut cur_tok_was_do_open = false;
         match tok.token {
             Token::Open(ref delim) => {
                 let is_record_body = type_mode == TypeMode::RecordDeclHeader
@@ -468,6 +483,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     is_type_delim,
                     outer_type_mode,
                     block_kind: BlockKind::Normal,
+                    else_tracker: DoEndElseTracker::default(),
                 });
                 if is_record_body {
                     type_mode = TypeMode::Value;
@@ -477,31 +493,51 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 if let Some(popped) = delim_stack.pop() {
                     type_mode = popped.outer_type_mode;
                 }
-            }
-            _ if is_do_open_token(tokens, idx, &delim_stack, false) => {
-                let (is_type_delim, block_kind) = match type_mode {
-                    TypeMode::TypeDeclBody => (true, BlockKind::TypeAdt),
-                    TypeMode::TraitHeader => (false, BlockKind::Trait),
-                    TypeMode::ImplHeader => (false, BlockKind::Normal),
-                    _ => {
-                        let bk = pending_block_kind;
-                        (false, bk)
+                if let Some(d) = delim_stack.last_mut() {
+                    if d.delim == Delim::DoEnd {
+                        d.else_tracker.on_nested_group_complete();
                     }
-                };
-                pending_block_kind = BlockKind::Normal;
-                delim_stack.push(OpenDelim {
-                    delim: Delim::DoEnd,
-                    close_indent: current_line_indent,
-                    inner_indent: current_line_indent + 1,
-                    is_type_delim,
-                    outer_type_mode: TypeMode::Value,
-                    block_kind,
-                });
-                type_mode = TypeMode::Value;
+                }
+            }
+            _ if is_do_open_token(tokens, idx, &delim_stack) => {
+                cur_tok_was_do_open = true;
+                let is_chain_do = delim_stack
+                    .last_mut()
+                    .is_some_and(|d| d.delim == Delim::DoEnd && d.else_tracker.on_do());
+                if is_chain_do {
+                    pending_block_kind = BlockKind::Normal;
+                    type_mode = TypeMode::Value;
+                } else {
+                    let (is_type_delim, block_kind) = match type_mode {
+                        TypeMode::TypeDeclBody => (true, BlockKind::TypeAdt),
+                        TypeMode::TraitHeader => (false, BlockKind::Trait),
+                        TypeMode::ImplHeader => (false, BlockKind::Normal),
+                        _ => {
+                            let bk = pending_block_kind;
+                            (false, bk)
+                        }
+                    };
+                    pending_block_kind = BlockKind::Normal;
+                    delim_stack.push(OpenDelim {
+                        delim: Delim::DoEnd,
+                        close_indent: current_line_indent,
+                        inner_indent: current_line_indent + 1,
+                        is_type_delim,
+                        outer_type_mode: TypeMode::Value,
+                        block_kind,
+                        else_tracker: DoEndElseTracker::default(),
+                    });
+                    type_mode = TypeMode::Value;
+                }
             }
             _ if is_end_close_token(tokens, idx, &delim_stack) => {
                 if let Some(popped) = delim_stack.pop() {
                     type_mode = popped.outer_type_mode;
+                }
+                if let Some(d) = delim_stack.last_mut() {
+                    if d.delim == Delim::DoEnd {
+                        d.else_tracker.on_nested_group_complete();
+                    }
                 }
                 pending_block_kind = BlockKind::Normal;
             }
@@ -520,8 +556,18 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         &mut pending_block_kind,
                     );
                 }
+                if let Some(d) = delim_stack.last_mut() {
+                    if d.delim == Delim::DoEnd {
+                        let next_is_field_op = next_tok.is_some_and(|n| {
+                            matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::")
+                        });
+                        d.else_tracker
+                            .on_token(&tok.token, prev_tok_is_dot, next_is_field_op);
+                    }
+                }
             }
         }
+        prev_tok_was_do_open = cur_tok_was_do_open;
 
         if (tok.text.starts_with("\"\"\"") || tok.text.starts_with("'''"))
             && tok.text.contains('\n')
@@ -577,12 +623,7 @@ fn push_indent(out: &mut String, level: usize) {
     }
 }
 
-fn is_do_open_token(
-    tokens: &[RawToken<'_>],
-    idx: usize,
-    delim_stack: &[OpenDelim],
-    after_push: bool,
-) -> bool {
+fn is_do_open_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
     if !matches!(&tokens[idx].token, Token::Iden(s) if s == "do") {
         return false;
     }
@@ -604,11 +645,7 @@ fn is_do_open_token(
             _ => {}
         }
     }
-    let enclosing = if after_push {
-        delim_stack.len().checked_sub(2).and_then(|i| delim_stack.get(i))
-    } else {
-        delim_stack.last()
-    };
+    let enclosing = delim_stack.last();
     let in_curly = enclosing.is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
     let next_is_eq = tokens
         .get(idx + 1)
@@ -829,7 +866,7 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | ">="
                     | "~~"
             )
-    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "then" | "else" | "and" | "or" | "with"))
+    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
 }
 
 fn should_continuation_indent(
@@ -1091,7 +1128,7 @@ fn update_type_mode_for_token(
             }
             Token::Iden(kw)
                 if !prev_is_dot
-                    && matches!(kw.as_str(), "then" | "else" | "with" | "where") =>
+                    && matches!(kw.as_str(), "else" | "with" | "where") =>
             {
                 *type_mode = TypeMode::Value;
             }
@@ -1109,7 +1146,7 @@ fn update_type_mode_for_token(
                 if !prev_is_dot
                     && matches!(
                         kw.as_str(),
-                        "if" | "then" | "else" | "and" | "or" | "with" | "as" | "where"
+                        "if" | "else" | "and" | "or" | "with" | "as" | "where"
                     ) =>
             {
                 *type_mode = TypeMode::Value;
@@ -1487,7 +1524,7 @@ safe-div = a b -> do
     on-restart do
         | :use-value v -> v
     end
-    if b == 0 then raise :std/zero-div { :op \"div\" } else a / b
+    if b == 0 do raise :std/zero-div { :op \"div\" } else a / b end
 end
 
 peek = match do
@@ -1557,5 +1594,91 @@ end
         assert_eq!(once, expected);
         let twice = format_source(&once).expect("reformat c2");
         assert_eq!(once, twice, "c2 formatting must be idempotent");
+    }
+
+    #[test]
+    fn formats_option_i_if_chains_if_let_and_when_match_idempotently() {
+        let messy = "\
+single = if a do 1 else 2 end
+chain1 = if c1 do 1 else if c2 do 2 else 3 end
+
+classify = x -> if x < 0 do
+  neg = -x
+  neg
+  else if x == 0 do
+    0
+  else if x < 10 do
+    x * 2
+  else
+    x + 1
+  end
+
+nested = if a do
+  1
+else
+  if b do
+    2
+  else
+    3
+  end
+end
+
+opt = if-let v = m do
+  v + 1
+else if-let w = m2 do
+  w + 2
+else
+  0
+end
+
+res = when-match Ok x if x > 0 = r do
+  x
+else
+  -1
+end
+";
+        let expected = "\
+single = if a do 1 else 2 end
+chain1 = if c1 do 1 else if c2 do 2 else 3 end
+
+classify = x -> if x < 0 do
+    neg = -x
+    neg
+else if x == 0 do
+    0
+else if x < 10 do
+    x * 2
+else
+    x + 1
+end
+
+nested = if a do
+    1
+else
+    if b do
+        2
+    else
+        3
+    end
+end
+
+opt = if-let v = m do
+    v + 1
+else if-let w = m2 do
+    w + 2
+else
+    0
+end
+
+res = when-match Ok x if x > 0 = r do
+    x
+else
+    -1
+end
+";
+        let once = format_source(messy).expect("format option I conditionals");
+        assert_eq!(once, expected);
+        let twice = format_source(&once).expect("reformat option I conditionals");
+        assert_eq!(once, twice, "option I formatting must be idempotent");
     }
 }
