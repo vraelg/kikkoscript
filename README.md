@@ -60,7 +60,7 @@ patterns, and discarding whatever doesn't survive scrutiny.
 > + Dotty-style opt-in `A | B` unions + occurrence typing + singleton guard narrowing + unified Maranget/Castagna
 > exhaustiveness + automatic ADT variance + static multi-parameter `trait`/`impl` dictionaries with effect-row capture
 > + `opaque type`/`opaque record` module sealing + Nickel-style `where` boundary contracts and inline `where` guards),
-> first-class `:keyword` / `:ns/name` atoms, lowercase `true`/`false` booleans, bare `{ :k v }` persistent maps, `#:ns{ :k v, :_/opt-out v }` auto-namespaced maps, `#{...}` callable sets (`Set a <: a -> Bool`) with compile-time duplicate-literal detection, `#_` structural discard,
+> first-class `:keyword` / `:ns/name` atoms, lowercase `true`/`false` booleans, bare `{ :k v }` persistent maps, `#:ns{ :k v, :_/opt-out v }` auto-namespaced maps, `#{...}` callable sets (`Set[a] <: a -> Bool`) with compile-time duplicate-literal detection, `#_` structural discard,
 > strict non-automagic operators (`+`/`-` numeric, `~` strings, `++` sequences) with language-wide whitespace-sensitive spacing and tight prefix unary `+x`/`-x`/`.field`,
 > postfix `pat as whole` aliases, point-free `match do | ... end`, multi-clause function equations,
 > private-by-default `@pub` modules with Rust-native `src/lib.kk` layout and zero ambient siblings,

@@ -449,7 +449,7 @@ type TomlVal =
     | TStr String
     | TInt Int
     | TBool Bool
-    | TArr [TomlVal]
+    | TArr List[TomlVal]
 
 strip-quotes = s -> do
     t = str-trim s
@@ -601,7 +601,7 @@ fire-rules [
 ]
 "#;
     let hm_ty = typecheck_with_prelude(Source::source(rules_hm)).expect("O'Doyle Rules");
-    assert_eq!(hm_ty.to_string(), "[Player-Status]");
+    assert_eq!(hm_ty.to_string(), "List[Player-Status]");
     let res = eval_kk(rules_hm);
     assert!(res.to_string().contains("remaining-hp: 45"));
     assert!(res.to_string().contains("remaining-hp: 50"));
@@ -633,8 +633,8 @@ type Json =
     | JBool Bool
     | JInt Int
     | JStr String
-    | JArr [Json]
-    | JObj (Map String Json)
+    | JArr List[Json]
+    | JObj Map[String, Json]
 
 jq-step = (node, seg) -> match node do
     | JObj m -> map-get seg m
@@ -699,7 +699,7 @@ proptest! {
             format!(
                 r#"
 effect Bump
-record State-Rec a b = {{ x :: a, tag :: b }}
+record State-Rec[a, b] = {{ x :: a, tag :: b }}
 id = x -> x
 bump-rec = r -> State-Rec {{ ..r, x = r.x + Bump 1 }}
 mut acc = {a}
@@ -974,11 +974,11 @@ end
 
 type Ini-Ast =
     | A-Pair (String, String)
-    | A-Section (String, [Ini-Ast])
-    | A-Doc [Ini-Ast]
+    | A-Section (String, List[Ini-Ast])
+    | A-Doc List[Ini-Ast]
     | A-Text String
 
-record Ini-Actions f = {
+record Ini-Actions[f] = {
     pair :: f,
     header :: f,
     section :: f,
@@ -1176,20 +1176,20 @@ if is-int x then "int" else "str"
     let open_row_exploit = r#"
 record Bad-Row = { a :: Int, bad :: Bool }
 f = r -> do
-    m :: Map String (Int | String) = record-to-map r
+    m :: Map[String, Int | String] = record-to-map r
     m
 end
 f (Bad-Row { a = 1, bad = true })
 "#;
     assert!(
         kikkoscript::typecheck_with_prelude(Source::source(open_row_exploit)).is_err(),
-        "Hybrid B must reject Bool flowing through open-row record-to-map into Map String (Int | String)"
+        "Hybrid B must reject Bool flowing through open-row record-to-map into Map[String, Int | String]"
     );
 
     let open_row_valid = r#"
 record Good-Row = { a :: Int, b :: String }
 f = r -> do
-    m :: Map String (Int | String) = record-to-map r
+    m :: Map[String, Int | String] = record-to-map r
     m
 end
 m = f (Good-Row { a = 1, b = "ok" })
@@ -1203,7 +1203,7 @@ map-count m
     let mut dos_code = String::from("type U0 = Int | String\n");
     let mut deep_val = "true".to_string();
     for i in 1..=14 {
-        dos_code.push_str(&format!("type U{} = [U{}] | Float\n", i, i - 1));
+        dos_code.push_str(&format!("type U{} = List[U{}] | Float\n", i, i - 1));
         deep_val = format!("[{}]", deep_val);
     }
     dos_code.push_str(&format!("x :: U14 = {}\nx\n", deep_val));
@@ -1219,7 +1219,7 @@ map-count m
     //    compound Pattern::Typed, generic polymorphic calls, and ADT constructors
     let bidir_code = r#"
 effect Ask
-record Endpoint p = { host :: String, port :: p }
+record Endpoint[p] = { host :: String, port :: p }
 
 handled :: Int | String = handle do
     if Ask () then 42 else "from-body"
@@ -1234,22 +1234,22 @@ end with do
 end
 
 base = Endpoint { host = "localhost", port = 80 }
-updated :: Endpoint (Int | String) = Endpoint { ..base, port = "8080" }
+updated :: Endpoint[Int | String] = Endpoint { ..base, port = "8080" }
 
-joined :: [Int | String] = [1] ++ ["two"]
+joined :: List[Int | String] = [1] ++ ["two"]
 
 (p1, p2) :: (Int | String, Int | String) = (if true then 1 else "a", if false then 2 else "b")
 (q1 :: Int | String, q2 :: Int) = (if false then 1 else "q", 9)
 
 wrap = x -> [x]
-wrapped :: [Int | String] = wrap (if true then 7 else "seven")
+wrapped :: List[Int | String] = wrap (if true then 7 else "seven")
 
-m1 :: Map String (Int | String) = map-from [("a", 1), ("b", "two")]
-m2 :: Map String (Int | String) = map-assoc "c" 3 m1
-s1 :: Set (Int | String) = set-from [1, "two"]
+m1 :: Map[String, Int | String] = map-from [("a", 1), ("b", "two")]
+m2 :: Map[String, Int | String] = map-assoc "c" 3 m1
+s1 :: Set[Int | String] = set-from [1, "two"]
 
-type Boxed a = | Boxed a
-b1 :: Boxed (Int | String) = Boxed (if true then 10 else "ten")
+type Boxed[a] = | Boxed a
+b1 :: Boxed[Int | String] = Boxed (if true then 10 else "ten")
 
 (
     handled,
@@ -1308,7 +1308,7 @@ castagna-bool = (x :: Bool | Int | String) -> match x do
     | s if is-string s -> str-len s
 end
 
-castagna-list = (x :: [Int] | String) -> match x do
+castagna-list = (x :: List[Int] | String) -> match x do
     | [] -> 0
     | [h, .._] -> h
     | s if is-string s -> str-len s
@@ -1321,7 +1321,7 @@ castagna-rec-tup = (x :: Host-Port | (Int, Int) | String) -> match x do
 end
 
 narrow-bytes = (x :: Bytes | String) -> if is-bytes x then bytes-len x else str-len x
-narrow-f64 = (x :: F64Array | [Float]) -> if is-f64-array x then f64-len x else count x
+narrow-f64 = (x :: F64Array | List[Float]) -> if is-f64-array x then f64-len x else count x
 narrow-rx = (x :: Regex | String) -> if is-regex x then
     match regex-match x "123" do | Some m -> str-len m.text | None -> 0 end
 else
@@ -1396,7 +1396,7 @@ normalize = (x :: Int | String | Bool) -> match x do
     | s if is-string s -> s
 end
 
-cfg :: Map String (Int | String) = map-from [("port", 443), ("host", "kikko")]
+cfg :: Map[String, Int | String] = map-from [("port", 443), ("host", "kikko")]
 "#;
     let formatted = kikkoscript::format_source(union_fmt_src)
         .expect("formatter must handle Hybrid B union annotations cleanly");
@@ -1533,25 +1533,25 @@ type Sem-Res =
 
 record Walk-Env = {
     has-brick :: Bool,
-    vars :: Set String,
+    vars :: Set[String],
     lambda-param :: String,
 }
 
-record Nix-Actions f = {
+record Nix-Actions[f] = {
     attr-assign :: f,
     var-ref :: f,
     opt-attrs :: f,
     pkg-item :: f,
 }
 
-record Count-Actions f = {
+record Count-Actions[f] = {
     attr-assign :: f,
     top :: f,
     attrset :: f,
     attr-entry :: f,
 }
 
-record Brick-Actions f = {
+record Brick-Actions[f] = {
     header :: f,
     section :: f,
     top :: f,

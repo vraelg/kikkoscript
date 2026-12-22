@@ -1,6 +1,6 @@
 use std.path.{ normalize }
 
-record Acc-State = { xs :: [Int], count :: Int, tag :: Int }
+record Acc-State = { xs :: List[Int], count :: Int, tag :: Int }
 record Pt-Pair = { x :: Int, y :: Int }
 
 step-rec = (n, st) -> if n == 0 then

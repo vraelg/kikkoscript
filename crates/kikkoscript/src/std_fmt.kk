@@ -15,20 +15,20 @@ std = mod do
             fmt-pad-left, fmt-pad-right, transfer-case,
         }
 
-        ;;; Re-exported `To-String` conversion function (`To-String a => a -> String`).
-        fmt-to-string :: To-String a => a -> String
+        ;;; Re-exported `To-String` conversion function (`To-String[a] => a -> String`).
+        fmt-to-string :: To-String[a] => a -> String
         fmt-to-string = val -> to-string val
 
         ;;; Formats every element of `xs` via `To-String` and concatenates them in one pass.
-        fmt-concat :: To-String a => [a] -> String
+        fmt-concat :: To-String[a] => List[a] -> String
         fmt-concat = xs -> str-concat (map to-string xs)
 
         ;;; Formats every element of `xs` via `To-String` and joins them with `sep`.
-        fmt-join :: To-String a => String -> [a] -> String
+        fmt-join :: To-String[a] => String -> List[a] -> String
         fmt-join = sep xs -> str-join sep (map to-string xs)
 
         ;;; Joins `lines` with `\n`.
-        fmt-lines :: [String] -> String
+        fmt-lines :: List[String] -> String
         fmt-lines = lines -> str-join "\n" lines
 
         ;;; Wraps `body` between `open` and `close` delimiters.
@@ -36,7 +36,7 @@ std = mod do
         fmt-bracket = open close body -> str-concat [open, body, close]
 
         ;;; Formats a `key = value` pair using `To-String` on `val`.
-        fmt-kv :: To-String a => String -> a -> String
+        fmt-kv :: To-String[a] => String -> a -> String
         fmt-kv = key val -> str-concat [key, " = ", to-string val]
 
         ;;; Prefixes every non-empty line in `text` with `spaces` ASCII spaces.

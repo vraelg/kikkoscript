@@ -236,7 +236,7 @@ impl Unifier {
                     let Some(def) = self.scopes.type_defs.get(name) else {
                         return Err(Syntax::error(
                             &format!(
-                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), List[T], Set[T], Map[K, V], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
                                 name, name, name
                             ),
                             &te.span,
@@ -929,7 +929,7 @@ impl Unifier {
                         let display = crate::common::nominal_display_name(name);
                         return Err(Syntax::error(
                             &format!(
-                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), [T], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
+                                "Unknown type `{}` (built-in types are Int, Float, Bool, String, Keyword, (), List[T], Set[T], Map[K, V], (A, B), {{ k :: T }}, A -> B, or declare `type {} = ...` / `record {} = {{ ... }}`)",
                                 display, display, display
                             ),
                             span,

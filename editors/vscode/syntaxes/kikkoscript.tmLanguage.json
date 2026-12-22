@@ -292,8 +292,20 @@
       "match": "(?<![A-Za-z0-9_-])(?:true|false)(?![A-Za-z0-9_-])"
     },
     "labels-and-types": {
-      "name": "entity.name.type.kikkoscript",
-      "match": "\\b[A-Z][A-Za-z0-9_-]*\\b"
+      "patterns": [
+        {
+          "name": "support.type.builtin.kikkoscript",
+          "match": "(?<![A-Za-z0-9_-])(?:List|Set|Map)(?=\\[)"
+        },
+        {
+          "name": "support.type.builtin.kikkoscript",
+          "match": "(?<![A-Za-z0-9_-])(?:Int|Float|Rat|Bool|String|Bytes|Keyword|Regex|F64Array|UserData|Any|Never)(?![A-Za-z0-9_-])"
+        },
+        {
+          "name": "entity.name.type.kikkoscript",
+          "match": "\\b[A-Z][A-Za-z0-9_-]*\\b"
+        }
+      ]
     },
     "operators": {
       "name": "keyword.operator.kikkoscript",

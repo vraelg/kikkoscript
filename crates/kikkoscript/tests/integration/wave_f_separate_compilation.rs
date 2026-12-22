@@ -119,11 +119,11 @@ outer = mod do
         inner = mod do
             @pub { Label, label-of, Positive }
 
-            trait Label a = do
+            trait Label[a] = do
                 label-of :: a -> String
             end
 
-            impl Label Int = do
+            impl Label for Int = do
                 label-of = n -> "int:" ~ (to-string n)
             end
 
@@ -254,11 +254,11 @@ fn diamond_trait_impl_deduplicates_and_conflicting_impls_fail_coherence() {
         r#"
 @pub { Describe, describe }
 
-trait Describe a = do
+trait Describe[a] = do
     describe :: a -> String
 end
 
-impl Describe Int = do
+impl Describe for Int = do
     describe = n -> "n=" ~ (to-string n)
 end
 "#,
@@ -279,7 +279,7 @@ describe 99
     let val = eval_module(&dir, &mut cache);
     assert_eq!(val, Data::string("n=99"));
 
-    // Independent overlapping `impl Describe Int` in `left` and `right` must be
+    // Independent overlapping `impl Describe for Int` in `left` and `right` must be
     // rejected by coherence when `main` imports both.
     let conflict = TempDir::new("conflict_traits");
     conflict.write(
@@ -287,7 +287,7 @@ describe 99
         r#"
 @pub { Describe, describe }
 
-trait Describe a = do
+trait Describe[a] = do
     describe :: a -> String
 end
 "#,
@@ -296,7 +296,7 @@ end
         "left.kk",
         r#"
 @pub use base.{..}
-impl Describe Int = do
+impl Describe for Int = do
     describe = _ -> "left"
 end
 "#,
@@ -305,7 +305,7 @@ end
         "right.kk",
         r#"
 @pub use base.{..}
-impl Describe Int = do
+impl Describe for Int = do
     describe = _ -> "right"
 end
 "#,

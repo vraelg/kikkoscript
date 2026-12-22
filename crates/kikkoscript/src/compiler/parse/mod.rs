@@ -753,6 +753,31 @@ impl Parser {
         ))
     }
 
+    /// Splits `tokens` on top-level `,` separators, allowing an optional
+    /// trailing comma while rejecting empty leading or consecutive commas.
+    pub(super) fn split_strict_top_level_commas(
+        tokens: &[Spanned<TokenTree>],
+    ) -> Result<Vec<&[Spanned<TokenTree>]>, Syntax> {
+        let mut entries = Vec::new();
+        let mut start = 0;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if matches!(&tok.item, TokenTree::Op(op, _) if op == ",") {
+                if idx == start {
+                    return Err(Syntax::error(
+                        "Expected an item before `,`",
+                        &tok.span,
+                    ));
+                }
+                entries.push(&tokens[start..idx]);
+                start = idx + 1;
+            }
+        }
+        if start < tokens.len() {
+            entries.push(&tokens[start..]);
+        }
+        Ok(entries)
+    }
+
     /// Splits `tokens` on top-level `,` separators.
     pub(super) fn split_top_level_commas(
         tokens: &[Spanned<TokenTree>],
@@ -1293,75 +1318,30 @@ impl Parser {
         mut trees: &[Spanned<TokenTree>],
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
-        if trees.is_empty() {
-            return Ok(Spanned::new(AST::Base(Base::List(vec![])), span.clone()));
-        }
-
-        if self.in_type_expr && !trees.is_empty() {
-            // Iteratively peel nested `[...]` list wrappers in type position
-            // so deep `[[[...]]]` annotations use O(1) native stack frames.
-            let mut list_spans: Vec<Span> = Vec::new();
-            let mut cur_span = span.clone();
-            loop {
-                if trees.len() == 1 {
-                    if let TokenTree::Op(op, _) = &trees[0].item {
-                        if op == "&" || op == "|" {
-                            if !list_spans.is_empty() {
-                                return Err(Syntax::error(
-                                    "Type reduction `[&]` or `[|]` requires operand types",
-                                    &cur_span,
-                                ));
-                            }
-                            let reduce_op = if op == "&" {
-                                crate::construct::tree::TypeReduceOp::Intersection
-                            } else {
-                                crate::construct::tree::TypeReduceOp::Union
-                            };
-                            return Ok(Spanned::new(
-                                AST::Sugar(Sugar::TypeReduce(reduce_op)),
-                                cur_span,
-                            ));
-                        }
-                    }
-                    if let TokenTree::List(inner_trees) = &trees[0].item {
-                        if !inner_trees.is_empty() {
-                            if self.depth + list_spans.len() + 1 >= MAX_PARSE_DEPTH {
-                                return Err(Syntax::error(
-                                    &format!(
-                                        "Maximum expression nesting depth ({}) exceeded",
-                                        MAX_PARSE_DEPTH
-                                    ),
-                                    &trees[0].span,
-                                ));
-                            }
-                            list_spans.push(cur_span);
-                            cur_span = trees[0].span.clone();
-                            trees = inner_trees;
-                            continue;
-                        }
+        if self.in_type_expr {
+            if trees.len() == 1 {
+                if let TokenTree::Op(op, _) = &trees[0].item {
+                    if op == "&" || op == "|" {
+                        let reduce_op = if op == "&" {
+                            crate::construct::tree::TypeReduceOp::Intersection
+                        } else {
+                            crate::construct::tree::TypeReduceOp::Union
+                        };
+                        return Ok(Spanned::new(
+                            AST::Sugar(Sugar::TypeReduce(reduce_op)),
+                            span.clone(),
+                        ));
                     }
                 }
-                break;
             }
-            let mut idx = 0;
-            let mut idx_cur = Cursor::at(trees, idx);
-            let prev_depth = self.depth;
-            self.depth = self.depth.saturating_add(list_spans.len());
-            let elem_res = self.expr(&mut idx_cur, Prec::None);
-            self.depth = prev_depth;
-            let elem = elem_res?;
-            idx = idx_cur.idx;
-            if idx < trees.len() {
-                return Err(Syntax::error(
-                    "List type annotation must contain a single element type (e.g. `[Int]`)",
-                    &trees[idx].span,
-                ));
-            }
-            let mut out = Spanned::new(AST::Base(Base::List(vec![elem])), cur_span);
-            while let Some(lsp) = list_spans.pop() {
-                out = Spanned::new(AST::Base(Base::List(vec![out])), lsp);
-            }
-            return Ok(out);
+            return Err(Syntax::error(
+                "List types are written `List[T]`",
+                span,
+            ));
+        }
+
+        if trees.is_empty() {
+            return Ok(Spanned::new(AST::Base(Base::List(vec![])), span.clone()));
         }
 
         // Iteratively peel nested single-element non-spread `[ [ ... ] ]` in
@@ -1439,7 +1419,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         if self.in_type_expr {
             return Err(Syntax::error(
-                "Set types use `Set a`, not `#{...}`",
+                "Set types use `Set[a]`, not `#{...}`",
                 span,
             ));
         }
@@ -2064,6 +2044,97 @@ impl Parser {
     }
 
     #[inline(never)]
+    fn parse_type_app_prefix(&mut self, cur: &mut Cursor<'_>) -> Result<Spanned<AST>, Syntax> {
+        let mut cur_name = match &cur.trees[cur.idx].item {
+            TokenTree::Label(n) => n.clone(),
+            _ => unreachable!(),
+        };
+        let label_span = cur.trees[cur.idx].span.clone();
+        let list_tok = &cur.trees[cur.idx + 1];
+        let mut cur_span = Span::combine(&label_span, &list_tok.span);
+        let mut cur_trees: &[Spanned<TokenTree>] = match &list_tok.item {
+            TokenTree::List(items) => items,
+            _ => unreachable!(),
+        };
+        cur.idx += 2;
+
+        // Iteratively peel nested single-argument `Name[Inner[...]]` chains in
+        // O(1) native stack frames while enforcing `MAX_PARSE_DEPTH`.
+        let mut outer_layers: Vec<(String, Span)> = Vec::new();
+        loop {
+            if cur_trees.is_empty() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected at least one type argument inside `[...]` for `{}`",
+                        cur_name
+                    ),
+                    &cur_span,
+                ));
+            }
+            let arg_slices = Self::split_strict_top_level_commas(cur_trees)?;
+            if arg_slices.len() == 1
+                && arg_slices[0].len() == 2
+                && matches!(arg_slices[0][0].item, TokenTree::Label(_))
+                && matches!(arg_slices[0][1].item, TokenTree::List(_))
+            {
+                if self.depth + outer_layers.len() + 1 >= MAX_PARSE_DEPTH {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Maximum expression nesting depth ({}) exceeded",
+                            MAX_PARSE_DEPTH
+                        ),
+                        &arg_slices[0][0].span,
+                    ));
+                }
+                let inner_name = match &arg_slices[0][0].item {
+                    TokenTree::Label(n) => n.clone(),
+                    _ => unreachable!(),
+                };
+                let inner_span =
+                    Span::combine(&arg_slices[0][0].span, &arg_slices[0][1].span);
+                let inner_trees = match &arg_slices[0][1].item {
+                    TokenTree::List(items) => items,
+                    _ => unreachable!(),
+                };
+                outer_layers.push((cur_name, cur_span));
+                cur_name = inner_name;
+                cur_span = inner_span;
+                cur_trees = inner_trees;
+                continue;
+            }
+
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(outer_layers.len());
+            let args_res: Result<Vec<Spanned<AST>>, Syntax> = (|| {
+                let mut args = Vec::with_capacity(arg_slices.len());
+                for slice in arg_slices {
+                    let mut arg_cur = Cursor::new(slice);
+                    let arg = self.expr(&mut arg_cur, Prec::None)?;
+                    if !arg_cur.is_eof() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unexpected trailing tokens in type argument of `{}`",
+                                cur_name
+                            ),
+                            &slice[arg_cur.idx].span,
+                        ));
+                    }
+                    args.push(arg);
+                }
+                Ok(args)
+            })();
+            self.depth = prev_depth;
+            let args = args_res?;
+
+            let mut out = Spanned::new(AST::Sugar(Sugar::TypeApp(cur_name, args)), cur_span);
+            while let Some((oname, ospan)) = outer_layers.pop() {
+                out = Spanned::new(AST::Sugar(Sugar::TypeApp(oname, vec![out])), ospan);
+            }
+            return Ok(out);
+        }
+    }
+
+    #[inline(never)]
     fn parse_nominal_record_prefix(&mut self, cur: &mut Cursor<'_>) -> Result<Spanned<AST>, Syntax> {
         let rec_name = match &cur.trees[cur.idx].item {
             TokenTree::Label(n) => n.clone(),
@@ -2090,6 +2161,14 @@ impl Parser {
             self.parse_op_prefix(name, spacing, cur)?
         } else if let TokenTree::Iden(iden) = &cur.trees[cur.idx].item {
             self.parse_iden_prefix(iden, cur)?
+        } else if self.in_type_expr
+            && matches!(cur.trees[cur.idx].item, TokenTree::Label(_))
+            && matches!(
+                cur.trees.get(cur.idx + 1).map(|t| &t.item),
+                Some(TokenTree::List(_))
+            )
+        {
+            self.parse_type_app_prefix(cur)?
         } else if !self.in_type_expr
             && matches!(cur.trees[cur.idx].item, TokenTree::Label(_))
             && matches!(

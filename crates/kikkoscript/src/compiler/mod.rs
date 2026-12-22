@@ -536,7 +536,8 @@ pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
             AST::Sugar(s) => match s {
                 crate::construct::tree::Sugar::Form(xs)
                 | crate::construct::tree::Sugar::TypeUnion(xs)
-                | crate::construct::tree::Sugar::TypeIntersection(xs) => {
+                | crate::construct::tree::Sugar::TypeIntersection(xs)
+                | crate::construct::tree::Sugar::TypeApp(_, xs) => {
                     for x in xs {
                         stack.push(&x.item);
                     }
@@ -648,7 +649,8 @@ pub(crate) fn ast_contains_effect_or_signal(ast: &AST) -> bool {
             AST::Sugar(s) => match s {
                 crate::construct::tree::Sugar::Form(xs)
                 | crate::construct::tree::Sugar::TypeUnion(xs)
-                | crate::construct::tree::Sugar::TypeIntersection(xs) => {
+                | crate::construct::tree::Sugar::TypeIntersection(xs)
+                | crate::construct::tree::Sugar::TypeApp(_, xs) => {
                     for x in xs {
                         stack.push(&x.item);
                     }

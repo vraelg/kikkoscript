@@ -462,7 +462,7 @@ fn sec_09_shadowed_opaque_result_sealed_and_outer_prelude_result_preserved() {
     let leak_src = r#"
 vault = mod do
     @pub { Result, make, unwrap }
-    opaque type Result a =
+    opaque type Result[a] =
         | Secret a
     make = x -> Secret x
 end
@@ -477,7 +477,7 @@ vault.Secret 42
     let safe_src = r#"
 vault = mod do
     @pub { Result, make, unwrap }
-    opaque type Result a =
+    opaque type Result[a] =
         | Secret a
     make = x -> Secret x
     unwrap = r -> match r do | Secret x -> x end
@@ -751,10 +751,10 @@ fn sec_15_kkstr_slice_retention_compaction_and_boot_budget_debit() {
 fn sec_16_nested_forbidden_impl_target_and_cross_module_coherence() {
     // 1. Nested singleton or union inside a generic type argument of `impl` must be rejected.
     let nested_singleton = r#"
-trait Tag a = do
+trait Tag[a] = do
     tag :: a -> String
 end
-impl Tag [1] = do
+impl Tag for List[1] = do
     tag = _ -> "one"
 end
 ()
@@ -765,10 +765,10 @@ end
     );
 
     let nested_union = r#"
-trait Tag a = do
+trait Tag[a] = do
     tag :: a -> String
 end
-impl Tag [Int | String] = do
+impl Tag for List[Int | String] = do
     tag = _ -> "union"
 end
 ()
@@ -781,18 +781,18 @@ end
     // 2. Conflicting impls across modules must be caught by coherence check on import
     // even when the trait itself is not explicitly imported.
     let conflict = r#"
-trait Label a = do
+trait Label[a] = do
     lbl :: a -> String
 end
 m1 = mod do
     a = 1
-    impl Label Int = do
+    impl Label for Int = do
         lbl = _ -> "a"
     end
 end
 m2 = mod do
     b = 2
-    impl Label Int = do
+    impl Label for Int = do
         lbl = _ -> "b"
     end
 end
@@ -865,7 +865,7 @@ fn reaudit_m01_parser_blocks_all_reserved_compiler_ident_bypasses() {
         "handle 1 with __kikko_k do\n    | raise x -> x\nend",
         "effect __kikko_eff\n1",
         "grammar __kikko_g do\n    regex top { 'a' }\nend\n1",
-        "trait T a = do\n    __kikko_dep_std :: a -> Int\nend\n1",
+        "trait T[a] = do\n    __kikko_dep_std :: a -> Int\nend\n1",
         "m = mod do\n    x = 1\n    @pub { x as __kikko_dep_std }\nend\n1",
     ];
     for code in cases {

@@ -1,5 +1,5 @@
 record Box = { label :: String, val :: Int }
-impl To-String Box = do
+impl To-String for Box = do
     to-string = b -> b.label ~ ":" ~ (to-string b.val)
 end
 b = Box { label = "ok", val = 42 }

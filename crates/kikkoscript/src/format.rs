@@ -36,11 +36,46 @@ struct ParsedGap {
     events: Vec<GapEvent>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeMode {
+    /// Normal value or pattern mode: `Label [` is spaced (`Some [1, 2]`).
+    Value,
+    /// Inside `[opaque] type Name[a, ...] =` header (before `=`).
+    TypeDeclHeader,
+    /// Inside `[opaque] type Name[a, ...] = ...` body (ADT variants, alias, or contract base).
+    TypeDeclBody,
+    /// Inside `[opaque] record Name[a, ...] =` header (before `{`).
+    RecordDeclHeader,
+    /// Inside `trait Name[a, ...] [can e] [=]` header (before `do`).
+    TraitHeader,
+    /// Inside `impl [C =>] Trait for Target [can e] [where C] [=]` header (before `do`).
+    ImplHeader,
+    /// Full type signature (`name :: T`, `x :: T = ...`, `trait` method sig).
+    FullTypeSig,
+    /// Inline value or pattern type ascription (`x :: T` without `=` ahead).
+    InlineTypeAnn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Normal,
+    Trait,
+    TypeAdt,
+    Match,
+}
+
 #[derive(Debug, Clone)]
 struct OpenDelim {
     delim: Delim,
     close_indent: usize,
     inner_indent: usize,
+    /// `true` when this delimiter was opened inside a type context so its
+    /// contents format `Label[` tightly.
+    is_type_delim: bool,
+    /// `TypeMode` restored when this delimiter closes.
+    outer_type_mode: TypeMode,
+    /// Kind of `do ... end` block (`Normal`, `Trait`, `TypeAdt`, or `Match`).
+    block_kind: BlockKind,
 }
 
 /// Escapes an arbitrary Rust string into a safe KikkoScript double-quoted
@@ -278,12 +313,16 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         }
     }
 
-    // Track line state for spacing, unary `-`/`+`, and continuation indent.
+    // Track line state for spacing, unary `-`/`+`, continuation indent, and
+    // type-vs-value context for `Label[` vs `Label [`.
     let mut at_line_start = true;
     let mut current_line_indent: usize = 0;
     let mut prev_on_line: Option<&RawToken<'_>> = None;
     let mut prev_was_unary_sign = false;
     let mut prev_line_last_tok: Option<&RawToken<'_>> = None;
+    let mut line_tok_count: usize = 0;
+    let mut type_mode = TypeMode::Value;
+    let mut pending_block_kind = BlockKind::Normal;
 
     for (idx, tok) in tokens.iter().enumerate() {
         let gap = if idx > 0 && tokens[idx - 1].end <= tok.start {
@@ -311,6 +350,20 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 at_line_start = true;
                 prev_on_line = None;
                 prev_was_unary_sign = false;
+                line_tok_count = 0;
+
+                let had_blank_line = gap
+                    .events
+                    .iter()
+                    .any(|ev| matches!(ev, GapEvent::BlankLine));
+                if !delim_stack.last().is_some_and(|d| d.is_type_delim) {
+                    type_mode = transition_type_mode_on_newline(
+                        type_mode,
+                        prev_line_last_tok,
+                        tok,
+                        had_blank_line,
+                    );
+                }
 
                 // Strip leading blank lines right after an opening delimiter.
                 let start = if delim_just_opened_on_prev_line
@@ -349,6 +402,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             }
         }
 
+        let in_type_context =
+            type_mode != TypeMode::Value || delim_stack.last().is_some_and(|d| d.is_type_delim);
+
         if at_line_start {
             // Compute the indentation for this new line.
             let leading_closes = count_leading_closes(src, tokens, idx, &delim_stack);
@@ -378,6 +434,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                 tokens.get(idx + 1),
                 prev_was_unary_sign,
                 delim_stack.last(),
+                in_type_context,
             ) {
                 out.push(' ');
             }
@@ -390,29 +447,80 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             Token::Op(op, spacing) if (op == "-" || op == "+") && spacing.is_prefix()
         );
 
-        // Update delimiter stack.
+        // Update delimiter stack and type-context state machine.
+        let prev_is_dot = prev_on_line
+            .is_some_and(|p| matches!(&p.token, Token::Op(op, _) if op == "."));
+        let next_tok = tokens.get(idx + 1);
         match tok.token {
             Token::Open(ref delim) => {
+                let is_record_body = type_mode == TypeMode::RecordDeclHeader
+                    && matches!(delim, Delim::Curly);
+                let is_type_delim = in_type_context || is_record_body;
+                let outer_type_mode = if is_record_body {
+                    TypeMode::Value
+                } else {
+                    type_mode
+                };
                 delim_stack.push(OpenDelim {
                     delim: delim.clone(),
                     close_indent: current_line_indent,
                     inner_indent: current_line_indent + 1,
+                    is_type_delim,
+                    outer_type_mode,
+                    block_kind: BlockKind::Normal,
                 });
+                if is_record_body {
+                    type_mode = TypeMode::Value;
+                }
             }
             Token::Close(_) => {
-                delim_stack.pop();
+                if let Some(popped) = delim_stack.pop() {
+                    type_mode = popped.outer_type_mode;
+                }
             }
             _ if is_do_open_token(tokens, idx, &delim_stack, false) => {
+                let (is_type_delim, block_kind) = match type_mode {
+                    TypeMode::TypeDeclBody => (true, BlockKind::TypeAdt),
+                    TypeMode::TraitHeader => (false, BlockKind::Trait),
+                    TypeMode::ImplHeader => (false, BlockKind::Normal),
+                    _ => {
+                        let bk = pending_block_kind;
+                        (false, bk)
+                    }
+                };
+                pending_block_kind = BlockKind::Normal;
                 delim_stack.push(OpenDelim {
                     delim: Delim::DoEnd,
                     close_indent: current_line_indent,
                     inner_indent: current_line_indent + 1,
+                    is_type_delim,
+                    outer_type_mode: TypeMode::Value,
+                    block_kind,
                 });
+                type_mode = TypeMode::Value;
             }
             _ if is_end_close_token(tokens, idx, &delim_stack) => {
-                delim_stack.pop();
+                if let Some(popped) = delim_stack.pop() {
+                    type_mode = popped.outer_type_mode;
+                }
+                pending_block_kind = BlockKind::Normal;
             }
-            _ => {}
+            _ => {
+                if !delim_stack.last().is_some_and(|d| d.is_type_delim) {
+                    update_type_mode_for_token(
+                        src,
+                        tokens,
+                        idx,
+                        prev_on_line,
+                        prev_is_dot,
+                        next_tok,
+                        line_tok_count,
+                        &delim_stack,
+                        &mut type_mode,
+                        &mut pending_block_kind,
+                    );
+                }
+            }
         }
 
         if (tok.text.starts_with("\"\"\"") || tok.text.starts_with("'''"))
@@ -434,6 +542,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
         }
         prev_on_line = Some(tok);
         prev_was_unary_sign = is_unary_sign;
+        line_tok_count += 1;
     }
 
     // Trailing inline and standalone comments after the last token.
@@ -750,6 +859,266 @@ fn should_continuation_indent(
     false
 }
 
+fn is_decl_head_keyword(tok: &RawToken<'_>) -> bool {
+    matches!(
+        &tok.token,
+        Token::Iden(kw)
+            if matches!(
+                kw.as_str(),
+                "type" | "record" | "opaque" | "trait" | "impl" | "effect" | "macro" | "use"
+            )
+    ) || matches!(&tok.token, Token::Op(op, _) if op == "@")
+}
+
+fn transition_type_mode_on_newline(
+    mode: TypeMode,
+    prev_last: Option<&RawToken<'_>>,
+    next_first: &RawToken<'_>,
+    had_blank_line: bool,
+) -> TypeMode {
+    if had_blank_line {
+        return TypeMode::Value;
+    }
+    match mode {
+        TypeMode::Value => TypeMode::Value,
+        TypeMode::TypeDeclHeader => {
+            if matches!(&next_first.token, Token::Op(op, _) if op == "=")
+                || matches!(next_first.token, Token::Open(Delim::Square))
+            {
+                TypeMode::TypeDeclHeader
+            } else {
+                TypeMode::Value
+            }
+        }
+        TypeMode::RecordDeclHeader => {
+            if matches!(&next_first.token, Token::Op(op, _) if op == "=")
+                || matches!(next_first.token, Token::Open(Delim::Curly | Delim::Square))
+                || prev_last.is_some_and(|p| matches!(&p.token, Token::Op(op, _) if op == "="))
+            {
+                TypeMode::RecordDeclHeader
+            } else {
+                TypeMode::Value
+            }
+        }
+        TypeMode::TraitHeader => {
+            if is_decl_head_keyword(next_first) {
+                TypeMode::Value
+            } else {
+                TypeMode::TraitHeader
+            }
+        }
+        TypeMode::ImplHeader => {
+            if is_decl_head_keyword(next_first) {
+                TypeMode::Value
+            } else {
+                TypeMode::ImplHeader
+            }
+        }
+        TypeMode::TypeDeclBody => {
+            let prev_cont = prev_last.is_some_and(|p| {
+                matches!(&p.token, Token::Op(op, _) if matches!(op.as_str(), "=" | "|" | "&" | "->" | "=>"))
+                    || matches!(&p.token, Token::Iden(kw) if matches!(kw.as_str(), "can" | "not"))
+            });
+            let next_cont = matches!(&next_first.token, Token::Op(op, _) if matches!(op.as_str(), "|" | "&" | "->" | "=>"))
+                || matches!(&next_first.token, Token::Iden(kw) if matches!(kw.as_str(), "can" | "do"));
+            if prev_cont || next_cont {
+                TypeMode::TypeDeclBody
+            } else {
+                TypeMode::Value
+            }
+        }
+        TypeMode::FullTypeSig => {
+            let prev_cont = prev_last.is_some_and(|p| {
+                matches!(&p.token, Token::Op(op, _) if matches!(op.as_str(), "::" | "->" | "=>" | "|" | "&"))
+                    || matches!(&p.token, Token::Iden(kw) if matches!(kw.as_str(), "can" | "has" | "not"))
+            });
+            let next_cont = matches!(&next_first.token, Token::Op(op, _) if matches!(op.as_str(), "->" | "=>" | "|" | "&"))
+                || matches!(&next_first.token, Token::Iden(kw) if kw == "can");
+            if prev_cont || next_cont {
+                TypeMode::FullTypeSig
+            } else {
+                TypeMode::Value
+            }
+        }
+        TypeMode::InlineTypeAnn => {
+            let prev_cont = prev_last.is_some_and(|p| {
+                matches!(&p.token, Token::Op(op, _) if matches!(op.as_str(), "::" | "|" | "&"))
+                    || matches!(&p.token, Token::Iden(kw) if matches!(kw.as_str(), "can" | "not"))
+            });
+            let next_cont = matches!(&next_first.token, Token::Op(op, _) if matches!(op.as_str(), "|" | "&"))
+                || matches!(&next_first.token, Token::Iden(kw) if kw == "can");
+            if prev_cont || next_cont {
+                TypeMode::InlineTypeAnn
+            } else {
+                TypeMode::Value
+            }
+        }
+    }
+}
+
+fn has_assign_ahead_on_line(src: &str, tokens: &[RawToken<'_>], colon_idx: usize) -> bool {
+    let mut depth: usize = 0;
+    let mut i = colon_idx + 1;
+    while i < tokens.len() {
+        let prev = &tokens[i - 1];
+        let curr = &tokens[i];
+        if depth == 0 && prev.end <= curr.start && src[prev.end..curr.start].contains('\n') {
+            break;
+        }
+        match &curr.token {
+            Token::Open(_) => depth += 1,
+            Token::Close(_) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Token::Iden(kw) if kw == "do" => depth += 1,
+            Token::Iden(kw) if kw == "end" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Token::Op(op, _) if depth == 0 && op == "=" => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_type_mode_for_token(
+    src: &str,
+    tokens: &[RawToken<'_>],
+    idx: usize,
+    prev_on_line: Option<&RawToken<'_>>,
+    prev_is_dot: bool,
+    next_tok: Option<&RawToken<'_>>,
+    line_tok_count: usize,
+    delim_stack: &[OpenDelim],
+    type_mode: &mut TypeMode,
+    pending_block_kind: &mut BlockKind,
+) {
+    let tok = &tokens[idx];
+    let next_is_label = next_tok.is_some_and(|n| matches!(n.token, Token::Label(_)));
+    let next_is_eq_or_colon = next_tok.is_some_and(|n| {
+        matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::")
+    });
+
+    match *type_mode {
+        TypeMode::Value => match &tok.token {
+            Token::Iden(kw) if !prev_is_dot && kw == "type" && next_is_label => {
+                *type_mode = TypeMode::TypeDeclHeader;
+            }
+            Token::Iden(kw) if !prev_is_dot && kw == "record" && next_is_label => {
+                *type_mode = TypeMode::RecordDeclHeader;
+            }
+            Token::Iden(kw) if !prev_is_dot && kw == "trait" && next_is_label => {
+                *type_mode = TypeMode::TraitHeader;
+            }
+            Token::Iden(kw) if !prev_is_dot && kw == "impl" && !next_is_eq_or_colon => {
+                *type_mode = TypeMode::ImplHeader;
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && !next_is_eq_or_colon
+                    && matches!(
+                        kw.as_str(),
+                        "match"
+                            | "with"
+                            | "handler"
+                            | "on-restart"
+                            | "on-raise"
+                            | "on-warn"
+                            | "on-effect"
+                    ) =>
+            {
+                *pending_block_kind = BlockKind::Match;
+            }
+            Token::Op(op, _) if op == "::" => {
+                let enclosing_block = delim_stack.last();
+                let in_trait = enclosing_block
+                    .is_some_and(|d| d.delim == Delim::DoEnd && d.block_kind == BlockKind::Trait);
+                let in_match = enclosing_block
+                    .is_some_and(|d| d.delim == Delim::DoEnd && d.block_kind == BlockKind::Match);
+                let in_block_or_top = enclosing_block
+                    .is_none_or(|d| d.delim == Delim::DoEnd);
+                let standalone_sig_head = in_block_or_top
+                    && !in_match
+                    && line_tok_count == 1
+                    && prev_on_line.is_some_and(|p| matches!(p.token, Token::Iden(_)));
+                if in_trait {
+                    *type_mode = TypeMode::FullTypeSig;
+                } else if in_match {
+                    *type_mode = TypeMode::InlineTypeAnn;
+                } else if standalone_sig_head || has_assign_ahead_on_line(src, tokens, idx) {
+                    *type_mode = TypeMode::FullTypeSig;
+                } else {
+                    *type_mode = TypeMode::InlineTypeAnn;
+                }
+            }
+            _ => {}
+        },
+        TypeMode::TypeDeclHeader => {
+            if matches!(&tok.token, Token::Op(op, _) if op == "=") {
+                *type_mode = TypeMode::TypeDeclBody;
+            }
+        }
+        TypeMode::TypeDeclBody => {
+            // `where` on a `type` contract transitions into the value-mode predicate.
+            if matches!(&tok.token, Token::Iden(kw) if kw == "where") && !prev_is_dot {
+                *type_mode = TypeMode::Value;
+            }
+        }
+        TypeMode::RecordDeclHeader => {
+            // `{` transitions via `OpenDelim` above; guard malformed inputs cleanly.
+            if matches!(&tok.token, Token::Iden(kw) if kw == "where") && !prev_is_dot {
+                *type_mode = TypeMode::Value;
+            }
+        }
+        TypeMode::TraitHeader => {
+            // `do` transitions via `is_do_open_token` above.
+        }
+        TypeMode::ImplHeader => {
+            // `where` inside `impl` stays in `ImplHeader` (type constraint mode);
+            // `do` transitions via `is_do_open_token` above.
+        }
+        TypeMode::FullTypeSig => match &tok.token {
+            Token::Op(op, _) if matches!(op.as_str(), "=" | ":=" | ",") => {
+                *type_mode = TypeMode::Value;
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && matches!(kw.as_str(), "then" | "else" | "with" | "where") =>
+            {
+                *type_mode = TypeMode::Value;
+            }
+            _ => {}
+        },
+        TypeMode::InlineTypeAnn => match &tok.token {
+            Token::Op(op, spacing) => {
+                let stays = matches!(op.as_str(), "|" | "&" | "." | "::")
+                    || (matches!(op.as_str(), "-" | "+") && spacing.is_prefix());
+                if !stays {
+                    *type_mode = TypeMode::Value;
+                }
+            }
+            Token::Iden(kw)
+                if !prev_is_dot
+                    && matches!(
+                        kw.as_str(),
+                        "if" | "then" | "else" | "and" | "or" | "with" | "as" | "where"
+                    ) =>
+            {
+                *type_mode = TypeMode::Value;
+            }
+            _ => {}
+        },
+    }
+}
+
 fn needs_space_between(
     src: &str,
     prev: &RawToken<'_>,
@@ -757,7 +1126,17 @@ fn needs_space_between(
     next: Option<&RawToken<'_>>,
     prev_was_unary_sign: bool,
     enclosing: Option<&OpenDelim>,
+    in_type_context: bool,
 ) -> bool {
+    // Tight generic type arguments `Box[a]`, `List[Int]`, `Result[a, e]` in type
+    // contexts, while keeping `Some [1, 2]` / `| Some [None] -> 0` spaced in
+    // value and pattern contexts.
+    if in_type_context
+        && matches!(prev.token, Token::Label(_))
+        && matches!(curr.token, Token::Open(Delim::Square))
+    {
+        return false;
+    }
     // Clojure-style `#_` structural discard attaches directly to its target form
     // (`#_foo`, `#_[1, 2]`, `#_#_a`).
     if matches!(prev.token, Token::Discard) {
@@ -982,18 +1361,18 @@ lst = [1, 2, 3]
     #[test]
     fn formats_multiline_adt_and_pipelines() {
         let src = "\
-type Tree a =
+type Tree[a] =
 | Leaf a
-| Branch [Tree a]
+| Branch List[Tree[a]]
 
 total = items
 |> map inc
 |> filter is-even
 ";
         let expected = "\
-type Tree a =
+type Tree[a] =
     | Leaf a
-    | Branch [Tree a]
+    | Branch List[Tree[a]]
 
 total = items
     |> map inc
@@ -1068,7 +1447,7 @@ doc = '''
         assert_eq!(e_once, e_twice);
         assert_eq!(e_once, eff);
 
-        let tr = "trait Describe a do\n    describe :: a -> String can ()\nend\nimpl Describe for [a] where Describe a do\n    describe = xs -> str-join ', ' (map describe xs)\nend\nshout :: Describe a => a -> String\nshout = x -> str-upper (describe x)\n";
+        let tr = "trait Describe[a] do\n    describe :: a -> String can ()\nend\nimpl Describe for List[a] where Describe[a] do\n    describe = xs -> str-join ', ' (map describe xs)\nend\nshout :: Describe[a] => a -> String\nshout = x -> str-upper (describe x)\n";
         let t_once = format_source(tr).expect("format static traits");
         let t_twice = format_source(&t_once).expect("reformat static traits");
         assert_eq!(t_once, t_twice);
@@ -1120,5 +1499,63 @@ end
         let twice = format_source(&once).expect("reformat v2.1 source");
         assert_eq!(once, twice, "v2.1 formatting must be idempotent");
         assert_eq!(once, src, "canonical v2.1 source must round-trip verbatim");
+    }
+
+    #[test]
+    fn formats_c2_brackets_type_vs_value_and_where_contexts() {
+        let messy = "\
+type Token-Tree =
+    | Block List [List [Token-Tree]]
+    | List List [Token-Tree]
+
+opaque type Box [a] = | Box a
+
+record Port [t] = { items :: List [t] } where p -> p.items != Some[1, 2]
+
+type Non-Empty [a] = List [a] where xs -> xs != Some[None]
+
+trait Into [target, source] = do
+    into :: source -> target
+end
+
+impl Into for [List [a], Set [a]] where (To-String [a], Eq [a]) do
+    into = s -> Some[s]
+end
+
+check :: Option [Int | String] -> List [Int]
+check = x -> match x do
+    | Some[None] -> [0]
+    | y :: Int | Option [Int] -> Some[1]
+end
+";
+        let expected = "\
+type Token-Tree =
+    | Block List[List[Token-Tree]]
+    | List List[Token-Tree]
+
+opaque type Box[a] = | Box a
+
+record Port[t] = { items :: List[t] } where p -> p.items != Some [1, 2]
+
+type Non-Empty[a] = List[a] where xs -> xs != Some [None]
+
+trait Into[target, source] = do
+    into :: source -> target
+end
+
+impl Into for [List[a], Set[a]] where (To-String[a], Eq[a]) do
+    into = s -> Some [s]
+end
+
+check :: Option[Int | String] -> List[Int]
+check = x -> match x do
+    | Some [None] -> [0]
+    | y :: Int | Option[Int] -> Some [1]
+end
+";
+        let once = format_source(messy).expect("format c2");
+        assert_eq!(once, expected);
+        let twice = format_source(&once).expect("reformat c2");
+        assert_eq!(once, twice, "c2 formatting must be idempotent");
     }
 }

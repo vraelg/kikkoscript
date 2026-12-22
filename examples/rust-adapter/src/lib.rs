@@ -285,7 +285,7 @@ type Policy-Verdict =
     | Verdict-Allow String
     | Verdict-Deny Deny-Detail
 
-record Audit-Envelope a = {
+record Audit-Envelope[a] = {
     actor :: String,
     payload :: a,
 }
@@ -330,7 +330,7 @@ record Bridge-Outcome = {
     host :: String,
     port :: Int,
     secret :: String,
-    sections :: [String],
+    sections :: List[String],
     verdict :: Policy-Verdict,
 }
 

@@ -36,7 +36,7 @@ normalize = (v :: Fact-Val) -> match v do
     | s if is-string s -> s
 end
 
-facts :: Map String Fact-Val = map-from [("port", 443), ("host", "kikko.local"), ("tls", true)]
+facts :: Map[String, Fact-Val] = map-from [("port", 443), ("host", "kikko.local"), ("tls", true)]
 host-str = match map-get "host" facts do
     | Some v -> normalize v
     | None   -> ""
@@ -128,10 +128,10 @@ f (42, 7)
         "refutable unit subpattern inside tuple must not falsely cover (Int | (), Int)"
     );
 
-    // 2. Soundness: `[(), .._]` is REFUTABLE on `[Int | ()]`, so `[]` + `[(), .._]`
-    //    must NOT falsely mark `[Int | ()]` exhaustive.
+    // 2. Soundness: `[(), .._]` is REFUTABLE on `List[Int | ()]`, so `[]` + `[(), .._]`
+    //    must NOT falsely mark `List[Int | ()]` exhaustive.
     let bad_unit_list = r#"
-f = (x :: [Int | ()] | String) -> match x do
+f = (x :: List[Int | ()] | String) -> match x do
     | [] -> 0
     | [(), .._] -> 1
     | s if is-string s -> str-len s
@@ -140,14 +140,14 @@ f [42]
 "#;
     assert!(
         typecheck_with_prelude(src(bad_unit_list)).is_err(),
-        "refutable unit list head must not falsely cover [Int | ()]"
+        "refutable unit list head must not falsely cover List[Int | ()]"
     );
 
-    // 3. Soundness: `Some ()` is REFUTABLE on `Option (Int | ())`, so `Some ()` + `None`
-    //    must NOT falsely cover `Option (Int | ())`.
+    // 3. Soundness: `Some ()` is REFUTABLE on `Option[Int | ()]`, so `Some ()` + `None`
+    //    must NOT falsely cover `Option[Int | ()]`.
     let bad_unit_adt = r#"
-type Maybe a = | Just a | Nothing
-f = (x :: Maybe (Int | ()) | String) -> match x do
+type Maybe[a] = | Just a | Nothing
+f = (x :: Maybe[Int | ()] | String) -> match x do
     | Just () -> 1
     | Nothing -> 0
     | s if is-string s -> str-len s
@@ -156,7 +156,7 @@ f (Just 42)
 "#;
     assert!(
         typecheck_with_prelude(src(bad_unit_adt)).is_err(),
-        "refutable unit ADT payload must not falsely cover Maybe (Int | ())"
+        "refutable unit ADT payload must not falsely cover Maybe[Int | ()]"
     );
 
     // 4. Expressiveness & soundness: disjoint structural records `{ a :: Int } | { b :: String }`
@@ -174,7 +174,7 @@ handle-tup = (x :: (Int, Int) | (Int, String)) -> match x do
     | (a, b) -> if is-int b then a + b else a + str-len b
 end
 
-handle-list = (x :: [Int] | [String]) -> match x do
+handle-list = (x :: List[Int] | List[String]) -> match x do
     | [] -> 0
     | [h, .._] -> if is-int h then h else str-len h
 end
@@ -208,13 +208,13 @@ end
 #[test]
 fn hybrid_b_kikko_nixos_config_and_heterogeneous_collections() {
     let nix_pipeline = r#"
-type Option-Val = Int | String | Bool | [String]
+type Option-Val = Int | String | Bool | List[String]
 
 record Service-Cfg = {
     name :: String,
     port :: Int,
     tls :: Bool,
-    allowed-hosts :: [String],
+    allowed-hosts :: List[String],
 }
 
 base-service = Service-Cfg {
@@ -224,7 +224,7 @@ base-service = Service-Cfg {
     allowed-hosts = ["127.0.0.1", "::1"],
 }
 
-as-map :: Map String Option-Val = record-to-map base-service
+as-map :: Map[String, Option-Val] = record-to-map base-service
 
 render-opt = (v :: Option-Val) -> match v do
     | true  -> "true"
@@ -294,12 +294,12 @@ f (true, false)
         err
     );
 
-    // 3. Nested union inside ADT payload (`Maybe (Bool | ()) | String`) and
+    // 3. Nested union inside ADT payload (`Maybe[Bool | ()] | String`) and
     //    inside non-top-level tuple (`(Int | (), Int)`).
     let nested_adt_and_tuple = r#"
-type Maybe a = | Just a | Nothing
+type Maybe[a] = | Just a | Nothing
 
-g = (x :: Maybe (Bool | ()) | String) -> match x do
+g = (x :: Maybe[Bool | ()] | String) -> match x do
     | Just true  -> 1
     | Just false -> 2
     | Just ()    -> 3
@@ -350,50 +350,50 @@ f true
     // 5. ADT variance soundness: contravariant `Sink` MUST NOT widen covariantly,
     //    invariant `Endo` MUST stay invariant, covariant `Box` MAY widen.
     let unsound_sink = r#"
-type Sink a = | Sink (a -> Int)
-f :: Sink Int = Sink (n -> n + 1)
-g :: Sink (Int | String) = f
+type Sink[a] = | Sink (a -> Int)
+f :: Sink[Int] = Sink (n -> n + 1)
+g :: Sink[Int | String] = f
 match g do | Sink h -> h "boom" end
 "#;
     assert!(
         typecheck_with_prelude(src(unsound_sink)).is_err(),
-        "contravariant Sink Int must NOT widen to Sink (Int | String)"
+        "contravariant Sink[Int] must NOT widen to Sink[Int | String]"
     );
 
     let sound_sink = r#"
-type Sink a = | Sink (a -> Int)
-f :: Sink (Int | String) = Sink (x -> if is-int x then x + 1 else str-len x)
-g :: Sink Int = f
+type Sink[a] = | Sink (a -> Int)
+f :: Sink[Int | String] = Sink (x -> if is-int x then x + 1 else str-len x)
+g :: Sink[Int] = f
 match g do | Sink h -> h 41 end
 "#;
     assert_eq!(
         typecheck_with_prelude(src(sound_sink))
-            .expect("contravariant Sink (Int | String) <: Sink Int must succeed")
+            .expect("contravariant Sink[Int | String] <: Sink[Int] must succeed")
             .to_string(),
         "Int"
     );
     assert_eq!(host.eval_str(sound_sink).unwrap(), Data::Integer(42));
 
     let unsound_endo = r#"
-type Endo a = | Endo (a -> a)
-e :: Endo Int = Endo (n -> n + 1)
-bad :: Endo (Int | String) = e
+type Endo[a] = | Endo (a -> a)
+e :: Endo[Int] = Endo (n -> n + 1)
+bad :: Endo[Int | String] = e
 bad
 "#;
     assert!(
         typecheck_with_prelude(src(unsound_endo)).is_err(),
-        "invariant Endo Int must NOT widen to Endo (Int | String)"
+        "invariant Endo[Int] must NOT widen to Endo[Int | String]"
     );
 
     let sound_box = r#"
-type Box a = | Box a
-b :: Box Int = Box 42
-w :: Box (Int | String) = b
+type Box[a] = | Box a
+b :: Box[Int] = Box 42
+w :: Box[Int | String] = b
 match w do | Box v -> if is-int v then v else str-len v end
 "#;
     assert_eq!(
         typecheck_with_prelude(src(sound_box))
-            .expect("covariant Box Int <: Box (Int | String) must succeed")
+            .expect("covariant Box[Int] <: Box[Int | String] must succeed")
             .to_string(),
         "Int"
     );
@@ -547,7 +547,7 @@ effect Eff-A
 effect Eff-B
 
 use-pair = (a :: (() -> Int can Eff-A), b :: (() -> Int can Eff-B)) -> do
-    _callbacks :: [() -> Int can (Eff-A, Eff-B)] = [a, b]
+    _callbacks :: List[() -> Int can (Eff-A, Eff-B)] = [a, b]
     a ()
 end
 

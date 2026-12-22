@@ -399,16 +399,16 @@ mod tests {
         let mut session = ReplSession::new(false, false).unwrap();
         let mut out = Vec::new();
 
-        assert_eq!(session.type_of("count").unwrap(), "[a] -> Int");
+        assert_eq!(session.type_of("count").unwrap(), "List[a] -> Int");
         assert_eq!(
             session.type_of("first").unwrap(),
-            "[a] -> a can raise :std/empty-list"
+            "List[a] -> a can raise :std/empty-list"
         );
 
         assert_eq!(session.eval("double = x -> x * 2", &mut out).unwrap(), None);
         assert_eq!(session.type_of("double").unwrap(), "Int -> Int");
         assert_eq!(session.eval("sq = x -> x * x", &mut out).unwrap(), None);
-        assert_eq!(session.type_of("sq").unwrap(), "Num a => a -> a");
+        assert_eq!(session.type_of("sq").unwrap(), "Num[a] => a -> a");
         assert_eq!(session.type_of("double 21").unwrap(), "Int");
         assert!(session.type_of("1 + \"bad\"").is_err());
     }

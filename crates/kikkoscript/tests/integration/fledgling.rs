@@ -547,9 +547,9 @@ fn records_field_access_and_structural_match() {
 record Point = { x :: Int, y :: Int }
 record Point-Extra = { x :: Int, y :: Int, extra :: Bool }
 record Only-X = { only_x :: Int }
-record Ops f g = { inc :: f, scale :: g }
+record Ops[f, g] = { inc :: f, scale :: g }
 record Span-Range = { offset :: Int, length :: Int }
-record Span-Item a = { item :: a, span :: Span-Range }
+record Span-Item[a] = { item :: a, span :: Span-Range }
 
 point = Point { x = 1 + 2, y = 3 * 4 }
 ops = Ops {

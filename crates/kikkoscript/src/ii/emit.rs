@@ -1013,7 +1013,7 @@ pub(crate) fn stringify_ii_data(
                             let (Data::String(name), Data::Map(fields)) = (&items[0], &items[1])
                             else {
                                 return Err(IIError::type_error(
-                                    "`II-Record` expects `(String, Map String II)` payload".into(),
+                                    "`II-Record` expects `(String, Map[String, II])` payload".into(),
                                 ));
                             };
                             if !is_valid_record_name(name.as_str()) {
@@ -1043,7 +1043,7 @@ pub(crate) fn stringify_ii_data(
                         }
                         other => {
                             return Err(IIError::type_error(format!(
-                                "`II-Record` expects `(String, Map String II)` payload, found '{}'",
+                                "`II-Record` expects `(String, Map[String, II])` payload, found '{}'",
                                 other.format_preview(128)
                             )));
                         }

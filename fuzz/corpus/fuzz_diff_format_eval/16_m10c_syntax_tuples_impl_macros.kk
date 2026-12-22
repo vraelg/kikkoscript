@@ -1,4 +1,4 @@
-trait Combine a = do
+trait Combine[a] = do
     comb :: a -> a -> a
     tag-of :: a -> String
 end
@@ -7,7 +7,7 @@ type Val-Box =
     | Empty
     | Full Int
 
-impl Combine Val-Box = do
+impl Combine for Val-Box = do
     comb (Empty) b = b
     comb a Empty = a
     comb (Full x) (Full y) = Full (x + y)

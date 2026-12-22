@@ -23,19 +23,19 @@ std = mod do
         }
 
         ;;; Writes a value to standard output without a trailing newline.
-        print :: To-String a => a -> () can Write
+        print :: To-String[a] => a -> () can Write
         print = val -> Write (to-string val)
 
         ;;; Writes a value to standard output followed by a newline.
-        println :: To-String a => a -> () can Write
+        println :: To-String[a] => a -> () can Write
         println = val -> Write (to-string val ~ "\n")
 
         ;;; Writes a value to standard error without a trailing newline.
-        eprint :: To-String a => a -> () can Write-Err
+        eprint :: To-String[a] => a -> () can Write-Err
         eprint = val -> Write-Err (to-string val)
 
         ;;; Writes a value to standard error followed by a newline.
-        eprintln :: To-String a => a -> () can Write-Err
+        eprintln :: To-String[a] => a -> () can Write-Err
         eprintln = val -> Write-Err (to-string val ~ "\n")
 
         ;;; Flushes standard output and standard error buffers.
@@ -43,15 +43,15 @@ std = mod do
         flush = () -> Flush ()
 
         ;;; Reads the next UTF-8 line from standard input (`None` on EOF).
-        read-line :: () -> Option String can Read-Line
+        read-line :: () -> Option[String] can Read-Line
         read-line = () -> Read-Line ()
 
         ;;; Reads all remaining UTF-8 text from standard input up to the host byte cap.
-        read-stdin :: () -> Result String String can Read-Stdin
+        read-stdin :: () -> Result[String, String] can Read-Stdin
         read-stdin = () -> Read-Stdin ()
 
         ;;; Reads all remaining raw bytes from standard input up to the host byte cap.
-        read-stdin-bytes :: () -> Result Bytes String can Read-Stdin-Bytes
+        read-stdin-bytes :: () -> Result[Bytes, String] can Read-Stdin-Bytes
         read-stdin-bytes = () -> Read-Stdin-Bytes ()
 
         ;;; Returns `true` if `:stdin`, `:stdout`, or `:stderr` is attached to an interactive TTY.

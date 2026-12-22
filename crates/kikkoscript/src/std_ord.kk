@@ -6,7 +6,7 @@
 ;;;; record or `mod` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
 
 ;;; Comparator specification record accepted by `make-ops`.
-record Ord-Spec c = {
+record Ord-Spec[c] = {
     compare :: c,
 }
 

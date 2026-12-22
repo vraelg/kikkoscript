@@ -312,8 +312,8 @@ true
 
     // 2. Polymorphic `into` across all 7 built-in impls + custom user `impl Into`.
     let into_script = r#"
-record Bag a = { items :: [a] }
-impl Into for (Bag a, [a]) do
+record Bag[a] = { items :: List[a] }
+impl Into for [Bag[a], List[a]] do
     into = bag xs -> Bag { items = bag.items ++ xs }
 end
 
@@ -345,7 +345,7 @@ true
     let nested_script = r#"
 use std.map.{ get-in as m-get-in, deep-merge as m-deep-merge }
 
-base :: Map Keyword (Map Keyword (String | Int) | Bool) = { :db { :host "localhost", :port 5432 }, :debug false }
+base :: Map[Keyword, Map[Keyword, String | Int] | Bool] = { :db { :host "localhost", :port 5432 }, :debug false }
 override = { :db { :port 6432 } }
 merged = base |> deep-merge override
 
@@ -361,8 +361,8 @@ assert-eq (get-in [:db, :host] updated) (Some "db.internal")
 assert-eq (get-in [:db, :port] updated) (Some 6433)
 
 ; Empty-map fast paths and scalar-replaces-map override.
-e1 :: Map Keyword Int = {} |> deep-merge { :a 1 }
-e2 :: Map Keyword Int = { :a 1 } |> deep-merge {}
+e1 :: Map[Keyword, Int] = {} |> deep-merge { :a 1 }
+e2 :: Map[Keyword, Int] = { :a 1 } |> deep-merge {}
 ov-scalar = { :a { :x 1 } } |> m-deep-merge { :a "flat" }
 assert-eq e1 { :a 1 }
 assert-eq e2 { :a 1 }
@@ -386,7 +386,7 @@ true
             .eval_str(
                 r#"
 get-in = _ _ -> 42
-x :: Option Int = get-in [:a] { :a 1 }
+x :: Option[Int] = get-in [:a] { :a 1 }
 x
 "#,
             )
@@ -440,7 +440,7 @@ record Server-Cfg = {
     host :: String,
     port :: Int,
     env :: Keyword,
-    tags :: [String],
+    tags :: List[String],
 }
 
 host-spec = matching :net/host "valid hostname" /^<[a..z0..9.-]>+$/
@@ -514,11 +514,11 @@ assert-eq (is-valid (tuple3 :app/triple host-spec port-spec env-spec) ("a.local"
 assert-eq (is-valid (named :custom/port port-spec) 80) true
 
 ; Data-driven `spec-keys` (Clojure `s/keys`) with `spec-prism` on heterogeneous maps.
-as-str :: (String | Int | Bool) -> Option String
+as-str :: (String | Int | Bool) -> Option[String]
 as-str = x -> if is-string x then Some x else None
-as-int :: (String | Int | Bool) -> Option Int
+as-int :: (String | Int | Bool) -> Option[Int]
 as-int = x -> if is-int x then Some x else None
-as-bool :: (String | Int | Bool) -> Option Bool
+as-bool :: (String | Int | Bool) -> Option[Bool]
 as-bool = x -> if is-bool x then Some x else None
 
 db-keys-spec = spec-keys :db/config (Keys-Spec {
@@ -532,8 +532,8 @@ db-keys-spec = spec-keys :db/config (Keys-Spec {
     closed = true,
 })
 
-valid-db :: Map Keyword (String | Int | Bool) = { :db/host "db.local", :db/port 5432, :db/tls true }
-bad-db   :: Map Keyword (String | Int | Bool) = { :db/host "db.local", :db/extra 1 }
+valid-db :: Map[Keyword, String | Int | Bool] = { :db/host "db.local", :db/port 5432, :db/tls true }
+bad-db   :: Map[Keyword, String | Int | Bool] = { :db/host "db.local", :db/extra 1 }
 assert-eq (is-valid db-keys-spec valid-db) true
 bad-db-report = match explain-data db-keys-spec bad-db do
     | Some r -> r
@@ -714,9 +714,9 @@ fn wave3_r1_c1_deep_merge_type_soundness() {
     let ok_widened: bool = Host::sandbox(200_000)
         .eval_str_as(
             r#"
-a :: Map Keyword (Map Keyword Int | Map Keyword String) = { :x { :k1 1 } }
-b :: Map Keyword (Map Keyword Int | Map Keyword String) = { :x { :k2 "boom" } }
-c :: Map Keyword (Map Keyword (Int | String)) = a |> deep-merge b
+a :: Map[Keyword, Map[Keyword, Int] | Map[Keyword, String]] = { :x { :k1 1 } }
+b :: Map[Keyword, Map[Keyword, Int] | Map[Keyword, String]] = { :x { :k2 "boom" } }
+c :: Map[Keyword, Map[Keyword, Int | String]] = a |> deep-merge b
 inner = option-or {} (map-get :x c)
 k1-ok = match map-get :k1 inner do
     | Some v -> match v do
@@ -741,23 +741,23 @@ k1-ok and k2-ok
     // Assigning the merged result back to the unsound union-of-maps type must be rejected.
     let err_equal_val_union = Host::sandbox(200_000).eval_str(
         r#"
-a :: Map Keyword (Map Keyword Int | Map Keyword String) = { :x { :k1 1 } }
-b :: Map Keyword (Map Keyword Int | Map Keyword String) = { :x { :k2 "boom" } }
-c :: Map Keyword (Map Keyword Int | Map Keyword String) = a |> deep-merge b
+a :: Map[Keyword, Map[Keyword, Int] | Map[Keyword, String]] = { :x { :k1 1 } }
+b :: Map[Keyword, Map[Keyword, Int] | Map[Keyword, String]] = { :x { :k2 "boom" } }
+c :: Map[Keyword, Map[Keyword, Int] | Map[Keyword, String]] = a |> deep-merge b
 c
 "#,
     );
     assert!(
         err_equal_val_union.is_err(),
-        "deep-merge must reject unsound `Map Keyword (Map Keyword Int | Map Keyword String)` result type"
+        "deep-merge must reject unsound `Map[Keyword, Map[Keyword, Int] | Map[Keyword, String]]` result type"
     );
 
     // Mismatched inner key types in equal union must also widen inner keys, not stay closed.
     let err_equal_key_union = Host::sandbox(200_000).eval_str(
         r#"
-a :: Map Keyword (Map Keyword Int | Map String Int) = { :x { :k1 1 } }
-b :: Map Keyword (Map Keyword Int | Map String Int) = { :x { "k2" 2 } }
-c :: Map Keyword (Map Keyword Int | Map String Int) = a |> deep-merge b
+a :: Map[Keyword, Map[Keyword, Int] | Map[String, Int]] = { :x { :k1 1 } }
+b :: Map[Keyword, Map[Keyword, Int] | Map[String, Int]] = { :x { "k2" 2 } }
+c :: Map[Keyword, Map[Keyword, Int] | Map[String, Int]] = a |> deep-merge b
 c
 "#,
     );
@@ -792,8 +792,8 @@ wrap { :k1 1 } { :k2 "boom" }
     let err_poly_union = Host::sandbox(200_000).eval_str(
         r#"
 wrap = x y -> { :db x } |> deep-merge { :db y }
-u1 :: (Map Keyword Int | Map Keyword String) = { :k1 1 }
-u2 :: (Map Keyword Int | Map Keyword String) = { :k2 "boom" }
+u1 :: (Map[Keyword, Int] | Map[Keyword, String]) = { :k1 1 }
+u2 :: (Map[Keyword, Int] | Map[Keyword, String]) = { :k2 "boom" }
 wrap u1 u2
 "#,
     );
@@ -819,7 +819,7 @@ get-in [:db, :k1] res |> map-option (a -> a + option-or 0 (get-in [:db, :k2] res
     let err_map_contract = Host::sandbox(200_000)
         .eval_str(
             r#"
-opaque type Single-Map = Map Keyword Int where m -> map-count m == 1
+opaque type Single-Map = Map[Keyword, Int] where m -> map-count m == 1
 0
 "#,
         )
@@ -933,7 +933,7 @@ true
         .iter()
         .find(|s| s.name == "res")
         .expect("symbol `res` must be present");
-    assert_eq!(res_sym.detail.as_deref(), Some("Set Int"));
+    assert_eq!(res_sym.detail.as_deref(), Some("Set[Int]"));
 }
 
 #[test]
@@ -997,10 +997,10 @@ fn wave3_r1_h3_union_and_intersection_trait_coherence_and_matching() {
     // 1. Coherence must reject overlapping `(Int | a)` vs `(Bool | Int)` (reached via aliases).
     let overlap_union = Host::sandbox(200_000).eval_str(
         r#"
-type Int-Or a = Int | a
+type Int-Or[a] = Int | a
 type Bool-Or-Int = Bool | Int
-trait Tag a = do tag :: a -> String end
-impl Tag for (Int-Or a) do tag = _ -> "first" end
+trait Tag[a] = do tag :: a -> String end
+impl Tag for Int-Or[a] do tag = _ -> "first" end
 impl Tag for Bool-Or-Int do tag = _ -> "second" end
 ()
 "#,
@@ -1013,9 +1013,9 @@ impl Tag for Bool-Or-Int do tag = _ -> "second" end
     // 2. Coherence must reject overlapping `(Int | a)` vs `Int`.
     let overlap_collapsed = Host::sandbox(200_000).eval_str(
         r#"
-type Int-Or a = Int | a
-trait Tag a = do tag :: a -> String end
-impl Tag for (Int-Or a) do tag = _ -> "first" end
+type Int-Or[a] = Int | a
+trait Tag[a] = do tag :: a -> String end
+impl Tag for Int-Or[a] do tag = _ -> "first" end
 impl Tag for Int do tag = _ -> "second" end
 ()
 "#,
@@ -1030,12 +1030,12 @@ impl Tag for Int do tag = _ -> "second" end
     let ok: (String, String, String) = Host::sandbox(200_000)
         .eval_str_as(
             r#"
-type Str-Or a = String | a
+type Str-Or[a] = String | a
 type Int-Or-Str = Int | String
-trait Tag a = do tag :: a -> String end
-impl Tag for (Str-Or a) do tag = _ -> "has-string" end
+trait Tag[a] = do tag :: a -> String end
+impl Tag for Str-Or[a] do tag = _ -> "has-string" end
 
-trait Tag2 a = do tag2 :: a -> String end
+trait Tag2[a] = do tag2 :: a -> String end
 impl Tag2 for Int-Or-Str do tag2 = _ -> "union" end
 impl Tag2 for Int do tag2 = _ -> "int" end
 
@@ -1162,7 +1162,7 @@ fn wave3_r2_audit_regressions() {
         sess.eval_str("use std.map.{ get-in }\nget-in = _ _ -> 42")
             .expect("same-prompt shadow of imported `get-in` must succeed");
         let err = sess.eval_str(
-            "x :: Option Int = get-in [:a] { :a 1 }\nmatch x do | Some n -> n + 1 | None -> 0 end",
+            "x :: Option[Int] = get-in [:a] { :a 1 }\nmatch x do | Some n -> n + 1 | None -> 0 end",
         );
         assert!(
             err.is_err(),
@@ -1192,7 +1192,7 @@ use std.map.{ get-in }
         )
         .expect("same-prompt shadow of `std` before `use std.map.{ get-in }` must succeed");
         let err = sess.eval_str(
-            "x :: Option Int = get-in [:a] { :a 1 }\nmatch x do | Some n -> n + 1 | None -> 0 end",
+            "x :: Option[Int] = get-in [:a] { :a 1 }\nmatch x do | Some n -> n + 1 | None -> 0 end",
         );
         assert!(
             err.is_err(),
@@ -1209,11 +1209,11 @@ use std.map.{ get-in }
     let start = std::time::Instant::now();
     let res = Host::sandbox(100_000).eval_str(
         r#"
-type U1 a b c d e f g h = [a] | [b] | [c] | [d] | [e] | [f] | [g] | [h]
-type U2 a b c d e f g   = [a] | [b] | [c] | [d] | [e] | [f] | [g] | Keyword
-trait Boom a = do boom :: a -> Int end
-impl Boom for (U1 a b c d e f g h) do boom = _ -> 1 end
-impl Boom for (U2 a b c d e f g)   do boom = _ -> 2 end
+type U1[a, b, c, d, e, f, g, h] = List[a] | List[b] | List[c] | List[d] | List[e] | List[f] | List[g] | List[h]
+type U2[a, b, c, d, e, f, g]   = List[a] | List[b] | List[c] | List[d] | List[e] | List[f] | List[g] | Keyword
+trait Boom[a] = do boom :: a -> Int end
+impl Boom for U1[a, b, c, d, e, f, g, h] do boom = _ -> 1 end
+impl Boom for U2[a, b, c, d, e, f, g]   do boom = _ -> 2 end
 ()
 "#,
     );
@@ -1256,14 +1256,14 @@ true
     // (never recursively merging inner maps) under `deep-merge`.
     assert!(
         Host::sandbox(200_000)
-            .check_str("opaque type Cap-Map = Map Keyword Int\n0\n")
+            .check_str("opaque type Cap-Map = Map[Keyword, Int]\n0\n")
             .is_err(),
         "constructorless opaque type alias wrapping `Map` must be rejected"
     );
     let cap_mod = Source::new(
         r#"
 @pub { Cap-Map, single-cap, cap-count, Token, mk-token }
-opaque type Cap-Map = | Cap-Map (Map Keyword Int)
+opaque type Cap-Map = | Cap-Map Map[Keyword, Int]
 single-cap :: Keyword -> Cap-Map
 single-cap = k -> Cap-Map { k 1 }
 cap-count :: Cap-Map -> Int

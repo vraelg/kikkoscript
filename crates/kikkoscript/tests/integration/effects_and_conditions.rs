@@ -3100,7 +3100,7 @@ fetch-port :: String -> Port can (Ask-Config, raise :invalid-port, Condition, ..
     make n
 end
 
-my-map :: (a -> b can e) -> [a] -> [b] can e = f xs -> do
+my-map :: (a -> b can e) -> List[a] -> List[b] can e = f xs -> do
     go = (acc, rem) -> match rem do
         | []        -> acc
         | [x, ..ts] -> go ([..acc, f x], ts)
@@ -3184,7 +3184,7 @@ net-only
     //    (a) Dropping a callback's concrete effect into a pure return is rejected statically.
     assert!(
         typecheck_with_prelude(Source::source(
-            "effect Ask-Config\nbad-drop :: (a -> b can Ask-Config) -> [a] -> [b] = f xs -> map f xs\nbad-drop"
+            "effect Ask-Config\nbad-drop :: (a -> b can Ask-Config) -> List[a] -> List[b] = f xs -> map f xs\nbad-drop"
         ))
         .is_err(),
         "higher-order map claiming pure return for Ask-Config callback must be rejected"
@@ -3194,7 +3194,7 @@ net-only
     for (desc, bad_sig) in [
         (
             "can _",
-            "effect Ask-Config\nw-map :: (a -> b can _) -> [a] -> [b] can e = f xs -> map f xs\nw-map",
+            "effect Ask-Config\nw-map :: (a -> b can _) -> List[a] -> List[b] can e = f xs -> map f xs\nw-map",
         ),
         (
             "can (_)",

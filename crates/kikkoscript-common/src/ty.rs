@@ -33,7 +33,7 @@ pub struct RowVarId(pub usize);
 pub enum VarKind {
     /// Unrestricted type variable.
     Any,
-    /// Supports `++` sequence concatenation: `[a]` or `Bytes`.
+    /// Supports `++` sequence concatenation: `List[a]` or `Bytes`.
     Seq,
     /// Supports numeric arithmetic & ordering (`+`, `-`, `*`, `/`, `%`, `**`,
     /// unary `+`/`-`, `<`, ...): `Int`, `Float`, or `Rat`.
@@ -469,9 +469,9 @@ pub enum Ty {
     Var(TyVarId),
     Tuple(Vec<Ty>),
     List(Box<Ty>),
-    /// First-class immutable associative map `Map k v`.
+    /// First-class immutable associative map `Map[k, v]`.
     Map(Box<Ty>, Box<Ty>),
-    /// First-class immutable ordered set `Set a`.
+    /// First-class immutable ordered set `Set[a]`.
     Set(Box<Ty>),
     Function {
         arg: Box<Ty>,
@@ -483,7 +483,7 @@ pub enum Ty {
     /// Open nominal variant `[Tag Ty, ... | r]`.
     Variant(FieldRow),
     /// Named (possibly parametric and iso-recursive) algebraic data type
-    /// declared via `type Name a ... = | Ctor ...`.
+    /// declared via `type Name[a, ...] = | Ctor ...`.
     Named(String, Vec<Ty>),
     /// First-class algebraic effect handle (`effect Ask`).
     EffectHandle {
@@ -492,8 +492,8 @@ pub enum Ty {
         ret: Box<Ty>,
     },
     /// Rigid skolem type constant (used when checking universally quantified
-    /// generic trait implementations such as `impl Size [a]` or
-    /// `impl Describe a => Describe (Tree a)` so method bodies cannot unsoundly
+    /// generic trait implementations such as `impl Size for List[a]` or
+    /// `impl Describe for Tree[a] where Describe[a]` so method bodies cannot unsoundly
     /// assume concrete type arguments).
     Skolem(u64, String),
     /// Explicit Dotty-style set-theoretic union type (`A | B`), introduced via
@@ -1508,6 +1508,7 @@ pub const BUILTIN_TYPE_NAMES: &[(&str, usize)] = &[
     ("Regex", 0),
     ("UserData", 0),
     ("Never", 0),
+    ("List", 1),
     ("Set", 1),
     ("Map", 2),
 ];
@@ -1544,6 +1545,10 @@ pub fn builtin_type_from_name(name: &str, args: Vec<Ty>) -> Option<Ty> {
         ("Regex", 0) => Some(Ty::Regex),
         ("UserData", 0) => Some(Ty::Named(String::from("UserData"), Vec::new())),
         ("Never", 0) => Some(Ty::Never),
+        ("List", 1) => {
+            let mut it = args.into_iter();
+            Some(Ty::List(Box::new(it.next()?)))
+        }
         ("Set", 1) => {
             let mut it = args.into_iter();
             Some(Ty::Set(Box::new(it.next()?)))
@@ -1858,10 +1863,10 @@ impl PrettyPrinter {
             if let Some(kind) = self.ty_kinds.get(id) {
                 let name = &self.ty_names[id];
                 match kind {
-                    VarKind::Fractional => parts.push(format!("Frac {}", name)),
-                    VarKind::Numeric => parts.push(format!("Num {}", name)),
-                    VarKind::Seq => parts.push(format!("Seq {}", name)),
-                    VarKind::DeepMergeClosed => parts.push(format!("Mergeable {}", name)),
+                    VarKind::Fractional => parts.push(format!("Frac[{}]", name)),
+                    VarKind::Numeric => parts.push(format!("Num[{}]", name)),
+                    VarKind::Seq => parts.push(format!("Seq[{}]", name)),
+                    VarKind::DeepMergeClosed => parts.push(format!("Mergeable[{}]", name)),
                     VarKind::Any => {}
                 }
             }
@@ -1891,12 +1896,12 @@ impl PrettyPrinter {
                     .iter()
                     .map(|v| self.ty_names[v].clone())
                     .collect();
-                let args = names.join(" ");
+                let args = names.join(", ");
                 if let Some(ev) = bound.eff_var {
                     let ename = self.name_eff_var(ev);
-                    parts.push(format!("{} {} can {}", bound.trait_name, args, ename));
+                    parts.push(format!("{}[{}] can {}", bound.trait_name, args, ename));
                 } else {
-                    parts.push(format!("{} {}", bound.trait_name, args));
+                    parts.push(format!("{}[{}]", bound.trait_name, args));
                 }
             }
         }
@@ -1972,13 +1977,8 @@ impl PrettyPrinter {
             Ty::Neg(inner) => {
                 let needs_parens = matches!(
                     inner.as_ref(),
-                    Ty::Function { .. }
-                        | Ty::Union(_)
-                        | Ty::Intersection(_)
-                        | Ty::Neg(_)
-                        | Ty::Map(_, _)
-                        | Ty::Set(_)
-                ) || matches!(inner.as_ref(), Ty::Named(_, sub) if !sub.is_empty());
+                    Ty::Function { .. } | Ty::Union(_) | Ty::Intersection(_) | Ty::Neg(_)
+                );
                 let rendered = self.fmt_ty(inner, false);
                 let out = if needs_parens {
                     format!("not ({})", rendered)
@@ -2032,45 +2032,15 @@ impl PrettyPrinter {
                 let parts: Vec<String> = elems.iter().map(|t| self.fmt_ty(t, false)).collect();
                 format!("({})", parts.join(", "))
             }
-            Ty::List(elem) => format!("[{}]", self.fmt_ty(elem, false)),
+            Ty::List(elem) => format!("List[{}]", self.fmt_ty(elem, false)),
             Ty::Map(k, v) => {
-                let fmt_arg = |printer: &mut Self, t: &Ty| {
-                    let needs_parens = matches!(
-                        t,
-                        Ty::Function { .. }
-                            | Ty::Map(_, _)
-                            | Ty::Set(_)
-                            | Ty::Union(_)
-                            | Ty::Intersection(_)
-                            | Ty::Neg(_)
-                    ) || matches!(t, Ty::Named(_, sub) if !sub.is_empty());
-                    let s = printer.fmt_ty(t, false);
-                    if needs_parens {
-                        format!("({})", s)
-                    } else {
-                        s
-                    }
-                };
-                let ks = fmt_arg(self, k);
-                let vs = fmt_arg(self, v);
-                format!("Map {} {}", ks, vs)
+                let ks = self.fmt_ty(k, false);
+                let vs = self.fmt_ty(v, false);
+                format!("Map[{}, {}]", ks, vs)
             }
             Ty::Set(elem) => {
-                let needs_parens = matches!(
-                    elem.as_ref(),
-                    Ty::Function { .. }
-                        | Ty::Map(_, _)
-                        | Ty::Set(_)
-                        | Ty::Union(_)
-                        | Ty::Intersection(_)
-                        | Ty::Neg(_)
-                ) || matches!(elem.as_ref(), Ty::Named(_, sub) if !sub.is_empty());
                 let es = self.fmt_ty(elem, false);
-                if needs_parens {
-                    format!("Set ({})", es)
-                } else {
-                    format!("Set {}", es)
-                }
+                format!("Set[{}]", es)
             }
             Ty::Function { arg, ret, effect } => {
                 let arg_s = self.fmt_ty(arg, true);
@@ -2141,27 +2111,9 @@ impl PrettyPrinter {
                 if args.is_empty() {
                     String::from(display)
                 } else {
-                    let parts: Vec<String> = args
-                        .iter()
-                        .map(|a| {
-                            let needs_parens = matches!(
-                                a,
-                                Ty::Function { .. }
-                                    | Ty::Map(_, _)
-                                    | Ty::Set(_)
-                                    | Ty::Union(_)
-                                    | Ty::Intersection(_)
-                                    | Ty::Neg(_)
-                            ) || matches!(a, Ty::Named(_, sub) if !sub.is_empty());
-                            let rendered = self.fmt_ty(a, false);
-                            if needs_parens {
-                                format!("({})", rendered)
-                            } else {
-                                rendered
-                            }
-                        })
-                        .collect();
-                    format!("{} {}", display, parts.join(" "))
+                    let parts: Vec<String> =
+                        args.iter().map(|a| self.fmt_ty(a, false)).collect();
+                    format!("{}[{}]", display, parts.join(", "))
                 }
             }
             Ty::EffectHandle { tag, arg, ret } => {

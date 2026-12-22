@@ -20,9 +20,68 @@ use super::{Cursor, Parser, Prec};
 type PubExportEntries = Vec<(Spanned<String>, Spanned<String>)>;
 
 impl Parser {
-    /// Parses `[opaque] type Name [a b ...] = | Ctor1 Payload | Ctor2` (closed ADT),
-    /// `type Name [a ...] = TypeExpr` (alias), or
-    /// `type Name [a ...] = BaseType where predicate-or-regex` (boundary contract).
+    /// Parses a non-empty bracketed list of lowercase type parameter names
+    /// `[a, b, ...]` for generic `type`, `record`, and `trait` declarations.
+    fn parse_type_params_bracketed(
+        &mut self,
+        items: &[Spanned<TokenTree>],
+        list_span: &Span,
+        decl_kind: &str,
+        decl_name: &str,
+    ) -> Result<Vec<(SharedSymbol, String)>, Syntax> {
+        if items.is_empty() {
+            return Err(Syntax::error(
+                &format!(
+                    "Type parameter list `[]` in `{} {}` cannot be empty",
+                    decl_kind, decl_name
+                ),
+                list_span,
+            ));
+        }
+        let entries = Parser::split_strict_top_level_commas(items)?;
+        let mut params = Vec::with_capacity(entries.len());
+        let mut seen = HashSet::new();
+        for entry in entries {
+            if entry.len() != 1 {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `,` between type parameters in `{} {}[...]`",
+                        decl_kind, decl_name
+                    ),
+                    &entry[1].span,
+                ));
+            }
+            match &entry[0].item {
+                TokenTree::Iden(p) if p != "_" && ResIden::try_new(p).is_none() => {
+                    if !seen.insert(p.clone()) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Duplicate type parameter `{}` in `{} {}`",
+                                p, decl_kind, decl_name
+                            ),
+                            &entry[0].span,
+                        ));
+                    }
+                    let sym = self.intern_user_symbol(p, &entry[0].span)?;
+                    params.push((sym, p.clone()));
+                }
+                other => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a lowercase type parameter name inside `[...]` for `{} {}`, found {}",
+                            decl_kind, decl_name, other
+                        ),
+                        &entry[0].span,
+                    ))
+                }
+            }
+        }
+        Ok(params)
+    }
+
+    /// Parses `[opaque] type Name[a, b] = | Ctor1 Payload | Ctor2` (closed ADT),
+    /// `type Name[a, ...] = TypeExpr` (alias), or
+    /// `type Name[a, ...] = BaseType where predicate-or-regex` (boundary contract).
     pub(super) fn parse_type_decl(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -52,36 +111,37 @@ impl Parser {
         };
         cur.idx += 1;
 
-        let mut params = Vec::new();
-        let mut seen_params = HashSet::new();
-        while cur.idx < cur.trees.len() {
-            match &cur.trees[cur.idx].item {
-                TokenTree::Op(op, _) if op == "=" => {
-                    cur.idx += 1;
-                    break;
-                }
-                TokenTree::Iden(param_name) => {
-                    if !seen_params.insert(param_name.clone()) {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Duplicate type parameter `{}` in `type {}`",
-                                param_name, name
-                            ),
-                            &cur.trees[cur.idx].span,
-                        ));
-                    }
-                    params.push(self.intern_user_symbol(param_name, &cur.trees[cur.idx].span)?);
-                    cur.idx += 1;
-                }
-                other => {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Expected a lowercase type parameter or `=` in `type {}`, found {}",
-                            name, other
-                        ),
-                        &cur.trees[cur.idx].span,
-                    ))
-                }
+        let params: Vec<SharedSymbol> = if let Some(tok) = cur.trees.get(cur.idx) {
+            if let TokenTree::List(items) = &tok.item {
+                let list_span = tok.span.clone();
+                let parsed = self.parse_type_params_bracketed(items, &list_span, "type", &name)?;
+                cur.idx += 1;
+                parsed.into_iter().map(|(s, _)| s).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if cur.idx >= cur.trees.len() {
+            return Err(Syntax::error(
+                &format!("Expected `=` in `type {}` declaration", name),
+                &cur.trees[cur.trees.len() - 1].span,
+            ));
+        }
+        match &cur.trees[cur.idx].item {
+            TokenTree::Op(op, _) if op == "=" => {
+                cur.idx += 1;
+            }
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `[a, ...]` type parameters or `=` in `type {}`, found {}",
+                        name, other
+                    ),
+                    &cur.trees[cur.idx].span,
+                ))
             }
         }
 
@@ -220,7 +280,7 @@ impl Parser {
         ))
     }
 
-    /// Parses `[opaque] record Name [a b ...] = { field :: Type, ... } [where pred]`.
+    /// Parses `[opaque] record Name[a, b] = { field :: Type, ... } [where pred]`.
     pub(super) fn parse_record_decl(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -253,41 +313,43 @@ impl Parser {
         };
         cur.idx += 1;
 
-        let mut params = Vec::new();
-        let mut seen_params = HashSet::new();
-        let mut saw_eq = false;
-        while cur.idx < cur.trees.len() {
-            match &cur.trees[cur.idx].item {
-                TokenTree::Op(op, _) if op == "=" => {
-                    cur.idx += 1;
-                    saw_eq = true;
-                    break;
-                }
-                TokenTree::Iden(param_name) => {
-                    if !seen_params.insert(param_name.clone()) {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Duplicate type parameter `{}` in `record {}`",
-                                param_name, name
-                            ),
-                            &cur.trees[cur.idx].span,
-                        ));
-                    }
-                    params.push(self.intern_user_symbol(param_name, &cur.trees[cur.idx].span)?);
-                    cur.idx += 1;
-                }
-                other => {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Expected a lowercase type parameter or `=` in `record {}`, found {}",
-                            name, other
-                        ),
-                        &cur.trees[cur.idx].span,
-                    ))
-                }
+        let params: Vec<SharedSymbol> = if let Some(tok) = cur.trees.get(cur.idx) {
+            if let TokenTree::List(items) = &tok.item {
+                let list_span = tok.span.clone();
+                let parsed = self.parse_type_params_bracketed(items, &list_span, "record", &name)?;
+                cur.idx += 1;
+                parsed.into_iter().map(|(s, _)| s).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if cur.idx >= cur.trees.len() {
+            return Err(Syntax::error(
+                &format!(
+                    "Expected `= {{ field :: Type, ... }}` in `record {}` declaration",
+                    name
+                ),
+                &cur.trees[cur.trees.len() - 1].span,
+            ));
+        }
+        match &cur.trees[cur.idx].item {
+            TokenTree::Op(op, _) if op == "=" => {
+                cur.idx += 1;
+            }
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `[a, ...]` type parameters or `=` in `record {}`, found {}",
+                        name, other
+                    ),
+                    &cur.trees[cur.idx].span,
+                ))
             }
         }
-        if !saw_eq || cur.idx >= cur.trees.len() {
+        if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
                     "Expected `= {{ field :: Type, ... }}` in `record {}` declaration",
@@ -1187,8 +1249,8 @@ impl Parser {
         ))
     }
 
-    /// Parses a static single-parameter trait declaration:
-    /// `trait Describe a = { describe: a -> String }` (with optional `=`).
+    /// Parses a static trait declaration:
+    /// `trait Describe[a] = do describe :: a -> String end` (with optional `=`).
     pub(super) fn parse_trait(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -1224,47 +1286,39 @@ impl Parser {
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected at least one lowercase type parameter after `trait {}` (e.g. `trait {} a = do ... end`)",
+                    "Expected `[a, ...]` type parameter list after `trait {}` (e.g. `trait {}[a] = do ... end`)",
                     name, name
                 ),
                 &name_tok.span,
             ));
         }
-        let mut params: Vec<(SharedSymbol, String)> = Vec::new();
-        while cur.idx < cur.trees.len() {
-            match &cur.trees[cur.idx].item {
-                TokenTree::Iden(kw) if kw == "can" => break,
-                TokenTree::Iden(p) if ResIden::try_new(p).is_none() => {
-                    if params.iter().any(|(_, existing)| existing == p) {
-                        return Err(Syntax::error(
-                            &format!("Duplicate type parameter `{}` in `trait {}`", p, name),
-                            &cur.trees[cur.idx].span,
-                        ));
-                    }
-                    let sym = self.intern_user_symbol(p, &cur.trees[cur.idx].span)?;
-                    let pname = p.clone();
-                    cur.idx += 1;
-                    params.push((sym, pname));
-                }
-                _ => break,
+        let params: Vec<(SharedSymbol, String)> = match &cur.trees[cur.idx].item {
+            TokenTree::List(items) => {
+                let list_span = cur.trees[cur.idx].span.clone();
+                let parsed = self.parse_type_params_bracketed(items, &list_span, "trait", &name)?;
+                cur.idx += 1;
+                parsed
             }
-        }
-        if params.is_empty() {
-            return Err(Syntax::error(
-                &format!(
-                    "Expected at least one lowercase type parameter for `trait {}` (e.g. `a`), found {}",
-                    name, cur.trees[cur.idx].item
-                ),
-                &cur.trees[cur.idx].span,
-            ));
-        }
-        let param_summary = params
-            .iter()
-            .map(|(_, p)| p.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+            other => {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected `[a, ...]` type parameter list for `trait {}` (e.g. `trait {}[a] = do ... end`), found {}",
+                        name, name, other
+                    ),
+                    &cur.trees[cur.idx].span,
+                ))
+            }
+        };
+        let param_summary = format!(
+            "[{}]",
+            params
+                .iter()
+                .map(|(_, p)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
 
-        // Optional effect-row parameter: `trait Render a can e = do ... end`.
+        // Optional effect-row parameter: `trait Render[a] can e = do ... end`.
         let effect_param = if matches!(
             cur.trees.get(cur.idx).map(|t| &t.item),
             Some(TokenTree::Iden(kw)) if kw == "can"
@@ -1281,7 +1335,7 @@ impl Parser {
                 Some((other, sp)) => {
                     return Err(Syntax::error(
                         &format!(
-                            "Expected a lowercase effect variable after `can` in `trait {} {}` (e.g. `can e`), found {}",
+                            "Expected a lowercase effect variable after `can` in `trait {}{}` (e.g. `can e`), found {}",
                             name, param_summary, other
                         ),
                         sp,
@@ -1290,7 +1344,7 @@ impl Parser {
                 None => {
                     return Err(Syntax::error(
                         &format!(
-                            "Expected a lowercase effect variable after `can` in `trait {} {}` (e.g. `can e`)",
+                            "Expected a lowercase effect variable after `can` in `trait {}{}` (e.g. `can e`)",
                             name, param_summary
                         ),
                         &can_span,
@@ -1301,7 +1355,7 @@ impl Parser {
             None
         };
 
-        // Accept optional `=` (`trait Describe a = do ... end` or `trait Describe a do ... end`).
+        // Accept optional `=` (`trait Describe[a] = do ... end` or `trait Describe[a] do ... end`).
         if cur.idx < cur.trees.len()
             && matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "=")
         {
@@ -1311,7 +1365,7 @@ impl Parser {
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected `do method :: Type ... end` body for `trait {} {}`",
+                    "Expected `do method :: Type ... end` body for `trait {}{}`",
                     name, param_summary
                 ),
                 &kw_span,
@@ -1325,7 +1379,7 @@ impl Parser {
             other => {
                 return Err(Syntax::error(
                     &format!(
-                        "Expected `do ... end` method signature block for `trait {} {}`, found {}",
+                        "Expected `do ... end` method signature block for `trait {}{}`, found {}",
                         name, param_summary, other
                     ),
                     &block_span,
@@ -1415,8 +1469,10 @@ impl Parser {
         ))
     }
 
-    /// Parses a static trait implementation:
-    /// `impl [Constraints =>] Trait Target = { method = fn, ... }` (with optional `=`).
+    /// Parses a static trait implementation with mandatory `for`:
+    /// `impl [Constraints =>] Trait for Target [can Eff] [where Constraints] [=] do method = fn, ... end`.
+    /// Multi-parameter traits enclose their target types in brackets:
+    /// `impl Into for [List[a], Set[a]] do ... end`.
     pub(super) fn parse_impl(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -1425,7 +1481,7 @@ impl Parser {
         cur.idx += 1;
         if cur.idx >= cur.trees.len() {
             return Err(Syntax::error(
-                "Expected `<Trait> <Type> = do method = fn, ... end` after `impl`",
+                "Expected `<Trait> for <Type> do method = fn, ... end` after `impl`",
                 &kw_span,
             ));
         }
@@ -1455,13 +1511,13 @@ impl Parser {
         let header = &cur.trees[header_start..header_end];
         if header.is_empty() {
             return Err(Syntax::error(
-                "Expected `<Trait> <Type>` header before `do ... end` in `impl`",
+                "Expected `<Trait> for <Type>` header before `do ... end` in `impl`",
                 &cur.trees[block_idx].span,
             ));
         }
 
-        // Split optional `Constraints => Trait [for] Target` OR
-        // `Trait [for] Target where Constraints`.
+        // Split optional `Constraints => Trait for Target` OR
+        // `Trait for Target where Constraints`.
         let fat_arrow_pos = header
             .iter()
             .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "=>"));
@@ -1535,56 +1591,127 @@ impl Parser {
             }
         };
 
-        // Accept optional `for` separator: `impl To-String for Int do ... end` or `impl To-String Int do ... end`.
-        let target_start = if matches!(
+        // Mandatory `for` separator: `impl To-String for Int do ... end` or
+        // `impl Into for [List[a], Set[a]] do ... end`.
+        if !matches!(
             head_slice.get(1).map(|t| &t.item),
             Some(TokenTree::Iden(kw)) if kw == "for"
         ) {
-            2
-        } else {
-            1
-        };
-        let target_tokens = &head_slice[target_start..];
+            let err_span = head_slice
+                .get(1)
+                .map(|t| t.span.clone())
+                .unwrap_or_else(|| trait_span.clone());
+            return Err(Syntax::error(
+                &format!(
+                    "Expected `for` after trait name in `impl {}` (e.g. `impl {} for Int do ... end`)",
+                    trait_name, trait_name
+                ),
+                &err_span,
+            ));
+        }
+
+        let target_tokens = &head_slice[2..];
         if target_tokens.is_empty() {
             return Err(Syntax::error(
                 &format!(
-                    "Expected a target type after `impl {}` (e.g. `impl {} for Int do ... end`)",
+                    "Expected a target type after `impl {} for` (e.g. `impl {} for Int do ... end`)",
                     trait_name, trait_name
                 ),
-                &trait_span,
+                &head_slice[1].span,
             ));
         }
-        let mut target_cur = Cursor::new(target_tokens);
-        let target_ast = self.expr_in_type_mode(&mut target_cur, Prec::None)?;
-        if target_cur.idx < target_tokens.len() {
-            return Err(Syntax::error(
-                &format!(
-                    "Unexpected trailing tokens in target type of `impl {}`",
-                    trait_name
-                ),
-                &target_tokens[target_cur.idx].span,
-            ));
-        }
-        let (target_ast, impl_effect) = if matches!(
-            &target_ast.item,
-            AST::Base(Base::BinOp(BinOp::Div, _, rhs))
-                if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_)))
-        ) {
-            match target_ast.item.into_parts() {
-                crate::construct::tree::AstParts::Base(Base::BinOp(BinOp::Div, left, rhs)) => {
-                    let eff_row = match rhs.item.into_parts() {
-                        crate::construct::tree::AstParts::Sugar(Sugar::EffectRow(r)) => r,
-                        _ => unreachable!(),
-                    };
-                    (*left, Some(eff_row))
+
+        let (target, target_is_multi, impl_effect) =
+            if let TokenTree::List(items) = &target_tokens[0].item {
+                let list_span = target_tokens[0].span.clone();
+                let entries = Parser::split_strict_top_level_commas(items)?;
+                if entries.len() < 2 {
+                    return Err(Syntax::error(
+                        "Multi-parameter `impl` target `[T1, T2, ...]` requires at least two comma-separated types",
+                        &list_span,
+                    ));
                 }
-                _ => unreachable!(),
-            }
-        } else {
-            (target_ast, None)
-        };
-        let target = TypeExpr::try_from_ast(target_ast)
-            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                let mut targets = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let mut entry_cur = Cursor::new(entry);
+                    let entry_ast = self.expr_in_type_mode(&mut entry_cur, Prec::None)?;
+                    if !entry_cur.is_eof() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unexpected trailing tokens in target type of `impl {}`",
+                                trait_name
+                            ),
+                            &entry[entry_cur.idx].span,
+                        ));
+                    }
+                    let ty_expr = TypeExpr::try_from_ast(entry_ast)
+                        .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                    targets.push(ty_expr);
+                }
+                let eff = if target_tokens.len() == 1 {
+                    None
+                } else if matches!(&target_tokens[1].item, TokenTree::Iden(kw) if kw == "can") {
+                    let can_span = target_tokens[1].span.clone();
+                    let mut eff_cur = Cursor::at(target_tokens, 2);
+                    let (eff_row, _) = self.parse_can_effect_spec(&mut eff_cur, &can_span, true)?;
+                    if !eff_cur.is_eof() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unexpected trailing tokens after `can` effect clause in `impl {}`",
+                                trait_name
+                            ),
+                            &target_tokens[eff_cur.idx].span,
+                        ));
+                    }
+                    Some(eff_row)
+                } else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in target type of `impl {}`",
+                            trait_name
+                        ),
+                        &target_tokens[1].span,
+                    ));
+                };
+                (Spanned::new(TypeExpr::Tuple(targets), list_span), true, eff)
+            } else {
+                let mut target_cur = Cursor::new(target_tokens);
+                let target_ast = self.expr_in_type_mode(&mut target_cur, Prec::None)?;
+                if target_cur.idx < target_tokens.len() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing tokens in target type of `impl {}`",
+                            trait_name
+                        ),
+                        &target_tokens[target_cur.idx].span,
+                    ));
+                }
+                let (target_ast, impl_effect) = if matches!(
+                    &target_ast.item,
+                    AST::Base(Base::BinOp(BinOp::Div, _, rhs))
+                        if matches!(rhs.item, AST::Sugar(Sugar::EffectRow(_)))
+                ) {
+                    match target_ast.item.into_parts() {
+                        crate::construct::tree::AstParts::Base(Base::BinOp(
+                            BinOp::Div,
+                            left,
+                            rhs,
+                        )) => {
+                            let eff_row = match rhs.item.into_parts() {
+                                crate::construct::tree::AstParts::Sugar(Sugar::EffectRow(r)) => r,
+                                _ => unreachable!(),
+                            };
+                            (*left, Some(eff_row))
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    (target_ast, None)
+                };
+                let target = TypeExpr::try_from_ast(target_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                (target, false, impl_effect)
+            };
 
         let block_tok = &cur.trees[block_idx];
         let block_span = block_tok.span.clone();
@@ -1713,6 +1840,7 @@ impl Parser {
                 trait_name,
                 trait_span,
                 target,
+                target_is_multi,
                 effect: impl_effect,
                 dict_sym,
                 dict_field_name,

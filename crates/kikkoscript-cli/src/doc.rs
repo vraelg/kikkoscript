@@ -614,7 +614,7 @@ mod tests {
 effect Ask-Config
 
 ;;; Renderable values.
-trait Show a = do
+trait Show[a] = do
     show :: a -> String
 end
 
@@ -805,7 +805,7 @@ offset-port = base delta -> base + delta
 
         assert!(md.contains("```kk,ignore"), "expected kk,ignore signature fences:\n{}", md);
         assert!(
-            md.contains("offset-port :: Num a => a -> a -> a"),
+            md.contains("offset-port :: Num[a] => a -> a -> a"),
             "expected polymorphic inferred signature, got:\n{}",
             md
         );

@@ -531,13 +531,13 @@ use std.os.{ read-file }
             r#"
 type Node =
     | Tip Int
-    | Fork [Node]
+    | Fork List[Node]
 
 make-and-run = -> do
-    trait Show-Node a = do
+    trait Show-Node[a] = do
         show-node :: a -> String
     end
-    impl Show-Node Node = do
+    impl Show-Node for Node = do
         show-node = n -> match n do
             | Tip x -> to-string x
             | Fork kids -> "[" ~ str-join "," (map show-node kids) ~ "]"
@@ -867,10 +867,10 @@ boom 0
     // 3. Static trait impls cannot form dynamic cross-protocol delegation cycles
     //    because each `impl` must resolve against already-declared `impl`s in scope.
     let forward_trait_cycle = r#"
-trait P a = do f :: a -> Int end
-trait Q a = do g :: a -> Int end
-impl P Int = do f = g end
-impl Q Int = do g = f end
+trait P[a] = do f :: a -> Int end
+trait Q[a] = do g :: a -> Int end
+impl P for Int = do f = g end
+impl Q for Int = do g = f end
 f 1
 "#;
     let mut host = Host::sandbox(100_000);
@@ -1273,7 +1273,7 @@ fn rounds_11_and_12_session_adt_persistence_async_warnings_and_callable_labels()
     sess.eval_str("type Boxed = | Boxed-Val Int | Boxed-Empty")
         .unwrap();
     sess.eval_str(
-        "trait Describe a = do desc :: a -> String end\nimpl Describe Boxed = do desc = b -> match b do | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" end end",
+        "trait Describe[a] = do desc :: a -> String end\nimpl Describe for Boxed = do desc = b -> match b do | Boxed-Val n -> to-string n | Boxed-Empty -> \"empty\" end end",
     )
     .unwrap();
     let res = sess

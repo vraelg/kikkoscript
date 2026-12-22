@@ -529,7 +529,7 @@ fn wave7_seam_regressions_parse_rat_grammar_maps_traits_effects_spec_and_enumera
     let ok_core: bool = Host::sandbox(2_000_000)
         .eval_str_as(
             r#"
-check-pure :: String -> Result Rat String can ()
+check-pure :: String -> Result[Rat, String] can ()
 check-pure = s -> parse-rat s
 
 p1 = check-pure "19.99" == Ok 19.99
@@ -861,7 +861,7 @@ o1 == 30 and o2 == 6 and o3 and check-wrap () == (2, (3, 0)) and mix-ok and cell
     assert!(eff_ok);
 
     // Soundness guardrails for MEDIUM-3:
-    // (a) Explicit `mut m :: [Int] -> [Int] can ()` still rejects effectful reassignment.
+    // (a) Explicit `mut m :: List[Int] -> List[Int] can ()` still rejects effectful reassignment.
     assert!(
         Host::sandbox(500_000)
             .check_str(
@@ -869,7 +869,7 @@ o1 == 30 and o2 == 6 and o3 and check-wrap () == (2, (3, 0)) and mix-ok and cell
 effect Ask
 pure-inc :: Int -> Int can ()
 pure-inc = x -> x + 1
-mut m :: [Int] -> [Int] can () = map pure-inc
+mut m :: List[Int] -> List[Int] can () = map pure-inc
 m := map (x -> x + Ask ())
 "#
             )
@@ -884,7 +884,7 @@ m := map (x -> x + Ask ())
 effect Ask
 pure-inc :: Int -> Int can ()
 pure-inc = x -> x + 1
-run-pure :: (() -> [Int] can ()) -> [Int]
+run-pure :: (() -> List[Int] can ()) -> List[Int]
 run-pure = f -> f ()
 mut m = map pure-inc
 _ = run-pure (-> m [1, 2])
@@ -950,7 +950,7 @@ fn wave7_seam_regressions_nominal_records_and_bytecode_replay_guardrails() {
     let out: (String, i64) = host
         .eval_str_as(
             r#"
-record Metric-Box a = {
+record Metric-Box[a] = {
     label :: String,
     value :: a,
 }
@@ -973,7 +973,7 @@ record Metric-Box a = {
             r#"
 vault = mod do
     @pub { Metric-Box }
-    opaque record Metric-Box a = {
+    opaque record Metric-Box[a] = {
         label :: String,
         value :: a,
     }

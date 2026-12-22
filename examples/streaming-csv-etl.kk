@@ -68,7 +68,7 @@ record Etl-Summary = {
     batch-count :: Int,
     totals :: Ledger-Totals,
     totals-str :: String,
-    per-currency-gross :: Map String Rat,
+    per-currency-gross :: Map[String, Rat],
     ii-report :: String,
 }
 
@@ -89,7 +89,7 @@ grammar Sku-Grammar do
     token sku { <[A..Z]> ** 2..4 '-' <digit> ** 4 & <[A..Z]>+ '-' '0'* <[1..9]> <[0..9]>* && <!before 'TEST-'> <[A..Z0..9-]>+ }
 end
 
-parse-csv-line :: String -> Result [String] Parse-Error
+parse-csv-line :: String -> Result[List[String], Parse-Error]
 parse-csv-line = line -> do
     unquote = raw -> do
         inner = str-slice 1 (str-len raw - 1) raw

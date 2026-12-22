@@ -131,7 +131,7 @@ fn main() {
 type Shape = | Circle Float | Rect (Float, Float) | Point
 record Config = { host :: String, port :: Int, retries :: Int }
 effect Audit
-trait Describe a = do describe :: a -> String end
+trait Describe[a] = do describe :: a -> String end
 impl Describe for Shape do
     describe = s -> match s do
         | Circle r -> "circle:" ~ to-string r
@@ -286,7 +286,7 @@ map-count (fill (2000, map-empty ()))
     let cross_fbip_bc = host
         .compile_bytecode(Source::source(
             r#"
-record St = { xs :: [Int] }
+record St = { xs :: List[Int] }
 append-one = (xs, x) -> xs ++ [x]
 step = (st, n) -> do
     on-raise do | _ -> St { xs = [] } end

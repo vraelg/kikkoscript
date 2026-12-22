@@ -42,7 +42,7 @@ Built-in conditions are signaled with `raise :ns/name payload` (backing first-cl
 | `:std/scope-aborted` | `Cond-Msg { message :: String }` | `std.concurrency.scope` sibling abort propagation | — |
 | `:std/task-cancelled` | `()` | Awaiting a cancelled task or dual-cancelled `race` | — |
 | `:std/queue-closed` | `Cond-Msg { message :: String }` | `q.send` on a closed bounded queue | — |
-| `:std.spec/invalid` | `Spec-Report { spec :: Keyword, value :: String, problems :: [Spec-Problem] }` | `std.spec.assert-spec` on invalid values | `:use-value` |
+| `:std.spec/invalid` | `Spec-Report { spec :: Keyword, value :: String, problems :: List[Spec-Problem] }` | `std.spec.assert-spec` on invalid values | `:use-value` |
 
 **Standard Restart Conventions**:
 - `:use-value replacement` — substitutes `replacement` at the signaling site without unwinding (`err.restart :use-value v`).
@@ -72,7 +72,7 @@ assert-eq ((-> first []) |> with-default 42) 42
 - **Optional chaining operator (`|?>`)**: Short-circuiting `Option` pipeline at `|>` precedence (`opt |?> f` evaluates `f v` only on `Some v`, short-circuiting to `None` without evaluating `f` on `None`).
 - **Diagnostic tap**: `tap val` (`a -> a can warn :tap/value`), emitting an advisory `:tap/value` warning and returning `val` unchanged in `|>` pipelines.
 - **Function combinators**: `identity x`, `constantly v _`, `flip f a b`, `not b`, `complement pred x`, `compose f g x`.
-- **Arithmetic & numeric helpers (`trait Arith`)**: `zero`, `one`, `add`, `sub`, `mul`, polymorphic `inc n` / `dec n` (`Arith a => a -> a`, covering `Int`, `Rat`, `Float`, and custom `impl Arith`), plus integer parity predicates `is-even n` / `is-odd n`.
+- **Arithmetic & numeric helpers (`trait Arith`)**: `zero`, `one`, `add`, `sub`, `mul`, polymorphic `inc n` / `dec n` (`Arith[a] => a -> a`, covering `Int`, `Rat`, `Float`, and custom `impl Arith`), plus integer parity predicates `is-even n` / `is-odd n`.
 
 ```kk
 assert-eq (compose inc (n -> n * 2) 20) 41
@@ -91,41 +91,41 @@ assert-eq (comment do unbound-ignored 1 + 'x' end) ()
 
 All multi-argument list functions follow **ML curried data-last** order so they
 plug straight into `|>` pipelines. Binary sequence concatenation uses `++`
-(`[a] ++ [a] -> [a]` and `Bytes ++ Bytes -> Bytes`, with FBIP CoW in-place append
+(`List[a] ++ List[a] -> List[a]` and `Bytes ++ Bytes -> Bytes`, with FBIP CoW in-place append
 when uniquely owned):
 
 | Function | Signature / Role |
 |---|---|
-| `is-empty` | `[a] -> Bool` |
-| `count` | `[a] -> Int` |
-| `reverse` / `list-reverse` | `[a] -> [a]` (O(N)) |
-| `first` | `[a] -> a can raise :std/empty-list` (offers `:use-value`) |
-| `rest` | `[a] -> [a] can raise :std/empty-list` (offers `:use-value`) |
-| `list-get` | `Int -> [a] -> Option a` (O(1) total indexed lookup) |
-| `nth` | `Int -> [a] -> a can raise :std/index-out-of-bounds` (O(1), offers `:use-value`) |
-| `map` | `(a -> b can e) -> [a] -> [b] can e` |
-| `filter` / `remove` | `(a -> Bool can e) -> [a] -> [a] can e` |
-| `keep` | `(a -> Option b can e) -> [a] -> [b] can e` |
-| `flat-map` | `(a -> [b] can e) -> [a] -> [b] can e` |
-| `concat` | `[[a]] -> [a]` |
-| `interpose` | `a -> [a] -> [a]` |
-| `reduce` / `reduce-right` | `(acc -> a -> acc can e) -> acc -> [a] -> acc can e` |
-| `any` / `all` | `(a -> Bool can e) -> [a] -> Bool can e` |
-| `find` | `(a -> Bool can e) -> [a] -> Option a can e` |
-| `some` | `(a -> Option b can e) -> [a] -> Option b can e` (first `Some`, short-circuiting) |
-| `take` / `drop` | `Int -> [a] -> [a]` |
-| `partition` / `partition-all` | `Int -> [a] -> [[a]]` (fixed-size chunks; `partition` drops trailing partial chunk) |
-| `dedupe` / `distinct` | `[a] -> [a]` (consecutive vs. order-preserving global deduplication) |
-| `range` | `Int -> Int -> [Int]` (`start` inclusive, `end` exclusive) |
-| `enumerate` / `enumerate-from` | `[a] -> [(Int, a)]` / `Int -> [a] -> [(Int, a)]` (single-pass O(N) 0-based or custom-start indexed pairing) |
-| `zip` / `zip-with` | `[a] -> [b] -> [(a, b)]` / `(a -> b -> c can e) -> [a] -> [b] -> [c] can e` (positional `(left, right)`; pipe the left list with `flip zip` / `flip (zip-with f)`) |
-| `transpose` | `[[a]] -> [[a]]` (rows to columns, stopping at shortest row) |
-| `map-zip` | `[k] -> [v] -> Map k v` |
-| `frequencies` | `[a] -> Map a Int` |
-| `group-by` / `index-by` | `(a -> k can e) -> [a] -> Map k [a] can e` / `Map k a can e` |
-| `into` (`trait Into`) | `Into target source => target -> source -> target` (`src \|> into target` across lists, sets, maps, and custom collections) |
-| `sum` / `product` (`trait Arith`) | `Arith a => [a] -> a` (built on `zero`/`one`/`add`/`sub`/`mul`; built-in impls for `Int`, `Rat`, `Float`; extensible via `impl Arith for ...`) |
-| `list-sort` / `list-sort-by` | Stable merge sort (`[a] -> [a]` / `(a -> a -> Bool) -> [a] -> [a]`) |
+| `is-empty` | `List[a] -> Bool` |
+| `count` | `List[a] -> Int` |
+| `reverse` / `list-reverse` | `List[a] -> List[a]` (O(N)) |
+| `first` | `List[a] -> a can raise :std/empty-list` (offers `:use-value`) |
+| `rest` | `List[a] -> List[a] can raise :std/empty-list` (offers `:use-value`) |
+| `list-get` | `Int -> List[a] -> Option[a]` (O(1) total indexed lookup) |
+| `nth` | `Int -> List[a] -> a can raise :std/index-out-of-bounds` (O(1), offers `:use-value`) |
+| `map` | `(a -> b can e) -> List[a] -> List[b] can e` |
+| `filter` / `remove` | `(a -> Bool can e) -> List[a] -> List[a] can e` |
+| `keep` | `(a -> Option[b] can e) -> List[a] -> List[b] can e` |
+| `flat-map` | `(a -> List[b] can e) -> List[a] -> List[b] can e` |
+| `concat` | `List[List[a]] -> List[a]` |
+| `interpose` | `a -> List[a] -> List[a]` |
+| `reduce` / `reduce-right` | `(acc -> a -> acc can e) -> acc -> List[a] -> acc can e` |
+| `any` / `all` | `(a -> Bool can e) -> List[a] -> Bool can e` |
+| `find` | `(a -> Bool can e) -> List[a] -> Option[a] can e` |
+| `some` | `(a -> Option[b] can e) -> List[a] -> Option[b] can e` (first `Some`, short-circuiting) |
+| `take` / `drop` | `Int -> List[a] -> List[a]` |
+| `partition` / `partition-all` | `Int -> List[a] -> List[List[a]]` (fixed-size chunks; `partition` drops trailing partial chunk) |
+| `dedupe` / `distinct` | `List[a] -> List[a]` (consecutive vs. order-preserving global deduplication) |
+| `range` | `Int -> Int -> List[Int]` (`start` inclusive, `end` exclusive) |
+| `enumerate` / `enumerate-from` | `List[a] -> List[(Int, a)]` / `Int -> List[a] -> List[(Int, a)]` (single-pass O(N) 0-based or custom-start indexed pairing) |
+| `zip` / `zip-with` | `List[a] -> List[b] -> List[(a, b)]` / `(a -> b -> c can e) -> List[a] -> List[b] -> List[c] can e` (positional `(left, right)`; pipe the left list with `flip zip` / `flip (zip-with f)`) |
+| `transpose` | `List[List[a]] -> List[List[a]]` (rows to columns, stopping at shortest row) |
+| `map-zip` | `List[k] -> List[v] -> Map[k, v]` |
+| `frequencies` | `List[a] -> Map[a, Int]` |
+| `group-by` / `index-by` | `(a -> k can e) -> List[a] -> Map[k, List[a]] can e` / `Map[k, a] can e` |
+| `into` (`trait Into`) | `Into[target, source] => target -> source -> target` (`src \|> into target` across lists, sets, maps, and custom collections) |
+| `sum` / `product` (`trait Arith`) | `Arith[a] => List[a] -> a` (built on `zero`/`one`/`add`/`sub`/`mul`; built-in impls for `Int`, `Rat`, `Float`; extensible via `impl Arith for ...`) |
+| `list-sort` / `list-sort-by` | Stable merge sort (`List[a] -> List[a]` / `(a -> a -> Bool) -> List[a] -> List[a]`) |
 
 ```kk
 xs = range 1 6 |> filter is-odd |> map (n -> n * 10)
@@ -140,8 +140,8 @@ assert-eq (frequencies [:a, :b, :a], [1, 2, 1] |> into #{}) ({ :a 2, :b 1 }, #{1
 ## 4. `Option` & `Result` Helpers (`prelude.kk`)
 
 - **Predicates**: `is-some`, `is-none`, `is-ok`, `is-err`.
-- **Unwrapping & conversion (pure HM)**: `option-or fallback opt`, `result-or fallback res`, `ok-or err opt` (`Option a -> Result a e`), `option-unwrap opt` (raises `:std/unwrap-none`), `ok-unwrap res` (raises `:std/unwrap-err`).
-- **Unwrapping (polymorphic `[&]`)**: `unwrap-or fallback val` (accepts `Option a` or `Result a e`), `unwrap val` (narrows statically to `can raise :std/unwrap-none` for `Option a` and `can raise :std/unwrap-err` for `Result a e`, offering `:use-value`).
+- **Unwrapping & conversion (pure HM)**: `option-or fallback opt`, `result-or fallback res`, `ok-or err opt` (`Option[a] -> Result[a, e]`), `option-unwrap opt` (raises `:std/unwrap-none`), `ok-unwrap res` (raises `:std/unwrap-err`).
+- **Unwrapping (polymorphic `[&]`)**: `unwrap-or fallback val` (accepts `Option[a]` or `Result[a, e]`), `unwrap val` (narrows statically to `can raise :std/unwrap-none` for `Option[a]` and `can raise :std/unwrap-err` for `Result[a, e]`, offering `:use-value`).
 - **Mapping & chaining**: `map-option f opt`, `option-and-then f opt`, `map-ok f res`, `map-err f res`, `result-and-then f res`.
 
 ```kk
@@ -157,9 +157,9 @@ assert-eq res 42
 ## 5. Nominal Records, `:keywords`, Persistent `Map`, `Set` & Data Selectors
 
 - **Nominal Records**: Declare `[opaque] record Name = { field :: Type, ... } [where pred]`, construct `Name { field = val }`, update via FBIP `Name { ..base, field = val }`, destructure `Name { field, .. }` (`..` discards remaining fields), and inspect with `record-keys rec`, `record-has key rec`, `record-to-map rec`.
-- **Keywords (`Keyword`)**: First-class interned `:keyword` and namespaced `:ns/name` literals (`:host`, `:db/host`, `:net.tls/verify`), `is-keyword k`, `keyword-ns k` (`Keyword -> Option String`), `keyword-name k` (`Keyword -> String`, local segment after `/`), and callable map lookup `:key m -> Option v`.
-- **Persistent `Map k v`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), Clojure-style auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (supporting dotted namespaces like `#:app.db{ ... }`, `..spread`, and `:_/key` opt-out to unqualified `:key`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `dissoc key m` (`map-dissoc`), `dissoc-keys keys m`, `map-merge overrides base`, `merge-with combine override base`, `deep-merge override base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `update-keys f m`, `update-vals f m`, `select-keys keys m` (`map-select-keys`), `rename-keys kmap m`, plus nested path helpers `get-in path m`, `assoc-in path val m`, and `update-in path fallback f m` (also exported alongside schema selectors `select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All` in lazy `std.map`).
-- **Persistent `Set a`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, compile-time duplicate-literal detection rejecting forms like `#{:prod, :prod}` or `#{1, +1}`, callable as `Set a :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-inter a b` (`set-intersect`), `set-diff removed base`, `set-to-list s`, `set-is-subset superset candidate`.
+- **Keywords (`Keyword`)**: First-class interned `:keyword` and namespaced `:ns/name` literals (`:host`, `:db/host`, `:net.tls/verify`), `is-keyword k`, `keyword-ns k` (`Keyword -> Option[String]`), `keyword-name k` (`Keyword -> String`, local segment after `/`), and callable map lookup `:key m -> Option[v]`.
+- **Persistent `Map[k, v]`**: Bare `{ ... }` map literals (`{}`, `{ :a 1, :b 2 }`, `{ ..base, :c 3 }`), Clojure-style auto-namespaced `#:ns{ :k v, :_/opt-out v }` map literals (supporting dotted namespaces like `#:app.db{ ... }`, `..spread`, and `:_/key` opt-out to unqualified `:key`), `map-empty ()`, `map-from pairs`, `map-get key m`, `map-get-or key fallback m`, `map-assoc key val m`, `dissoc key m` (`map-dissoc`), `dissoc-keys keys m`, `map-merge overrides base`, `merge-with combine override base`, `deep-merge override base`, `map-has key m`, `map-count m`, `map-keys m`, `map-vals m`, `map-entries m`, `map-update key fallback f m`, `map-filter pred m`, `map-map f m`, `update-keys f m`, `update-vals f m`, `select-keys keys m` (`map-select-keys`), `rename-keys kmap m`, plus nested path helpers `get-in path m`, `assoc-in path val m`, and `update-in path fallback f m` (also exported alongside schema selectors `select-map`, `select-all-map`, `Map-Select-Spec`, `Map-Selected`, `Map-Selected-All` in lazy `std.map`).
+- **Persistent `Set[a]`**: `#{...}` set literals (`#{}`, `#{1, 2, 3}`, `#{ ..base, 4 }`, compile-time duplicate-literal detection rejecting forms like `#{:prod, :prod}` or `#{1, +1}`, callable as `Set[a] :: a -> Bool` membership predicates), `set-empty ()`, `set-from xs`, `set-conj x s`, `set-disj x s`, `set-has x s`, `set-count s`, `set-union a b`, `set-inter a b` (`set-intersect`), `set-diff removed base`, `set-to-list s`, `set-is-subset superset candidate`.
 - **Structural discard (`#_`)**: Discards the immediately following balanced form in expressions, lists, maps, sets, and blocks (stackable via `#_#_`).
 
 ```kk
@@ -173,12 +173,12 @@ assert-eq (:cfg/c m |> option-or 0, :raw m, :cfg/d m2, keyword-ns :cfg/c, keywor
 
 ## 6. Strings, UTF-8 Layers, Ad-Hoc `/regex/` & `grammar` Blocks
 
-- **Strings & Formatting (Elixir-style grapheme-first defaults)**: Strict binary string concatenation `~` (`String -> String -> String`; no unary `~`, no automagic coercion), `str-len` / `str-grapheme-len` (UAX #29 extended grapheme clusters), `str-slice start end s` / `str-grapheme-slice`, `str-at idx s` / `str-grapheme-at`, `str-index-of needle s` (grapheme-aligned index), `str-reverse s` (grapheme-preserving), `str-is-empty`, `str-concat` (`[String] -> String`), `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-trim-start s`, `str-trim-end s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-fold-case s`, `str-scrub-ansi s`, `str-lines s`, `str-words s`, `str-repeat count s`.
+- **Strings & Formatting (Elixir-style grapheme-first defaults)**: Strict binary string concatenation `~` (`String -> String -> String`; no unary `~`, no automagic coercion), `str-len` / `str-grapheme-len` (UAX #29 extended grapheme clusters), `str-slice start end s` / `str-grapheme-slice`, `str-at idx s` / `str-grapheme-at`, `str-index-of needle s` (grapheme-aligned index), `str-reverse s` (grapheme-preserving), `str-is-empty`, `str-concat` (`List[String] -> String`), `str-split sep s`, `str-join sep xs`, `str-trim s`, `str-trim-start s`, `str-trim-end s`, `str-contains needle s`, `str-starts-with prefix s`, `str-ends-with suffix s`, `str-compare a b`, `str-replace from to s`, `str-upper s`, `str-lower s`, `str-fold-case s`, `str-scrub-ansi s`, `str-lines s`, `str-words s`, `str-repeat count s`.
 - **Prelude `trait To-String` (`to-string`) & universal `inspect`**:
-  - `trait To-String a = do to-string :: a -> String end` lives in `prelude.kk` with built-in impls for `()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `Bytes`, `[a]`, `Option a`, `Result a e`, `Set a`, `Map k v`, and 2/3/4-tuples. String interpolation (`"${expr}"`), `std.io` (`print`/`println`/`eprint`/`eprintln`), `std.fmt`, and `std.os.cmd` all dispatch statically through `To-String` (respecting custom `impl To-String` and refusing sealed `opaque` types without an explicit impl).
+  - `trait To-String[a] = do to-string :: a -> String end` lives in `prelude.kk` with built-in impls for `()`, `Bool`, `Int`, `Float`, `Rat`, `String`, `Keyword`, `Bytes`, `List[a]`, `Option[a]`, `Result[a, e]`, `Set[a]`, `Map[k, v]`, and 2/3/4-tuples. String interpolation (`"${expr}"`), `std.io` (`print`/`println`/`eprint`/`eprintln`), `std.fmt`, and `std.os.cmd` all dispatch statically through `To-String` (respecting custom `impl To-String` and refusing sealed `opaque` types without an explicit impl).
   - `inspect :: a -> String` is the universal bounded, DAG-safe diagnostic/debug formatter (quotes strings as `"hi"`, shows record fields, renders `<fn>` for closures).
-- **Explicit UTF-8 byte, Unicode scalar, UAX #15 normalization & display-width layers**: `str-byte-len s`, `str-byte-slice start end s` (raises `:std/invalid-utf8-boundary` with `:use-value` restart on invalid bounds or mid-codepoint splits), `str-byte-slice-opt start end s` (pure `Option String`), `str-to-bytes s` (`Bytes`, zero-blowup), `str-bytes s` (`[Int]`), `str-scalars s` (`[String]`), `str-scalar-len s`, `str-scalar-slice start end s`, `str-codepoints s` (`[Int]`), `str-from-codepoints cps` (`Result String String`), `str-graphemes s` (`[String]`), `str-nfc s`, `str-nfd s`, `str-nfkc s`, `str-nfkd s`, `str-is-nfc s`, `str-canon-eq a b`, `str-canon-cmp a b` (and `str-fold-case s` using Unicode 17.0 §3.13 canonical caseless folding `toNFC(toCasefold(toNFD(x)))`), `str-display-width s` (UAX #11 terminal column width, ANSI-aware).
-- **Ad-hoc `/regex/` & Raku `grammar` builtins**: Line comments inside `/regex/` and `grammar` blocks use `;` (quote literal `;` as `';'`, `\;`, or `<[;]>`). Default Unicode mode is UAX #29 grapheme-atomic and Unicode 17.0 NFC-canonical (`/` matches graphemes for `.`/`\N`, canonical NFC literals, `:i` §3.13 canonical caseless matching, and canonical character classes; `:a` restricts to strict ASCII/scalar mode). `regex-compile pattern` (`String -> Result Regex String`, supporting leading inline adverbs such as `":i:a cat"` and multiline `'''...'''` patterns up to 65,536 bytes), `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-match-at rx offset s` (anchored strictly at UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-match-from rx offset s` (searches forward from UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-find-all rx s`, `regex-replace rx repl s`, `regex-replace-with rx f s` (pure effect-polymorphic prelude helper applying `f :: Match -> String can e` to each non-overlapping match), `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. Typed heterogeneous `actions Name for Grammar do ... end` blocks compile directly to statically typed `Name.parse.<rule>` / `Name.reduce.<rule>` reducers; dynamic CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `action-one`, `action-all`, `action-cap`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
+- **Explicit UTF-8 byte, Unicode scalar, UAX #15 normalization & display-width layers**: `str-byte-len s`, `str-byte-slice start end s` (raises `:std/invalid-utf8-boundary` with `:use-value` restart on invalid bounds or mid-codepoint splits), `str-byte-slice-opt start end s` (pure `Option[String]`), `str-to-bytes s` (`Bytes`, zero-blowup), `str-bytes s` (`List[Int]`), `str-scalars s` (`List[String]`), `str-scalar-len s`, `str-scalar-slice start end s`, `str-codepoints s` (`List[Int]`), `str-from-codepoints cps` (`Result[String, String]`), `str-graphemes s` (`List[String]`), `str-nfc s`, `str-nfd s`, `str-nfkc s`, `str-nfkd s`, `str-is-nfc s`, `str-canon-eq a b`, `str-canon-cmp a b` (and `str-fold-case s` using Unicode 17.0 §3.13 canonical caseless folding `toNFC(toCasefold(toNFD(x)))`), `str-display-width s` (UAX #11 terminal column width, ANSI-aware).
+- **Ad-hoc `/regex/` & Raku `grammar` builtins**: Line comments inside `/regex/` and `grammar` blocks use `;` (quote literal `;` as `';'`, `\;`, or `<[;]>`). Default Unicode mode is UAX #29 grapheme-atomic and Unicode 17.0 NFC-canonical (`/` matches graphemes for `.`/`\N`, canonical NFC literals, `:i` §3.13 canonical caseless matching, and canonical character classes; `:a` restricts to strict ASCII/scalar mode). `regex-compile pattern` (`String -> Result[Regex, String]`, supporting leading inline adverbs such as `":i:a cat"` and multiline `'''...'''` patterns up to 65,536 bytes), `regex-match rx s` (detailed match `Option`; `rx` is also directly callable as `String -> Bool` via `rx s` or `s ~~ rx`), `regex-match-at rx offset s` (anchored strictly at UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-match-from rx offset s` (searches forward from UTF-8 byte `offset`, preserving full-string anchors/lookbehinds), `regex-find-all rx s`, `regex-replace rx repl s`, `regex-replace-with rx f s` (pure effect-polymorphic prelude helper applying `f :: Match -> String can e` to each non-overlapping match), `grammar-parse g rule s`, `grammar-parse-tree g rule s`, `grammar-parse-result g rule s`, `grammar-parse-spans g rule s`, `grammar-parse-opts opts g rule s`, `grammar-parse-spans-opts opts g rule s`, `grammar-trace g rule s`. Typed heterogeneous `actions Name for Grammar do ... end` blocks compile directly to statically typed `Name.parse.<rule>` / `Name.reduce.<rule>` reducers; dynamic CST/action types (`Parse-Node`, `Span-Node`, `Parse-Error`, `Grammar-Opts`, `Action-Ctx`, `Span-Action-Ctx`, `Action-Env-Ctx`) and pure span/`Actions` helpers (`default-grammar-opts`, `span-text`, `span-capture`, `action-one`, `action-all`, `action-cap`, `grammar-parse-with`, `grammar-parse-with-result`, `grammar-reduce-spans`, `grammar-walk-with`) live in lazy `std.grammar`.
 
 ```kk
 assert-eq ('  a,b,c  ' |> str-trim |> str-split ',' |> str-join '-') 'a-b-c'
@@ -196,9 +196,9 @@ assert-eq (regex-match /'(' ~ ')' <ident>/ '(hello)' |> map-option .text) (Some 
 
 ## 7. Numbers, Exact `Rat`, `u64`, `Bytes`, `FloatArray` & Type Predicates
 
-- **Math, strict numeric operators & conversions**: Binary `+`/`-`/`*`/`/`/`%`/`**` (truncating integer `/` and `%` satisfying `(a / b) * b + (a % b) == a`, total-order `<`/`<=`/`>`/`>=` on `Float` matching `==`/`!=` with `NaN == NaN` and `NaN > +Inf`) and tight prefix unary `+x`/`-x` (strictly `Num a =>`; `-2 ** 2 == 4`, `-(2 ** 2) == -4`), `div-euclid`, `rem-euclid`, `is-nan`, `is-inf`, `is-finite`, `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `int-to-hex`, `parse-int`, `parse-int-radix radix s`, `parse-float`.
+- **Math, strict numeric operators & conversions**: Binary `+`/`-`/`*`/`/`/`%`/`**` (truncating integer `/` and `%` satisfying `(a / b) * b + (a % b) == a`, total-order `<`/`<=`/`>`/`>=` on `Float` matching `==`/`!=` with `NaN == NaN` and `NaN > +Inf`) and tight prefix unary `+x`/`-x` (strictly `Num[a] =>`; `-2 ** 2 == 4`, `-(2 ** 2) == -4`), `div-euclid`, `rem-euclid`, `is-nan`, `is-inf`, `is-finite`, `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`, `sqrt`, `exp`, `ln`, `sin`, `cos`, `tan`, `int-to-float`, `float-to-int`, `int-to-hex`, `parse-int`, `parse-int-radix radix s`, `parse-float`.
 - **Bitwise**: `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shl`, `bit-shr`.
-- **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`, `parse-rat s` (pure `String -> Result Rat String` parsing integers, decimals, and `num/den` fractions without `Condition`).
+- **Exact `Rat`**: `rat num den`, `rat-from-int n`, `rat-num r`, `rat-den r`, `rat-to-float r`, `parse-rat s` (pure `String -> Result[Rat, String]` parsing integers, decimals, and `num/den` fractions without `Condition`).
 - **Wrapping `u64`**: `u64-add`, `u64-sub`, `u64-mul`, `u64-div`, `u64-rem`, `u64-lt`, `u64-le`, `u64-shr`, `u64-rotl`, `u64-rotr`, `u64-to-string`.
 - **Immutable `Bytes` & SHA-256**: Concatenation via `++` (`Bytes ++ Bytes -> Bytes`), `bytes-empty`, `bytes-from-list`, `bytes-to-list`, `bytes-from-str`, `bytes-to-str`, `bytes-len`, `bytes-get`, `bytes-set`, `bytes-push`, `bytes-slice`, `bytes-xor`, `bytes-to-hex`, `bytes-from-hex`, `bytes-read-u32-be`, `bytes-write-u32-be`, `bytes-read-u64-be`, `bytes-write-u64-be`, `sha256-bytes`, `sha256-hex`.
 - **Dense `FloatArray`**: `f64-zeros`, `f64-from-list`, `f64-to-list`, `f64-len`, `f64-get`, `f64-set`, `f64-push`, `f64-slice`, `f64-sum`, `f64-dot`, `f64-add`, `f64-scale`.
@@ -237,15 +237,15 @@ assert-eq (val, st) (20, 20)
 Individually compiled and cached automatically on first reference with zero startup cost when unused:
 
 - **`std.spec`** (pure zero-`mut` data-driven validation module re-exporting `std.pred.Accepts` and its built-in impls so `matching` works without a separate `use std.pred`, alongside qualified `:ns/name` keywords, structured `explain-data` reports, and `:std.spec/invalid` restarts):
-  - Types: `Spec a { name, desc, check }`, `Spec-Problem { path, via, pred, val, message }`, `Spec-Report { spec, value, problems }`, `Keys-Spec v { req, opt, specs, closed }`.
-  - Drivers & `Accepts`: `is-valid spec val` (plus `impl Accepts for (Spec a, a)` enabling `val ~~ spec` and `matches spec`), `explain-data spec val` (`Option Spec-Report`), `explain-str spec val`, `validate spec val` (`Result a Spec-Report`), `assert-spec spec val` (`can raise :std.spec/invalid` with `:use-value` restart).
+  - Types: `Spec[a] { name, desc, check }`, `Spec-Problem { path, via, pred, val, message }`, `Spec-Report { spec, value, problems }`, `Keys-Spec[v] { req, opt, specs, closed }`.
+  - Drivers & `Accepts`: `is-valid spec val` (plus `impl Accepts for [Spec[a], a]` enabling `val ~~ spec` and `matches spec`), `explain-data spec val` (`Option[Spec-Report]`), `explain-str spec val`, `validate spec val` (`Result[a, Spec-Report]`), `assert-spec spec val` (`can raise :std.spec/invalid` with `:use-value` restart).
   - Constructors & combinators: `pred` (`spec-pred`), `matching` (wraps any `Accepts` matcher), `named`, `regex-spec`, `one-of-spec`, `in-range-spec`, `spec-and`, `spec-all`, `spec-or`, `spec-option`, `spec-result`, `spec-by`, `spec-prism`, `coll-of`, `coll-bounded`, `set-of`, `map-of`, `tuple2`, `tuple3`, `spec-keys`, `req-key`, `opt-key`, `closed-keys`.
 
 - **`std.fmt`** (pure zero-`mut` explicit formatting builders re-exporting prelude `To-String`):
-  - Re-exports: `To-String` trait and `to-string :: To-String a => a -> String` from `prelude.kk`.
-  - Functions: `fmt-concat xs` (`To-String a => [a] -> String`), `fmt-join sep xs` (`To-String a => String -> [a] -> String`), `fmt-lines lines` (`[String] -> String`), `fmt-bracket open close body`, `fmt-kv key val` (`To-String a => String -> a -> String`), `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`, `transfer-case template target` (`String -> String -> String`, transferring ALL-UPPER, all-lower, Title-Case, or mixed per-grapheme casing onto `target`).
+  - Re-exports: `To-String` trait and `to-string :: To-String[a] => a -> String` from `prelude.kk`.
+  - Functions: `fmt-concat xs` (`To-String[a] => List[a] -> String`), `fmt-join sep xs` (`To-String[a] => String -> List[a] -> String`), `fmt-lines lines` (`List[String] -> String`), `fmt-bracket open close body`, `fmt-kv key val` (`To-String[a] => String -> a -> String`), `fmt-indent spaces text`, `fmt-pad-left width text`, `fmt-pad-right width text`, `transfer-case template target` (`String -> String -> String`, transferring ALL-UPPER, all-lower, Title-Case, or mixed per-grapheme casing onto `target`).
 - **`std.pred`** (pure zero-`mut` multi-parameter `Accepts` smartmatch protocol & predicate combinators):
-  - Trait & range type: `trait Accepts pat val can e = do accepts :: pat -> val -> Bool can e end` (built-in impls for `(Regex, String)`, `(Set a, a)`, `(Map k v, k)`, `(a -> Bool can e, a)`, and `(Int-Range, Int)` — also dispatched directly by `val ~~ pat`), plus `record Int-Range = { lo :: Int, hi :: Int }` and `in-range lo hi`.
+  - Trait & range type: `trait Accepts[pat, val] can e = do accepts :: pat -> val -> Bool can e end` (built-in impls for `[Regex, String]`, `[Set[a], a]`, `[Map[k, v], k]`, `[a -> Bool can e, a]`, and `[Int-Range, Int]` — also dispatched directly by `val ~~ pat`), plus `record Int-Range = { lo :: Int, hi :: Int }` and `in-range lo hi`.
   - Combinators: `accepts`, `matches pat val`, `eq-to expected`, `not-eq unexpected`, `one-of allowed`, `pred-and p q`, `pred-or p q`, `pred-not p`, `pred-all preds`, `pred-any preds`, `by proj pred`.
 - **`std.concurrency`**:
   - `scope (s -> ...)`, `sub-scope parent (s -> ...)` — lexical Trio-style nurseries providing a `Scope-Handle`; waits for all children and propagates cancellation.
@@ -253,23 +253,23 @@ Individually compiled and cached automatically on first reference with zero star
   - `race branch-a branch-b`, `race-all branches` — runs branches concurrently with isolated loser cancellation (firing LIFO `defer`s) and returns the winner.
   - `make-queue s capacity` — bounded backpressure channel returning `Queue { send, recv, close, try-send, try-recv }`, plus `try-send q val` and `try-recv q`.
 - **`std.supervisor`** (pure zero-`mut` OTP-inspired supervision trees on top of `std.concurrency`):
-  - Types: `Restart-Strategy` (`One-For-One | One-For-All | Rest-For-One`), `Child-Policy` (`Permanent | Transient | Temporary`), `Child-Spec { id, policy, start }`, `Supervisor-Opts { strategy, max-restarts, window-ticks }`, `Child-Outcome a` (`Child-Ok a | Child-Failed String | Child-Cancelled`), `Supervisor-Report a { restarts, results, intensity-exceeded }`.
+  - Types: `Restart-Strategy` (`One-For-One | One-For-All | Rest-For-One`), `Child-Policy` (`Permanent | Transient | Temporary`), `Child-Spec { id, policy, start }`, `Supervisor-Opts { strategy, max-restarts, window-ticks }`, `Child-Outcome[a]` (`Child-Ok a | Child-Failed String | Child-Cancelled`), `Supervisor-Report[a] { restarts, results, intensity-exceeded }`.
   - Functions: `default-supervisor-opts`, `child-spec id policy start`, `supervise opts specs`, `supervise-strict opts specs`.
 - **`std.ii`** (`#![no_std]` native inert `.ii` data format parser, serializer, and comment-preserving formatter):
   - Types: `II` (`II-Unit`, `II-Bool`, `II-Int`, `II-Rat`, `II-Float`, `II-Str`, `II-Keyword`, `II-List`, `II-Map`, `II-Set`, `II-Record`, `II-Some`, `II-None`, `II-Tag`).
-  - Core & tags: `parse input` (`Result II String`, validates `#inst`/`#uuid`/`#rat`/`#float` and runs any custom tags registered on `Host`), `parse-with handlers input`, `parse-strict handlers input`, `resolve-tags handlers val`, `resolve-tags-strict handlers val`, `stringify val`, `stringify-pretty val`, `format input` (`Result String String`, preserves `;` comments, `#_` discards, `#:ns{...}`, and heredocs).
+  - Core & tags: `parse input` (`Result[II, String]`, validates `#inst`/`#uuid`/`#rat`/`#float` and runs any custom tags registered on `Host`), `parse-with handlers input`, `parse-strict handlers input`, `resolve-tags handlers val`, `resolve-tags-strict handlers val`, `stringify val`, `stringify-pretty val`, `format input` (`Result[String, String]`, preserves `;` comments, `#_` discards, `#:ns{...}`, and heredocs).
   - Pure typed `Option` accessors: `get-key key doc`, `get-kw kw doc`, `get-field name doc`, `get-index idx doc`, `get-in path doc`, `as-bool`, `as-int`, `as-rat`, `as-float`, `as-string`, `as-keyword`, `as-list`, `as-map`, `as-set`, `as-record`, `as-option`, `as-tag`.
 - **`std.json`** (`#![no_std]` native RFC 8259 parser & deterministic serializer):
-  - `parse input` — RFC 8259 JSON parser (`Result Json String`, depth cap 64).
+  - `parse input` — RFC 8259 JSON parser (`Result[Json, String]`, depth cap 64).
   - `stringify doc`, `stringify-pretty doc` — deterministic key-sorted JSON serializers.
   - `get-field key doc`, `get-in path doc`, `get-index idx doc`, `as-string doc`, `as-num doc`, `as-bool doc`, `as-array doc`, `as-object doc` — pure typed `Option` accessors.
 - **`std.par`** (opt-in host capability via `Host::with_par()` or `kk run --allow-par`, sealed by default in `Host::sandbox`, sharing atomic step & memory budgets across workers):
-  - `par-map f xs` — `(a -> b) -> [a] -> [b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
-  - `par-filter pred xs` — `(a -> Bool) -> [a] -> [a] can Par-Map`.
-  - `par-flat-map f xs` — `(a -> [b]) -> [a] -> [b] can Par-Map`.
+  - `par-map f xs` — `(a -> b) -> List[a] -> List[b] can Par-Map`; evaluates pure `f` across bounded worker threads in exact input order.
+  - `par-filter pred xs` — `(a -> Bool) -> List[a] -> List[a] can Par-Map`.
+  - `par-flat-map f xs` — `(a -> List[b]) -> List[a] -> List[b] can Par-Map`.
 - **`std.io`** (standard I/O streams, TTY queries, clean `defer`-unwinding `exit`, and pure zero-`mut` test harness):
   - Effects: `Write`, `Write-Err`, `Flush`, `Read-Line`, `Read-Stdin`, `Read-Stdin-Bytes`, `Is-Tty`, `Exit`.
-  - Functions: `print`, `println`, `eprint`, `eprintln` (all accepting any `To-String a => a -> () can Write` / `Write-Err`), `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer stdin-lines thunk` (returns `(result, stdout, stderr)`).
+  - Functions: `print`, `println`, `eprint`, `eprintln` (all accepting any `To-String[a] => a -> () can Write` / `Write-Err`), `flush`, `read-line`, `read-stdin`, `read-stdin-bytes`, `is-tty`, `exit`, `with-io-buffer stdin-lines thunk` (returns `(result, stdout, stderr)`).
 - **`std.cli`** (pure zero-`mut` declarative CLI parser & help/version generator):
   - Types: `Flag-Spec`, `Opt-Spec`, `Arg-Spec`, `Cmd-Info`, `Cmd-Spec` (`Cmd-Spec Cmd-Info`), `Parsed-Cli`, `Cli-Outcome` (`Cli-Ok | Cli-Help | Cli-Version | Cli-Err`).
   - Functions: `flag-spec`, `opt-spec`, `arg-spec`, `default-cmd`, `format-help`, `parse-args`, `parse-env-args`, `has-flag`, `get-opt`, `get-opt-or`, `get-opts`, `get-arg`.
@@ -280,7 +280,7 @@ Individually compiled and cached automatically on first reference with zero star
 - **`std.path`** (pure zero-`mut` lexical POSIX path manipulation):
   - Functions (with `path-*` aliases): `is-abs`, `normalize`, `join`, `join-all`, `split`, `dirname`, `basename`, `ext`, `stem`, `with-ext`, `relative`.
 - **`std.os`** (opt-in host-backed OS, filesystem, clock, env, CSPRNG, jailed `Dir-Cap`, and subprocess capabilities; sealed by default unless granted on `Host` or `kk run`; also auto-loaded by `std.cli` and `Exec-Proc`):
-  - Subprocesses: hygienic shell-free macros `cmd [...]` and `cmd-in dir [...]` (converting each element via static `To-String` with `..spread` list support and dispatching directly via `Exec-Proc (Proc-Req { ... })` with zero `/bin/sh -c`), `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result Proc-Output Proc-Error` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), `exec-interactive` (`Exec-Interactive`, `Interactive-Proc-Req` with `default-interactive-proc` inheriting stdio for `$EDITOR`-style tools), plus `exec` (`Exec`) and `exec-shell` (`Exec-Shell`).
+  - Subprocesses: hygienic shell-free macros `cmd [...]` and `cmd-in dir [...]` (converting each element via static `To-String` with `..spread` list support and dispatching directly via `Exec-Proc (Proc-Req { ... })` with zero `/bin/sh -c`), `exec-proc` (`Exec-Proc`, shell-free `Proc-Req { argv, cwd, stdin, env, timeout-ms } -> Result[Proc-Output, Proc-Error]` with `default-proc`; clean `env_clear()` by default; non-zero exit codes return `Ok (Proc-Output { stdout, stderr, exit-code })`), `exec-interactive` (`Exec-Interactive`, `Interactive-Proc-Req` with `default-interactive-proc` inheriting stdio for `$EDITOR`-style tools), plus `exec` (`Exec`) and `exec-shell` (`Exec-Shell`).
   - Process, env & time: `env` (`Read-Env`), `clock-now` (`Clock-Now`), `clock-monotonic` (`Clock-Monotonic`), `sleep-ms` (`Clock-Sleep`), `format-utc-iso8601` (pure UTC RFC 3339 formatter), `args` (`Os-Args`), `pid` (`Os-Pid`), `cwd` (`Os-Cwd`), `which` (`Os-Which`).
   - Jailed reads & `lstat`: `read-file`, `read-bytes`, `lstat` (`Fs-Stat { kind, mode, size, uid, gid }` with `Fs-File | Fs-Dir | Fs-Symlink | Fs-Fifo | Fs-Socket | Fs-Char-Dev | Fs-Block-Dev | Fs-Other`).
   - Jailed `Dir-Cap` operations (`Dir-Path`, `Dir-Write-Req`, `Dir-Mode-Req`, `Dir-Symlink-Req`, `Dir-Rename-Req`): `dir-path`, `dir-read-file`, `dir-read-bytes`, `dir-write-bytes` (atomic `0o600`), `dir-write-bytes-mode` (atomic explicit `0..=0o777` via `fchmod` before `rename`; setuid/setgid/sticky forbidden), `dir-write-file` (UTF-8 convenience wrapper), `dir-lstat`, `dir-list` (sorted, fails closed on non-UTF-8), `dir-mkdir`, `dir-mkdir-all`, `dir-chmod` (fd-level `fchmod`, refuses symlinks), `dir-remove`, `dir-remove-all` (jailed recursive remove), `dir-symlink`, `dir-readlink`, `dir-rename` (atomic rename inside jail).
@@ -293,7 +293,7 @@ Individually compiled and cached automatically on first reference with zero star
   - Helpers: `default-grammar-opts` / `default-opts`, `span-text s node`, `span-capture s key node`, `grammar-parse-with` / `parse-with`, `grammar-parse-with-result` / `parse-with-result`, `grammar-parse-with-opts` / `parse-with-opts`, `grammar-reduce-spans` / `reduce-spans`, `grammar-walk-with` / `walk-with`, plus string-keyed map action reducers (`reduce-tree-map`, `parse-with-map`, `parse-with-result-map`, `parse-with-opts-map`, `reduce-spans-map`, `walk-with-map`, and `grammar-*` long forms) for uppercase `TOP` and `rule:sym<...>` grammar rules.
 - **`std.map`** (pure-KikkoScript open-map selectors and nested-path operations):
   - Data selection: `Map-Select-Spec { required, defaults }`, `Map-Selected { selected, missing, excess }`, `Map-Selected-All { selected, missing }`, `select-map spec m`, `select-all-map spec m`.
-  - Nested paths & deep merge: `map-get-in` / `get-in path m` (`[k] -> Map -> Option v`), `map-assoc-in` / `assoc-in path val m`, `map-update-in` / `update-in path fallback f m`, `deep-merge override base`.
+  - Nested paths & deep merge: `map-get-in` / `get-in path m` (`List[k] -> Map[k, v] -> Option[v]`), `map-assoc-in` / `assoc-in path val m`, `map-update-in` / `update-in path fallback f m`, `deep-merge override base`.
 - **`std.stream`** (pure zero-allocation push-fold transducers & composable `Sink` records; zero `mut`, zero lazy thunks, works across lists and `std.concurrency` queues):
   - Step & composition: `Stream-Step` (`Continue a | Reduced a`), `reduced`, `is-reduced`, `unreduced`, `then-flow`.
   - Transducers: `mapping`, `filtering`, `keeping`, `flat-mapping`, `taking`, `dropping`, `taking-while`, `dropping-while`, `dedupe`, `chunk`.
@@ -325,7 +325,7 @@ rev = doc |> get-in ['nodes', 'nixpkgs', 'locked', 'rev'] |> option-and-then as-
 tag1 = doc |> get-field 'tags' |> option-and-then (get-index 1) |> option-and-then as-string |> option-or ''
 assert-eq (rev, tag1) ('abc123', 'prod')
 
-nested :: Map Keyword (Map Keyword Int) = { :db { :port 5432 } }
+nested :: Map[Keyword, Map[Keyword, Int]] = { :db { :port 5432 } }
 nested2 = nested |> map-assoc-in [:db, :pool] 8 |> map-update-in [:db, :port] 0 inc
 assert-eq (map-get-in [:db, :port] nested2, map-get-in [:db, :pool] nested2) (Some 5433, Some 8)
 

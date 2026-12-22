@@ -19,7 +19,7 @@ type Child-Policy =
     | Transient
     | Temporary
 
-record Child-Spec f = {
+record Child-Spec[f] = {
     id :: String,
     policy :: Child-Policy,
     start :: f,
@@ -31,14 +31,14 @@ record Supervisor-Opts = {
     window-ticks :: Int,
 }
 
-type Child-Outcome a =
+type Child-Outcome[a] =
     | Child-Ok a
     | Child-Failed String
     | Child-Cancelled
 
-record Supervisor-Report a = {
+record Supervisor-Report[a] = {
     restarts :: Int,
-    results :: Map String (Child-Outcome a),
+    results :: Map[String, Child-Outcome[a]],
     intensity-exceeded :: Bool,
 }
 
@@ -49,12 +49,12 @@ std = mod do
             default-supervisor-opts, child-spec, supervise, supervise-strict,
         }
 
-        type Sup-Event a =
-            | Sup-Child-Exited (Int, Int, Child-Outcome a)
+        type Sup-Event[a] =
+            | Sup-Child-Exited (Int, Int, Child-Outcome[a])
 
-        type Child-Slot h a =
+        type Child-Slot[h, a] =
             | Slot-Running (Int, h)
-        | Slot-Finished (Child-Outcome a)
+        | Slot-Finished (Child-Outcome[a])
 
         ;;; Default supervisor configuration: `One-For-One` strategy, up to 3
         ;;; restarts within a sliding window of 10 supervisor ticks.

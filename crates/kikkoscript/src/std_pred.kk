@@ -4,7 +4,7 @@
 ;;;; `use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, pred-and, pred-or, pred-not, pred-all, pred-any, by }`.
 ;;;; Lazily loaded when a script references `std.pred` or `Int-Range`.
 ;;;;
-;;;; User-defined nominal records and ADTs can implement `impl Accepts for (My-Pat, My-Val) do ... end`
+;;;; User-defined nominal records and ADTs can implement `impl Accepts for [My-Pat, My-Val] do ... end`
 ;;;; to participate directly in `matches pat val`, `xs |> filter (matches pat)`, and `val ~~ pat`.
 
 ;;; Inclusive integer range matcher (`lo <= n <= hi`).
@@ -24,35 +24,35 @@ std = mod do
         }
 
         ;;; Open static matching protocol (Passerine/Raku `ACCEPTS` equivalent).
-        ;;; Any `impl Accepts for (Pat, Val) [can e]` integrates automatically with
+        ;;; Any `impl Accepts for [Pat, Val] [can e]` integrates automatically with
         ;;; `matches pat val` and the infix `val ~~ pat` operator.
-        trait Accepts pat val can e = do
+        trait Accepts[pat, val] can e = do
             accepts :: pat -> val -> Bool can e
         end
 
-        impl Accepts for (Regex, String) do
+        impl Accepts for [Regex, String] do
             accepts = rx s -> rx s
         end
 
-        impl Accepts for (Set a, a) do
+        impl Accepts for [Set[a], a] do
             accepts = s x -> set-has x s
         end
 
-        impl Accepts for (Map k v, k) do
+        impl Accepts for [Map[k, v], k] do
             accepts = m k -> map-has k m
         end
 
-        impl Accepts for (a -> Bool can e, a) can e do
+        impl Accepts for [a -> Bool can e, a] can e do
             accepts = p x -> p x
         end
 
-        impl Accepts for (Int-Range, Int) do
+        impl Accepts for [Int-Range, Int] do
             accepts = r n -> n >= r.lo and n <= r.hi
         end
 
         ;;; Curried data-last matcher (`matches pat val`) for `|>` pipelines,
         ;;; `filter`, `any`, `all`, and `where` contracts.
-        matches :: Accepts pat val can e => pat -> val -> Bool can e
+        matches :: Accepts[pat, val] can e => pat -> val -> Bool can e
         matches = pat val -> accepts pat val
 
         ;;; Constructs an inclusive integer range matcher (`lo <= n <= hi`).

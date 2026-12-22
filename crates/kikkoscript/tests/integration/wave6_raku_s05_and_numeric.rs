@@ -158,9 +158,9 @@ inc-dec-rat = (inc 1.5, dec 3.5)
 inc-dec-flt = (inc 1.5e0, dec 3.5e0)
 
 ; Empty list resolves additive/multiplicative identity from target type
-empty-int = (sum ([] :: [Int]), product ([] :: [Int]))
-empty-rat = (sum ([] :: [Rat]), product ([] :: [Rat]))
-empty-flt = (sum ([] :: [Float]), product ([] :: [Float]))
+empty-int = (sum ([] :: List[Int]), product ([] :: List[Int]))
+empty-rat = (sum ([] :: List[Rat]), product ([] :: List[Rat]))
+empty-flt = (sum ([] :: List[Float]), product ([] :: List[Float]))
 
 ; Custom arithmetic record participates via `impl Arith`
 record Money = { cents :: Int }
@@ -174,7 +174,7 @@ impl Arith for Money do
 end
 
 wallet-total = sum [Money { cents = 150 }, Money { cents = 275 }]
-wallet-empty = sum ([] :: [Money])
+wallet-empty = sum ([] :: List[Money])
 (wallet-inc, wallet-dec) = (inc (Money { cents = 99 }), dec (Money { cents = 101 }))
 
 ; Tuple-destructured lambdas calling trait methods resolve monomorphically at use sites
@@ -192,7 +192,7 @@ stream-int = collect-raw (sink-both to-sum to-product) [2, 3, 4]
 stream-rat = collect (sink-both to-sum to-count) (mapping inc) [0.5, 1.5]
 stream-flt = (collect-raw std.stream.to-sum [1.25e0, 2.75e0], collect-raw std.stream.to-product [2.0e0, 3.5e0])
 stream-money = collect-raw to-sum [Money { cents = 120 }, Money { cents = 80 }]
-stream-empty-rat = (collect-raw to-sum ([] :: [Rat]), collect-raw to-product ([] :: [Rat]))
+stream-empty-rat = (collect-raw to-sum ([] :: List[Rat]), collect-raw to-product ([] :: List[Rat]))
 
 (
     int-sum,

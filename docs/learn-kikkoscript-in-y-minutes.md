@@ -44,7 +44,7 @@ assert-eq (rat 1 3 + rat 1 6) 0.5
 assert-eq (1.0 / 3.0 + 1.0 / 6.0) 0.5
 
 ; Strict, non-automagic operator roles & whitespace-sensitive spacing:
-; - `+` and `-` (binary and unary `+x`/`-x`) are strictly numeric (`Num a =>`).
+; - `+` and `-` (binary and unary `+x`/`-x`) are strictly numeric (`Num[a] =>`).
 ; - Prefix unary `-x`, `+x`, and `.field` attach tightly to their operand and
 ;   bind at `Prec::Field` (tighter than calls and `**`):
 ;   `add -5 +3` -> `(add (-5)) (+3)`, `-2 ** 2 == 4`, `-(2 ** 2) == -4`.
@@ -200,7 +200,7 @@ active-names = users -> users |> filter .active |> map .name
 add-int :: Int -> Int -> Int
 add-int = a b -> a + b
 
-active-names-typed :: [{ active :: Bool, name :: String, .. }] -> [String]
+active-names-typed :: List[{ active :: Bool, name :: String, .. }] -> List[String]
 active-names-typed = users -> users |> filter .active |> map .name
 
 add-ten = add-nums 10
@@ -332,7 +332,7 @@ overridden = { ..defaults, :port '6432', :user 'admin' }
 ; keeps already-qualified `:net/region` untouched, and strips `:_/` on `:_/env` -> `:env`
 db-map = #:db{ :host 'pg.local', :port '5432', :net/region 'us-east', :_/env 'prod' }
 assert-eq (:db/host db-map, :net/region db-map, :env db-map) (Some 'pg.local', Some 'us-east', Some 'prod')
-; Keywords are callable pure lookup functions (`:key m -> Option v`)
+; Keywords are callable pure lookup functions (`:key m -> Option[v]`)
 assert-eq (:port overridden, :missing overridden) (Some '6432', None)
 assert-eq ([defaults, overridden] |> map :port) [Some '5432', Some '6432']
 
@@ -349,7 +349,7 @@ assert-eq sel.missing [:db]
 assert-eq (map-keys sel.excess) [:extra]
 
 ; `#{...}` set literals (spread via `#{ ..base, x }`, newline-optional commas,
-; compile-time duplicate-literal detection) and callable `Set a :: a -> Bool` predicates
+; compile-time duplicate-literal detection) and callable `Set[a] :: a -> Bool` predicates
 base-envs = #{:dev, :staging}
 allowed-envs = #{ ..base-envs, :prod }
 assert-eq ([:dev, :qa, :prod] |> filter allowed-envs) [:dev, :prod]
@@ -382,13 +382,13 @@ strip-secret = (Secret-Cfg { secret = _, ..rest }) -> rest
 strip-secret (Secret-Cfg { secret = 'tok', host = 'db.local' })
 ```
 
-Similarly, a `Map Keyword v` requires all values to share one type `v`. Writing
+Similarly, a `Map[Keyword, v]` requires all values to share one type `v`. Writing
 a bare map literal (or calling `record-to-map`) that mixes `String` and `Int`
 fails at compile time unless you opt into an explicit union value type like
-`Map Keyword (Int | String)` (covered in Section 6):
+`Map[Keyword, Int | String]` (covered in Section 6):
 
 ```kk,compile_fail
-; Compile error: `:host` is `String` while `:port` is `Int`, so `Map Keyword v` cannot unify `v`
+; Compile error: `:host` is `String` while `:port` is `Int`, so `Map[Keyword, v]` cannot unify `v`
 bad-map = { :host 'localhost', :port 5432 }
 bad-map
 ```
@@ -441,7 +441,7 @@ fmt-demo = mod do
     ; Private helper: inaccessible to importers outside `fmt-demo`
     wrap-pair = l r s -> "${l}${s}${r}"
 
-    trait Describe a = do
+    trait Describe[a] = do
         describe :: a -> String
     end
     impl Describe for Int do
@@ -454,12 +454,12 @@ fmt-demo = mod do
 end
 use fmt-demo.{ Describe, describe, bracket as wrap-brackets }
 
-impl Describe for [a] where Describe a do
+impl Describe for List[a] where Describe[a] do
     describe = xs -> wrap-brackets (str-join ', ' (map describe xs))
 end
 
-; Standalone constrained signatures (`Describe a => ...`) are optional
-shout :: Describe a => a -> String
+; Standalone constrained signatures (`Describe[a] => ...`) are optional
+shout :: Describe[a] => a -> String
 shout = x -> str-upper (describe x)
 assert-eq (shout [1, 2]) '[INT(1), INT(2)]'
 
@@ -472,7 +472,7 @@ end
 assert-eq "tag=${Tag { label = 'edge' }}" 'tag=#edge'
 
 ; Or pass a plain record-of-functions dictionary explicitly (zero trait machinery)
-record Renderer a = { render :: a -> String }
+record Renderer[a] = { render :: a -> String }
 wrap-with = dict x -> "<${dict.render x}>"
 assert-eq (wrap-with (Renderer { render = n -> "v=${n}" }) 7) '<v=7>'
 ```
@@ -499,10 +499,10 @@ takes **Scala 3 (Dotty)'s** middle path (**Hybrid B**):
 
 ```kk
 ; Heterogeneous config map with zero nominal wrapper boilerplate
-type Fact-Val = Bool | Int | String | [String]
+type Fact-Val = Bool | Int | String | List[String]
 
-; Bidirectional checking lifts bare `{ :k v }` straight into `Map Keyword Fact-Val`
-cfg :: Map Keyword Fact-Val = {
+; Bidirectional checking lifts bare `{ :k v }` straight into `Map[Keyword, Fact-Val]`
+cfg :: Map[Keyword, Fact-Val] = {
     :host 'kikko.local'
     :port 443
     :tls true
@@ -564,11 +564,11 @@ classes couples unrelated parts of your program together. KikkoScript pairs
 intermediate list allocations across six orthogonal pieces:
 
 1. **Immutable snapshots & structural value equality (`==`)**: Updating a map, set, or list returns a brand-new value while leaving earlier snapshots intact; two independently constructed structures with identical data compare `==`.
-2. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`, `:audit/owner`): Multiple subsystems can share a flat open map without key collisions, inspect namespaces via `keyword-ns` / `keyword-name`, and call any keyword directly as a map lookup (`:svc/env svc -> Option v`).
-3. **Open persistent `{ :ns/key val }` maps + Hybrid B unions**: `Map Keyword (String | Int | Keyword)` holds heterogeneous domain facts without wrapper-enum boilerplate while still checking every branch statically via occurrence typing (`is-keyword`, `is-int`, `is-string`).
+2. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`, `:audit/owner`): Multiple subsystems can share a flat open map without key collisions, inspect namespaces via `keyword-ns` / `keyword-name`, and call any keyword directly as a map lookup (`:svc/env svc -> Option[v]`).
+3. **Open persistent `{ :ns/key val }` maps + Hybrid B unions**: `Map[Keyword, String | Int | Keyword]` holds heterogeneous domain facts without wrapper-enum boilerplate while still checking every branch statically via occurrence typing (`is-keyword`, `is-int`, `is-string`).
 4. **Nominal-to-open bridge (`record-keys`, `record-has`, `record-to-map`)**: Keep closed nominal `record`s where invariants are fixed, and lift them into open persistent maps at serialization, audit, or schema-checking boundaries.
 5. **Data-driven boundary schemas & nested paths (`std.map`)**: Selection specs (`Map-Select-Spec`) are plain first-class values passed to `select-map` (strict allowlist + defaults + `missing` + `excess`) or `select-all-map` (open-world accretion: keeps unknown downstream keys while filling defaults and listing `missing` required keys), alongside `map-get-in`, `map-assoc-in`, and `map-update-in`.
-6. **Callable `#{...}` sets (`Set a <: a -> Bool`) & single-pass `std.stream` transducers**: Sets plug directly into `filter` and `std.stream.filtering` as predicates; `std.stream` composes `filtering`, `keeping`, `mapping`, `dedupe`, and `taking` into one zero-allocation push-fold pass — and `sink-both` + `sink-map` compute multiple aggregates in that same pass, reusable over both lists and `std.concurrency` queues (`collect-queue`).
+6. **Callable `#{...}` sets (`Set[a] <: a -> Bool`) & single-pass `std.stream` transducers**: Sets plug directly into `filter` and `std.stream.filtering` as predicates; `std.stream` composes `filtering`, `keeping`, `mapping`, `dedupe`, and `taking` into one zero-allocation push-fold pass — and `sink-both` + `sink-map` compute multiple aggregates in that same pass, reusable over both lists and `std.concurrency` queues (`collect-queue`).
 
 ```kk
 use std.map.{ select-map, select-all-map, map-get-in, map-assoc-in, map-update-in }
@@ -578,7 +578,7 @@ use std.stream.{
 }
 
 type Svc-Val = String | Int | Keyword
-type Svc = Map Keyword Svc-Val
+type Svc = Map[Keyword, Svc-Val]
 
 ; 1. Immutable snapshots + domain-qualified `:ns/name` keywords
 base-svc :: Svc = {
@@ -601,11 +601,11 @@ assert-eq staged-svc expected-staged
 ; 2. Nominal-to-open bridge: closed typed `record` lifted cleanly into an open `Map`
 record Endpoint = { host :: String, port :: Int, tls :: Bool }
 ep = Endpoint { host = 'api.internal', port = 443, tls = true }
-ep-map :: Map String (String | Int | Bool) = record-to-map ep
+ep-map :: Map[String, String | Int | Bool] = record-to-map ep
 assert-eq (record-has 'tls' ep, count (record-keys ep), map-get 'port' ep-map) (true, 3, Some 443)
 
 ; 3. Open persistent maps + callable `#{...}` sets + single-pass `std.stream` transducers
-services :: [Svc] = [
+services :: List[Svc] = [
     base-svc
     { :svc/name 'canary',   :svc/env :env/staging, :http/port 8443, :svc/weight 20 }
     { :svc/name 'canary',   :svc/env :env/staging, :http/port 8443, :svc/weight 20 }
@@ -613,7 +613,7 @@ services :: [Svc] = [
     { :svc/name 'billing',  :svc/env :env/prod,    :http/port 9443, :svc/weight 30 }
 ]
 
-; Callable `#{...}` set used directly as a membership predicate (`Set a <: a -> Bool`)
+; Callable `#{...}` set used directly as a membership predicate (`Set[a] <: a -> Bool`)
 live-envs = #{:env/prod, :env/staging}
 is-live = (svc :: Svc) -> match :svc/env svc do
     | Some env if is-keyword env -> live-envs env
@@ -643,7 +643,7 @@ assert-eq (collect-raw (sink-both to-sum to-product) [1.5, 2.0]) (3.5, 3.0)
 
 ; 4. Nested persistent path reads and updates via `std.map`
 type Leaf = String | Int
-cluster :: Map Keyword (Map Keyword Leaf) = {
+cluster :: Map[Keyword, Map[Keyword, Leaf]] = {
     :net/ingress { :net.tls/mode 'strict', :http/port 443 }
     :db/primary  { :db/host 'pg.internal', :db/pool 16 }
 }
@@ -1056,9 +1056,9 @@ end
 assert-eq (regex-match Ini.hdr '[net]' |> map-option .text) (Some '[net]')
 
 record Ini-Actions = {
-    pair :: Action-Ctx String -> String,
-    hdr :: Action-Ctx String -> String,
-    top :: Action-Ctx String -> String,
+    pair :: Action-Ctx[String] -> String,
+    hdr :: Action-Ctx[String] -> String,
+    top :: Action-Ctx[String] -> String,
 }
 
 actions = Ini-Actions {
@@ -1087,7 +1087,7 @@ Once you know the language, if you are already familiar with embedding Lua via
 | Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable), `mut x = 1` and `x := 2` |
 | Blocks | `do ... end`, `function ... end` | `do ... end` everywhere; `-> do ... end` thunks |
 | Indexing | 1-based (`t[1]`) | 0-based (`nth 0 xs`) |
-| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `[a]`, `record Name = { ... }`, `{ :k v }` / `#:ns{...}` `Map`, `#{...}` `Set`, `:keyword` |
+| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `List[a]`, `record Name = { ... }`, `{ :k v }` / `#:ns{...}` `Map`, `#{...}` `Set`, `:keyword` |
 | Nil / Errors | `nil`, `error()`, `pcall()` (stack unwound) | `Some`/`None`, `Ok`/`Err`, `raise`/`on-restart`/`on-raise` |
 | Sandbox Model | `Lua::new()` then strip `os`/`io`/`debug` | `Host::sandbox(steps)` starts sealed; grant effects explicitly |
 | Rust FFI Typing | Runtime `FromLua` checks | Compile-time `Inject::ty()` + `#[derive(Effect)]` checks |

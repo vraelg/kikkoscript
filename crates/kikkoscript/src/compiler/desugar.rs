@@ -537,6 +537,7 @@ impl Desugarer {
                                             trait_name: impl_decl.trait_name,
                                             trait_span: impl_decl.trait_span,
                                             target: impl_decl.target,
+                                            target_is_multi: impl_decl.target_is_multi,
                                             effect: impl_decl.effect,
                                             dict_sym: impl_decl.dict_sym,
                                             dict_field_name: impl_decl.dict_field_name,
@@ -682,7 +683,7 @@ impl Desugarer {
                         }
                         Sugar::Arrow(lhs, _) => {
                             return Err(Syntax::error(
-                                "Invalid lambda parameter pattern before `->` (function arrows like `(Int -> Int) -> Int` or `Map String Int -> Int` are only valid in type annotations)",
+                                "Invalid lambda parameter pattern before `->` (function arrows like `(Int -> Int) -> Int` or `Map[String, Int] -> Int` are only valid in type annotations)",
                                 &lhs.span,
                             ));
                         }
@@ -704,6 +705,15 @@ impl Desugarer {
                                 &inner.span,
                             ));
                         }
+                        Sugar::TypeApp(name, _) => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type application `{}[...]` is only valid inside type annotations",
+                                    name
+                                ),
+                                &span,
+                            ));
+                        }
                         Sugar::TypeReduce(op) => {
                             return Err(Syntax::error(
                                 match op {
@@ -719,7 +729,7 @@ impl Desugarer {
                         }
                         Sugar::TypeConstrained(lhs, _) => {
                             return Err(Syntax::error(
-                                "Constraint arrow `=>` is only valid inside type annotations or `impl` headers (e.g. `Describe a => a -> String` or `r has { val :: a } => r -> r`)",
+                                "Constraint arrow `=>` is only valid inside type annotations or `impl` headers (e.g. `Describe[a] => a -> String` or `r has { val :: a } => r -> r`)",
                                 &lhs.span,
                             ));
                         }
@@ -1138,6 +1148,7 @@ impl Desugarer {
                                 trait_name: decl.trait_name,
                                 trait_span: decl.trait_span,
                                 target: decl.target,
+                                target_is_multi: decl.target_is_multi,
                                 effect: decl.effect,
                                 dict_sym: decl.dict_sym,
                                 dict_field_name: decl.dict_field_name,

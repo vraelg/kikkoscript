@@ -101,7 +101,7 @@ std = mod do
             with-raw-term (-> with-alt-screen (-> with-hidden-cursor thunk))
 
         ;;; Returns `true` when a `NO_COLOR` environment lookup value disables ANSI styling.
-        no-color-active :: Option String -> Bool
+        no-color-active :: Option[String] -> Bool
         no-color-active = env-val -> match env-val do
             | Some s -> not (str-is-empty s)
             | None -> false
@@ -225,7 +225,7 @@ std = mod do
 
         ;;; Draws a Unicode box (`┌─┐│└─┘`) of total width `width` around `lines`
         ;;; with optional `title`.
-        draw-box :: Int -> String -> [String] -> String
+        draw-box :: Int -> String -> List[String] -> String
         draw-box = width title lines -> do
             inner = max 2 (width - 2)
             top = if str-is-empty title then
@@ -241,7 +241,7 @@ std = mod do
         end
 
         ;;; Renders a selectable list widget highlighting 0-based `selected` row.
-        render-list :: Bool -> Int -> Int -> [String] -> [String]
+        render-list :: Bool -> Int -> Int -> List[String] -> List[String]
         render-list = no-color selected width items -> do
             go = (idx, rem, acc) -> match rem do
                 | [] -> list-reverse acc
@@ -257,7 +257,7 @@ std = mod do
         end
 
         ;;; Renders a fixed-column table from `(headers, col-widths, rows)`.
-        render-table :: [String] -> [Int] -> [[String]] -> [String]
+        render-table :: List[String] -> List[Int] -> List[List[String]] -> List[String]
         render-table = headers widths rows -> do
             fmt-row = cells -> do
                 go = (ws, cs, acc) -> match (ws, cs) do

@@ -121,7 +121,7 @@ fn constructorless_opaque_type_aliases_and_contracts_are_rejected() {
         ("opaque alias", "opaque type Secret = Int\n0\n"),
         (
             "opaque parametric alias",
-            "opaque type Box a = a\n0\n",
+            "opaque type Box[a] = a\n0\n",
         ),
         (
             "opaque contract",
@@ -156,10 +156,10 @@ type Alias = Int
 type Pos = Int where x -> x > 0
 box-mod = mod do
     @pub { Box, wrap, unwrap }
-    opaque type Box a = | Box a
-    wrap :: a -> Box a
+    opaque type Box[a] = | Box a
+    wrap :: a -> Box[a]
     wrap = x -> Box x
-    unwrap :: Box a -> a
+    unwrap :: Box[a] -> a
     unwrap = b -> match b do | Box x -> x end
 end
 net = mod do
@@ -174,17 +174,17 @@ use box-mod.{ Box, wrap, unwrap }
 use net.{ Port, make, raw }
 a :: Alias = 10
 p :: Pos = 5
-b :: Box Int = wrap a
+b :: Box[Int] = wrap a
 port :: Port = make 443
 unwrap b + p + raw port
 "#;
     assert_eq!(eval_with_prelude(ok).unwrap(), Data::Integer(458));
 
-    // External constructor use on `opaque type Box a = | Box a` is rejected.
+    // External constructor use on `opaque type Box[a] = | Box a` is rejected.
     let bad_box = r#"
 box-mod = mod do
     @pub { Box, wrap }
-    opaque type Box a = | Box a
+    opaque type Box[a] = | Box a
     wrap = x -> Box x
 end
 use box-mod.{ Box }
@@ -228,13 +228,13 @@ emails = mod do
 end
 use emails.{ Email, make, upper-domain, raw }
 
-trait Describe a = do
+trait Describe[a] = do
     describe :: a -> String
 end
-impl Describe String = do
+impl Describe for String = do
     describe = s -> "str:" ~ s
 end
-impl Describe Email = do
+impl Describe for Email = do
     describe = e -> "email:" ~ raw e
 end
 
@@ -311,25 +311,25 @@ fn opaque_parametric_adt_respects_covariant_and_contravariant_variance() {
     let ok_covariant = r#"
 boxes = mod do
     @pub { Boxed, wrap }
-    opaque type Boxed a = | Boxed [a]
-    wrap :: (a -> Boxed a) = x -> Boxed [x]
+    opaque type Boxed[a] = | Boxed List[a]
+    wrap :: (a -> Boxed[a]) = x -> Boxed [x]
 end
 use boxes.{ Boxed }
-b :: Boxed (Int | String) = boxes.wrap 42
+b :: Boxed[Int | String] = boxes.wrap 42
 b
 "#;
     typecheck_with_prelude(src(ok_covariant))
-        .expect("covariant opaque ADT `Boxed a = | Boxed [a]` must allow Boxed Int <: Boxed (Int | String)");
+        .expect("covariant opaque ADT `Boxed[a] = | Boxed List[a]` must allow Boxed[Int] <: Boxed[Int | String]");
 
     let bad_contravariant = r#"
 sinks = mod do
     @pub { Sink, make }
-    opaque type Sink a = | Sink (a -> Int)
-    make :: ((a -> Int) -> Sink a) = f -> Sink f
+    opaque type Sink[a] = | Sink (a -> Int)
+    make :: ((a -> Int) -> Sink[a]) = f -> Sink f
 end
 use sinks.{ Sink }
-s :: Sink Int = sinks.make (n -> n + 1)
-bad :: Sink (Int | String) = s
+s :: Sink[Int] = sinks.make (n -> n + 1)
+bad :: Sink[Int | String] = s
 bad
 "#;
     assert!(
@@ -417,13 +417,13 @@ fn boundary_contract_enforced_at_functions_mut_destruct_adt_ctors_and_chains() {
 type Positive = Int where n -> n > 0
 type Port = Positive where n -> n <= 65535
 type Http-Port = Port
-type Non-Empty-List a = [a] where xs -> count xs > 0
+type Non-Empty-List[a] = List[a] where xs -> count xs > 0
 type Endpoint = | Endpoint Port
 
 connect = (p :: Port) -> "http://localhost:" ~ to-string p
 make-port :: Int -> Port can Condition = n -> n
 curried :: Port -> (Http-Port -> Int can Condition) can Condition = a -> b -> a + b
-first-item = (xs :: Non-Empty-List Int) -> match xs do
+first-item = (xs :: Non-Empty-List[Int]) -> match xs do
     | [h, .._] -> h
     | [] -> 0
 end
@@ -625,7 +625,7 @@ f
 
     // 5. Parametric contract predicate trying to assume `a = Int` must be rejected by rigid Skolem.
     let bad_poly = r#"
-type Non-Empty a = [a] where xs -> match xs do
+type Non-Empty[a] = List[a] where xs -> match xs do
     | [h, .._] -> h + 1 > 0
     | [] -> false
 end
@@ -679,7 +679,7 @@ end
 fn format_source_handles_opaque_type_and_where_contracts_idempotently() {
     let raw = r#"net = mod do
 opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
-opaque type Box a = | Box a
+opaque type Box[a] = | Box a
 type Zip = String where /^ \d ** 5 $/
 make :: (Int -> Port can Condition) = n -> Port { value = n }
 end
@@ -688,7 +688,7 @@ end
     let twice = format_source(&once).expect("second format_source must succeed");
     assert_eq!(once, twice, "formatting must be idempotent");
     assert!(once.contains("opaque record Port ="));
-    assert!(once.contains("opaque type Box a = | Box a"));
+    assert!(once.contains("opaque type Box[a] = | Box a"));
     assert!(once.contains("type Zip = String where /^"));
 }
 

@@ -148,6 +148,7 @@ fn is_builtin_type_label(name: &str) -> bool {
             | "F64Array"
             | "Option"
             | "Result"
+            | "List"
             | "Set"
             | "Map"
             | "Never"

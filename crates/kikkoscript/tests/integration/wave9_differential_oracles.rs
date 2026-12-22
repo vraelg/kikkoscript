@@ -312,10 +312,10 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                     "a",
                     "@pub { Metric, score, Boxed as Wrap }\n\
                      record Boxed = { n :: Int }\n\
-                     trait Metric a = do\n\
+                     trait Metric[a] = do\n\
                          score :: a -> Int\n\
                      end\n\
-                     impl Metric Boxed = do\n\
+                     impl Metric for Boxed = do\n\
                          score = b -> b.n * 3\n\
                      end\n",
                 ),
@@ -336,10 +336,10 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                 "a",
                 "@pub { Tag, tag-of, Item }\n\
                  record Item = { n :: Int }\n\
-                 trait Tag a = do\n\
+                 trait Tag[a] = do\n\
                      tag-of :: a -> Int\n\
                  end\n\
-                 impl Tag Item = do\n\
+                 impl Tag for Item = do\n\
                      tag-of = i -> i.n + 1\n\
                  end\n",
             )],
@@ -804,7 +804,7 @@ fn oracle_4b_kkb_v2_resigned_mutations_of_real_compiled_bytecode_and_forged_effe
     // flip/truncate/corrupt payload bytes and re-sign with valid SHA-256.
     let src = r#"
 record Pt = { x :: Int, y :: Int }
-impl To-String Pt = do
+impl To-String for Pt = do
     to-string = p -> (to-string p.x) ~ "," ~ (to-string p.y)
 end
 p = Pt { x = 3, y = 4 }
@@ -916,7 +916,7 @@ fn wave9_fuzz_regressions_nested_decl_scoping_and_hoister_sibling_capture() {
     // 1. `impl` inside a lambda must NOT escape to outer scope or crash Compiler::compile.
     let escaping_impl = r#"
 record Box = { label :: String, val :: Int }
--> impl To-String Box = do
+-> impl To-String for Box = do
     to-string = b -> b.label ~ ":" ~ (to-string b.val)
 end
 b = Box { label = "ok", val = 42 }
@@ -933,7 +933,7 @@ to-string b
     let escaping_if_impl = r#"
 record Box = { val :: Int }
 _ = if false then do
-    impl To-String Box = do
+    impl To-String for Box = do
         to-string = b -> to-string b.val
     end
     ()
@@ -1096,8 +1096,8 @@ f :: (Int -> String) & (Bool -> String) = x ->
 
     // C5: Cross-module `__impl_<Trait>_<N>` dictionary field-name collision under
     // separate compilation must never bind the wrong runtime dictionary.
-    let c5_a = "@pub { Show, show }\ntrait Show a do\n    show :: a -> String\nend\nimpl Show Int do\n    show = n -> \"int\"\nend\n";
-    let c5_b_priv = "@pub { use-b }\nuse a.{ Show, show }\nimpl Show String do\n    show = s -> s\nend\nuse-b = s -> show s\n";
+    let c5_a = "@pub { Show, show }\ntrait Show[a] do\n    show :: a -> String\nend\nimpl Show for Int do\n    show = n -> \"int\"\nend\n";
+    let c5_b_priv = "@pub { use-b }\nuse a.{ Show, show }\nimpl Show for String do\n    show = s -> s\nend\nuse-b = s -> show s\n";
     let c5_main_priv = "use b.{ use-b }\nuse a.{ show }\n(show 42, use-b \"ok\")\n";
     let mod_c5_priv = Module::from_parts(
         Source::named(c5_main_priv, "main.kk"),
@@ -1120,7 +1120,7 @@ f :: (Int -> String) & (Bool -> String) = x ->
     );
 
     // C5 re-export case: `b` defines `impl Show String` BEFORE `@pub use a.{ Show, show }`.
-    let c5_b_reexp = "@pub { Show }\nuse a.{ Show }\nimpl Show String do\n    show = s -> s\nend\n@pub use a.{ show }\n";
+    let c5_b_reexp = "@pub { Show }\nuse a.{ Show }\nimpl Show for String do\n    show = s -> s\nend\n@pub use a.{ show }\n";
     let c5_main_reexp = "use b.{ show }\n(show 42, show \"hi\")\n";
     let mod_c5_reexp = Module::from_parts(
         Source::named(c5_main_reexp, "main.kk"),
@@ -1165,7 +1165,7 @@ f ()
 record Box = { val :: Int }
 _ = match 1 do
     | 0 if (do
-        impl To-String Box do
+        impl To-String for Box do
             to-string = b -> to-string b.val
         end
         true
@@ -1198,10 +1198,10 @@ x
     let h3_union_backtrack = r#"
 p :: (String, Int) | (Int, Int) = (
     do
-        trait Local a do
+        trait Local[a] do
             m :: a -> Int
         end
-        impl Local Int do
+        impl Local for Int do
             m = n -> n + 1
         end
         m 41
@@ -1253,15 +1253,15 @@ p
     let h4_renamed_trait = r#"
 m = mod do
     @pub { LocalShow as PubShow, local-show }
-    trait LocalShow a do
+    trait LocalShow[a] do
         local-show :: a -> String
     end
-    impl LocalShow Int do
+    impl LocalShow for Int do
         local-show = n -> to-string n
     end
 end
 use m.{ PubShow, local-show }
-impl PubShow Bool do
+impl PubShow for Bool do
     local-show = b -> if b then "yes" else "no"
 end
 (local-show 7, local-show true)
@@ -1488,14 +1488,14 @@ fn wave9_reaudit_r2_critic_regressions() {
 
     // R2-C1: Local trait constraints must not escape `pop_decl_scope` to bind an outer trait.
     let r2_c1 = r#"
-trait Foo a do
+trait Foo[a] do
     bar :: a -> String
 end
-impl Foo Int do
+impl Foo for Int do
     bar = _ -> "hello"
 end
 f = x -> do
-    trait Foo a do
+    trait Foo[a] do
         bar :: a -> Int
     end
     bar x + 1
@@ -1521,7 +1521,7 @@ put = x -> do
 end
 get = () -> r
 put "hello"
-xs :: [Int] = get ()
+xs :: List[Int] = get ()
 xs
 "#;
     assert!(
@@ -1541,7 +1541,7 @@ put = x -> do
 end
 get = () -> r
 put "hello"
-xs :: [Int] = get ()
+xs :: List[Int] = get ()
 xs
 "#;
     assert!(
@@ -1552,10 +1552,10 @@ xs
     // R2-C3 (Part 1): Union-candidate rollback must wipe stale `fn_dict_params` so
     // a later monomorphic union candidate does not compile with an extra dict lambda.
     let r2_c3_union = r#"
-trait Foo a do
+trait Foo[a] do
     foo :: a -> Int
 end
-impl Foo Int do
+impl Foo for Int do
     foo = n -> n
 end
 v :: ((String -> String) & (Int -> String), :bad) | (Int -> Int, :ok) = (
@@ -2391,7 +2391,7 @@ fn wave9b_r1_c1_nested_nominal_record_union_guard_and_exhaustiveness() {
 record A = { x :: Int }
 record B = { x :: Int }
 
-f :: Option (A | B) -> Int
+f :: Option[A | B] -> Int
 f = opt -> match opt do
     | Some (A { x }) -> x
     | Some (B { x }) -> x * 10
@@ -2441,7 +2441,7 @@ make-b = n -> B { x = n }
 use secret-b.{ B, make-b }
 record A = { x :: Int }
 
-f :: Option (A | B) -> Int
+f :: Option[A | B] -> Int
 f = opt -> match opt do
     | Some (A { x }) -> x
     | Some _ -> 1
@@ -2466,7 +2466,7 @@ f (Some (make-b 7))
 record A = { a :: Int }
 record B = { b :: String }
 
-f :: Option (A | B) -> Int
+f :: Option[A | B] -> Int
 f = opt -> match opt do
     | Some (A { a }) -> a
     | None -> 0
@@ -2484,7 +2484,7 @@ f (Some (B { b = "boom" }))
 record A = { a :: Int }
 record B = { b :: String }
 
-f :: Option (A | B) -> Int
+f :: Option[A | B] -> Int
 f = opt -> match opt do
     | Some (A { a }) -> a + 1
     | Some (B { b }) -> str-len b
@@ -2600,7 +2600,7 @@ f (make-secret 42)
     // 4. Constructorless `opaque type` aliases (record/list/union) are rejected at parse time.
     for bad in [
         "record Inner-Rec = { x :: String }\nopaque type Secret-Rec = Inner-Rec\n0\n",
-        "opaque type Secret-List = [String]\n0\n",
+        "opaque type Secret-List = List[String]\n0\n",
         "opaque type Secret-Union = Int | String\n0\n",
     ] {
         assert!(
@@ -3329,7 +3329,7 @@ fn wave9b_r2_c1_c2_m4_sealed_opaque_pattern_and_intersection_soundness() {
     Wrap, Wrap-Rec,
     make-opt, make-shape, make-adt, make-rec, make-wrap-rec
 }
-type Shape a =
+type Shape[a] =
     | Box { val :: a }
     | Empty
 
@@ -3337,8 +3337,8 @@ opaque type Secret-Opt = | Some String
 opaque type Secret-Shape = | Box { val :: String }
 opaque type Secret-Adt = | Secret-Adt String
 opaque record Secret-Rec = { x :: Int }
-opaque record Wrap a = { inner :: a }
-type Wrap-Rec = Wrap Secret-Rec
+opaque record Wrap[a] = { inner :: a }
+type Wrap-Rec = Wrap[Secret-Rec]
 
 make-opt :: String -> Secret-Opt
 make-opt = s -> Some s
@@ -3382,7 +3382,7 @@ _ = (make-opt "d", make-shape "e", make-adt "a", make-rec 2, make-wrap-rec 3)
     let err_c1_4 = compile_with_vault(
         r#"
 use vault.{ Secret-Opt, make-opt }
-f :: (Option Int | Secret-Opt) -> Int
+f :: (Option[Int] | Secret-Opt) -> Int
 f = v -> match v do
     | Some x -> x + 1
     | _ -> 0
@@ -3402,7 +3402,7 @@ f (make-opt "boom")
     let err_c1_5 = compile_with_vault(
         r#"
 use vault.{ Shape, Secret-Shape, make-shape }
-f :: (Shape Int | Secret-Shape) -> Int
+f :: (Shape[Int] | Secret-Shape) -> Int
 f = v -> match v do
     | Box { val } -> val + 1
     | _ -> 0
@@ -4086,7 +4086,7 @@ end
     // --- R3-H2: Cyclic / exponentially expanding `type` aliases & contracts ---
     compile_standalone("type Loop = Loop\n0")
         .expect_err("R3-H2: direct cyclic `type Loop = Loop` must be rejected");
-    compile_standalone("type Exp a = Exp (a, a, a, a)\n0")
+    compile_standalone("type Exp[a] = Exp[(a, a, a, a)]\n0")
         .expect_err("R3-H2: exponentially expanding `type Exp a = Exp (a, a, a, a)` must be rejected");
     compile_standalone("type Mut-A = Mut-B\ntype Mut-B = Mut-A\n0")
         .expect_err("R3-H2: mutually recursive type aliases must be rejected");
@@ -4099,7 +4099,7 @@ end
             r#"
 m = mod do
     @pub { OList, mk, head-or }
-    opaque type OList a = | ONil | OCons (a, OList a)
+    opaque type OList[a] = | ONil | OCons (a, OList[a])
     mk = x -> OCons (x, ONil)
     head-or = def -> xs -> match xs do
         | ONil -> def
@@ -4118,19 +4118,19 @@ head-or 0 (mk 42)
     let dag_src = Source::new(
         r#"
 @pub { D12, make-d }
-type D1 a = (a, a)
-type D2 a = D1 (D1 a)
-type D3 a = D2 (D2 a)
-type D4 a = D3 (D3 a)
-type D5 a = D4 (D4 a)
-type D6 a = D5 (D5 a)
-type D7 a = D6 (D6 a)
-type D8 a = D7 (D7 a)
-type D9 a = D8 (D8 a)
-type D10 a = D9 (D9 a)
-type D11 a = D10 (D10 a)
-type D12 a = D11 (D11 a)
-make-d :: D12 Int -> Int
+type D1[a] = (a, a)
+type D2[a] = D1[D1[a]]
+type D3[a] = D2[D2[a]]
+type D4[a] = D3[D3[a]]
+type D5[a] = D4[D4[a]]
+type D6[a] = D5[D5[a]]
+type D7[a] = D6[D6[a]]
+type D8[a] = D7[D7[a]]
+type D9[a] = D8[D8[a]]
+type D10[a] = D9[D9[a]]
+type D11[a] = D10[D10[a]]
+type D12[a] = D11[D11[a]]
+make-d :: D12[Int] -> Int
 make-d = _ -> 0
 "#,
         Path::new("src/dag.kk"),
@@ -4139,7 +4139,7 @@ make-d = _ -> 0
         Source::new(
             r#"
 use dag.{ D12 }
-f :: (D12 Int -> Int)
+f :: (D12[Int] -> Int)
 f = x -> if is-int x then 1 else 2
 0
 "#,
@@ -4474,27 +4474,27 @@ fn wave9b_r4_c1_c2_c3_c4_h2_m4_type_soundness_and_complexity_regressions() {
     // 1. Non-opaque 8^8 alias DAGs (both top-down multiplying and self-composing) must fail
     //    cleanly at `resolve_type_budget` without OOM.
     let transparent_8_8_topdown = r#"
-type A1 a = (a, a, a, a, a, a, a, a)
-type A2 a = A1 (a, a, a, a, a, a, a, a)
-type A3 a = A2 (a, a, a, a, a, a, a, a)
-type A4 a = A3 (a, a, a, a, a, a, a, a)
-type A5 a = A4 (a, a, a, a, a, a, a, a)
-type A6 a = A5 (a, a, a, a, a, a, a, a)
-type A7 a = A6 (a, a, a, a, a, a, a, a)
-type A8 = A7 (Int, Int, Int, Int, Int, Int, Int, Int)
+type A1[a] = (a, a, a, a, a, a, a, a)
+type A2[a] = A1[(a, a, a, a, a, a, a, a)]
+type A3[a] = A2[(a, a, a, a, a, a, a, a)]
+type A4[a] = A3[(a, a, a, a, a, a, a, a)]
+type A5[a] = A4[(a, a, a, a, a, a, a, a)]
+type A6[a] = A5[(a, a, a, a, a, a, a, a)]
+type A7[a] = A6[(a, a, a, a, a, a, a, a)]
+type A8 = A7[(Int, Int, Int, Int, Int, Int, Int, Int)]
 x :: A8 -> Int
 x = _ -> 1
 x
 "#;
     let transparent_8_8_composed = r#"
-type A1 a = (a, a, a, a, a, a, a, a)
-type A2 a = A1 (A1 a)
-type A3 a = A2 (A2 a)
-type A4 a = A3 (A3 a)
-type A5 a = A4 (A4 a)
-type A6 a = A5 (A5 a)
-type A7 a = A6 (A6 a)
-type A8 = A7 Int
+type A1[a] = (a, a, a, a, a, a, a, a)
+type A2[a] = A1[A1[a]]
+type A3[a] = A2[A2[a]]
+type A4[a] = A3[A3[a]]
+type A5[a] = A4[A4[a]]
+type A6[a] = A5[A5[a]]
+type A7[a] = A6[A6[a]]
+type A8 = A7[Int]
 x :: A8 -> Int
 x = _ -> 1
 x
@@ -4587,10 +4587,10 @@ forward = r -> take-rec-not-sec r
 record A = { x :: Int }
 record B = { y :: Int }
 record C = { x :: String }
-trait Probe a do
+trait Probe[a] do
     probe :: (A | not a) -> Int
 end
-impl Probe { .. } do
+impl Probe for { .. } do
     probe = v -> match v do
         | A { x } -> x + 1
         | _ -> 0
@@ -4685,7 +4685,7 @@ f (make 1)
     // CE1: `Set` upcast to `Int -> Bool`, tested with `is-set`.
     let err_c4_1 = compile_standalone(
         r#"
-f :: ((Int -> Bool) | Set String) -> Bool
+f :: ((Int -> Bool) | Set[String]) -> Bool
 f = x -> if is-set x then set-has "a" x else false
 f #{1, 2}
 "#,
@@ -4701,7 +4701,7 @@ f #{1, 2}
     // CE2: `Keyword` upcast to `Map Keyword Int -> Option Int`, tested with `is-keyword`.
     let err_c4_2 = compile_standalone(
         r#"
-f :: ((Map Keyword Int -> Option Int) | Int) -> Int
+f :: ((Map[Keyword, Int] -> Option[Int]) | Int) -> Int
 f = x -> if is-keyword x then x + 1 else 0
 f :foo
 "#,
@@ -4719,7 +4719,7 @@ f :foo
 
     let err_c4_2b = compile_standalone(
         r#"
-f :: (not (Map Keyword Int -> Option Int)) -> Int
+f :: (not (Map[Keyword, Int] -> Option[Int])) -> Int
 f = _ -> 1
 f :foo
 "#,
@@ -4735,7 +4735,7 @@ f :foo
     // CE3: `Regex` tested against `Ty::Function` via `is-regex` and negation.
     let err_c4_3a = compile_standalone(
         r#"
-f :: ((String -> Option String) | Int) -> Int
+f :: ((String -> Option[String]) | Int) -> Int
 f = x -> if is-regex x then x + 1 else 0
 f 1
 "#,
@@ -4774,7 +4774,7 @@ f = x -> match x do
     | :foo -> "hit"
     | _ -> 1
 end
-g :: (Map Keyword Int -> Option Int) -> Int
+g :: (Map[Keyword, Int] -> Option[Int]) -> Int
 g = k -> f k
 g :foo
 "#,
@@ -5141,7 +5141,7 @@ fn wave9b_r5_c1_c2_c3_c4_h1_type_soundness_and_complexity_regressions() {
     // --- R5-C1: Node-weighted distribution budget in `Ty::intersection` / `Ty::subtract` ---
     // 1. Panel A's 3-level nested 7-pair union-intersection annotation with type variables.
     let c1_var_code = r#"
-f :: ([[[[Int] & (a0 | a1) & (a2 | a3) & (a4 | a5) & (a6 | a7) & (a8 | a9) & (a10 | a11) & (a12 | a13)]] & (b0 | b1) & (b2 | b3) & (b4 | b5) & (b6 | b7) & (b8 | b9) & (b10 | b11) & (b12 | b13)] & (c0 | c1) & (c2 | c3) & (c4 | c5) & (c6 | c7) & (c8 | c9) & (c10 | c11) & (c12 | c13)) -> Int
+f :: (List[List[List[List[Int] & (a0 | a1) & (a2 | a3) & (a4 | a5) & (a6 | a7) & (a8 | a9) & (a10 | a11) & (a12 | a13)]] & (b0 | b1) & (b2 | b3) & (b4 | b5) & (b6 | b7) & (b8 | b9) & (b10 | b11) & (b12 | b13)] & (c0 | c1) & (c2 | c3) & (c4 | c5) & (c6 | c7) & (c8 | c9) & (c10 | c11) & (c12 | c13)) -> Int
 f = _ -> 1
 f
 "#;
@@ -5169,7 +5169,7 @@ opaque type S10 = | S10 Int
 opaque type S11 = | S11 Int
 opaque type S12 = | S12 Int
 opaque type S13 = | S13 Int
-f :: ([[[[Int] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)]] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)) -> Int
+f :: (List[List[List[List[Int] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)]] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)] & (S0 | S1) & (S2 | S3) & (S4 | S5) & (S6 | S7) & (S8 | S9) & (S10 | S11) & (S12 | S13)) -> Int
 f = _ -> 1
 f
 "#;
@@ -5186,20 +5186,20 @@ f
     //    (passes `decls.rs` `resolve_type_budget` cleanly) and hits `resolve_portable_ty_pure`
     //    directly inside `impl_targets_overlap_with` and `match_impl_target`.
     let c2_single_hop = r#"
-type A1 a = (a, a, a, a)
-type A2 a = A1 (a, a, a, a)
-type A3 a = A2 (a, a, a, a)
-type A4 a = A3 (a, a, a, a)
-type A5 a = A4 (a, a, a, a)
-type A6 a = A5 (a, a, a, a)
-record R a = { x :: A6 a }
-trait Probe a do
+type A1[a] = (a, a, a, a)
+type A2[a] = A1[(a, a, a, a)]
+type A3[a] = A2[(a, a, a, a)]
+type A4[a] = A3[(a, a, a, a)]
+type A5[a] = A4[(a, a, a, a)]
+type A6[a] = A5[(a, a, a, a)]
+record R[a] = { x :: A6[a] }
+trait Probe[a] do
     probe :: a -> Int
 end
-impl Probe { x :: Int, .. } do
+impl Probe for { x :: Int, .. } do
     probe = _ -> 1
 end
-impl Probe (R (A6 Int)) do
+impl Probe for R[A6[Int]] do
     probe = _ -> 2
 end
 0
@@ -5221,20 +5221,20 @@ end
     );
 
     let c2_single_hop_match = r#"
-type A1 a = (a, a, a, a)
-type A2 a = A1 (a, a, a, a)
-type A3 a = A2 (a, a, a, a)
-type A4 a = A3 (a, a, a, a)
-type A5 a = A4 (a, a, a, a)
-type A6 a = A5 (a, a, a, a)
-record R a = { x :: A6 a }
-trait Probe-M a do
+type A1[a] = (a, a, a, a)
+type A2[a] = A1[(a, a, a, a)]
+type A3[a] = A2[(a, a, a, a)]
+type A4[a] = A3[(a, a, a, a)]
+type A5[a] = A4[(a, a, a, a)]
+type A6[a] = A5[(a, a, a, a)]
+record R[a] = { x :: A6[a] }
+trait Probe-M[a] do
     probe-m :: a -> Int
 end
-impl Probe-M { x :: Int, .. } do
+impl Probe-M for { x :: Int, .. } do
     probe-m = _ -> 1
 end
-use-r :: R (A6 Int) -> Int
+use-r :: R[A6[Int]] -> Int
 use-r = r -> probe-m r
 use-r
 "#;
@@ -5256,14 +5256,14 @@ use-r
     // 2. Multi-hop recursive `record R a = { x :: R (a, ..., a) }` with 8 nested open records
     //    exercising `impl_targets_overlap_with`, `match_impl_target`, and `has_potential_impl`.
     let c2_multi_hop = r#"
-record R a = { x :: R (a, a, a, a, a, a, a, a) }
-trait Deep-Probe a do
+record R[a] = { x :: R[(a, a, a, a, a, a, a, a)] }
+trait Deep-Probe[a] do
     dprobe :: a -> Int
 end
-impl Deep-Probe { x :: { x :: { x :: { x :: { x :: { x :: { x :: { x :: Int, .. }, .. }, .. }, .. }, .. }, .. }, .. }, .. } do
+impl Deep-Probe for { x :: { x :: { x :: { x :: { x :: { x :: { x :: { x :: Int, .. }, .. }, .. }, .. }, .. }, .. }, .. }, .. } do
     dprobe = _ -> 1
 end
-impl Deep-Probe (R Int) do
+impl Deep-Probe for R[Int] do
     dprobe = _ -> 2
 end
 0
@@ -5285,14 +5285,14 @@ end
 
     // Also exercise `match_impl_target` / `has_potential_impl_resolved` directly on recursive `R`.
     let c2_match_target = r#"
-record R a = { x :: R (a, a, a, a, a, a, a, a) }
-trait Deep-Match a do
+record R[a] = { x :: R[(a, a, a, a, a, a, a, a)] }
+trait Deep-Match[a] do
     dmatch :: a -> Int
 end
-impl Deep-Match { x :: { x :: { x :: { x :: { x :: { x :: { x :: { x :: Int, .. }, .. }, .. }, .. }, .. }, .. }, .. }, .. } do
+impl Deep-Match for { x :: { x :: { x :: { x :: { x :: { x :: { x :: { x :: Int, .. }, .. }, .. }, .. }, .. }, .. }, .. }, .. } do
     dmatch = _ -> 1
 end
-use-r :: R Int -> Int
+use-r :: R[Int] -> Int
 use-r = r -> dmatch r
 use-r
 "#;
@@ -5315,14 +5315,14 @@ use-r
     assert_eq!(
         eval_standalone(
             r#"
-record Box a = { x :: a }
-trait Tag-Box a do
+record Box[a] = { x :: a }
+trait Tag-Box[a] do
     tag-box :: a -> Int
 end
-impl Tag-Box { x :: Int, .. } do
+impl Tag-Box for { x :: Int, .. } do
     tag-box = _ -> 10
 end
-impl Tag-Box (Box String) do
+impl Tag-Box for Box[String] do
     tag-box = _ -> 20
 end
 (tag-box (Box { x = 7 }), tag-box (Box { x = "hi" }))
@@ -5336,7 +5336,7 @@ end
     // CE1: `((Int -> Option Int) | Option Int) -> Int` with `| Some v -> v + 1 | _ -> 0`.
     let err_c3_1 = compile_standalone(
         r#"
-f :: ((Int -> Option Int) | Option Int) -> Int
+f :: ((Int -> Option[Int]) | Option[Int]) -> Int
 f = x -> match x do
     | Some v -> v + 1
     | _ -> 0
@@ -5355,7 +5355,7 @@ f Some
     // CE2: `(Option Int -> String) & ((Int -> Option Int) -> Int)` with `| Some _ -> "some"`.
     let err_c3_2 = compile_standalone(
         r#"
-f :: (Option Int -> String) & ((Int -> Option Int) -> Int)
+f :: (Option[Int] -> String) & ((Int -> Option[Int]) -> Int)
 f = x -> match x do
     | Some _ -> "some"
     | None -> "none"
@@ -5397,7 +5397,7 @@ f Box
     // CE4: `f :: (not (Option Int)) -> Int` called with unapplied `Some`.
     let err_c3_4 = compile_standalone(
         r#"
-f :: (not (Option Int)) -> Int
+f :: (not (Option[Int])) -> Int
 f = _ -> 1
 f Some
 "#,
@@ -5429,21 +5429,21 @@ f Box
 
     // Constructorless `opaque type Fn-Wrap = Int -> Option Int` is rejected at parse time.
     assert!(
-        compile_standalone("opaque type Fn-Wrap = Int -> Option Int\n0\n").is_err(),
+        compile_standalone("opaque type Fn-Wrap = Int -> Option[Int]\n0\n").is_err(),
         "R5-C3 extra: constructorless opaque function alias must be rejected"
     );
 
     // --- R5-C4: Transparent open-record parametric alias DAGs & memoized `ty_contains_eff_rv` ---
     let c4_top_level = r#"
-type R1 a = { a :: a, b :: a, c :: a, d :: a, e :: a, f :: a, g :: a, h :: a, .. }
-type R2 a = R1 (R1 a)
-type R3 a = R2 (R2 a)
-type R4 a = R3 (R3 a)
-type R5 a = R4 (R4 a)
-type R6 a = R5 (R5 a)
-type R7 a = R6 (R6 a)
-type R8 a = R7 (R7 a)
-f :: R8 Int -> Int
+type R1[a] = { a :: a, b :: a, c :: a, d :: a, e :: a, f :: a, g :: a, h :: a, .. }
+type R2[a] = R1[R1[a]]
+type R3[a] = R2[R2[a]]
+type R4[a] = R3[R3[a]]
+type R5[a] = R4[R4[a]]
+type R6[a] = R5[R5[a]]
+type R7[a] = R6[R6[a]]
+type R8[a] = R7[R7[a]]
+f :: R8[Int] -> Int
 f = _ -> 1
 f
 "#;
@@ -5464,20 +5464,20 @@ f
 
     // Exact Panel B repro inside `do ... end` with `apply pure-id`.
     let c4_apply_pure = r#"
-type R1 a = { a :: a, b :: a, c :: a, d :: a, e :: a, f :: a, g :: a, h :: a, .. }
-type R2 a = R1 (R1 a)
-type R3 a = R2 (R2 a)
-type R4 a = R3 (R3 a)
-type R5 a = R4 (R4 a)
-type R6 a = R5 (R5 a)
-type R7 a = R6 (R6 a)
-type R8 a = R7 (R7 a)
+type R1[a] = { a :: a, b :: a, c :: a, d :: a, e :: a, f :: a, g :: a, h :: a, .. }
+type R2[a] = R1[R1[a]]
+type R3[a] = R2[R2[a]]
+type R4[a] = R3[R3[a]]
+type R5[a] = R4[R4[a]]
+type R6[a] = R5[R5[a]]
+type R7[a] = R6[R6[a]]
+type R8[a] = R7[R7[a]]
 pure-id :: a -> a
 pure-id = x -> x
 apply :: (a -> b) -> a -> b
 apply = g -> x -> g x
 do
-    h :: R8 Int -> Int
+    h :: R8[Int] -> Int
     h = _ -> 1
     apply pure-id h
 end
@@ -5499,15 +5499,15 @@ end
 
     // Valid smaller open-record DAG (`R1..R3`) inside `do ... apply pure-id` stays fast via memoized `ty_contains_eff_rv`.
     let c4_small_dag = r#"
-type R1 a = { a :: a, b :: a, c :: a, d :: a, .. }
-type R2 a = R1 (R1 a)
-type R3 a = R2 (R2 a)
+type R1[a] = { a :: a, b :: a, c :: a, d :: a, .. }
+type R2[a] = R1[R1[a]]
+type R3[a] = R2[R2[a]]
 pure-id :: a -> a
 pure-id = x -> x
 apply :: (a -> b) -> a -> b
 apply = g -> x -> g x
 do
-    h :: R3 Int -> Int
+    h :: R3[Int] -> Int
     h = _ -> 42
     _ = apply pure-id h
     42
@@ -5785,7 +5785,7 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
 
     // Map-wrapping leaf DAG must complete in sub-second time without OOM.
     let mut r6_c2_map = String::from(
-        "m = mod do\n    type A0 = Map String Int\n    type B0 = String\n",
+        "m = mod do\n    type A0 = Map[String, Int]\n    type B0 = String\n",
     );
     for i in 1..=10 {
         let p = i - 1;
@@ -5799,7 +5799,7 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
         }
     }
     r6_c2_map.push_str(
-        "    @pub { A10, mk }\n    mk :: Map String Int -> A10\n    mk = x -> x\nend\n\
+        "    @pub { A10, mk }\n    mk :: Map[String, Int] -> A10\n    mk = x -> x\nend\n\
          m1 = { \"k\" (m.mk { \"a\" 1 }) }\n\
          m2 = { \"k\" (m.mk { \"b\" 2 }) }\n\
          m1 |> deep-merge m2\n",
@@ -6383,7 +6383,7 @@ fn wave9b_r7_c1_c2_c3_h1_type_graph_memoization_and_monomorphic_sharing_regressi
     // --- R7-C1 (1): Depth-15 `record-merge` + `Quad` `RowVarState::LinkField` DAG (plain) ---
     let mut r7_c1_plain = String::from(
         "record Tag = { tag :: Int }\n\
-         record Quad a = { a :: a, b :: a, c :: a, d :: a }\n\
+         record Quad[a] = { a :: a, b :: a, c :: a, d :: a }\n\
          pure-id :: a -> a\npure-id = x -> x\n\
          apply :: (a -> b) -> a -> b\napply = g -> x -> g x\n\
          f = ",
@@ -6422,7 +6422,7 @@ fn wave9b_r7_c1_c2_c3_h1_type_graph_memoization_and_monomorphic_sharing_regressi
     // --- R7-C1 (2): Same `RowVarState::LinkField` DAG with `mut z = r10` (4^10 nodes) ---
     let mut r7_c1_mut = String::from(
         "record Tag = { tag :: Int }\n\
-         record Quad a = { a :: a, b :: a, c :: a, d :: a }\n\
+         record Quad[a] = { a :: a, b :: a, c :: a, d :: a }\n\
          f = ",
     );
     for i in 0..=15 {
@@ -7359,7 +7359,7 @@ end
     // Variant 2: `record-merge` `LinkField` DAG joined across `if true then z else z` and `if true then z else w`.
     let mut r8_c3_rec = String::from(
         "record Tag = { tag :: Int }\n\
-         record Pair a = { a :: a, b :: a }\n\
+         record Pair[a] = { a :: a, b :: a }\n\
          id = x -> x\n\
          p :: () -> Int\n\
          p = () -> 1\n\
@@ -7453,7 +7453,7 @@ end
     let r8_h1_rec = r#"
 effect A
 effect B
-record Box a = { f :: a }
+record Box[a] = { f :: a }
 record T1 = { t1 :: Int }
 record T2 = { t2 :: Int }
 pf :: () -> Int
@@ -8157,7 +8157,7 @@ end
     // --- R9-H2: Pattern-guided bounded pruning before `exhaust::uncovered_union_members` ---
     // 1. Panel B exact reproducer.
     let h2_exact = r#"
-f :: (Option Int -> Int) & (Option String -> Int)
+f :: (Option[Int] -> Int) & (Option[String] -> Int)
 f = opt -> match (opt, 0) do
     | (Some _, _) -> 1
     | (None, _) -> 0
@@ -8172,21 +8172,21 @@ end
     );
     // 2. Nested boxed nominal parametric record, list, and nested ADT exhaustive matches inside Castagna intersection arms.
     let h2_nested = r#"
-record R a = { flag :: Bool, val :: a }
+record R[a] = { flag :: Bool, val :: a }
 
-f-rec :: (R Int -> Int) & (R String -> Int)
+f-rec :: (R[Int] -> Int) & (R[String] -> Int)
 f-rec = r -> match (r, 0) do
     | (R { flag = true, .. }, _) -> 1
     | (R { flag = false, .. }, _) -> 0
 end
 
-f-list :: ([Int] -> Int) & ([String] -> Int)
+f-list :: (List[Int] -> Int) & (List[String] -> Int)
 f-list = xs -> match (xs, 0) do
     | ([], _) -> 0
     | ([_, .._], _) -> 1
 end
 
-f-opt2 :: (Option (Option Bool) -> Int) & (Option (Option Bool) -> Int)
+f-opt2 :: (Option[Option[Bool]] -> Int) & (Option[Option[Bool]] -> Int)
 f-opt2 = o -> match (o, 0) do
     | (Some (Some true), _) -> 1
     | (Some (Some false), _) -> 2
@@ -8204,7 +8204,7 @@ end
     );
     // 3. Non-exhaustive negative controls must still be rejected.
     let h2_non_exh = r#"
-f :: (Option Int -> Int) & (Option String -> Int)
+f :: (Option[Int] -> Int) & (Option[String] -> Int)
 f = opt -> match (opt, 0) do
     | (Some _, _) -> 1
 end
@@ -8215,8 +8215,8 @@ f (Some 1)
         "R9-H2 missing (None, _) arm must still be rejected as non-exhaustive"
     );
     let h2_non_exh_rec = r#"
-record R a = { flag :: Bool, val :: a }
-f :: (R Int -> Int) & (R String -> Int)
+record R[a] = { flag :: Bool, val :: a }
+f :: (R[Int] -> Int) & (R[String] -> Int)
 f = r -> match (r, 0) do
     | (R { flag = true, .. }, _) -> 1
 end
@@ -8233,7 +8233,7 @@ f (R { flag = true, val = 1 })
     }
     h2_dag.push_str(
         r#"
-f :: (Option Int -> Int) & (Option String -> Int)
+f :: (Option[Int] -> Int) & (Option[String] -> Int)
 f = opt -> match (opt, x14) do
     | (Some _, _) -> 1
     | (None, _) -> 0
@@ -8256,10 +8256,10 @@ f (Some 7)
 
     // --- R9-H3: Cached, budgeted `adt_param_variances` with transparent aliases in fixed-point table ---
     // 1. Panel A's `A0..A4` + `H00..H04` + `W200..W000` + 30 `mut v_j = W200 pf` reproducer.
-    let mut h3_src = String::from("type A0 a = (a, a, a, a)\n");
+    let mut h3_src = String::from("type A0[a] = (a, a, a, a)\n");
     for k in 0..4 {
         h3_src.push_str(&format!(
-            "type A{} a = (A{} a, A{} a, A{} a, A{} a)\n",
+            "type A{}[a] = (A{}[a], A{}[a], A{}[a], A{}[a])\n",
             k + 1,
             k,
             k,
@@ -8267,15 +8267,15 @@ f (Some 7)
             k
         ));
     }
-    h3_src.push_str("type H00 a = | H00 (A4 a)\n");
+    h3_src.push_str("type H00[a] = | H00 (A4[a])\n");
     for k in 0..4 {
-        h3_src.push_str(&format!("type H0{} a = | H0{} (H0{} a)\n", k + 1, k + 1, k));
+        h3_src.push_str(&format!("type H0{}[a] = | H0{} (H0{}[a])\n", k + 1, k + 1, k));
     }
-    h3_src.push_str("type W000 a = | W000 (H04 a)\n");
+    h3_src.push_str("type W000[a] = | W000 (H04[a])\n");
     for k in 1..200 {
-        h3_src.push_str(&format!("type W{:03} a = | W{:03} (W{:03} a)\n", k, k, k - 1));
+        h3_src.push_str(&format!("type W{:03}[a] = | W{:03} (W{:03}[a])\n", k, k, k - 1));
     }
-    h3_src.push_str("type W200 a = | W200 a | W200-Wrap (W199 a)\n");
+    h3_src.push_str("type W200[a] = | W200 a | W200-Wrap (W199[a])\n");
     h3_src.push_str("pf :: Int -> Int\npf = x -> x\n");
     for j in 0..30 {
         h3_src.push_str(&format!("mut v{} = W200 pf\n", j));
@@ -8295,9 +8295,9 @@ f (Some 7)
     );
     // 2. Soundness: transparent contravariant / invariant / phantom aliases preserve exact variance.
     let h3_contra_ok = r#"
-type Sink-A a = a -> Int
-type Wrap-S a = | Wrap-S (Sink-A a)
-g :: Wrap-S (Int | String) -> Wrap-S Int
+type Sink-A[a] = a -> Int
+type Wrap-S[a] = | Wrap-S (Sink-A[a])
+g :: Wrap-S[Int | String] -> Wrap-S[Int]
 g = w -> w
 1
 "#;
@@ -8308,9 +8308,9 @@ g = w -> w
         Data::Integer(1)
     );
     let h3_contra_bad = r#"
-type Sink-A a = a -> Int
-type Wrap-S a = | Wrap-S (Sink-A a)
-g :: Wrap-S Int -> Wrap-S (Int | String)
+type Sink-A[a] = a -> Int
+type Wrap-S[a] = | Wrap-S (Sink-A[a])
+g :: Wrap-S[Int] -> Wrap-S[Int | String]
 g = w -> w
 1
 "#;
@@ -8319,9 +8319,9 @@ g = w -> w
         "R9-H3 contravariant transparent alias must reject Wrap-S Int <: Wrap-S (Int | String)"
     );
     let h3_inv_bad = r#"
-type Endo-A a = a -> a
-type Wrap-E a = | Wrap-E (Endo-A a)
-g :: Wrap-E Int -> Wrap-E (Int | String)
+type Endo-A[a] = a -> a
+type Wrap-E[a] = | Wrap-E (Endo-A[a])
+g :: Wrap-E[Int] -> Wrap-E[Int | String]
 g = w -> w
 1
 "#;
@@ -8331,15 +8331,15 @@ g = w -> w
     );
     // Cache invalidation when a nested block shadows a nominal type with flipped variance.
     let h3_shadow = r#"
-type Box a = | Box a
+type Box[a] = | Box a
 _ = do
-    g1 :: Box Int -> Box (Int | String)
+    g1 :: Box[Int] -> Box[Int | String]
     g1 = b -> b
     g1
 end
 _ = do
-    type Box a = | Box (a -> Int)
-    g2 :: Box (Int | String) -> Box Int
+    type Box[a] = | Box (a -> Int)
+    g2 :: Box[Int | String] -> Box[Int]
     g2 = b -> b
     g2
 end
@@ -8679,8 +8679,8 @@ fn wave9b_r10_c1_c2_c3_c4_c5_c6_h1_h2_m1_m2_l1_typechecker_and_interface_regress
     //    (formerly `10^9` calls & OOM because `sub_pats` pushed duplicates without deduplication
     //    or metering) completes in milliseconds with bounded memory and detects non-exhaustiveness.
     let c1_w9_header = "\
-type W a = a | a | a | a | a | a | a | a | a | a
-type Box a = | Mk (W (W (W (W (W (W (W (W (W a)))))))))
+type W[a] = a | a | a | a | a | a | a | a | a | a
+type Box[a] = | Mk (W[W[W[W[W[W[W[W[W[a]]]]]]]]])
 ";
     let c1_w9_non_exh = format!(
         "{}mut p = (true, false)\nmatch Mk p do\n    | Mk (true, true) -> 1\nend\n",
@@ -8730,10 +8730,10 @@ type Box a = | Mk (W (W (W (W (W (W (W (W (W a)))))))))
     // 1. Panel A Reproducer A: nested `with_decl_scope` + local `trait`/`impl` + `mod` with union annotation.
     let c2_repro_a = r#"
 f = () -> do
-    trait LocalTag a = do
+    trait LocalTag[a] = do
         local-tag :: a -> Int
     end
-    impl LocalTag Int = do
+    impl LocalTag for Int = do
         local-tag = n -> n + 1
     end
     m = mod do
@@ -8889,13 +8889,13 @@ get s
 
     // --- R10-M1: Module-private `trait` inside speculative trail must not poison enclosing `pop_decl_scope` ---
     let m1_exact = r#"
-trait MyShow a = do
+trait MyShow[a] = do
     my-show :: a -> String
 end
-impl MyShow Int = do
+impl MyShow for Int = do
     my-show = _ -> "int"
 end
-impl MyShow String = do
+impl MyShow for String = do
     my-show = _ -> "str"
 end
 
@@ -8903,10 +8903,10 @@ f :: (Int -> String) & (String -> String)
 f = x -> do
     g = y -> do
         m = mod do
-            trait MyShow a = do
+            trait MyShow[a] = do
                 private-show :: a -> Int
             end
-            impl MyShow Bool = do
+            impl MyShow for Bool = do
                 private-show = _ -> 1
             end
             v = private-show true
@@ -8968,13 +8968,13 @@ end
     // --- R10-C4: Self-dependency edges in worklist variance table ---
     // 1. Panel A live runtime-crash reproducer #1: `type Bad a = | Leaf a | Wrap (Bad (a -> Int))`.
     let c4_bad_contra = r#"
-type Bad a =
+type Bad[a] =
     | Leaf a
-    | Wrap (Bad (a -> Int))
+    | Wrap (Bad[a -> Int])
 
-x :: Bad Int
+x :: Bad[Int]
 x = Wrap (Leaf (n -> n + 1))
-y :: Bad (Int | String)
+y :: Bad[Int | String]
 y = x
 y
 "#;
@@ -8987,13 +8987,13 @@ y
     );
     // Positive control: `Bad Int <: Bad Int` stays accepted.
     let c4_bad_ok = r#"
-type Bad a =
+type Bad[a] =
     | Leaf a
-    | Wrap (Bad (a -> Int))
+    | Wrap (Bad[a -> Int])
 
-x :: Bad Int
+x :: Bad[Int]
 x = Wrap (Leaf (n -> n + 1))
-y :: Bad Int
+y :: Bad[Int]
 y = x
 match y do
     | Leaf n -> n
@@ -9009,13 +9009,13 @@ end
     );
     // 2. Panel A live runtime-crash reproducer #2: `type Swap a b = | MkA a | Flip (Swap b a)`.
     let c4_swap_bad = r#"
-type Swap a b =
+type Swap[a, b] =
     | MkA a
-    | Flip (Swap b a)
+    | Flip (Swap[b, a])
 
-x :: Swap Int (String | Int)
+x :: Swap[Int, String | Int]
 x = Flip (MkA "boom")
-y :: Swap Int Bool
+y :: Swap[Int, Bool]
 y = x
 y
 "#;
@@ -9028,13 +9028,13 @@ y
     );
     // Positive control: `Swap Int Bool <: Swap (Int | String) (Bool | Int)` stays accepted.
     let c4_swap_ok = r#"
-type Swap a b =
+type Swap[a, b] =
     | MkA a
-    | Flip (Swap b a)
+    | Flip (Swap[b, a])
 
-x :: Swap Int Bool
+x :: Swap[Int, Bool]
 x = Flip (MkA true)
-y :: Swap (Int | String) (Bool | Int)
+y :: Swap[Int | String, Bool | Int]
 y = x
 match y do
     | MkA _ -> 0
@@ -9053,7 +9053,7 @@ end
     // Panel B C1 live runtime-crash reproducer.
     let c5_escape_bad = r#"
 mk = () -> do
-    type Box a = | Box a
+    type Box[a] = | Box a
     (Box, (Box x) -> x + 1)
 end
 (box-ctor, unwrap-int) = mk ()
@@ -9070,7 +9070,7 @@ f unwrap-int b-str
     );
     let c5_escape_direct = r#"
 mk = () -> do
-    type Box a = | Box a
+    type Box[a] = | Box a
     (Box, (Box x) -> x + 1)
 end
 (box-ctor, unwrap-int) = mk ()
@@ -9083,7 +9083,7 @@ unwrap-int b-str
     );
     let c5_escape_ok = r#"
 mk = () -> do
-    type Box a = | Box a
+    type Box[a] = | Box a
     (Box, (Box x) -> x + 1)
 end
 (box-ctor, unwrap-int) = mk ()
@@ -9100,10 +9100,10 @@ unwrap-int b-int
     // --- R10-C6: `PortableTypeExpr::Constrained` (`has_fields` + `constraints`) and unknown `Named` fail closed ---
     // 1. Panel B C2 live runtime-crash reproducer: `r has { f :: a } => r -> Int` (with `r` declared per R18-C4).
     let c6_has_fields_bad = r#"
-type Wrap a r = | Wrap (r has { f :: a } => r -> Int)
-w-int :: Wrap Int { f :: Int }
+type Wrap[a, r] = | Wrap (r has { f :: a } => r -> Int)
+w-int :: Wrap[Int, { f :: Int }]
 w-int = Wrap (r -> r.f + 1)
-w-str :: Wrap String { f :: Int } | Bool
+w-str :: Wrap[String, { f :: Int }] | Bool
 w-str = w-int
 w-str
 "#;
@@ -9116,10 +9116,10 @@ w-str
     );
     // 2. Trait constraint variant: `To-String a => () -> Int`.
     let c6_trait_constraint_bad = r#"
-type TrWrap a = | TrWrap (To-String a => () -> Int)
-w-int :: TrWrap Int
+type TrWrap[a] = | TrWrap (To-String[a] => () -> Int)
+w-int :: TrWrap[Int]
 w-int = TrWrap (() -> 1)
-w-wide :: TrWrap (Int | String)
+w-wide :: TrWrap[Int | String]
 w-wide = w-int
 w-wide
 "#;
@@ -9132,10 +9132,10 @@ w-wide
     );
     // 3. Direct `has`-constrained type parameter: `a has { f :: Int } => () -> Int`.
     let c6_direct_has_bad = r#"
-type HasWrap a = | HasWrap (a has { f :: Int } => () -> Int)
-w-rec :: HasWrap { f :: Int }
+type HasWrap[a] = | HasWrap (a has { f :: Int } => () -> Int)
+w-rec :: HasWrap[{ f :: Int }]
 w-rec = HasWrap (() -> 1)
-w-wide :: HasWrap ({ f :: Int } | String)
+w-wide :: HasWrap[{ f :: Int } | String]
 w-wide = w-rec
 w-wide
 "#;
@@ -9148,13 +9148,13 @@ w-wide
     );
     // 4. Positive control: built-in `Set a` and `Map k v` remain covariant inside ADTs.
     let c6_builtin_containers_ok = r#"
-type Bag a = | Bag (Set a)
-type Dict k v = | Dict (Map k v)
-b :: Bag Int
+type Bag[a] = | Bag (Set[a])
+type Dict[k, v] = | Dict (Map[k, v])
+b :: Bag[Int]
 b = Bag #{1, 2}
-b2 :: Bag (Int | String)
+b2 :: Bag[Int | String]
 b2 = b
-widen-dict :: Dict Int Int -> Dict (Int | String) (Int | Bool)
+widen-dict :: Dict[Int, Int] -> Dict[Int | String, Int | Bool]
 widen-dict = d -> d
 (b2, widen-dict)
 "#;
@@ -9274,7 +9274,7 @@ widen-dict = d -> d
     // --- R10-H2: Struct-variant ADT patterns, non-opaque `TypeDef::Contract`, and `Ty::Neg` pruning ---
     // 1. Panel B H1 #1: struct-variant ADT with boxed tuple payload (direct and nested inside Outer).
     let h2_sv_direct_bad = r#"
-type Box a = | Box { val :: (a, Bool) }
+type Box[a] = | Box { val :: (a, Bool) }
 mut p = (true, false)
 match Box { val = (p, true) } do
     | Box { val = ((true, true), _) } -> 1
@@ -9288,8 +9288,8 @@ end
         h2_sv1_err
     );
     let h2_sv_nested_bad = r#"
-type Box a = | Box { val :: (a, Bool) }
-type Outer a = | Outer (Box a)
+type Box[a] = | Box { val :: (a, Bool) }
+type Outer[a] = | Outer (Box[a])
 mut p = (true, false)
 match Outer (Box { val = (p, true) }) do
     | Outer (Box { val = ((true, true), _) }) -> 1
@@ -9303,8 +9303,8 @@ end
         h2_sv2_err
     );
     let h2_sv_ok = r#"
-type Box a = | Box { val :: (a, Bool) }
-type Outer a = | Outer (Box a)
+type Box[a] = | Box { val :: (a, Bool) }
+type Outer[a] = | Outer (Box[a])
 mut p = (true, false)
 match Outer (Box { val = (p, true) }) do
     | Outer (Box { val = ((true, true), _) }) -> 1
@@ -9321,8 +9321,8 @@ end
     );
     // 2. Panel B H1 #2: non-opaque contract `type NonEmpty a = (a, Bool) where _ -> true` inside Box & Outer.
     let h2_contract_direct_bad = r#"
-type NonEmpty a = (a, Bool) where _ -> true
-type Box a = | Mk (NonEmpty a)
+type NonEmpty[a] = (a, Bool) where _ -> true
+type Box[a] = | Mk (NonEmpty[a])
 mut p = (true, false)
 match Mk (p, true) do
     | Mk ((true, true), _) -> 1
@@ -9336,9 +9336,9 @@ end
         h2_c1_err
     );
     let h2_contract_nested_bad = r#"
-type NonEmpty a = (a, Bool) where _ -> true
-type Box a = | Mk (NonEmpty a)
-type Outer a = | Outer (Box a)
+type NonEmpty[a] = (a, Bool) where _ -> true
+type Box[a] = | Mk (NonEmpty[a])
+type Outer[a] = | Outer (Box[a])
 mut p = (true, false)
 match Outer (Mk (p, true)) do
     | Outer (Mk ((true, true), _)) -> 1
@@ -9352,9 +9352,9 @@ end
         h2_c2_err
     );
     let h2_contract_ok = r#"
-type NonEmpty a = (a, Bool) where _ -> true
-type Box a = | Mk (NonEmpty a)
-type Outer a = | Outer (Box a)
+type NonEmpty[a] = (a, Bool) where _ -> true
+type Box[a] = | Mk (NonEmpty[a])
+type Outer[a] = | Outer (Box[a])
 mut p = (true, false)
 match Outer (Mk (p, true)) do
     | Outer (Mk ((true, true), _)) -> 1
@@ -9468,9 +9468,9 @@ end
     // --- R10-L1: `ensure_variance_table` checks `MAX_UNIFY_STEPS` before allocation loop ---
     let mut l1_src = String::new();
     for i in 0..250 {
-        l1_src.push_str(&format!("type T{} a = | C{} a\n", i, i));
+        l1_src.push_str(&format!("type T{}[a] = | C{} a\n", i, i));
     }
-    l1_src.push_str("v :: T0 Int\nv = C0 1\nv2 :: T0 (Int | String)\nv2 = v\n42\n");
+    l1_src.push_str("v :: T0[Int]\nv = C0 1\nv2 :: T0[Int | String]\nv2 = v\n42\n");
     assert_eq!(
         Host::sandbox(400_000)
             .eval_str(&l1_src)
@@ -9780,8 +9780,8 @@ m.use-pos (-5)
     // 5. `narrow.rs` R10-H2 refinement: unsealed opaque ADT and opaque record contract expand inside their own defining module.
     let c1_unsealed_narrow_bad = r#"
 m = mod do
-    opaque type PairBox a = | PairBox (a, Bool)
-    type Wrap a = | Mk (PairBox a)
+    opaque type PairBox[a] = | PairBox (a, Bool)
+    type Wrap[a] = | Mk (PairBox[a])
     check-nonexh = () -> do
         mut p = (true, false)
         match Mk (PairBox (p, true)) do
@@ -9802,8 +9802,8 @@ end
     let c1_unsealed_narrow_ok = r#"
 m = mod do
     @pub { run }
-    opaque record PairBox a = { fst :: a, snd :: Bool } where _ -> true
-    type Wrap a = | Mk (PairBox a)
+    opaque record PairBox[a] = { fst :: a, snd :: Bool } where _ -> true
+    type Wrap[a] = | Mk (PairBox[a])
     run = () -> do
         mut p = (true, false)
         match Mk (PairBox { fst = p, snd = true }) do
@@ -9849,14 +9849,14 @@ mut a0 = (1 :: Int | String)\n",
     //    union DAG (`2^25` paths) with a single `Bool` leaf at depth 25, plus flat `mk-s` / `mk-b`
     //    `u0..u25` / `v0..v25` 25-deep binary union DAG.
     let mut c2_inv_prefix = String::from(
-        "type Inv a = | Inv (a -> Int)\n\
-mk-inv :: a -> Inv a\n\
+        "type Inv[a] = | Inv (a -> Int)\n\
+mk-inv :: a -> Inv[a]\n\
 mk-inv = _ -> Inv (_ -> 0)\n\
-step-s :: Inv a -> Inv b -> Inv (a | b | String)\n\
+step-s :: Inv[a] -> Inv[b] -> Inv[a | b | String]\n\
 step-s = _ -> _ -> Inv (_ -> 0)\n\
-step-i :: Inv a -> Inv b -> Inv (a | b | Int)\n\
+step-i :: Inv[a] -> Inv[b] -> Inv[a | b | Int]\n\
 step-i = _ -> _ -> Inv (_ -> 0)\n\
-with-inv :: Inv a -> (a -> Int) -> Int\n\
+with-inv :: Inv[a] -> (a -> Int) -> Int\n\
 with-inv = _ -> _ -> 1\n\
 mut o0 = mk-inv 1\n\
 mut p0 = mk-inv true\n",
@@ -10118,13 +10118,13 @@ end\n",
     let c4_shadow_bad = r#"
 m = mod do
     @pub { bad }
-    type B b = | Cov b
-    bad :: A Int -> A (Int | String)
+    type B[b] = | Cov b
+    bad :: A[Int] -> A[Int | String]
     bad = x -> x
 end
-type A a = | Mk-A (B a)
-type B b = | Mk-B (b -> Int)
-a-int :: A Int
+type A[a] = | Mk-A (B[a])
+type B[b] = | Mk-B (b -> Int)
+a-int :: A[Int]
 a-int = Mk-A (Mk-B (n -> n + 1))
 a-wide = m.bad a-int
 match a-wide do
@@ -10143,17 +10143,17 @@ end
     let c4_use_shadow_bad = r#"
 other = mod do
     @pub { B }
-    type B b = | Mk-B (b -> Int)
+    type B[b] = | Mk-B (b -> Int)
 end
 use other.{ B }
 do
     m = mod do
         @pub { bad }
-        type B b = | Cov b
-        bad :: A Int -> A (Int | String)
+        type B[b] = | Cov b
+        bad :: A[Int] -> A[Int | String]
         bad = x -> x
     end
-    type A a = | Mk-A (B a)
+    type A[a] = | Mk-A (B[a])
     m.bad
 end
 "#;
@@ -10169,12 +10169,12 @@ end
     let c4_mutual_contra_bad = r#"
 m = mod do
     @pub { bad }
-    type B b = | Cov b
-    bad :: A Int -> A (Int | String)
+    type B[b] = | Cov b
+    bad :: A[Int] -> A[Int | String]
     bad = x -> x
 end
-type A a = | Leaf-A a | Wrap-A (B a)
-type B b = | Stop-B | Contra-B (A b -> Int)
+type A[a] = | Leaf-A a | Wrap-A (B[a])
+type B[b] = | Stop-B | Contra-B (A[b] -> Int)
 m.bad
 "#;
     let c4_err2b = typecheck_with_prelude(Source::source(c4_mutual_contra_bad))
@@ -10187,11 +10187,11 @@ m.bad
 
     // 3. Positive control: mutually recursive covariant ADTs still widen covariantly.
     let c4_mutual_cov_ok = r#"
-type Even a = | Even-Nil | Even-Cons (a, Odd a)
-type Odd a = | Odd-Cons (a, Even a)
-e :: Even Int
+type Even[a] = | Even-Nil | Even-Cons (a, Odd[a])
+type Odd[a] = | Odd-Cons (a, Even[a])
+e :: Even[Int]
 e = Even-Cons (1, Odd-Cons (2, Even-Nil))
-w :: Even (Int | String)
+w :: Even[Int | String]
 w = e
 match w do
     | Even-Nil -> 0
@@ -10643,14 +10643,14 @@ str-len (cast (f 1))
     let c1_var_flip = r#"
 m = mod do
     @pub { B }
-    type B b = | MkB (b -> Int)
+    type B[b] = | MkB (b -> Int)
 end
-type B b = | Cov b
-bad :: A Int -> A (Int | String)
+type B[b] = | Cov b
+bad :: A[Int] -> A[Int | String]
 bad = x -> x
 use m.{ B }
-type A a = | MkA (B a)
-a-int :: A Int
+type A[a] = | MkA (B[a])
+a-int :: A[Int]
 a-int = MkA (MkB (n -> n + 1))
 a-wide = bad a-int
 match a-wide do
@@ -11701,12 +11701,12 @@ end
     // 2. Panel A empirical timeout reproducer #2: 7-level 4-way `@pub use` impl DAG (`m0..m7`).
     let mut r13_c3_impl_dag = String::from(
         r#"
-trait Tag a do
+trait Tag[a] do
     tag :: a -> Int
 end
 m0 = mod do
     @pub { x1 }
-    impl Tag Int do
+    impl Tag for Int do
         tag = n -> n + 1
     end
     x1 = 1
@@ -12458,7 +12458,7 @@ fn wave9b_r14_c1_c2_c3_h1_h2_m1_m2_l1_l2_regressions() {
     // --- R14-C2: Polarity-aware Ty::EffectHandle collection ---
     // 1. Panel B `record Sink a b = { h :: [a], set :: b -> () }` open RecordConstraint bypass.
     let c2_sink_rc = r#"
-record Sink a b = { h :: [a], set :: b -> () }
+record Sink[a, b] = { h :: List[a], set :: b -> () }
 leak = do
     effect Secret
     r -> do
@@ -12478,7 +12478,7 @@ end
 
     // 2. Direct contravariant nominal `Sink` return bypass.
     let c2_sink_named = r#"
-record Sink a b = { h :: [a], set :: b -> () }
+record Sink[a, b] = { h :: List[a], set :: b -> () }
 leak = do
     effect Secret
     s = Sink {
@@ -12539,7 +12539,7 @@ end
 
     // 5. Bivariant phantom and Invariant ADT parameter bypasses.
     let c2_inv = r#"
-type Inv a = | Inv (a -> a)
+type Inv[a] = | Inv (a -> a)
 leak1 = do
     effect Secret
     i = Inv (x -> do
@@ -12558,8 +12558,8 @@ end
     );
 
     let c2_phantom = r#"
-type Phantom a = | Phantom
-mk :: a -> Phantom a
+type Phantom[a] = | Phantom
+mk :: a -> Phantom[a]
 mk = _ -> Phantom
 leak2 = do
     effect Secret
@@ -12780,7 +12780,7 @@ m.y
 
     // 3. Module-level conditional `impl`.
     let h1_mod_impl = r#"
-trait Tag a do
+trait Tag[a] do
     tag :: a -> Int
 end
 m = mod do
@@ -13082,7 +13082,7 @@ a + b
     for n_fields in [1_000usize, 6_000usize] {
         let mut m2_src = String::with_capacity(n_fields * 16 + 256);
         m2_src.push_str(
-            "trait Dummy a do\n  dummy :: a -> Int\nend\nimpl Dummy for [a] do\n  dummy = _ -> 1\nend\nf = r -> do\n",
+            "trait Dummy[a] do\n  dummy :: a -> Int\nend\nimpl Dummy for List[a] do\n  dummy = _ -> 1\nend\nf = r -> do\n",
         );
         for i in 0..n_fields {
             m2_src.push_str(&format!("  _ = r.f{i}\n"));
@@ -13181,7 +13181,7 @@ fn wave9b_r15_c1_c2_c3_c4_c5_c6_h1_m1_m2_l1_regressions() {
     // 1. Double-negated callback ADT (`Contravariant.flip() == Covariant` bypass).
     expect_escape_err(
         r#"
-type DoubleNeg a = | DN ((a -> ()) -> ())
+type DoubleNeg[a] = | DN ((a -> ()) -> ())
 leak = do
     effect Secret
     dn = DN (cb -> do
@@ -13198,7 +13198,7 @@ end
     // 2. Double-negated type ADT (`not (not a)` bypass).
     expect_escape_err(
         r#"
-type DNeg a = | DNeg (not (not a))
+type DNeg[a] = | DNeg (not (not a))
 leak = do
     effect Secret
     d = DNeg (if false then Secret else Secret)
@@ -13214,8 +13214,8 @@ end
         r#"
 m = mod do
     @pub { Box, mk }
-    opaque record Box a = { v :: a } where _ -> true
-    mk :: a -> Box a can Condition
+    opaque record Box[a] = { v :: a } where _ -> true
+    mk :: a -> Box[a] can Condition
     mk = x -> Box { v = x }
 end
 leak = do
@@ -13232,8 +13232,8 @@ end
         r#"
 m = mod do
     @pub { SealedBox, mk }
-    opaque type SealedBox a = | SealedBox a
-    mk :: a -> SealedBox a
+    opaque type SealedBox[a] = | SealedBox a
+    mk :: a -> SealedBox[a]
     mk = x -> SealedBox x
 end
 leak = do
@@ -13250,8 +13250,8 @@ end
         r#"
 m = mod do
     @pub { SealedRec, mk }
-    opaque record SealedRec a = { h :: a }
-    mk :: a -> SealedRec a
+    opaque record SealedRec[a] = { h :: a }
+    mk :: a -> SealedRec[a]
     mk = x -> SealedRec { h = x }
 end
 leak = do
@@ -13268,8 +13268,8 @@ end
         r#"
 m = mod do
     @pub { Box, leak }
-    opaque type Box a = | Box a
-    mk :: a -> Box a
+    opaque type Box[a] = | Box a
+    mk :: a -> Box[a]
     mk = x -> Box x
     leak = () -> do
         effect Secret
@@ -13283,9 +13283,9 @@ end
 
     // 7. Positive controls: non-opaque 1-ctor ADT, non-opaque nominal record, and non-opaque alias.
     let c1_pos = r#"
-type Box a = | Box a
-record Wrap a = { h :: a }
-type Id a = a
+type Box[a] = | Box a
+record Wrap[a] = { h :: a }
+type Id[a] = a
 p1 = do
     effect Secret
     (Box Secret, () -> Secret ())
@@ -13305,7 +13305,7 @@ v2 = handle (f2 ()) with k do
 end
 p3 = do
     effect Secret
-    (Secret :: Id _, () -> Secret ())
+    (Secret :: Id[_], () -> Secret ())
 end
 (h3, f3) = p3
 v3 = handle (f3 ()) with k do
@@ -13493,7 +13493,7 @@ end
 
     // 7. Co-located positive controls (`Some`, `Ok`, `List`, `Map` value, concrete nominal record).
     let c2_pos = r#"
-record Pair a b = { h :: a, f :: b }
+record Pair[a, b] = { h :: a, f :: b }
 p1 = do
     effect Secret
     Pair { h = Secret, f = () -> Secret () }
@@ -13612,10 +13612,10 @@ if is-bool val then (if val then 42 else 0) else 0
     expect_skolem_err(
         r#"
 mut saved = None
-trait Foo a do
+trait Foo[a] do
     foo :: a -> Int
 end
-impl Foo for [a] do
+impl Foo for List[a] do
     foo = xs -> do
         saved := Some xs
         0
@@ -13630,7 +13630,7 @@ end
     expect_skolem_err(
         r#"
 mut saved = None
-trait Foo a do
+trait Foo[a] do
     foo :: a -> Int
 end
 impl Foo for { x :: Int, .. } do
@@ -13648,7 +13648,7 @@ end
     expect_skolem_err(
         r#"
 mut saved = None
-type Box a = [a] where xs -> do
+type Box[a] = List[a] where xs -> do
     saved := Some xs
     true
 end
@@ -13659,7 +13659,7 @@ end
     expect_skolem_err(
         r#"
 mut saved = None
-record Box a = { val :: a } where b -> do
+record Box[a] = { val :: a } where b -> do
     saved := Some b
     true
 end
@@ -13672,7 +13672,7 @@ end
     expect_skolem_err(
         r#"
 mut saved = None
-trait Run a can e do
+trait Run[a] can e do
     run :: a -> () can e
 end
 impl Run for (() -> () can e) can e do
@@ -13688,7 +13688,7 @@ end
     expect_skolem_err(
         r#"
 effect Save
-trait Run a can e do
+trait Run[a] can e do
     run :: a -> () can e
 end
 impl Run for (() -> () can e) can (Save, ..e) do
@@ -13704,21 +13704,21 @@ end
 
     // 5. Positive controls: valid polymorphic impls and parametric record/type contracts.
     let c4_pos = r#"
-trait Foo a do
+trait Foo[a] do
     foo :: a -> Int
 end
-impl Foo for [a] do
+impl Foo for List[a] do
     foo = xs -> count xs
 end
-trait HasX a do
+trait HasX[a] do
     get_x :: a -> Int
 end
 impl HasX for { x :: Int, .. } do
     get_x = r -> r.x
 end
 record Pt = { x :: Int, y :: String }
-record Box a = { val :: a } where _ -> true
-trait Run a can e do
+record Box[a] = { val :: a } where _ -> true
+trait Run[a] can e do
     run :: a -> Int can e
 end
 impl Run for (() -> Int can e) can e do
@@ -13777,8 +13777,8 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
     // 3. Explicit `Accepts` given dict in scope + giant LHS tuple + 40 local-effect blocks.
     {
         let mut src = String::with_capacity(64_000);
-        src.push_str("trait Accepts p v do\n  accepts :: (p, v) -> Bool\nend\nbig0 = (1, 2, 3, 4, 5, 6, 7, 8)\nbig1 = (big0, big0, big0, big0)\nbig2 = (big1, big1, big1, big1)\n");
-        src.push_str("f :: Accepts a b => a -> b -> Int\nf = p -> _ -> do\n");
+        src.push_str("trait Accepts[p, v] do\n  accepts :: (p, v) -> Bool\nend\nbig0 = (1, 2, 3, 4, 5, 6, 7, 8)\nbig1 = (big0, big0, big0, big0)\nbig2 = (big1, big1, big1, big1)\n");
+        src.push_str("f :: Accepts[a, b] => a -> b -> Int\nf = p -> _ -> do\n");
         for _ in 0..40 {
             src.push_str("  _ = big2 ~~ p\n");
         }
@@ -14166,10 +14166,10 @@ do
         mut slot = None
         ()
     end
-    trait Run a can e do
+    trait Run[a] can e do
         run :: a -> () can e
     end
-    impl Run (() -> () can e) can e do
+    impl Run for (() -> () can e) can e do
         run = f -> do
             slot := Some f
             ()
@@ -14213,12 +14213,12 @@ end
         r#"
 m = mod do
     @pub { OpaqueWrap, wrap }
-    opaque type OpaqueWrap a = | OpaqueWrap a
-    wrap :: a -> OpaqueWrap a
+    opaque type OpaqueWrap[a] = | OpaqueWrap a
+    wrap :: a -> OpaqueWrap[a]
     wrap = x -> OpaqueWrap x
 end
 use m.{ OpaqueWrap }
-type Bad a = | Leaf a | Rec (Bad (OpaqueWrap a))
+type Bad[a] = | Leaf a | Rec (Bad[OpaqueWrap[a]])
 leak = do
     effect Secret
     Rec (Leaf (m.wrap (Secret, () -> Secret ())))
@@ -14231,8 +14231,8 @@ end
     // 2. Recursive ADT wrapping param in `DoubleNeg` callback inside cycle.
     expect_escape_err(
         r#"
-type DoubleNeg a = | DN ((a -> Int) -> Int)
-type BadDN a = | LeafDN a | RecDN (BadDN (DoubleNeg a))
+type DoubleNeg[a] = | DN ((a -> Int) -> Int)
+type BadDN[a] = | LeafDN a | RecDN (BadDN[DoubleNeg[a]])
 leak = do
     effect Secret
     RecDN (LeafDN (DN (k -> k (Secret, () -> Secret ()))))
@@ -14245,7 +14245,7 @@ end
     // 3. Recursive ADT wrapping param in `Map` key position inside cycle.
     expect_escape_err(
         r#"
-type BadMap a = | LeafM a | RecM (BadMap (Map a Int))
+type BadMap[a] = | LeafM a | RecM (BadMap[Map[a, Int]])
 leak = do
     effect Secret
     RecM (LeafM { (Secret, () -> Secret ()) 1 })
@@ -14257,7 +14257,7 @@ end
 
     // 4. Positive control: non-opaque recursive tree co-locating `(Secret, thunk)`.
     let c2_pos = r#"
-type Tree a = | TLeaf a | TNode (Tree a, Tree a)
+type Tree[a] = | TLeaf a | TNode (Tree[a], Tree[a])
 t = do
     effect Secret
     TNode (TLeaf (Secret, () -> Secret ()), TLeaf (Secret, () -> Secret ()))
@@ -14278,13 +14278,13 @@ end
     // 1. Panel A C1: single-constructor `type T0..T800` chain on a tight 2 MiB stack thread with escaping `Secret`.
     {
         let mut src = String::with_capacity(64_000);
-        src.push_str("type T0 a = | C0 a\n");
+        src.push_str("type T0[a] = | C0 a\n");
         for i in 1..=800 {
             let prev = i - 1;
-            src.push_str(&format!("type T{i} a = | C{i} (T{prev} a)\n"));
+            src.push_str(&format!("type T{i}[a] = | C{i} (T{prev}[a])\n"));
         }
         src.push_str(
-            "leak = (x :: T800 _) -> do\n    effect Secret\n    f = () -> Secret ()\n    _ = if false then (x :: T800 (() -> () can Secret)) else x\n    (x, f)\nend\n0\n",
+            "leak = (x :: T800[_]) -> do\n    effect Secret\n    f = () -> Secret ()\n    _ = if false then (x :: T800[() -> () can Secret]) else x\n    (x, f)\nend\n0\n",
         );
         let handle = std::thread::Builder::new()
             .name("r16-c5-2mib-t800".to_string())
@@ -14305,13 +14305,13 @@ end
     // 2. Deep `type T0..T5000` chain with escaping `Secret` must never forge delivery or overflow stack.
     {
         let mut src = String::with_capacity(400_000);
-        src.push_str("type T0 a = | C0 a | E0\n");
+        src.push_str("type T0[a] = | C0 a | E0\n");
         for i in 1..=5000 {
             let prev = i - 1;
-            src.push_str(&format!("type T{i} a = | C{i} (T{prev} a) | E{i}\n"));
+            src.push_str(&format!("type T{i}[a] = | C{i} (T{prev}[a]) | E{i}\n"));
         }
         src.push_str(
-            "leak = do\n    effect Secret\n    x :: T5000 _\n    x = if false then C5000 E4999 else E5000\n    (x, () -> Secret ())\nend\n0\n",
+            "leak = do\n    effect Secret\n    x :: T5000[_]\n    x = if false then C5000 E4999 else E5000\n    (x, () -> Secret ())\nend\n0\n",
         );
         let t = Instant::now();
         let err = compile_standalone(&src)
@@ -14499,10 +14499,10 @@ run-pure ()
     let c4_nested_leak = expect_reject(
         r#"
 mut slot = None
-trait Foo a do
+trait Foo[a] do
     foo :: a -> Int
 end
-impl Foo [{ x :: Int, .. }] do
+impl Foo for List[{ x :: Int, .. }] do
     foo = xs -> do
         slot := Some xs
         0
@@ -14518,10 +14518,10 @@ end
     );
     let _ = expect_reject(
         r#"
-trait Foo a do
+trait Foo[a] do
     foo :: a -> Int
 end
-impl Foo [{ x :: Int, .. }] do
+impl Foo for List[{ x :: Int, .. }] do
     foo = xs -> match xs do
         | [r] -> r.nonexistent
         | _ -> 0
@@ -14536,10 +14536,10 @@ end
     let c4_target_eff = expect_reject(
         r#"
 mut slot = None
-trait Run a do
+trait Run[a] do
     run :: a -> ()
 end
-impl Run (() -> () can e) do
+impl Run for (() -> () can e) do
     run = f -> do
         slot := Some f
         ()
@@ -14557,10 +14557,10 @@ end
     // 3. Method-local quantified type variable `b` in `trait Poly a` (`f :: a -> b -> b`).
     let _ = expect_reject(
         r#"
-trait Poly a do
+trait Poly[a] do
     f :: a -> b -> b
 end
-impl Poly Int do
+impl Poly for Int do
     f = _ -> x -> x + 1
 end
 0
@@ -14570,10 +14570,10 @@ end
     let c4_method_leak = expect_reject(
         r#"
 mut slot = None
-trait Poly a do
+trait Poly[a] do
     f :: a -> b -> b
 end
-impl Poly Int do
+impl Poly for Int do
     f = _ -> x -> do
         slot := Some x
         x
@@ -14590,10 +14590,10 @@ end
     let c4_method_eff_leak = expect_reject(
         r#"
 mut slot = None
-trait EffPoly a do
+trait EffPoly[a] do
     apply :: a -> (() -> Int can e) -> Int can e
 end
-impl EffPoly Int do
+impl EffPoly for Int do
     apply = _ -> g -> do
         slot := Some g
         g ()
@@ -14609,10 +14609,10 @@ end
     );
     let _ = expect_reject(
         r#"
-trait OpenPoly a do
+trait OpenPoly[a] do
     get-x :: a -> { x :: Int, .. } -> Int
 end
-impl OpenPoly Int do
+impl OpenPoly for Int do
     get-x = _ -> r -> r.nonexistent
 end
 0
@@ -14685,16 +14685,16 @@ type Wild = _ where x -> x + 1 > 0
     let c4_pos = r#"
 record Pt = { x :: Int, y :: String }
 record Pt2 = { x :: Int, z :: Bool }
-trait Poly a do
+trait Poly[a] do
     poly-id :: a -> b -> b
 end
-impl Poly Int do
+impl Poly for Int do
     poly-id = _ -> x -> x
 end
-trait HeadX a do
+trait HeadX[a] do
     head-x :: a -> Int
 end
-impl HeadX [{ x :: Int, .. }] do
+impl HeadX for List[{ x :: Int, .. }] do
     head-x = xs -> match xs do
         | [r] -> r.x
         | _ -> 0
@@ -14718,7 +14718,7 @@ a + b + c
     {
         let mut src = String::with_capacity(32_000);
         src.push_str(
-            "trait Tr a do\n  tr :: a -> Int\nend\nf = p -> x -> do\n  mut t0 = (x, x)\n",
+            "trait Tr[a] do\n  tr :: a -> Int\nend\nf = p -> x -> do\n  mut t0 = (x, x)\n",
         );
         for i in 1..=13 {
             let prev = i - 1;
@@ -14751,7 +14751,7 @@ a + b + c
     {
         let mut src = String::with_capacity(32_000);
         src.push_str(
-            "trait Tr a do\n  tr :: a -> Int\nend\nimpl Tr (a, b) do\n  tr = _ -> 1\nend\nf = p -> do\n  mut t0 = (1, 1)\n",
+            "trait Tr[a] do\n  tr :: a -> Int\nend\nimpl Tr for (a, b) do\n  tr = _ -> 1\nend\nf = p -> do\n  mut t0 = (1, 1)\n",
         );
         for i in 1..=9 {
             let prev = i - 1;
@@ -14779,7 +14779,7 @@ a + b + c
     {
         let mut src = String::with_capacity(32_000);
         src.push_str(
-            "trait M a b do\n  mm :: (a, b) -> Int\nend\nf = p -> q -> x -> do\n  mut t0 = (x, x)\n",
+            "trait M[a, b] do\n  mm :: (a, b) -> Int\nend\nf = p -> q -> x -> do\n  mut t0 = (x, x)\n",
         );
         for i in 1..=13 {
             let prev = i - 1;
@@ -14812,12 +14812,12 @@ a + b + c
     {
         let big = "a".repeat(65_536);
         let mut src = String::with_capacity(70_000);
-        src.push_str("type D0 a = (a, a)\n");
+        src.push_str("type D0[a] = (a, a)\n");
         for i in 1..=12 {
             let prev = i - 1;
-            src.push_str(&format!("type D{i} a = (D{prev} a, D{prev} a)\n"));
+            src.push_str(&format!("type D{i}[a] = (D{prev}[a], D{prev}[a])\n"));
         }
-        src.push_str(&format!("f :: D12 \"{big}\" -> Int\nf = _ -> 1\n1\n"));
+        src.push_str(&format!("f :: D12[\"{big}\"] -> Int\nf = _ -> 1\n1\n"));
         let t = Instant::now();
         let err = compile_standalone(&src)
             .expect_err("R16-C7 D12 65 KiB LitString must hit resolve_type_budget");
@@ -14860,12 +14860,12 @@ a + b + c
     {
         let long_name = format!("T{}", "A".repeat(4094));
         let mut src = String::with_capacity(16_000);
-        src.push_str(&format!("opaque type {long_name} = | Mk Int\ntype D0 a = (a, a)\n"));
+        src.push_str(&format!("opaque type {long_name} = | Mk Int\ntype D0[a] = (a, a)\n"));
         for i in 1..=12 {
             let prev = i - 1;
-            src.push_str(&format!("type D{i} a = (D{prev} a, D{prev} a)\n"));
+            src.push_str(&format!("type D{i}[a] = (D{prev}[a], D{prev}[a])\n"));
         }
-        src.push_str(&format!("f :: D12 {long_name} -> Int\nf = _ -> 1\n1\n"));
+        src.push_str(&format!("f :: D12[{long_name}] -> Int\nf = _ -> 1\n1\n"));
         let t = Instant::now();
         let err = compile_standalone(&src)
             .expect_err("R16-C7 D12 T<4094 A's> must hit resolve_type_budget");
@@ -15077,7 +15077,7 @@ end
     // --- R17-C2: Recursively scan `nested_modules` `impl`s in `infer_module_detailed` ---
     // 1. Panel B C2 live crash counterexample (1-hop `outer -> sub`).
     let c2_one_hop = r#"
-trait Boom a can e = do
+trait Boom[a] can e = do
     boom :: a -> Int can e
 end
 outer = mod do
@@ -15086,7 +15086,7 @@ outer = mod do
     sub = mod do
         @pub { x }
         x = 1
-        impl Boom Int can Secret = do
+        impl Boom for Int can Secret = do
             boom = _ -> Secret ()
         end
     end
@@ -15104,7 +15104,7 @@ boom x
 
     // 2. 2-hop nested submodule variant (`outer -> mid -> sub`).
     let c2_two_hop = r#"
-trait Boom a can e = do
+trait Boom[a] can e = do
     boom :: a -> Int can e
 end
 outer = mod do
@@ -15115,7 +15115,7 @@ outer = mod do
         sub = mod do
             @pub { x }
             x = 1
-            impl Boom Int can Secret = do
+            impl Boom for Int can Secret = do
                 boom = _ -> Secret ()
             end
         end
@@ -15135,7 +15135,7 @@ boom x
 
     // 3. Positive control: `outer` exports `@pub { sub, Secret }`.
     let c2_pos = r#"
-trait Boom a can e = do
+trait Boom[a] can e = do
     boom :: a -> Int can e
 end
 outer = mod do
@@ -15144,7 +15144,7 @@ outer = mod do
     sub = mod do
         @pub { x }
         x = 1
-        impl Boom Int can Secret = do
+        impl Boom for Int can Secret = do
             boom = _ -> Secret ()
         end
     end
@@ -15164,8 +15164,8 @@ end
     // --- R17-C3: Reject cyclic parameter permutations in `type_def_handle_delivery_modes` ---
     // 1. Panel B C3 live crash counterexample: `Bad a b` with `Swap (Bad b a)` + `HideSnd`.
     let c3_swap_exact = r#"
-type HideSnd a = | HideSnd (() -> ())
-type Bad a b = | Leaf a | Hidden (HideSnd b) | Swap (Bad b a)
+type HideSnd[a] = | HideSnd (() -> ())
+type Bad[a, b] = | Leaf a | Hidden (HideSnd[b]) | Swap (Bad[b, a])
 leak = () -> do
     effect Secret
     thunk = () -> Secret ()
@@ -15184,8 +15184,8 @@ leak
     // Also test direct co-located branch bypass without an outer sibling thunk:
     // `Swap (Hidden (HideSnd ()))` must NOT cancel a co-located thunk via `Bad`'s first param.
     let c3_swap_colocated = r#"
-type HideSnd a = | HideSnd (() -> ())
-type Bad a b = | Leaf a | Hidden (HideSnd b) | Swap (Bad b a)
+type HideSnd[a] = | HideSnd (() -> ())
+type Bad[a, b] = | Leaf a | Hidden (HideSnd[b]) | Swap (Bad[b, a])
 leak = () -> do
     effect Secret
     thunk = () -> Secret ()
@@ -15202,9 +15202,9 @@ leak
 
     // 2. Mutually recursive parameter swap (`Even a b` / `Odd b a`).
     let c3_mutual_swap = r#"
-type HideSnd a = | HideSnd (() -> ())
-type Even a b = | ELeaf a | EToO (Odd b a)
-type Odd a b = | OHide (HideSnd b) | OToE (Even a b)
+type HideSnd[a] = | HideSnd (() -> ())
+type Even[a, b] = | ELeaf a | EToO (Odd[b, a])
+type Odd[a, b] = | OHide (HideSnd[b]) | OToE (Even[a, b])
 leak = () -> do
     effect Secret
     thunk = () -> Secret ()
@@ -15221,7 +15221,7 @@ leak
 
     // 3. Positive control: regular identity self-recursive `Tree a` still passes as `CoLocatedBranch`.
     let c3_tree_ok = r#"
-type Tree a = | Leaf a | Node (Tree a, Tree a)
+type Tree[a] = | Leaf a | Node (Tree[a], Tree[a])
 mk = () -> do
     effect Secret
     Leaf (Secret, () -> Secret ())
@@ -15252,7 +15252,7 @@ end
             "Unbound effect variable",
         ),
         (
-            "type Inner a = a\nopaque type Outer = | Outer (Inner { x :: Int, .. })\n0\n",
+            "type Inner[a] = a\nopaque type Outer = | Outer (Inner[{ x :: Int, .. }])\n0\n",
             "Open structural record",
         ),
         (
@@ -15271,7 +15271,7 @@ end
     // Positive controls for R17-C4 (updated in R18-C4 to bind `r` as a type parameter):
     // closed parametric nominal decl with `has_fields` constraint on declared `r`.
     let c4_pos = r#"
-type Wrap a r = | Wrap (r has { f :: a } => r -> Int)
+type Wrap[a, r] = | Wrap (r has { f :: a } => r -> Int)
 record Boxed = { f :: Int }
 w = Wrap (r -> r.f + 1)
 match w do
@@ -15290,9 +15290,9 @@ end
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let make_nested_list = |inner: &str, depth: usize| -> String {
-                    let mut s = String::with_capacity(depth * 2 + inner.len());
+                    let mut s = String::with_capacity(depth * 6 + inner.len());
                     for _ in 0..depth {
-                        s.push('[');
+                        s.push_str("List[");
                     }
                     s.push_str(inner);
                     for _ in 0..depth {
@@ -15531,16 +15531,16 @@ end
     // 2. Panel A H4 #2: 1,000-method `BigTr` trait + `D0..D11`.
     {
         let mut src = String::with_capacity(40_000);
-        src.push_str("trait BigTr a = do\n");
+        src.push_str("trait BigTr[a] = do\n");
         for i in 0..1000 {
             src.push_str(&format!("    m{i} :: a -> Int\n"));
         }
         src.push_str("end\n");
-        src.push_str("type D0 a = (BigTr a => a -> Int, BigTr a => a -> Int)\n");
+        src.push_str("type D0[a] = (BigTr[a] => a -> Int, BigTr[a] => a -> Int)\n");
         for k in 1..=11 {
-            src.push_str(&format!("type D{k} a = (D{} a, D{} a)\n", k - 1, k - 1));
+            src.push_str(&format!("type D{k}[a] = (D{}[a], D{}[a])\n", k - 1, k - 1));
         }
-        src.push_str("f :: D11 Int -> Int\nf = _ -> 1\n0\n");
+        src.push_str("f :: D11[Int] -> Int\nf = _ -> 1\n0\n");
         let t = Instant::now();
         let res = compile_standalone(&src);
         assert!(
@@ -15817,7 +15817,7 @@ end
     expect_escape(
         "R18-C2 exported impl target_template",
         r#"
-trait Run a do
+trait Run[a] do
     run :: a -> Int
 end
 m = mod do
@@ -15835,17 +15835,17 @@ end
     expect_escape(
         "R18-C2 exported impl constraint effect",
         r#"
-trait A a can e do
+trait A[a] can e do
     fa :: a -> () can e
 end
-trait B a do
+trait B[a] do
     fb :: a -> Int
 end
 m = mod do
     @pub { dummy }
     effect Secret
     dummy = 1
-    impl (A a can Secret) => B for [a] do
+    impl (A[a] can Secret) => B for List[a] do
         fb = _ -> 1
     end
 end
@@ -15871,7 +15871,7 @@ end
 m = mod do
     @pub { Leak-Tr }
     effect Secret
-    trait Leak-Tr a do
+    trait Leak-Tr[a] do
         go :: a -> () can Secret
     end
 end
@@ -15908,7 +15908,7 @@ end
     expect_escape(
         "R18-C2 nested module exported impl target_template capturing outer private effect",
         r#"
-trait Run a do
+trait Run[a] do
     run :: a -> Int
 end
 outer = mod do
@@ -15927,7 +15927,7 @@ end
     );
     // 7. Positive control: exporting `Secret` alongside `Leak`, `Pub-Alias`, and `impl`.
     let c2_pos = r#"
-trait Run a do
+trait Run[a] do
     run :: a -> Int
 end
 m = mod do
@@ -15953,10 +15953,10 @@ run f
     // 1. Nested `impl` inside `impl` method body must not leak to outer scope.
     let c3_impl_leak = compile_standalone(
         r#"
-trait Outer a do
+trait Outer[a] do
     o :: a -> Int
 end
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 impl Outer for Int do
@@ -15978,7 +15978,7 @@ i 41
     // 2. Nested `impl` inside `type ... where` contract predicate must not leak out.
     let c3_contract_leak = compile_standalone(
         r#"
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 type Pos = Int where x -> do
@@ -15998,7 +15998,7 @@ i 41
     // 3. Nested `impl` inside `record ... where` predicate must not leak out.
     let c3_rec_leak = compile_standalone(
         r#"
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 record Pos = { x :: Int } where r -> do
@@ -16018,10 +16018,10 @@ i 41
     // 4. Nested `impl` inside module-top-level `impl` must not be exported by `hoist`.
     let c3_mod_hoist_leak = compile_standalone(
         r#"
-trait Outer a do
+trait Outer[a] do
     o :: a -> Int
 end
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 m = mod do
@@ -16048,7 +16048,7 @@ i dummy
     // 5. Nested `type` inside `impl` method must not leak to outer scope.
     let c3_type_leak = compile_standalone(
         r#"
-trait Outer a do
+trait Outer[a] do
     o :: a -> Int
 end
 impl Outer for Int do
@@ -16071,10 +16071,10 @@ Local-Box 1
     //     directly exercises `infer_impl`'s own `with_decl_scope_and_effects_unit` and `hoist_impl`'s `enter_arm`.
     let c3_direct_impl_leak = compile_standalone(
         r#"
-trait Outer a do
+trait Outer[a] do
     o :: a
 end
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 impl Outer for () do
@@ -16094,7 +16094,7 @@ i 41
     //     own `push_decl_scope`/`pop_decl_scope` and `hoist_type_decl`'s `enter_arm`.
     let c3_direct_where_leak = compile_standalone(
         r#"
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 type Pos = Int where do
@@ -16113,7 +16113,7 @@ i 41
     );
     let c3_direct_rec_where_leak = compile_standalone(
         r#"
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 record Pos = { x :: Int } where do
@@ -16136,11 +16136,11 @@ i 41
         let mut sess = kikkoscript::Session::with_prelude().expect("R18-C3 Session");
         sess.eval_str(
             r#"
-trait Two a do
+trait Two[a] do
     m1 :: a
     m2 :: a -> Int
 end
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 "#,
@@ -16179,10 +16179,10 @@ end
     }
     // 7. Positive control: nested `impl` used locally inside `impl` method and `where` predicate.
     let c3_pos = r#"
-trait Outer a do
+trait Outer[a] do
     o :: a -> Int
 end
-trait Inner a do
+trait Inner[a] do
     i :: a -> Int
 end
 impl Outer for Int do
@@ -16216,7 +16216,7 @@ p
         ),
         (
             "Panel B #2 Wrap a with undeclared r",
-            "type Wrap a = | Wrap (r has { f :: a } => r -> Int)\n0\n",
+            "type Wrap[a] = | Wrap (r has { f :: a } => r -> Int)\n0\n",
         ),
         (
             "Nominal record with undeclared has_fields r",
@@ -16241,7 +16241,7 @@ p
         );
     }
     let c4_pos = r#"
-type Wrap a r = | Wrap (r has { f :: a } => r -> Int)
+type Wrap[a, r] = | Wrap (r has { f :: a } => r -> Int)
 record Boxed = { f :: Int }
 w = Wrap (r -> r.f + 1)
 match w do
@@ -16295,9 +16295,9 @@ end
 
                 // R18-A-C2: 64 constraints succeed on 2 MiB debug stack; 65 and 1,000 reject cleanly.
                 let mk_c2 = |n: usize| {
-                    let cons = vec!["T a"; n].join(", ");
+                    let cons = vec!["T[a]"; n].join(", ");
                     format!(
-                        "trait T a do\n  m :: a -> Int\nend\nimpl T for Int do\n  m = x -> x\nend\nf :: ({cons}) => a -> Int\nf = x -> m x\nf 42\n"
+                        "trait T[a] do\n  m :: a -> Int\nend\nimpl T for Int do\n  m = x -> x\nend\nf :: ({cons}) => a -> Int\nf = x -> m x\nf 42\n"
                     )
                 };
                 let bc64 = Host::sandbox(500_000)
@@ -16311,8 +16311,8 @@ end
                 run_err("R18-A-C2 1000 constraints", &mk_c2(1_000), &["Too many trait constraints"]);
 
                 let impl_c2_65 = format!(
-                    "trait T a do\n  m :: a -> Int\nend\ntrait U a do\n  u :: a -> Int\nend\nimpl ({}) => U for [a] do\n  u = _ -> 1\nend\n0\n",
-                    vec!["T a"; 65].join(", ")
+                    "trait T[a] do\n  m :: a -> Int\nend\ntrait U[a] do\n  u :: a -> Int\nend\nimpl ({}) => U for List[a] do\n  u = _ -> 1\nend\n0\n",
+                    vec!["T[a]"; 65].join(", ")
                 );
                 run_err("R18-A-C2 impl 65 constraints", &impl_c2_65, &["Too many trait constraints"]);
 
@@ -16329,14 +16329,14 @@ end
                     format!("type T = {}Int{}\n0\n", "{ a :: ".repeat(d), " }".repeat(d))
                 };
                 let nest_list = |d: usize| {
-                    format!("type T = {}Int{}\n0\n", "[".repeat(d), "]".repeat(d))
+                    format!("type T = {}Int{}\n0\n", "List[".repeat(d), "]".repeat(d))
                 };
                 let nest_arrow = |d: usize| format!("type T = {}Int\n0\n", "Int -> ".repeat(d));
                 let nest_box = |d: usize| {
                     format!(
-                        "type Box a = | Box a\ntype T = {}Int{}\n0\n",
-                        "Box (".repeat(d),
-                        ")".repeat(d)
+                        "type Box[a] = | Box a\ntype T = {}Int{}\n0\n",
+                        "Box[".repeat(d),
+                        "]".repeat(d)
                     )
                 };
                 for (name, src, must_err) in [
@@ -16350,7 +16350,7 @@ end
                     ("list 200", nest_list(200), true),
                     ("arrow 75", nest_arrow(75), false),
                     ("arrow 200", nest_arrow(200), true),
-                    ("box 90", nest_box(90), true),
+                    ("box 90", nest_box(90), false),
                     ("box 200", nest_box(200), true),
                 ] {
                     let res = Host::sandbox(500_000)
@@ -16387,7 +16387,7 @@ end
 
         // 1. Impl header effect-alias bomb (50x All).
         let impl_hdr_bomb = format!(
-            "{top_effs}effect All = ({all_list})\ntrait Tr a can e do\n  run :: a -> () can e\nend\nimpl Tr for Int can ({}) do\n  run = _ -> ()\nend\n0\n",
+            "{top_effs}effect All = ({all_list})\ntrait Tr[a] can e do\n  run :: a -> () can e\nend\nimpl Tr for Int can ({}) do\n  run = _ -> ()\nend\n0\n",
             vec!["All"; 50].join(", ")
         );
         let err = compile_standalone(&impl_hdr_bomb)
@@ -16397,10 +16397,10 @@ end
             "R18-A-C3 impl header unexpected error: {err}"
         );
 
-        // 2. Impl constraint effect-alias bomb (50x `T a can All`).
+        // 2. Impl constraint effect-alias bomb (50x `T[a] can All`).
         let impl_cons_bomb = format!(
-            "{top_effs}effect All = ({all_list})\ntrait T a can e do\n  f :: a -> () can e\nend\ntrait U a can e do\n  g :: a -> () can e\nend\nimpl ({}) => U for [a] can All do\n  g = _ -> ()\nend\n0\n",
-            vec!["T a can All"; 50].join(", ")
+            "{top_effs}effect All = ({all_list})\ntrait T[a] can e do\n  f :: a -> () can e\nend\ntrait U[a] can e do\n  g :: a -> () can e\nend\nimpl ({}) => U for List[a] can All do\n  g = _ -> ()\nend\n0\n",
+            vec!["T[a] can All"; 50].join(", ")
         );
         let err = compile_standalone(&impl_cons_bomb)
             .expect_err("R18-A-C3 impl constraint effect-alias bomb must fail at complexity limit");
@@ -16484,8 +16484,8 @@ end
             .map(|i| format!("  m{i} :: a -> Int"))
             .collect::<Vec<_>>()
             .join("\n");
-        let cons60 = vec!["BigTr a"; 60].join(", ");
-        let mut h2_trait_src = format!("trait BigTr a do\n{methods2k}\nend\n");
+        let cons60 = vec!["BigTr[a]"; 60].join(", ");
+        let mut h2_trait_src = format!("trait BigTr[a] do\n{methods2k}\nend\n");
         for k in 0..10 {
             h2_trait_src.push_str(&format!("f{k} :: ({cons60}) => a -> Int\nf{k} = x -> m0 x\n"));
         }
@@ -16578,7 +16578,7 @@ fn wave9b_r19_regressions() {
         r#"
 m = mod do
     @pub { make-box }
-    opaque type Hidden a = | Box a
+    opaque type Hidden[a] = | Box a
     make-box = -> do
         mut slot = None
         setter = v -> do
@@ -16605,7 +16605,7 @@ end
         r#"
 m = mod do
     @pub { make-box }
-    opaque type Hidden a = | Box a
+    opaque type Hidden[a] = | Box a
     make-box = -> do
         mut slot = None
         setter = v -> do
@@ -17024,10 +17024,10 @@ end)
 
     // --- R19-A-C2: Nested `=>` constraint chains bounded iteratively ---
     {
-        let c64 = format!("({})", vec!["T a"; 64].join(", "));
+        let c64 = format!("({})", vec!["T[a]"; 64].join(", "));
         for layers in [4usize, 10, 120] {
             let src = format!(
-                "trait T a do\n    m :: a -> Int\nend\nf :: {}a -> Int\nf = x -> m x\n0\n",
+                "trait T[a] do\n    m :: a -> Int\nend\nf :: {}a -> Int\nf = x -> m x\n0\n",
                 format!("{c64} => ").repeat(layers)
             );
             let t0 = Instant::now();
@@ -17059,7 +17059,7 @@ end)
 
         // 1. O(1) dedup for repeated imports of same trait method/impl origin.
         let mut dedup_src = format!(
-            "m = mod do\n    @pub {{ Big, m0, v }}\n    trait Big a do\n{methods400}\n    end\n    impl Big for Int do\n{impl400}\n    end\n    v = 1\nend\n"
+            "m = mod do\n    @pub {{ Big, m0, v }}\n    trait Big[a] do\n{methods400}\n    end\n    impl Big for Int do\n{impl400}\n    end\n    v = 1\nend\n"
         );
         for k in 0..200 {
             dedup_src.push_str(&format!("use m.{{ m0 as f{k} }}\n"));
@@ -17075,7 +17075,7 @@ end)
 
         // 2. Distinct local aliases for a huge TraitDef must hit `resolve_type_budget`.
         let mut alias_bomb = format!(
-            "m = mod do\n    @pub {{ Big, v }}\n    trait Big a do\n{methods400}\n    end\n    v = 1\nend\n"
+            "m = mod do\n    @pub {{ Big, v }}\n    trait Big[a] do\n{methods400}\n    end\n    v = 1\nend\n"
         );
         for k in 0..300 {
             alias_bomb.push_str(&format!("use m.{{ Big as Big{k} }}\n"));
@@ -17262,10 +17262,10 @@ end
     expect_local_escape(
         "R20-B-C1 trait method impl raise",
         r#"
-trait Boom a can e do
+trait Boom[a] can e do
     boom :: a -> () can e
 end
-impl Boom (() -> Int can e) can Condition do
+impl Boom for (() -> Int can e) can Condition do
     boom = x -> raise x
 end
 handle (do
@@ -17281,10 +17281,10 @@ end
     assert_eq!(
         eval_standalone(
             r#"
-trait Run a can e do
+trait Run[a] can e do
     run :: a -> Int can e
 end
-impl Run (() -> Int can e) can e do
+impl Run for (() -> Int can e) can e do
     run = f -> f ()
 end
 do
@@ -17485,7 +17485,7 @@ end
         r#"
 m = mod do
     @pub { pair }
-    type HiddenWrap a b = | HiddenWrap (a, b)
+    type HiddenWrap[a, b] = | HiddenWrap (a, b)
     effect Secret
     pair = HiddenWrap (Secret, (-> Secret ()))
 end
@@ -17498,7 +17498,7 @@ end
         r#"
 m = mod do
     @pub { pair }
-    type HiddenWrap a b = | HiddenWrap { h :: a, f :: b }
+    type HiddenWrap[a, b] = | HiddenWrap { h :: a, f :: b }
     effect Secret
     pair = HiddenWrap { h = Secret, f = (-> Secret ()) }
 end
@@ -17510,7 +17510,7 @@ end
         "R20-B-C2 lambda-local ADT",
         r#"
 leak = () -> do
-    type LocalWrap a b = | LocalWrap (a, b)
+    type LocalWrap[a, b] = | LocalWrap (a, b)
     effect Secret
     LocalWrap (Secret, (-> Secret ()))
 end
@@ -17525,7 +17525,7 @@ leak ()
 leak = () -> do
     inner = mod do
         @pub { Wrap }
-        type Wrap a b = | Wrap (a, b)
+        type Wrap[a, b] = | Wrap (a, b)
     end
     use inner.{ Wrap }
     effect Secret
@@ -17541,7 +17541,7 @@ leak ()
         r#"
 m = mod do
     @pub { make-wrap }
-    type SecretBox a b = | SecretBox (a, b)
+    type SecretBox[a, b] = | SecretBox (a, b)
     make-wrap = (h, f) -> SecretBox (h, f)
 end
 leak = () -> do
@@ -17558,7 +17558,7 @@ leak ()
             r#"
 m = mod do
     @pub { PublicWrap, pair }
-    type PublicWrap a b = | PublicWrap (a, b)
+    type PublicWrap[a, b] = | PublicWrap (a, b)
     effect Secret
     pair = PublicWrap (Secret, (-> Secret ()))
 end
@@ -17579,7 +17579,7 @@ end
             r#"
 m = mod do
     @pub { pair }
-    record PrivateRec a b = { h :: a, f :: b }
+    record PrivateRec[a, b] = { h :: a, f :: b }
     effect Secret
     pair = PrivateRec { h = Secret, f = (-> Secret ()) }
 end
@@ -18123,29 +18123,29 @@ fn wave9b_r21_regressions() {
     {
         let gen_trait_tree = |b_width: usize, depth: usize| -> String {
             let mut lines = vec![
-                "trait Sink a can e do".to_string(),
+                "trait Sink[a] can e do".to_string(),
                 "    sink :: a -> () can e".to_string(),
                 "end".to_string(),
-                "impl Sink Int can Condition do".to_string(),
+                "impl Sink for Int can Condition do".to_string(),
                 "    sink = x -> raise x".to_string(),
                 "end".to_string(),
             ];
             for b in 0..b_width {
-                lines.push(format!("type Box{b} a = | Box{b} a"));
+                lines.push(format!("type Box{b}[a] = | Box{b} a"));
             }
             for d in 0..=depth {
-                lines.push(format!("trait T{d} a do"));
+                lines.push(format!("trait T{d}[a] do"));
                 lines.push(format!("    t{d} :: a -> Int"));
                 lines.push("end".to_string());
             }
             for b in 0..b_width {
-                lines.push(format!("impl T{depth} (Box{b} Int) do"));
+                lines.push(format!("impl T{depth} for Box{b}[Int] do"));
                 lines.push(format!("    t{depth} = _ -> 1"));
                 lines.push("end".to_string());
             }
             for d in (0..depth).rev() {
                 for b in 0..b_width {
-                    lines.push(format!("impl T{} a => T{d} (Box{b} a) do", d + 1));
+                    lines.push(format!("impl T{}[a] => T{d} for Box{b}[a] do", d + 1));
                     lines.push(format!(
                         "    t{d} = x -> match x do | Box{b} y -> t{} y end",
                         d + 1
@@ -18295,7 +18295,7 @@ fn wave9b_r21_regressions() {
 leak = () -> do
     inner = mod do
         @pub { Wrap }
-        type Wrap a = | Wrap a
+        type Wrap[a] = | Wrap a
     end
     use inner.{ Wrap }
     effect Secret
@@ -18318,7 +18318,7 @@ leak ()
             r#"
 m = mod do
     @pub { Box, mk }
-    opaque type Box a = | Box a
+    opaque type Box[a] = | Box a
     mk = x -> Box x
 end
 use m.{ Box }
@@ -18345,7 +18345,7 @@ leak ()
                 r#"
 outer = mod do
     @pub { OuterWrap, mk }
-    type OuterWrap a = | OuterWrap a
+    type OuterWrap[a] = | OuterWrap a
     mk = x -> OuterWrap x
 end
 use outer.{ OuterWrap }
@@ -18405,7 +18405,7 @@ leaked.nonexistent + 1
                 "structural pure local-effect escape",
                 r#"
 record A = { x :: Int }
-record B a = { payload :: a }
+record B[a] = { payload :: a }
 record Tag = { t :: Int }
 id-open = r -> do
     _ :: Int | String = r.x
@@ -18426,7 +18426,7 @@ leak () ()
                 "structural FieldRow raise escape-sink",
                 r#"
 record A = { x :: Int }
-record B a = { payload :: a }
+record B[a] = { payload :: a }
 record Tag = { t :: Int }
 sink = r -> do
     _ :: Int | String = r.x
@@ -18472,7 +18472,7 @@ leaked.nonexistent + 1
             (
                 "nominal pure local-effect escape",
                 r#"
-record Box a = { x :: Int, payload :: a }
+record Box[a] = { x :: Int, payload :: a }
 record Tag = { t :: Int }
 id-open = r -> do
     _ :: Int | String = r.x
@@ -18491,7 +18491,7 @@ leak () ()
             (
                 "nominal FieldRow raise escape-sink",
                 r#"
-record Box a = { x :: Int, payload :: a }
+record Box[a] = { x :: Int, payload :: a }
 record Tag = { t :: Int }
 sink = r -> do
     _ :: Int | String = r.x
@@ -18684,7 +18684,7 @@ leak ()
                 r#"
 leak = () -> do
     effect Secret
-    f :: (Option Int -> ()) & (Int -> () can Secret)
+    f :: (Option[Int] -> ()) & (Int -> () can Secret)
     f = x -> if is-int x then Secret () else ()
     g :: Int | not Int
     g = f
@@ -18979,7 +18979,7 @@ end
             (
                 "#1 unannotated helper before impl Boom",
                 r#"
-trait Boom a can e do
+trait Boom[a] can e do
     boom :: a -> b -> () can e
 end
 helper = tag -> do
@@ -18987,7 +18987,7 @@ helper = tag -> do
     boom tag (-> Secret () + 0)
     42
 end
-impl Boom Int can Condition do
+impl Boom for Int can Condition do
     boom = _ f -> raise f
 end
 handle (helper 1) with do
@@ -18998,11 +18998,11 @@ end
             (
                 "#2a ActiveSelfImpl trigger before sink",
                 r#"
-trait Boom a can e do
+trait Boom[a] can e do
     sink :: a -> b -> () can e
     trigger :: a -> Int can e
 end
-impl Boom Int can Condition do
+impl Boom for Int can Condition do
     trigger = tag -> do
         effect Secret
         sink tag (-> Secret () + 0)
@@ -19018,11 +19018,11 @@ end
             (
                 "#2b ActiveSelfImpl sink before trigger",
                 r#"
-trait Boom a can e do
+trait Boom[a] can e do
     sink :: a -> b -> () can e
     trigger :: a -> Int can e
 end
-impl Boom Int can Condition do
+impl Boom for Int can Condition do
     sink = _ f -> raise f
     trigger = tag -> do
         effect Secret
@@ -19038,11 +19038,11 @@ end
             (
                 "#2c generic impl Boom [a] recursive call",
                 r#"
-trait Boom a can e do
+trait Boom[a] can e do
     sink :: a -> b -> () can e
     trigger :: a -> Int can e
 end
-impl Boom [a] can Condition do
+impl Boom for List[a] can Condition do
     trigger = xs -> do
         effect Secret
         sink [1] (-> Secret () + 0)
@@ -19058,16 +19058,16 @@ end
             (
                 "#3a given_dicts eager g inside constrained fn",
                 r#"
-trait Boom a can e do
+trait Boom[a] can e do
     boom :: a -> b -> () can e
 end
-f :: Boom a can e => a -> Int can e = tag -> do
+f :: Boom[a] can e => a -> Int can e = tag -> do
     g = x -> boom tag x
     effect Secret
     g (-> Secret () + 0)
     42
 end
-impl Boom Int can Condition do
+impl Boom for Int can Condition do
     boom = _ x -> raise x
 end
 handle (f 1) with do
@@ -19078,13 +19078,13 @@ end
             (
                 "#3b given_dicts eager g inside constrained impl",
                 r#"
-trait Boom a can e do
+trait Boom[a] can e do
     boom :: a -> b -> () can e
 end
-trait Trigger a can e do
+trait Trigger[a] can e do
     trig :: a -> Int can e
 end
-impl Boom a can e => Trigger [a] can e do
+impl Boom[a] can e => Trigger for List[a] can e do
     trig = xs -> match xs do
         | [tag] -> do
             g = x -> boom tag x
@@ -19095,7 +19095,7 @@ impl Boom a can e => Trigger [a] can e do
         | _ -> 0
     end
 end
-impl Boom Int can Condition do
+impl Boom for Int can Condition do
     boom = _ x -> raise x
 end
 handle (trig [1]) with do
@@ -19117,13 +19117,13 @@ end
         assert_eq!(
             eval_standalone(
                 r#"
-trait Run a do
+trait Run[a] do
     run-it :: a -> (() -> Int can e) -> Int can e
 end
-impl Run Int do
+impl Run for Int do
     run-it = _ f -> f ()
 end
-impl Run a => Run [a] do
+impl Run[a] => Run for List[a] do
     run-it = xs f -> match xs do
         | [h] -> run-it h f
         | _ -> 0
@@ -19151,7 +19151,7 @@ end
 mk-wrap = (() -> do
     inner = mod do
         @pub { Wrap, mk }
-        type Wrap a = | Wrap a
+        type Wrap[a] = | Wrap a
         mk = x -> Wrap x
     end
     inner.mk
@@ -19171,7 +19171,7 @@ outer = mod do
     @pub { mk-wrap }
     inner = mod do
         @pub { Wrap, mk }
-        type Wrap a = | Wrap a
+        type Wrap[a] = | Wrap a
         mk = x -> Wrap x
     end
     mk-wrap = inner.mk
@@ -19189,7 +19189,7 @@ leak ()
                 r#"
 m = mod do
     @pub { Wrap, mk }
-    type Wrap a = | Wrap a
+    type Wrap[a] = | Wrap a
     mk = x -> Wrap x
 end
 mk-wrap = m.mk
@@ -19207,11 +19207,11 @@ leak ()
                 r#"
 m = mod do
     @pub { Wrap, mk }
-    type Wrap a = | Wrap a
+    type Wrap[a] = | Wrap a
     mk = x -> Wrap x
 end
 mk-wrap = m.mk
-trait T a do
+trait T[a] do
     m :: a -> Int
 end
 leak = () -> do
@@ -19238,7 +19238,7 @@ leak ()
                 r#"
 m = mod do
     @pub { Wrap, mk }
-    type Wrap a = | Wrap a
+    type Wrap[a] = | Wrap a
     mk = x -> Wrap x
 end
 mk-wrap = m.mk

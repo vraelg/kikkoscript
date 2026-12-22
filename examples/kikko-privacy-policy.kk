@@ -34,7 +34,7 @@ type Ram-Wipe-Mode =
 
 record Privacy-Policy = {
     profile :: String,
-    pledge :: [String],
+    pledge :: List[String],
     webcam :: Hardware-Switch,
     microphone :: Hardware-Switch,
     fingerprint :: Hardware-Switch,

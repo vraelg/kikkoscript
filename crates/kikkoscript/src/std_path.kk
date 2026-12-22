@@ -83,14 +83,14 @@ std = mod do
         path-join = join
 
         ;;; Joins a list of POSIX path segments left-to-right and normalizes the result.
-        join-all :: [String] -> String
+        join-all :: List[String] -> String
         join-all = parts -> match parts do
             | [] -> "."
             | [first, ..rest] -> reduce (acc seg -> join acc seg) (normalize first) rest
         end
 
         ;;; Alias for `join-all`.
-        path-join-all :: [String] -> String
+        path-join-all :: List[String] -> String
         path-join-all = join-all
 
         ; Internal helper finding the last `/` scalar index in `p`.
@@ -173,7 +173,7 @@ std = mod do
 
         ;;; Returns the file extension of `p` including the leading `.` (e.g. `Some ".kk"`),
         ;;; or `None` when the basename has no extension (including dotfiles like `.bashrc`).
-        ext :: String -> Option String
+        ext :: String -> Option[String]
         ext = p -> do
             b = basename p
             match last-dot-index b do
@@ -183,7 +183,7 @@ std = mod do
         end
 
         ;;; Alias for `ext`.
-        path-ext :: String -> Option String
+        path-ext :: String -> Option[String]
         path-ext = ext
 
         ;;; Returns the basename of `p` without its final extension.

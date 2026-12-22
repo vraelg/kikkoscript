@@ -13,8 +13,8 @@ type Json =
     | Json-Int Int
     | Json-Num Float
     | Json-Str String
-    | Json-Arr [Json]
-    | Json-Obj (Map String Json)
+    | Json-Arr List[Json]
+    | Json-Obj Map[String, Json]
 
 std = mod do
     @pub { json }
@@ -27,12 +27,12 @@ std = mod do
 
         ;;; Parses an RFC 8259 JSON string into a `Json` value, decoding numbers
         ;;; as `Json-Num Float` for uniform numeric handling.
-        parse :: String -> Result Json String
+        parse :: String -> Result[Json, String]
         parse = input -> json-parse input
 
         ;;; Parses an RFC 8259 JSON string into a `Json` value, preserving exact
         ;;; 64-bit integer tokens (without decimal point or exponent) as `Json-Int Int`.
-        parse-exact :: String -> Result Json String
+        parse-exact :: String -> Result[Json, String]
         parse-exact = input -> json-parse-exact input
 
         ;;; Serializes a `Json` value into compact RFC 8259 JSON text.
@@ -44,14 +44,14 @@ std = mod do
         stringify-pretty = val -> json-stringify-pretty val
 
         ;;; Looks up a single field `key` in a `Json-Obj`, returning `None` for non-objects.
-        get-field :: String -> Json -> Option Json
+        get-field :: String -> Json -> Option[Json]
         get-field = key val -> match val do
             | Json-Obj m -> map-get key m
             | _ -> None
         end
 
         ;;; Looks up element `idx` in a `Json-Arr`, returning `None` when out of bounds.
-        get-index :: Int -> Json -> Option Json
+        get-index :: Int -> Json -> Option[Json]
         get-index = idx val -> match val do
             | Json-Arr xs -> do
                 go = (i, rem) -> match rem do
@@ -64,7 +64,7 @@ std = mod do
         end
 
         ;;; Navigates a nested path of object keys inside a `Json` value.
-        get-in :: [String] -> Json -> Option Json
+        get-in :: List[String] -> Json -> Option[Json]
         get-in = path val -> do
             go = (rem, cur) -> match rem do
                 | [] -> Some cur
@@ -77,14 +77,14 @@ std = mod do
         end
 
         ;;; Extracts a `String` from `Json-Str`.
-        as-string :: Json -> Option String
+        as-string :: Json -> Option[String]
         as-string = val -> match val do
             | Json-Str s -> Some s
             | _ -> None
         end
 
         ;;; Extracts an `Int` from `Json-Int` (or an exact integral `Json-Num`).
-        as-int :: Json -> Option Int
+        as-int :: Json -> Option[Int]
         as-int = val -> match val do
             | Json-Int n -> Some n
             | Json-Num f ->
@@ -101,7 +101,7 @@ std = mod do
         end
 
         ;;; Extracts a `Float` from `Json-Num` or `Json-Int`.
-        as-num :: Json -> Option Float
+        as-num :: Json -> Option[Float]
         as-num = val -> match val do
             | Json-Num n -> Some n
             | Json-Int n -> Some (int-to-float n)
@@ -109,21 +109,21 @@ std = mod do
         end
 
         ;;; Extracts a `Bool` from `Json-Bool`.
-        as-bool :: Json -> Option Bool
+        as-bool :: Json -> Option[Bool]
         as-bool = val -> match val do
             | Json-Bool b -> Some b
             | _ -> None
         end
 
-        ;;; Extracts a `[Json]` list from `Json-Arr`.
-        as-array :: Json -> Option [Json]
+        ;;; Extracts a `List[Json]` list from `Json-Arr`.
+        as-array :: Json -> Option[List[Json]]
         as-array = val -> match val do
             | Json-Arr xs -> Some xs
             | _ -> None
         end
 
-        ;;; Extracts a `Map String Json` from `Json-Obj`.
-        as-object :: Json -> Option (Map String Json)
+        ;;; Extracts a `Map[String, Json]` from `Json-Obj`.
+        as-object :: Json -> Option[Map[String, Json]]
         as-object = val -> match val do
             | Json-Obj m -> Some m
             | _ -> None

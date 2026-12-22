@@ -987,19 +987,19 @@ fn wave2_generic_nominal_structs_and_enums_across_modules() {
         r#"
 @pub { Envelope, Open-Box, Decision, wrap-env, env-id, env-payload }
 
-opaque record Envelope a = { id :: Int, payload :: a }
-record Open-Box a = { label :: String, value :: a }
-type Decision a e =
+opaque record Envelope[a] = { id :: Int, payload :: a }
+record Open-Box[a] = { label :: String, value :: a }
+type Decision[a, e] =
     | Approved a
     | Denied e
 
-wrap-env :: Int -> a -> Envelope a
+wrap-env :: Int -> a -> Envelope[a]
 wrap-env = id -> payload -> Envelope { id = id, payload = payload }
 
-env-id :: Envelope a -> Int
+env-id :: Envelope[a] -> Int
 env-id = e -> e.id
 
-env-payload :: Envelope a -> a
+env-payload :: Envelope[a] -> a
 env-payload = e -> e.payload
 "#,
         Path::new("src/models.kk"),
@@ -1022,7 +1022,7 @@ box2 = bridge.double-box (env-payload env2)
 
 ; 3. Generic nominal ADT imported under an alias (`Decision as Dec`) crossing both
 ;    Host::with_fn and nested inside `Host::on_effect`:
-dec1 :: Dec (Envelope Int) String
+dec1 :: Dec[Envelope[Int], String]
 dec1 = bridge.evaluate-env (wrap-env 9 42)
 d1 = match dec1 do
     | Approved e -> (env-id e) + (env-payload e)
@@ -1128,8 +1128,8 @@ bridge.evaluate-env (wrap-env 1 "not-an-int")
     let fake_adt_src = Source::new(
         r#"
 use models.{ wrap-env }
-type Fake-Decision a e = | Approved a | Denied e
-res :: Fake-Decision (models.Envelope Int) String
+type Fake-Decision[a, e] = | Approved a | Denied e
+res :: Fake-Decision[models.Envelope[Int], String]
 res = bridge.evaluate-env (wrap-env 1 5)
 res
 "#,
@@ -1361,7 +1361,7 @@ read-uid u
     let m1_box_mod = Source::new(
         r#"
 @pub { Cov-Box }
-type Cov-Box a = | Cov-Box a
+type Cov-Box[a] = | Cov-Box a
 "#,
         Path::new("src/cov-box.kk"),
     );
@@ -1369,7 +1369,7 @@ type Cov-Box a = | Cov-Box a
         Source::new(
             r#"
 use cov-box.{ Cov-Box as CBox }
-widen :: CBox Int -> CBox (Int | String)
+widen :: CBox[Int] -> CBox[Int | String]
 widen = b -> b
 match widen (Cov-Box 5) do
     | Cov-Box n -> n
@@ -1398,7 +1398,7 @@ end
         .eval_str_as(
             r#"
 effect Get-Opt-Wrap
-type Maybe a = | Some a | None
+type Maybe[a] = | Some a | None
 res = Get-Opt-Wrap ()
 match res.maybe do
     | Some n -> n
@@ -1526,7 +1526,7 @@ end
     // 70-deep wrapper (> 64, 140 alternating List/Label levels) around `mut`-capturing closure.
     let deep_script = r#"
 effect Snap
-type Nest = | Base (() -> Int) | Wrap [Nest]
+type Nest = | Base (() -> Int) | Wrap List[Nest]
 mut x = 55
 getter = -> x
 wrap = n -> v -> if n <= 0 then v else wrap (n - 1) (Wrap [v])

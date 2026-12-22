@@ -359,6 +359,22 @@ fn collect_pattern_hovers(
                             target_path: target_path.clone(),
                             target_range: Some(*target),
                         });
+                    } else {
+                        // Prelude / built-in constructor pattern (e.g. `Token-Tree::List`,
+                        // `Some`, `Ok`) so semantic tokens classify it as `TOK_ENUM_MEMBER`
+                        // even when its name overlaps a built-in type such as `List`.
+                        let origin = find_ident_subrange(&pat.span, label_name);
+                        occurrences.push(SymbolOccurrence {
+                            key: SymbolTargetKey::Local(usize::MAX),
+                            name: label_name.clone(),
+                            range: origin,
+                            role: OccurrenceRole::Reference,
+                            kind: SymbolKindTag::Constructor,
+                            is_exported: false,
+                            is_builtin: true,
+                            target_path: None,
+                            target_range: None,
+                        });
                     }
                 }
                 stack.push(PatHoverWork::Pat(inner));
@@ -1181,6 +1197,22 @@ pub(super) fn collect_hovers_and_refs(
                                 is_builtin: false,
                                 target_path: target_path.clone(),
                                 target_range: Some(*target),
+                            });
+                        } else {
+                            // Prelude / built-in constructor value (e.g. `Token-Tree::List`,
+                            // `Some`, `Ok`) so semantic tokens classify it as `TOK_ENUM_MEMBER`
+                            // even when its name overlaps a built-in type such as `List`.
+                            let origin = span_to_text_range(&node.span);
+                            occurrences.push(SymbolOccurrence {
+                                key: SymbolTargetKey::Local(usize::MAX),
+                                name: label_name.clone(),
+                                range: origin,
+                                role: OccurrenceRole::Reference,
+                                kind: SymbolKindTag::Constructor,
+                                is_exported: false,
+                                is_builtin: true,
+                                target_path: None,
+                                target_range: None,
                             });
                         }
                     }

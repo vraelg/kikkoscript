@@ -417,7 +417,7 @@ fn h6_verifier_rejects_not_init_and_compiler_gen_handles_trait_impl() {
 
     // 2. compile_source must route through compile_cst so `trait`/`impl` never panics.
     let trait_src = r#"
-trait Showable a = do show :: a -> String end
+trait Showable[a] = do show :: a -> String end
 impl Showable for Int do show = _ -> "int" end
 show 42
 "#;
@@ -1016,9 +1016,9 @@ par-map (_ -> str-repeat 40000 "a") (range 0 40)
     // P0-2: Skolem bypass via record field `m.p` or non-generalized `p = id Par-Map` rejected.
     let bypass_field = r#"
 use std.par.{ par-map }
-record Holder a = { p :: a }
+record Holder[a] = { p :: a }
 m = Holder { p = Par-Map }
-bad :: [Int] = handle do
+bad :: List[Int] = handle do
     par-map (x -> x + 1) [1]
 end with k do
     | m.p (_, _) -> k.resume ["not an int"]
@@ -1032,7 +1032,7 @@ end
     let bypass_expansive = r#"
 use std.par.{ par-map }
 p = (x -> x) Par-Map
-bad :: [Int] = handle do
+bad :: List[Int] = handle do
     par-map (x -> x + 1) [1]
 end with k do
     | p (_, _) -> k.resume ["not an int"]
@@ -1047,7 +1047,7 @@ end
     let skolem_escape = r#"
 use std.par.{ par-map }
 mut box = []
-bad :: [Int] = handle do
+bad :: List[Int] = handle do
     _ = par-map (s -> s) ["boom"]
     par-map (n -> n) [1]
 end with k do
@@ -1580,7 +1580,7 @@ end
         r#"
 opaque record BadRec = { a :: Int, b :: String }
 r :: BadRec = BadRec { a = 1, b = "oops" }
-m :: Map String (Int | Bool) = record-to-map r
+m :: Map[String, Int | Bool] = record-to-map r
 m
 "#,
     ))
@@ -1751,7 +1751,7 @@ pair = do
 end
 (set, get) = pair
 _ = set 1
-bad :: [String] = get ()
+bad :: List[String] = get ()
 bad
 "#,
         )
@@ -1771,7 +1771,7 @@ m = mod do
     get = () -> cell
 end
 _ = m.set 1
-bad :: [String] = m.get ()
+bad :: List[String] = m.get ()
 bad
 "#,
         )
@@ -1831,11 +1831,11 @@ std = mod do
         map-update-in = p fb f m -> m
     end
 end
-x :: Option Int = std.map.map-get-in [:a] %{ :a => 1 }
+x :: Option[Int] = std.map.map-get-in [:a] %{ :a => 1 }
 x
 "#,
         )
-        .expect_err("shadowed `std.map` must not bypass callee return type Int vs Option Int");
+        .expect_err("shadowed `std.map` must not bypass callee return type Int vs Option[Int]");
     assert!(
         matches!(shadow_std_err, HostError::Syntax(_)),
         "expected static type error, got: {:?}",
@@ -2069,7 +2069,7 @@ end
         .eval_str("m = { :a 1, :b 2 }\ns = #{1, 2, 3}")
         .unwrap();
     trait_sess
-        .eval_str("trait Tag a = do\n    tag :: a -> String\nend\nimpl Tag (Map Keyword Int) = do\n    tag = _ -> \"kw-map\"\nend\nimpl Tag (Set Int) = do\n    tag = _ -> \"int-set\"\nend")
+        .eval_str("trait Tag[a] = do\n    tag :: a -> String\nend\nimpl Tag for Map[Keyword, Int] = do\n    tag = _ -> \"kw-map\"\nend\nimpl Tag for Set[Int] = do\n    tag = _ -> \"int-set\"\nend")
         .unwrap();
     let res = trait_sess
         .eval_str("(tag m, tag s, map inc [1, 2])")

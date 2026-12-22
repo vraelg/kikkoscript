@@ -3,20 +3,20 @@
 ;;;; Lazily loaded when a script references `std.map` or map selector types
 ;;;; (`Map-Select-Spec`, `Map-Selected`, `Map-Selected-All`).
 
-record Map-Select-Spec k v = {
-    required :: [k],
-    defaults :: Map k v,
+record Map-Select-Spec[k, v] = {
+    required :: List[k],
+    defaults :: Map[k, v],
 }
 
-record Map-Selected k v = {
-    selected :: Map k v,
-    missing :: [k],
-    excess :: Map k v,
+record Map-Selected[k, v] = {
+    selected :: Map[k, v],
+    missing :: List[k],
+    excess :: Map[k, v],
 }
 
-record Map-Selected-All k v = {
-    selected :: Map k v,
-    missing :: [k],
+record Map-Selected-All[k, v] = {
+    selected :: Map[k, v],
+    missing :: List[k],
 }
 
 std = mod do

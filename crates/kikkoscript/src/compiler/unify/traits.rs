@@ -840,7 +840,7 @@ impl Unifier {
             let td = self.traits.trait_defs.get(&decl.trait_name).ok_or_else(|| {
                 Syntax::error(
                     &format!(
-                        "Unknown trait `{}` in `impl` (declare `trait {} a = do ... end` or import it with `use` first)",
+                        "Unknown trait `{}` in `impl` (declare `trait {}[a] = do ... end` or import it with `use` first)",
                         decl.trait_name, decl.trait_name
                     ),
                     &decl.trait_span,
@@ -896,7 +896,7 @@ impl Unifier {
         let trait_def = self.traits.trait_defs.get(&decl.trait_name).cloned().ok_or_else(|| {
             Syntax::error(
                 &format!(
-                    "Unknown trait `{}` in `impl` (declare `trait {} a = do ... end` or import it with `use` first)",
+                    "Unknown trait `{}` in `impl` (declare `trait {}[a] = do ... end` or import it with `use` first)",
                     decl.trait_name, decl.trait_name
                 ),
                 &decl.trait_span,
@@ -944,8 +944,20 @@ impl Unifier {
             }
         }
 
-        // Reject bare type-variable target (`impl Describe a`) which would overlap everything.
+        // Reject bare type-variable target (`impl Describe for a`) and enforce
+        // exact single-param (`for T`) vs multi-param (`for [T1, T2, ...]`) arity.
         if trait_def.param_count > 1 {
+            if !decl.target_is_multi {
+                return Err(Syntax::error(
+                    &format!(
+                        "Trait `{}` takes {} type parameters; write `impl {} for [T1, T2, ...]`",
+                        decl.trait_name,
+                        trait_def.param_count,
+                        decl.trait_name
+                    ),
+                    &decl.target.span,
+                ));
+            }
             match &decl.target.item {
                 TypeExpr::Tuple(elems) if elems.len() == trait_def.param_count => {
                     if elems
@@ -975,7 +987,7 @@ impl Unifier {
                 _ => {
                     return Err(Syntax::error(
                         &format!(
-                            "Trait `{}` takes {} type parameters; write `impl {} for (T1, T2, ...)`",
+                            "Trait `{}` takes {} type parameters; write `impl {} for [T1, T2, ...]`",
                             decl.trait_name,
                             trait_def.param_count,
                             decl.trait_name
@@ -985,10 +997,19 @@ impl Unifier {
                 }
             }
         } else {
+            if decl.target_is_multi {
+                return Err(Syntax::error(
+                    &format!(
+                        "Trait `{}` takes 1 type parameter; write `impl {} for T`",
+                        decl.trait_name, decl.trait_name
+                    ),
+                    &decl.target.span,
+                ));
+            }
             if matches!(decl.target.item, TypeExpr::Var(_) | TypeExpr::Wildcard) {
                 return Err(Syntax::error(
                     &format!(
-                        "Blanket `impl {}` over an unconstrained type variable is not permitted; implement for a concrete or parametric type (e.g. `Int`, `[a]`, `Tree a`)",
+                        "Blanket `impl {}` over an unconstrained type variable is not permitted; implement for a concrete or parametric type (e.g. `Int`, `List[a]`, `Tree[a]`)",
                         decl.trait_name
                     ),
                     &decl.target.span,
@@ -1014,7 +1035,7 @@ impl Unifier {
             (false, Some(_)) => {
                 return Err(Syntax::error(
                     &format!(
-                        "Trait `{}` is not effect-parameterized; remove `can ...` from `impl` or declare `trait {} a can e`",
+                        "Trait `{}` is not effect-parameterized; remove `can ...` from `impl` or declare `trait {}[a] can e`",
                         decl.trait_name, decl.trait_name
                     ),
                     &decl.target.span,
@@ -1131,7 +1152,7 @@ impl Unifier {
                     _ => {
                         return Err(Syntax::error(
                             &format!(
-                                "Constraint `{}` must specify a pure, concrete, or named effect variable (e.g. `{} a can e`)",
+                                "Constraint `{}` must specify a pure, concrete, or named effect variable (e.g. `{}[a] can e`)",
                                 c.trait_name, c.trait_name
                             ),
                             &c.span,
@@ -1177,7 +1198,7 @@ impl Unifier {
                     &format!(
                         "Duplicate or overlapping `impl` of trait `{}` for `{}`",
                         trait_def.name,
-                        self.format_template_ty(&target_template)
+                        self.format_impl_target_for_trait(&trait_def.name, &target_template)
                     ),
                     &decl.target.span,
                 ));
@@ -1646,7 +1667,7 @@ impl Unifier {
                     &wc.span,
                 )
                 .with_hint(format!(
-                    "add `{} ... =>` before the type signature, or omit the annotation to infer constraints",
+                    "add `{}[...] =>` before the type signature, or omit the annotation to infer constraints",
                     wc.trait_name
                 )));
             }
@@ -1681,7 +1702,8 @@ impl Unifier {
             let mut err = Syntax::error(
                 &format!(
                     "No `impl` of trait `{}` for `{}`",
-                    wc.trait_name, target
+                    wc.trait_name,
+                    self.format_impl_target_for_trait(&wc.trait_name, &target)
                 ),
                 &wc.span,
             );
@@ -2292,7 +2314,7 @@ impl Unifier {
                             &sm.span,
                         )
                         .with_hint(format!(
-                            "pass a value of type {} on the left of `~~`, or define `impl Accepts for ({}, {})`",
+                            "pass a value of type {} on the left of `~~`, or define `impl Accepts for [{}, {}]`",
                             expected_str, pat_res, val_res
                         )));
                     }
@@ -2867,7 +2889,18 @@ impl Unifier {
         }
     }
 
-    fn format_template_ty(&self, ty: &Ty) -> String {
+    fn format_impl_target_for_trait(&self, trait_name: &str, ty: &Ty) -> String {
+        let is_multi = self
+            .traits
+            .trait_defs
+            .get(trait_name)
+            .is_some_and(|td| td.param_count > 1);
+        if is_multi {
+            if let Ty::Tuple(elems) = ty {
+                let parts: Vec<String> = elems.iter().map(|e| format!("{}", e)).collect();
+                return format!("[{}]", parts.join(", "));
+            }
+        }
         format!("{}", ty)
     }
 }

@@ -55,7 +55,7 @@ use std.pred.{ Accepts, in-range }
 use std.spec.{ pred, matching }
 
 record Div-By = { divisor :: Int }
-impl Accepts for (Div-By, Int) do
+impl Accepts for [Div-By, Int] do
     accepts = pat n -> (n % pat.divisor) == 0
 end
 
@@ -145,11 +145,11 @@ use std.pred.{ Accepts }
 effect Check-Threshold
 
 record Dynamic-Min = { offset :: Int }
-impl Accepts for (Dynamic-Min, Int) can Check-Threshold do
+impl Accepts for [Dynamic-Min, Int] can Check-Threshold do
     accepts = pat n -> n >= (Check-Threshold () + pat.offset)
 end
 
-run-pure :: () -> ([Bool], [Bool]) can ()
+run-pure :: () -> (List[Bool], List[Bool]) can ()
 run-pure = -> handle do
     a = zip-with (x p -> x ~~ p) [10, 4] [n -> n >= Check-Threshold (), n -> n >= Check-Threshold ()]
     b = zip-with (x p -> x ~~ p) [15, 11] [Dynamic-Min { offset = 2 }, Dynamic-Min { offset = 2 }]
@@ -173,7 +173,7 @@ run-pure ()
     let err = expect_type_err(
         r#"
 effect Audit
-bad :: () -> [Bool] can ()
+bad :: () -> List[Bool] can ()
 bad = -> zip-with (x p -> x ~~ p) [1] [n -> do
     Audit n
     n > 0
@@ -201,7 +201,7 @@ use std.pred.{ Accepts, in-range }
 use matcher.{ check-pairs }
 
 record Prefix = { p :: String }
-impl Accepts for (Prefix, String) do
+impl Accepts for [Prefix, String] do
     accepts = pat s -> str-starts-with pat.p s
 end
 
@@ -288,7 +288,7 @@ show-twice = x -> to-string x ~ to-string x
     );
     assert!(
         e_bound.contains("Missing trait constraint `To-String`")
-            && e_bound.contains("add `To-String ... =>`"),
+            && e_bound.contains("add `To-String[...] =>`"),
         "unexpected missing-bound error:\n{}",
         e_bound
     );
@@ -474,14 +474,14 @@ fn wave8_r1_audit_c1_partially_generalized_wanted_cannot_escape_explicit_annotat
     // C1a: Partial trait constraint `Secret (a, Int)` must NOT escape `forge :: a -> Int -> Int`.
     let e1 = expect_type_err(
         r#"
-trait Secret a b = do
+trait Secret[a, b] = do
     reveal :: a -> b -> Int
 end
 forge :: a -> Int -> Int
 forge = x n -> reveal x n
 
 record Key = { k :: Int }
-impl Secret for (Key, Int) do
+impl Secret for [Key, Int] do
     reveal = key n -> key.k + n
 end
 
@@ -494,10 +494,10 @@ boom = forge "NOT A KEY" 1
         e1
     );
 
-    // C1b: `To-String [a]` under `show-list :: [a] -> String` must also be rejected.
+    // C1b: `To-String[List[a]]` under `show-list :: List[a] -> String` must also be rejected.
     let e2 = expect_type_err(
         r#"
-show-list :: [a] -> String
+show-list :: List[a] -> String
 show-list = xs -> to-string xs
 "#,
     );
@@ -545,7 +545,7 @@ f (in-range 1 10)
         r#"
 use std.pred.{ Accepts, in-range }
 use std.spec.{ is-valid }
-f :: (Int-Range -> Bool) & (Spec Int -> Bool)
+f :: (Int-Range -> Bool) & (Spec[Int] -> Bool)
 f = p -> 5 ~~ p
 f (in-range 1 10)
 "#,
@@ -673,7 +673,7 @@ check (in-range 1 10)
         r#"
 use std.pred.{ Accepts, in-range }
 check = p -> do
-    f :: To-String a => a -> Bool
+    f :: To-String[a] => a -> Bool
     f = x -> do
         _ = to-string x
         5 ~~ p
@@ -685,11 +685,11 @@ check (in-range 1 10)
     );
     assert_eq!(r2, Data::Boolean(true));
 
-    // H3c: Explicit `Accepts b a => a -> b -> Bool` succeeds; omitting `Accepts` is rejected.
+    // H3c: Explicit `Accepts[b, a] => a -> b -> Bool` succeeds; omitting `Accepts` is rejected.
     let r3 = eval_kk(
         r#"
 use std.pred.{ Accepts, in-range }
-match-with :: Accepts b a => a -> b -> Bool
+match-with :: Accepts[b, a] => a -> b -> Bool
 match-with = x p -> x ~~ p
 (match-with 5 (in-range 1 10), match-with 50 (in-range 1 10))
 "#,
@@ -717,10 +717,10 @@ bad-match = x p -> x ~~ p
         r#"
 use std.pred.{ Accepts }
 record Wild = { ok :: Bool }
-impl Accepts for (Wild, Int) do
+impl Accepts for [Wild, Int] do
     accepts = w n -> w.ok and n > 0
 end
-impl Accepts for (Wild, String) do
+impl Accepts for [Wild, String] do
     accepts = w s -> w.ok and str-len s > 0
 end
 w = Wild { ok = true }
@@ -751,7 +751,7 @@ fn wave8_r2_audit_c1_intersection_arms_reject_deferred_smartmatch_dispatch() {
     let e1 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int -> [Bool]) & (Int-Range -> [Bool])
+f :: (Int -> List[Bool]) & (Int-Range -> List[Bool])
 f = p -> zip-with (a b -> a ~~ b) [5] [p]
 f 5
 "#,
@@ -765,7 +765,7 @@ f 5
     let e2 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int-Range -> [Bool]) & (Int -> [Bool])
+f :: (Int-Range -> List[Bool]) & (Int -> List[Bool])
 f = p -> zip-with (a b -> a ~~ b) [5] [p]
 f (in-range 1 10)
 "#,

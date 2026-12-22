@@ -93,8 +93,8 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
             ],
         },
         Domain {
-            prelude: "type Maybe a = | Just a | Nothing\n",
-            ty: "Maybe (Bool | ()) | String",
+            prelude: "type Maybe[a] = | Just a | Nothing\n",
+            ty: "Maybe[Bool | ()] | String",
             inhabitants: &["Just true", "Just false", "Just ()", "Nothing", "\"hi\""],
             arm_pool: &[
                 "| Just true -> 1",
@@ -122,7 +122,7 @@ fn proptest_union_match_exhaustiveness_and_castagna_soundness() {
         },
         Domain {
             prelude: "",
-            ty: "[Int] | [String] | String",
+            ty: "List[Int] | List[String] | String",
             inhabitants: &["[]", "[1, 2]", "[\"ab\"]", "\"cd\""],
             arm_pool: &[
                 "| [] -> 0",
@@ -272,22 +272,22 @@ fn proptest_occurrence_narrowing_and_mut_soundness() {
 fn proptest_adt_variance_and_bidirectional_containers_soundness() {
     let strategy = (
         prop_oneof![
-            Just(("Box", "type Box a = | Box a\n", "Box 41", "match dst do | Box v -> inspect v end")),
+            Just(("Box", "type Box[a] = | Box a\n", "Box 41", "match dst do | Box v -> inspect v end")),
             Just((
                 "Sink",
-                "type Sink a = | Sink (a -> Int)\n",
+                "type Sink[a] = | Sink (a -> Int)\n",
                 "Sink (n -> n + 1)",
                 "match dst do | Sink g -> g \"boom\" end"
             )),
             Just((
                 "SinkWide",
-                "type Sink a = | Sink (a -> Int)\n",
+                "type Sink[a] = | Sink (a -> Int)\n",
                 "Sink (x -> if is-int x then x + 1 else str-len x)",
                 "match dst do | Sink g -> g 41 end"
             )),
             Just((
                 "Endo",
-                "type Endo a = | Endo (a -> a)\n",
+                "type Endo[a] = | Endo (a -> a)\n",
                 "Endo (n -> n + 1)",
                 "match dst do | Endo g -> g \"boom\" end"
             )),
@@ -308,7 +308,7 @@ fn proptest_adt_variance_and_bidirectional_containers_soundness() {
         .run(&strategy, |((name, decl, ctor_expr, use_expr), (src_arg, dst_arg))| {
             let adt_name = if name == "SinkWide" { "Sink" } else { name };
             let src = format!(
-                "{}src :: {} ({}) = {}\ndst :: {} ({}) = src\n{}\n",
+                "{}src :: {}[{}] = {}\ndst :: {}[{}] = src\n{}\n",
                 decl, adt_name, src_arg, ctor_expr, adt_name, dst_arg, use_expr
             );
             if typecheck_with_prelude(Source::source(&src)).is_ok() {
@@ -853,7 +853,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
                 valid_src.push_str(&format!("r{} :: {} = multi-fn {}\n", idx, out, wit));
                 call_names.push(format!("r{}", idx));
             }
-            valid_src.push_str(&format!("res :: [String] = [{}]\nres\n", call_names.join(", ")));
+            valid_src.push_str(&format!("res :: List[String] = [{}]\nres\n", call_names.join(", ")));
 
             let compiled = compile_with_prelude_checked(Source::source(&valid_src));
             prop_assert!(
@@ -1119,20 +1119,20 @@ record Item = {{ active :: Bool, tag :: String, meta :: Meta, idx :: Int }}
 macro read-score = [rec] -> quote do $rec.meta.score end
 macro pick-scores = [xs] -> quote do map .meta.score $xs end
 
-trait Tag a = do tag-of :: a -> String end
-type Box a = | Box a
+trait Tag[a] = do tag-of :: a -> String end
+type Box[a] = | Box a
 
 impl Tag for Int do
     tag-of = n -> "I:" ~ to-string n
 end
 
-impl Tag for Box a where Tag a do
+impl Tag for Box[a] where Tag[a] do
     tag-of = b -> match b do
         | Box inner -> "Box(" ~ tag-of inner ~ ")"
     end
 end
 
-impl Tag for [a] where Tag a do
+impl Tag for List[a] where Tag[a] do
     tag-of = xs -> "[" ~ str-join "," (map tag-of xs) ~ "]"
 end
 

@@ -36,7 +36,7 @@ record Tui-Model = {
     no-color :: Bool,
     selected :: Int,
     filter-mode :: Keyword,
-    hosts :: [Host-Telemetry],
+    hosts :: List[Host-Telemetry],
     ticks :: Int,
     ingested :: Int,
 }

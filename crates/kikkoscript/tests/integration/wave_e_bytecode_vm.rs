@@ -507,7 +507,7 @@ end
 
     // 2. Seam 2: RecordUpdate field move (`TakeFieldAt`) runs O(N) within 512 KiB.
     let rec_src = r#"
-record St = { xs :: [Int] }
+record St = { xs :: List[Int] }
 build = (n, st) -> if n <= 0 then st else build (n - 1, St { ..st, xs = st.xs ++ [n] })
 list-len ((build (3000, St { xs = [] })).xs)
 "#;
@@ -524,7 +524,7 @@ list-len ((build (3000, St { xs = [] })).xs)
 
     // Seam 2 soundness: aliased record, double-read, and missing-field condition preserve purity.
     let rec_sound_src = r#"
-record St = { xs :: [Int], tag :: Int }
+record St = { xs :: List[Int], tag :: Int }
 make-aliased = () -> do
     base = St { xs = [1, 2], tag = 10 }
     upd = st -> St { ..st, xs = st.xs ++ [3] }
@@ -544,7 +544,7 @@ dr = double-read (St { xs = [7, 8], tag = 1 })
 
     // Missing-field condition on untyped record update must expose intact prior fields.
     let missing_field_src = r#"
-record BoxA = { a :: [Int] }
+record BoxA = { a :: List[Int] }
 update-open = r -> do
     on-raise do
         | (:std/missing-field, info) -> info.record.a
@@ -566,7 +566,7 @@ update-open (BoxA { a = [1, 2] })
     //    (O(N^2) list copying over 3,000 iterations would require ~108 MiB).
     let combined_src = r#"
 effect Tick
-record St = { xs :: [Int] }
+record St = { xs :: List[Int] }
 append-one = (xs, x) -> xs ++ [x]
 step = (st, n) -> do
     on-restart do | :abort -> St { xs = [] } end

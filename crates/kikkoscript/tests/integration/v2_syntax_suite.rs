@@ -115,7 +115,7 @@ mapped = map :host [inline-m, multiline-m]
 par-mapped = std.par.par-map :env [inline-m, multiline-m, merged-m]
 
 ; Bidirectional union-typed heterogeneous keyword map
-cfg :: Map Keyword (String | Int | [Int])
+cfg :: Map[Keyword, String | Int | List[Int]]
 cfg = {
     :host "kikko.local"
     :port 8080
@@ -217,7 +217,7 @@ record Server-Cfg = {
     tls :: Bool,
 }
 
-record Box a = {
+record Box[a] = {
     val :: a,
 }
 
@@ -252,7 +252,7 @@ base = Server-Cfg { host = "kikko.local", port = 8080, tls = false }
 prod = Server-Cfg { ..base, port = 443, tls = true }
 
 ; Polymorphic record with bidirectional union field
-b :: Box (Int | String)
+b :: Box[Int | String]
 b = Box { val = if false then 1 else "ok" }
 
 ; `end` as a record field name inside `do ... end`
@@ -1138,7 +1138,7 @@ deep = { :a { :b { :c 42 } } }
 deep-v = map-get-in [:a, :b, :c] deep |> option-or 0
 
 ; Open heterogeneous nested maps with `:ns/name` qualified keywords (explicit Hybrid B union)
-cfg :: Map Keyword (Map Keyword (String | Int) | Keyword)
+cfg :: Map[Keyword, Map[Keyword, String | Int] | Keyword]
 cfg = {
     :db { :db/host "db.local", :db/port 5432 },
     :app/env :prod,
@@ -1225,8 +1225,8 @@ grammar Pair-G do
 end
 
 record Word-Actions = {
-    word :: Span-Action-Ctx [String] -> [String],
-    top  :: Span-Action-Ctx [String] -> [String],
+    word :: Span-Action-Ctx[List[String]] -> List[String],
+    top  :: Span-Action-Ctx[List[String]] -> List[String],
 }
 
 input = "alpha:beta"
@@ -1444,9 +1444,9 @@ fn v2_1_phase6_match_guard_narrowing_and_map_update_in_unions() {
 use std.map.{ map-get-in, map-assoc-in, map-update-in }
 
 type Leaf = Int | String | Keyword
-type Cfg = Map Keyword (Map Keyword Leaf)
+type Cfg = Map[Keyword, Map[Keyword, Leaf]]
 
-extract-kw = (opt :: Option Leaf) -> match opt do
+extract-kw = (opt :: Option[Leaf]) -> match opt do
     | Some k if is-keyword k -> keyword-name k
     | Some s if is-string s  -> s
     | Some n if is-int n     -> to-string (n + 1)
@@ -1829,15 +1829,15 @@ fn batch2_nominal_records_has_fields_and_union_guard() {
 record Meters = { val :: Int }
 record Seconds = { val :: Int }
 
-trait Describe a = do
+trait Describe[a] = do
     desc :: a -> String
 end
 
-impl Describe Meters = do
+impl Describe for Meters = do
     desc = m -> to-string m.val ~ "m"
 end
 
-impl Describe Seconds = do
+impl Describe for Seconds = do
     desc = s -> to-string s.val ~ "s"
 end
 
@@ -1865,7 +1865,7 @@ take-m (Seconds { val = 5 })
 
     // 2. Recursive nominal `record` and F-bounded `HasFields` polymorphism.
     let recursive_rec = r#"
-record Node = { val :: Int, next :: Option Node }
+record Node = { val :: Int, next :: Option[Node] }
 
 step-or-self = n -> match n.next do
     | Some m -> m
@@ -1886,9 +1886,9 @@ n1 = Node { val = 1, next = Some n2 }
     ))
     .expect("F-bounded polymorphic record function must typecheck")
     .to_string();
-    assert_eq!(f_bounded_sig, "a has { next :: Option a } => a -> a");
+    assert_eq!(f_bounded_sig, "a has { next :: Option[a] } => a -> a");
 
-    // 3. `filter .healthy hosts` preserves nominal `[Host-Telemetry]` type.
+    // 3. `filter .healthy hosts` preserves nominal `List[Host-Telemetry]` type.
     let filter_hosts = r#"
 record Host-Telemetry = { name :: String, healthy :: Bool }
 hosts = [
@@ -1900,19 +1900,19 @@ filter .healthy hosts
     let filter_ty = typecheck_with_prelude(Source::source(filter_hosts))
         .expect("filter .healthy hosts must typecheck")
         .to_string();
-    assert_eq!(filter_ty, "[Host-Telemetry]");
+    assert_eq!(filter_ty, "List[Host-Telemetry]");
 
     // 4. Writable `r has { val :: a } => r -> r` preserves nominal type,
     //    rejects missing fields, rejects over-constrained body, and round-trips
     //    verbatim through `Scheme::to_string()` and LSP hover.
     let has_fields_src = r#"
-record Box a = { val :: a, tag :: String }
+record Box[a] = { val :: a, tag :: String }
 touch :: r has { val :: a } => r -> r
 touch = r -> do
     _ = r.val
     r
 end
-b :: Box Int = touch (Box { val = 41, tag = "k" })
+b :: Box[Int] = touch (Box { val = 41, tag = "k" })
 b.val + 1
 "#;
     assert_eq!(
@@ -2293,12 +2293,12 @@ _ = map (x -> total := total + x) [1, 2, 3]
 bump 4
 
 ; 12e. `impl` method equation syntax (1-arg, multi-arg, multi-clause guarded)
-trait Combine a = do
+trait Combine[a] = do
     comb :: a -> a -> a
     label-of :: a -> String
 end
 type Box-Val = | Empty | Full Int
-impl Combine Box-Val = do
+impl Combine for Box-Val = do
     comb (Empty) b = b
     comb a Empty = a
     comb (Full x) (Full y) = Full (x + y)
@@ -2715,7 +2715,7 @@ to-string 1.5 == "1.5"
     let slice_ok: bool = host
         .eval_str_as(
             r#"
-pure-slice :: Int -> Int -> String -> Option String can ()
+pure-slice :: Int -> Int -> String -> Option[String] can ()
 pure-slice = a b s -> str-byte-slice-opt a b s
 
 emoji = "a🦀b"
@@ -2975,7 +2975,7 @@ total-sliced == 400 * 8192
 
     // 4. Multi-field `RecordUpdate` `TakeField` FBIP regardless of field order + soundness guards.
     let multi_field_src = r#"
-record St = { xs :: [Int], count :: Int, tag :: Int }
+record St = { xs :: List[Int], count :: Int, tag :: Int }
 step = (n, st) -> if n == 0 then
     st
 else
@@ -2999,7 +2999,7 @@ res = step (4000, St { xs = [], count = 0, tag = 7 })
     let mf_sound_ok: bool = Host::sandbox(500_000)
         .eval_str_as(
             r#"
-record St2 = { xs :: [Int], copy :: [Int], count :: Int, tag :: Int }
+record St2 = { xs :: List[Int], copy :: List[Int], count :: Int, tag :: Int }
 helper = r -> count r.xs + r.tag
 s0 = St2 { xs = [1, 2], copy = [], count = 0, tag = 10 }
 s1 = St2 { ..s0, xs = s0.xs ++ [3], count = helper s0 }

@@ -7,12 +7,12 @@
 ;;;; continuations (`handle`/`resume`) and LIFO `defer` cleanup with zero extra VM
 ;;;; opcodes.
 
-record Task-Handle f = {
+record Task-Handle[f] = {
     id :: Int,
     read :: f,
 }
 
-record Scope-Handle sp yd wt cn ns pk wk wa ck = {
+record Scope-Handle[sp, yd, wt, cn, ns, pk, wk, wa, ck] = {
     spawn :: sp,
     yield :: yd,
     wait :: wt,
@@ -24,7 +24,7 @@ record Scope-Handle sp yd wt cn ns pk wk wa ck = {
     check :: ck,
 }
 
-record Queue s r c ts tr = {
+record Queue[s, r, c, ts, tr] = {
     send :: s,
     recv :: r,
     close :: c,
@@ -76,7 +76,7 @@ std = mod do
         | Coop-Fork-Abort
         | Coop-Fork-Foreign
 
-        type Task-State a e =
+        type Task-State[a, e] =
             | Task-Pending
         | Task-Done a
         | Task-Cancelled-State
@@ -134,16 +134,16 @@ std = mod do
         cancel-task = s task -> s.cancel task.id
 
         scope-core = (is-sub, on-tick, body) -> do
-            type Coop-Step t e =
+            type Coop-Step[t, e] =
                 | Coop-Step-Done
             | Coop-Step-Aborted
             | Coop-Step-Fail e
-            | Coop-Step-Yield (Coop-Sig -> Coop-Step t e can Coop-Protocol)
-            | Coop-Step-Fork (t, Coop-Fork-Res -> Coop-Step t e can Coop-Protocol)
-            | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step t e can Coop-Protocol)
-            | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step t e can Coop-Protocol)
-            | Coop-Step-Park (Int, Coop-Sig -> Coop-Step t e can Coop-Protocol)
-            | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step t e can Coop-Protocol)
+            | Coop-Step-Yield (Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+            | Coop-Step-Fork (t, Coop-Fork-Res -> Coop-Step[t, e] can Coop-Protocol)
+            | Coop-Step-Wait (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+            | Coop-Step-Cancel (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+            | Coop-Step-Park (Int, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
+            | Coop-Step-Wake (Int, Bool, Coop-Sig -> Coop-Step[t, e] can Coop-Protocol)
 
             ; Call-local unspoofable write-to-private-cell scope identity probe
             ; (zero module-level `mut` so `Host::par_call` remains pure and

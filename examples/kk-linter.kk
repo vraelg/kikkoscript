@@ -74,7 +74,7 @@ record Lint-Report = {
     error-count :: Int,
     warning-count :: Int,
     penalty-score :: Int,
-    findings :: [Lint-Finding],
+    findings :: List[Lint-Finding],
     rendered :: String,
     ii-summary :: String,
 }
@@ -107,7 +107,7 @@ config-spec = spec-all :lint/config [
     spec-by :lint/max-line-len .max-line-len (matching :lint/line-range "max-line-len (40..240)" (in-range 40 240)),
 ]
 
-parse-lint-config :: String -> Result Lint-Config String
+parse-lint-config :: String -> Result[Lint-Config, String]
 parse-lint-config = raw-ii -> match parse raw-ii do
     | Err e -> Err e
     | Ok doc -> do
@@ -131,7 +131,7 @@ line-comment-part = line -> match regex-match /^ <-[;"]>* ';' $<body>=(.*) $/ li
     | None -> None
 end
 
-lint-line :: Lint-Config -> (Int, String) -> [Lint-Finding]
+lint-line :: Lint-Config -> (Int, String) -> List[Lint-Finding]
 lint-line = cfg (line-no, raw-line) -> do
     trimmed = str-trim raw-line
     f-len = if str-display-width raw-line > cfg.max-line-len then

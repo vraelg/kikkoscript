@@ -516,7 +516,7 @@ fn collect_sibling_body_spans(
                 if let TypeDeclBody::Adt(variants) = &td.body {
                     let mut ctors = Vec::with_capacity(variants.len());
                     for v in variants {
-                        let crange = find_word_subrange_after(&stmt.span, "=", &v.name);
+                        let crange = find_ident_subrange(&v.span, &v.name);
                         ctors.push((v.name.clone(), crange, detail.clone(), doc.clone()));
                     }
                     out.ctors_by_type.insert(td.name.clone(), ctors);
@@ -2872,8 +2872,7 @@ pub(super) fn collect_defs_and_symbols(
                                 if let TypeDeclBody::Adt(variants) = &td.body {
                                     let mut ctors = Vec::with_capacity(variants.len());
                                     for v in variants {
-                                        let crange =
-                                            find_word_subrange_after(&node.span, "=", &v.name);
+                                        let crange = find_ident_subrange(&v.span, &v.name);
                                         let centry = (crange, None, detail.clone(), doc.clone());
                                         index
                                             .ctor_defs
@@ -2980,11 +2979,14 @@ pub(super) fn collect_defs_and_symbols(
                                         .iter()
                                         .map(|(_, n)| n.as_str())
                                         .collect::<Vec<_>>()
-                                        .join(" ");
+                                        .join(", ");
                                     if let Some((_, eff_name)) = &tr.effect_param {
-                                        format!("trait {} {} can {}", tr.name, params_str, eff_name)
+                                        format!(
+                                            "trait {}[{}] can {}",
+                                            tr.name, params_str, eff_name
+                                        )
                                     } else {
-                                        format!("trait {} {}", tr.name, params_str)
+                                        format!("trait {}[{}]", tr.name, params_str)
                                     }
                                 } else {
                                     snippet

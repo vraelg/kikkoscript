@@ -231,7 +231,7 @@ assert-eq (grade 82) "B"
 assert-eq (grade 70) "C"
 
 ; Singleton `==` / `!=` guard narrowing inside `match` arms
-handle-tag :: Option (:ok | :err) -> :ok
+handle-tag :: Option[:ok | :err] -> :ok
 handle-tag = opt -> match opt do
     | Some x if x == :ok -> x
     | _                  -> :ok
@@ -379,8 +379,8 @@ grammar Add-G do
 end
 
 record Add-Acts = {
-    num :: Action-Ctx Int -> Int,
-    add :: Action-Ctx Int -> Int,
+    num :: Action-Ctx[Int] -> Int,
+    add :: Action-Ctx[Int] -> Int,
 }
 
 match grammar-parse-result Add-G "add" "12 + 30" do
@@ -523,7 +523,7 @@ end
 ep = Endpoint { host = "api.local", port = 443 }
 assert-eq (to-string ep) "api.local:443"
 assert-eq (to-string [1, 2, 3]) "[1, 2, 3]"
-assert-eq (to-string (Some 42), to-string (Ok ep :: Result Endpoint String)) ("Some 42", "Ok api.local:443")
+assert-eq (to-string (Some 42), to-string (Ok ep :: Result[Endpoint, String])) ("Some 42", "Ok api.local:443")
 assert-eq (fmt-join ", " [ep, Endpoint { host = "db.local", port = 5432 }]) "api.local:443, db.local:5432"
 assert-eq (fmt-concat [1, 2, 3]) "123"
 assert-eq (fmt-kv "endpoint" ep) "endpoint = api.local:443"
@@ -546,7 +546,7 @@ assert-eq ([80, 443, 8080] |> filter check-port) [80, 443]
 
 ; User-defined nominal pattern record implementing multi-parameter `Accepts`
 record Prefix-Pat = { prefix :: String }
-impl Accepts for (Prefix-Pat, String) do
+impl Accepts for [Prefix-Pat, String] do
     accepts = pat s -> str-starts-with pat.prefix s
 end
 
@@ -557,7 +557,7 @@ assert-eq (["api.a", "web.b", "api.c"] |> filter (matches p-api)) ["api.a", "api
 ; Effectful custom `Accepts` implementation (`can Min-Port`)
 effect Min-Port
 record Above-Min = { offset :: Int }
-impl Accepts for (Above-Min, Int) can Min-Port do
+impl Accepts for [Above-Min, Int] can Min-Port do
     accepts = pat n -> n >= (Min-Port () + pat.offset)
 end
 eff-match = do

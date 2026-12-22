@@ -41,11 +41,11 @@ std = mod do
         effect Tcp-Close
 
         ;;; Opens a non-blocking TCP connection to `host` on `port`.
-        tcp-open :: String -> Int -> Result UserData String can Tcp-Open
+        tcp-open :: String -> Int -> Result[UserData, String] can Tcp-Open
         tcp-open = host port -> Tcp-Open (Tcp-Target { host = host, port = port })
 
         ;;; Writes UTF-8 `data` to an open TCP `conn`.
-        tcp-write :: String -> UserData -> Result Int String can Tcp-Write
+        tcp-write :: String -> UserData -> Result[Int, String] can Tcp-Write
         tcp-write = data conn -> Tcp-Write (Tcp-Write-Req { handle = conn, data = data })
 
         ;;; Performs a single non-blocking read of up to `max-bytes` from `conn`.

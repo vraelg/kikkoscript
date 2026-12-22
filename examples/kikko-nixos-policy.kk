@@ -63,7 +63,7 @@ end
 record Firewall-Rule = {
     action :: Keyword,
     proto :: Proto,
-    ports :: [Int],
+    ports :: List[Int],
     unit :: String,
 }
 
@@ -72,7 +72,7 @@ record Host-Policy = {
     tier :: Keyword,
     enabled :: Bool,
     quota :: Quota,
-    rules :: [Firewall-Rule],
+    rules :: List[Firewall-Rule],
     nix-extra :: String,
 }
 
@@ -112,12 +112,12 @@ type Rule-Ast =
     | Ast-Action Keyword
     | Ast-Proto Proto
     | Ast-Port Int
-    | Ast-Ports [Int]
+    | Ast-Ports List[Int]
     | Ast-Unit String
     | Ast-Rule Firewall-Rule
     | Ast-Ignore
 
-parse-firewall-rule :: String -> Result Firewall-Rule Parse-Error
+parse-firewall-rule :: String -> Result[Firewall-Rule, Parse-Error]
 parse-firewall-rule = text -> do
     actions = {
         "action" (ctx -> if ctx.text == "allow" then Ast-Action :fw/allow else Ast-Action :fw/deny)
@@ -188,7 +188,7 @@ parse-firewall-rule = text -> do
 end
 
 ; Custom `.ii` tag handlers for `#cores` (exact Rat) and `#mib` (positive Int).
-ii-tag-handlers :: Map String (II -> Result II String)
+ii-tag-handlers :: Map[String, II -> Result[II, String]]
 ii-tag-handlers = {
     "cores" (v -> match v do
         | II-Rat r if r > 0.0 -> Ok (II-Rat r)
@@ -227,7 +227,7 @@ host-ii-keys-spec = spec-keys :kikko/host-ii (Keys-Spec {
     closed = true,
 })
 
-decode-host :: II -> Result Host-Policy String
+decode-host :: II -> Result[Host-Policy, String]
 decode-host = node -> match as-map node do
     | None -> Err "Host entry must be an II map"
     | Some raw-map -> do
@@ -412,7 +412,7 @@ sample-manifest = ''''
 
 mod do
     @pub { evaluate, parse-rule, manifest }
-    evaluate = (manifest-ii :: String, flags :: [String]) -> evaluate-fleet-manifest manifest-ii flags
+    evaluate = (manifest-ii :: String, flags :: List[String]) -> evaluate-fleet-manifest manifest-ii flags
     parse-rule = text -> parse-firewall-rule text
     manifest = sample-manifest
 end

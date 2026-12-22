@@ -70,7 +70,7 @@ pub enum TypeExpr {
         effects: Option<TypeEffectRow>,
     },
     /// Named (built-in or user-declared) type constructor application,
-    /// e.g. `Json`, `Tree Int`, `Either Int String`.
+    /// e.g. `Json`, `Tree[Int]`, `Either[Int, String]`.
     Named(String, Vec<Spanned<TypeExpr>>),
     /// Uninhabited bottom type (`Never`).
     Never,
@@ -87,11 +87,11 @@ pub enum TypeExpr {
     /// Explicit set-theoretic union type annotation (`Int | String`, `[|] Int String`).
     Union(Vec<Spanned<TypeExpr>>),
     /// Explicit set-theoretic intersection type annotation (`String & not "a"`,
-    /// `[&] ("a" -> True) ((String & not "a") -> False)`).
+    /// `[&] ("a" -> true) ((String & not "a") -> false)`).
     Intersection(Vec<Spanned<TypeExpr>>),
     /// Qualified trait and/or record-field constraint annotation
-    /// (`Describe a => a -> String`, `r has { val :: a } => r -> r`,
-    /// `(Describe a, r has { val :: a }) => r -> String`).
+    /// (`Describe[a] => a -> String`, `r has { val :: a } => r -> r`,
+    /// `(Describe[a], r has { val :: a }) => r -> String`).
     Constrained {
         constraints: Vec<TraitConstraint>,
         has_fields: Vec<HasFieldsConstraint>,
@@ -108,10 +108,9 @@ pub struct HasFieldsConstraint {
     pub span: Span,
 }
 
-/// A single single-parameter trait constraint (`Describe a` or `Render a can e`)
-/// appearing in a constrained `impl` header (`where` / `=>`) or qualified type annotation.
-/// A single static trait constraint (`Describe a`, `Render a can e`,
-/// or multi-parameter `Accepts pat val can e`).
+/// A single static trait constraint (`Describe[a]`, `Render[a] can e`,
+/// or multi-parameter `Accepts[pat, val] can e`) appearing in a constrained
+/// `impl` header (`where` / `=>`) or qualified type annotation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitConstraint {
     pub trait_name: String,
@@ -374,8 +373,8 @@ pub struct TraitMethodSig<S> {
 }
 
 /// A static single- or multi-parameter trait declaration
-/// (`trait Describe a = do ... end`, `trait Render a can e = do ... end`,
-/// or `trait Accepts pat val can e = do ... end`).
+/// (`trait Describe[a] = do ... end`, `trait Render[a] can e = do ... end`,
+/// or `trait Accepts[pat, val] can e = do ... end`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDecl<S> {
     pub name: String,
@@ -385,7 +384,7 @@ pub struct TraitDecl<S> {
     pub methods: Vec<TraitMethodSig<S>>,
 }
 
-/// A static trait implementation (`impl Trait for Target [can Eff] [where Constraints] { ... }`),
+/// A static trait implementation (`impl Trait for Target [can Eff] [where Constraints] do ... end`),
 /// elaborated at compile time into a pure lexical record-of-functions dictionary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl<T, S> {
@@ -393,6 +392,10 @@ pub struct ImplDecl<T, S> {
     pub trait_name: String,
     pub trait_span: Span,
     pub target: Spanned<TypeExpr>,
+    /// `true` when the `impl` target was written with bracketed multi-parameter
+    /// syntax (`impl Into for [List[a], Set[a]]`), `false` for a single target
+    /// type (`impl To-String for (a, b)`).
+    pub target_is_multi: bool,
     pub effect: Option<TypeEffectRow>,
     /// Hidden lexical symbol holding this impl's compiled dictionary record (or
     /// dictionary constructor closure when `constraints` is non-empty).
@@ -634,8 +637,9 @@ pub enum Sugar<T> {
     TypeUnion(Vec<T>), // `A | B | ...` in type annotation position
     TypeIntersection(Vec<T>), // `A & B & ...` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
+    TypeApp(String, Vec<T>), // `Option[a]`, `Result[a, e]`, `List[a]` in type position
     TypeReduce(TypeReduceOp), // `[&]` or `[|]` prefix reduction in type position
-    TypeConstrained(Box<T>, Box<T>), // `Trait a => Ty` or `r has { f :: T } => Ty` in type annotation position
+    TypeConstrained(Box<T>, Box<T>), // `Trait[a] => Ty` or `r has { f :: T } => Ty` in type annotation position
     TypeHasFields(Box<T>, Box<T>), // `r has { f :: T }` in type constraint position
     EffectRow(TypeEffectRow),  // `can ()`, `can Ask`, `can (Ask, ..e)` in type position
     Is(Box<T>, Box<T>),    // expr, type
@@ -766,7 +770,10 @@ impl AST {
                 Sugar::Group(e) | Sugar::TypeNot(e) | Sugar::Spread(Some(e)) => {
                     stack.push(e.item);
                 }
-                Sugar::Form(xs) | Sugar::TypeUnion(xs) | Sugar::TypeIntersection(xs) => {
+                Sugar::Form(xs)
+                | Sugar::TypeUnion(xs)
+                | Sugar::TypeIntersection(xs)
+                | Sugar::TypeApp(_, xs) => {
                     for x in xs {
                         stack.push(x.item);
                     }
@@ -1451,6 +1458,29 @@ impl TypeExpr {
                             span,
                         ));
                     }
+                    AstParts::Sugar(Sugar::TypeApp(name, mut args)) => {
+                        if args.is_empty() {
+                            return Err((
+                                format!("Expected at least one type argument inside `[...]` for `{}`", name),
+                                span,
+                            ));
+                        }
+                        if name == "List" && args.len() == 1 {
+                            stack.push(Frame::List { span });
+                            cur_ast = Some(args.pop().unwrap());
+                        } else {
+                            args.reverse();
+                            let first = args.pop().unwrap();
+                            let done = Vec::with_capacity(args.len() + 1);
+                            stack.push(Frame::Named {
+                                name,
+                                span,
+                                rem: args,
+                                done,
+                            });
+                            cur_ast = Some(first);
+                        }
+                    }
                     AstParts::Sugar(Sugar::Form(mut items)) => {
                         if items.is_empty() {
                             return Err(("Empty type application".into(), span));
@@ -1458,20 +1488,6 @@ impl TypeExpr {
                         items.reverse();
                         let head = items.pop().unwrap();
                         match head.item.into_parts() {
-                            AstParts::Base(Base::Label(_, name)) => {
-                                if let Some(first) = items.pop() {
-                                    let done = Vec::with_capacity(items.len() + 1);
-                                    stack.push(Frame::Named {
-                                        name,
-                                        span,
-                                        rem: items,
-                                        done,
-                                    });
-                                    cur_ast = Some(first);
-                                } else {
-                                    ready = Some(Spanned::new(TypeExpr::Named(name, Vec::new()), span));
-                                }
-                            }
                             AstParts::Sugar(Sugar::TypeReduce(op)) => {
                                 let Some(first) = items.pop() else {
                                     return Err((
@@ -1491,9 +1507,18 @@ impl TypeExpr {
                                 });
                                 cur_ast = Some(first);
                             }
+                            AstParts::Base(Base::Label(_, name)) => {
+                                return Err((
+                                    format!(
+                                        "Type arguments for `{}` must be enclosed in brackets (e.g. `{}[a]`)",
+                                        name, name
+                                    ),
+                                    span,
+                                ))
+                            }
                             _ => {
                                 return Err((
-                                    "Type application must start with a capitalized type name (e.g. `Tree Int`) or reduction operator (`[&]`, `[|]`)"
+                                    "Type arguments must be enclosed in brackets (e.g. `Option[Int]`, `Result[a, e]`), or start with a type reduction (`[&]`, `[|]`)"
                                         .into(),
                                     head.span,
                                 ))
@@ -1515,16 +1540,11 @@ impl TypeExpr {
                             cur_ast = Some(first);
                         }
                     }
-                    AstParts::Base(Base::List(mut elems)) => {
-                        if elems.len() != 1 {
-                            return Err((
-                                "List type annotation must have exactly one element type, e.g. `[Int]`"
-                                    .into(),
-                                span,
-                            ));
-                        }
-                        stack.push(Frame::List { span });
-                        cur_ast = Some(elems.pop().unwrap());
+                    AstParts::Base(Base::List(_)) => {
+                        return Err((
+                            "List types are written `List[T]`".into(),
+                            span,
+                        ));
                     }
                     AstParts::Base(Base::Record(mut fields)) => {
                         if fields.is_empty() {
@@ -1728,7 +1748,7 @@ impl TypeExpr {
                     }
                     _ => {
                         return Err((
-                            "Invalid type annotation (expected Int, Float, Bool, String, Keyword, (), [T], (A, B), { k :: T }, or A -> B)"
+                            "Invalid type annotation (expected Int, Float, Bool, String, Keyword, (), List[T], (A, B), { k :: T }, or A -> B)"
                                 .into(),
                             span,
                         ))
@@ -1918,17 +1938,10 @@ impl TypeExpr {
         root: Spanned<Pattern<SharedSymbol>>,
     ) -> Result<Spanned<TypeExpr>, (String, Span)> {
         enum PatFrame {
-            Label {
-                name: String,
-                span: Span,
-            },
             Tuple {
                 span: Span,
                 rem: Vec<Spanned<Pattern<SharedSymbol>>>,
                 done: Vec<Spanned<TypeExpr>>,
-            },
-            List {
-                span: Span,
             },
             Record {
                 span: Span,
@@ -1968,12 +1981,18 @@ impl TypeExpr {
                                 "Float" => TypeExpr::Float,
                                 "Bool" => TypeExpr::Bool,
                                 "String" => TypeExpr::String,
+                                "Never" => TypeExpr::Never,
                                 _ => TypeExpr::Named(name, Vec::new()),
                             };
                             ready = Some(Spanned::new(ty, span));
                         } else {
-                            stack.push(PatFrame::Label { name, span });
-                            cur_pat = Some(*inner);
+                            return Err((
+                                format!(
+                                    "Type arguments for `{}` must be enclosed in brackets (e.g. `{}[a]`)",
+                                    name, name
+                                ),
+                                span,
+                            ));
                         }
                     }
                     PatternParts::Tuple(mut elems) => {
@@ -1990,10 +2009,6 @@ impl TypeExpr {
                             });
                             cur_pat = Some(first);
                         }
-                    }
-                    PatternParts::List { mut head, rest } if rest.is_none() && head.len() == 1 => {
-                        stack.push(PatFrame::List { span });
-                        cur_pat = Some(head.pop().unwrap());
                     }
                     PatternParts::Record { mut fields, .. } => {
                         if fields.is_empty() {
@@ -2029,9 +2044,6 @@ impl TypeExpr {
                     return Ok(val);
                 };
                 match frame {
-                    PatFrame::Label { name, span } => {
-                        ready = Some(Spanned::new(TypeExpr::Named(name, vec![val]), span));
-                    }
                     PatFrame::Tuple {
                         span,
                         mut rem,
@@ -2044,9 +2056,6 @@ impl TypeExpr {
                         } else {
                             ready = Some(Spanned::new(TypeExpr::Tuple(done), span));
                         }
-                    }
-                    PatFrame::List { span } => {
-                        ready = Some(Spanned::new(TypeExpr::List(Box::new(val)), span));
                     }
                     PatFrame::Record {
                         span,
@@ -2081,8 +2090,8 @@ impl TypeExpr {
     }
 }
 
-/// Parses one or more single-parameter trait constraints on the LHS of `=>`,
-/// e.g. `Describe a` or `(Describe a, Size b)`.
+/// Parses one or more trait constraints on the LHS of `=>` or RHS of `where`,
+/// e.g. `To-String[a]`, `Accepts[pat, val] can e`, or `(To-String[a], Eq[b])`.
 pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>, (String, Span)> {
     fn parse_one(node: Spanned<AST>) -> Result<TraitConstraint, (String, Span)> {
         let node = AST::peel_groups(node);
@@ -2106,59 +2115,17 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 c.span = span;
                 Ok(c)
             }
-            AstParts::Sugar(Sugar::Form(items)) if items.len() >= 2 => {
-                let mut iter = items.into_iter();
-                let Some(head) = iter.next() else {
-                    unreachable!("checked items.len() >= 2");
-                };
-                let trait_name = match head.item.into_parts() {
-                    AstParts::Base(Base::Label(_, name)) => name,
-                    _ => {
-                        return Err((
-                            "Trait constraint must start with a capitalized trait name (e.g. `Describe a`)"
-                                .into(),
-                            head.span,
-                        ))
-                    }
-                };
-                let mut type_vars = Vec::with_capacity(iter.len());
-                if iter.len() == 1 {
-                    let arg = iter.next().expect("checked iter.len() == 1");
-                    match arg.item.into_parts() {
-                        AstParts::Base(Base::Symbol(sym)) => type_vars.push(sym),
-                        AstParts::Base(Base::Tuple(elems)) if !elems.is_empty() => {
-                            for el in elems {
-                                match el.item {
-                                    AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
-                                    _ => {
-                                        return Err((
-                                            "Trait constraint arguments must be lowercase type variables (e.g. `Accepts pat val`)"
-                                                .into(),
-                                            el.span,
-                                        ))
-                                    }
-                                }
-                            }
-                        }
+            AstParts::Sugar(Sugar::TypeApp(trait_name, args)) if !args.is_empty() => {
+                let mut type_vars = Vec::with_capacity(args.len());
+                for arg in args {
+                    match arg.item {
+                        AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
                         _ => {
                             return Err((
-                                "Trait constraint argument must be a lowercase type variable (e.g. `Describe a`)"
+                                "Trait constraint arguments must be lowercase type variables (e.g. `To-String[a]` or `Accepts[pat, val]`)"
                                     .into(),
                                 arg.span,
                             ))
-                        }
-                    }
-                } else {
-                    for arg in iter {
-                        match arg.item {
-                            AST::Base(Base::Symbol(sym)) => type_vars.push(sym),
-                            _ => {
-                                return Err((
-                                    "Trait constraint arguments must be lowercase type variables (e.g. `Accepts pat val`)"
-                                        .into(),
-                                    arg.span,
-                                ))
-                            }
                         }
                     }
                 }
@@ -2170,7 +2137,7 @@ pub fn parse_trait_constraints(ast: Spanned<AST>) -> Result<Vec<TraitConstraint>
                 })
             }
             _ => Err((
-                "Expected a trait constraint like `Describe a` or `(Describe a, Size b)` before `=>`"
+                "Expected a trait constraint like `To-String[a]` or `(To-String[a], Eq[b])`"
                     .into(),
                 span,
             )),

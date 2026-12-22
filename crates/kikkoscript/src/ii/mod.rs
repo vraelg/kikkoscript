@@ -1445,7 +1445,7 @@ pub(crate) fn data_to_ii_value_bounded(
                     Data::Tuple(items) if items.len() == 2 => {
                         let (Data::String(name), Data::Map(fields)) = (&items[0], &items[1]) else {
                             return Err(IIError::type_error(
-                                "`II-Record` expects `(String, Map String II)` payload".into(),
+                                "`II-Record` expects `(String, Map[String, II])` payload".into(),
                             ));
                         };
                         charge(&mut bytes_used, name.as_str().len())?;
@@ -1474,7 +1474,7 @@ pub(crate) fn data_to_ii_value_bounded(
                     }
                     _ => {
                         return Err(IIError::type_error(
-                            "`II-Record` expects `(String, Map String II)` payload".into(),
+                            "`II-Record` expects `(String, Map[String, II])` payload".into(),
                         ))
                     }
                 },

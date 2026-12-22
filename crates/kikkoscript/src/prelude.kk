@@ -8,12 +8,12 @@
 ; --- Core Nominal Algebraic Data Types & Records -----------------------------
 
 ;;; Optional value representing presence (`Some a`) or absence (`None`).
-type Option a =
+type Option[a] =
     | Some a
     | None
 
 ;;; Explicit success (`Ok a`) or failure (`Err e`) outcome.
-type Result a e =
+type Result[a, e] =
     | Ok a
     | Err e
 
@@ -43,32 +43,32 @@ record Byte-Slice-Cond = {
 }
 
 ;;; Condition payload for failed `unwrap` / `ok-unwrap` on `Err`.
-record Unwrap-Err-Cond e = {
+record Unwrap-Err-Cond[e] = {
     error :: e,
     message :: String,
 }
 
 ;;; Condition payload for failed `assert-eq` checks.
-record Assert-Eq-Cond a = {
+record Assert-Eq-Cond[a] = {
     actual :: a,
     expected :: a,
     message :: String,
 }
 
 ;;; Condition payload raised when a `where` boundary contract fails.
-record Contract-Fail a = {
+record Contract-Fail[a] = {
     contract :: String,
     value :: a,
 }
 
 ;;; Hygienic token-tree AST manipulated by compile-time `macro` functions.
 type Token-Tree =
-    | Block [[Token-Tree]]
-    | Brace [[Token-Tree]]
-    | Ns-Brace (String, [[Token-Tree]])
-    | List [Token-Tree]
-    | Set [Token-Tree]
-    | Form [Token-Tree]
+    | Block List[List[Token-Tree]]
+    | Brace List[List[Token-Tree]]
+    | Ns-Brace (String, List[List[Token-Tree]])
+    | List List[Token-Tree]
+    | Set List[Token-Tree]
+    | Form List[Token-Tree]
     | Iden String
     | Label String
     | Op String
@@ -508,7 +508,7 @@ macro some-pipe = [..args] -> do
                     | Err msg -> Err msg
                     | Ok steps -> build-steps (Form init-toks, steps)
                 end
-            | _ -> Err "`some-pipe` expects a trailing `do ... end` block of `a -> Option b` steps"
+            | _ -> Err "`some-pipe` expects a trailing `do ... end` block of `a -> Option[b]` steps"
         end
         | None -> Err "`some-pipe` expects an initial `Option` expression and a `do ... end` block"
     end
@@ -538,7 +538,7 @@ compose = outer inner value -> outer (inner value)
 ;;; `Int`, `Rat`, and `Float`, and backing polymorphic `inc`, `dec`, `sum`,
 ;;; `product`, and `std.stream.{ to-sum, to-product }`. Custom types can
 ;;; participate via `impl Arith for My-Type do ... end`.
-trait Arith a = do
+trait Arith[a] = do
     zero :: a
     one :: a
     add :: a -> a -> a
@@ -570,10 +570,10 @@ impl Arith for Float do
     mul = a b -> a * b
 end
 
-;;; Adds `one` to `n` (`Arith a => a -> a`, covering `Int`, `Rat`, `Float`, and custom impls).
+;;; Adds `one` to `n` (`Arith[a] => a -> a`, covering `Int`, `Rat`, `Float`, and custom impls).
 inc = n -> add n one
 
-;;; Subtracts `one` from `n` (`Arith a => a -> a`, covering `Int`, `Rat`, `Float`, and custom impls).
+;;; Subtracts `one` from `n` (`Arith[a] => a -> a`, covering `Int`, `Rat`, `Float`, and custom impls).
 dec = n -> sub n one
 
 ;;; Returns `true` when `n` is divisible by `2`.
@@ -632,7 +632,7 @@ end
 ;;; Removes elements of `coll` satisfying `pred`.
 remove = pred coll -> filter (complement pred) coll
 
-;;; Maps `transform :: a -> Option b` over `coll`, keeping `Some` payloads.
+;;; Maps `transform :: a -> Option[b]` over `coll`, keeping `Some` payloads.
 keep = transform coll -> do
     go = (acc, remaining) -> match remaining do
         | [] -> acc
@@ -644,7 +644,7 @@ keep = transform coll -> do
     go ([], coll)
 end
 
-;;; Maps `transform :: a -> [b]` over `coll` and concatenates results.
+;;; Maps `transform :: a -> List[b]` over `coll` and concatenates results.
 flat-map = transform coll -> do
     go = (acc, remaining) -> match remaining do
         | [] -> acc
@@ -867,10 +867,10 @@ some = probe coll -> do
     go coll
 end
 
-;;; Sums all elements of `nums` (`Arith a => [a] -> a`, returning `zero` on `[]`).
+;;; Sums all elements of `nums` (`Arith[a] => List[a] -> a`, returning `zero` on `[]`).
 sum = nums -> reduce add zero nums
 
-;;; Multiplies all elements of `nums` (`Arith a => [a] -> a`, returning `one` on `[]`).
+;;; Multiplies all elements of `nums` (`Arith[a] => List[a] -> a`, returning `one` on `[]`).
 product = nums -> reduce mul one nums
 
 ; --- Condition-First Partial Accessors (with Named Restarts) -----------------
@@ -960,7 +960,7 @@ result-or = fallback res -> match res do
     | Err _ -> fallback
 end
 
-;;; Converts `Option a` into `Result a e`, mapping `None` to `Err err` (data-last: `opt |> ok-or err`).
+;;; Converts `Option[a]` into `Result[a, e]`, mapping `None` to `Err err` (data-last: `opt |> ok-or err`).
 ok-or = err opt -> match opt do
     | Some inner -> Ok inner
     | None -> Err err
@@ -993,8 +993,8 @@ ok-unwrap = res -> do
     end
 end
 
-;;; Intersection-typed unwrap with fallback across both `Option a` and `Result a e`.
-unwrap-or :: a -> ([&] (Option a -> a) (Result a e -> a))
+;;; Intersection-typed unwrap with fallback across both `Option[a]` and `Result[a, e]`.
+unwrap-or :: a -> ([&] (Option[a] -> a) (Result[a, e] -> a))
 unwrap-or = fallback value -> match value do
     | Some inner -> inner
     | Ok inner -> inner
@@ -1002,8 +1002,8 @@ unwrap-or = fallback value -> match value do
     | Err _ -> fallback
 end
 
-;;; Intersection-typed unwrap across `Option a` and `Result a e` with `:use-value` restart.
-unwrap :: ([&] (Option a -> a can raise :std/unwrap-none) (Result a e -> a can raise :std/unwrap-err))
+;;; Intersection-typed unwrap across `Option[a]` and `Result[a, e]` with `:use-value` restart.
+unwrap :: ([&] (Option[a] -> a can raise :std/unwrap-none) (Result[a, e] -> a can raise :std/unwrap-err))
 unwrap = value -> do
     on-restart do
         | :use-value replacement -> replacement
@@ -1027,7 +1027,7 @@ map-option = transform opt -> match opt do
     | None -> None
 end
 
-;;; Flat-maps `transform :: a -> Option b` over `opt`.
+;;; Flat-maps `transform :: a -> Option[b]` over `opt`.
 option-and-then = transform opt -> match opt do
     | Some inner -> transform inner
     | None -> None
@@ -1045,7 +1045,7 @@ map-err = transform res -> match res do
     | Err reason -> Err (transform reason)
 end
 
-;;; Flat-maps `transform :: a -> Result b e` over `res`.
+;;; Flat-maps `transform :: a -> Result[b, e]` over `res`.
 result-and-then = transform res -> match res do
     | Ok inner -> transform inner
     | Err reason -> Err reason
@@ -1073,7 +1073,7 @@ list-sort-by = lte coll -> do
     sort coll
 end
 
-;;; Stable ascending sort over numeric lists (`Num a => [a] -> [a]`).
+;;; Stable ascending sort over numeric lists (`Num[a] => List[a] -> List[a]`).
 list-sort = coll -> list-sort-by (a b -> a <= b) coll
 
 ; --- Condition & Warning Combinators -----------------------------------------
@@ -1171,7 +1171,7 @@ map-get-or = key fallback coll -> option-or fallback (map-get key coll)
 map-update = key fallback transform coll ->
     map-assoc key (transform (map-get-or key fallback coll)) coll
 
-;;; Counts occurrences of each distinct element in `coll`, returning `Map a Int`.
+;;; Counts occurrences of each distinct element in `coll`, returning `Map[a, Int]`.
 frequencies = coll -> reduce (acc item -> map-update item 0 inc acc) {} coll
 
 ;;; Groups elements of `coll` into a map keyed by `key-fn item`, preserving order
@@ -1268,36 +1268,36 @@ set-is-subset = superset candidate -> all (item -> set-has item superset) (set-t
 
 ;;; Open polymorphic collection-pouring protocol (`source |> into target` or
 ;;; `into target source`). Built-in impls cover lists, sets, and maps; user
-;;; collections can participate by implementing `impl Into for (Target, Source)`.
-trait Into target source = do
+;;; collections can participate by implementing `impl Into for [Target, Source]`.
+trait Into[target, source] = do
     into :: target -> source -> target
 end
 
-impl Into for ([a], [a]) do
+impl Into for [List[a], List[a]] do
     into = target source -> target ++ source
 end
 
-impl Into for ([a], Set a) do
+impl Into for [List[a], Set[a]] do
     into = target source -> target ++ set-to-list source
 end
 
-impl Into for ([(k, v)], Map k v) do
+impl Into for [List[(k, v)], Map[k, v]] do
     into = target source -> target ++ map-entries source
 end
 
-impl Into for (Set a, [a]) do
+impl Into for [Set[a], List[a]] do
     into = target source -> set-union (set-from source) target
 end
 
-impl Into for (Set a, Set a) do
+impl Into for [Set[a], Set[a]] do
     into = target source -> set-union source target
 end
 
-impl Into for (Map k v, [(k, v)]) do
+impl Into for [Map[k, v], List[(k, v)]] do
     into = target source -> map-merge (map-from source) target
 end
 
-impl Into for (Map k v, Map k v) do
+impl Into for [Map[k, v], Map[k, v]] do
     into = target source -> map-merge source target
 end
 
@@ -1325,7 +1325,7 @@ str-byte-slice = start stop text -> do
     end
 end
 
-;;; Returns the `idx`-th UAX #29 Extended Grapheme Cluster of `text` (`Option String`).
+;;; Returns the `idx`-th UAX #29 Extended Grapheme Cluster of `text` (`Option[String]`).
 str-at = str-grapheme-at
 
 ;;; Backward-compatible alias for Elixir-style grapheme-first `str-len`.
@@ -1337,7 +1337,7 @@ str-grapheme-slice = str-slice
 ;;; Zero-blowup UTF-8 byte-buffer view of `text` (`String -> Bytes`).
 str-to-bytes = bytes-from-str
 
-;;; Returns the raw UTF-8 byte values of `text` as `[Int]`; prefer `str-to-bytes` for `Bytes`.
+;;; Returns the raw UTF-8 byte values of `text` as `List[Int]`; prefer `str-to-bytes` for `Bytes`.
 str-bytes = text -> bytes-to-list (bytes-from-str text)
 
 ;;; Reverses `text` by UAX #29 Extended Grapheme Clusters so combining marks stay attached.
@@ -1397,7 +1397,7 @@ end
 ;;; Implement `impl To-String for My-Type do to-string = ... end` for custom types;
 ;;; sealed `opaque` types refuse interpolation and `to-string` unless explicitly implemented.
 ;;; For universal bounded diagnostic/debug rendering, use `inspect`.
-trait To-String a = do
+trait To-String[a] = do
     to-string :: a -> String
 end
 
@@ -1433,29 +1433,29 @@ impl To-String for Bytes do
     to-string = b -> __prim-to-string b
 end
 
-impl To-String for [a] where To-String a do
+impl To-String for List[a] where To-String[a] do
     to-string = xs -> "[" ~ str-join ", " (map to-string xs) ~ "]"
 end
 
-impl To-String for Option a where To-String a do
+impl To-String for Option[a] where To-String[a] do
     to-string = opt -> match opt do
         | Some x -> "Some " ~ to-string x
         | None -> "None"
     end
 end
 
-impl To-String for Result a e where (To-String a, To-String e) do
+impl To-String for Result[a, e] where (To-String[a], To-String[e]) do
     to-string = res -> match res do
         | Ok x -> "Ok " ~ to-string x
         | Err err -> "Err " ~ to-string err
     end
 end
 
-impl To-String for Set a where To-String a do
+impl To-String for Set[a] where To-String[a] do
     to-string = s -> "#{" ~ str-join ", " (map to-string (set-to-list s)) ~ "}"
 end
 
-impl To-String for Map k v where (To-String k, To-String v) do
+impl To-String for Map[k, v] where (To-String[k], To-String[v]) do
     to-string = m -> do
         entries = map-entries m
         if is-empty entries then
@@ -1465,15 +1465,15 @@ impl To-String for Map k v where (To-String k, To-String v) do
     end
 end
 
-impl To-String for (a, b) where (To-String a, To-String b) do
+impl To-String for (a, b) where (To-String[a], To-String[b]) do
     to-string = (x, y) -> "(" ~ to-string x ~ ", " ~ to-string y ~ ")"
 end
 
-impl To-String for (a, b, c) where (To-String a, To-String b, To-String c) do
+impl To-String for (a, b, c) where (To-String[a], To-String[b], To-String[c]) do
     to-string = (x, y, z) -> "(" ~ to-string x ~ ", " ~ to-string y ~ ", " ~ to-string z ~ ")"
 end
 
-impl To-String for (a, b, c, d) where (To-String a, To-String b, To-String c, To-String d) do
+impl To-String for (a, b, c, d) where (To-String[a], To-String[b], To-String[c], To-String[d]) do
     to-string = (w, x, y, z) -> "(" ~ to-string w ~ ", " ~ to-string x ~ ", " ~ to-string y ~ ", " ~ to-string z ~ ")"
 end
 

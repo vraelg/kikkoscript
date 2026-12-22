@@ -1009,6 +1009,7 @@ fn is_reserved_rename_name(name: &str) -> bool {
             | "Regex"
             | "Any"
             | "Never"
+            | "List"
             | "Set"
             | "Map"
             | "Seq"
@@ -2088,7 +2089,7 @@ mod tests {
     fn lsp_expanded_definitions_signature_help_and_doc_hovers() {
         let doc = concat!(
             ";;; Renderable trait.\n",                                      // line 0
-            "trait Show a = do show :: a -> String end\n",                  // line 1
+            "trait Show[a] = do show :: a -> String end\n",                 // line 1
             ";;; Validated TCP port.\n",                                    // line 2
             "type Port = Int where n -> n >= 1 and n <= 65535\n",           // line 3
             "impl Show for Port do\n",                                      // line 4
@@ -2574,7 +2575,7 @@ mod tests {
         let doc_text = concat!(
             ";;; Sample doc comment\n",
             "effect Audit\n",
-            "trait Show a = do\n",
+            "trait Show[a] = do\n",
             "    show :: a -> String\n",
             "end\n",
             "record User = { age :: Int }\n",
@@ -3001,7 +3002,7 @@ mod tests {
         let lib_src = concat!(
             "@pub { Port, Show, render, Box-Item, sub, make-port, wrap-inc }\n",                 // line 0
             "opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535\n", // line 1
-            "trait Show a = do\n",                                                               // line 2
+            "trait Show[a] = do\n",                                                              // line 2
             "    render :: a -> String\n",                                                       // line 3
             "end\n",                                                                             // line 4
             "record Box-Item = { val :: Int }\n",                                                // line 5
@@ -3494,7 +3495,7 @@ mod tests {
             ";;; Decoy doc mentioning @pub { Inner-Pt as Point, Inner-Eff as Public-Eff, Inner-Tr as Public-Tr }\n",
             "record Inner-Pt = { x :: Int }\n",
             "effect Inner-Eff\n",
-            "trait Inner-Tr a = do\n",
+            "trait Inner-Tr[a] = do\n",
             "    show-it :: a -> String\n",
             "end\n",
             "record Foo = { a :: Int }\n",
@@ -3671,7 +3672,7 @@ mod tests {
             .unwrap();
         let types_after_tr = apply_lsp_edits(types_src, c6.get(&types_uri).unwrap().as_array().unwrap());
         assert!(
-            types_after_tr.contains("trait Inner-Tr a = do")
+            types_after_tr.contains("trait Inner-Tr[a] = do")
                 && types_after_tr.contains("Inner-Tr as My-Tr,"),
             "R2-H1 Public-Tr->My-Tr corrupted types.kk:\n{}",
             types_after_tr
@@ -4038,5 +4039,118 @@ mod tests {
             "R3-L1 shadowed function-equation param `f x = do x := 2 end` must NOT suggest `mut ` on outer `x = 1`, got {:?}",
             fn_eq_fixes
         );
+    }
+
+    #[test]
+    fn lsp_semantic_tokens_distinguishes_builtin_list_type_from_token_tree_list_ctor() {
+        let src = concat!(
+            "type My-Tree =\n",                      // line 0
+            "    | Block List[List[My-Tree]]\n",     // line 1
+            "    | List List[My-Tree]\n",            // line 2
+            "f :: List[Int] -> My-Tree\n",           // line 3
+            "f = _ -> List []\n",                    // line 4
+            "g = t -> match t do\n",                 // line 5
+            "    | List _ -> 1\n",                   // line 6
+            "    | _ -> 0\n",                        // line 7
+            "end\n",                                 // line 8
+            "h = tt -> match tt do\n",               // line 9
+            "    | List _ -> List []\n",             // line 10 (prelude Token-Tree::List)
+            "    | _ -> tt\n",                       // line 11
+            "end\n",                                 // line 12
+        );
+        let analysis = analyze_document(Source::named(src, "list_ctor_vs_type.kk"));
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "expected zero diagnostics, got {:?}",
+            analysis.diagnostics
+        );
+        let tok_type_idx = SEMANTIC_TOKEN_TYPES
+            .iter()
+            .position(|t| *t == "type")
+            .unwrap() as u32;
+        let tok_enum_member_idx = SEMANTIC_TOKEN_TYPES
+            .iter()
+            .position(|t| *t == "enumMember")
+            .unwrap() as u32;
+        let mod_default_lib = 1u32
+            << SEMANTIC_TOKEN_MODIFIERS
+                .iter()
+                .position(|m| *m == "defaultLibrary")
+                .unwrap();
+
+        let tokens = &analysis.semantic_tokens;
+        let token_at = |line: u32, col: u32| {
+            tokens
+                .iter()
+                .find(|t| t.line == line && t.start_char == col && t.length == 4)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing 4-char token at line {}, col {} in {:?}",
+                        line, col, tokens
+                    )
+                })
+        };
+
+        // Line 1: `    | Block List[List[My-Tree]]` -> both `List`s are builtin type `List`
+        let l1_first = token_at(1, 12);
+        assert_eq!(l1_first.token_type, tok_type_idx);
+        assert_ne!(l1_first.modifiers & mod_default_lib, 0);
+        let l1_second = token_at(1, 17);
+        assert_eq!(l1_second.token_type, tok_type_idx);
+        assert_ne!(l1_second.modifiers & mod_default_lib, 0);
+
+        // Line 2: `    | List List[My-Tree]` -> col 6 is enumMember ctor, col 11 is builtin type `List`
+        let l2_ctor = token_at(2, 6);
+        assert_eq!(l2_ctor.token_type, tok_enum_member_idx);
+        let l2_type = token_at(2, 11);
+        assert_eq!(l2_type.token_type, tok_type_idx);
+        assert_ne!(l2_type.modifiers & mod_default_lib, 0);
+
+        // Line 3: `f :: List[Int] -> My-Tree` -> col 5 is builtin type `List`
+        let l3_type = token_at(3, 5);
+        assert_eq!(l3_type.token_type, tok_type_idx);
+        assert_ne!(l3_type.modifiers & mod_default_lib, 0);
+
+        // Line 4: `f = _ -> List []` -> col 9 is enumMember ctor
+        let l4_ctor = token_at(4, 9);
+        assert_eq!(l4_ctor.token_type, tok_enum_member_idx);
+
+        // Line 6: `    | List _ -> 1` -> col 6 is enumMember pattern ctor
+        let l6_pat = token_at(6, 6);
+        assert_eq!(l6_pat.token_type, tok_enum_member_idx);
+
+        // Second file: prelude `Token-Tree::List` (no local `List` constructor) vs builtin `List[Int]`
+        let prelude_src = concat!(
+            "xs :: List[Int] = [1, 2]\n",               // line 0
+            "unwrap-list = tt -> match tt do\n",        // line 1
+            "    | List items -> List items\n",         // line 2
+            "    | other -> other\n",                   // line 3
+            "end\n",                                    // line 4
+        );
+        let p_analysis = analyze_document(Source::named(prelude_src, "prelude_list_ctor.kk"));
+        assert!(
+            p_analysis.diagnostics.is_empty(),
+            "expected zero diagnostics on prelude Token-Tree::List doc, got {:?}",
+            p_analysis.diagnostics
+        );
+        let p_token_at = |line: u32, col: u32| {
+            p_analysis
+                .semantic_tokens
+                .iter()
+                .find(|t| t.line == line && t.start_char == col && t.length == 4)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing 4-char token at line {}, col {} in {:?}",
+                        line, col, p_analysis.semantic_tokens
+                    )
+                })
+        };
+        let p0_type = p_token_at(0, 6);
+        assert_eq!(p0_type.token_type, tok_type_idx);
+        assert_ne!(p0_type.modifiers & mod_default_lib, 0);
+        let p2_pat = p_token_at(2, 6);
+        assert_eq!(p2_pat.token_type, tok_enum_member_idx);
+        let p2_expr = p_token_at(2, 20);
+        assert_eq!(p2_expr.token_type, tok_enum_member_idx);
     }
 }

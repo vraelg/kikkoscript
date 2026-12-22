@@ -24,7 +24,6 @@ module.exports = grammar({
   word: $ => $.identifier,
 
   conflicts: $ => [
-    [$.impl_declaration, $.type_primary],
     [$.use_list],
     [$.nominal_record_literal],
     [$.tuple_or_group],
@@ -134,12 +133,22 @@ module.exports = grammar({
       seq('on-effect', optional($._ident), 'do', repeat(choice('\n', $.handle_arm)), 'end'),
     ),
 
+    type_params: $ => seq(
+      '[',
+      repeat('\n'),
+      $._ident,
+      repeat(seq(',', repeat('\n'), $._ident)),
+      optional(','),
+      repeat('\n'),
+      ']',
+    ),
+
     type_declaration: $ => choice(
       seq(
         'opaque',
         'type',
         $.label,
-        repeat($._ident),
+        optional($.type_params),
         '=',
         repeat('\n'),
         choice($.adt_block, $.adt_variants),
@@ -147,7 +156,7 @@ module.exports = grammar({
       seq(
         'type',
         $.label,
-        repeat($._ident),
+        optional($.type_params),
         '=',
         repeat('\n'),
         $._type_body,
@@ -175,20 +184,20 @@ module.exports = grammar({
     adt_variant: $ => prec.right(seq(
       '|',
       $.label,
-      optional(choice($.type_negation, $.type_application, $.type_primary)),
+      optional(choice($.type_negation, $.type_reduction, $.type_application, $.type_primary)),
     )),
 
     adt_variant_cont: $ => prec.right(seq(
       contOp('|'),
       $.label,
-      optional(choice($.type_negation, $.type_application, $.type_primary)),
+      optional(choice($.type_negation, $.type_reduction, $.type_application, $.type_primary)),
     )),
 
     record_declaration: $ => seq(
       optional('opaque'),
       'record',
       $.label,
-      repeat($._ident),
+      optional($.type_params),
       '=',
       '{',
       repeat(choice('\n', seq($._field_name, '::', $._type_expr, optional(',')))),
@@ -270,19 +279,52 @@ module.exports = grammar({
     trait_declaration: $ => seq(
       'trait',
       $.label,
-      repeat1($._ident),
+      $.type_params,
       optional(seq('can', $._ident)),
       optional('='),
       $.block,
     ),
 
+    _impl_constraint_atom: $ => seq(
+      $.type_application,
+      optional(seq('can', $._effect_row)),
+    ),
+
+    _impl_constraints: $ => choice(
+      $._impl_constraint_atom,
+      seq(
+        '(',
+        repeat('\n'),
+        $._impl_constraint_atom,
+        repeat(seq(',', repeat('\n'), $._impl_constraint_atom)),
+        optional(','),
+        repeat('\n'),
+        ')',
+      ),
+    ),
+
+    impl_multi_target: $ => seq(
+      '[',
+      repeat('\n'),
+      $._type_expr,
+      ',',
+      repeat('\n'),
+      $._type_expr,
+      repeat(seq(',', repeat('\n'), $._type_expr)),
+      optional(','),
+      repeat('\n'),
+      ']',
+    ),
+
     impl_declaration: $ => seq(
       'impl',
-      optional(seq($._type_expr, '=>')),
+      optional(seq($._impl_constraints, '=>')),
       $.label,
-      optional('for'),
-      $._type_expr,
-      optional(seq('can', $._effect_row)),
+      'for',
+      choice(
+        seq($.impl_multi_target, optional(seq('can', $._effect_row))),
+        $._type_expr,
+      ),
       optional(seq('where', $._type_expr)),
       optional('='),
       $.impl_block,
@@ -784,6 +826,7 @@ module.exports = grammar({
       $.type_intersection,
       $.type_has_fields,
       $.type_negation,
+      $.type_reduction,
       $.type_application,
       $.type_primary,
     ),
@@ -804,7 +847,21 @@ module.exports = grammar({
 
     type_negation: $ => prec.right(4, seq('not', choice($.type_negation, $.type_application, $.type_primary))),
 
-    type_application: $ => prec.left(5, seq(choice($.type_application, $.type_primary), $.type_primary)),
+    type_reduction: $ => prec.left(5, seq(
+      choice('[&]', '[|]'),
+      repeat1(choice($.type_negation, $.type_application, $.type_primary)),
+    )),
+
+    type_application: $ => prec(5, seq(
+      $.label,
+      '[',
+      repeat('\n'),
+      $._type_expr,
+      repeat(seq(',', repeat('\n'), $._type_expr)),
+      optional(','),
+      repeat('\n'),
+      ']',
+    )),
 
     type_function: $ => prec.right(2, seq(
       $._type_expr,
@@ -817,8 +874,8 @@ module.exports = grammar({
       $._ident,
       '..',
       seq('..', $._ident),
-      seq(choice('raise', 'warn'), choice($.keyword, seq('(', $.keyword, repeat(seq(',', $.keyword)), optional(','), ')'))),
-      seq('(', optional(seq($._effect_row, repeat(seq(',', $._effect_row)), optional(','))), ')'),
+      seq(choice('raise', 'warn'), choice($.keyword, seq('(', repeat('\n'), $.keyword, repeat(seq(',', repeat('\n'), $.keyword)), optional(','), repeat('\n'), ')'))),
+      seq('(', repeat('\n'), optional(seq($._effect_row, repeat(seq(',', repeat('\n'), $._effect_row)), optional(','))), repeat('\n'), ')'),
     ),
 
     type_union: $ => prec.left(3, seq($._type_expr, '|', $._type_expr)),
@@ -841,9 +898,6 @@ module.exports = grammar({
       $.string,
       $.single_string,
       $.number,
-      '[&]',
-      '[|]',
-      seq('[', $._type_expr, ']'),
       seq('(', optional(seq($._type_expr, repeat(seq(',', $._type_expr)), optional(','))), ')'),
       $.type_record,
     ),

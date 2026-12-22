@@ -1431,7 +1431,9 @@ impl Unifier {
                 PortableTypeExpr::LitInt(n) => n.to_string(),
                 PortableTypeExpr::LitString(s) => format!("{:?}", s),
                 PortableTypeExpr::LitKeyword(k) => format!(":{}", k),
-                PortableTypeExpr::List(inner) => format!("[{}]", fmt_portable(inner, depth + 1)),
+                PortableTypeExpr::List(inner) => {
+                    format!("List[{}]", fmt_portable(inner, depth + 1))
+                }
                 PortableTypeExpr::Tuple(xs) => {
                     let parts: Vec<String> =
                         xs.iter().map(|x| fmt_portable(x, depth + 1)).collect();
@@ -1459,7 +1461,7 @@ impl Unifier {
                     } else {
                         let parts: Vec<String> =
                             args.iter().map(|a| fmt_portable(a, depth + 1)).collect();
-                        format!("{} {}", disp, parts.join(" "))
+                        format!("{}[{}]", disp, parts.join(", "))
                     }
                 }
                 PortableTypeExpr::Union(ms) => {

@@ -6,18 +6,18 @@
 ;;; Specification of a boolean command-line flag (`--verbose`, `-v`).
 record Flag-Spec = {
     name :: String,
-    short :: Option String,
+    short :: Option[String],
     help :: String,
 }
 
 ;;; Specification of a value-taking command-line option (`--output FILE`, `-o FILE`).
 record Opt-Spec = {
     name :: String,
-    short :: Option String,
+    short :: Option[String],
     value-name :: String,
     required :: Bool,
     multiple :: Bool,
-    default :: Option String,
+    default :: Option[String],
     help :: String,
 }
 
@@ -33,10 +33,10 @@ record Cmd-Info = {
     name :: String,
     version :: String,
     about :: String,
-    flags :: [Flag-Spec],
-    opts :: [Opt-Spec],
-    args :: [Arg-Spec],
-    subcommands :: [Cmd-Spec],
+    flags :: List[Flag-Spec],
+    opts :: List[Opt-Spec],
+    args :: List[Arg-Spec],
+    subcommands :: List[Cmd-Spec],
 }
 
 ;;; Declarative specification of a CLI command or subcommand.
@@ -45,11 +45,11 @@ type Cmd-Spec =
 
 ;;; Parsed command-line invocation produced by `parse-args` / `parse-env-args`.
 record Parsed-Cli = {
-    command :: [String],
-    flags :: Set String,
-    opts :: Map String [String],
-    args :: [String],
-    rest :: [String],
+    command :: List[String],
+    flags :: Set[String],
+    opts :: Map[String, List[String]],
+    args :: List[String],
+    rest :: List[String],
 }
 
 ;;; Outcome of parsing CLI arguments: parsed result, auto-generated help/version
@@ -70,7 +70,7 @@ std = mod do
         }
 
         ;;; Constructs a `Flag-Spec` (`--name`, optional `-short`, description).
-        flag-spec :: String -> Option String -> String -> Flag-Spec
+        flag-spec :: String -> Option[String] -> String -> Flag-Spec
         flag-spec = name short help -> Flag-Spec {
             name = name,
             short = short,
@@ -78,7 +78,7 @@ std = mod do
         }
 
         ;;; Constructs an optional single-value `Opt-Spec` (`--name VALUE`).
-        opt-spec :: String -> Option String -> String -> String -> Opt-Spec
+        opt-spec :: String -> Option[String] -> String -> String -> Opt-Spec
         opt-spec = name short value-name help -> Opt-Spec {
             name = name,
             short = short,
@@ -295,7 +295,7 @@ std = mod do
 
         ;;; Parses `argv` purely against `spec`, returning `Cli-Ok`, `Cli-Help`,
         ;;; `Cli-Version`, or `Cli-Err`.
-        parse-args :: Cmd-Spec -> [String] -> Cli-Outcome
+        parse-args :: Cmd-Spec -> List[String] -> Cli-Outcome
         parse-args = spec argv -> match spec do
             | Cmd-Spec info -> parse-with-path (spec, [info.name], argv)
         end
@@ -309,7 +309,7 @@ std = mod do
         has-flag = name parsed -> set-has name parsed.flags
 
         ;;; Returns the last value supplied for option `name`, or `None`.
-        get-opt :: String -> Parsed-Cli -> Option String
+        get-opt :: String -> Parsed-Cli -> Option[String]
         get-opt = name parsed -> match map-get name parsed.opts do
             | Some vs -> match list-reverse vs do
                 | [last-v, .._] -> Some last-v
@@ -323,14 +323,14 @@ std = mod do
         get-opt-or = name fallback parsed -> option-or fallback (get-opt name parsed)
 
         ;;; Returns all values supplied for repeated option `name` in order.
-        get-opts :: String -> Parsed-Cli -> [String]
+        get-opts :: String -> Parsed-Cli -> List[String]
         get-opts = name parsed -> match map-get name parsed.opts do
             | Some vs -> vs
             | None -> []
         end
 
         ;;; Returns the 0-based positional argument at `idx`, or `None`.
-        get-arg :: Int -> Parsed-Cli -> Option String
+        get-arg :: Int -> Parsed-Cli -> Option[String]
         get-arg = idx parsed -> nth-opt (idx, parsed.args)
     end
 end

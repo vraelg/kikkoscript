@@ -1180,6 +1180,7 @@ impl Hoister {
             trait_name: decl.trait_name,
             trait_span: decl.trait_span,
             target: decl.target,
+            target_is_multi: decl.target_is_multi,
             effect: decl.effect,
             dict_sym: dict_unique,
             dict_field_name: decl.dict_field_name,

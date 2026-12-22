@@ -296,16 +296,16 @@ block-res = do
     99
 end
 
-base :: Map Keyword (Int | Bool)
+base :: Map[Keyword, Int | Bool]
 base = { :db/pool 8, :keep true }
-cfg :: Map Keyword (String | Int | Bool)
+cfg :: Map[Keyword, String | Int | Bool]
 cfg = #:db{
     :host "localhost",
     :port 5432,
     :_/debug true,
     :net/tls false,
 }
-merged :: Map Keyword (Int | Bool)
+merged :: Map[Keyword, Int | Bool]
 merged = #:db{ ..base, :port 6432 }
 empty-ns = #:empty{}
 
@@ -408,8 +408,8 @@ eprintln true
     to-string (bytes-from-list [1, 2]),
     to-string [1, 2],
     to-string (Some 7),
-    to-string (Ok "yes" :: Result String String),
-    to-string (Err 404 :: Result String Int),
+    to-string (Ok "yes" :: Result[String, String]),
+    to-string (Err 404 :: Result[String, Int]),
     to-string #{:k},
     to-string { :a 1 },
     to-string (1, "x"),
@@ -582,13 +582,13 @@ f = 1.5
         ])
     );
 
-    // Polymorphic `+` infers `Num a =>` (never `Add a =>`).
+    // Polymorphic `+` infers `Num[a] =>` (never `Add[a] =>`).
     let inferred = typecheck_with_prelude(Source::source("a b -> a + b"))
         .expect("polymorphic + must typecheck");
     let sig = inferred.to_string();
     assert!(
-        sig.contains("Num ") && !sig.contains("Add "),
-        "expected `Num a =>`, got: {}",
+        sig.contains("Num[") && !sig.contains("Add["),
+        "expected `Num[a] =>`, got: {}",
         sig
     );
 
@@ -816,7 +816,7 @@ type Tag = | Tag Int
 impl Display for Tag do
     to-string = match do | Tag n -> "tag:" ~ to-string n end
 end
-render :: Display a => a -> String
+render :: Display[a] => a -> String
 render = x -> to-string x
 (render (Tag 7), "v=${Tag 9}")
 "#,

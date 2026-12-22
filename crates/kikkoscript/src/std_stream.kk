@@ -7,12 +7,12 @@
 ;;;; `std.concurrency` bounded queues.
 
 ;;; Push-fold step outcome signaling continuation or early termination.
-type Stream-Step a =
+type Stream-Step[a] =
     | Continue a
     | Reduced a
 
 ;;; Composable push-fold consumer record (`init`, `step`, `complete`).
-record Sink i s c = {
+record Sink[i, s, c] = {
     init :: i,
     step :: s,
     complete :: c,
@@ -72,7 +72,7 @@ std = mod do
             complete = downstream.complete,
         }
 
-        ;;; Applies `f :: a -> Option b`, forwarding `Some v` values and dropping `None`.
+        ;;; Applies `f :: a -> Option[b]`, forwarding `Some v` values and dropping `None`.
         keeping = f downstream -> Sink {
             init = downstream.init,
             step = acc item -> match f item do
@@ -165,7 +165,7 @@ std = mod do
             complete = (_, acc) -> downstream.complete acc,
         }
 
-        ;;; Groups items into fixed-size `[a]` batches of `size` (clamped to `>= 1`),
+        ;;; Groups items into fixed-size `List[a]` batches of `size` (clamped to `>= 1`),
         ;;; flushing any trailing partial batch when the stream completes.
         chunk = size downstream -> do
             cap = if size <= 0 then 1 else size
@@ -193,28 +193,28 @@ std = mod do
 
         ; --- Composable First-Class `Sink` Records ---------------------------
 
-        ;;; Collects items into a list `[a]` (O(1) amortized append via FBIP).
+        ;;; Collects items into a list `List[a]` (O(1) amortized append via FBIP).
         to-list = Sink {
             init = -> [],
             step = acc item -> Continue [..acc, item],
             complete = identity,
         }
 
-        ;;; Collects items into a persistent `Set a`.
+        ;;; Collects items into a persistent `Set[a]`.
         to-set = Sink {
             init = -> set-empty (),
             step = acc item -> Continue (set-conj item acc),
             complete = identity,
         }
 
-        ;;; Collects `(k, v)` pairs into a persistent `Map k v`.
+        ;;; Collects `(k, v)` pairs into a persistent `Map[k, v]`.
         to-map = Sink {
             init = -> {},
             step = acc (k, v) -> Continue (map-assoc k v acc),
             complete = identity,
         }
 
-        ;;; Indexes items into a persistent `Map k a` keyed by `key-fn item`.
+        ;;; Indexes items into a persistent `Map[k, a]` keyed by `key-fn item`.
         to-map-by = key-fn -> Sink {
             init = -> {},
             step = acc item -> Continue (map-assoc (key-fn item) item acc),
@@ -249,14 +249,14 @@ std = mod do
             complete = identity,
         }
 
-        ;;; Captures the first surviving item as `Option a` and stops immediately.
+        ;;; Captures the first surviving item as `Option[a]` and stops immediately.
         to-first = Sink {
             init = -> None,
             step = _ item -> Reduced (Some item),
             complete = identity,
         }
 
-        ;;; Captures the last surviving item as `Option a` in O(1) space.
+        ;;; Captures the last surviving item as `Option[a]` in O(1) space.
         to-last = Sink {
             init = -> None,
             step = _ item -> Continue (Some item),
@@ -336,14 +336,14 @@ std = mod do
         ;;; Drives a list directly into `sink` with no intermediate transform.
         collect-raw = sink coll -> collect sink identity coll
 
-        ;;; Collects a transformed stream into a `[a]` list.
+        ;;; Collects a transformed stream into a `List[a]` list.
         into-list = xform coll -> collect to-list xform coll
-        ;;; Collects a transformed stream into a persistent `Set a`.
+        ;;; Collects a transformed stream into a persistent `Set[a]`.
         into-set = xform coll -> collect to-set xform coll
-        ;;; Collects a transformed stream of `(k, v)` pairs into a `Map k v`.
+        ;;; Collects a transformed stream of `(k, v)` pairs into a `Map[k, v]`.
         into-map = xform coll -> collect to-map xform coll
 
-        ;;; Clojure-style reducing entry point using a raw `acc item -> Stream-Step acc` step.
+        ;;; Clojure-style reducing entry point using a raw `acc item -> Stream-Step[acc]` step.
         transduce = xform step-fn init-val coll ->
             collect (Sink { init = -> init-val, step = step-fn, complete = identity }) xform coll
 
@@ -357,7 +357,7 @@ std = mod do
             complete = identity,
         }) xform coll
 
-        ;;; Drains any pull source / `std.concurrency` queue (`{ recv :: () -> Option a can e | r }`)
+        ;;; Drains any pull source / `std.concurrency` queue (`{ recv :: () -> Option[a] can e | r }`)
         ;;; through `xform` into `sink` until `None` or early `Reduced`.
         collect-queue = sink xform queue -> do
             s = xform sink

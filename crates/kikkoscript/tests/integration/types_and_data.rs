@@ -120,7 +120,7 @@ odd  = n -> if n == 0 then false else even (n - 1)
     assert!(inferred.effects.is_empty(), "program should be pure");
     assert_eq!(
         inferred.to_string(),
-        "(Int, String, Int, String, [Int], Int, Rat, Int, Bool)"
+        "(Int, String, Int, String, List[Int], Int, Rat, Int, Bool)"
     );
     assert_eq!(
         run(closure).unwrap(),
@@ -140,11 +140,11 @@ odd  = n -> if n == 0 then false else even (n - 1)
     // Constrained operator schemes pretty-print cleanly.
     assert_eq!(
         typecheck(Source::source("(a, b) -> a + b")).unwrap().to_string(),
-        "Num a => (a, a) -> a"
+        "Num[a] => (a, a) -> a"
     );
     assert_eq!(
         typecheck(Source::source("x -> x * x")).unwrap().to_string(),
-        "Num a => a -> a"
+        "Num[a] => a -> a"
     );
 
     // 2. Static type errors caught BEFORE execution
@@ -171,7 +171,7 @@ fn remy_open_records_variants_polymorphic_modules_and_mut_soundness() {
 
     // 1. Open Rémy structural records + declared ADTs + polymorphic modules
     let src = r#"
-type Option a =
+type Option[a] =
     | Some a
     | None
 
@@ -215,7 +215,7 @@ opts = [Some 1, None]
     let (closure, inferred) =
         compile_checked(Source::source(src)).expect("open rows & poly modules must type-check");
     assert!(inferred.effects.is_empty());
-    assert!(inferred.to_string().contains("[Option Int]"));
+    assert!(inferred.to_string().contains("List[Option[Int]]"));
     assert!(run(closure).is_ok());
 
     // Open record function prints round-trippable `{ x :: a, .. } -> a`
@@ -411,18 +411,18 @@ end
 
     // Verify exact inferred types of key prelude functions via `Session::type_of`
     let session = Session::with_prelude().unwrap();
-    assert_eq!(session.type_of("count").unwrap().to_string(), "[a] -> Int");
+    assert_eq!(session.type_of("count").unwrap().to_string(), "List[a] -> Int");
     assert_eq!(
         session.type_of("map").unwrap().to_string(),
-        "(a -> b can e) -> [a] -> [b] can e"
+        "(a -> b can e) -> List[a] -> List[b] can e"
     );
     assert_eq!(
         session.type_of("filter").unwrap().to_string(),
-        "(a -> Bool can e) -> [a] -> [a] can e"
+        "(a -> Bool can e) -> List[a] -> List[a] can e"
     );
     assert_eq!(
         session.type_of("first").unwrap().to_string(),
-        "[a] -> a can raise :std/empty-list"
+        "List[a] -> a can raise :std/empty-list"
     );
     assert_eq!(
         session.type_of("run-state").unwrap().to_string(),
@@ -434,7 +434,7 @@ end
     );
     assert_eq!(
         session.type_of("map Some [1, 2]").unwrap().to_string(),
-        "[Option Int]"
+        "List[Option[Int]]"
     );
     // Polymorphic `[&]` `unwrap` & `unwrap-or` narrow return type AND exact condition row per arm,
     // while pure-HM split helpers (`option-unwrap`, `ok-unwrap`, `option-or`, `result-or`) work in HOFs.
@@ -456,19 +456,19 @@ end
     );
     assert_eq!(
         session.type_of("map option-unwrap [Some 1, Some 2]").unwrap().to_string(),
-        "[Int] can raise :std/unwrap-none"
+        "List[Int] can raise :std/unwrap-none"
     );
     assert_eq!(
         session.type_of("map ok-unwrap [Ok 1, Ok 2]").unwrap().to_string(),
-        "[Int] can raise :std/unwrap-err"
+        "List[Int] can raise :std/unwrap-err"
     );
     assert_eq!(
         session.type_of("map (option-or 0) [Some 1, None]").unwrap().to_string(),
-        "[Int]"
+        "List[Int]"
     );
     assert_eq!(
         session.type_of("map (result-or 0) [Ok 1, Err 'bad']").unwrap().to_string(),
-        "[Int]"
+        "List[Int]"
     );
     assert!(
         session.type_of("unwrap 42").is_err(),
@@ -482,14 +482,14 @@ end
         session.type_of("Som 42").is_err(),
         "typo constructor Som must be rejected statically"
     );
-    // Split-domain union call `(Option Int | Result Int String)` combines both arms cleanly.
+    // Split-domain union call `(Option[Int] | Result[Int, String])` combines both arms cleanly.
     let split_unwrap_ty = typecheck_with_prelude(Source::source(
-        "f = (x :: Option Int | Result Int String) -> unwrap x\nf",
+        "f = (x :: Option[Int] | Result[Int, String]) -> unwrap x\nf",
     ))
-    .expect("unwrap on explicit Option Int | Result Int String union must typecheck");
+    .expect("unwrap on explicit Option[Int] | Result[Int, String] union must typecheck");
     assert_eq!(
         split_unwrap_ty.to_string(),
-        "(Option Int | Result Int String) -> Int can (raise :std/unwrap-err, raise :std/unwrap-none)"
+        "(Option[Int] | Result[Int, String]) -> Int can (raise :std/unwrap-err, raise :std/unwrap-none)"
     );
 
     // 5. End-to-end checked compile + run with prelude and multi-file module tree
@@ -512,7 +512,7 @@ end
         vec![child],
     );
     let (pkg_closure, pkg_ty) = compile_module_with_prelude_checked(&root).unwrap();
-    assert_eq!(pkg_ty.to_string(), "[Int]");
+    assert_eq!(pkg_ty.to_string(), "List[Int]");
     assert_eq!(
         run(pkg_closure).unwrap(),
         Data::list(vec![Data::Integer(2), Data::Integer(4), Data::Integer(6)])
@@ -759,20 +759,20 @@ final-rec = bump (5000, Counter { count = 0, tag = "fbip" })
 fn named_recursive_types_and_match_exhaustiveness() {
     use kikkoscript::{compile_with_prelude_checked, typecheck, typecheck_with_prelude};
 
-    // 1. Parametric recursive ADT (`Tree a`), first-class constructor `Leaf`,
+    // 1. Parametric recursive ADT (`Tree[a]`), first-class constructor `Leaf`,
     //    multi-line `Json` ADT, mutually recursive ADTs, and transparent aliases.
     let src = r#"
-type Tree a =
+type Tree[a] =
     | Leaf a
-    | Branch [Tree a]
+    | Branch List[Tree[a]]
 
 type Json =
     | J-Null
     | J-Bool Bool
     | J-Int Int
     | J-Str String
-    | J-Arr [Json]
-    | J-Obj [(String, Json)]
+    | J-Arr List[Json]
+    | J-Obj List[(String, Json)]
 
 type Expr =
     | E-Num Int
@@ -783,9 +783,9 @@ type Stmt =
     | S-Done
 
 record Point = { x :: Int, y :: Int }
-type Pair a = (a, a)
+type Pair[a] = (a, a)
 
-tree-sum = (t :: Tree Int) -> match t do
+tree-sum = (t :: Tree[Int]) -> match t do
     | Leaf n    -> n
     | Branch xs -> reduce (acc child -> acc + tree-sum child) 0 xs
 end
@@ -818,7 +818,7 @@ eval-stmt = s -> match s do
 end
 
 add-point = (p :: Point) -> p.x + p.y
-swap-pair = (p :: Pair a) -> do
+swap-pair = (p :: Pair[a]) -> do
     (l, r) = p
     (r, l)
 end
@@ -861,7 +861,7 @@ sample-json = J-Obj [
 
     // Heterogeneous Tree rejected statically:
     assert!(typecheck(Source::source(
-        "type Tree a = | Leaf a | Branch [Tree a]\nBranch [Leaf 1, Leaf \"oops\"]\n"
+        "type Tree[a] = | Leaf a | Branch List[Tree[a]]\nBranch [Leaf 1, Leaf \"oops\"]\n"
     ))
     .is_err());
 
@@ -885,7 +885,7 @@ sample-json = J-Obj [
     );
 
     let adt_err = typecheck(Source::source(
-        "type Tree a = | Leaf a | Branch [Tree a]\nf = t -> match t do | Leaf x -> x end\n",
+        "type Tree[a] = | Leaf a | Branch List[Tree[a]]\nf = t -> match t do | Leaf x -> x end\n",
     ))
     .expect_err("missing Branch arm must fail");
     assert!(
@@ -896,7 +896,7 @@ sample-json = J-Obj [
     );
 
     let nested_adt_err = typecheck(Source::source(
-        "type Tree a = | Leaf a | Branch [Tree a]\nf = t -> match t do | Leaf true -> 1 | Branch _ -> 0 end\n",
+        "type Tree[a] = | Leaf a | Branch List[Tree[a]]\nf = t -> match t do | Leaf true -> 1 | Branch _ -> 0 end\n",
     ))
     .expect_err("missing Leaf false must fail");
     assert!(
@@ -952,7 +952,7 @@ sample-json = J-Obj [
         ),
         (
             "duplicate ADT arm",
-            "type Box a = | Wrap a\nf = b -> match b do | Wrap x -> x | Wrap _ -> 0 end\n",
+            "type Box[a] = | Wrap a\nf = b -> match b do | Wrap x -> x | Wrap _ -> 0 end\n",
         ),
     ] {
         let err = typecheck_with_prelude(Source::source(bad_src))
@@ -973,7 +973,7 @@ fn immutable_maps_and_sets_vaporized_structural_eq_and_inject() {
 
     let src = r#"
 ; 1. Immutable Maps with inline type annotations & aliasing CoW safety
-m1 :: Map String Int = map-from [("a", 1), ("b", 2)]
+m1 :: Map[String, Int] = map-from [("a", 1), ("b", 2)]
 m2 = map-assoc "c" 3 m1
 m3 = map-dissoc "a" m2
 m4 = m3 |> map-merge (map-from [("b", 20), ("d", 4)])
@@ -987,7 +987,7 @@ coord-b = map-from [((1, "north"), 100)]
 same-coord-map = coord-a == coord-b
 
 ; 2. Immutable Sets with algebraic set operations & structural equality
-s1 :: Set Int = set-from [3, 1, 2, 2, 3]
+s1 :: Set[Int] = set-from [3, 1, 2, 2, 3]
 s2 = set-conj 4 s1
 s3 = set-disj 1 s2
 s-other = set-from [3, 4, 5]
@@ -1202,7 +1202,7 @@ fn static_traits_dictionary_elaboration_coherence_lifecycle_and_record_dicts() {
     // 1. Both Option A (explicit plain record-of-functions dictionaries) and
     //    Option B (static single-parameter `trait` / `impl` elaborated to
     //    immutable records of functions), including constrained recursive ADTs,
-    //    multi-constraint tuples, explicit `Describe a => ...` signatures,
+    //    multi-constraint tuples, explicit `Describe[a] => ...` signatures,
     //    inferred context reduction, self-recursive constrained functions,
     //    nested constrained scopes, higher-order `map`, and lexical `mod`/`use`.
     let src = r#"
@@ -1213,21 +1213,21 @@ int-renderer = Int-Renderer { render = n -> "raw:" ~ to-string n }
 opt-a = render-with (int-renderer, 7)
 
 ; Option B: static single-parameter traits + constrained impls
-type Tree a =
+type Tree[a] =
     | Leaf a
-    | Branch [Tree a]
+    | Branch List[Tree[a]]
 
 fmt-mod = mod do
     @pub { Describe, describe, shout-mod }
-    trait Describe a = do
+    trait Describe[a] = do
         describe :: a -> String
     end
 
-    impl Describe Int = do
+    impl Describe for Int = do
         describe = n -> "Int(" ~ to-string n ~ ")"
     end
 
-    impl Describe String = do
+    impl Describe for String = do
         describe = s -> "Str(" ~ s ~ ")"
     end
 
@@ -1237,17 +1237,17 @@ end
 use fmt-mod.{Describe, describe, shout-mod}
 
 ; Built-in function used directly as trait method implementation
-impl Describe Bool = do
+impl Describe for Bool = do
     describe = to-string
 end
 
 ; Constrained impl for lists
-impl Describe a => Describe [a] = do
+impl Describe[a] => Describe for List[a] = do
     describe = xs -> "[" ~ str-join ", " (map describe xs) ~ "]"
 end
 
 ; Recursive constrained impl over a parametric ADT
-impl Describe a => Describe (Tree a) = do
+impl Describe[a] => Describe for Tree[a] = do
     describe = node -> match node do
         | Leaf v -> "Leaf(" ~ describe v ~ ")"
         | Branch kids -> "Branch[" ~ str-join ", " (map describe kids) ~ "]"
@@ -1255,14 +1255,14 @@ impl Describe a => Describe (Tree a) = do
 end
 
 ; Multi-constraint impl over tuples
-impl (Describe a, Describe b) => Describe (a, b) = do
+impl (Describe[a], Describe[b]) => Describe for (a, b) = do
     describe = (x, y) -> "(" ~ describe x ~ ", " ~ describe y ~ ")"
 end
 
 ; Explicit constrained type annotation
-banner :: (Describe a => a -> String) = x -> "<<" ~ describe x ~ ">>"
+banner :: (Describe[a] => a -> String) = x -> "<<" ~ describe x ~ ">>"
 
-; Inferred constrained function with context reduction (`Describe [a]` -> `Describe a`)
+; Inferred constrained function with context reduction (`Describe[List[a]]` -> `Describe[a]`)
 wrap-desc = x -> describe [x]
 
 ; Directly self-recursive constrained polymorphic function
@@ -1330,12 +1330,12 @@ record Http-Cfg = { port :: Int, listening :: Bool }
 type Db-Pool = | Db-Pool Db-Cfg
 type Http-Server = | Http-Server Http-Cfg
 
-trait Lifecycle a = do
+trait Lifecycle[a] = do
     start :: a -> a can Write
     stop :: a -> () can Write
 end
 
-impl Lifecycle Db-Pool = do
+impl Lifecycle for Db-Pool = do
     start = Db-Pool cfg -> do
         Write ("start:db:" ~ cfg.url ~ ",")
         Db-Pool (Db-Cfg { ..cfg, connected = true })
@@ -1343,7 +1343,7 @@ impl Lifecycle Db-Pool = do
     stop = Db-Pool cfg -> Write ("stop:db:" ~ cfg.url ~ ",")
 end
 
-impl Lifecycle Http-Server = do
+impl Lifecycle for Http-Server = do
     start = Http-Server cfg -> do
         Write ("start:http:" ~ to-string cfg.port ~ ",")
         Http-Server (Http-Cfg { ..cfg, listening = true })
@@ -1379,47 +1379,47 @@ boot ()
     for (desc, bad_src) in [
         (
             "unknown trait method in impl",
-            "trait P a = do f :: a -> String end\nimpl P Int = do g = x -> \"no\" end\n",
+            "trait P[a] = do f :: a -> String end\nimpl P for Int = do g = x -> \"no\" end\n",
         ),
         (
             "missing required trait method in impl",
-            "trait P a = do f :: a -> String, g :: a -> Int end\nimpl P Int = do f = x -> \"ok\" end\n",
+            "trait P[a] = do f :: a -> String, g :: a -> Int end\nimpl P for Int = do f = x -> \"ok\" end\n",
         ),
         (
             "wrong return type in trait impl",
-            "trait P a = do f :: a -> String end\nimpl P Int = do f = n -> n + 1 end\n",
+            "trait P[a] = do f :: a -> String end\nimpl P for Int = do f = n -> n + 1 end\n",
         ),
         (
             "missing impl at concrete call site",
-            "trait P a = do f :: a -> String end\nimpl P Int = do f = n -> to-string n end\nf \"oops\"\n",
+            "trait P[a] = do f :: a -> String end\nimpl P for Int = do f = n -> to-string n end\nf \"oops\"\n",
         ),
         (
             "duplicate impl coherence violation",
-            "trait P a = do f :: a -> String end\nimpl P Int = do f = _ -> \"a\" end\nimpl P Int = do f = _ -> \"b\" end\n",
+            "trait P[a] = do f :: a -> String end\nimpl P for Int = do f = _ -> \"a\" end\nimpl P for Int = do f = _ -> \"b\" end\n",
         ),
         (
             "overlapping parametric impl coherence violation",
-            "trait P a = do f :: a -> Int end\nimpl P [a] = do f = xs -> count xs end\nimpl P [Int] = do f = _ -> 0 end\n",
+            "trait P[a] = do f :: a -> Int end\nimpl P for List[a] = do f = xs -> count xs end\nimpl P for List[Int] = do f = _ -> 0 end\n",
         ),
         (
             "blanket unconstrained impl over type variable",
-            "trait P a = do f :: a -> Int end\nimpl P a = do f = _ -> 0 end\n",
+            "trait P[a] = do f :: a -> Int end\nimpl P for a = do f = _ -> 0 end\n",
         ),
         (
             "non-exhaustive ADT match inside trait impl",
-            "type Color = | Red | Blue\ntrait P a = do show :: a -> String end\nimpl P Color = do show = c -> match c do | Red -> \"r\" end end\n",
+            "type Color = | Red | Blue\ntrait P[a] = do show :: a -> String end\nimpl P for Color = do show = c -> match c do | Red -> \"r\" end end\n",
         ),
         (
             "missing trait constraint in explicit constrained annotation",
-            "trait A a = do fa :: a -> String end\ntrait B a = do fb :: a -> String end\nbad :: (A a => a -> String) = x -> fb x\n",
+            "trait A[a] = do fa :: a -> String end\ntrait B[a] = do fb :: a -> String end\nbad :: (A[a] => a -> String) = x -> fb x\n",
         ),
         (
             "specialized constrained type variable in explicit annotation",
-            "trait A a = do fa :: a -> String end\nbad :: (A a => a -> Int) = x -> x + 1\n",
+            "trait A[a] = do fa :: a -> String end\nbad :: (A[a] => a -> Int) = x -> x + 1\n",
         ),
         (
             "trait method not referencing trait parameter",
-            "trait Bad a = do const-zero :: () -> Int end\n",
+            "trait Bad[a] = do const-zero :: () -> Int end\n",
         ),
     ] {
         assert!(
@@ -1433,10 +1433,10 @@ boot ()
     //    coherence checks and constrained polymorphic helpers).
     let mut session = Session::with_prelude().unwrap();
     session
-        .eval_str("trait Render a = do render :: a -> String end")
+        .eval_str("trait Render[a] = do render :: a -> String end")
         .unwrap();
     session
-        .eval_str("impl Render Int = do render = n -> \"#\" ~ to-string n end")
+        .eval_str("impl Render for Int = do render = n -> \"#\" ~ to-string n end")
         .unwrap();
     assert_eq!(
         session.eval_str("render 7").unwrap(),
@@ -1444,7 +1444,7 @@ boot ()
     );
     assert!(
         session
-            .eval_str("impl Render Int = do render = _ -> \"dup\" end")
+            .eval_str("impl Render for Int = do render = _ -> \"dup\" end")
             .is_err(),
         "duplicate impl across Session prompts must be rejected by coherence"
     );
@@ -1792,7 +1792,7 @@ record Server-Cfg = {
     workers :: Int,
     tls :: Bool,
     metrics :: String,
-    firewall :: [Int],
+    firewall :: List[Int],
 }
 record Str-Port-Cfg = { host :: String, port :: String, workers :: Int }
 record Tagged = { tag :: String, id :: Int }
@@ -1825,7 +1825,7 @@ tagged = maybe-tag (true, Tagged { tag = "init", id = 1 })
         compile_with_prelude_checked(Source::source(scoped_src)).expect("scoped labels must check");
     assert_eq!(
         inferred.to_string(),
-        "(String, Int, Bool, String, Int, [Int], String, String, String, Int)"
+        "(String, Int, Bool, String, Int, List[Int], String, String, String, Int)"
     );
     assert_eq!(
         run(closure).unwrap(),
@@ -1860,20 +1860,20 @@ maybe-tag (false, Id-Only { id = 1 })
     // 2. Hole 1 — Rigid skolems reject unsound parametric `impl` bodies
     for (desc, bad_impl) in [
         (
-            "impl [a] assuming Int elements",
-            "trait P a = do f :: a -> Int end\nimpl P [a] = do f = xs -> first xs + 1 end",
+            "impl List[a] assuming Int elements",
+            "trait P[a] = do f :: a -> Int end\nimpl P for List[a] = do f = xs -> first xs + 1 end",
         ),
         (
             "impl open Record assuming arbitrary field `.foo`",
-            "trait P a = do f :: a -> Int end\nimpl P { name :: String, .. } = do f = r -> r.foo end",
+            "trait P[a] = do f :: a -> Int end\nimpl P for { name :: String, .. } = do f = r -> r.foo end",
         ),
         (
             "impl parametric ADT assuming Int payload",
-            "type Box a = | Box a\ntrait P a = do f :: a -> Int end\nimpl P (Box a) = do f = b -> match b do | Box v -> v + 1 end end",
+            "type Box[a] = | Box a\ntrait P[a] = do f :: a -> Int end\nimpl P for Box[a] = do f = b -> match b do | Box v -> v + 1 end end",
         ),
         (
             "impl (a, b) assuming Num on rigid param",
-            "trait P a = do f :: a -> a end\nimpl P (a, b) = do f = (x, y) -> (x + 1, y) end",
+            "trait P[a] = do f :: a -> a end\nimpl P for (a, b) = do f = (x, y) -> (x + 1, y) end",
         ),
     ] {
         assert!(
@@ -1883,16 +1883,16 @@ maybe-tag (false, Id-Only { id = 1 })
         );
     }
 
-    // Valid polymorphic trait impls over `[a]`, open `{ name :: String, .. }`, and `Box a` pass.
+    // Valid polymorphic trait impls over `List[a]`, open `{ name :: String, .. }`, and `Box[a]` pass.
     typecheck_with_prelude(Source::source(
         r#"
-type Box a = | Box a
+type Box[a] = | Box a
 record Named-Extra = { name :: String, extra :: Int }
-trait Size a = do size-of :: a -> Int end
-impl Size Int = do size-of = _ -> 1 end
-impl Size [a] = do size-of = xs -> count xs end
-impl Size { name :: String, .. } = do size-of = r -> str-len r.name end
-impl Size (Box a) = do size-of = b -> match b do | Box _ -> 1 end end
+trait Size[a] = do size-of :: a -> Int end
+impl Size for Int = do size-of = _ -> 1 end
+impl Size for List[a] = do size-of = xs -> count xs end
+impl Size for { name :: String, .. } = do size-of = r -> str-len r.name end
+impl Size for Box[a] = do size-of = b -> match b do | Box _ -> 1 end end
 (size-of 1, size-of [1, 2], size-of (Named-Extra { name = "abc", extra = 9 }), size-of (Box "ok"))
 "#,
     ))
@@ -1917,7 +1917,7 @@ impl Size (Box a) = do size-of = b -> match b do | Box _ -> 1 end end
         "record Ints = { a :: Int, b :: Int }\nrecord Strs = { x :: String, y :: String }\nf = r -> record-to-map r\n(f (Ints { a = 1, b = 2 }), f (Strs { x = \"a\", y = \"b\" }))",
     ))
     .expect("polymorphic wrapper around record-to-map must accept distinct homogeneous records");
-    assert_eq!(poly_rtm.to_string(), "(Map String Int, Map String String)");
+    assert_eq!(poly_rtm.to_string(), "(Map[String, Int], Map[String, String])");
 
     // 4. Hole 3 — guarded wildcard does NOT count as open-variant catch-all.
     assert!(
@@ -1970,7 +1970,7 @@ f
     let ann_src = r#"
 record With-X = { x :: Int, extra :: String }
 apply-fn = (f :: ((Int -> Int) -> Int)) -> f (x -> x + 1)
-lookup-len = (f :: (Map String Int -> Int)) -> f (map-from [("a", 1)])
+lookup-len = (f :: (Map[String, Int] -> Int)) -> f (map-from [("a", 1)])
 read-x = (f :: ({ x :: Int, .. } -> Int)) -> f (With-X { x = 10, extra = "ok" })
 (apply-fn (g -> g 41), lookup-len map-count, read-x (r -> r.x))
 "#;
@@ -2837,7 +2837,7 @@ step "first" |> (x -> pair (step "second", x))
     //    layouts, block branches, branchless `if`, record keys `then`/`else`,
     //    record literal in cond, inline macros, unary minus, pipes, and lambdas.
     let if_src = r#"
-record Open-Ports = { open :: [Int] }
+record Open-Ports = { open :: List[Int] }
 record Tls-Cfg = { tls :: Bool, port :: Int }
 record Kw-Rec = { cond :: Bool, then :: Int, else :: Int }
 record Ok-Rec = { ok :: Bool }
@@ -3351,7 +3351,7 @@ audit = Db-Cfg { host, port, .. } as whole -> "${whole.host}:${port}"
 audit-res = audit cfg
 
 ; Hybrid B union match + occurrence narrowing + Maranget exhaustiveness with `as`
-type Event = Int | Tag-Event | [Int]
+type Event = Int | Tag-Event | List[Int]
 
 describe-event :: (Event -> String) = ev -> match ev do
     | Tag-Event { tag, .. } as whole -> "${tag}:${whole.code}"
@@ -3376,10 +3376,10 @@ direct-host = .db.host (first users)
 standalone = .port
 standalone-res = standalone (Port-Host { port = 8080, host = 'x' })
 
-; 3. Clean `trait Name a do ... end` + `impl Trait for Type [where Constraint] do ... end` syntax
+; 3. Clean `trait Name[a] do ... end` + `impl Trait for Type [where Constraint] do ... end` syntax
 fmt = mod do
     @pub { Show, show }
-    trait Show a do
+    trait Show[a] do
         show :: a -> String
     end
     impl Show for Int do
@@ -3391,7 +3391,7 @@ fmt = mod do
 end
 use fmt.{ Show, show }
 
-impl Show for [a] where Show a do
+impl Show for List[a] where Show[a] do
     show = items -> "[" ~ str-join ', ' (map show items) ~ "]"
 end
 
@@ -3492,7 +3492,7 @@ shown-strs = show ['a', 'b']
     //    - Mixing both `=>` and `where` in `impl` fails cleanly.
     assert!(
         compile_with_prelude_checked(Source::source(
-            "trait T a do f :: a -> Int end\nimpl T a => T for [a] where T a do f = _ -> 0 end\n0",
+            "trait T[a] do f :: a -> Int end\nimpl T[a] => T for List[a] where T[a] do f = _ -> 0 end\n0",
         ))
         .is_err(),
         "mixing both `=>` and `where` in impl header must be rejected"
@@ -3596,7 +3596,7 @@ type Peer = | Peer String
 
 m = mod do
     @pub { Render, render }
-    trait Render a can e do
+    trait Render[a] can e do
         render :: a -> String can e
     end
     impl Render for Int do
@@ -3621,25 +3621,25 @@ impl Render for Peer can Net-IO do
     end
 end
 
-impl Render for [a] can e where Render a can e do
+impl Render for List[a] can e where Render[a] can e do
     render = xs -> "[" ~ str-join ', ' (map render xs) ~ "]"
 end
 
-impl Render for (a, b) can (Audit, ..e) where (Render a can e, Render b can e) do
+impl Render for (a, b) can (Audit, ..e) where (Render[a] can e, Render[b] can e) do
     render = (x, y) -> do
         _ = Audit ()
         "(${render x}, ${render y})"
     end
 end
 
-; Unannotated inferred polymorphic function: infers `Render a can e => [a] -> [String] can e`
+; Unannotated inferred polymorphic function: infers `Render[a] can e => List[a] -> List[String] can e`
 render-all = xs -> map render xs
 
 ; Explicitly annotated polymorphic function
-render-all-ann :: Render a can e => [a] -> [String] can e = xs -> map render xs
+render-all-ann :: Render[a] can e => List[a] -> List[String] can e = xs -> map render xs
 
-; Pure-only constrained function (`Render a` with no `can` requires pure impls)
-pure-render-all :: Render a => [a] -> [String] = xs -> map render xs
+; Pure-only constrained function (`Render[a]` with no `can` requires pure impls)
+pure-render-all :: Render[a] => List[a] -> List[String] = xs -> map render xs
 
 ; Mixed-effect inferred function
 log-render = x -> do
@@ -3648,7 +3648,7 @@ log-render = x -> do
 end
 
 pure-val :: String = render [1, 2]
-pure-list :: [String] = pure-render-all [3, 4]
+pure-list :: List[String] = pure-render-all [3, 4]
 
 eff-val = do
     on-effect k do | Ask-Config key -> k.resume (if key == 'prefix' then 'usr' else key) end
@@ -3695,15 +3695,15 @@ end
 effect Ask-Config
 effect Audit
 type Remote-User = | Remote-User String
-trait Render a can e do render :: a -> String can e end
+trait Render[a] can e do render :: a -> String can e end
 impl Render for Int do render = n -> to-string n end
 impl Render for Remote-User can Ask-Config do
     render = u -> match u do | Remote-User s -> "${(Ask-Config 'p') :: String}:${s}" end
 end
-impl Render for [a] can e where Render a can e do
+impl Render for List[a] can e where Render[a] can e do
     render = xs -> "[" ~ str-join ', ' (map render xs) ~ "]"
 end
-impl Render for (a, b) can (Audit, ..e) where (Render a can e, Render b can e) do
+impl Render for (a, b) can (Audit, ..e) where (Render[a] can e, Render[b] can e) do
     render = (x, y) -> do
         _ = Audit ()
         "(${render x}, ${render y})"
@@ -3721,7 +3721,7 @@ end
         .expect("render-all symbol must be extracted");
     assert_eq!(
         render_all_sym.detail.as_deref(),
-        Some("Render a can e => [a] -> [String] can e")
+        Some("Render[a] can e => List[a] -> List[String] can e")
     );
 
     let pure_call = typecheck_with_prelude(Source::source(&format!(
@@ -3767,16 +3767,16 @@ end
     // (a) Effectful body inside a pure impl (omitting `can`) must be rejected.
     assert!(
         typecheck_with_prelude(Source::source(
-            "effect Ask\ntrait Render a can e do render :: a -> String can e end\nimpl Render for Int do render = n -> Ask n end\n()"
+            "effect Ask\ntrait Render[a] can e do render :: a -> String can e end\nimpl Render for Int do render = n -> Ask n end\n()"
         ))
         .is_err(),
         "effectful body inside pure impl Render for Int must be rejected"
     );
 
-    // (b) Undeclared effect smuggled inside polymorphic `impl Render for [a] can e` must be rejected (Skolem rigidity).
+    // (b) Undeclared effect smuggled inside polymorphic `impl Render for List[a] can e` must be rejected (Skolem rigidity).
     assert!(
         typecheck_with_prelude(Source::source(&format!(
-            "{}\ntype Box a = | Box a\nimpl Render for Box a can e where Render a can e do\n    render = b -> match b do | Box x -> do\n        _ = Ask-Config 'sneak'\n        render x\n    end end\nend\n()",
+            "{}\ntype Box[a] = | Box a\nimpl Render for Box[a] can e where Render[a] can e do\n    render = b -> match b do | Box x -> do\n        _ = Ask-Config 'sneak'\n        render x\n    end end\nend\n()",
             base_defs
         )))
         .is_err(),
@@ -3795,24 +3795,24 @@ end
         err_pure_ctx
     );
 
-    // (d) Pure-only constrained function `Render a => ...` must reject effectful Remote-User.
+    // (d) Pure-only constrained function `Render[a] => ...` must reject effectful Remote-User.
     assert!(
         typecheck_with_prelude(Source::source(&format!(
-            "{}\npure-all :: Render a => [a] -> [String] = xs -> map render xs\npure-all [Remote-User 'a']",
+            "{}\npure-all :: Render[a] => List[a] -> List[String] = xs -> map render xs\npure-all [Remote-User 'a']",
             base_defs
         )))
         .is_err(),
-        "pure-only Render a => constraint must reject Remote-User can Ask-Config"
+        "pure-only Render[a] => constraint must reject Remote-User can Ask-Config"
     );
 
     // (e) Cheating annotation dropping `can e` from return arrow must be rejected.
     assert!(
         typecheck_with_prelude(Source::source(&format!(
-            "{}\nbad-all :: Render a can e => [a] -> [String] = xs -> map render xs\nbad-all",
+            "{}\nbad-all :: Render[a] can e => List[a] -> List[String] = xs -> map render xs\nbad-all",
             base_defs
         )))
         .is_err(),
-        "Render a can e => [a] -> [String] dropping `can e` must be rejected"
+        "Render[a] can e => List[a] -> List[String] dropping `can e` must be rejected"
     );
 
     // (f) Coherence: duplicate impl for same target with different effect is rejected.
@@ -3828,7 +3828,7 @@ end
     // (g) Non-effect-parameterized trait rejects `can` on impl.
     assert!(
         typecheck_with_prelude(Source::source(
-            "effect Ask\ntrait Show a do show :: a -> String end\nimpl Show for Int can Ask do show = n -> Ask n end\n()"
+            "effect Ask\ntrait Show[a] do show :: a -> String end\nimpl Show for Int can Ask do show = n -> Ask n end\n()"
         ))
         .is_err(),
         "non-effect-parameterized trait must reject `can` on impl"
@@ -3861,9 +3861,9 @@ type Shape =
     | Rect { width :: Float, height :: Float }
 
 type Node =
-    | Node { rule :: String, alias :: Option String, text :: String }
+    | Node { rule :: String, alias :: Option[String], text :: String }
 
-type Boxed a =
+type Boxed[a] =
     | Boxed { item :: a, tag :: String }
 
 type Non-Neg-Rec = { n :: Int } where (r -> r.n >= 0)
@@ -4157,4 +4157,212 @@ keep-id = Big { id, huge } -> (-> id)
         Host::new().eval_str(esc_src).expect("eval escape"),
         Data::Integer(7)
     );
+}
+
+#[test]
+fn wave11a_c2_generics_list_and_mandatory_impl_for() {
+    use kikkoscript::{compile_with_prelude_checked, format_source, inspect, typecheck_with_prelude};
+
+    // 1. Positive coverage of C2 generics, List[a]/Set[a]/Map[k, v], reductions,
+    //    and mandatory `for` in 1-param and multi-param trait impls.
+    let positive_src = r#"
+type Unit-Flag = | Flag-On | Flag-Off
+record Plain-Tag = { name :: String }
+
+type Pair-Box[a, b] =
+    | Pair-Box (a, b)
+
+record Entry[k, v] = {
+    key :: k,
+    val :: v,
+}
+
+sealed = mod do
+    @pub { Vault, Secret-Pair, make-vault, open-vault, make-pair, pair-first }
+
+    opaque type Vault[a] =
+        | Vault a
+
+    opaque record Secret-Pair[a, b] = {
+        first :: a,
+        second :: b,
+    }
+
+    make-vault :: a -> Vault[a] = x -> Vault x
+    open-vault :: Vault[a] -> a = v -> match v do | Vault x -> x end
+    make-pair :: (a, b) -> Secret-Pair[a, b] = (x, y) -> Secret-Pair { first = x, second = y }
+    pair-first :: Secret-Pair[a, b] -> a = p -> p.first
+end
+use sealed.{ Vault, Secret-Pair, make-vault, open-vault, make-pair, pair-first }
+
+trait Render-C2[a] do
+    render-c2 :: a -> String
+end
+
+impl Render-C2 for Int do
+    render-c2 = n -> to-string n
+end
+
+impl Render-C2 for String do
+    render-c2 = s -> s
+end
+
+impl Render-C2 for List[a] where Render-C2[a] do
+    render-c2 = xs -> "[" ~ str-join ", " (map render-c2 xs) ~ "]"
+end
+
+impl Render-C2 for (a, b) where (Render-C2[a], Render-C2[b]) do
+    render-c2 = (x, y) -> "(" ~ render-c2 x ~ ", " ~ render-c2 y ~ ")"
+end
+
+trait Pair-Combine[a, b] do
+    combine-pair :: (a, b) -> Int
+end
+
+impl Pair-Combine for [List[a], Set[a]] do
+    combine-pair = (xs, ys) -> count xs + set-count ys
+end
+
+effect Audit-Check
+
+trait Check-With[p, v] can e do
+    check-with :: (p, v) -> Bool can e
+end
+
+impl Check-With for [a -> Bool can e, a] can e do
+    check-with = (pred, x) -> pred x
+end
+
+; Type applications: unions inside brackets, wildcards, nested List[List[Token-Tree]], Map, Set
+opt-union :: Option[Int | String] = Some 42
+res-wild :: Result[Int, _] = Ok 7
+nested-tokens :: List[List[Token-Tree]] = []
+m :: Map[String, List[Int]] = map-from [("nums", [1, 2, 3])]
+s :: Set[Int] = set-from [10, 20]
+e1 :: Entry[String, Int] = Entry { key = "k", val = 9 }
+pb :: Pair-Box[Int, String] = Pair-Box (3, "ok")
+v1 :: Vault[Int] = make-vault 99
+sp :: Secret-Pair[String, Bool] = make-pair ("hi", true)
+flag :: Unit-Flag = Flag-On
+pt :: Plain-Tag = Plain-Tag { name = "t" }
+
+; [&] and [|] type reductions remain supported alongside List[a]
+overloaded :: ([&] (Int -> Int) (String -> Int)) = x -> match x do
+    | n if is-int n -> n + 1
+    | s if is-string s -> str-len s
+end
+union-id :: ([|] Int String) -> Int = x -> overloaded x
+
+checked-eff = do
+    on-effect k do | Audit-Check _ -> k.resume () end
+    check-with (n -> do
+        _ = Audit-Check n
+        n > 0
+    end, 5)
+end
+
+(
+    render-c2 [1, 2],
+    render-c2 (3, "four"),
+    combine-pair ([1, 2, 3], s),
+    checked-eff,
+    open-vault v1,
+    pair-first sp,
+    e1.val,
+    match pb do | Pair-Box (n, _) -> n end,
+    map-count m,
+    count nested-tokens,
+    union-id 41,
+    union-id "abc",
+    match (opt-union, res-wild, flag, pt.name) do
+        | (Some _, Ok r, Flag-On, nm) -> r + str-len nm
+        | _ -> 0
+    end,
+)
+"#;
+    let (closure, inferred) = compile_with_prelude_checked(Source::source(positive_src))
+        .expect("C2 generics, List[a], reductions, and mandatory impl `for` must compile");
+    assert!(inferred.effects.is_empty());
+    assert_eq!(
+        run(closure).unwrap(),
+        Data::tuple(vec![
+            Data::string("[1, 2]"),
+            Data::string("(3, four)"),
+            Data::Integer(5),
+            Data::Boolean(true),
+            Data::Integer(99),
+            Data::string("hi"),
+            Data::Integer(9),
+            Data::Integer(3),
+            Data::Integer(1),
+            Data::Integer(0),
+            Data::Integer(42),
+            Data::Integer(3),
+            Data::Integer(8),
+        ])
+    );
+
+    // Formatter idempotency and zero LSP diagnostics on C2 syntax.
+    let fmt1 = format_source(positive_src).expect("formatter must accept C2 syntax");
+    let fmt2 = format_source(&fmt1).expect("formatter second pass must succeed");
+    assert_eq!(fmt1, fmt2, "formatter must be idempotent on C2 syntax");
+    let analysis = inspect::analyze_document(Source::source(positive_src));
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "LSP analysis must report zero diagnostics on C2 syntax: {:?}",
+        analysis.diagnostics
+    );
+
+    // 2. Clean negative rejections for retired syntax and malformed C2 forms (zero migration hints).
+    let invalid_cases = [
+        ("bare list type sugar [Int]", "xs :: [Int] = [1, 2]\nxs"),
+        ("old space-juxtaposed Option Int", "x :: Option Int = Some 1\nx"),
+        ("old space-juxtaposed Result a e", "f :: Result Int String -> Int = r -> 0\nf"),
+        ("old space-juxtaposed type decl", "type My-Opt a = | My-Some a | My-None\nMy-None"),
+        ("old space-juxtaposed record decl", "record My-Box a = { item :: a }\n0"),
+        ("old space-juxtaposed trait decl", "trait Old-Show a do old-show :: a -> String end\n0"),
+        (
+            "old tuple-packed trait constraint",
+            "trait Conv[a, b] do conv :: a -> b end\nf :: Conv (a, b) => a -> b = x -> conv x\nf",
+        ),
+        (
+            "missing `for` in 1-param impl",
+            "trait My-Show[a] do my-show :: a -> String end\nimpl My-Show Int do my-show = _ -> \"\" end\n0",
+        ),
+        (
+            "missing `for` in multi-param impl",
+            "trait Pair-T[a, b] do pt :: (a, b) -> Int end\nimpl Pair-T [Int, String] do pt = _ -> 0 end\n0",
+        ),
+        (
+            "1-param trait given multi-target brackets",
+            "trait My-Show[a] do my-show :: a -> String end\nimpl My-Show for [Int, String] do my-show = _ -> \"\" end\n0",
+        ),
+        (
+            "multi-param trait given tuple target instead of brackets",
+            "trait Pair-T[a, b] do pt :: (a, b) -> Int end\nimpl Pair-T for (Int, String) do pt = _ -> 0 end\n0",
+        ),
+        (
+            "multi-param trait given single-element bracket target",
+            "trait Pair-T[a, b] do pt :: (a, b) -> Int end\nimpl Pair-T for [Int] do pt = _ -> 0 end\n0",
+        ),
+        ("empty type application Option[]", "x :: Option[] = None\nx"),
+        ("empty type params type Box[]", "type Box[] = | Wrap Int\n0"),
+        ("empty record params record Empty[]", "record Empty[] = { x :: Int }\n0"),
+        ("empty trait params trait Bad[]", "trait Bad[] do bad-fn :: Int -> Int end\n0"),
+    ];
+    let banned_hint_substrings = ["migrate", "deprecated", "formerly", "old syntax", "instead of"];
+    for (label, bad_src) in invalid_cases {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err(&format!("case `{}` must be rejected cleanly", label));
+        let msg_lower = err.to_string().to_lowercase();
+        for banned in banned_hint_substrings {
+            assert!(
+                !msg_lower.contains(banned),
+                "case `{}` diagnostic must not include migration hint `{}`:\n{}",
+                label,
+                banned,
+                err
+            );
+        }
+    }
 }

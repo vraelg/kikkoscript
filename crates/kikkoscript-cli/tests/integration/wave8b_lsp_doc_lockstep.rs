@@ -1127,7 +1127,7 @@ fn wave8b_no_mh_leak_in_sibling_trait_and_document_type() {
     let main_uri = "file:///mem/sib_trait_pkg/main.kk";
     let tmod_src = r#"@pub { wrap-show, pub-val }
 
-trait Hidden-Show a = do
+trait Hidden-Show[a] = do
     hidden-show :: a -> String
 end
 
