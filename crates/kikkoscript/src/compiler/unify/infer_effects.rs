@@ -735,6 +735,46 @@ impl Unifier {
         }))
     }
 
+    /// Counts the flattened number of non-union leaf members reachable from
+    /// `ty` through `TyVarState::Link` chains and nested `Ty::Union` nodes,
+    /// capped at `cap` (and returning at least `1` whenever `cap > 0`).
+    fn union_leaf_arity_capped(&self, ty: &Ty, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let mut stack: Vec<&Ty> = vec![ty];
+        let mut leaves = 0usize;
+        let mut steps = 0usize;
+        let step_limit = cap.saturating_mul(2).max(64);
+        while let Some(cur) = stack.pop() {
+            steps = steps.saturating_add(1);
+            if steps > step_limit {
+                return cap;
+            }
+            match self.prune_ty_ref(cur) {
+                Ty::Union(ms) => {
+                    if leaves
+                        .saturating_add(stack.len())
+                        .saturating_add(ms.len())
+                        >= cap
+                    {
+                        return cap;
+                    }
+                    for m in ms {
+                        stack.push(m);
+                    }
+                }
+                _ => {
+                    leaves = leaves.saturating_add(1);
+                    if leaves >= cap {
+                        return cap;
+                    }
+                }
+            }
+        }
+        leaves.max(1)
+    }
+
     fn check_subtype_speculative(
         &mut self,
         actual: &Ty,
@@ -885,6 +925,9 @@ impl Unifier {
                         self.filter_union_for_pattern(&members, &pat.item, span)?
                     {
                         if matched.is_empty() {
+                            if self.limits.silent_mismatch_depth > 0 {
+                                return Err(Syntax::error("Type mismatch", span));
+                            }
                             return Err(Syntax::error(
                                 &format!(
                                     "Pattern does not match any member of union `{}`",
@@ -1160,6 +1203,24 @@ impl Unifier {
             }
             Pattern::Typed(inner, ty_expr) => {
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
+                if self.limits.silent_mismatch_depth > 0 {
+                    if super::solve::concrete_heads_provably_disjoint(
+                        self.prune_ty_ref(expected),
+                        self.prune_ty_ref(&ann_ty),
+                    ) {
+                        return Err(Syntax::error("Type mismatch", &ty_expr.span));
+                    }
+                    let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cap = rem.saturating_add(1);
+                    let exp_cost = self.ty_tree_cost_capped(expected, cap);
+                    let ann_cost = self.ty_tree_cost_capped(&ann_ty, cap.saturating_sub(exp_cost));
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        exp_cost.saturating_add(ann_cost),
+                        "Type inference exceeded unification complexity limit while checking typed pattern",
+                        &ty_expr.span,
+                    )?;
+                }
                 if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&ann_ty) {
                     self.check_subtype(expected, &ann_ty, &ty_expr.span)?;
                 } else {
@@ -1262,14 +1323,14 @@ impl Unifier {
                     // alternative binds at the exact same root position, so
                     // runtime erasure of `::` cannot bind a subpattern from the
                     // wrong union member provided `expected <: covered`.
-                    let ann_len = match self.prune_ty_ref(&ann_ty) {
-                        Ty::Union(ms) => ms.len().max(1),
-                        _ => 1,
-                    };
+                    let rem_ann = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let ann_len =
+                        self.union_leaf_arity_capped(&ann_ty, rem_ann.saturating_add(1));
                     let mut has_match = false;
                     for m in members {
                         let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
                         let cap = rem.saturating_add(1);
+                        let m_len = self.union_leaf_arity_capped(m, cap);
                         let m_cost = self.ty_tree_cost_capped(m, cap);
                         let lhs_charge = m_cost.saturating_mul(ann_len);
                         let ann_cost = self.ty_tree_cost_capped(
@@ -1278,7 +1339,7 @@ impl Unifier {
                         );
                         let step_cost = 1usize
                             .saturating_add(lhs_charge)
-                            .saturating_add(ann_cost);
+                            .saturating_add(m_len.saturating_mul(ann_cost));
                         super::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
                             step_cost,
@@ -1407,16 +1468,10 @@ impl Unifier {
                         Some(matched) => Ty::union(matched),
                         None => expected_ref.clone(),
                     };
-                let narrowed_len = match self.prune_ty_ref(&runtime_narrowed) {
-                    Ty::Union(ms) => ms.len().max(1),
-                    _ => 1,
-                };
-                let ann_len = match self.prune_ty_ref(&ann_ty) {
-                    Ty::Union(ms) => ms.len().max(1),
-                    _ => 1,
-                };
                 let rem_sub = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
                 let cap_sub = rem_sub.saturating_add(1);
+                let narrowed_len = self.union_leaf_arity_capped(&runtime_narrowed, cap_sub);
+                let ann_len = self.union_leaf_arity_capped(&ann_ty, cap_sub);
                 let narrowed_cost = self.ty_tree_cost_capped(&runtime_narrowed, cap_sub);
                 let lhs_sub_charge = narrowed_cost.saturating_mul(ann_len);
                 let ann_cost = self.ty_tree_cost_capped(
@@ -1580,35 +1635,29 @@ impl Unifier {
                 dedup_domains.push(d);
             }
             let covered = Ty::union(dedup_domains);
-            let covered_len = match &covered {
-                Ty::Union(ms) => ms.len(),
-                _ => 1,
-            };
-            let expected_len = match self.prune_ty_ref(expected_ref) {
-                Ty::Union(ms) => ms.len(),
-                _ => 1,
-            };
             let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
             let cap = rem.saturating_add(1);
+            let covered_len = self.union_leaf_arity_capped(&covered, cap);
+            let expected_len = self.union_leaf_arity_capped(expected_ref, cap);
             let expected_cost = self.ty_tree_cost_capped(expected_ref, cap);
+            let lhs_cov = expected_cost.saturating_mul(covered_len);
+            let cov_rem = cap.saturating_sub(lhs_cov);
             let covered_cost = match &covered {
                 Ty::Union(ms) => {
                     let mut total = 0usize;
                     for cm in ms {
-                        let c = self.ty_tree_cost_capped(cm, cap.saturating_sub(total));
+                        let c = self.ty_tree_cost_capped(cm, cov_rem.saturating_sub(total));
                         total = total.saturating_add(c);
-                        if total >= cap {
-                            total = cap;
+                        if total >= cov_rem {
+                            total = cov_rem;
                             break;
                         }
                     }
                     total
                 }
-                other => self.ty_tree_cost_capped(other, cap),
+                other => self.ty_tree_cost_capped(other, cov_rem),
             };
-            let cov_charge = expected_cost
-                .saturating_mul(covered_len)
-                .saturating_add(expected_len.saturating_mul(covered_cost));
+            let cov_charge = lhs_cov.saturating_add(expected_len.saturating_mul(covered_cost));
             super::cost::charge_unify_steps(
                 &mut self.limits.unify_steps,
                 cov_charge,

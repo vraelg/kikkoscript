@@ -79,6 +79,29 @@ fn is_singleton_strict_subtype(sub: &Ty, sup: &Ty) -> bool {
     )
 }
 
+#[inline]
+fn is_concrete_leaf_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Singleton(_)
+            | Ty::Unit
+            | Ty::Int
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bytes
+            | Ty::Regex
+            | Ty::FloatArray
+    )
+}
+
+#[inline]
+fn is_leaf_scalar_subtype(leaf: &Ty, sup: &Ty) -> bool {
+    leaf == sup || is_singleton_strict_subtype(leaf, sup)
+}
+
 /// Returns `true` when `members` provably covers the entire runtime universe
 /// (`Top`), e.g. `0 | not 0`, `Int | not Int`, `true | not true`, or
 /// `Bool | not true`, without trusting raw `Ty::subtract` on opaque `Ty::Named`.
@@ -3194,19 +3217,132 @@ impl Unifier {
         res
     }
 
+    fn eval_leaf_subtype_neg_or_inter_ref(
+        &self,
+        leaf: &Ty,
+        expected: &Ty,
+        cap: usize,
+    ) -> (bool, usize) {
+        let leaf = self.prune_ty_ref(leaf);
+        let root_exp = self.prune_ty_ref(expected);
+        if let Ty::Neg(inner) = root_exp {
+            let (may_overlap, ticks) = self.types_may_overlap_metered(leaf, inner);
+            return (!may_overlap, 1usize.saturating_add(ticks));
+        }
+        let Ty::Intersection(root_ms) = root_exp else {
+            return (false, 0);
+        };
+        if root_ms.len() >= cap {
+            return (false, cap);
+        }
+        let mut worklist: Vec<(&Ty, usize)> = Vec::with_capacity(root_ms.len());
+        for m in root_ms.iter().rev() {
+            worklist.push((m, 1));
+        }
+        let mut steps = 0usize;
+        while let Some((cur, depth)) = worklist.pop() {
+            if depth > MAX_HYBRID_SUBTYPE_DEPTH {
+                return (false, steps);
+            }
+            let pruned = self.prune_ty_ref(cur);
+            match pruned {
+                Ty::Neg(inner) => {
+                    let (may_overlap, ticks) = self.types_may_overlap_metered(leaf, inner);
+                    steps = steps.saturating_add(1usize.saturating_add(ticks));
+                    if steps >= cap {
+                        return (false, cap);
+                    }
+                    if may_overlap {
+                        return (false, steps);
+                    }
+                }
+                Ty::Intersection(ms) => {
+                    steps = steps.saturating_add(1);
+                    if steps >= cap
+                        || steps
+                            .saturating_add(worklist.len())
+                            .saturating_add(ms.len())
+                            >= cap
+                    {
+                        return (false, cap);
+                    }
+                    for m in ms.iter().rev() {
+                        worklist.push((m, depth + 1));
+                    }
+                }
+                other => {
+                    steps = steps.saturating_add(1);
+                    if let (
+                        Ty::Singleton(SingletonTy::String(s1)),
+                        Ty::Singleton(SingletonTy::String(s2)),
+                    )
+                    | (
+                        Ty::Singleton(SingletonTy::Keyword(s1)),
+                        Ty::Singleton(SingletonTy::Keyword(s2)),
+                    ) = (leaf, other)
+                    {
+                        steps = steps.saturating_add(
+                            crate::compiler::unify::cost::str_cost(s1)
+                                .min(crate::compiler::unify::cost::str_cost(s2)),
+                        );
+                    }
+                    if steps >= cap {
+                        return (false, cap);
+                    }
+                    if !is_leaf_scalar_subtype(leaf, other) {
+                        return (false, steps);
+                    }
+                }
+            }
+        }
+        (true, steps)
+    }
+
+    /// Borrow-only fast path for checking `leaf <: expected` when `leaf` is a
+    /// concrete scalar or singleton and `expected` is a negation or
+    /// intersection. Returns `Ok(Some(()))` if provably satisfied by reference
+    /// with zero cloning, `Ok(None)` to fall through to the general path
+    /// (after metering `prune_ty(expected)`), or `Err` on complexity limit.
+    fn check_leaf_subtype_neg_or_inter_ref(
+        &mut self,
+        leaf: &Ty,
+        expected: &Ty,
+        span: &Span,
+    ) -> Result<Option<()>, Syntax> {
+        const LIMIT_MSG: &str =
+            "Type inference exceeded unification complexity limit while checking subtype";
+        let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let cap = rem.saturating_add(1);
+        let (satisfied, steps) = self.eval_leaf_subtype_neg_or_inter_ref(leaf, expected, cap);
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            steps,
+            LIMIT_MSG,
+            span,
+        )?;
+        if satisfied {
+            return Ok(Some(()));
+        }
+        let rem_after = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+        let clone_cost = crate::compiler::unify::cost::ty_cost_capped(
+            self.prune_ty_ref(expected),
+            rem_after.saturating_add(1),
+        );
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            clone_cost,
+            LIMIT_MSG,
+            span,
+        )?;
+        Ok(None)
+    }
+
     fn check_subtype_inner(
         &mut self,
         actual: &Ty,
         expected: &Ty,
         span: &Span,
     ) -> Result<(), Syntax> {
-        if !self.effects.strict_effect_match
-            && !self.ty_needs_bidirectional(actual)
-            && !self.ty_needs_bidirectional(expected)
-        {
-            return self.unify(actual, expected, span);
-        }
-
         if self.limits.silent_mismatch_depth > 0
             && crate::compiler::unify::solve::concrete_heads_provably_disjoint(
                 self.prune_ty_ref(actual),
@@ -3214,6 +3350,24 @@ impl Unifier {
             )
         {
             return Err(Syntax::error("Type mismatch", span));
+        }
+
+        if is_concrete_leaf_scalar(self.prune_ty_ref(actual))
+            && matches!(
+                self.prune_ty_ref(expected),
+                Ty::Neg(_) | Ty::Intersection(_)
+            )
+        {
+            if let Some(()) = self.check_leaf_subtype_neg_or_inter_ref(actual, expected, span)? {
+                return Ok(());
+            }
+        }
+
+        if !self.effects.strict_effect_match
+            && !self.ty_needs_bidirectional(actual)
+            && !self.ty_needs_bidirectional(expected)
+        {
+            return self.unify(actual, expected, span);
         }
 
         let a = self.prune_ty(actual);
@@ -3474,7 +3628,14 @@ impl Unifier {
         }
         let res_lhs = self.resolve_ty_metered_subtype(lhs, span)?;
         let res_inner = self.resolve_ty_metered_subtype(inner, span)?;
-        if !self.types_may_overlap(&res_lhs, &res_inner) {
+        let (res_may_overlap, res_ticks) = self.types_may_overlap_metered(&res_lhs, &res_inner);
+        crate::compiler::unify::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            res_ticks,
+            "Type inference exceeded unification complexity limit while checking subtype",
+            span,
+        )?;
+        if !res_may_overlap {
             self.note_effect_escape_payload(lhs);
             self.note_ty_escape_sink_vars(lhs, span)?;
             Ok(())
@@ -3626,10 +3787,26 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         if let Ty::Var(v) = lhs {
-            if rhs_members
-                .iter()
-                .any(|m| matches!(self.prune_ty_ref(m), Ty::Var(mv) if *mv == v))
-            {
+            let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+            let mut scanned = 0usize;
+            let mut found = false;
+            for m in &rhs_members {
+                scanned = scanned.saturating_add(1);
+                if scanned > rem {
+                    break;
+                }
+                if matches!(self.prune_ty_ref(m), Ty::Var(mv) if *mv == v) {
+                    found = true;
+                    break;
+                }
+            }
+            crate::compiler::unify::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                scanned,
+                "Type inference exceeded unification complexity limit while checking union subtype",
+                span,
+            )?;
+            if found {
                 return Ok(());
             }
             return self.unify(&lhs, &Ty::Union(rhs_members), span);

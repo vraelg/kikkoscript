@@ -5467,3 +5467,278 @@ deferred = (y -> (wrap y).0) u
         "(42, 42)"
     );
 }
+
+#[test]
+fn r14_h1_h2_m1_borrow_only_neg_inter_lit_disjoint_before_bidir_and_nested_union_arity() {
+    let mut b11_chain = String::from("type B0 = Int\n");
+    for i in 1..=11usize {
+        b11_chain.push_str(&format!("type B{i} = (B{}, B{})\n", i - 1, i - 1));
+    }
+    let big_chain_9k = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0, T0, T0)
+type T2 = (T1, T1, T1, T1)
+type T3 = (T2, T2, T2, T2)
+type T4 = (T3, T3, T3, T3)
+type Big9k = (T4, T4)
+";
+
+    // 1. R14-B-H1: `B11` with `f :: (not B11) -> Int`, `f :: (not B11 & not String) -> Int`,
+    //    and `f :: (Int & not B11 & not String) -> Int` matched by 25,000 flat `1` literals
+    //    completes rapidly with zero cloning of `B11` via the borrow-only leaf fast path.
+    let ones_25k = vec!["1"; 25_000].join(" | ");
+    let src_r14_h1_neg = format!(
+        "{b11_chain}\
+         f-neg :: (not B11) -> Int\n\
+         f-neg = v -> match v do\n\
+             | {ones_25k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (f-neg 1, f-neg 2)\n"
+    );
+    let t1a = Instant::now();
+    let bc_h1_neg = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_r14_h1_neg, Path::new("r14_h1_neg_b11.kk")))
+        .expect("R14-B-H1 25k flat literal vs not B11 must compile cleanly");
+    assert!(
+        t1a.elapsed().as_secs() < 5,
+        "R14-B-H1 25k flat literal vs not B11 took too long: {:?}",
+        t1a.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h1_neg)
+                .expect("evaluate R14-B-H1 not B11")
+        ),
+        "(0, 1)"
+    );
+
+    let src_r14_h1_inter = format!(
+        "{b11_chain}\
+         f-inter :: (not B11 & not String) -> Int\n\
+         f-inter = v -> match v do\n\
+             | {ones_25k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (f-inter 1, f-inter 2)\n"
+    );
+    let t1b = Instant::now();
+    let bc_h1_inter = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r14_h1_inter,
+            Path::new("r14_h1_inter_b11.kk"),
+        ))
+        .expect("R14-B-H1 25k flat literal vs (not B11 & not String) must compile cleanly");
+    assert!(
+        t1b.elapsed().as_secs() < 5,
+        "R14-B-H1 25k flat literal vs (not B11 & not String) took too long: {:?}",
+        t1b.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h1_inter)
+                .expect("evaluate R14-B-H1 not B11 & not String")
+        ),
+        "(0, 1)"
+    );
+
+    let ones_10k = vec!["1"; 10_000].join(" | ");
+    let src_r14_h1_int_inter = format!(
+        "{b11_chain}\
+         f-int-inter :: (Int & not B11 & not String) -> Int\n\
+         f-int-inter = v -> match v do\n\
+             | {ones_10k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (f-int-inter 1, f-int-inter 2)\n"
+    );
+    let t1c = Instant::now();
+    let bc_h1_int_inter = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r14_h1_int_inter,
+            Path::new("r14_h1_int_inter_b11.kk"),
+        ))
+        .expect("R14-B-H1 10k flat literal vs (Int & not B11 & not String) must compile cleanly");
+    assert!(
+        t1c.elapsed().as_secs() < 5,
+        "R14-B-H1 10k flat literal vs (Int & not B11 & not String) took too long: {:?}",
+        t1c.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h1_int_inter)
+                .expect("evaluate R14-B-H1 Int & not B11 & not String")
+        ),
+        "(0, 1)"
+    );
+
+    // 2a. R14-A-H1 / R14-B-H2: disjoint `Big9k` vs `(_ :: Int)` across 16,000 alternatives
+    //     completes rapidly in O(1) per alt via hoisted `concrete_heads_provably_disjoint`,
+    //     plus a 4,000-alt positive control that compiles and evaluates end-to-end.
+    let typed_int_16k = vec!["(_ :: Int)"; 16_000].join(" | ");
+    let src_r14_h2_disjoint = format!(
+        "{big_chain_9k}\
+         f-disj :: (Big9k -> Int) & (Int -> Int)\n\
+         f-disj = v -> match v do\n\
+             | _ | {typed_int_16k} -> 0\n\
+         end\n\
+         f-disj 0\n"
+    );
+    let t2a = Instant::now();
+    let res_h2_disj = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_r14_h2_disjoint,
+        Path::new("r14_h2_disjoint_16k.kk"),
+    ));
+    assert!(
+        t2a.elapsed().as_secs() < 5,
+        "R14-A-H1 16k disjoint Big9k vs (_ :: Int) took too long: {:?}",
+        t2a.elapsed()
+    );
+    match res_h2_disj {
+        Ok(bc) => {
+            assert_eq!(
+                Host::sandbox(5_000_000)
+                    .run_bytecode(bc)
+                    .expect("evaluate R14-A-H1 16k disjoint"),
+                Data::Integer(0)
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("complexity limit"),
+                "R14-A-H1 16k disjoint must succeed or fail closed on complexity limit, got: {msg}"
+            );
+        }
+    }
+
+    let typed_int_4k = vec!["(_ :: Int)"; 4_000].join(" | ");
+    let src_r14_h2_disjoint_pos = format!(
+        "{big_chain_9k}\
+         f-disj-pos :: (Big9k -> Int) & (Int -> Int)\n\
+         f-disj-pos = v -> match v do\n\
+             | _ | {typed_int_4k} -> 0\n\
+         end\n\
+         f-disj-pos 0\n"
+    );
+    let t2ap = Instant::now();
+    let bc_h2_disj_pos = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_r14_h2_disjoint_pos,
+            Path::new("r14_h2_disjoint_4k_pos.kk"),
+        ))
+        .expect("R14-A-H1 4k disjoint Big9k vs (_ :: Int) must compile cleanly");
+    assert!(
+        t2ap.elapsed().as_secs() < 5,
+        "R14-A-H1 4k disjoint Big9k vs (_ :: Int) took too long: {:?}",
+        t2ap.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h2_disj_pos)
+            .expect("evaluate R14-A-H1 4k disjoint positive control"),
+        Data::Integer(0)
+    );
+
+    // 2b. R14-B-H2: same-head `List[Big9k]` vs `(_ :: List[String])` (12,000 alts),
+    //     `(B11, Int)` vs `(_ :: (Int, String))` (5,000 alts), and
+    //     `{ a :: B11 }` vs `(_ :: { b :: Int })` (5,000 alts) fail closed on MAX_UNIFY_STEPS.
+    let typed_list_12k = vec!["(_ :: List[String])"; 12_000].join(" | ");
+    let src_r14_h2_list = format!(
+        "{big_chain_9k}\
+         f-list :: (List[Big9k] -> Int) & (List[String] -> Int)\n\
+         f-list = v -> match v do\n\
+             | _ | {typed_list_12k} -> 0\n\
+         end\n\
+         f-list [\"a\"]\n"
+    );
+    let t2b = Instant::now();
+    let err_h2_list = compile_err(&src_r14_h2_list);
+    assert!(
+        t2b.elapsed().as_secs() < 5,
+        "R14-B-H2 same-head List[Big9k] vs List[String] took too long: {:?}",
+        t2b.elapsed()
+    );
+    assert!(
+        err_h2_list.contains("unification complexity limit"),
+        "R14-B-H2 same-head List[Big9k] must fail closed on MAX_UNIFY_STEPS, got: {err_h2_list}"
+    );
+
+    let typed_pair_5k = vec!["(_ :: (Int, String))"; 5_000].join(" | ");
+    let src_r14_h2_tup = format!(
+        "{b11_chain}\
+         f-tup :: ((B11, Int) -> Int) & ((Int, String) -> Int)\n\
+         f-tup = v -> match v do\n\
+             | _ | {typed_pair_5k} -> 0\n\
+         end\n\
+         f-tup (1, \"ok\")\n"
+    );
+    let t2c = Instant::now();
+    let err_h2_tup = compile_err(&src_r14_h2_tup);
+    assert!(
+        t2c.elapsed().as_secs() < 5,
+        "R14-B-H2 same-head (B11, Int) vs (Int, String) took too long: {:?}",
+        t2c.elapsed()
+    );
+    assert!(
+        err_h2_tup.contains("unification complexity limit"),
+        "R14-B-H2 same-head (B11, Int) must fail closed on MAX_UNIFY_STEPS, got: {err_h2_tup}"
+    );
+
+    let typed_rec_5k = vec!["(_ :: { b :: Int })"; 5_000].join(" | ");
+    let src_r14_h2_rec = format!(
+        "{b11_chain}\
+         record Rb = {{ b :: Int }}\n\
+         f-rec :: ({{ a :: B11 }} -> Int) & ({{ b :: Int }} -> Int)\n\
+         f-rec = v -> match v do\n\
+             | _ | {typed_rec_5k} -> 0\n\
+         end\n\
+         f-rec (Rb {{ b = 1 }})\n"
+    );
+    let t2d = Instant::now();
+    let err_h2_rec = compile_err(&src_r14_h2_rec);
+    assert!(
+        t2d.elapsed().as_secs() < 5,
+        "R14-B-H2 same-head record vs record took too long: {:?}",
+        t2d.elapsed()
+    );
+    assert!(
+        err_h2_rec.contains("unification complexity limit"),
+        "R14-B-H2 same-head record must fail closed on MAX_UNIFY_STEPS, got: {err_h2_rec}"
+    );
+
+    // 3. R14-A-M1: nested linked union via `wrap :: a -> :ok | a` applied to a
+    //    400-member union of 2-tuples matched against `(_ :: ((String, Big9k) | (Int, Int))) | _ -> 0`
+    //    meters `m_len * ann_cost` via `union_leaf_arity_capped` and fails closed rapidly.
+    let pairs_400 = (0..400usize)
+        .map(|i| format!("({i}, Int)"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_r14_m1 = format!(
+        "{big_chain_9k}\
+         wrap :: a -> :ok | a\n\
+         wrap = x -> x\n\
+         f-nested :: ({pairs_400}) -> Int\n\
+         f-nested = u -> match wrap u do\n\
+             | (_ :: ((String, Big9k) | (Int, Int))) | _ -> 0\n\
+         end\n\
+         f-nested (0, 1)\n"
+    );
+    let t3 = Instant::now();
+    let err_m1 = compile_err(&src_r14_m1);
+    assert!(
+        t3.elapsed().as_secs() < 5,
+        "R14-A-M1 nested linked union took too long: {:?}",
+        t3.elapsed()
+    );
+    assert!(
+        err_m1.contains("unification complexity limit"),
+        "R14-A-M1 nested linked union must fail closed on MAX_UNIFY_STEPS, got: {err_m1}"
+    );
+}
