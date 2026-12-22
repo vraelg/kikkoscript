@@ -4166,3 +4166,375 @@ fn r10_a_m1_untagged_record_overlap_skips_non_record_alts_and_fails_closed_on_bu
     );
     assert_eq!(format!("{}", eval(&src_pos)), "(42, 0, 10, 10, 0)");
 }
+
+#[test]
+fn r11_a_h1_h2_m1_bind_or_pattern_typed_loop_and_borrow_only_narrowing() {
+    let big_chain_9k = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type Big = (T8, T8)
+";
+
+    // 1. Panel A R11 `R11-A-H1` vector 1: `Big | Keyword` (9,215-node `Big` tuple)
+    //    matched by `| (_ :: Keyword) | ... (15,000x) ... | _ -> 0` must meter
+    //    `check_subtype_speculative` against `MAX_UNIFY_STEPS` and fail closed
+    //    rapidly without GiB error-string allocation.
+    let typed_kw_15k = vec!["(_ :: Keyword)"; 15_000].join(" | ");
+    let src_h1_v1 = format!(
+        "{big_chain_9k}\
+         f :: (Big | Keyword) -> Int\n\
+         f = v -> match v do\n\
+             | {typed_kw_15k} | _ -> 0\n\
+         end\n\
+         f :ok\n"
+    );
+    let t0 = Instant::now();
+    let err_h1_v1 = compile_err(&src_h1_v1);
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "R11-A-H1 vector 1 took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        err_h1_v1.contains("exceeded")
+            && err_h1_v1.contains("unification complexity limit"),
+        "R11-A-H1 vector 1 must fail closed on MAX_UNIFY_STEPS, got: {err_h1_v1}"
+    );
+
+    // 2. Panel A R11 `R11-A-H1` vector 2: `Tag | BigFn` (zero-arg nominal `Tag`
+    //    plus large `Ty::Function`) matched by `| (_ :: Tag) | ... (10,000x) ... -> 0`
+    //    keeps zero-arg `Tag` unboxed so `Ty::union(matched_typed_domains)`
+    //    deduplicates it to 1 member, meters `check_subtype`, and fails cleanly
+    //    and rapidly with a coverage diagnostic.
+    let typed_tag_10k = vec!["(_ :: Tag)"; 10_000].join(" | ");
+    let src_h1_v2 = format!(
+        "{big_chain_9k}\
+         type Tag = | Tag\n\
+         type BigFn = Big -> Int\n\
+         g :: (Tag | BigFn) -> Int\n\
+         g = v -> match v do\n\
+             | {typed_tag_10k} -> 0\n\
+         end\n\
+         g Tag\n"
+    );
+    let t1 = Instant::now();
+    let err_h1_v2 = compile_err(&src_h1_v2);
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "R11-A-H1 vector 2 took too long: {:?}",
+        t1.elapsed()
+    );
+    assert!(
+        err_h1_v2.contains("do not cover union")
+            || err_h1_v2.contains("exceeded"),
+        "R11-A-H1 vector 2 must cleanly reject uncovered Tag | BigFn, got: {err_h1_v2}"
+    );
+
+    // 2b. Compound boxed variant `List[Int] | BigFn` matched by 10,000x `(_ :: List[Int])`
+    //     also deduplicates small boxed domains and meters `check_subtype` rapidly.
+    let typed_list_10k = vec!["(_ :: List[Int])"; 10_000].join(" | ");
+    let src_h1_v2b = format!(
+        "{big_chain_9k}\
+         type BigFn = Big -> Int\n\
+         g2 :: (List[Int] | BigFn) -> Int\n\
+         g2 = v -> match v do\n\
+             | {typed_list_10k} -> 0\n\
+         end\n\
+         g2 [1]\n"
+    );
+    let t1b = Instant::now();
+    let err_h1_v2b = compile_err(&src_h1_v2b);
+    assert!(
+        t1b.elapsed().as_secs() < 5,
+        "R11-A-H1 vector 2b took too long: {:?}",
+        t1b.elapsed()
+    );
+    assert!(
+        err_h1_v2b.contains("do not cover union")
+            || err_h1_v2b.contains("exceeded"),
+        "R11-A-H1 vector 2b must cleanly reject uncovered List[Int] | BigFn, got: {err_h1_v2b}"
+    );
+
+    // 3. Panel A R11 `R11-A-H2` vectors: `Big | ...` matched by 15,000 flat
+    //    literal (`1`), list (`[]`), label (`Some 1`), and record (`{ a = 1 }`)
+    //    alternatives complete rapidly via borrow-only `prune_ty_ref` with zero
+    //    `Big` cloning.
+    let lit_15k = vec!["1"; 15_000].join(" | ");
+    let src_h2_lit = format!(
+        "{big_chain_9k}\
+         h-lit :: (Big | Int) -> Int\n\
+         h-lit = v -> match v do\n\
+             | {lit_15k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (h-lit 1, h-lit 2)\n"
+    );
+    let t2 = Instant::now();
+    let res_h2_lit = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_h2_lit,
+        Path::new("r11_a_h2_lit_15k.kk"),
+    ));
+    assert!(
+        t2.elapsed().as_secs() < 5,
+        "R11-A-H2 15,000 literal or-alts took too long: {:?}",
+        t2.elapsed()
+    );
+    match res_h2_lit {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R11-A-H2 literal match");
+            assert_eq!(format!("{out}"), "(0, 1)");
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("exceeded"),
+                "R11-A-H2 literal case must succeed or fail closed on budget, got: {msg}"
+            );
+        }
+    }
+
+    let list_15k = vec!["[]"; 15_000].join(" | ");
+    let src_h2_list = format!(
+        "{big_chain_9k}\
+         h-list :: (Big | List[Int]) -> Int\n\
+         h-list = v -> match v do\n\
+             | {list_15k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (h-list [], h-list [1])\n"
+    );
+    let t3 = Instant::now();
+    let res_h2_list = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_h2_list,
+        Path::new("r11_a_h2_list_15k.kk"),
+    ));
+    assert!(
+        t3.elapsed().as_secs() < 5,
+        "R11-A-H2 15,000 list or-alts took too long: {:?}",
+        t3.elapsed()
+    );
+    match res_h2_list {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R11-A-H2 list match");
+            assert_eq!(format!("{out}"), "(0, 1)");
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("exceeded"),
+                "R11-A-H2 list case must succeed or fail closed on budget, got: {msg}"
+            );
+        }
+    }
+
+    let some_15k = vec!["Some 1"; 15_000].join(" | ");
+    let src_h2_some = format!(
+        "{big_chain_9k}\
+         h-some :: (Big | Option[Int]) -> Int\n\
+         h-some = v -> match v do\n\
+             | {some_15k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (h-some (Some 1), h-some None)\n"
+    );
+    let t4 = Instant::now();
+    let res_h2_some = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_h2_some,
+        Path::new("r11_a_h2_some_15k.kk"),
+    ));
+    assert!(
+        t4.elapsed().as_secs() < 5,
+        "R11-A-H2 15,000 Some or-alts took too long: {:?}",
+        t4.elapsed()
+    );
+    match res_h2_some {
+        Ok(bc) => {
+            let out = Host::sandbox(5_000_000)
+                .run_bytecode(bc)
+                .expect("evaluate R11-A-H2 Some match");
+            assert_eq!(format!("{out}"), "(0, 1)");
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("exceeded"),
+                "R11-A-H2 Some case must succeed or fail closed on budget, got: {msg}"
+            );
+        }
+    }
+
+    // Record pattern variants: 100x nominal (`Rec { a = 1 }`) and 60x unqualified
+    // (`do a end`) stay under `REP_WALK_BUDGET` and exercise
+    // `filter_union_for_pattern_mask`'s `Pattern::Record` arm directly on `Big`,
+    // while 15,000x fails closed cleanly on overlap budget with zero `Big` cloning.
+    let rec_100 = vec!["Rec { a = 1 }"; 100].join(" | ");
+    let src_h2_rec_100 = format!(
+        "{big_chain_9k}\
+         record Rec = {{ a :: Int }}\n\
+         h-rec :: (Big | Rec) -> Int\n\
+         h-rec = v -> match v do\n\
+             | {rec_100} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         (h-rec (Rec {{ a = 1 }}), h-rec (Rec {{ a = 2 }}))\n"
+    );
+    let t5a = Instant::now();
+    let bc_h2_rec_100 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_h2_rec_100,
+            Path::new("r11_a_h2_rec_100.kk"),
+        ))
+        .expect("R11-A-H2 100 nominal record or-alts must compile cleanly");
+    assert!(
+        t5a.elapsed().as_secs() < 5,
+        "R11-A-H2 100 nominal record or-alts took too long: {:?}",
+        t5a.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_h2_rec_100)
+                .expect("evaluate R11-A-H2 nominal record match")
+        ),
+        "(0, 1)"
+    );
+
+    let unqual_rec_60 = vec!["do a end"; 60].join(" | ");
+    let src_h2_unqual_60 = format!(
+        "{big_chain_9k}\
+         record Rec = {{ a :: Int }}\n\
+         h-unqual :: (Big | Rec) -> Int\n\
+         h-unqual = v -> match v do\n\
+             | {unqual_rec_60} -> a\n\
+             | _ -> 0\n\
+         end\n\
+         h-unqual (Rec {{ a = 7 }})\n"
+    );
+    let t5u = Instant::now();
+    let bc_h2_unqual_60 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_h2_unqual_60,
+            Path::new("r11_a_h2_unqual_rec_60.kk"),
+        ))
+        .expect("R11-A-H2 60 unqualified record or-alts must compile cleanly");
+    assert!(
+        t5u.elapsed().as_secs() < 5,
+        "R11-A-H2 60 unqualified record or-alts took too long: {:?}",
+        t5u.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_h2_unqual_60)
+            .expect("evaluate R11-A-H2 unqualified record match"),
+        Data::Integer(7)
+    );
+
+    let rec_15k = vec!["Rec { a = 1 }"; 15_000].join(" | ");
+    let src_h2_rec_15k = format!(
+        "{big_chain_9k}\
+         record Rec = {{ a :: Int }}\n\
+         h-rec-15k :: (Big | Rec) -> Int\n\
+         h-rec-15k = v -> match v do\n\
+             | {rec_15k} -> 0\n\
+             | _ -> 1\n\
+         end\n\
+         h-rec-15k (Rec {{ a = 1 }})\n"
+    );
+    let t5b = Instant::now();
+    let err_h2_rec_15k = compile_err(&src_h2_rec_15k);
+    assert!(
+        t5b.elapsed().as_secs() < 5,
+        "R11-A-H2 15,000 record or-alts took too long: {:?}",
+        t5b.elapsed()
+    );
+    assert!(
+        err_h2_rec_15k.contains("exceeded"),
+        "R11-A-H2 15,000 record or-alts must fail closed on complexity limit, got: {err_h2_rec_15k}"
+    );
+
+    // 4. Panel A R11 `R11-A-M1` vector: `Big | 1` with 20 guarded arms of 500
+    //    literal or-alternatives each (plus a 15-arm positive control that fits
+    //    inside `MAX_UNIFY_STEPS` and evaluates end-to-end) completes rapidly
+    //    via borrow-only `prune_ty_ref` in `pattern_domain_against_inner` and
+    //    `prune_ty_for_pattern`.
+    let lit_500 = vec!["1"; 500].join(" | ");
+    let mut src_m1_20 = format!(
+        "{big_chain_9k}\
+         m1 :: (Big | 1) -> Int -> Int\n\
+         m1 = v flag -> match v do\n"
+    );
+    for i in 0..20usize {
+        src_m1_20.push_str(&format!("    | {lit_500} if flag == {i} -> {i}\n"));
+    }
+    src_m1_20.push_str("    | _ -> -1\nend\n(m1 1 7, m1 1 99)\n");
+    let t6 = Instant::now();
+    let res_m1_20 = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_m1_20,
+        Path::new("r11_a_m1_20x500.kk"),
+    ));
+    assert!(
+        t6.elapsed().as_secs() < 5,
+        "R11-A-M1 20x500 guarded arms took too long: {:?}",
+        t6.elapsed()
+    );
+    match res_m1_20 {
+        Ok(bc) => {
+            assert_eq!(
+                format!(
+                    "{}",
+                    Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate R11-A-M1 20x500 guarded match")
+                ),
+                "(7, -1)"
+            );
+        }
+        Err(err) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("exceeded"),
+                "R11-A-M1 20x500 guarded arms must succeed or fail closed on budget, got: {msg}"
+            );
+        }
+    }
+
+    let mut src_m1_15 = format!(
+        "{big_chain_9k}\
+         m1b :: (Big | 1) -> Int -> Int\n\
+         m1b = v flag -> match v do\n"
+    );
+    for i in 0..15usize {
+        src_m1_15.push_str(&format!("    | {lit_500} if flag == {i} -> {i}\n"));
+    }
+    src_m1_15.push_str("    | _ -> -1\nend\n(m1b 1 7, m1b 1 99)\n");
+    let t6b = Instant::now();
+    let bc_m1_15 = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_m1_15, Path::new("r11_a_m1_15x500.kk")))
+        .expect("R11-A-M1 Big | 1 with 15x500 guarded literal or-alts must compile cleanly");
+    assert!(
+        t6b.elapsed().as_secs() < 5,
+        "R11-A-M1 15x500 guarded arms took too long: {:?}",
+        t6b.elapsed()
+    );
+    assert_eq!(
+        format!(
+            "{}",
+            Host::sandbox(5_000_000)
+                .run_bytecode(bc_m1_15)
+                .expect("evaluate R11-A-M1 15x500 guarded match")
+        ),
+        "(7, -1)"
+    );
+}

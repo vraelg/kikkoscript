@@ -1631,7 +1631,7 @@ impl Unifier {
             return (true, true);
         }
         let exact = |matches: bool| (matches, !matches);
-        match self.prune_ty(ty) {
+        match self.prune_ty_ref(ty) {
             Ty::Never => (false, false),
             Ty::Unit => exact(pred == TypePred::Unit),
             Ty::Int | Ty::Singleton(SingletonTy::Int(_)) => exact(pred == TypePred::Int),
@@ -1657,11 +1657,11 @@ impl Unifier {
                 }
             }
             Ty::Tuple(_) | Ty::Variant(_) | Ty::EffectHandle { .. } => (false, true),
-            Ty::Named(n, _) => match self.lookup_canonical_type_def(&n) {
+            Ty::Named(n, _) => match self.lookup_canonical_type_def(n) {
                 Some(TypeDef::Record(_)) => exact(pred == TypePred::Record),
                 Some(TypeDef::Adt(_)) => (false, true),
                 Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
-                    let base_name = crate::common::nominal_display_name(&n);
+                    let base_name = crate::common::nominal_display_name(n);
                     if matches!(
                         base_name,
                         "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
@@ -1675,7 +1675,7 @@ impl Unifier {
             Ty::Union(members) => {
                 let mut may_match = false;
                 let mut may_fail = false;
-                for m in &members {
+                for m in members {
                     let (mm, mf) = self.ty_pred_outcome_inner(m, pred, depth + 1, ctx);
                     may_match |= mm;
                     may_fail |= mf;
@@ -1686,18 +1686,18 @@ impl Unifier {
                 let mut may_match = true;
                 let mut may_fail = true;
                 let mut saw_positive = false;
-                for m in &members {
-                    match self.prune_ty(m) {
+                for m in members {
+                    match self.prune_ty_ref(m) {
                         Ty::Neg(inner) => {
                             if let Some(prim) = pred.primitive_ty() {
-                                if self.prune_ty(&inner) == prim {
+                                if self.prune_ty_ref(inner) == &prim {
                                     may_match = false;
                                 }
                             }
                         }
                         pos => {
                             saw_positive = true;
-                            let (mm, mf) = self.ty_pred_outcome_inner(&pos, pred, depth + 1, ctx);
+                            let (mm, mf) = self.ty_pred_outcome_inner(pos, pred, depth + 1, ctx);
                             may_match &= mm;
                             may_fail &= mf;
                         }
@@ -1711,14 +1711,14 @@ impl Unifier {
             }
             Ty::Neg(inner) => {
                 if let Some(prim) = pred.primitive_ty() {
-                    if self.prune_ty(&inner) == prim {
+                    if self.prune_ty_ref(inner) == &prim {
                         return (false, true);
                     }
                 }
                 (true, true)
             }
             Ty::Var(id) => {
-                if self.record_constraint_of(id).is_some() {
+                if self.record_constraint_of(*id).is_some() {
                     return exact(pred == TypePred::Record);
                 }
                 match self.arena.ty_vars.get(id.0) {
@@ -1894,7 +1894,7 @@ impl Unifier {
         if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
             return (true, true);
         }
-        match self.prune_ty(ty) {
+        match self.prune_ty_ref(ty) {
             Ty::Never => (false, false),
             Ty::Unit => {
                 if lit_ty == &Ty::Unit {
@@ -1920,7 +1920,7 @@ impl Unifier {
                 true,
             ),
             Ty::Singleton(s) => {
-                if &Ty::Singleton(s) == lit_ty {
+                if matches!(lit_ty, Ty::Singleton(ls) if ls == s) {
                     (true, false)
                 } else {
                     (false, true)
@@ -1942,10 +1942,10 @@ impl Unifier {
             | Ty::Record(_)
             | Ty::Variant(_)
             | Ty::EffectHandle { .. } => (false, true),
-            Ty::Named(n, _) => match self.lookup_canonical_type_def(&n) {
+            Ty::Named(n, _) => match self.lookup_canonical_type_def(n) {
                 Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => (false, true),
                 Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
-                    let base_name = crate::common::nominal_display_name(&n);
+                    let base_name = crate::common::nominal_display_name(n);
                     if matches!(
                         base_name,
                         "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
@@ -1959,7 +1959,7 @@ impl Unifier {
             Ty::Union(members) => {
                 let mut may_match = false;
                 let mut may_fail = false;
-                for m in &members {
+                for m in members {
                     let (mm, mf) = self.ty_exact_lit_outcome_inner(m, lit_ty, depth + 1, ctx);
                     may_match |= mm;
                     may_fail |= mf;
@@ -1970,13 +1970,13 @@ impl Unifier {
                 let mut may_match = true;
                 let mut may_fail = true;
                 let mut saw_positive = false;
-                for m in &members {
-                    match self.prune_ty(m) {
+                for m in members {
+                    match self.prune_ty_ref(m) {
                         Ty::Neg(inner) => {
-                            let pi = self.prune_ty(&inner);
-                            if &pi == lit_ty
+                            let pi = self.prune_ty_ref(inner);
+                            if pi == lit_ty
                                 || matches!(
-                                    (lit_ty, &pi),
+                                    (lit_ty, pi),
                                     (Ty::Singleton(s), base) if &s.base_ty() == base
                                 )
                             {
@@ -1986,7 +1986,7 @@ impl Unifier {
                         pos => {
                             saw_positive = true;
                             let (mm, mf) =
-                                self.ty_exact_lit_outcome_inner(&pos, lit_ty, depth + 1, ctx);
+                                self.ty_exact_lit_outcome_inner(pos, lit_ty, depth + 1, ctx);
                             may_match &= mm;
                             may_fail &= mf;
                         }
@@ -1999,10 +1999,10 @@ impl Unifier {
                 }
             }
             Ty::Neg(inner) => {
-                let pi = self.prune_ty(&inner);
-                if &pi == lit_ty
+                let pi = self.prune_ty_ref(inner);
+                if pi == lit_ty
                     || matches!(
-                        (lit_ty, &pi),
+                        (lit_ty, pi),
                         (Ty::Singleton(s), base) if &s.base_ty() == base
                     )
                 {
@@ -2012,7 +2012,7 @@ impl Unifier {
                 }
             }
             Ty::Var(id) => {
-                if self.record_constraint_of(id).is_some() {
+                if self.record_constraint_of(*id).is_some() {
                     return (false, true);
                 }
                 match self.arena.ty_vars.get(id.0) {

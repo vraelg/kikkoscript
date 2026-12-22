@@ -896,7 +896,7 @@ impl Unifier {
         let matched_opaque_named: Option<Vec<Ty>> = matched_members.as_ref().and_then(|ms| {
             if !ms.is_empty()
                 && matches!(arm.pattern.item, Pattern::Record { name: Some(_), .. })
-                && ms.iter().all(|m| matches!(self.prune_ty(m), Ty::Named(_, _)))
+                && ms.iter().all(|m| matches!(self.prune_ty_ref(m), Ty::Named(_, _)))
             {
                 Some(ms.clone())
             } else {
@@ -1541,8 +1541,8 @@ impl Unifier {
         if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
             return true;
         }
-        match self.prune_ty(ty) {
-            Ty::Named(ref on, _) => matches!(
+        match self.prune_ty_ref(ty) {
+            Ty::Named(on, _) => matches!(
                 self.lookup_canonical_type_def(on),
                 Some(TypeDef::Record(orec)) if orec.is_opaque && orec.sealed
             ),
@@ -1558,7 +1558,7 @@ impl Unifier {
                         .iter()
                         .all(|m| self.ty_pred_outcome_inner(m, TypePred::Record, depth + 1, ctx).0)
                         && ms.iter().any(|m| {
-                            !matches!(self.prune_ty(m), Ty::Neg(_))
+                            !matches!(self.prune_ty_ref(m), Ty::Neg(_))
                                 && self.ty_has_sealed_opaque_record_rep(m, depth + 1, ctx)
                         }))
             }
@@ -1684,15 +1684,15 @@ impl Unifier {
             Pattern::Or(alts) => alts
                 .iter()
                 .any(|a| self.pat_can_match_ty_conservative_inner(&a.item, ty, depth + 1, ctx)),
-            Pattern::Wildcard | Pattern::Symbol(_) => !matches!(self.prune_ty(ty), Ty::Never),
-            Pattern::Tuple(elems) => match self.prune_ty(ty) {
+            Pattern::Wildcard | Pattern::Symbol(_) => !matches!(self.prune_ty_ref(ty), Ty::Never),
+            Pattern::Tuple(elems) => match self.prune_ty_ref(ty) {
                 Ty::Tuple(ts) => {
                     ts.len() == elems.len()
                         && elems.iter().zip(ts.iter()).all(|(e, t)| {
                             self.pat_can_match_ty_conservative_inner(&e.item, t, depth + 1, ctx)
                         })
                 }
-                Ty::Named(ref name, _) => match self.lookup_canonical_type_def(name) {
+                Ty::Named(name, _) => match self.lookup_canonical_type_def(name) {
                     Some(TypeDef::Record(_)) | Some(TypeDef::Adt(_)) => false,
                     Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) | None => {
                         let base_name = crate::common::nominal_display_name(name);
@@ -1705,12 +1705,12 @@ impl Unifier {
                 Ty::Union(ms) => ms
                     .iter()
                     .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty(m) {
+                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
                     Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, &pos, depth + 1, ctx),
+                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
                 }),
                 Ty::Var(id) => {
-                    self.record_constraint_of(id).is_none()
+                    self.record_constraint_of(*id).is_none()
                         && matches!(
                             self.arena.ty_vars.get(id.0),
                             None | Some(crate::compiler::unify::TyVarState::Unbound {
@@ -1722,15 +1722,15 @@ impl Unifier {
                 Ty::Skolem(_, _) | Ty::Neg(_) => true,
                 _ => false,
             },
-            Pattern::List { head, rest } => match self.prune_ty(ty) {
+            Pattern::List { head, rest } => match self.prune_ty_ref(ty) {
                 Ty::List(elem_ty) => {
                     head.iter().all(|e| {
-                        self.pat_can_match_ty_conservative_inner(&e.item, &elem_ty, depth + 1, ctx)
+                        self.pat_can_match_ty_conservative_inner(&e.item, elem_ty, depth + 1, ctx)
                     }) && rest.as_deref().is_none_or(|r| {
                         self.pat_can_match_ty_conservative_inner(&r.item, ty, depth + 1, ctx)
                     })
                 }
-                Ty::Named(ref name, ref args) => match self.lookup_canonical_type_def(name) {
+                Ty::Named(name, args) => match self.lookup_canonical_type_def(name) {
                     Some(
                         TypeDef::Alias {
                             qualified_name,
@@ -1760,12 +1760,12 @@ impl Unifier {
                 Ty::Union(ms) => ms
                     .iter()
                     .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty(m) {
+                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
                     Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, &pos, depth + 1, ctx),
+                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
                 }),
                 Ty::Var(id) => {
-                    self.record_constraint_of(id).is_none()
+                    self.record_constraint_of(*id).is_none()
                         && matches!(
                             self.arena.ty_vars.get(id.0),
                             None | Some(crate::compiler::unify::TyVarState::Unbound {
@@ -1777,8 +1777,8 @@ impl Unifier {
                 Ty::Skolem(_, _) | Ty::Neg(_) => true,
                 _ => false,
             },
-            Pattern::Label(tag, inner_pat) => match self.prune_ty(ty) {
-                Ty::Named(ref adt_name, ref args) => match self.lookup_canonical_type_def(adt_name) {
+            Pattern::Label(tag, inner_pat) => match self.prune_ty_ref(ty) {
+                Ty::Named(adt_name, args) => match self.lookup_canonical_type_def(adt_name) {
                     Some(TypeDef::Adt(adt)) => match adt.constructors.get(tag) {
                         Some(Some(payload_te)) => {
                             let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
@@ -1828,7 +1828,7 @@ impl Unifier {
                     }
                 },
                 Ty::Variant(row) => {
-                    let (fields, tail) = self.flatten_field_row(&row);
+                    let (fields, tail) = self.flatten_field_row(row);
                     if let Some(pty) = fields.get(tag) {
                         self.pat_can_match_ty_conservative_inner(&inner_pat.item, pty, depth + 1, ctx)
                     } else {
@@ -1838,12 +1838,12 @@ impl Unifier {
                 Ty::Union(ms) => ms
                     .iter()
                     .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty(m) {
+                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
                     Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, &pos, depth + 1, ctx),
+                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
                 }),
                 Ty::Var(id) => {
-                    self.record_constraint_of(id).is_none()
+                    self.record_constraint_of(*id).is_none()
                         && matches!(
                             self.arena.ty_vars.get(id.0),
                             None | Some(crate::compiler::unify::TyVarState::Unbound {
@@ -1859,8 +1859,8 @@ impl Unifier {
                 name: Some(cname),
                 fields: pat_fields,
                 ..
-            } if self.is_struct_variant_ctor(cname) => match self.prune_ty(ty) {
-                Ty::Named(ref adt_name, ref args) => match self.lookup_canonical_type_def(adt_name) {
+            } if self.is_struct_variant_ctor(cname) => match self.prune_ty_ref(ty) {
+                Ty::Named(adt_name, args) => match self.lookup_canonical_type_def(adt_name) {
                     Some(TypeDef::Adt(adt)) => match adt.constructors.get(cname) {
                         Some(Some(crate::compiler::interface::PortableTypeExpr::Record {
                             fields: ctor_fields,
@@ -1912,12 +1912,12 @@ impl Unifier {
                 Ty::Union(ms) => ms
                     .iter()
                     .any(|m| self.pat_can_match_ty_conservative_inner(pat, m, depth + 1, ctx)),
-                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty(m) {
+                Ty::Intersection(ms) => ms.iter().all(|m| match self.prune_ty_ref(m) {
                     Ty::Neg(_) => true,
-                    pos => self.pat_can_match_ty_conservative_inner(pat, &pos, depth + 1, ctx),
+                    pos => self.pat_can_match_ty_conservative_inner(pat, pos, depth + 1, ctx),
                 }),
                 Ty::Var(id) => {
-                    self.record_constraint_of(id).is_none()
+                    self.record_constraint_of(*id).is_none()
                         && matches!(
                             self.arena.ty_vars.get(id.0),
                             None | Some(crate::compiler::unify::TyVarState::Unbound {
@@ -2435,13 +2435,13 @@ impl Unifier {
                 let compatible: Vec<Vec<PortableRepArg>> = members
                     .iter()
                     .filter_map(|m| match m {
-                        PortableRepArg::Ty(t) => match self.prune_ty(t) {
+                        PortableRepArg::Ty(t) => match self.prune_ty_ref(t) {
                             Ty::Tuple(ts) if ts.len() == elems.len() => {
                                 let ok = elems.iter().zip(ts.iter()).all(|(e, et)| {
                                     self.pat_can_match_ty_conservative_inner(&e.item, et, 0, ctx)
                                 });
                                 if ok {
-                                    Some(ts.into_iter().map(PortableRepArg::Ty).collect())
+                                    Some(ts.iter().cloned().map(PortableRepArg::Ty).collect())
                                 } else {
                                     None
                                 }
@@ -2501,9 +2501,9 @@ impl Unifier {
                 for m in members {
                     match m {
                         PortableRepArg::Ty(t) => {
-                            if let Ty::List(elem_ty) = self.prune_ty(t) {
+                            if let Ty::List(elem_ty) = self.prune_ty_ref(t) {
                                 if head_has_rec {
-                                    elem_cands.push(PortableRepArg::Ty(*elem_ty));
+                                    elem_cands.push(PortableRepArg::Ty((**elem_ty).clone()));
                                 }
                                 if rest_has_rec {
                                     list_cands.push(m.clone());
@@ -2557,14 +2557,14 @@ impl Unifier {
                 let mut payload_cands = Vec::new();
                 for m in members {
                     match m {
-                        PortableRepArg::Ty(t) => match self.prune_ty(t) {
+                        PortableRepArg::Ty(t) => match self.prune_ty_ref(t) {
                             Ty::Named(adt_name, args) => {
                                 if let Some(TypeDef::Adt(adt)) =
-                                    self.lookup_canonical_type_def(&adt_name)
+                                    self.lookup_canonical_type_def(adt_name)
                                 {
                                     if let Some(Some(payload_te)) = adt.constructors.get(tag) {
                                         let rep_args: Vec<PortableRepArg> =
-                                            args.into_iter().map(PortableRepArg::Ty).collect();
+                                            args.iter().cloned().map(PortableRepArg::Ty).collect();
                                         payload_cands.push(self.resolve_portable_rep_arg(
                                             payload_te,
                                             &rep_args,
@@ -2575,7 +2575,7 @@ impl Unifier {
                                 }
                             }
                             Ty::Variant(row) => {
-                                let (fields, _) = self.flatten_field_row(&row);
+                                let (fields, _) = self.flatten_field_row(row);
                                 if let Some(pty) = fields.get(tag) {
                                     payload_cands.push(PortableRepArg::Ty(pty.clone()));
                                 }
@@ -2629,9 +2629,9 @@ impl Unifier {
                         for m in members {
                             match m {
                                 PortableRepArg::Ty(t) => {
-                                    if let Ty::Named(adt_name, args) = self.prune_ty(t) {
+                                    if let Ty::Named(adt_name, args) = self.prune_ty_ref(t) {
                                         if let Some(TypeDef::Adt(adt)) =
-                                            self.lookup_canonical_type_def(&adt_name)
+                                            self.lookup_canonical_type_def(adt_name)
                                         {
                                             if let Some(Some(PortableTypeExpr::Record {
                                                 fields: ctor_fields,
@@ -2642,7 +2642,8 @@ impl Unifier {
                                                     ctor_fields.iter().find(|(k, _)| k == fname)
                                                 {
                                                     let rep_args: Vec<PortableRepArg> = args
-                                                        .into_iter()
+                                                        .iter()
+                                                        .cloned()
                                                         .map(PortableRepArg::Ty)
                                                         .collect();
                                                     field_cands.push(
@@ -2714,8 +2715,8 @@ impl Unifier {
                     for other in members {
                         let is_self_nominal = match other {
                             PortableRepArg::Ty(t) => matches!(
-                                self.prune_ty(t),
-                                Ty::Named(ref on, _)
+                                self.prune_ty_ref(t),
+                                Ty::Named(on, _)
                                     if self.pat_record_matches_named(Some(pat_rec_name), on)
                             ),
                             PortableRepArg::Portable(PortableTypeExpr::Named(on, _)) => {
@@ -2751,7 +2752,7 @@ impl Unifier {
                     for m in members {
                         match m {
                             PortableRepArg::Ty(t) => {
-                                if let Ty::Named(ref on, ref args) = self.prune_ty(t) {
+                                if let Ty::Named(on, args) = self.prune_ty_ref(t) {
                                     if self.pat_record_matches_named(Some(pat_rec_name), on) {
                                         if let Some(TypeDef::Record(rdef)) =
                                             self.lookup_canonical_type_def(on)
@@ -2862,14 +2863,14 @@ impl Unifier {
                     let mut field_cands = Vec::new();
                     for m in members {
                         match m {
-                            PortableRepArg::Ty(t) => match self.prune_ty(t) {
+                            PortableRepArg::Ty(t) => match self.prune_ty_ref(t) {
                                 Ty::Record(row) => {
-                                    let (rec_fields, _) = self.flatten_field_row(&row);
+                                    let (rec_fields, _) = self.flatten_field_row(row);
                                     if let Some(fty) = rec_fields.get(fname) {
                                         field_cands.push(PortableRepArg::Ty(fty.clone()));
                                     }
                                 }
-                                Ty::Named(ref on, ref args) => {
+                                Ty::Named(on, args) => {
                                     if let Some(TypeDef::Record(rdef)) =
                                         self.lookup_canonical_type_def(on)
                                     {
@@ -2979,8 +2980,8 @@ impl Unifier {
         if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
             return true;
         }
-        match self.prune_ty(ty) {
-            Ty::Named(ref on, ref args) => match self.lookup_canonical_type_def(on) {
+        match self.prune_ty_ref(ty) {
+            Ty::Named(on, args) => match self.lookup_canonical_type_def(on) {
                 Some(TypeDef::Record(orec)) => {
                     if orec.is_opaque && orec.sealed {
                         return true;
@@ -3036,7 +3037,7 @@ impl Unifier {
                 }
             },
             Ty::Record(row) => {
-                let (fields, tail) = self.flatten_field_row(&row);
+                let (fields, tail) = self.flatten_field_row(row);
                 pat_fields.iter().all(|(k, sub_p)| {
                     if !ctx.tick() {
                         return true;
@@ -3323,8 +3324,8 @@ impl Unifier {
                 for read in 0..unmatched.len() {
                     let idx = unmatched[read];
                     let m = &remaining[idx];
-                    let (hits, ticks) = match self.prune_ty(m) {
-                        Ty::Named(ref n, _) => {
+                    let (hits, ticks) = match self.prune_ty_ref(m) {
+                        Ty::Named(n, _) => {
                             if self.pat_record_matches_named(pat_rec_name.as_deref(), n) {
                                 (true, 0)
                             } else {
@@ -3586,6 +3587,12 @@ impl Unifier {
                         if unpruned.is_empty() {
                             break;
                         }
+                        let unwrapped_alt = unwrap_exhaust_pat_wrappers(&alt.item);
+                        if matches!(unwrapped_alt, Pattern::Wildcard | Pattern::Symbol(_)) {
+                            continue;
+                        }
+                        let needs_structural_prune =
+                            matches!(unwrapped_alt, Pattern::Tuple(_) | Pattern::Or(_));
                         let mut write = 0usize;
                         for read in 0..unpruned.len() {
                             let idx = unpruned[read];
@@ -3595,7 +3602,25 @@ impl Unifier {
                                 LIMIT_MSG,
                                 span,
                             )?;
-                            let next = self.prune_ty_for_pattern(&members[idx], &alt.item, span)?;
+                            if !needs_structural_prune {
+                                if matches!(members[idx], Ty::Var(_)) {
+                                    let next = self.prune_ty(&members[idx]);
+                                    if next != members[idx] {
+                                        members[idx] = next;
+                                        mutated = true;
+                                    }
+                                    if ty_has_direct_var(&members[idx]) {
+                                        unpruned[write] = idx;
+                                        write += 1;
+                                    }
+                                } else {
+                                    unpruned[write] = idx;
+                                    write += 1;
+                                }
+                                continue;
+                            }
+                            let next =
+                                self.prune_ty_for_pattern(&members[idx], unwrapped_alt, span)?;
                             if next != members[idx] {
                                 members[idx] = next;
                                 mutated = true;
@@ -3618,7 +3643,14 @@ impl Unifier {
                         if !ty_has_direct_var(&cur) {
                             break;
                         }
-                        cur = self.prune_ty_for_pattern(&cur, &alt.item, span)?;
+                        let unwrapped_alt = unwrap_exhaust_pat_wrappers(&alt.item);
+                        if !matches!(unwrapped_alt, Pattern::Tuple(_) | Pattern::Or(_)) {
+                            if matches!(cur, Ty::Var(_)) {
+                                cur = self.prune_ty(&cur);
+                            }
+                            continue;
+                        }
+                        cur = self.prune_ty_for_pattern(&cur, unwrapped_alt, span)?;
                     }
                     Ok(cur)
                 }
@@ -4920,27 +4952,31 @@ impl Unifier {
         )
     }
 
-    /// Sound, type-aware irrefutability check: returns `true` only when `pat` is
-    /// guaranteed to match EVERY runtime value of type `ty`.
-    ///
-    /// Crucially, `Pattern::Lit(Lit::Unit)` is irrefutable ONLY against `Ty::Unit`,
-    /// never against a union like `Int | ()`.
-    pub(in crate::compiler::unify) fn is_irrefutable_for_ty(&mut self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> bool {
-        let pruned = self.prune_ty(ty);
+    /// Borrow-only fast path for [`Self::is_irrefutable_for_ty`].
+    /// Returns `None` only when a nominal record pattern carries non-trivial
+    /// field subpatterns that require `resolve_named_record_fields`.
+    fn is_irrefutable_for_ty_ref(&self, pat: &Pattern<UniqueSymbol>, ty: &Ty) -> Option<bool> {
+        let pruned = self.prune_ty_ref(ty);
         if let Some(exact) = pattern_exact_ty(pat) {
-            if exact == pruned {
-                return true;
+            if &exact == pruned {
+                return Some(true);
             }
         }
         match pat {
-            Pattern::Wildcard | Pattern::Symbol(_) => true,
-            Pattern::Lit(Lit::Unit) => matches!(pruned, Ty::Unit),
+            Pattern::Wildcard | Pattern::Symbol(_) => Some(true),
+            Pattern::Lit(Lit::Unit) => Some(matches!(pruned, Ty::Unit)),
             Pattern::Tuple(elems) => match pruned {
-                Ty::Tuple(ts) if ts.len() == elems.len() => elems
-                    .iter()
-                    .zip(ts.iter())
-                    .all(|(e, t)| self.is_irrefutable_for_ty(&e.item, t)),
-                _ => false,
+                Ty::Tuple(ts) if ts.len() == elems.len() => {
+                    for (e, t) in elems.iter().zip(ts.iter()) {
+                        match self.is_irrefutable_for_ty_ref(&e.item, t) {
+                            Some(true) => {}
+                            Some(false) => return Some(false),
+                            None => return None,
+                        }
+                    }
+                    Some(true)
+                }
+                _ => Some(false),
             },
             Pattern::Record {
                 name: pat_rec_name,
@@ -4949,63 +4985,172 @@ impl Unifier {
             } => match pruned {
                 Ty::Record(row) => {
                     if pat_rec_name.is_some() {
-                        return false;
+                        return Some(false);
                     }
-                    let (rec_fields, _) = self.flatten_field_row(&row);
-                    pat_fields.iter().all(|(k, p)| {
-                        rec_fields
-                            .get(k)
-                            .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
-                    })
+                    let (rec_fields, _) = self.flatten_field_row(row);
+                    for (k, p) in pat_fields {
+                        let Some(ft) = rec_fields.get(k) else {
+                            return Some(false);
+                        };
+                        match self.is_irrefutable_for_ty_ref(&p.item, ft) {
+                            Some(true) => {}
+                            Some(false) => return Some(false),
+                            None => return None,
+                        }
+                    }
+                    Some(true)
                 }
-                Ty::Named(ref n, ref args) => {
+                Ty::Named(n, args) => {
                     if pat_rec_name.is_some()
                         && !self.pat_record_matches_named(pat_rec_name.as_deref(), n)
                     {
-                        return false;
+                        return Some(false);
                     }
                     if let Some(ctor_name) = pat_rec_name.as_deref() {
                         if self.is_struct_variant_ctor(ctor_name) {
                             let Some(TypeDef::Adt(adt)) = self.lookup_canonical_type_def(n) else {
-                                return false;
+                                return Some(false);
                             };
                             if adt.constructors.len() != 1
                                 || !adt.constructors.contains_key(ctor_name)
                                 || (adt.is_opaque && adt.sealed)
                             {
-                                return false;
+                                return Some(false);
                             }
-                            return pat_fields
-                                .iter()
-                                .all(|(_, p)| matches!(p.item, Pattern::Symbol(_) | Pattern::Wildcard));
+                            return Some(pat_fields.iter().all(|(_, p)| {
+                                matches!(p.item, Pattern::Symbol(_) | Pattern::Wildcard)
+                            }));
                         }
                     }
                     if self.limits.resolve_type_budget == 0 {
-                        return false;
+                        return Some(false);
                     }
-                    let dummy_span = Span::point(&crate::common::Source::source(""), 0);
-                    if let Ok(Some((rec_fields, is_sealed))) =
-                        self.resolve_named_record_fields(n, args, &dummy_span)
+                    if pat_fields
+                        .iter()
+                        .all(|(_, p)| matches!(p.item, Pattern::Symbol(_) | Pattern::Wildcard))
                     {
-                        if is_sealed {
+                        let Some(TypeDef::Record(rdef)) = self.lookup_canonical_type_def(n) else {
+                            return Some(false);
+                        };
+                        if rdef.param_count != args.len() || (rdef.is_opaque && rdef.sealed) {
+                            return Some(false);
+                        }
+                        return Some(pat_fields.iter().all(|(k, _)| {
+                            rdef.fields.iter().any(|(rk, _)| rk == k)
+                        }));
+                    }
+                    None
+                }
+                _ => Some(false),
+            },
+            Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
+                self.is_irrefutable_for_ty_ref(&inner.item, pruned)
+            }
+            Pattern::Or(alts) => {
+                let mut saw_unknown = false;
+                for a in alts {
+                    match self.is_irrefutable_for_ty_ref(&a.item, pruned) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => saw_unknown = true,
+                    }
+                }
+                if saw_unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Sound, type-aware irrefutability check: returns `true` only when `pat` is
+    /// guaranteed to match EVERY runtime value of type `ty`.
+    ///
+    /// Crucially, `Pattern::Lit(Lit::Unit)` is irrefutable ONLY against `Ty::Unit`,
+    /// never against a union like `Int | ()`.
+    pub(in crate::compiler::unify) fn is_irrefutable_for_ty(
+        &mut self,
+        pat: &Pattern<UniqueSymbol>,
+        ty: &Ty,
+    ) -> bool {
+        if let Some(res) = self.is_irrefutable_for_ty_ref(pat, ty) {
+            return res;
+        }
+        match pat {
+            Pattern::Tuple(elems) => {
+                let len = match self.prune_ty_ref(ty) {
+                    Ty::Tuple(ts) if ts.len() == elems.len() => ts.len(),
+                    _ => return false,
+                };
+                for i in 0..len {
+                    if let Some(res) = match self.prune_ty_ref(ty) {
+                        Ty::Tuple(ts) => self.is_irrefutable_for_ty_ref(&elems[i].item, &ts[i]),
+                        _ => Some(false),
+                    } {
+                        if !res {
                             return false;
                         }
+                    } else {
+                        let elem_ty = match self.prune_ty_ref(ty) {
+                            Ty::Tuple(ts) => ts[i].clone(),
+                            _ => return false,
+                        };
+                        if !self.is_irrefutable_for_ty(&elems[i].item, &elem_ty) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Pattern::Record {
+                name: pat_rec_name,
+                fields: pat_fields,
+                ..
+            } => {
+                let named_opt = match self.prune_ty_ref(ty) {
+                    Ty::Record(row) => {
+                        if pat_rec_name.is_some() {
+                            return false;
+                        }
+                        let (rec_fields, _) = self.flatten_field_row(row);
                         return pat_fields.iter().all(|(k, p)| {
                             rec_fields
                                 .get(k)
                                 .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
                         });
                     }
-                    false
+                    Ty::Named(n, args) => Some((n.clone(), args.clone())),
+                    _ => None,
+                };
+                let Some((n, args)) = named_opt else {
+                    return false;
+                };
+                if self.limits.resolve_type_budget == 0 {
+                    return false;
                 }
-                _ => false,
-            },
+                let dummy_span = Span::point(&crate::common::Source::source(""), 0);
+                if let Ok(Some((rec_fields, is_sealed))) =
+                    self.resolve_named_record_fields(&n, &args, &dummy_span)
+                {
+                    if is_sealed {
+                        return false;
+                    }
+                    return pat_fields.iter().all(|(k, p)| {
+                        rec_fields
+                            .get(k)
+                            .is_some_and(|ft| self.is_irrefutable_for_ty(&p.item, ft))
+                    });
+                }
+                false
+            }
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.is_irrefutable_for_ty(&inner.item, &pruned)
+                self.is_irrefutable_for_ty(&inner.item, ty)
             }
             Pattern::Or(alts) => alts
                 .iter()
-                .any(|a| self.is_irrefutable_for_ty(&a.item, &pruned)),
+                .any(|a| self.is_irrefutable_for_ty(&a.item, ty)),
             _ => false,
         }
     }
@@ -5058,10 +5203,10 @@ impl Unifier {
             return None;
         }
         *budget -= 1;
-        let pruned = self.prune_ty(ty);
+        let pruned = self.prune_ty_ref(ty);
         if let Ty::Union(members) = pruned {
             let mut slices = Vec::new();
-            for m in &members {
+            for m in members {
                 let sub = self.pattern_domain_against_inner(pat, m, depth + 1, budget)?;
                 if matches!(sub, Ty::Never) {
                     continue;
@@ -5079,20 +5224,20 @@ impl Unifier {
         match pat {
             Pattern::Wildcard | Pattern::Symbol(_) => Some(ty.clone()),
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => {
-                self.pattern_domain_against_inner(&inner.item, &pruned, depth + 1, budget)
+                self.pattern_domain_against_inner(&inner.item, pruned, depth + 1, budget)
             }
             Pattern::Or(alts) => {
                 let mut domains = Vec::with_capacity(alts.len());
                 for alt in alts {
                     let sub =
-                        self.pattern_domain_against_inner(&alt.item, &pruned, depth + 1, budget)?;
+                        self.pattern_domain_against_inner(&alt.item, pruned, depth + 1, budget)?;
                     if !matches!(sub, Ty::Never) {
                         domains.push(sub);
                     }
                 }
                 Some(Ty::union(domains))
             }
-            Pattern::Tuple(elems) => match &pruned {
+            Pattern::Tuple(elems) => match pruned {
                 Ty::Tuple(ts) if ts.len() == elems.len() => {
                     let mut slots = Vec::with_capacity(elems.len());
                     for (e, t) in elems.iter().zip(ts.iter()) {
@@ -5114,7 +5259,7 @@ impl Unifier {
                 }
                 Ty::Tuple(_) => Some(Ty::Never),
                 _ => {
-                    if self.pat_can_match_ty_conservative(pat, &pruned) {
+                    if self.pat_can_match_ty_conservative(pat, pruned) {
                         None
                     } else {
                         Some(Ty::Never)
@@ -5123,9 +5268,9 @@ impl Unifier {
             },
             other => {
                 let ex = pattern_exact_ty(other)?;
-                if !ty_has_direct_var(&pruned) && !self.ty_contains_named_or_var(&pruned) {
+                if !ty_has_direct_var(pruned) && !self.ty_contains_named_or_var(pruned) {
                     Some(ex)
-                } else if self.ty_exact_lit_outcome(&pruned, &ex).0 {
+                } else if self.ty_exact_lit_outcome(pruned, &ex).0 {
                     None
                 } else {
                     Some(Ty::Never)

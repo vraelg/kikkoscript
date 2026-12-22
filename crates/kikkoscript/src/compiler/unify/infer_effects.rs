@@ -838,24 +838,25 @@ impl Unifier {
                     "Type inference exceeded unification complexity limit while narrowing union pattern",
                     span,
                 )?;
-                let members = match self.prune_ty_ref(expected) {
-                    Ty::Union(ms) => ms.clone(),
-                    _ => unreachable!(),
-                };
-                self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
-                if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item, span)? {
-                    if matched.is_empty() {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Pattern does not match any member of union `{}`",
-                                self.resolve_ty(&Ty::Union(members))
-                            ),
-                            span,
-                        ));
-                    }
-                    let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
-                    if !matches!(self.prune_ty_ref(&narrowed), Ty::Union(_)) {
-                        return self.bind_pattern(pat, &narrowed, out, allow_open_label);
+                if let Ty::Union(ms) = self.prune_ty_ref(expected) {
+                    let members = ms.clone();
+                    self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
+                    if let Some(matched) =
+                        self.filter_union_for_pattern(&members, &pat.item, span)?
+                    {
+                        if matched.is_empty() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern does not match any member of union `{}`",
+                                    self.resolve_ty(&Ty::Union(members))
+                                ),
+                                span,
+                            ));
+                        }
+                        let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
+                        if !matches!(self.prune_ty_ref(&narrowed), Ty::Union(_)) {
+                            return self.bind_pattern(pat, &narrowed, out, allow_open_label);
+                        }
                     }
                 }
             }
@@ -1027,14 +1028,16 @@ impl Unifier {
                     } else {
                         self.unify(expected, &rec_ty, span)?;
                     }
-                    let boxed_struct_ty = (!pairs.is_empty()).then(|| self.box_mono_ty(struct_ty));
-                    for (fname, sub, ty) in pairs {
-                        self.trackers.field_access_sites.push((
-                            sub.span.key(),
-                            boxed_struct_ty.as_ref().unwrap().clone(),
-                            fname.clone(),
-                        ));
-                        self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                    if !pairs.is_empty() {
+                        let boxed_struct_ty = self.box_mono_ty(struct_ty);
+                        for (fname, sub, ty) in pairs {
+                            self.trackers.field_access_sites.push((
+                                sub.span.key(),
+                                boxed_struct_ty.clone(),
+                                fname.clone(),
+                            ));
+                            self.bind_pattern(sub, &ty, out, allow_open_label)?;
+                        }
                     }
                     return Ok(());
                 }
@@ -1049,17 +1052,18 @@ impl Unifier {
                 }
                 let mut field_tys = BTreeMap::new();
                 let mut pairs = Vec::with_capacity(fields.len());
-                let boxed_expected =
-                    (!fields.is_empty()).then(|| self.box_mono_ty(expected.clone()));
-                for (name, sub) in fields {
-                    let fty = self.fresh_ty_var(VarKind::Any);
-                    field_tys.insert(name.clone(), fty.clone());
-                    self.trackers.field_access_sites.push((
-                        sub.span.key(),
-                        boxed_expected.as_ref().unwrap().clone(),
-                        name.clone(),
-                    ));
-                    pairs.push((sub, fty));
+                if !fields.is_empty() {
+                    let boxed_expected = self.box_mono_ty(expected.clone());
+                    for (name, sub) in fields {
+                        let fty = self.fresh_ty_var(VarKind::Any);
+                        field_tys.insert(name.clone(), fty.clone());
+                        self.trackers.field_access_sites.push((
+                            sub.span.key(),
+                            boxed_expected.clone(),
+                            name.clone(),
+                        ));
+                        pairs.push((sub, fty));
+                    }
                 }
                 let rec_ty =
                     self.fresh_record_var_checked(RecordConstraint::from_fields(field_tys), span)?;
@@ -1104,7 +1108,7 @@ impl Unifier {
         let in_inter = self.trackers.intersection_arm_ctx.is_some();
         let has_non_wildcard = alts.iter().any(|a| !matches!(a.item, Pattern::Wildcard));
         let shared_expected: Ty;
-        let expected_ref: &Ty = if has_non_wildcard && is_compound_unboxed_ty(expected) {
+        let expected_ref: &Ty = if has_non_wildcard && super::is_compound_unboxed_ty(expected) {
             shared_expected = self.box_mono_ty(expected.clone());
             &shared_expected
         } else {
@@ -1136,9 +1140,10 @@ impl Unifier {
                     "Type inference exceeded unification complexity limit while checking or-pattern",
                     span,
                 )?;
-                match self.prune_ty_ref(expected_ref) {
-                    Ty::Union(ms) => Some(ms.clone()),
-                    _ => unreachable!(),
+                if let Ty::Union(ms) = self.prune_ty_ref(expected_ref) {
+                    Some(ms.clone())
+                } else {
+                    None
                 }
             } else {
                 None
@@ -1174,6 +1179,19 @@ impl Unifier {
                     // wrong union member provided `expected <: covered`.
                     let mut has_match = false;
                     for m in members {
+                        let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                        let step_cost = 1usize
+                            .saturating_add(super::cost::ty_cost_capped(self.prune_ty_ref(m), rem))
+                            .saturating_add(super::cost::ty_cost_capped(
+                                self.prune_ty_ref(&ann_ty),
+                                rem,
+                            ));
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            step_cost,
+                            "Type inference exceeded unification complexity limit while checking typed or-pattern",
+                            &ty_expr.span,
+                        )?;
                         if self.check_subtype_speculative(m, &ann_ty, &ty_expr.span)? {
                             has_match = true;
                             break;
@@ -1376,7 +1394,43 @@ impl Unifier {
         }
 
         if has_runtime_irrefutable_typed && !has_untyped_whole_binder {
-            let covered = Ty::union(matched_typed_domains);
+            let mut dedup_domains = Vec::with_capacity(matched_typed_domains.len());
+            for d in matched_typed_domains {
+                if matches!(d, Ty::Var(_)) {
+                    let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let c = super::cost::ty_cost_capped(
+                        self.prune_ty_ref(&d),
+                        65usize.min(rem.saturating_add(1)),
+                    );
+                    if c <= 64 {
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            c,
+                            "Type inference exceeded unification complexity limit while checking typed or-pattern coverage",
+                            span,
+                        )?;
+                        dedup_domains.push(self.prune_ty(&d));
+                        continue;
+                    }
+                }
+                dedup_domains.push(d);
+            }
+            let covered = Ty::union(dedup_domains);
+            let covered_len = match &covered {
+                Ty::Union(ms) => ms.len(),
+                _ => 1,
+            };
+            let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+            let expected_cost = super::cost::ty_cost_capped(
+                self.prune_ty_ref(expected_ref),
+                rem.saturating_add(1),
+            );
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                expected_cost.saturating_mul(covered_len),
+                "Type inference exceeded unification complexity limit while checking typed or-pattern coverage",
+                span,
+            )?;
             let cov_mark = self.begin_trail();
             match self.check_subtype(expected_ref, &covered, span) {
                 Ok(()) => {
@@ -1399,12 +1453,14 @@ impl Unifier {
             }
         }
 
-        if matched_alt_bounds.len() == 1 {
-            out.extend(matched_alt_bounds.pop().unwrap());
+        let mut alt_iter = matched_alt_bounds.into_iter();
+        let Some(mut merged) = alt_iter.next() else {
+            return Ok(());
+        };
+        if alt_iter.len() == 0 {
+            out.extend(merged);
             return Ok(());
         }
-        let mut alt_iter = matched_alt_bounds.into_iter();
-        let mut merged: Vec<(UniqueSymbol, Ty)> = alt_iter.next().unwrap();
         let mut sym_to_slot: HashMap<UniqueSymbol, usize> = HashMap::new();
         for (idx, (sym, _)) in merged.iter().enumerate() {
             sym_to_slot.insert(*sym, idx);
@@ -1855,26 +1911,6 @@ fn is_intrinsic_pattern_wellformedness_err(err: &Syntax) -> bool {
             && r.contains(" type parameter(s), found "))
         || r.starts_with("Cyclic type alias ")
         || r.starts_with("Cyclic contract type ")
-}
-
-fn is_compound_unboxed_ty(ty: &Ty) -> bool {
-    !matches!(
-        ty,
-        Ty::Unit
-            | Ty::Int
-            | Ty::Float
-            | Ty::Rat
-            | Ty::Bool
-            | Ty::String
-            | Ty::Keyword
-            | Ty::Bytes
-            | Ty::FloatArray
-            | Ty::Regex
-            | Ty::Never
-            | Ty::Var(_)
-            | Ty::Skolem(_, _)
-            | Ty::Singleton(_)
-    )
 }
 
 fn is_root_whole_binder(pat: &Pattern<UniqueSymbol>) -> bool {

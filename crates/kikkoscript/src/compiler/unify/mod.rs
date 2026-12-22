@@ -63,6 +63,29 @@ use traits::{
 
 use crate::construct::tree::Pattern;
 
+/// Returns `true` when `ty` is a compound (non-scalar, non-variable, non-short
+/// zero-arg nominal) type that should be wrapped behind an arena
+/// `TyVarState::Link` by [`Unifier::box_mono_ty`] for `O(1)` DAG sharing.
+pub(super) fn is_compound_unboxed_ty(ty: &Ty) -> bool {
+    !matches!(
+        ty,
+        Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Var(_)
+            | Ty::Skolem(_, _)
+            | Ty::Singleton(_)
+    ) && !matches!(ty, Ty::Named(name, args) if args.is_empty() && name.len() <= 256)
+}
+
 fn collect_wrapper_param_syms(pat: &Pattern<UniqueSymbol>, out: &mut Vec<UniqueSymbol>) {
     match pat {
         Pattern::Symbol(sym) => out.push(*sym),
@@ -4214,29 +4237,15 @@ impl Unifier {
 
     /// Wraps compound monomorphic types behind a fresh arena `TyVarState::Link`
     /// so repeated references to a monomorphic binding share a DAG node in O(1)
-    /// instead of cloning full subtrees. Scalar and variable types stay unboxed.
+    /// instead of cloning full subtrees. Scalar, variable, and short zero-arg
+    /// nominal types stay unboxed.
     pub(super) fn box_mono_ty(&mut self, ty: Ty) -> Ty {
-        match ty {
-            Ty::Unit
-            | Ty::Int
-            | Ty::Float
-            | Ty::Rat
-            | Ty::Bool
-            | Ty::String
-            | Ty::Keyword
-            | Ty::Bytes
-            | Ty::FloatArray
-            | Ty::Regex
-            | Ty::Never
-            | Ty::Var(_)
-            | Ty::Skolem(_, _)
-            | Ty::Singleton(_) => ty,
-            compound => {
-                let id = TyVarId(self.arena.ty_vars.len());
-                self.arena.ty_vars.push(TyVarState::Link(compound));
-                Ty::Var(id)
-            }
+        if !is_compound_unboxed_ty(&ty) {
+            return ty;
         }
+        let id = TyVarId(self.arena.ty_vars.len());
+        self.arena.ty_vars.push(TyVarState::Link(ty));
+        Ty::Var(id)
     }
 
     /// Returns the name of the first Skolem in `forbidden` reachable from `ty`, if any.
