@@ -3041,3 +3041,284 @@ o1 :: { x :: Int, .. } = r2
         "R6-A-L1 open-row missing-key path must filter through shared RepWalkCtx and reject undeclared field, got: {err_open_missing}"
     );
 }
+
+#[test]
+fn r7_a_h1_exhaust_arc_amplified_list_any_seen_ctors_and_complete_ctors_stay_bounded() {
+    // 1. Arc-amplified `ListAny` normalization: 12,000 `true` alts in col 0 paired
+    //    with a shared 20,000-alt `[] | ...` Arc in col 1, followed by `(true, [.._])`.
+    //    Must terminate rapidly with bounded memory instead of reallocating 12k x 20k.
+    let true_12k = vec!["true"; 12_000].join(" | ");
+    let nil_20k = vec!["[]"; 20_000].join(" | ");
+    let src_list_any = format!(
+        "f :: (Bool, List[Int]) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_12k}, {nil_20k}) -> 0\n\
+             | (true, [.._]) -> 1\n\
+             | (false, _) -> 2\n\
+         end\n\
+         f (true, [1])\n"
+    );
+    let t0 = Instant::now();
+    let res_list_any = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_list_any, Path::new("r7_a_h1_list_any.kk")));
+    let dt_list_any = t0.elapsed();
+    assert!(
+        dt_list_any.as_secs() < 5,
+        "R7-A-H1 Arc-amplified ListAny normalization took too long: {dt_list_any:?}"
+    );
+    if let Err(err) = res_list_any {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+            "R7-A-H1 ListAny case must either succeed or fail closed in exhaustiveness checker, got: {msg}"
+        );
+    }
+
+    // 1b. Arc-amplified `ListAny` normalization when the shared `Pat::Or` DOES
+    //     contain `Ctor::ListAny`: 12,000 `true` alts paired with a shared
+    //     20,000-alt `[.._] | [] | ...` Arc in col 1. Must charge `alts.len()`
+    //     before rebuilding and memoize across rows without OOM.
+    let list_any_and_nil_20k = format!("[.._] | {}", vec!["[]"; 19_999].join(" | "));
+    let src_list_any_rebuild = format!(
+        "f :: (Bool, List[Int]) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_12k}, {list_any_and_nil_20k}) -> 0\n\
+             | (true, []) -> 1\n\
+             | (false, _) -> 2\n\
+         end\n\
+         f (false, [])\n"
+    );
+    let t0b = Instant::now();
+    let res_list_any_rebuild = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_list_any_rebuild,
+        Path::new("r7_a_h1_list_any_rebuild.kk"),
+    ));
+    let dt_list_any_rebuild = t0b.elapsed();
+    assert!(
+        dt_list_any_rebuild.as_secs() < 5,
+        "R7-A-H1 Arc-amplified ListAny rebuild took too long: {dt_list_any_rebuild:?}"
+    );
+    if let Err(err) = res_list_any_rebuild {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+                || msg.contains("Unreachable match arm"),
+            "R7-A-H1 ListAny rebuild case must fail closed in exhaustiveness checker, got: {msg}"
+        );
+    }
+
+    // 2. Arc-amplified `seen_ctors` scan: 5,000 `true` alts in col 0 paired with
+    //    5,000 distinct string literals in col 1. Deduplicating shared `Pat::Or`
+    //    pointers keeps the `seen_ctors` scan linear and metered.
+    let true_5k = vec!["true"; 5_000].join(" | ");
+    let strs_5k = (0..5_000)
+        .map(|i| format!("\"s{i}\""))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_seen_ctors = format!(
+        "f :: (Bool, String) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_5k}, {strs_5k}) -> 0\n\
+             | (false, _) -> 1\n\
+             | (_, _) -> 2\n\
+         end\n\
+         f (true, \"other\")\n"
+    );
+    let t1 = Instant::now();
+    let res_seen_ctors = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_seen_ctors,
+        Path::new("r7_a_h1_seen_ctors.kk"),
+    ));
+    let dt_seen_ctors = t1.elapsed();
+    assert!(
+        dt_seen_ctors.as_secs() < 5,
+        "R7-A-H1 Arc-amplified seen_ctors scan took too long: {dt_seen_ctors:?}"
+    );
+    if let Err(err) = res_seen_ctors {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+            "R7-A-H1 seen_ctors case must either succeed or fail closed in exhaustiveness checker, got: {msg}"
+        );
+    }
+
+    // 3a. Arc-amplified `complete_ctors` scan on structural records `{ a :: Int }`:
+    //     5,000 `true` alts in col 0 paired with 5,000 structural record pattern
+    //     alts `do a end` in col 1 (deduplicated via `seen_or_ptrs` in `Ty::Record`).
+    let struct_rec_5k = vec!["do a end"; 5_000].join(" | ");
+    let src_complete_struct = format!(
+        "f :: (Bool, {{ a :: Int }}) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_5k}, {struct_rec_5k}) -> a\n\
+             | (false, _) -> 1\n\
+             | (_, _) -> 2\n\
+         end\n\
+         0\n"
+    );
+    let t2 = Instant::now();
+    let res_complete_struct = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_complete_struct,
+        Path::new("r7_a_h1_complete_ctors_struct.kk"),
+    ));
+    let dt_complete_struct = t2.elapsed();
+    assert!(
+        dt_complete_struct.as_secs() < 5,
+        "R7-A-H1 Arc-amplified structural complete_ctors scan took too long: {dt_complete_struct:?}"
+    );
+    if let Err(err) = res_complete_struct {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
+                || msg.contains("Unreachable match arm"),
+            "R7-A-H1 structural complete_ctors case must fail closed in exhaustiveness checker, got: {msg}"
+        );
+    }
+
+    // 3b. Arc-amplified `complete_ctors` scan on nominal records `record R = { a :: Int }`:
+    //     5,000 `true` alts in col 0 paired with 5,000 `R { a = 1 }` alts in col 1.
+    let nom_rec_5k = vec!["R { a = 1 }"; 5_000].join(" | ");
+    let src_complete_nom = format!(
+        "record R = {{ a :: Int }}\n\
+         f :: (Bool, R) -> Int\n\
+         f = p -> match p do\n\
+             | ({true_5k}, {nom_rec_5k}) -> 0\n\
+             | (false, _) -> 1\n\
+             | (_, _) -> 2\n\
+         end\n\
+         f (true, R {{ a = 2 }})\n"
+    );
+    let t3 = Instant::now();
+    let res_complete_nom = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_complete_nom,
+        Path::new("r7_a_h1_complete_ctors_nom.kk"),
+    ));
+    let dt_complete_nom = t3.elapsed();
+    assert!(
+        dt_complete_nom.as_secs() < 5,
+        "R7-A-H1 Arc-amplified nominal complete_ctors scan took too long: {dt_complete_nom:?}"
+    );
+    if let Err(err) = res_complete_nom {
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+            "R7-A-H1 nominal complete_ctors case must either succeed or fail closed in exhaustiveness checker, got: {msg}"
+        );
+    }
+
+    // 4. Positive semantic controls verifying exact behavior for `ListAny` inside
+    //    `Pat::Or` (both unchanged zero-reallocation and rewritten paths).
+    let pos_list_any = r#"
+f :: (Bool, List[Int]) -> Int
+f = p -> match p do
+    | (true | true, [] | []) -> 0
+    | (true, [.._]) -> 1
+    | (false, _) -> 2
+end
+
+g :: List[Int] -> Int
+g = xs -> match xs do
+    | [] | [.._] -> 10
+end
+
+(f (true, []), f (true, [1, 2]), f (false, []), g [3])
+"#;
+    assert_eq!(format!("{}", eval(pos_list_any)), "(0, 1, 2, 10)");
+
+    let err_redundant_after_or_list_any = compile_err(
+        r#"
+g :: List[Int] -> Int
+g = xs -> match xs do
+    | [] | [.._] -> 10
+    | [1] -> 20
+end
+g [1]
+"#,
+    );
+    assert!(
+        err_redundant_after_or_list_any.contains("Unreachable")
+            || err_redundant_after_or_list_any.contains("Redundant"),
+        "expected unreachable arm after `[] | [.._]`, got: {err_redundant_after_or_list_any}"
+    );
+}
+
+#[test]
+fn r7_a_h2_exhaust_pat_iterative_drop_and_depth_cap_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("r7-a-h2-exhaust-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // 1. Single 4,500-element flat list pattern exercises iterative `Drop for Pat`
+            //    on a 4,500-deep `Pat::Ctor(ListCons, ...)` chain under a 2 MiB debug stack.
+            let zeros_4500 = vec!["0"; 4_500].join(", ");
+            let src_flat_4500 = format!(
+                "f :: List[Int] -> Int\n\
+                 f = xs -> match xs do\n\
+                     | [{zeros_4500}] -> 1\n\
+                     | _ -> 2\n\
+                 end\n\
+                 f []\n"
+            );
+            let t0 = Instant::now();
+            let res_flat = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+                &src_flat_4500,
+                Path::new("r7_a_h2_flat_4500.kk"),
+            ));
+            let dt_flat = t0.elapsed();
+            assert!(
+                dt_flat.as_secs() < 5,
+                "R7-A-H2 4,500-element flat list pattern took too long: {dt_flat:?}"
+            );
+            match res_flat {
+                Ok(bc) => {
+                    let out = Host::sandbox(5_000_000)
+                        .run_bytecode(bc)
+                        .expect("evaluate 4,500-element flat list match");
+                    assert_eq!(out, Data::Integer(2));
+                }
+                Err(err) => {
+                    let msg = format!("{err}");
+                    assert!(
+                        msg.contains("exceeded") && msg.contains("complexity limit"),
+                        "R7-A-H2 4,500-element flat list pattern must succeed or fail closed on complexity limit, got: {msg}"
+                    );
+                }
+            }
+
+            // 2. Two-arm 2,000-element shared-prefix list pattern exercises `MAX_EXHAUST_DEPTH`
+            //    fail-closed guard inside `find_witness` AND iterative `Drop for Pat` on unwind.
+            let zeros_2000 = vec!["0"; 2_000].join(", ");
+            let mut prefix_1999_one = vec!["0"; 1_999];
+            prefix_1999_one.push("1");
+            let shared_2000 = prefix_1999_one.join(", ");
+            let src_shared_2000 = format!(
+                "f :: List[Int] -> Int\n\
+                 f = xs -> match xs do\n\
+                     | [{zeros_2000}] -> 1\n\
+                     | [{shared_2000}] -> 2\n\
+                     | _ -> 3\n\
+                 end\n\
+                 f []\n"
+            );
+            let t1 = Instant::now();
+            let err_shared = Host::sandbox(2_000_000)
+                .compile_bytecode(Source::new(
+                    &src_shared_2000,
+                    Path::new("r7_a_h2_shared_2000.kk"),
+                ))
+                .expect_err("R7-A-H2 2,000-element shared-prefix list pattern must fail closed at MAX_EXHAUST_DEPTH");
+            let dt_shared = t1.elapsed();
+            assert!(
+                dt_shared.as_secs() < 5,
+                "R7-A-H2 2,000-element shared-prefix list pattern took too long: {dt_shared:?}"
+            );
+            let msg_shared = format!("{err_shared}");
+            assert!(
+                msg_shared.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
+                "R7-A-H2 2,000-element shared-prefix list pattern must hit exhaustiveness complexity limit, got: {msg_shared}"
+            );
+        })
+        .expect("spawn 2 MiB stack thread for R7-A-H2");
+    handle
+        .join()
+        .expect("R7-A-H2 2 MiB stack thread must complete without stack overflow");
+}
