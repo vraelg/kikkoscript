@@ -809,27 +809,53 @@ impl Unifier {
         // In fallible pattern positions (`match` / `handle` arms), nested union
         // slots such as `(Int | (), Int)` or `Maybe (Bool | ())` narrow to the
         // member(s) compatible with the concrete subpattern.
-        if allow_open_label {
-            if let Ty::Union(members) = self.prune_ty(expected) {
-                if !matches!(
-                    &pat.item,
-                    Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _) | Pattern::Or(_)
-                ) {
-                    self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
-                    if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item, span)? {
-                        if matched.is_empty() {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Pattern does not match any member of union `{}`",
-                                    self.resolve_ty(&Ty::Union(members))
-                                ),
-                                span,
-                            ));
-                        }
-                        let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
-                        if !matches!(self.prune_ty(&narrowed), Ty::Union(_)) {
-                            return self.bind_pattern(pat, &narrowed, out, allow_open_label);
-                        }
+        if allow_open_label
+            && !matches!(
+                &pat.item,
+                Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Typed(_, _) | Pattern::Or(_)
+            )
+        {
+            let members_cost = if let Ty::Union(members_ref) = self.prune_ty_ref(expected) {
+                let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let mut cost = 1usize;
+                for m in members_ref {
+                    cost = cost.saturating_add(super::cost::ty_cost_capped(
+                        self.prune_ty_ref(m),
+                        rem.saturating_add(1).saturating_sub(cost),
+                    ));
+                    if cost > rem {
+                        break;
+                    }
+                }
+                Some(cost)
+            } else {
+                None
+            };
+            if let Some(cost) = members_cost {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    cost,
+                    "Type inference exceeded unification complexity limit while narrowing union pattern",
+                    span,
+                )?;
+                let members = match self.prune_ty_ref(expected) {
+                    Ty::Union(ms) => ms.clone(),
+                    _ => unreachable!(),
+                };
+                self.check_untagged_record_union_overlap_for_pat(&pat.item, &members, span)?;
+                if let Some(matched) = self.filter_union_for_pattern(&members, &pat.item, span)? {
+                    if matched.is_empty() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Pattern does not match any member of union `{}`",
+                                self.resolve_ty(&Ty::Union(members))
+                            ),
+                            span,
+                        ));
+                    }
+                    let narrowed = self.synthesize_pattern_target_ty(&matched, &pat.item);
+                    if !matches!(self.prune_ty_ref(&narrowed), Ty::Union(_)) {
+                        return self.bind_pattern(pat, &narrowed, out, allow_open_label);
                     }
                 }
             }
@@ -837,7 +863,8 @@ impl Unifier {
         match &pat.item {
             Pattern::Wildcard => Ok(()),
             Pattern::Symbol(sym) => {
-                out.push((*sym, expected.clone()));
+                let stored = self.box_mono_ty(expected.clone());
+                out.push((*sym, stored));
                 Ok(())
             }
             Pattern::Lit(lit) => {
@@ -851,7 +878,7 @@ impl Unifier {
                 };
                 if let Some(ex) = exact_ty {
                     if matches!(
-                        self.prune_ty(expected),
+                        self.prune_ty_ref(expected),
                         Ty::Singleton(_) | Ty::Intersection(_) | Ty::Neg(_) | Ty::Never
                     ) {
                         let res_exp = self.resolve_ty(expected);
@@ -1000,10 +1027,11 @@ impl Unifier {
                     } else {
                         self.unify(expected, &rec_ty, span)?;
                     }
+                    let boxed_struct_ty = (!pairs.is_empty()).then(|| self.box_mono_ty(struct_ty));
                     for (fname, sub, ty) in pairs {
                         self.trackers.field_access_sites.push((
                             sub.span.key(),
-                            struct_ty.clone(),
+                            boxed_struct_ty.as_ref().unwrap().clone(),
                             fname.clone(),
                         ));
                         self.bind_pattern(sub, &ty, out, allow_open_label)?;
@@ -1021,12 +1049,14 @@ impl Unifier {
                 }
                 let mut field_tys = BTreeMap::new();
                 let mut pairs = Vec::with_capacity(fields.len());
+                let boxed_expected =
+                    (!fields.is_empty()).then(|| self.box_mono_ty(expected.clone()));
                 for (name, sub) in fields {
                     let fty = self.fresh_ty_var(VarKind::Any);
                     field_tys.insert(name.clone(), fty.clone());
                     self.trackers.field_access_sites.push((
                         sub.span.key(),
-                        expected.clone(),
+                        boxed_expected.as_ref().unwrap().clone(),
                         name.clone(),
                     ));
                     pairs.push((sub, fty));
@@ -1049,8 +1079,9 @@ impl Unifier {
                 self.bind_pattern(inner, &ann_ty, out, allow_open_label)
             }
             Pattern::As(alias, inner) => {
-                out.push((alias.item, expected.clone()));
-                self.bind_pattern(inner, expected, out, allow_open_label)
+                let stored = self.box_mono_ty(expected.clone());
+                out.push((alias.item, stored.clone()));
+                self.bind_pattern(inner, &stored, out, allow_open_label)
             }
             Pattern::Or(alts) => {
                 self.bind_or_pattern(alts, expected, out, allow_open_label, span)
@@ -1071,15 +1102,56 @@ impl Unifier {
             return Ok(());
         }
         let in_inter = self.trackers.intersection_arm_ctx.is_some();
-        let union_members = match self.prune_ty(expected) {
-            Ty::Union(ms) => Some(ms),
-            _ => None,
+        let has_non_wildcard = alts.iter().any(|a| !matches!(a.item, Pattern::Wildcard));
+        let shared_expected: Ty;
+        let expected_ref: &Ty = if has_non_wildcard && is_compound_unboxed_ty(expected) {
+            shared_expected = self.box_mono_ty(expected.clone());
+            &shared_expected
+        } else {
+            expected
+        };
+        let has_typed_alt = alts.iter().any(|a| matches!(a.item, Pattern::Typed(_, _)));
+        let union_members = if has_typed_alt {
+            let union_cost = match self.prune_ty_ref(expected_ref) {
+                Ty::Union(ms) => {
+                    let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let mut cost = 1usize;
+                    for m in ms {
+                        cost = cost.saturating_add(super::cost::ty_cost_capped(
+                            m,
+                            rem.saturating_add(1).saturating_sub(cost),
+                        ));
+                        if cost > rem {
+                            break;
+                        }
+                    }
+                    Some(cost)
+                }
+                _ => None,
+            };
+            if let Some(cost) = union_cost {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    cost,
+                    "Type inference exceeded unification complexity limit while checking or-pattern",
+                    span,
+                )?;
+                match self.prune_ty_ref(expected_ref) {
+                    Ty::Union(ms) => Some(ms.clone()),
+                    _ => unreachable!(),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let all_root_whole_binders = alts.iter().all(|a| is_root_whole_binder(&a.item));
         let mut matched_alt_bounds: Vec<Vec<(UniqueSymbol, Ty)>> =
             Vec::with_capacity(alts.len());
         let mut matched_typed_domains: Vec<Ty> = Vec::new();
         let mut has_runtime_irrefutable_typed = false;
+        let mut has_untyped_whole_binder = false;
         let mut first_err: Option<Syntax> = None;
 
         for alt in alts {
@@ -1093,24 +1165,26 @@ impl Unifier {
             if let (Some(members), Pattern::Typed(inner, ty_expr)) =
                 (union_members.as_ref(), &alt.item)
             {
-                let ann_ty = self.resolve_type_expr(ty_expr)?;
+                let resolved_ann = self.resolve_type_expr(ty_expr)?;
+                let ann_ty = self.box_mono_ty(resolved_ann);
                 if all_root_whole_binders {
                     // Bare root whole-scrutinee typed union splitting: every
                     // alternative binds at the exact same root position, so
                     // runtime erasure of `::` cannot bind a subpattern from the
                     // wrong union member provided `expected <: covered`.
-                    let mut matching = Vec::new();
+                    let mut has_match = false;
                     for m in members {
                         if self.check_subtype_speculative(m, &ann_ty, &ty_expr.span)? {
-                            matching.push(m.clone());
+                            has_match = true;
+                            break;
                         }
                     }
-                    if matching.is_empty() {
+                    if !has_match {
                         let err = Syntax::error(
                             &format!(
                                 "Pattern type annotation `{}` does not match any member of union `{}`",
                                 self.resolve_ty(&ann_ty),
-                                self.resolve_ty(expected)
+                                self.resolve_ty(expected_ref)
                             ),
                             &ty_expr.span,
                         );
@@ -1129,7 +1203,7 @@ impl Unifier {
                             Ok(()) => {
                                 self.commit_trail(mark);
                                 has_runtime_irrefutable_typed = true;
-                                matched_typed_domains.push(ann_ty.clone());
+                                matched_typed_domains.push(ann_ty);
                                 matched_alt_bounds.push(alt_bound);
                             }
                             Err(err) => {
@@ -1148,7 +1222,7 @@ impl Unifier {
                     } else {
                         self.bind_pattern(inner, &ann_ty, &mut alt_bound, allow_open_label)?;
                         has_runtime_irrefutable_typed = true;
-                        matched_typed_domains.push(ann_ty.clone());
+                        matched_typed_domains.push(ann_ty);
                         matched_alt_bounds.push(alt_bound);
                     }
                     continue;
@@ -1158,6 +1232,23 @@ impl Unifier {
                 // union: inline `::` annotations are erased at runtime, so we
                 // narrow `expected` strictly via runtime-discriminated
                 // structure and require `runtime_narrowed <: ann_ty`.
+                let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                let mut members_cost = 1usize;
+                for m in members {
+                    members_cost = members_cost.saturating_add(super::cost::ty_cost_capped(
+                        self.prune_ty_ref(m),
+                        rem.saturating_add(1).saturating_sub(members_cost),
+                    ));
+                    if members_cost > rem {
+                        break;
+                    }
+                }
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    members_cost,
+                    "Type inference exceeded unification complexity limit while checking typed or-pattern",
+                    &inner.span,
+                )?;
                 self.check_untagged_record_union_overlap_for_pat(
                     &inner.item,
                     members,
@@ -1169,7 +1260,7 @@ impl Unifier {
                             let err = Syntax::error(
                                 &format!(
                                     "Pattern does not match any member of union `{}`",
-                                    self.resolve_ty(expected)
+                                    self.resolve_ty(expected_ref)
                                 ),
                                 &inner.span,
                             );
@@ -1183,7 +1274,7 @@ impl Unifier {
                             return Err(err);
                         }
                         Some(matched) => Ty::union(matched),
-                        None => expected.clone(),
+                        None => expected_ref.clone(),
                     };
                 let sub_mark = self.begin_trail();
                 match self.check_subtype(&runtime_narrowed, &ann_ty, &ty_expr.span) {
@@ -1199,7 +1290,7 @@ impl Unifier {
                             &format!(
                                 "Pattern type annotation `{}` cannot narrow union `{}`: runtime pattern can match `{}` (inline `::` annotations are erased at runtime and cannot discriminate overlapping union members)",
                                 self.resolve_ty(&ann_ty),
-                                self.resolve_ty(expected),
+                                self.resolve_ty(expected_ref),
                                 self.resolve_ty(&runtime_narrowed)
                             ),
                             &ty_expr.span,
@@ -1227,11 +1318,11 @@ impl Unifier {
 
             if in_inter {
                 let mark = self.begin_trail();
-                match self.bind_pattern(alt, expected, &mut alt_bound, allow_open_label) {
+                match self.bind_pattern(alt, expected_ref, &mut alt_bound, allow_open_label) {
                     Ok(()) => {
                         self.commit_trail(mark);
                         if all_root_whole_binders {
-                            matched_typed_domains.push(expected.clone());
+                            has_untyped_whole_binder = true;
                         }
                         matched_alt_bounds.push(alt_bound);
                     }
@@ -1244,13 +1335,13 @@ impl Unifier {
                         }
                         self.validate_pattern_intrinsic_wellformedness(alt)?;
                         if !all_root_whole_binders
-                            && self.pat_can_match_ty_conservative(&alt.item, expected)
+                            && self.pat_can_match_ty_conservative(&alt.item, expected_ref)
                         {
                             if pattern_contains_typed(&alt.item) {
                                 return Err(Syntax::error(
                                     &format!(
                                         "Pattern type annotation cannot narrow `{}` at runtime: {} (inline `::` annotations are erased at runtime and cannot discriminate overlapping union or intersection cases)",
-                                        self.resolve_ty(expected),
+                                        self.resolve_ty(expected_ref),
                                         err.reason()
                                     ),
                                     &alt.span,
@@ -1264,9 +1355,9 @@ impl Unifier {
                     }
                 }
             } else {
-                self.bind_pattern(alt, expected, &mut alt_bound, allow_open_label)?;
+                self.bind_pattern(alt, expected_ref, &mut alt_bound, allow_open_label)?;
                 if all_root_whole_binders {
-                    matched_typed_domains.push(expected.clone());
+                    has_untyped_whole_binder = true;
                 }
                 matched_alt_bounds.push(alt_bound);
             }
@@ -1277,17 +1368,17 @@ impl Unifier {
                 Syntax::error(
                     &format!(
                         "Or-pattern does not match scrutinee type `{}`",
-                        self.resolve_ty(expected)
+                        self.resolve_ty(expected_ref)
                     ),
                     span,
                 )
             }));
         }
 
-        if has_runtime_irrefutable_typed {
+        if has_runtime_irrefutable_typed && !has_untyped_whole_binder {
             let covered = Ty::union(matched_typed_domains);
             let cov_mark = self.begin_trail();
-            match self.check_subtype(expected, &covered, span) {
+            match self.check_subtype(expected_ref, &covered, span) {
                 Ok(()) => {
                     self.commit_trail(cov_mark);
                 }
@@ -1300,7 +1391,7 @@ impl Unifier {
                         &format!(
                             "Typed pattern alternatives `{}` do not cover union `{}` (inline `::` annotations are erased at runtime; use `if is-*` guards to narrow a subset of union members)",
                             self.resolve_ty(&covered),
-                            self.resolve_ty(expected)
+                            self.resolve_ty(expected_ref)
                         ),
                         span,
                     ));
@@ -1764,6 +1855,26 @@ fn is_intrinsic_pattern_wellformedness_err(err: &Syntax) -> bool {
             && r.contains(" type parameter(s), found "))
         || r.starts_with("Cyclic type alias ")
         || r.starts_with("Cyclic contract type ")
+}
+
+fn is_compound_unboxed_ty(ty: &Ty) -> bool {
+    !matches!(
+        ty,
+        Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Never
+            | Ty::Var(_)
+            | Ty::Skolem(_, _)
+            | Ty::Singleton(_)
+    )
 }
 
 fn is_root_whole_binder(pat: &Pattern<UniqueSymbol>) -> bool {

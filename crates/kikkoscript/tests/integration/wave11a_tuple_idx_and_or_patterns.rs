@@ -3413,7 +3413,8 @@ type R = { a :: Int, b :: T9, c :: T9, d :: T9, e :: T9 }
             let msg = format!("{err}");
             assert!(
                 msg.contains("Match exhaustiveness/redundancy check exceeded complexity limit")
-                    || msg.contains("Type inference exceeded unification complexity limit"),
+                    || msg.contains("Type inference exceeded unification complexity limit")
+                    || msg.contains("Match overlap check exceeded complexity limit"),
                 "R8-A-H1 1-col union case must succeed or fail closed on complexity limit, got: {msg}"
             );
         }
@@ -3883,4 +3884,285 @@ type T9 = (T8, T8)
         msg_scalar.contains("Match exhaustiveness/redundancy check exceeded complexity limit"),
         "R9-A-L1 64 KiB string fast-path case must hit exhaustiveness complexity limit, got: {msg_scalar}"
     );
+}
+
+#[test]
+fn r10_a_h1_bind_or_pattern_avoids_live_heap_oom_and_deep_clones_on_large_ty() {
+    // 9,215-node `Big` type (`(T8, T8)` over 16-tuple `T0`, >8,191 nodes) for
+    // single-expansion union/plain tests (~92M live nodes / multi-GiB OOM under
+    // unmetered O(N * |Ty|) cloning), plus 4,607-node `WrapBig` (`(T7, T7)`)
+    // that also fits multi-pass ADT ctor + exhaustiveness resolution for `Wrap`.
+    let big_chain_9k = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type T8 = (T7, T7)
+type Big = (T8, T8)
+";
+    let big_chain_wrap = "\
+type T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+type T1 = (T0, T0)
+type T2 = (T1, T1)
+type T3 = (T2, T2)
+type T4 = (T3, T3)
+type T5 = (T4, T4)
+type T6 = (T5, T5)
+type T7 = (T6, T6)
+type Big = (T7, T7)
+";
+    let wild_10k = vec!["_"; 10_000].join(" | ");
+    let sym_10k = vec!["x"; 10_000].join(" | ");
+
+    // 1. `f :: (Big | Int) -> Int` with 10,000 wildcard alternatives must not
+    //    clone `Big | Int` into `matched_typed_domains` or `prune_ty` per alt.
+    let src_union_wild = format!(
+        "{big_chain_9k}\
+         f :: (Big | Int) -> Int\n\
+         f = v -> match v do\n\
+             | {wild_10k} -> 0\n\
+         end\n\
+         f 42\n"
+    );
+    let t0 = Instant::now();
+    let bc_union_wild = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_union_wild,
+            Path::new("r10_a_h1_union_wild_10k.kk"),
+        ))
+        .expect("R10-A-H1 (Big | Int) 10,000-way wildcard or-pattern must compile cleanly");
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "R10-A-H1 (Big | Int) 10,000-way wildcard took too long: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_union_wild)
+            .expect("evaluate R10-A-H1 union wildcard match"),
+        Data::Integer(0)
+    );
+
+    // 2. `type Wrap = | W Big` with `| W (_ | ... 10,000x ... | _) -> 0` must
+    //    complete rapidly with minimal heap and zero per-alt clones of `Big`.
+    let src_wrap_wild = format!(
+        "{big_chain_wrap}\
+         type Wrap = | W Big\n\
+         g :: Wrap -> Int\n\
+         g = w -> match w do\n\
+             | W ({wild_10k}) -> 0\n\
+         end\n\
+         0\n"
+    );
+    let t1 = Instant::now();
+    let bc_wrap_wild = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_wrap_wild,
+            Path::new("r10_a_h1_wrap_wild_10k.kk"),
+        ))
+        .expect("R10-A-H1 Wrap Big 10,000-way wildcard or-pattern must compile cleanly");
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "R10-A-H1 Wrap Big 10,000-way wildcard took too long: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_wrap_wild)
+            .expect("evaluate R10-A-H1 Wrap Big wildcard match"),
+        Data::Integer(0)
+    );
+
+    // 2b. `type Wrap = | W Big` with 10,000 shared symbol binders `x | ... | x`
+    //     must box `Big` once and share the `Ty::Var` handle across all alts.
+    let src_wrap_sym = format!(
+        "{big_chain_wrap}\
+         type Wrap = | W Big\n\
+         g2 :: Wrap -> Int\n\
+         g2 = w -> match w do\n\
+             | W ({sym_10k}) -> do\n\
+                 _ = x\n\
+                 0\n\
+             end\n\
+         end\n\
+         0\n"
+    );
+    let t1b = Instant::now();
+    let bc_wrap_sym = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_wrap_sym,
+            Path::new("r10_a_h1_wrap_sym_10k.kk"),
+        ))
+        .expect("R10-A-H1 Wrap Big 10,000-way symbol or-pattern must compile cleanly");
+    assert!(
+        t1b.elapsed().as_secs() < 5,
+        "R10-A-H1 Wrap Big 10,000-way symbol took too long: {:?}",
+        t1b.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_wrap_sym)
+            .expect("evaluate R10-A-H1 Wrap Big symbol match"),
+        Data::Integer(0)
+    );
+
+    // 3. `f :: Big -> Int` with 10,000 wildcard alternatives uses `prune_ty_ref`
+    //    fast path and avoids cloning `Big` per alternative.
+    let src_plain_big = format!(
+        "{big_chain_9k}\
+         h :: Big -> Int\n\
+         h = x -> match x do\n\
+             | {wild_10k} -> 0\n\
+         end\n\
+         0\n"
+    );
+    let t2 = Instant::now();
+    let bc_plain_big = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(
+            &src_plain_big,
+            Path::new("r10_a_h1_plain_big_10k.kk"),
+        ))
+        .expect("R10-A-H1 plain Big 10,000-way wildcard or-pattern must compile cleanly");
+    assert!(
+        t2.elapsed().as_secs() < 5,
+        "R10-A-H1 plain Big 10,000-way wildcard took too long: {:?}",
+        t2.elapsed()
+    );
+    assert_eq!(
+        Host::sandbox(5_000_000)
+            .run_bytecode(bc_plain_big)
+            .expect("evaluate R10-A-H1 plain Big match"),
+        Data::Integer(0)
+    );
+
+    // 3b. Structural/mixed `Pattern::Typed` alternatives over `Big | Int` meter
+    //     union-member cost against `MAX_UNIFY_STEPS` before per-alt overlap and
+    //     union-filter calls, failing closed rapidly on adversarial repetition.
+    let typed_lit_100 = vec!["(1 :: Int)"; 100].join(" | ");
+    let src_typed_mixed = format!(
+        "{big_chain_9k}\
+         m :: (Big | Int) -> Int\n\
+         m = v -> match v do\n\
+             | {typed_lit_100} | _ -> 0\n\
+         end\n\
+         m 1\n"
+    );
+    let t3 = Instant::now();
+    let err_typed_mixed = compile_err(&src_typed_mixed);
+    assert!(
+        t3.elapsed().as_secs() < 5,
+        "R10-A-H1 structural/mixed Pattern::Typed metering took too long: {:?}",
+        t3.elapsed()
+    );
+    assert!(
+        err_typed_mixed.contains("exceeded")
+            && err_typed_mixed.contains("checking typed or-pattern"),
+        "R10-A-H1 structural/mixed Pattern::Typed over Big | Int must fail closed via unify_steps metering, got: {err_typed_mixed}"
+    );
+
+    // 4. Positive control: `| (x :: Int) | x -> ...` on `Int | String` verifies
+    //    `has_untyped_whole_binder` keeps mixed typed + untyped root binders working.
+    let src_pos = r#"
+keep-zero :: Int | String -> Int
+keep-zero = v -> match v do
+    | (x :: Int) | x -> do
+        _ = x
+        0
+    end
+end
+
+keep-val :: Int | String -> Int | String
+keep-val = v -> match v do
+    | (x :: Int) | x -> x
+end
+
+(keep-zero 7, keep-zero "ok", keep-val 9, keep-val "hi")
+"#;
+    assert_eq!(format!("{}", eval(src_pos)), "(0, 0, 9, hi)");
+}
+
+#[test]
+fn r10_a_m1_untagged_record_overlap_skips_non_record_alts_and_fails_closed_on_budget() {
+    // 1. Panel A R10 reproducer: overlapping records `R1` and `R2` in
+    //    `(Int, R1) | (Int, R2)` with a 260-alt sibling `1 | ... | 1` before
+    //    `do a end` under `:: (Int, { a :: Int, .. })` must still reject
+    //    instead of silently bypassing overlap checking via `REP_WALK_BUDGET`.
+    let ones_260 = vec!["1"; 260].join(" | ");
+    let src_repro = format!(
+        "record R1 = {{ a :: Int, b :: Int }}\n\
+         record R2 = {{ a :: Int, c :: String }}\n\
+         bad :: (Int, R1) | (Int, R2) -> Int\n\
+         bad = v -> match v do\n\
+             | (({ones_260}, do a end) :: (Int, {{ a :: Int, .. }})) -> a\n\
+             | _ -> 0\n\
+         end\n\
+         bad (1, R1 {{ a = 1, b = 2 }})\n"
+    );
+    let err_repro = compile_err(&src_repro);
+    assert!(
+        err_repro.contains("no runtime type tag") && err_repro.contains("Cannot distinguish"),
+        "R10-A-M1 260-alt sibling before overlapping record pattern must reject as untagged overlap (without burning REP_WALK_BUDGET), got: {err_repro}"
+    );
+
+    // 1b. Same reproducer nested inside a mixed `Pattern::Or` arm with `::`.
+    let src_repro_or = format!(
+        "record R1 = {{ a :: Int, b :: Int }}\n\
+         record R2 = {{ a :: Int, c :: String }}\n\
+         bad2 :: (Int, R1) | (Int, R2) -> Int\n\
+         bad2 = v -> match v do\n\
+             | (({ones_260}, do a end) :: (Int, {{ a :: Int, .. }})) | (2, R1 {{ a, b = _ }}) -> a\n\
+             | _ -> 0\n\
+         end\n\
+         bad2 (1, R1 {{ a = 1, b = 2 }})\n"
+    );
+    let err_repro_or = compile_err(&src_repro_or);
+    assert!(
+        err_repro_or.contains("no runtime type tag") && err_repro_or.contains("Cannot distinguish"),
+        "R10-A-M1 mixed or-pattern with 260-alt sibling before overlapping record must reject as untagged overlap, got: {err_repro_or}"
+    );
+
+    // 1c. Deliberate `REP_WALK_BUDGET` exhaustion via 300 record-bearing
+    //     alternatives preceding an overlapping record must fail closed with
+    //     `"Match overlap check exceeded complexity limit"`.
+    let rec_300 = vec!["R1 { a, b = _ }"; 300].join(" | ");
+    let src_budget_fail_closed = format!(
+        "record R1 = {{ a :: Int, b :: Int }}\n\
+         record R2 = {{ a :: Int, c :: String }}\n\
+         bad3 :: R1 | R2 -> Int\n\
+         bad3 = v -> match v do\n\
+             | {rec_300} | do a end -> a\n\
+             | _ -> 0\n\
+         end\n\
+         bad3 (R1 {{ a = 1, b = 2 }})\n"
+    );
+    let err_budget = compile_err(&src_budget_fail_closed);
+    assert!(
+        err_budget.contains("Match overlap check exceeded complexity limit"),
+        "R10-A-M1 budget exhaustion on 300 record-bearing or-alternatives must fail closed with overlap complexity limit, got: {err_budget}"
+    );
+
+    // 2. Positive control: 300-alt literal `1 | ... | 1` sibling alongside a
+    //    non-overlapping record pattern passes cleanly without exhausting
+    //    `REP_WALK_BUDGET` (both as tuple sibling and as `Pattern::Or` sibling).
+    let ones_300 = vec!["1"; 300].join(" | ");
+    let src_pos = format!(
+        "record R1 = {{ a :: Int, b :: Int }}\n\
+         record R2 = {{ a :: Int, c :: String }}\n\
+         ok-tup :: (Int, R1) | (Int, R2) -> Int\n\
+         ok-tup = v -> match v do\n\
+             | ({ones_300}, do b end) -> b\n\
+             | _ -> 0\n\
+         end\n\
+         ok-or :: Int | R1 | R2 -> Int\n\
+         ok-or = v -> match v do\n\
+             | {ones_300} | R1 {{ a = _, b = 7 }} -> 10\n\
+             | _ -> 0\n\
+         end\n\
+         (ok-tup (1, R1 {{ a = 1, b = 42 }}), ok-tup (1, R2 {{ a = 1, c = \"x\" }}), ok-or 1, ok-or (R1 {{ a = 1, b = 7 }}), ok-or (R2 {{ a = 1, c = \"x\" }}))\n"
+    );
+    assert_eq!(format!("{}", eval(&src_pos)), "(42, 0, 10, 10, 0)");
 }

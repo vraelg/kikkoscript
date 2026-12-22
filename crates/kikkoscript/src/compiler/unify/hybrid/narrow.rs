@@ -1405,12 +1405,15 @@ impl Unifier {
         remaining: &[PortableRepArg],
         depth: usize,
         ctx: &mut RepWalkCtx,
-    ) -> Vec<PortableRepArg> {
+        span: &Span,
+    ) -> Result<Vec<PortableRepArg>, Syntax> {
         use crate::compiler::interface::PortableTypeExpr;
         let mut out = Vec::new();
         if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
-            out.extend_from_slice(remaining);
-            return out;
+            return Err(Syntax::error(
+                "Match overlap check exceeded complexity limit",
+                span,
+            ));
         }
         for m in remaining {
             match m {
@@ -1418,7 +1421,12 @@ impl Unifier {
                     Ty::Union(ms) => {
                         let sub: Vec<PortableRepArg> =
                             ms.into_iter().map(PortableRepArg::Ty).collect();
-                        out.extend(self.flatten_union_members_for_overlap(&sub, depth + 1, ctx));
+                        out.extend(self.flatten_union_members_for_overlap(
+                            &sub,
+                            depth + 1,
+                            ctx,
+                            span,
+                        )?);
                     }
                     other => out.push(PortableRepArg::Ty(other)),
                 },
@@ -1429,17 +1437,27 @@ impl Unifier {
                             .cloned()
                             .map(PortableRepArg::Portable)
                             .collect();
-                        out.extend(self.flatten_union_members_for_overlap(&sub, depth + 1, ctx));
+                        out.extend(self.flatten_union_members_for_overlap(
+                            &sub,
+                            depth + 1,
+                            ctx,
+                            span,
+                        )?);
                     }
                     PortableTypeExpr::Constrained { ty, .. } => {
                         let sub = [PortableRepArg::Portable((**ty).clone())];
-                        out.extend(self.flatten_union_members_for_overlap(&sub, depth + 1, ctx));
+                        out.extend(self.flatten_union_members_for_overlap(
+                            &sub,
+                            depth + 1,
+                            ctx,
+                            span,
+                        )?);
                     }
                     other => out.push(PortableRepArg::Portable(other.clone())),
                 },
             }
         }
-        out
+        Ok(out)
     }
 
     fn display_rep_arg(&self, arg: &PortableRepArg) -> String {
@@ -2358,25 +2376,54 @@ impl Unifier {
         depth: usize,
         ctx: &mut RepWalkCtx,
     ) -> Result<(), Syntax> {
-        use crate::compiler::interface::PortableTypeExpr;
-        if depth > REP_WALK_MAX_DEPTH || remaining.is_empty() || !ctx.tick() {
+        if remaining.is_empty() {
             return Ok(());
         }
-        let members = self.flatten_union_members_for_overlap(remaining, 0, ctx);
+        if depth > REP_WALK_MAX_DEPTH {
+            return Err(Syntax::error(
+                "Match overlap check exceeded complexity limit",
+                span,
+            ));
+        }
+        let members = self.flatten_union_members_for_overlap(remaining, 0, ctx, span)?;
+        self.check_untagged_record_union_overlap_flat(pat, &members, span, depth, ctx)
+    }
+
+    fn check_untagged_record_union_overlap_flat(
+        &self,
+        pat: &Pattern<UniqueSymbol>,
+        members: &[PortableRepArg],
+        span: &Span,
+        depth: usize,
+        ctx: &mut RepWalkCtx,
+    ) -> Result<(), Syntax> {
+        use crate::compiler::interface::PortableTypeExpr;
+        if members.is_empty() {
+            return Ok(());
+        }
+        if depth > REP_WALK_MAX_DEPTH || !ctx.tick() {
+            return Err(Syntax::error(
+                "Match overlap check exceeded complexity limit",
+                span,
+            ));
+        }
         match pat {
             Pattern::Typed(inner, _) | Pattern::As(_, inner) => self
-                .check_untagged_record_union_overlap_inner(
+                .check_untagged_record_union_overlap_flat(
                     &inner.item,
-                    &members,
+                    members,
                     span,
                     depth + 1,
                     ctx,
                 ),
             Pattern::Or(alts) => {
                 for alt in alts {
-                    self.check_untagged_record_union_overlap_inner(
+                    if !pattern_contains_record(&alt.item) {
+                        continue;
+                    }
+                    self.check_untagged_record_union_overlap_flat(
                         &alt.item,
-                        &members,
+                        members,
                         &alt.span,
                         depth + 1,
                         ctx,
@@ -2422,6 +2469,9 @@ impl Unifier {
                     })
                     .collect();
                 for (i, elem) in elems.iter().enumerate() {
+                    if !pattern_contains_record(&elem.item) {
+                        continue;
+                    }
                     let slot_tys: Vec<PortableRepArg> = compatible
                         .iter()
                         .filter_map(|ts| ts.get(i).cloned())
@@ -2439,25 +2489,43 @@ impl Unifier {
                 Ok(())
             }
             Pattern::List { head, rest } => {
+                let head_has_rec = head.iter().any(|h| pattern_contains_record(&h.item));
+                let rest_has_rec = rest
+                    .as_deref()
+                    .is_some_and(|r| pattern_contains_record(&r.item));
+                if !head_has_rec && !rest_has_rec {
+                    return Ok(());
+                }
                 let mut elem_cands = Vec::new();
                 let mut list_cands = Vec::new();
-                for m in &members {
+                for m in members {
                     match m {
                         PortableRepArg::Ty(t) => {
                             if let Ty::List(elem_ty) = self.prune_ty(t) {
-                                elem_cands.push(PortableRepArg::Ty(*elem_ty));
-                                list_cands.push(m.clone());
+                                if head_has_rec {
+                                    elem_cands.push(PortableRepArg::Ty(*elem_ty));
+                                }
+                                if rest_has_rec {
+                                    list_cands.push(m.clone());
+                                }
                             }
                         }
                         PortableRepArg::Portable(PortableTypeExpr::List(elem_te)) => {
-                            elem_cands.push(PortableRepArg::Portable((**elem_te).clone()));
-                            list_cands.push(m.clone());
+                            if head_has_rec {
+                                elem_cands.push(PortableRepArg::Portable((**elem_te).clone()));
+                            }
+                            if rest_has_rec {
+                                list_cands.push(m.clone());
+                            }
                         }
                         _ => {}
                     }
                 }
                 if !elem_cands.is_empty() {
                     for h in head {
+                        if !pattern_contains_record(&h.item) {
+                            continue;
+                        }
                         self.check_untagged_record_union_overlap_inner(
                             &h.item,
                             &elem_cands,
@@ -2467,22 +2535,27 @@ impl Unifier {
                         )?;
                     }
                 }
-                if let Some(r) = rest {
-                    if !list_cands.is_empty() {
-                        self.check_untagged_record_union_overlap_inner(
-                            &r.item,
-                            &list_cands,
-                            &r.span,
-                            depth + 1,
-                            ctx,
-                        )?;
+                if rest_has_rec {
+                    if let Some(r) = rest {
+                        if !list_cands.is_empty() {
+                            self.check_untagged_record_union_overlap_inner(
+                                &r.item,
+                                &list_cands,
+                                &r.span,
+                                depth + 1,
+                                ctx,
+                            )?;
+                        }
                     }
                 }
                 Ok(())
             }
             Pattern::Label(tag, inner) => {
+                if !pattern_contains_record(&inner.item) {
+                    return Ok(());
+                }
                 let mut payload_cands = Vec::new();
-                for m in &members {
+                for m in members {
                     match m {
                         PortableRepArg::Ty(t) => match self.prune_ty(t) {
                             Ty::Named(adt_name, args) => {
@@ -2549,8 +2622,11 @@ impl Unifier {
                 // subpatterns can still match nested untagged record unions.
                 if self.is_struct_variant_ctor(pat_rec_name) {
                     for (fname, sub_pat) in pat_fields {
+                        if !pattern_contains_record(&sub_pat.item) {
+                            continue;
+                        }
                         let mut field_cands = Vec::new();
-                        for m in &members {
+                        for m in members {
                             match m {
                                 PortableRepArg::Ty(t) => {
                                     if let Ty::Named(adt_name, args) = self.prune_ty(t) {
@@ -2635,7 +2711,7 @@ impl Unifier {
                     return Ok(());
                 }
                 if members.len() > 1 {
-                    for other in &members {
+                    for other in members {
                         let is_self_nominal = match other {
                             PortableRepArg::Ty(t) => matches!(
                                 self.prune_ty(t),
@@ -2668,8 +2744,11 @@ impl Unifier {
                 }
                 // Recurse into field subpatterns of matching nominal record members.
                 for (fname, sub_pat) in pat_fields {
+                    if !pattern_contains_record(&sub_pat.item) {
+                        continue;
+                    }
                     let mut field_cands = Vec::new();
-                    for m in &members {
+                    for m in members {
                         match m {
                             PortableRepArg::Ty(t) => {
                                 if let Ty::Named(ref on, ref args) = self.prune_ty(t) {
@@ -2741,7 +2820,7 @@ impl Unifier {
                 ..
             } => {
                 if members.len() > 1 {
-                    for m in &members {
+                    for m in members {
                         if self.rep_has_sealed_opaque_record_rep(m, ctx) {
                             let m_disp = self.display_rep_arg(m);
                             return Err(Syntax::error(
@@ -2777,8 +2856,11 @@ impl Unifier {
                 }
                 // Recurse into field subpatterns for structural/nominal record members.
                 for (fname, sub_pat) in pat_fields {
+                    if !pattern_contains_record(&sub_pat.item) {
+                        continue;
+                    }
                     let mut field_cands = Vec::new();
-                    for m in &members {
+                    for m in members {
                         match m {
                             PortableRepArg::Ty(t) => match self.prune_ty(t) {
                                 Ty::Record(row) => {
