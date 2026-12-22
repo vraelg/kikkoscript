@@ -2525,3 +2525,519 @@ fn r5_a_l2_bind_or_pattern_linear_binder_join() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn r6_b_c1_named_and_struct_variant_record_not_irrefutable_for_structural_record() {
+    // Panel B R6 reproducer 1: closed structural record in tuple `(Int, { x :: Int })`
+    // must NOT treat struct-variant pattern `A { x = x }` as irrefutable for `{ x :: Int }`.
+    let repro_closed = r#"
+type T = | A { x :: Int }
+r = mod do
+    @pub { x }
+    x = 1
+end
+
+f :: ((Int, { x :: Int }) -> Int) & ((Int, T) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (_, A { x = x }) | (1, do x end) -> x + 1
+    | b -> b
+end
+(f (2, r)) + 1
+"#;
+    let err_closed = compile_err(repro_closed);
+    assert!(
+        !err_closed.contains("outside intersection"),
+        "R6-B-C1 closed structural record reproducer must fail inside `f` on `| b -> b`, got: {err_closed}"
+    );
+    assert!(
+        err_closed.contains("Type mismatch")
+            || err_closed.contains("cannot unify")
+            || err_closed.contains("Cannot unify")
+            || err_closed.contains("Int"),
+        "R6-B-C1 closed structural record reproducer must be rejected statically, got: {err_closed}"
+    );
+
+    // Panel B R6 reproducer 2: open structural record `{ x :: Int, .. }`
+    // must NOT treat `A { x = x } as y` as irrefutable for `{ x :: Int, .. }`.
+    let repro_open = r#"
+type T = | A { x :: Int }
+record R1 = { x :: Int }
+
+f :: ({ x :: Int, .. } -> Int) & (T -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | A { x = x } as y | do x, y end -> x + 1
+    | b -> b
+end
+r1 :: { x :: Int, .. } = R1 { x = 1 }
+(f r1) + 1
+"#;
+    let err_open = compile_err(repro_open);
+    assert!(
+        !err_open.contains("outside intersection"),
+        "R6-B-C1 open structural record reproducer must fail inside `f` on `| b -> b`, got: {err_open}"
+    );
+    assert!(
+        err_open.contains("Type mismatch")
+            || err_open.contains("cannot unify")
+            || err_open.contains("Cannot unify")
+            || err_open.contains("Int"),
+        "R6-B-C1 open structural record reproducer must be rejected statically, got: {err_open}"
+    );
+
+    // Nominal `record` pattern must also not be treated as irrefutable for a structural `Ty::Record`.
+    let repro_nom = r#"
+record A = { x :: Int }
+r = mod do
+    @pub { x }
+    x = 1
+end
+
+f :: ((Int, { x :: Int }) -> Int) & ((Int, A) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (_, A { x = x }) | (1, do x end) -> x + 1
+    | b -> b
+end
+(f (2, r)) + 1
+"#;
+    let err_nom = compile_err(repro_nom);
+    assert!(
+        !err_nom.contains("outside intersection"),
+        "R6-B-C1 nominal record reproducer must fail inside `f` on `| b -> b`, got: {err_nom}"
+    );
+    assert!(
+        err_nom.contains("Type mismatch")
+            || err_nom.contains("cannot unify")
+            || err_nom.contains("Cannot unify")
+            || err_nom.contains("Int"),
+        "R6-B-C1 nominal record reproducer must be rejected statically, got: {err_nom}"
+    );
+
+    // Positive control: when the uncovered `(Int, { x :: Int })` fallback is handled,
+    // compilation and runtime dispatch succeed cleanly.
+    let pos = r#"
+type T = | A { x :: Int }
+r = mod do
+    @pub { x }
+    x = 5
+end
+
+f :: ((Int, { x :: Int }) -> Int) & ((Int, T) -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (_, A { x = x }) | (1, do x end) -> x + 1
+    | (_, do x end) -> x + 10
+    | b -> b
+end
+(f (1, r), f (2, r), f (2, A { x = 7 }), f true)
+"#;
+    assert_eq!(format!("{}", eval(pos)), "(6, 15, 8, true)");
+}
+
+#[test]
+fn r6_a_h1_exhaust_metered_non_or_matrix_specialization_and_default_oom_bomb() {
+    // 1. 52-element tuple OOM bomb: 200-way `true | ...` in cols 0 and 1 followed by
+    //    50 non-Or `true` columns; arm 2 `(true, true, ..., true)` triggers redundancy
+    //    specialization across all 52 columns and must fail closed rapidly under
+    //    MAX_EXHAUST_STEPS with bounded memory.
+    let true200 = vec!["true"; 200].join(" | ");
+    let mut pat_elems = vec![format!("({true200})"), format!("({true200})")];
+    pat_elems.extend(vec!["true".to_string(); 50]);
+    let val_elems = vec!["true"; 52].join(", ");
+    let tuple_bomb = format!(
+        "match ({val_elems}) do\n    | ({pat}) -> 1\n    | ({val_elems}) -> 2\n    | _ -> 0\nend\n",
+        pat = pat_elems.join(", "),
+    );
+    let t0 = Instant::now();
+    let err_tup = compile_err(&tuple_bomb);
+    let dt_tup = t0.elapsed();
+    assert!(
+        dt_tup.as_secs() < 5,
+        "R6-A-H1 52-tuple OOM bomb took too long: {dt_tup:?}"
+    );
+    assert!(
+        err_tup.contains("exceeded") && err_tup.contains("complexity limit"),
+        "R6-A-H1 52-tuple OOM bomb must fail closed on exhaustiveness complexity limit, got: {err_tup}"
+    );
+
+    // 2. 52-field nominal record OOM bomb exercising `expand_record_args_metered`.
+    let rec_decl_fields = (0..52)
+        .map(|i| format!("f{i} :: Bool"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rec_val_fields = (0..52)
+        .map(|i| format!("f{i} = true"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut rec_pat_fields = vec![format!("f0 = ({true200})"), format!("f1 = ({true200})")];
+    for i in 2..52 {
+        rec_pat_fields.push(format!("f{i} = true"));
+    }
+    let record_bomb = format!(
+        "record R52 = {{ {rec_decl_fields} }}\n\
+         match R52 {{ {rec_val_fields} }} do\n\
+             | R52 {{ {pat} }} -> 1\n\
+             | R52 {{ {rec_val_fields} }} -> 2\n\
+             | _ -> 0\n\
+         end\n",
+        pat = rec_pat_fields.join(", "),
+    );
+    let t1 = Instant::now();
+    let err_rec = compile_err(&record_bomb);
+    let dt_rec = t1.elapsed();
+    assert!(
+        dt_rec.as_secs() < 5,
+        "R6-A-H1 52-field record OOM bomb took too long: {dt_rec:?}"
+    );
+    assert!(
+        err_rec.contains("exceeded") && err_rec.contains("complexity limit"),
+        "R6-A-H1 52-field record OOM bomb must fail closed on exhaustiveness complexity limit, got: {err_rec}"
+    );
+
+    // 3. `default_matrix` variant: 52-element Int tuple with `1 | _ | _ | ...` in cols 0 and 1
+    //    followed by 50 `_` columns exercises `default_matrix` cloning across all 52 columns.
+    let mut wild_or_parts = vec!["1"];
+    wild_or_parts.extend(vec!["_"; 200]);
+    let int_wild200 = wild_or_parts.join(" | ");
+    let mut def_pat_elems = vec![format!("({int_wild200})"), format!("({int_wild200})")];
+    def_pat_elems.extend(vec!["_".to_string(); 50]);
+    let int_val_elems = vec!["0"; 52].join(", ");
+    let default_bomb = format!(
+        "match ({int_val_elems}) do\n    | ({pat}) -> 1\n    | _ -> 0\nend\n",
+        pat = def_pat_elems.join(", "),
+    );
+    let t2 = Instant::now();
+    let err_def = compile_err(&default_bomb);
+    let dt_def = t2.elapsed();
+    assert!(
+        dt_def.as_secs() < 5,
+        "R6-A-H1 default_matrix OOM bomb took too long: {dt_def:?}"
+    );
+    assert!(
+        err_def.contains("exceeded") && err_def.contains("complexity limit"),
+        "R6-A-H1 default_matrix OOM bomb must fail closed on exhaustiveness complexity limit, got: {err_def}"
+    );
+}
+
+#[test]
+fn r6_a_m1_linear_with_unwinding_without_handle_before_with() {
+    let matches_2000 = vec!["match"; 2_000].join(" ");
+    let withs_2000 = vec!["with"; 2_000].join(" ");
+
+    // 1. Lexer / Reader / REPL balancer (`DoEndElseTracker`) via `else if <2000 match> <2000 with>`
+    let src_else_if = format!("if false do 0 else if {matches_2000} {withs_2000} do 1 end end");
+    let t0 = Instant::now();
+    assert!(
+        is_balanced_input(&src_else_if),
+        "balanced else-if with 2,000 match + 2,000 with must balance cleanly"
+    );
+    let dt_bal = t0.elapsed();
+    assert!(
+        dt_bal.as_secs() < 3,
+        "R6-A-M1 DoEndElseTracker (balancer) took too long: {dt_bal:?}"
+    );
+
+    // 2. Parser `find_if_body_block`
+    let src_parse_if = format!("if {matches_2000} {withs_2000} do 1 end");
+    let t1 = Instant::now();
+    let _ = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_parse_if, Path::new("r6_m1_if.kk")));
+    let dt_if = t1.elapsed();
+    assert!(
+        dt_if.as_secs() < 3,
+        "R6-A-M1 Parser::find_if_body_block took too long: {dt_if:?}"
+    );
+
+    // 3. Parser `find_match_arms_block`
+    let src_parse_match = format!("match {matches_2000} {withs_2000} do 1 -> 1 end");
+    let t2 = Instant::now();
+    let _ = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_parse_match, Path::new("r6_m1_match.kk")));
+    let dt_match = t2.elapsed();
+    assert!(
+        dt_match.as_secs() < 3,
+        "R6-A-M1 Parser::find_match_arms_block took too long: {dt_match:?}"
+    );
+
+    // 4. Macro expander `find_block_terminated_end` via `if-let`
+    let src_if_let = format!("if-let x = {matches_2000} {withs_2000} do 1 end");
+    let t3 = Instant::now();
+    let _ = Host::sandbox(2_000_000)
+        .compile_bytecode(Source::new(&src_if_let, Path::new("r6_m1_if_let.kk")));
+    let dt_expand = t3.elapsed();
+    assert!(
+        dt_expand.as_secs() < 3,
+        "R6-A-M1 Expander::find_block_terminated_end took too long: {dt_expand:?}"
+    );
+
+    // 5. Formatter `update_do_owners_for_token` AND `do_block_has_following_match_do`
+    let src_fmt = format!("match do 1 end {matches_2000} {withs_2000}");
+    let t4 = Instant::now();
+    let formatted = format_source(&src_fmt).expect("format balanced match + 2000 match + 2000 with");
+    let dt_fmt = t4.elapsed();
+    assert!(
+        dt_fmt.as_secs() < 3,
+        "R6-A-M1 formatter with-unwinding took too long: {dt_fmt:?}"
+    );
+    assert!(!formatted.is_empty());
+
+    let t5 = Instant::now();
+    let formatted_else =
+        format_source(&src_else_if).expect("format balanced else-if + 2000 match + 2000 with");
+    let dt_fmt_else = t5.elapsed();
+    assert!(
+        dt_fmt_else.as_secs() < 3,
+        "R6-A-M1 formatter DoEndElseTracker took too long: {dt_fmt_else:?}"
+    );
+    assert!(!formatted_else.is_empty());
+}
+
+#[test]
+fn r6_a_m2_b_m1_intrinsic_type_effect_and_shape_errors_not_swallowed_in_inter_or() {
+    // 1. Unknown type in root typed or-pattern alternative under intersection
+    let err_unknown_ty = compile_err(
+        r#"
+f :: (Int -> Int) & (String -> String)
+f = v -> match v do
+    | (a :: NonExistentType) | a -> a
+end
+f 1
+"#,
+    );
+    assert!(
+        err_unknown_ty.contains("Unknown type") && err_unknown_ty.contains("NonExistentType"),
+        "R6-A-M2 unknown type in intersection or-pattern must be rejected, got: {err_unknown_ty}"
+    );
+
+    // 2. Wrong type argument arity in root typed or-pattern alternative under intersection
+    let err_arity = compile_err(
+        r#"
+f :: (Int -> Int) & (String -> String)
+f = v -> match v do
+    | (a :: List[Int, String]) | a -> a
+end
+f 1
+"#,
+    );
+    assert!(
+        err_arity.contains("expects") && err_arity.contains("type argument(s)"),
+        "R6-A-M2 wrong type arity in intersection or-pattern must be rejected, got: {err_arity}"
+    );
+
+    // 3. Unknown field in struct-variant pattern masked by earlier expected-type mismatch
+    let err_bogus_field = compile_err(
+        r#"
+type T = | B { x :: Int }
+f :: (Int -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (x :: Int) | B { x = x, bogus = _ } -> x
+    | b -> b
+end
+f 1
+"#,
+    );
+    assert!(
+        err_bogus_field.contains("Unknown field") && err_bogus_field.contains("bogus"),
+        "R6-B-M1 unknown field in struct-variant intersection or-pattern must be rejected, got: {err_bogus_field}"
+    );
+
+    // 4. Additional intrinsic errors: unknown effect, missing required field, nullary misuse,
+    //    and nested unknown type/field under a mismatched outer constructor/tuple.
+    let err_unknown_eff = compile_err(
+        r#"
+f :: (Int -> Int) & (String -> String)
+f = v -> match v do
+    | (a :: (Int -> Int can NoSuchEffect)) | a -> a
+end
+f 1
+"#,
+    );
+    assert!(
+        err_unknown_eff.contains("Unknown effect") && err_unknown_eff.contains("NoSuchEffect"),
+        "R6-A-M2 unknown effect in intersection or-pattern must be rejected, got: {err_unknown_eff}"
+    );
+
+    let err_missing_field = compile_err(
+        r#"
+type T = | B { x :: Int, y :: Int }
+f :: (Int -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (x :: Int) | B { x = x } -> x
+    | b -> b
+end
+f 1
+"#,
+    );
+    assert!(
+        err_missing_field.contains("is missing field(s)"),
+        "R6-B-M1 missing field in struct-variant intersection or-pattern must be rejected, got: {err_missing_field}"
+    );
+
+    let err_nullary = compile_err(
+        r#"
+type T = | Empty
+f :: (Int -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (x :: Int) | Empty x -> x
+    | b -> b
+end
+f 1
+"#,
+    );
+    assert!(
+        err_nullary.contains("Nullary constructor"),
+        "R6-B-M1 nullary constructor misuse in intersection or-pattern must be rejected, got: {err_nullary}"
+    );
+
+    let err_nested_bogus = compile_err(
+        r#"
+type T = | B { x :: Int }
+f :: (Int -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (x :: Int) | Some (B { x = x, bogus = _ }) -> x
+    | b -> b
+end
+f 1
+"#,
+    );
+    assert!(
+        err_nested_bogus.contains("Unknown field") && err_nested_bogus.contains("bogus"),
+        "R6-B-M1 nested unknown field under mismatched ctor in intersection or-pattern must be rejected, got: {err_nested_bogus}"
+    );
+
+    let err_nested_ty = compile_err(
+        r#"
+f :: (Int -> Int) & (Bool -> Bool)
+f = v -> match v do
+    | (x :: Int) | (1, x :: NonExistentType) -> x
+    | b -> b
+end
+f 1
+"#,
+    );
+    assert!(
+        err_nested_ty.contains("Unknown type") && err_nested_ty.contains("NonExistentType"),
+        "R6-A-M2 nested unknown type under mismatched tuple in intersection or-pattern must be rejected, got: {err_nested_ty}"
+    );
+
+    // 5. Positive control: valid disjoint typed or-pattern in an intersection function
+    //    must continue to compile and evaluate cleanly.
+    let pos = r#"
+f :: (Int -> Int) & (String -> String)
+f = v -> match v do
+    | (x :: String) | (x :: Int) -> x
+end
+(f 42, f "ok")
+"#;
+    assert_eq!(format!("{}", eval(pos)), "(42, ok)");
+}
+
+#[test]
+fn r6_a_l1_b_l1_record_filter_shared_rep_walk_ctx_and_wildcard_short_circuit() {
+    // 1. Wildcard short-circuit in `filter_union_for_pattern`: an or-pattern containing
+    //    an unconditional wildcard short-circuits before allocating masks or scanning all
+    //    2,000 union members across earlier alternatives.
+    let list_2k = (1..=2_000)
+        .map(|i| format!("List[{i}]"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let src_wild = format!(
+        "f :: ({list_2k} | Bool) -> Int\n\
+         f = x -> match x do\n\
+             | [] | _ -> 1\n\
+         end\n\
+         f true\n"
+    );
+    let t0 = Instant::now();
+    assert_eq!(eval(&src_wild), Data::Integer(1));
+    let dt_wild = t0.elapsed();
+    assert!(
+        dt_wild.as_secs() < 5,
+        "R6-B-L1 wildcard short-circuit in filter_union_for_pattern took too long: {dt_wild:?}"
+    );
+
+    // 2. Empty (`R0 { .. }`) and non-empty (`do x, y end`, `do x end`) record pattern
+    //    filtering over closed and open `Ty::Record` union members preserves exact semantics
+    //    through shared `RepWalkCtx`.
+    let src_rec_edges = r#"
+record R0 = { a :: Int }
+r1 = mod do
+    @pub { x }
+    x = 10
+end
+r2 = mod do
+    @pub { x, y }
+    x = 20
+    y = "hi"
+end
+
+match-empty :: (R0 | Int) -> Int
+match-empty = v -> match v do
+    | R0 { .. } -> 1
+    | n -> n
+end
+
+match-closed :: ({ x :: Int } | { x :: Int, y :: String } | Int) -> Int
+match-closed = v -> match v do
+    | do x, y end -> x + 1
+    | do x end -> x + 2
+    | n -> n
+end
+
+match-open :: ({ x :: Int, .. } | Int) -> Int
+match-open = v -> match v do
+    | do x end -> x + 3
+    | n -> n
+end
+
+o1 :: { x :: Int, .. } = r2
+(match-empty (R0 { a = 1 }), match-empty 7, match-closed r2, match-closed r1, match-closed 9, match-open o1, match-open 4)
+"#;
+    assert_eq!(format!("{}", eval(src_rec_edges)), "(1, 7, 21, 12, 9, 23, 4)");
+
+    // 3. Shared `RepWalkCtx` metering on 60-field closed `Ty::Record` and open-row
+    //    `Ty::Record` missing keys across a union stays bounded and preserves exact typing.
+    let missing_fields = (0..60)
+        .map(|i| format!("m{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rec60_ty = (0..60)
+        .map(|i| format!("m{i} :: Int"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rec60_defs = (0..60)
+        .map(|i| format!("    m{i} = {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src_closed60 = format!(
+        "r60 = mod do\n\
+             @pub {{ {missing_fields} }}\n\
+         {rec60_defs}\n\
+         end\n\
+         g :: ({{ {rec60_ty} }} | Int) -> Int\n\
+         g = r -> match r do\n\
+             | do {missing_fields} end -> m0 + m59\n\
+             | n -> n\n\
+         end\n\
+         (g r60, g 7)\n"
+    );
+    let t1 = Instant::now();
+    assert_eq!(format!("{}", eval(&src_closed60)), "(59, 7)");
+    assert!(
+        t1.elapsed().as_secs() < 5,
+        "R6-A-L1 60-field closed Ty::Record shared RepWalkCtx took too long: {:?}",
+        t1.elapsed()
+    );
+
+    let src_open_missing = format!(
+        "g :: ({{ x :: Int, .. }} | Int) -> Int\n\
+         g = r -> match r do\n\
+             | do {missing_fields} end -> 1\n\
+             | _ -> 0\n\
+         end\n\
+         g 1\n"
+    );
+    let err_open_missing = compile_err(&src_open_missing);
+    assert!(
+        err_open_missing.contains("requires record field"),
+        "R6-A-L1 open-row missing-key path must filter through shared RepWalkCtx and reject undeclared field, got: {err_open_missing}"
+    );
+}

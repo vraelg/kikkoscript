@@ -109,6 +109,12 @@ struct ScanCaches {
     match_do_follow: HashMap<usize, bool>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct FmtDoOwnerStack {
+    owners: Vec<FmtDoOwner>,
+    handle_before_with_count: usize,
+}
+
 #[derive(Debug, Clone)]
 struct OpenDelim {
     delim: Delim,
@@ -126,7 +132,7 @@ struct OpenDelim {
     else_tracker: DoEndElseTracker,
     /// Pending keyword owners (`match`, `with`, `handle`, `if`, etc.) inside this
     /// delimiter frame so nested scrutinee `do ... end` blocks never steal `BlockKind::Match`.
-    pending_do_owners: Vec<FmtDoOwner>,
+    pending_do_owners: FmtDoOwnerStack,
 }
 
 /// Escapes an arbitrary Rust string into a safe KikkoScript double-quoted
@@ -374,7 +380,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
     let mut prev_tok_was_do_open = false;
     let mut line_tok_count: usize = 0;
     let mut type_mode = TypeMode::Value;
-    let mut root_do_owners: Vec<FmtDoOwner> = Vec::new();
+    let mut root_do_owners = FmtDoOwnerStack::default();
     let mut caches = ScanCaches::default();
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -540,7 +546,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     outer_type_mode,
                     block_kind: BlockKind::Normal,
                     else_tracker: DoEndElseTracker::default(),
-                    pending_do_owners: Vec::new(),
+                    pending_do_owners: FmtDoOwnerStack::default(),
                 });
                 if is_record_body {
                     type_mode = TypeMode::Value;
@@ -599,7 +605,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         outer_type_mode: TypeMode::Value,
                         block_kind,
                         else_tracker: DoEndElseTracker::default(),
-                        pending_do_owners: Vec::new(),
+                        pending_do_owners: FmtDoOwnerStack::default(),
                     });
                     type_mode = TypeMode::Value;
                 }
@@ -804,9 +810,9 @@ fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDe
 }
 
 fn active_do_owners<'a>(
-    root: &'a mut Vec<FmtDoOwner>,
+    root: &'a mut FmtDoOwnerStack,
     delim_stack: &'a mut [OpenDelim],
-) -> &'a mut Vec<FmtDoOwner> {
+) -> &'a mut FmtDoOwnerStack {
     if let Some(top) = delim_stack.last_mut() {
         &mut top.pending_do_owners
     } else {
@@ -814,7 +820,7 @@ fn active_do_owners<'a>(
     }
 }
 
-fn do_owners_on_nested_group_complete(owners: &mut [FmtDoOwner]) {
+fn do_owners_on_nested_group_complete(stack: &mut FmtDoOwnerStack) {
     if let Some(
         FmtDoOwner::Match {
             ref mut has_expr,
@@ -826,7 +832,7 @@ fn do_owners_on_nested_group_complete(owners: &mut [FmtDoOwner]) {
             ref mut prev_is_op,
             ..
         },
-    ) = owners.last_mut()
+    ) = stack.owners.last_mut()
     {
         *has_expr = true;
         *prev_is_op = false;
@@ -834,7 +840,7 @@ fn do_owners_on_nested_group_complete(owners: &mut [FmtDoOwner]) {
 }
 
 fn update_do_owners_for_token(
-    owners: &mut Vec<FmtDoOwner>,
+    stack: &mut FmtDoOwnerStack,
     tok: &Token,
     idx: usize,
     prev_is_dot: bool,
@@ -842,10 +848,10 @@ fn update_do_owners_for_token(
     is_else_chain_head: bool,
 ) {
     match tok {
-        Token::Label(_) | Token::Lit(_) => do_owners_on_nested_group_complete(owners),
+        Token::Label(_) | Token::Lit(_) => do_owners_on_nested_group_complete(stack),
         Token::Op(op, _) => {
-            if op == "=" && matches!(owners.last(), Some(FmtDoOwner::BindBeforeEq)) {
-                *owners.last_mut().unwrap() = FmtDoOwner::ExpectNormalDo {
+            if op == "=" && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq)) {
+                *stack.owners.last_mut().unwrap() = FmtDoOwner::ExpectNormalDo {
                     needs_expr: true,
                     has_expr: false,
                     prev_is_op: true,
@@ -857,49 +863,54 @@ fn update_do_owners_for_token(
                 | FmtDoOwner::ExpectNormalDo {
                     ref mut prev_is_op, ..
                 },
-            ) = owners.last_mut()
+            ) = stack.owners.last_mut()
             {
                 *prev_is_op = true;
             }
         }
         Token::Iden(word) => {
             if prev_is_dot || next_is_field_op {
-                do_owners_on_nested_group_complete(owners);
+                do_owners_on_nested_group_complete(stack);
                 return;
             }
             match word.as_str() {
                 "with" => {
-                    if let Some(pos) = owners
-                        .iter()
-                        .rposition(|o| matches!(o, FmtDoOwner::HandleBeforeWith))
-                    {
-                        owners.truncate(pos + 1);
-                        *owners.last_mut().unwrap() = FmtDoOwner::ImmediateMatch;
+                    if stack.handle_before_with_count > 0 {
+                        if let Some(pos) = stack
+                            .owners
+                            .iter()
+                            .rposition(|o| matches!(o, FmtDoOwner::HandleBeforeWith))
+                        {
+                            stack.owners.truncate(pos + 1);
+                            *stack.owners.last_mut().unwrap() = FmtDoOwner::ImmediateMatch;
+                            stack.handle_before_with_count -= 1;
+                        }
                     }
                 }
                 "handler" | "on-restart" | "on-raise" | "on-warn" | "on-effect" => {
-                    owners.push(FmtDoOwner::ImmediateMatch);
+                    stack.owners.push(FmtDoOwner::ImmediateMatch);
                 }
                 "match" => {
-                    owners.push(FmtDoOwner::Match {
+                    stack.owners.push(FmtDoOwner::Match {
                         has_expr: false,
                         prev_is_op: true,
                         match_idx: idx,
                     });
                 }
                 "handle" | "restart" => {
-                    owners.push(FmtDoOwner::HandleBeforeWith);
+                    stack.owners.push(FmtDoOwner::HandleBeforeWith);
+                    stack.handle_before_with_count += 1;
                 }
                 "if-let" | "when-match" => {
                     if !is_else_chain_head {
-                        owners.push(FmtDoOwner::BindBeforeEq);
+                        stack.owners.push(FmtDoOwner::BindBeforeEq);
                     }
                 }
                 "if" => {
                     if !is_else_chain_head
-                        && !matches!(owners.last(), Some(FmtDoOwner::BindBeforeEq))
+                        && !matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq))
                     {
-                        owners.push(FmtDoOwner::ExpectNormalDo {
+                        stack.owners.push(FmtDoOwner::ExpectNormalDo {
                             needs_expr: true,
                             has_expr: false,
                             prev_is_op: true,
@@ -907,14 +918,14 @@ fn update_do_owners_for_token(
                     }
                 }
                 "when-pipe" | "some-pipe" => {
-                    owners.push(FmtDoOwner::ExpectNormalDo {
+                    stack.owners.push(FmtDoOwner::ExpectNormalDo {
                         needs_expr: true,
                         has_expr: false,
                         prev_is_op: true,
                     });
                 }
                 "mod" => {
-                    owners.push(FmtDoOwner::ExpectNormalDo {
+                    stack.owners.push(FmtDoOwner::ExpectNormalDo {
                         needs_expr: false,
                         has_expr: false,
                         prev_is_op: false,
@@ -928,12 +939,12 @@ fn update_do_owners_for_token(
                         | FmtDoOwner::ExpectNormalDo {
                             ref mut prev_is_op, ..
                         },
-                    ) = owners.last_mut()
+                    ) = stack.owners.last_mut()
                     {
                         *prev_is_op = true;
                     }
                 }
-                _ => do_owners_on_nested_group_complete(owners),
+                _ => do_owners_on_nested_group_complete(stack),
             }
         }
         Token::Open(_) | Token::Close(_) | Token::Sep | Token::Discard => {}
@@ -1098,6 +1109,7 @@ fn do_block_has_following_match_do(
         return false;
     };
     let mut inner: Vec<ScanMatchInnerOwner> = Vec::new();
+    let mut handle_before_with_count = 0usize;
     let mut outer_prev_is_prefix = false;
     let mut i = end_idx + 1;
     while i < tokens.len() {
@@ -1231,6 +1243,9 @@ fn do_block_has_following_match_do(
                             return scan_match_finish_false(do_idx, &inner, follow_cache);
                         }
                         "with" => {
+                            if handle_before_with_count == 0 {
+                                return scan_match_finish_false(do_idx, &inner, follow_cache);
+                            }
                             if let Some(pos) = inner
                                 .iter()
                                 .rposition(|o| matches!(o, ScanMatchInnerOwner::HandleBeforeWith))
@@ -1245,6 +1260,7 @@ fn do_block_has_following_match_do(
                                     }
                                 }
                                 *inner.last_mut().unwrap() = ScanMatchInnerOwner::ImmediateMatch;
+                                handle_before_with_count -= 1;
                             } else {
                                 return scan_match_finish_false(do_idx, &inner, follow_cache);
                             }
@@ -1262,6 +1278,7 @@ fn do_block_has_following_match_do(
                         }
                         "handle" | "restart" => {
                             inner.push(ScanMatchInnerOwner::HandleBeforeWith);
+                            handle_before_with_count += 1;
                         }
                         "if-let" | "when-match" => {
                             inner.push(ScanMatchInnerOwner::BindBeforeEq);
@@ -1314,12 +1331,12 @@ fn consume_do_owner(
     tokens: &[RawToken<'_>],
     do_idx: usize,
     enclosing_in_curly: bool,
-    owners: &mut Vec<FmtDoOwner>,
+    stack: &mut FmtDoOwnerStack,
     caches: &mut ScanCaches,
 ) -> BlockKind {
-    match owners.last().copied() {
+    match stack.owners.last().copied() {
         Some(FmtDoOwner::ImmediateMatch) => {
-            owners.pop();
+            stack.owners.pop();
             BlockKind::Match
         }
         Some(FmtDoOwner::Match {
@@ -1342,7 +1359,7 @@ fn consume_do_owner(
                             caches,
                         )));
             if is_arms_block {
-                owners.pop();
+                stack.owners.pop();
                 BlockKind::Match
             } else {
                 BlockKind::Normal
@@ -1354,7 +1371,7 @@ fn consume_do_owner(
             prev_is_op,
         }) => {
             if !needs_expr || (has_expr && !prev_is_op) {
-                owners.pop();
+                stack.owners.pop();
             }
             BlockKind::Normal
         }

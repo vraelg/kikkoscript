@@ -887,17 +887,17 @@ impl Unifier {
                 if let Some((payload_ty, adt_ty, is_nullary)) =
                     self.instantiate_adt_ctor(tag, span)?
                 {
+                    if is_nullary && !matches!(inner.item, Pattern::Lit(Lit::Unit)) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Nullary constructor `{0}` takes no payload and cannot match a following pattern (if `{0}` is a parameter before another argument in a lambda or function equation, parenthesize it as `({0})`)",
+                                tag
+                            ),
+                            span,
+                        ));
+                    }
                     self.unify(expected, &adt_ty, span)?;
                     if is_nullary {
-                        if !matches!(inner.item, Pattern::Lit(Lit::Unit)) {
-                            return Err(Syntax::error(
-                                &format!(
-                                    "Nullary constructor `{0}` takes no payload and cannot match a following pattern (if `{0}` is a parameter before another argument in a lambda or function equation, parenthesize it as `({0})`)",
-                                    tag
-                                ),
-                                span,
-                            ));
-                        }
                         self.bind_pattern(inner, &Ty::Unit, out, allow_open_label)
                     } else {
                         self.bind_pattern(inner, &payload_ty, out, allow_open_label)
@@ -946,12 +946,6 @@ impl Unifier {
                             .struct_variant_ctors
                             .insert(span.key());
                     }
-                    if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&rec_ty)
-                    {
-                        self.check_subtype(expected, &rec_ty, span)?;
-                    } else {
-                        self.unify(expected, &rec_ty, span)?;
-                    }
                     let mut seen: HashSet<&str> = HashSet::new();
                     let mut pairs = Vec::with_capacity(fields.len());
                     for (fname, sub) in fields {
@@ -977,12 +971,7 @@ impl Unifier {
                                 &sub.span,
                             ));
                         };
-                        self.trackers.field_access_sites.push((
-                            sub.span.key(),
-                            struct_ty.clone(),
-                            fname.clone(),
-                        ));
-                        pairs.push((sub, fty.clone()));
+                        pairs.push((fname, sub, fty.clone()));
                     }
                     if !*open {
                         let missing: Vec<&str> = expected_fields
@@ -1005,10 +994,30 @@ impl Unifier {
                             )));
                         }
                     }
-                    for (sub, ty) in pairs {
+                    if self.ty_needs_bidirectional(expected) || self.ty_needs_bidirectional(&rec_ty)
+                    {
+                        self.check_subtype(expected, &rec_ty, span)?;
+                    } else {
+                        self.unify(expected, &rec_ty, span)?;
+                    }
+                    for (fname, sub, ty) in pairs {
+                        self.trackers.field_access_sites.push((
+                            sub.span.key(),
+                            struct_ty.clone(),
+                            fname.clone(),
+                        ));
                         self.bind_pattern(sub, &ty, out, allow_open_label)?;
                     }
                     return Ok(());
+                }
+                let mut seen: HashSet<&str> = HashSet::new();
+                for (fname, sub) in fields {
+                    if !seen.insert(fname.as_str()) {
+                        return Err(Syntax::error(
+                            &format!("Duplicate field `{}` in record pattern", fname),
+                            &sub.span,
+                        ));
+                    }
                 }
                 let mut field_tys = BTreeMap::new();
                 let mut pairs = Vec::with_capacity(fields.len());
@@ -1106,6 +1115,7 @@ impl Unifier {
                             &ty_expr.span,
                         );
                         if in_inter {
+                            self.validate_pattern_intrinsic_wellformedness(inner)?;
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }
@@ -1129,6 +1139,7 @@ impl Unifier {
                                 {
                                     return Err(err);
                                 }
+                                self.validate_pattern_intrinsic_wellformedness(inner)?;
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
@@ -1163,6 +1174,7 @@ impl Unifier {
                                 &inner.span,
                             );
                             if in_inter {
+                                self.validate_pattern_intrinsic_wellformedness(inner)?;
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
@@ -1230,6 +1242,7 @@ impl Unifier {
                         {
                             return Err(err);
                         }
+                        self.validate_pattern_intrinsic_wellformedness(alt)?;
                         if !all_root_whole_binders
                             && self.pat_can_match_ty_conservative(&alt.item, expected)
                         {
@@ -1316,6 +1329,151 @@ impl Unifier {
         }
         out.extend(merged);
         Ok(())
+    }
+
+    /// Validates intrinsic pattern well-formedness (type/effect/trait resolution,
+    /// constructor existence and nullary arity, nominal record and struct-variant
+    /// duplicate/unknown/missing fields) under a rolled-back trail so an outer
+    /// type mismatch never masks an intrinsic error inside a skipped `in_inter`
+    /// or-pattern alternative.
+    fn validate_pattern_intrinsic_wellformedness(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+    ) -> Result<(), Syntax> {
+        let mark = self.begin_trail();
+        let res = self.validate_pattern_intrinsic_wellformedness_inner(pat);
+        self.rollback_trail(mark);
+        match res {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.reason().contains("exceeded")
+                    || is_intrinsic_pattern_wellformedness_err(&err) =>
+            {
+                Err(err)
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn validate_pattern_intrinsic_wellformedness_inner(
+        &mut self,
+        pat: &Spanned<Pattern<UniqueSymbol>>,
+    ) -> Result<(), Syntax> {
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1,
+            "Type inference exceeded unification complexity limit while validating pattern",
+            &pat.span,
+        )?;
+        match &pat.item {
+            Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => Ok(()),
+            Pattern::As(_, inner) => self.validate_pattern_intrinsic_wellformedness_inner(inner),
+            Pattern::Typed(inner, ty_expr) => {
+                let _ = self.resolve_type_expr(ty_expr)?;
+                self.validate_pattern_intrinsic_wellformedness_inner(inner)
+            }
+            Pattern::Label(tag, inner) => {
+                let Some((_, _, is_nullary)) = self.instantiate_adt_ctor(tag, &pat.span)? else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in pattern: declare it with `type Name = | {} ...`",
+                            tag, tag
+                        ),
+                        &pat.span,
+                    ));
+                };
+                if is_nullary && !matches!(inner.item, Pattern::Lit(Lit::Unit)) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Nullary constructor `{0}` takes no payload and cannot match a following pattern (if `{0}` is a parameter before another argument in a lambda or function equation, parenthesize it as `({0})`)",
+                            tag
+                        ),
+                        &pat.span,
+                    ));
+                }
+                self.validate_pattern_intrinsic_wellformedness_inner(inner)
+            }
+            Pattern::Tuple(elems) | Pattern::Or(elems) => {
+                for elem in elems {
+                    self.validate_pattern_intrinsic_wellformedness_inner(elem)?;
+                }
+                Ok(())
+            }
+            Pattern::List { head, rest } => {
+                for elem in head {
+                    self.validate_pattern_intrinsic_wellformedness_inner(elem)?;
+                }
+                if let Some(rest_pat) = rest {
+                    self.validate_pattern_intrinsic_wellformedness_inner(rest_pat)?;
+                }
+                Ok(())
+            }
+            Pattern::Record { name, fields, open } => {
+                let mut seen: HashSet<&str> = HashSet::new();
+                if let Some(rec_name) = name {
+                    let (expected_fields, _, _, _, _) =
+                        self.instantiate_record_or_struct_variant(rec_name, &pat.span)?;
+                    for (fname, sub) in fields {
+                        if !seen.insert(fname.as_str()) {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Duplicate field `{}` in record pattern `{}`",
+                                    fname, rec_name
+                                ),
+                                &sub.span,
+                            ));
+                        }
+                        if !expected_fields.contains_key(fname) {
+                            let declared: Vec<&str> =
+                                expected_fields.keys().map(|s| s.as_str()).collect();
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown field `{}` in record pattern `{}` (declared fields: {})",
+                                    fname,
+                                    rec_name,
+                                    declared.join(", ")
+                                ),
+                                &sub.span,
+                            ));
+                        }
+                    }
+                    if !*open {
+                        let missing: Vec<&str> = expected_fields
+                            .keys()
+                            .filter(|k| !seen.contains(k.as_str()))
+                            .map(|s| s.as_str())
+                            .collect();
+                        if !missing.is_empty() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern `{}` is missing field(s) `{}`",
+                                    rec_name,
+                                    missing.join("`, `")
+                                ),
+                                &pat.span,
+                            )
+                            .with_hint(format!(
+                                "list all fields or write `{} {{ ..., .. }}` to ignore remaining fields",
+                                rec_name
+                            )));
+                        }
+                    }
+                } else {
+                    for (fname, sub) in fields {
+                        if !seen.insert(fname.as_str()) {
+                            return Err(Syntax::error(
+                                &format!("Duplicate field `{}` in record pattern", fname),
+                                &sub.span,
+                            ));
+                        }
+                    }
+                }
+                for (_, sub) in fields {
+                    self.validate_pattern_intrinsic_wellformedness_inner(sub)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Extracts an expected type from a compound destructuring pattern if it
@@ -1596,6 +1754,16 @@ fn is_intrinsic_pattern_wellformedness_err(err: &Syntax) -> bool {
         || (r.starts_with("Variant constructor ") && r.contains("does not have named record fields"))
         || r.starts_with("Cannot construct or pattern-match opaque type ")
         || r.starts_with("Cannot construct, update, or destructure sealed opaque record ")
+        || r.starts_with("Unknown type ")
+        || r.starts_with("Unknown built-in type ")
+        || r.starts_with("Unknown effect or effect alias ")
+        || r.starts_with("Unknown trait ")
+        || (r.contains(" expects ") && r.contains(" type argument(s), found "))
+        || (r.starts_with("Trait ")
+            && r.contains(" takes ")
+            && r.contains(" type parameter(s), found "))
+        || r.starts_with("Cyclic type alias ")
+        || r.starts_with("Cyclic contract type ")
 }
 
 fn is_root_whole_binder(pat: &Pattern<UniqueSymbol>) -> bool {

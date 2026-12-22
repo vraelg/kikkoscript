@@ -610,6 +610,7 @@ enum InnerDoOwner {
 pub struct DoEndElseTracker {
     state: ElseChainState,
     inner: Vec<InnerDoOwner>,
+    handle_before_with_count: usize,
     /// Whether the first non-`Sep` token seen inside this `Delim::DoEnd` frame
     /// was the arm delimiter `|` (unambiguously marking a `do | ... end` arms block).
     first_tok_is_bar: Option<bool>,
@@ -749,10 +750,12 @@ impl DoEndElseTracker {
                         prev_is_op: true,
                     };
                     self.inner.clear();
+                    self.handle_before_with_count = 0;
                 }
                 "if-let" | "when-match" => {
                     self.state = ElseChainState::BindBeforeEq;
                     self.inner.clear();
+                    self.handle_before_with_count = 0;
                 }
                 "else" => {
                     self.state = ElseChainState::AfterElse;
@@ -783,20 +786,24 @@ impl DoEndElseTracker {
         match word {
             "handle" | "restart" => {
                 self.inner.push(InnerDoOwner::HandleBeforeWith);
+                self.handle_before_with_count += 1;
                 sets_prev_op = true;
             }
             "with" => {
-                if let Some(pos) = self
-                    .inner
-                    .iter()
-                    .rposition(|o| matches!(o, InnerDoOwner::HandleBeforeWith))
-                {
-                    self.inner.truncate(pos + 1);
-                    *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
-                        needs_expr: false,
-                        has_expr: false,
-                        prev_is_op: false,
-                    };
+                if self.handle_before_with_count > 0 {
+                    if let Some(pos) = self
+                        .inner
+                        .iter()
+                        .rposition(|o| matches!(o, InnerDoOwner::HandleBeforeWith))
+                    {
+                        self.inner.truncate(pos + 1);
+                        *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
+                            needs_expr: false,
+                            has_expr: false,
+                            prev_is_op: false,
+                        };
+                        self.handle_before_with_count -= 1;
+                    }
                 }
                 sets_prev_op = true;
             }

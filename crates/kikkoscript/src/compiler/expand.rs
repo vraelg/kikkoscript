@@ -4401,6 +4401,7 @@ fn find_block_terminated_end(
     let mut waiting_eq = starts_before_eq;
     let mut expr_start = arg_start;
     let mut inner: Vec<MacroInnerOwner> = Vec::new();
+    let mut handle_before_with_count = 0usize;
 
     for (k, tok) in tokens.iter().enumerate().skip(arg_start) {
         let prev_is_dot =
@@ -4465,16 +4466,22 @@ fn find_block_terminated_end(
                     matches!(inner.last(), Some(MacroInnerOwner::BindBeforeEq))
                         || (inner.is_empty() && waiting_eq);
                 match s.as_str() {
-                    "handle" | "restart" => inner.push(MacroInnerOwner::HandleBeforeWith),
+                    "handle" | "restart" => {
+                        inner.push(MacroInnerOwner::HandleBeforeWith);
+                        handle_before_with_count += 1;
+                    }
                     "with" => {
-                        if let Some(pos) = inner
-                            .iter()
-                            .rposition(|o| matches!(o, MacroInnerOwner::HandleBeforeWith))
-                        {
-                            inner.truncate(pos + 1);
-                            *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
-                                min_expr_start: None,
-                            };
+                        if handle_before_with_count > 0 {
+                            if let Some(pos) = inner
+                                .iter()
+                                .rposition(|o| matches!(o, MacroInnerOwner::HandleBeforeWith))
+                            {
+                                inner.truncate(pos + 1);
+                                *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
+                                    min_expr_start: None,
+                                };
+                                handle_before_with_count -= 1;
+                            }
                         }
                     }
                     "if-let" | "when-match" => inner.push(MacroInnerOwner::BindBeforeEq),

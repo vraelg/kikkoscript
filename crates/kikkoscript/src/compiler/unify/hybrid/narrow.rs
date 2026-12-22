@@ -2907,6 +2907,9 @@ impl Unifier {
                         return true;
                     };
                     pat_fields.iter().all(|(k, sub_p)| {
+                        if !ctx.tick() {
+                            return true;
+                        }
                         orec.fields.iter().find(|(ok, _)| ok == k).is_some_and(|(_, fte)| {
                             self.portable_pat_can_match(&sub_p.item, fte, &rep_args, depth + 1, ctx)
                         })
@@ -2952,11 +2955,19 @@ impl Unifier {
             },
             Ty::Record(row) => {
                 let (fields, tail) = self.flatten_field_row(&row);
-                pat_fields.iter().all(|(k, sub_p)| match fields.get(k) {
-                    Some(fty) => {
-                        self.pat_can_match_ty_conservative_inner(&sub_p.item, fty, depth + 1, ctx)
+                pat_fields.iter().all(|(k, sub_p)| {
+                    if !ctx.tick() {
+                        return true;
                     }
-                    None => tail.is_some(),
+                    match fields.get(k) {
+                        Some(fty) => self.pat_can_match_ty_conservative_inner(
+                            &sub_p.item,
+                            fty,
+                            depth + 1,
+                            ctx,
+                        ),
+                        None => tail.is_some(),
+                    }
                 })
             }
             Ty::Union(ms) => ms.iter().any(|m| {
@@ -2993,6 +3004,9 @@ impl Unifier {
         match te {
             PortableTypeExpr::Record { fields, open } => {
                 pat_fields.iter().all(|(k, sub_p)| {
+                    if !ctx.tick() {
+                        return true;
+                    }
                     match fields.iter().find(|(ok, _)| ok == k) {
                         Some((_, fte)) => {
                             self.portable_pat_can_match(&sub_p.item, fte, args, depth + 1, ctx)
@@ -3034,6 +3048,9 @@ impl Unifier {
                         let resolved =
                             self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
                         pat_fields.iter().all(|(k, sub_p)| {
+                            if !ctx.tick() {
+                                return true;
+                            }
                             orec.fields.iter().find(|(ok, _)| ok == k).is_some_and(|(_, fte)| {
                                 self.portable_pat_can_match(
                                     &sub_p.item,
@@ -3143,10 +3160,7 @@ impl Unifier {
         pat: &Pattern<UniqueSymbol>,
         span: &Span,
     ) -> Result<Option<Vec<Ty>>, Syntax> {
-        if matches!(
-            unwrap_exhaust_pat_wrappers(pat),
-            Pattern::Wildcard | Pattern::Symbol(_)
-        ) {
+        if crate::compiler::unify::infer_effects::is_unconditional_wildcard(pat) {
             crate::compiler::unify::cost::charge_unify_steps(
                 &mut self.limits.unify_steps,
                 1,
@@ -3223,10 +3237,6 @@ impl Unifier {
                 fields: pat_fields,
                 ..
             } => {
-                let req_fields: Vec<(&str, &Pattern<UniqueSymbol>)> = pat_fields
-                    .iter()
-                    .map(|(k, p)| (k.as_str(), &p.item))
-                    .collect();
                 let mut write = 0usize;
                 for read in 0..unmatched.len() {
                     let idx = unmatched[read];
@@ -3239,32 +3249,8 @@ impl Unifier {
                                 self.ty_overlaps_untagged_record_pattern_metered(m, pat_fields)
                             }
                         }
-                        Ty::Record(row) => {
-                            let (rec_fields, tail) = self.flatten_field_row(&row);
-                            let mut total_ticks = 0usize;
-                            let mut all_ok = true;
-                            for &(k, p) in &req_fields {
-                                match rec_fields.get(k) {
-                                    Some(ft) => {
-                                        let (ok, t) =
-                                            self.pat_can_match_ty_conservative_metered(p, ft);
-                                        total_ticks = total_ticks.saturating_add(t);
-                                        if !ok {
-                                            all_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    None => {
-                                        if tail.is_none() {
-                                            all_ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            (all_ok, total_ticks)
-                        }
-                        Ty::Union(_)
+                        Ty::Record(_)
+                        | Ty::Union(_)
                         | Ty::Intersection(_)
                         | Ty::Neg(_)
                         | Ty::Var(_)
@@ -4880,6 +4866,9 @@ impl Unifier {
                 ..
             } => match pruned {
                 Ty::Record(row) => {
+                    if pat_rec_name.is_some() {
+                        return false;
+                    }
                     let (rec_fields, _) = self.flatten_field_row(&row);
                     pat_fields.iter().all(|(k, p)| {
                         rec_fields

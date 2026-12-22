@@ -338,6 +338,7 @@ fn find_if_body_block(
     kw_span: &Span,
 ) -> Result<usize, Syntax> {
     let mut inner: Vec<IfInnerOwner> = Vec::new();
+    let mut handle_before_with_count = 0usize;
     for (k, tok) in trees.iter().enumerate().skip(cond_start) {
         let prev_is_dot =
             k > cond_start && matches!(&trees[k - 1].item, TokenTree::Op(op, _) if op == ".");
@@ -386,16 +387,22 @@ fn find_if_body_block(
                 }
             }
             TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
-                "handle" | "restart" => inner.push(IfInnerOwner::HandleBeforeWith),
+                "handle" | "restart" => {
+                    inner.push(IfInnerOwner::HandleBeforeWith);
+                    handle_before_with_count += 1;
+                }
                 "with" => {
-                    if let Some(pos) = inner
-                        .iter()
-                        .rposition(|o| matches!(o, IfInnerOwner::HandleBeforeWith))
-                    {
-                        inner.truncate(pos + 1);
-                        *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
-                            min_expr_start: None,
-                        };
+                    if handle_before_with_count > 0 {
+                        if let Some(pos) = inner
+                            .iter()
+                            .rposition(|o| matches!(o, IfInnerOwner::HandleBeforeWith))
+                        {
+                            inner.truncate(pos + 1);
+                            *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
+                                min_expr_start: None,
+                            };
+                            handle_before_with_count -= 1;
+                        }
                     }
                 }
                 "if-let" | "when-match" => inner.push(IfInnerOwner::BindBeforeEq),
@@ -873,6 +880,7 @@ impl Parser {
         }
 
         let mut inner: Vec<IfInnerOwner> = Vec::new();
+        let mut handle_before_with_count = 0usize;
         let mut pending_cache: Vec<(usize, Option<usize>)> = Vec::new();
         let mut found = trees.len();
         for (k, tok) in trees.iter().enumerate().skip(scrut_start) {
@@ -934,8 +942,14 @@ impl Parser {
                     }
                 }
                 TokenTree::Iden(s) if !prev_is_dot => match s.as_str() {
-                    "handle" | "restart" => inner.push(IfInnerOwner::HandleBeforeWith),
+                    "handle" | "restart" => {
+                        inner.push(IfInnerOwner::HandleBeforeWith);
+                        handle_before_with_count += 1;
+                    }
                     "with" => {
+                        if handle_before_with_count == 0 {
+                            break;
+                        }
                         if let Some(pos) = inner
                             .iter()
                             .rposition(|o| matches!(o, IfInnerOwner::HandleBeforeWith))
@@ -954,6 +968,7 @@ impl Parser {
                             *inner.last_mut().unwrap() = IfInnerOwner::ExpectDo {
                                 min_expr_start: None,
                             };
+                            handle_before_with_count -= 1;
                         } else {
                             break;
                         }
