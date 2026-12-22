@@ -25,6 +25,7 @@ pub(super) const REP_WALK_MAX_DEPTH: usize = 16;
 /// exponentially expanding aliases always fail closed in bounded time and memory.
 pub(in crate::compiler::unify) struct RepWalkCtx {
     pub(in crate::compiler::unify) budget: usize,
+    pub(in crate::compiler::unify) str_steps: usize,
     pub(in crate::compiler::unify) visited: HashSet<String>,
 }
 
@@ -36,6 +37,7 @@ impl RepWalkCtx {
     pub(in crate::compiler::unify) fn with_budget(budget: usize) -> Self {
         Self {
             budget,
+            str_steps: 0,
             visited: HashSet::new(),
         }
     }
@@ -47,6 +49,16 @@ impl RepWalkCtx {
         }
         self.budget -= 1;
         true
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn charge_str(&mut self, a: &str, b: &str) {
+        if a.len() == b.len() && core::ptr::eq(a.as_ptr(), b.as_ptr()) {
+            return;
+        }
+        self.str_steps = self.str_steps.saturating_add(
+            super::super::cost::str_cost(a).min(super::super::cost::str_cost(b)),
+        );
     }
 }
 
@@ -2318,7 +2330,12 @@ impl Unifier {
     fn types_may_overlap_metered(&self, a: &Ty, b: &Ty) -> (bool, usize) {
         let mut ctx = RepWalkCtx::new();
         let hit = self.rep_view_may_overlap(RepView::Ty(a), RepView::Ty(b), 0, &mut ctx);
-        (hit, REP_WALK_BUDGET.saturating_sub(ctx.budget))
+        (
+            hit,
+            REP_WALK_BUDGET
+                .saturating_sub(ctx.budget)
+                .saturating_add(ctx.str_steps),
+        )
     }
 
     /// Conservative subset test used strictly to prove `sub ∩ (not sup) = ∅`
@@ -2989,10 +3006,16 @@ impl Unifier {
             (Concrete::Rat, Concrete::Rat) => true,
             (Concrete::String, Concrete::String | Concrete::LitString(_))
             | (Concrete::LitString(_), Concrete::String) => true,
-            (Concrete::LitString(a), Concrete::LitString(b)) => a == b,
+            (Concrete::LitString(a), Concrete::LitString(b)) => {
+                ctx.charge_str(a, b);
+                a == b
+            }
             (Concrete::Keyword, Concrete::Keyword | Concrete::LitKeyword(_))
             | (Concrete::LitKeyword(_), Concrete::Keyword) => true,
-            (Concrete::LitKeyword(a), Concrete::LitKeyword(b)) => a == b,
+            (Concrete::LitKeyword(a), Concrete::LitKeyword(b)) => {
+                ctx.charge_str(a, b);
+                a == b
+            }
             (Concrete::Bytes, Concrete::Bytes) => true,
             (Concrete::FloatArray, Concrete::FloatArray) => true,
             (Concrete::Regex, Concrete::Regex) => true,
@@ -4423,7 +4446,7 @@ impl Unifier {
         span: &Span,
     ) -> Result<(), Syntax> {
         let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-        let rc_cost = self.ty_tree_cost_capped(&Ty::Var(v), rem.saturating_add(1));
+        let rc_cost = self.ty_dag_cost_capped(&Ty::Var(v), rem.saturating_add(1));
         crate::compiler::unify::cost::charge_unify_steps(
             &mut self.limits.unify_steps,
             rc_cost,

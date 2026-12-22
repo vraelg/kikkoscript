@@ -6101,17 +6101,25 @@ big9k = (v4, v4)
         Data::Integer(77)
     );
 
-    // 5. R15-A-L1 fallback metering: failing leaf `0` against a wide union of polymorphic
-    //    `Int & not 0 & not i & not a` instantiated at `Big9k` must meter the linked `Big9k`
-    //    inside `check_leaf_subtype_neg_or_inter_ref` and trip `MAX_UNIFY_STEPS` swiftly.
+    // 5. R15-A-L1 / R16-B-L1 fallback metering: failing leaf `0` against a wide union of
+    //    polymorphic `Int & not 0 & not i & not a` instantiated at `Big9k` followed by a
+    //    succeeding `| (Int & not 999)` arm (sorted after all `not 0` intersections and not
+    //    absorbed by `Ty::union` like bare `Int`) must meter the linked `Big9k` inside
+    //    `check_leaf_subtype_neg_or_inter_ref` and trip `MAX_UNIFY_STEPS` swiftly instead of
+    //    matching `(Int & not 999)` or relying on `resolve_ty_metered_subtype`.
     let neg_inter_arms = (1..=60usize)
         .map(|i| format!("(Int & not 0 & not {i} & not a)"))
         .collect::<Vec<_>>()
         .join(" | ");
+    let src_r15_l1_fallback_ok = format!(
+        "f-leaf-fb :: a -> ({neg_inter_arms} | (Int & not 999)) -> Int\n\
+         f-leaf-fb = _ _ -> 0\n\
+         f-leaf-fb 1 0\n"
+    );
+    assert_eq!(eval(&src_r15_l1_fallback_ok), Data::Integer(0));
     let src_r15_l1_fallback = format!(
-        "{big_chain_9k}\
-         {big9k_val}\
-         f-leaf-fb :: a -> ({neg_inter_arms}) -> Int\n\
+        "{big9k_val}\
+         f-leaf-fb :: a -> ({neg_inter_arms} | (Int & not 999)) -> Int\n\
          f-leaf-fb = _ _ -> 0\n\
          f-leaf-fb big9k 0\n"
     );
@@ -6148,4 +6156,186 @@ big9k = (v4, v4)
         err_int_not_1.contains("violates") && err_int_not_1.contains("not 1"),
         "R15-B-L2 silent_mismatch_depth == 0 leaf vs `Int & not 1` must emit rich diagnostic, got: {err_int_not_1}"
     );
+}
+
+#[test]
+fn r16_m1_l1_large_string_neg_metering_and_shared_dag_record_constraint() {
+    // 1. R16-A-M1: large (>32 KB) string singletons differing only at the last byte.
+    //    (a) A single valid `S0 <: not S1` check must succeed cleanly without falsely tripping
+    //        `REP_WALK_BUDGET` (str_cost > 512 does not debit `RepWalkCtx.budget`).
+    //    (b) Repeated `S0 <: not S1` checks across a `box_mono_ty`-shared tuple DAG must
+    //        charge `str_steps` into `MAX_UNIFY_STEPS` and fail closed swiftly under 2 seconds.
+    let prefix = "a".repeat(40_000);
+    let s0 = format!("{prefix}x");
+    let s1 = format!("{prefix}y");
+
+    let src_single_ok = format!(
+        "type S0 = \"{s0}\"\n\
+         type S1 = \"{s1}\"\n\
+         v-s0 :: S0\n\
+         v-s0 = \"{s0}\"\n\
+         f-single :: (not S1) -> Int\n\
+         f-single = _ -> 11\n\
+         f-single v-s0\n"
+    );
+    let t_single = Instant::now();
+    let res_single = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_single_ok,
+        Path::new("r16_m1_single_large_str.kk"),
+    ));
+    let Ok(bc_single) = res_single else {
+        let err_msg = match res_single {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R16-A-M1 single valid >32 KB string S0 <: not S1 must compile cleanly, got: {err_msg}");
+    };
+    assert!(
+        t_single.elapsed().as_secs() < 2,
+        "R16-A-M1 single valid >32 KB string check took too long: {:?}",
+        t_single.elapsed()
+    );
+    let run_single = Host::sandbox(5_000_000).run_bytecode(bc_single);
+    let Ok(val_single) = run_single else {
+        let err_msg = match run_single {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R16-A-M1 single valid >32 KB string check failed at runtime: {err_msg}");
+    };
+    assert_eq!(val_single, Data::Integer(11));
+
+    let src_single_eq_err = format!(
+        "type S1 = \"{s1}\"\n\
+         v-s1 :: S1\n\
+         v-s1 = \"{s1}\"\n\
+         f-single :: (not S1) -> Int\n\
+         f-single = _ -> 11\n\
+         f-single v-s1\n"
+    );
+    let err_eq = compile_err(&src_single_eq_err);
+    assert!(
+        err_eq.contains("violates"),
+        "R16-A-M1 equal >32 KB string S1 <: not S1 must still be rejected, got: {err_eq}"
+    );
+
+    let mut dag_a = String::from("a0 = id (mk-s0 (), mk-s0 ())\n");
+    let mut dag_b = String::from("b0 = id (mk-not-s1 (), mk-not-s1 ())\n");
+    for level in 1..=12usize {
+        let prev = level - 1;
+        dag_a.push_str(&format!("a{level} = id (a{prev}, a{prev})\n"));
+        dag_b.push_str(&format!("b{level} = id (b{prev}, b{prev})\n"));
+    }
+    let src_dag_short_ctrl = format!(
+        "id = x -> x\n\
+         mk-s0 :: () -> \"x\"\n\
+         mk-s0 = () -> \"x\"\n\
+         mk-not-s1 :: () -> (not \"y\")\n\
+         mk-not-s1 = () -> 0\n\
+         {dag_a}\
+         {dag_b}\
+         expect-like :: a -> a -> Int\n\
+         expect-like = _ _ -> 0\n\
+         expect-like b12 a12\n"
+    );
+    assert_eq!(eval(&src_dag_short_ctrl), Data::Integer(0));
+
+    let src_dag_str_neg = format!(
+        "id = x -> x\n\
+         mk-s0 :: () -> \"{s0}\"\n\
+         mk-s0 = () -> \"{s0}\"\n\
+         mk-not-s1 :: () -> (not \"{s1}\")\n\
+         mk-not-s1 = () -> 0\n\
+         {dag_a}\
+         {dag_b}\
+         expect-like :: a -> a -> Int\n\
+         expect-like = _ _ -> 0\n\
+         expect-like b12 a12\n"
+    );
+    let t_dag = Instant::now();
+    let err_dag = compile_err(&src_dag_str_neg);
+    assert!(
+        t_dag.elapsed().as_secs() < 2,
+        "R16-A-M1 repeated large string neg check across shared DAG took too long: {:?}",
+        t_dag.elapsed()
+    );
+    assert!(
+        err_dag.contains("unification complexity limit"),
+        "R16-A-M1 repeated large string neg check must fail closed on MAX_UNIFY_STEPS, got: {err_dag}"
+    );
+
+    // 2. R16-A-L1: valid 18-level `box_mono_ty`-shared monomorphic tuple DAG stored in a record
+    //    field and checked against open record constraints in bidirectional and trailed contexts
+    //    must compile and evaluate cleanly without falsely tripping `record constraint too large`.
+    let mut dag18 = String::from("id = x -> x\nd0 = id (0, 0)\n");
+    for level in 1..=18usize {
+        let prev = level - 1;
+        dag18.push_str(&format!("d{level} = id (d{prev}, d{prev})\n"));
+    }
+    let src_r16_l1 = format!(
+        "{dag18}\
+         u-val :: Int | String\n\
+         u-val = 1\n\
+         m-bidir = mod do\n\
+             @pub {{ a, b }}\n\
+             a = id d18\n\
+             b = u-val\n\
+         end\n\
+         m-plain = mod do\n\
+             @pub {{ a, b }}\n\
+             a = id d18\n\
+             b = 10\n\
+         end\n\
+         use-rec-bidir = id (r -> do\n\
+             _ = if true do r.a else d18 end\n\
+             _ = r.b\n\
+             1\n\
+         end)\n\
+         use-rec-plain = id (r -> do\n\
+             _ = if true do r.a else d18 end\n\
+             r.b\n\
+         end)\n\
+         call-union :: (a -> Int) -> (String | a) -> Int\n\
+         call-union = _ _ -> 2\n\
+         f-merge-1 = id (r -> do\n\
+             _ = if true do r.a else d18 end\n\
+             r.b\n\
+         end)\n\
+         f-merge-2 = id (r -> do\n\
+             _ = if true do r.a else d18 end\n\
+             r.c\n\
+         end)\n\
+         merge-union :: a -> (String | a) -> Int\n\
+         merge-union = _ _ -> 3\n\
+         r1 = use-rec-bidir m-bidir\n\
+         r2 = call-union use-rec-plain m-plain\n\
+         r3 = merge-union f-merge-1 f-merge-2\n\
+         r1 + r2 + r3\n"
+    );
+    let t_l1 = Instant::now();
+    let res_l1 = Host::sandbox(2_000_000).compile_bytecode(Source::new(
+        &src_r16_l1,
+        Path::new("r16_l1_shared_dag_record_constraint.kk"),
+    ));
+    let Ok(bc_l1) = res_l1 else {
+        let err_msg = match res_l1 {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R16-A-L1 18-level shared DAG in record constraint must compile cleanly, got: {err_msg}");
+    };
+    assert!(
+        t_l1.elapsed().as_secs() < 5,
+        "R16-A-L1 18-level shared DAG record constraint took too long: {:?}",
+        t_l1.elapsed()
+    );
+    let run_l1 = Host::sandbox(5_000_000).run_bytecode(bc_l1);
+    let Ok(val_l1) = run_l1 else {
+        let err_msg = match run_l1 {
+            Ok(_) => String::new(),
+            Err(err) => format!("{err}"),
+        };
+        panic!("R16-A-L1 18-level shared DAG record constraint failed at runtime: {err_msg}");
+    };
+    assert_eq!(val_l1, Data::Integer(6));
 }

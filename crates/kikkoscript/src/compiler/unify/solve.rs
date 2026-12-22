@@ -1312,7 +1312,7 @@ impl Unifier {
                     "Type inference exceeded unification complexity limit (record constraint too large)";
                 if keep_has_rec {
                     let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                    let cost = self.ty_tree_cost_capped(&Ty::Var(keep_id), rem.saturating_add(1));
+                    let cost = self.ty_dag_cost_capped(&Ty::Var(keep_id), rem.saturating_add(1));
                     super::cost::charge_unify_steps(
                         &mut self.limits.unify_steps,
                         cost,
@@ -1322,7 +1322,7 @@ impl Unifier {
                 }
                 if link_has_rec {
                     let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                    let cost = self.ty_tree_cost_capped(&Ty::Var(link_id), rem.saturating_add(1));
+                    let cost = self.ty_dag_cost_capped(&Ty::Var(link_id), rem.saturating_add(1));
                     super::cost::charge_unify_steps(
                         &mut self.limits.unify_steps,
                         cost,
@@ -1668,7 +1668,7 @@ impl Unifier {
                 rc
             } else {
                 let rem = MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
-                let rc_cost = self.ty_tree_cost_capped(&Ty::Var(var), rem.saturating_add(1));
+                let rc_cost = self.ty_dag_cost_capped(&Ty::Var(var), rem.saturating_add(1));
                 super::cost::charge_unify_steps(
                     &mut self.limits.unify_steps,
                     rc_cost,
